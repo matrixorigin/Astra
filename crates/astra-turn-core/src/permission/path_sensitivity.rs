@@ -2042,40 +2042,31 @@ mod tests {
         }
     }
 
-    struct EnvGuard {
-        key: &'static str,
-        previous: Option<String>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: &std::path::Path) -> Self {
-            let previous = std::env::var(key).ok();
-            unsafe { std::env::set_var(key, value) };
-            Self { key, previous }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            unsafe {
-                if let Some(previous) = &self.previous {
-                    std::env::set_var(self.key, previous);
-                } else {
-                    std::env::remove_var(self.key);
-                }
-            }
-        }
-    }
-
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(path_sensitivity_home)]
     fn declared_sources_and_structured_names_are_literal() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().join(".docker");
-        let workspace = temp.path().join("workspace");
-        std::fs::create_dir(&home).unwrap();
-        let _guard = EnvGuard::set("HOME", &home);
+        const WORKSPACE: &str = "ASTRA_TEST_LITERAL_PATH_WORKSPACE";
+        let Some(workspace) = std::env::var_os(WORKSPACE).map(PathBuf::from) else {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join(".docker");
+            std::fs::create_dir(&home).unwrap();
+            // The synthetic HOME must be private to this test process.
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "permission::path_sensitivity::tests::declared_sources_and_structured_names_are_literal",
+                ])
+                .env("HOME", home)
+                .env(WORKSPACE, temp.path().join("workspace"))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && stdout.contains("1 passed"),
+                "{child:?}"
+            );
+            return;
+        };
         let sources = ["$HOME/note.txt", "${HOME}/note.txt", "~/note.txt"].map(String::from);
         for path in &sources {
             let fixture = workspace.join(path);
@@ -3239,10 +3230,8 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(path_sensitivity_home)]
     fn agent_skill_content_is_editable_hidden_app_content() {
         let temp = tempfile::tempdir().unwrap();
-        let _guard = EnvGuard::set("HOME", temp.path());
         let absolute_astra = temp
             .path()
             .join(".astra/skills/code-review/SKILL.md")
@@ -3276,11 +3265,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(path_sensitivity_home)]
     fn agent_skill_credentials_and_control_files_remain_sensitive() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = EnvGuard::set("HOME", temp.path());
-
         for path in [
             "~/.astra/skills/code-review/.env",
             "~/.claude/skills/code-review/credentials.json",

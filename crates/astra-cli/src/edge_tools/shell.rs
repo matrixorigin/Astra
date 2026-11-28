@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::cell::OnceCell;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use astra_core::work_unit::{
     WorkUnitObservation, WorkUnitObservationMode, WorkUnitStatus, WorkUnitWakePolicy,
 };
 use astra_runtime::tool_sandbox::{IsolationLevel, SandboxPolicy, filter_environment};
-use astra_sandbox::BashPathWord;
+use astra_sandbox::{BashPathFormError, BashPathWord};
 use astra_tools::detach::render_bash_detached_marker;
 use astra_tools::exit_semantics;
 use astra_tools::shell_output_capture::BashOutputCapture;
@@ -1138,48 +1139,66 @@ fn validate_command_path_value(
     path: &str,
     oldpwd: Option<&std::path::Path>,
 ) -> Option<ShellRunError> {
-    use astra_sandbox::BashBracePaths;
-
-    let requires_review = match word.brace_paths(path) {
-        Some(BashBracePaths::Expanded(candidates)) => candidates
-            .iter()
-            .any(|candidate| validate_plain_command_path_arg(policy, candidate, oldpwd).is_some()),
-        Some(BashBracePaths::RequiresReview) => true,
-        None => false,
+    let home = OnceCell::new();
+    let directory = |name: &str| match name {
+        "HOME" => home.get_or_init(dirs::home_dir).as_deref(),
+        "PWD" => Some(policy.working_dir),
+        "OLDPWD" => oldpwd,
+        _ => None,
     };
-
-    if requires_review {
-        return Some(ShellRunError::from(
-            brace_expansion_boundary_review_message(policy, path),
-        ));
+    let mut pending: Option<ShellRunError> = None;
+    let checked = word.visit_path_forms(path, |form| {
+        let Some(error) = validate_plain_command_path_arg(policy, form, &directory) else {
+            return Ok(());
+        };
+        let Some(scope) = error.approval_scope.as_ref() else {
+            return Err(error);
+        };
+        if let Some(previous) = pending.as_mut() {
+            if previous
+                .approval_scope
+                .as_ref()
+                .is_some_and(|existing| existing.path() != scope.path())
+            {
+                previous.approval_scope = None;
+                previous.message = format!(
+                    "{}The path expression '{}' requires approval for more than one directory. Use separate commands to request access to each directory.",
+                    SANDBOX_DENIED_PREFIX,
+                    astra_sandbox::decode_bash_path_word(path),
+                );
+            }
+        } else {
+            pending = Some(error);
+        }
+        Ok(())
+    });
+    match checked {
+        Ok(()) => pending,
+        Err(BashPathFormError::Rejected(error)) => Some(error),
+        Err(BashPathFormError::UnresolvedBraceExpansion) => Some(ShellRunError::from(format!(
+            "{}The command references '{}' using brace expansion that cannot be resolved to one list of paths. Use concrete paths so each access can be checked.",
+            SANDBOX_DENIED_PREFIX,
+            astra_sandbox::decode_bash_path_word(path),
+        ))),
     }
-    // Bash options can disable brace expansion. Check the literal spelling too.
-    validate_plain_command_path_arg(policy, path, oldpwd)
 }
 
-fn validate_plain_command_path_arg(
+fn validate_plain_command_path_arg<'dir>(
     policy: &BashPathContext<'_>,
     arg: &str,
-    oldpwd: Option<&std::path::Path>,
+    directory: impl FnMut(&str) -> Option<&'dir Path>,
 ) -> Option<ShellRunError> {
-    let literal_arg = astra_sandbox::decode_bash_path_word(arg);
-    let expanded = expand_static_dir_reference(policy, arg, oldpwd);
-    if let Some(kind) = unresolved_static_dir_reference_kind(arg, expanded.is_some()) {
-        return Some(ShellRunError::from(format!(
-            "{}The command references '{}' using {} which cannot be statically validated against the project directory '{}'. Use a literal path within the project or a typed file tool so the access scope can be checked. Access outside the project requires permission.",
-            SANDBOX_DENIED_PREFIX,
-            literal_arg,
-            kind,
-            policy.project_root.display(),
-        )));
-    }
-
-    let resolved = if literal_arg.starts_with('/') {
-        std::path::PathBuf::from(literal_arg.as_ref())
-    } else if let Some(expanded) = expanded {
-        expanded
-    } else {
-        policy.working_dir.join(literal_arg.as_ref())
+    let resolved = match astra_sandbox::resolve_bash_path_word(arg, directory) {
+        Ok(path) => policy.working_dir.join(path.as_ref()),
+        Err(kind) => {
+            return Some(ShellRunError::from(format!(
+                "{}The command references '{}' using {} which cannot be statically validated against the project directory '{}'. Use a literal path within the project or a typed file tool so the access scope can be checked. Access outside the project requires permission.",
+                SANDBOX_DENIED_PREFIX,
+                astra_sandbox::decode_bash_path_word(arg),
+                kind,
+                policy.project_root.display(),
+            )));
+        }
     };
     let path_str = resolved.to_string_lossy();
     if let Err(error) = validate_path(policy, &path_str) {
@@ -1187,7 +1206,7 @@ fn validate_plain_command_path_arg(
             let mut error = ShellRunError::new(format!(
                 "{}The command references '{}' which is outside the project directory '{}'. Ask the user for permission before accessing files outside the project.",
                 SANDBOX_DENIED_PREFIX,
-                literal_arg,
+                astra_sandbox::decode_bash_path_word(arg),
                 policy.project_root.display(),
             ));
             error.approval_scope = astra_sandbox::SandboxApprovalScope::for_target(&resolved);
@@ -1198,15 +1217,6 @@ fn validate_plain_command_path_arg(
         )));
     }
     None
-}
-
-fn brace_expansion_boundary_review_message(policy: &BashPathContext<'_>, arg: &str) -> String {
-    format!(
-        "{}The command references '{}' using shell brace expansion, which may fan out to multiple paths that cannot be statically validated against the project directory '{}'. Ask the user for permission before accessing files outside the project.",
-        SANDBOX_DENIED_PREFIX,
-        astra_sandbox::decode_bash_path_word(arg),
-        policy.project_root.display(),
-    )
 }
 
 fn check_shell_interpreter_path_boundary(
@@ -1300,115 +1310,6 @@ fn check_shell_interpreter_path_boundary(
     }
 
     None
-}
-
-fn expand_static_dir_reference(
-    policy: &BashPathContext<'_>,
-    arg: &str,
-    oldpwd: Option<&std::path::Path>,
-) -> Option<std::path::PathBuf> {
-    expand_home_dir_reference(arg)
-        .or_else(|| expand_project_dir_reference(policy, arg))
-        .or_else(|| expand_oldpwd_dir_reference(arg, oldpwd))
-}
-
-fn expand_home_dir_reference(arg: &str) -> Option<std::path::PathBuf> {
-    let suffix = astra_sandbox::bash_home_suffix(arg)?;
-    let home = dirs::home_dir()?;
-    Some(home.join(astra_sandbox::decode_bash_path_word(suffix).as_ref()))
-}
-
-fn expand_project_dir_reference(
-    policy: &BashPathContext<'_>,
-    arg: &str,
-) -> Option<std::path::PathBuf> {
-    let suffix = astra_sandbox::bash_tilde_suffix(arg, "~+")
-        .or_else(|| astra_sandbox::bash_parameter_suffix(arg, "PWD"))?;
-    Some(
-        policy
-            .working_dir
-            .join(astra_sandbox::decode_bash_path_word(suffix).as_ref()),
-    )
-}
-
-fn expand_oldpwd_dir_reference(
-    arg: &str,
-    oldpwd: Option<&std::path::Path>,
-) -> Option<std::path::PathBuf> {
-    let oldpwd = oldpwd?;
-    let suffix = astra_sandbox::bash_tilde_suffix(arg, "~-")
-        .or_else(|| astra_sandbox::bash_parameter_suffix(arg, "OLDPWD"))?;
-    Some(oldpwd.join(astra_sandbox::decode_bash_path_word(suffix).as_ref()))
-}
-
-fn unresolved_static_dir_reference_kind(arg: &str, expanded: bool) -> Option<&'static str> {
-    if is_named_tilde_user_reference(arg) {
-        return Some("~user home-directory expansion");
-    }
-
-    (is_complex_dir_parameter_reference(arg, "HOME")
-        || is_complex_dir_parameter_reference(arg, "PWD")
-        || is_complex_dir_parameter_reference(arg, "OLDPWD"))
-    .then_some("shell parameter expansion from a directory anchor")
-    .or_else(|| {
-        (!expanded && contains_unresolved_shell_variable(arg)).then_some("shell variable expansion")
-    })
-}
-
-fn is_named_tilde_user_reference(arg: &str) -> bool {
-    let Some(rest) = arg.strip_prefix('~') else {
-        return false;
-    };
-    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('+') || rest.starts_with('-') {
-        return false;
-    }
-
-    let login = rest.split('/').next().unwrap_or_default();
-    !login.is_empty()
-        && login
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
-}
-
-fn is_complex_dir_parameter_reference(arg: &str, name: &str) -> bool {
-    let exact = format!("${{{name}}}");
-    if arg == exact || arg.starts_with(&format!("{exact}/")) {
-        return false;
-    }
-    if let Some(rest) = arg.strip_prefix(&exact) {
-        return !rest.is_empty();
-    }
-
-    let Some(rest) = arg.strip_prefix(&format!("${{{name}")) else {
-        return false;
-    };
-
-    matches!(
-        rest.as_bytes().first().copied(),
-        Some(b':' | b'-' | b'=' | b'?' | b'+' | b'%' | b'#' | b'/' | b'^' | b',')
-    )
-}
-
-fn contains_unresolved_shell_variable(arg: &str) -> bool {
-    let bytes = arg.as_bytes();
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        if bytes[idx] != b'$' {
-            idx += 1;
-            continue;
-        }
-        match bytes.get(idx + 1).copied() {
-            Some(b'{') => return true,
-            Some(next)
-                if next.is_ascii_alphanumeric()
-                    || matches!(next, b'_' | b'*' | b'@' | b'#' | b'?' | b'-' | b'$' | b'!') =>
-            {
-                return true;
-            }
-            _ => idx += 1,
-        }
-    }
-    false
 }
 
 fn process_substitution_commands(command: &str) -> Vec<&str> {
@@ -8081,48 +7982,24 @@ mod tests {
     }
 
     #[test]
-    fn complex_home_parameter_expansion_requires_boundary_review() {
+    fn complex_directory_parameter_expansions_require_boundary_review() {
         use astra_runtime::tool_sandbox::SandboxPolicy;
         let policy = SandboxPolicy::for_project("/home/user/project");
-        let result = check_bash_path_boundary(&policy, "cat ${HOME:-/tmp}/.bashrc");
-        assert!(
-            result
-                .as_deref()
-                .is_some_and(|msg| msg.starts_with(super::SANDBOX_DENIED_PREFIX)
-                    && msg.contains("${HOME:-/tmp}/.bashrc")
-                    && msg.contains("directory anchor")),
-            "complex HOME parameter-expansion forms should require boundary review"
-        );
-    }
-
-    #[test]
-    fn complex_pwd_parameter_expansion_requires_boundary_review() {
-        use astra_runtime::tool_sandbox::SandboxPolicy;
-        let policy = SandboxPolicy::for_project("/home/user/project");
-        let result = check_bash_path_boundary(&policy, "cat ${PWD%/project}/secret.txt");
-        assert!(
-            result
-                .as_deref()
-                .is_some_and(|msg| msg.starts_with(super::SANDBOX_DENIED_PREFIX)
-                    && msg.contains("${PWD%/project}/secret.txt")
-                    && msg.contains("directory anchor")),
-            "complex PWD parameter-expansion forms should require boundary review"
-        );
-    }
-
-    #[test]
-    fn complex_oldpwd_parameter_expansion_requires_boundary_review() {
-        use astra_runtime::tool_sandbox::SandboxPolicy;
-        let policy = SandboxPolicy::for_project("/home/user/project");
-        let result = check_bash_path_boundary(&policy, "cat ${OLDPWD:?missing}/secret.txt");
-        assert!(
-            result
-                .as_deref()
-                .is_some_and(|msg| msg.starts_with(super::SANDBOX_DENIED_PREFIX)
-                    && msg.contains("${OLDPWD:?missing}/secret.txt")
-                    && msg.contains("directory anchor")),
-            "complex OLDPWD parameter-expansion forms should require boundary review"
-        );
+        for expression in [
+            "${HOME:-/tmp}/file.txt",
+            "${PWD%/project}/file.txt",
+            "${OLDPWD:?missing}/file.txt",
+        ] {
+            let result = check_bash_path_boundary(&policy, &format!("cat {expression}"));
+            assert!(
+                result.as_deref().is_some_and(|message| {
+                    message.starts_with(super::SANDBOX_DENIED_PREFIX)
+                        && message.contains(expression)
+                        && message.contains("shell variable expansion")
+                }),
+                "{expression}: {result:?}"
+            );
+        }
     }
 
     #[test]
@@ -8233,21 +8110,6 @@ mod tests {
     }
 
     #[test]
-    fn brace_expansion_with_outside_path_requires_boundary_review() {
-        use astra_runtime::tool_sandbox::SandboxPolicy;
-        let policy = SandboxPolicy::for_project("/home/user/project");
-        let result = check_bash_path_boundary(&policy, "cat {src/main.rs,/etc/passwd}");
-        assert!(
-            result
-                .as_deref()
-                .is_some_and(|msg| msg.starts_with(super::SANDBOX_DENIED_PREFIX)
-                    && msg.contains("{src/main.rs,/etc/passwd}")
-                    && msg.contains("brace expansion")),
-            "brace fan-out should require boundary review when one branch escapes"
-        );
-    }
-
-    #[test]
     fn brace_expansion_inside_project_is_allowed() {
         use astra_runtime::tool_sandbox::SandboxPolicy;
         let policy = SandboxPolicy::for_project("/home/user/project");
@@ -8268,7 +8130,7 @@ mod tests {
         use astra_runtime::tool_sandbox::SandboxPolicy;
 
         let workspace = test_temp_dir();
-        let root = workspace.path();
+        let root = &workspace.path().canonicalize().unwrap();
         let home = root.join("home/child");
         for directory in [&home, &root.join("reports/child"), &root.join("~")] {
             std::fs::create_dir_all(directory).unwrap();
@@ -8276,6 +8138,12 @@ mod tests {
         std::fs::write(root.join("report.txt"), "workspace report\n").unwrap();
         std::fs::write(home.join("report.txt"), "home report\n").unwrap();
         std::fs::write(root.join("~/report.txt"), "literal report\n").unwrap();
+        for (name, contents) in [("old", "old report\n"), ("new", "new report\n")] {
+            std::fs::write(root.join(format!("{{archive}}{name}.txt")), contents).unwrap();
+        }
+        let disabled = root.join(format!("{{.,{}}}/report.txt", root.display()));
+        std::fs::create_dir_all(disabled.parent().unwrap()).unwrap();
+        std::fs::write(disabled, "brace expansion disabled\n").unwrap();
         let _home = HomeGuard::set(&home);
 
         let executor = ToolExecutor::new(root);
@@ -8290,6 +8158,20 @@ mod tests {
                     "workspace report\nworkspace report",
                 ),
                 ("cat {~,'~'}/report.txt", "home report\nliteral report"),
+                ("cat {archive}{old,new}.txt", "old report\nnew report"),
+                (
+                    "cat {.,$PWD}/report.txt",
+                    "workspace report\nworkspace report",
+                ),
+                (
+                    r#"cat {.,"${HOME}"}/report.txt"#,
+                    "workspace report\nhome report",
+                ),
+                (
+                    r#"set +B; cat {.,"${PWD}"}/report.txt"#,
+                    "brace expansion disabled",
+                ),
+                (r#"name=report.txt; cat "$PWD"/"$name""#, "workspace report"),
             ] {
                 let result = executor
                     .execute_with_metadata("bash", &serde_json::json!({"command": command}))
@@ -8298,6 +8180,75 @@ mod tests {
                 assert_eq!(result.output.trim(), expected, "{command}");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn composed_bash_denials_use_only_a_common_directory_scope() {
+        use super::shell_escape;
+        use crate::edge_tools::all_tool_schemas;
+        use crate::test_utils::test_temp_dir;
+        use astra_runtime::tool_sandbox::SandboxPolicy;
+        use serde_json::json;
+
+        let fixture = test_temp_dir();
+        let workspace = fixture.path().join("workspace");
+        let reports = fixture.path().join("reports");
+        let other = fixture.path().join("other");
+        for directory in [&workspace, &reports, &other] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        std::fs::write(reports.join("draft.txt"), "draft\n").unwrap();
+        std::fs::write(reports.join("final.txt"), "final\n").unwrap();
+        std::fs::write(reports.join(".env"), "synthetic fixture\n").unwrap();
+        std::fs::write(other.join("final.txt"), "other\n").unwrap();
+
+        let executor = ToolExecutor::new(&workspace);
+        executor.set_current_visible_tool_schemas(&all_tool_schemas());
+        let mut policy = SandboxPolicy::for_project(&workspace);
+        policy.clear_allowed_paths();
+        *executor.sandbox_policy.write().unwrap() = Some(policy);
+        let path = shell_escape(reports.to_str().unwrap());
+        let same_directory = format!("cat {path}/{{draft,final}}.txt");
+        let mut granted = None;
+        for (command, approvable) in [
+            (same_directory.as_str().to_owned(), true),
+            (
+                format!(
+                    "cat {{{path},{}}}/final.txt",
+                    shell_escape(other.to_str().unwrap())
+                ),
+                false,
+            ),
+            (format!("cat {path}/{{draft.txt,.env}}"), false),
+        ] {
+            let denied = executor
+                .execute_with_metadata("bash", &json!({"command": &command}))
+                .await;
+            assert!(denied.is_error, "{command}: {denied:?}");
+            let facts = denied.tool_result_fields.unwrap();
+            assert_eq!(facts["execution_started"], false, "{command}");
+            assert_eq!(
+                facts["recovery_evidence"]["cause"], "permission_boundary",
+                "{command}"
+            );
+            assert_eq!(
+                denied.sandbox_approval_scope.is_some(),
+                approvable,
+                "{command}"
+            );
+            if approvable {
+                granted = denied.sandbox_approval_scope;
+            }
+        }
+        let scope = granted.unwrap();
+        assert_eq!(scope.path(), reports.canonicalize().unwrap());
+        executor.expand_approved_sandbox_scope(&scope).unwrap();
+        let result = executor
+            .execute_with_metadata("bash", &json!({"command": same_directory}))
+            .await;
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(result.output.trim(), "draft\nfinal");
     }
 
     #[test]
