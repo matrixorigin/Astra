@@ -658,7 +658,7 @@ jobs:
         run: make test-online NEXTEST_ONLINE_PROFILE=strict-online-ci
       - name: Dump dependency logs
         if: failure() && env.RUN_TESTS == 'true'
-        run: make dev-deps-logs-once
+        run: make dev-deps-logs-once 2>&1 | tail -n 200
       - name: Stop dependencies
         if: always() && env.RUN_TESTS == 'true'
         run: make dev-deps-down

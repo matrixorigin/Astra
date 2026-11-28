@@ -7,28 +7,27 @@ pub async fn expire_due_device_leases_once(
     pool: &SharedPool,
     limit: u32,
 ) -> Result<u64, sqlx::Error> {
-    let leases: Vec<(String, String)> = sqlx::query_as(
-        "SELECT user_id, lease_id FROM session_device_leases
+    let due = sqlx::query(
+        "SELECT 1 FROM session_device_leases
+         WHERE status = 'active' AND expires_at <= NOW(6)
+         LIMIT 1",
+    )
+    .fetch_optional(pool.get())
+    .await?;
+    if due.is_none() {
+        return Ok(0);
+    }
+
+    let result = sqlx::query(
+        "UPDATE session_device_leases
+         SET status = 'expired', revoked_at = NOW(6), updated_at = NOW(6)
          WHERE status = 'active' AND expires_at <= NOW(6)
          ORDER BY expires_at ASC
          LIMIT ?",
     )
     .bind(i64::from(limit.clamp(1, SWEEP_BATCH_LIMIT)))
-    .fetch_all(pool.get())
+    .execute(pool.get())
     .await?;
-    if leases.is_empty() {
-        return Ok(0);
-    }
-
-    let mut expire = sqlx::QueryBuilder::<sqlx::MySql>::new(
-        "UPDATE session_device_leases
-         SET status = 'expired', revoked_at = NOW(6), updated_at = NOW(6)
-         WHERE status = 'active' AND expires_at <= NOW(6) AND (user_id, lease_id) IN ",
-    );
-    expire.push_tuples(leases, |mut key, (user_id, lease_id)| {
-        key.push_bind(user_id).push_bind(lease_id);
-    });
-    let result = expire.build().persistent(false).execute(pool.get()).await?;
     Ok(result.rows_affected())
 }
 
