@@ -11,12 +11,16 @@
 //! enforcement still owns full command validation.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
+    ffi::OsString,
     path::{Component, Path, PathBuf},
 };
 
 use astra_sandbox::{
-    InternalPathKind, is_dangerous_file_path, is_sensitive_directory, is_sensitive_path,
+    BashPathScan, BashPathToken, InternalPathKind, bash_home_suffix, bash_path_tokens,
+    decode_bash_path_word, is_dangerous_file_path, is_sensitive_directory, is_sensitive_path,
+    mark_literal_bash_path_word, trim_bash_control_punctuation,
 };
 use astra_services::SessionArtifactStore;
 use serde_json::Value;
@@ -74,11 +78,11 @@ impl SensitivePathMatch {
             return astra_sandbox::has_literal_bash_write_redirect(command, &self.token)
                 .then_some(PathAccess::Write);
         }
-        let paths = astra_sandbox::parse_bash_literal_paths(command)?;
+        let mut paths = astra_sandbox::parse_bash_literal_paths(command)?;
         if self.access == PathAccess::Read && paths.read_redirects.contains(&self.token) {
             return Some(PathAccess::Read);
         }
-        paths.commands.iter().find_map(|argv| {
+        paths.commands.iter_mut().find_map(|argv| {
             let hit = read_only_argv_path_match(argv, context)??;
             (!hit.inferred && hit.token == self.token && hit.sensitivity == self.sensitivity)
                 .then_some(hit.access)
@@ -159,7 +163,10 @@ fn source_artifact_denial(workspace_root: &Path, paths: &[String]) -> Option<Str
     let mut context = PathSensitivityContext::new(Some(workspace_root));
     context.deny_tool_result_reads = true;
     for path in paths {
-        if context.requires_gate(path, PathAccess::Read).is_some() {
+        if context
+            .requires_gate(Path::new(path), path, PathAccess::Read)
+            .is_some()
+        {
             let token =
                 astra_text_utils::credential_redaction::redact_credentials_for_display_bounded(
                     path, 1024,
@@ -236,7 +243,9 @@ fn describe_bash_path_denial(
 }
 
 pub fn classify_path_sensitivity(path: &str) -> PathSensitivity {
-    PathSensitivityContext::new(None).classify(path).0
+    PathSensitivityContext::new(None)
+        .classify(Path::new(path))
+        .0
 }
 
 /// Filesystem facts and classifications are reused only within one decision.
@@ -252,7 +261,7 @@ struct PathSensitivityContext {
     lexical_only: bool,
     sessions_root: Option<PathBuf>,
     deny_tool_result_reads: bool,
-    paths: HashMap<String, (PathSensitivity, Option<InternalPathKind>)>,
+    paths: HashMap<OsString, (PathSensitivity, Option<InternalPathKind>)>,
 }
 
 impl PathSensitivityContext {
@@ -260,8 +269,8 @@ impl PathSensitivityContext {
         Self {
             directory: directory.map(Path::to_path_buf),
             sensitive_directory: directory.is_some_and(|directory| {
-                let directory = directory.to_string_lossy();
-                is_read_sensitive_path(&directory) || is_write_sensitive_path(&directory)
+                is_read_sensitive_path(directory)
+                    || is_dangerous_file_path(&directory.to_string_lossy())
             }),
             system_aliases: directory
                 .into_iter()
@@ -307,11 +316,12 @@ impl PathSensitivityContext {
         }
     }
 
-    fn classify(&mut self, path: &str) -> (PathSensitivity, Option<InternalPathKind>) {
-        if let Some(result) = self.paths.get(path) {
+    fn classify(&mut self, path: &Path) -> (PathSensitivity, Option<InternalPathKind>) {
+        if let Some(result) = self.paths.get(path.as_os_str()) {
             return *result;
         }
-        if path.starts_with(
+        let label = path.to_string_lossy();
+        if label.starts_with(
             astra_services::session_artifact_store::SESSION_TOOL_RESULT_ARTIFACT_URI_PREFIX,
         ) {
             return (
@@ -319,12 +329,11 @@ impl PathSensitivityContext {
                 None,
             );
         }
-        let has_glob = contains_glob_meta(path);
-        let expanded = expand_home_path(path);
-        let relative_to_directory = expanded.is_relative() && self.directory.is_some();
+        let has_glob = contains_glob_meta(&label);
+        let relative_to_directory = path.is_relative() && self.directory.is_some();
         let resolved = match &self.directory {
-            Some(directory) if expanded.is_relative() => directory.join(&expanded),
-            _ => expanded,
+            Some(directory) if path.is_relative() => Cow::Owned(directory.join(path)),
+            _ => Cow::Borrowed(path),
         };
         let candidate = (!self.lexical_only
             && (self.directory.is_some() || self.sessions_root.is_some()))
@@ -346,9 +355,8 @@ impl PathSensitivityContext {
         });
         let mut read_sensitive = is_read_sensitive_path(path)
             || (self.directory.is_some() && self.local_sensitive_path(&lexical, false))
-            || local_candidate.is_some_and(|p| {
-                self.local_sensitive_path(p, false) || is_read_sensitive_path(&p.to_string_lossy())
-            });
+            || local_candidate
+                .is_some_and(|p| self.local_sensitive_path(p, false) || is_read_sensitive_path(p));
         if read_sensitive && !self.lexical_only && self.directory.is_some() && resolved.is_dir() {
             read_sensitive = self.local_sensitive_path(&lexical, true)
                 || local_candidate.is_some_and(|p| self.local_sensitive_path(p, true));
@@ -357,12 +365,12 @@ impl PathSensitivityContext {
             PathSensitivity::InternalArtifactReadOnly(kind)
         } else if read_sensitive {
             PathSensitivity::Sensitive
-        } else if ((is_write_sensitive_path(path)
-            || (self.lexical_only && is_write_sensitive_path(&lexical.to_string_lossy())))
+        } else if ((is_dangerous_file_path(&label)
+            || (self.lexical_only && is_dangerous_file_path(&lexical.to_string_lossy())))
             && !is_agent_skill_content_path(&lexical.to_string_lossy()))
             || local_candidate.is_some_and(|p| {
                 let resolved = p.to_string_lossy();
-                is_write_sensitive_path(&resolved) && !is_agent_skill_content_path(&resolved)
+                is_dangerous_file_path(&resolved) && !is_agent_skill_content_path(&resolved)
             })
         {
             PathSensitivity::WriteSensitive
@@ -370,7 +378,7 @@ impl PathSensitivityContext {
             PathSensitivity::Normal
         };
         let result = (sensitivity, session.filter(|_| has_glob));
-        self.paths.insert(path.to_owned(), result);
+        self.paths.insert(path.as_os_str().to_owned(), result);
         result
     }
 
@@ -390,12 +398,17 @@ impl PathSensitivityContext {
             })
     }
 
-    fn requires_gate(&mut self, path: &str, access: PathAccess) -> Option<SensitivePathMatch> {
+    fn requires_gate(
+        &mut self,
+        path: &Path,
+        token: &str,
+        access: PathAccess,
+    ) -> Option<SensitivePathMatch> {
         let (mut sensitivity, listing) = self.classify(path);
         if matches!(access, PathAccess::List)
             && (self.lexical_only || self.directory.is_none())
             && sensitivity == PathSensitivity::Sensitive
-            && !is_sensitive_directory(&expand_home_path(path))
+            && !is_sensitive_directory(path)
         {
             // The Server cannot tell whether a filename-like label is an
             // ordinary directory; its execution host will resolve the path.
@@ -410,11 +423,12 @@ impl PathSensitivityContext {
         {
             sensitivity = PathSensitivity::InternalArtifactReadOnly(kind);
         }
+        let has_glob = contains_glob_meta(&path.to_string_lossy());
         let gated = match (sensitivity, access) {
             (PathSensitivity::Normal, _) => false,
             (PathSensitivity::Sensitive, _) => true,
             (PathSensitivity::WriteSensitive, PathAccess::Write) => !self.ignore_write_sensitive,
-            (PathSensitivity::WriteSensitive, PathAccess::Read) if contains_glob_meta(path) => true,
+            (PathSensitivity::WriteSensitive, PathAccess::Read) if has_glob => true,
             (PathSensitivity::WriteSensitive, PathAccess::Read | PathAccess::List) => false,
             (PathSensitivity::InternalArtifactReadOnly(_), PathAccess::Write) => true,
             (
@@ -423,21 +437,34 @@ impl PathSensitivityContext {
             ) => self.deny_tool_result_reads && kind == InternalPathKind::SessionToolResult,
         };
         gated.then(|| SensitivePathMatch {
-            token: path.to_string(),
+            token: token.to_owned(),
             sensitivity,
             access,
-            inferred: matches!(access, PathAccess::Read) && contains_glob_meta(path),
+            inferred: matches!(access, PathAccess::Read) && has_glob,
         })
+    }
+
+    /// Resolve a Bash operand before classifying it. Diagnostics and
+    /// approval checks still refer to the original operand spelling.
+    fn requires_shell_gate(
+        &mut self,
+        word: &str,
+        access: PathAccess,
+    ) -> Option<SensitivePathMatch> {
+        let literal = decode_bash_path_word(word);
+        self.requires_gate(&resolve_shell_operand(word, &literal), &literal, access)
     }
 
     fn approved_workspace_write(&self, path: &str) -> bool {
         let Some(root) = self.approved_workspace.as_deref() else {
             return false;
         };
-        if path.contains(['$', '`']) || contains_glob_meta(path) || path.starts_with('~') {
+        let literal = decode_bash_path_word(path);
+        if literal.contains(['$', '`']) || contains_glob_meta(&literal) || literal.starts_with('~')
+        {
             return false;
         }
-        let path = Path::new(path);
+        let path = Path::new(literal.as_ref());
         let target = if path.is_absolute() {
             path.to_path_buf()
         } else if self.approved_relative_writes {
@@ -454,25 +481,13 @@ impl PathSensitivityContext {
     }
 }
 
-fn is_read_sensitive_path(path: &str) -> bool {
-    let expanded = expand_home_path(path);
-    is_sensitive_path(&expanded)
-        || matches_sensitive_path(path)
-        || matches_sensitive_path(&expanded.to_string_lossy())
-}
-
-fn is_write_sensitive_path(path: &str) -> bool {
-    let expanded = expand_home_path(path);
-    is_dangerous_file_path(path) || is_dangerous_file_path(&expanded.to_string_lossy())
+fn is_read_sensitive_path(path: &Path) -> bool {
+    is_sensitive_path(path) || matches_sensitive_path(&path.to_string_lossy())
 }
 
 fn is_agent_skill_content_path(path: &str) -> bool {
-    if !path.contains(".astra") && !path.contains(".claude") {
-        return false;
-    }
-    let expanded = expand_home_path(path);
-    is_agent_skill_content_path_components(Path::new(path))
-        || is_agent_skill_content_path_components(&expanded)
+    (path.contains(".astra") || path.contains(".claude"))
+        && is_agent_skill_content_path_components(Path::new(path))
 }
 
 fn is_agent_skill_content_path_components(path: &Path) -> bool {
@@ -606,24 +621,15 @@ fn contains_glob_meta(path: &str) -> bool {
         .any(|ch| matches!(ch, '*' | '?' | '[' | ']' | '{' | '}'))
 }
 
-fn expand_home_path(path: &str) -> PathBuf {
-    let Some(home) = dirs::home_dir() else {
-        return PathBuf::from(path);
-    };
+fn home_join(suffix: &str) -> Option<PathBuf> {
+    Some(dirs::home_dir()?.join(suffix))
+}
 
-    if path == "~" {
-        return home;
+fn resolve_shell_operand<'a>(word: &str, literal: &'a str) -> Cow<'a, Path> {
+    match bash_home_suffix(word).and_then(|suffix| home_join(&decode_bash_path_word(suffix))) {
+        Some(path) => Cow::Owned(path),
+        None => Cow::Borrowed(Path::new(literal)),
     }
-    if let Some(rest) = path.strip_prefix("~/") {
-        return home.join(rest);
-    }
-    if let Some(rest) = path.strip_prefix("$HOME/") {
-        return home.join(rest);
-    }
-    if let Some(rest) = path.strip_prefix("${HOME}/") {
-        return home.join(rest);
-    }
-    PathBuf::from(path)
 }
 
 fn canonicalize_existing_or_nearest(path: &Path) -> Option<PathBuf> {
@@ -654,8 +660,9 @@ fn canonicalize_existing_or_nearest(path: &Path) -> Option<PathBuf> {
     }
 }
 
-pub fn path_requires_sensitive_gate(path: &str, access: PathAccess) -> Option<SensitivePathMatch> {
-    PathSensitivityContext::new(None).requires_gate(path, access)
+#[cfg(test)]
+fn path_requires_sensitive_gate(path: &str, access: PathAccess) -> Option<SensitivePathMatch> {
+    PathSensitivityContext::new(None).requires_gate(Path::new(path), path, access)
 }
 
 /// Inspect tool arguments for a path-like field or shell path operand and decide
@@ -664,17 +671,32 @@ pub fn sensitive_path_match_for_tool_args(
     tool_name: &str,
     args: &Value,
 ) -> Option<SensitivePathMatch> {
-    let is_direct_read = is_read_only_tool_with_args(tool_name, Some(args));
+    sensitive_path_match_for_tool_args_with_resolver(tool_name, args, |_| None)
+}
 
+/// Resolve shorthand only when the execution boundary defines it. Ordinary
+/// typed arguments are filenames, while Bash uses its own source syntax.
+pub type ToolPathResolver = fn(tool_name: &str, path: &str) -> Option<PathBuf>;
+
+pub(crate) fn sensitive_path_match_for_tool_args_with_resolver(
+    tool_name: &str,
+    args: &Value,
+    resolve_path: impl FnOnce(&str) -> Option<PathBuf>,
+) -> Option<SensitivePathMatch> {
     if let Some(path) = path_hint_from_args(args)
         && !path.is_empty()
     {
-        let access = if is_direct_read {
+        let access = if is_read_only_tool_with_args(tool_name, Some(args)) {
             direct_read_access(tool_name)
         } else {
             PathAccess::Write
         };
-        return path_requires_sensitive_gate(&path, access);
+        let resolved = resolve_path(&path);
+        return PathSensitivityContext::new(None).requires_gate(
+            resolved.as_deref().unwrap_or_else(|| Path::new(&path)),
+            &path,
+            access,
+        );
     }
 
     if crate::tool::categories::registry().is_shell(tool_name)
@@ -752,9 +774,9 @@ fn read_only_shell_path_match(
     command: &str,
     context: &mut PathSensitivityContext,
 ) -> Option<Option<SensitivePathMatch>> {
-    let commands = astra_sandbox::parse_bash_commands_for_path_analysis(command)?;
+    let mut commands = astra_sandbox::parse_bash_commands_for_path_analysis(command)?;
     let mut can_downgrade = true;
-    for argv in &commands {
+    for argv in &mut commands {
         match read_only_argv_path_match(argv, context) {
             Some(Some(hit)) => return Some(Some(hit)),
             Some(None) => {}
@@ -765,13 +787,18 @@ fn read_only_shell_path_match(
 }
 
 fn read_only_argv_path_match(
-    argv: &[String],
+    argv: &mut [String],
     context: &mut PathSensitivityContext,
 ) -> Option<Option<SensitivePathMatch>> {
     if crate::cloud::approval_policy::bash_argv_approval_reason(argv).is_some() {
         return None;
     }
     let command_index = first_command_token_index(argv)?;
+    // The AST decoder produced literal argv. Keep a literal home-looking
+    // prefix distinct from an expansion in the lexical scan.
+    for word in argv.iter_mut().skip(command_index + 1) {
+        mark_literal_bash_path_word(word);
+    }
     let hit = known_shell_operand_match(argv, command_index, true, context)?;
     // The lexical command index can skip wrappers without resolving their
     // option values or working directory.
@@ -809,20 +836,20 @@ fn git_path_match(
         }
 
         if !arg.starts_with(':')
-            && let Some(hit) = context.requires_gate(arg, PathAccess::Read)
+            && let Some(hit) = context.requires_shell_gate(arg, PathAccess::Read)
         {
             return Some(Some(hit.with_inferred_access(!pathspec_only)));
         }
 
         if let Some(path) = git_literal_pathspec(arg) {
-            if let Some(hit) = context.requires_gate(path, PathAccess::Read) {
+            if let Some(hit) = context.requires_shell_gate(path, PathAccess::Read) {
                 return Some(Some(hit));
             }
             // A pathspec can select descendants in a historical tree.
             // Preserve the protected-state rule even for literal pathspecs.
             if !metadata_only {
                 protected_pathspec = protected_pathspec.or_else(|| {
-                    let mut hit = context.requires_gate(path, PathAccess::Write)?;
+                    let mut hit = context.requires_shell_gate(path, PathAccess::Write)?;
                     hit.access = PathAccess::Read;
                     Some(hit.with_inferred_access(true))
                 });
@@ -831,7 +858,7 @@ fn git_path_match(
         if !pathspec_only
             && !arg.starts_with(':')
             && let Some((_, path)) = arg.split_once(':')
-            && let Some(hit) = context.requires_gate(path, PathAccess::Read)
+            && let Some(hit) = context.requires_shell_gate(path, PathAccess::Read)
         {
             return Some(Some(hit));
         }
@@ -843,7 +870,7 @@ fn git_path_match(
                 [b'0'..=b'3', b':', ..] => &path[2..],
                 _ => path,
             };
-            if let Some(hit) = context.requires_gate(path, PathAccess::Read) {
+            if let Some(hit) = context.requires_shell_gate(path, PathAccess::Read) {
                 return Some(Some(hit));
             }
         }
@@ -1055,7 +1082,7 @@ fn sensitive_path_match_for_shell_segment(
     inferred_access: PathAccess,
     context: &mut PathSensitivityContext,
 ) -> Option<SensitivePathMatch> {
-    let (tokens, redirects) = shell_tokenize_like_bash(segment);
+    let (tokens, redirects) = shell_path_operands(segment);
     if let Some(hit) = redirection_sensitive_path_match(segment, &redirects, context) {
         return Some(hit.with_inferred_access(true));
     }
@@ -1065,7 +1092,7 @@ fn sensitive_path_match_for_shell_segment(
         && literal_data_command(&tokens)
         && astra_sandbox::parse_bash_literal_paths(segment).is_some_and(|paths| {
             paths.commands.len() == 1
-                && paths.commands[0] == tokens
+                && literal_argv_matches(&paths.commands[0], &tokens)
                 && paths.read_redirects.is_empty()
                 && paths.write_redirects.is_empty()
         })
@@ -1075,8 +1102,9 @@ fn sensitive_path_match_for_shell_segment(
     if let Some(hit) = known_shell_operand_match(&tokens, command_index, false, context) {
         return hit.map(|hit| {
             let literal_argv = command_index == 0
-                && astra_sandbox::parse_bash_literal_paths(segment)
-                    .is_some_and(|paths| paths.commands.len() == 1 && paths.commands[0] == tokens);
+                && astra_sandbox::parse_bash_literal_paths(segment).is_some_and(|paths| {
+                    paths.commands.len() == 1 && literal_argv_matches(&paths.commands[0], &tokens)
+                });
             hit.with_inferred_access(!literal_argv)
         });
     }
@@ -1187,7 +1215,7 @@ fn known_shell_operand_match(
             );
         }
         "sort" | "tree" | "date" | "uniq" | "cut" | "paste" | "nl" | "column" | "fmt" | "fold"
-        | "expand" | "wc" | "file" => {
+        | "expand" | "wc" | "file" | "du" => {
             let paths =
                 crate::cloud::approval_policy::shell_command_paths(command, &tokens[args_start..])?;
             let positional_access = if command == "tree" && !paths.positionals_are_reads {
@@ -1218,7 +1246,7 @@ fn known_shell_operand_match(
             }
             return Some(None);
         }
-        "cat" | "head" | "tail" | "less" | "more" | "stat" | "du" | "basename" | "dirname"
+        "cat" | "head" | "tail" | "less" | "more" | "stat" | "basename" | "dirname"
         | "realpath" | "readlink" | "test" => {
             return generic_read_operand_match(
                 &tokens[args_start..],
@@ -1281,8 +1309,12 @@ fn redirection_sensitive_path_match(
         let access = *access;
         let token = token.as_str();
         let proven_write = access == PathAccess::Write
-            && shell_path_operand(token)
-                .is_some_and(|path| astra_sandbox::has_literal_bash_write_redirect(segment, &path));
+            && shell_path_operand(token).is_some_and(|path| {
+                astra_sandbox::has_literal_bash_write_redirect(
+                    segment,
+                    &decode_bash_path_word(path),
+                )
+            });
         if context.known_shell_effects_only && access == PathAccess::Write && !proven_write {
             continue;
         }
@@ -1891,11 +1923,13 @@ fn is_find_file_starting_point(root: &str, context: &PathSensitivityContext) -> 
     {
         return false;
     }
-    let path = expand_home_path(root);
+    let literal = decode_bash_path_word(root);
+    let operand = resolve_shell_operand(root, &literal);
+    let path = operand.as_ref();
     let resolved = if path.is_absolute() {
-        path
+        Cow::Borrowed(path)
     } else {
-        directory.join(path)
+        Cow::Owned(directory.join(path))
     };
     resolved.is_file()
 }
@@ -1915,28 +1949,23 @@ fn shell_operand_sensitive_path_match(
     context: &mut PathSensitivityContext,
 ) -> Option<SensitivePathMatch> {
     let path = shell_path_operand(token)?;
-    let hit = context.requires_gate(&path, access)?;
+    let hit = context.requires_shell_gate(path, access)?;
     if access == PathAccess::Write
         && hit.sensitivity == PathSensitivity::WriteSensitive
-        && context.approved_workspace_write(&path)
+        && context.approved_workspace_write(path)
     {
         return None;
     }
     Some(hit.with_inferred_access(token.contains(['$', '`']) || contains_glob_meta(token)))
 }
 
-fn shell_path_operand(token: &str) -> Option<String> {
-    let trimmed = token
-        .trim_matches(|ch| matches!(ch, '"' | '\''))
-        .trim_matches(|ch| matches!(ch, '(' | ')' | ',' | ';'));
-    if trimmed.is_empty()
-        || trimmed == "-"
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
+fn shell_path_operand(token: &str) -> Option<&str> {
+    let path = trim_bash_control_punctuation(token);
+    (!path.is_empty()
+        && path != "-"
+        && !path.starts_with("http://")
+        && !path.starts_with("https://"))
+    .then_some(path)
 }
 
 fn shell_basename(token: &str) -> &str {
@@ -1958,98 +1987,30 @@ fn looks_like_shell_assignment(token: &str) -> bool {
             .is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic())
 }
 
-/// Split word arguments from unquoted redirection operators and their targets.
-fn shell_tokenize_like_bash(input: &str) -> (Vec<String>, Vec<(String, PathAccess)>) {
-    enum Token {
-        Word(String),
-        Redirect(String),
-    }
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut started = false;
-    let mut plain_number = true;
-    let mut chars = input.chars().peekable();
-    let mut in_double_quote = false;
-    let mut in_single_quote = false;
+fn literal_argv_matches(argv: &[String], tokens: &[String]) -> bool {
+    argv.len() == tokens.len()
+        && argv
+            .iter()
+            .zip(tokens)
+            .all(|(arg, token)| arg == decode_bash_path_word(token).as_ref())
+}
 
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' if !in_single_quote => {
-                in_double_quote = !in_double_quote;
-                started = true;
-                plain_number = false;
-            }
-            '\'' if !in_double_quote => {
-                in_single_quote = !in_single_quote;
-                started = true;
-                plain_number = false;
-            }
-            '\\' if !in_single_quote => {
-                if let Some(next) = chars.next()
-                    && !matches!(next, '\n' | '\r')
-                {
-                    current.push(next);
-                    started = true;
-                    plain_number = false;
-                }
-            }
-            '>' | '<' if !in_double_quote && !in_single_quote => {
-                let mut op = String::new();
-                if started && plain_number && !current.is_empty() {
-                    op.push_str(&current);
-                    current.clear();
-                } else if started {
-                    tokens.push(Token::Word(std::mem::take(&mut current)));
-                }
-                started = false;
-                plain_number = true;
-                op.push(ch);
-                if chars.peek().is_some_and(|next| *next == ch) {
-                    op.push(chars.next().unwrap());
-                }
-                let operator = op.trim_start_matches(|ch: char| ch.is_ascii_digit());
-                if (operator == "<<" && chars.peek() == Some(&'<'))
-                    || (operator == "<" && chars.peek() == Some(&'>'))
-                    || (operator == ">" && chars.peek() == Some(&'|'))
-                {
-                    op.push(chars.next().unwrap());
-                }
-                if chars.peek().is_some_and(|next| *next == '&') {
-                    op.push(chars.next().unwrap());
-                }
-                tokens.push(Token::Redirect(op));
-            }
-            c if c.is_whitespace() && !in_double_quote && !in_single_quote => {
-                if started {
-                    tokens.push(Token::Word(std::mem::take(&mut current)));
-                }
-                started = false;
-                plain_number = true;
-            }
-            _ => {
-                current.push(ch);
-                started = true;
-                plain_number &= ch.is_ascii_digit() && !in_single_quote && !in_double_quote;
-            }
-        }
-    }
-
-    if started {
-        tokens.push(Token::Word(current));
-    }
-
+/// Separate command argv from file redirections for operand classification.
+fn shell_path_operands(input: &str) -> (Vec<String>, Vec<(String, PathAccess)>) {
     let mut words = Vec::new();
     let mut redirects = Vec::new();
-    let mut tokens = tokens.into_iter().peekable();
+    let mut tokens = bash_path_tokens(input, BashPathScan::CommandOperands)
+        .into_iter()
+        .peekable();
     while let Some(token) = tokens.next() {
         match token {
-            Token::Word(word) => words.push(word),
-            Token::Redirect(op) => {
-                if matches!(tokens.peek(), Some(Token::Word(_)))
-                    && let Some(Token::Word(target)) = tokens.next()
+            BashPathToken::Word(word) => words.push(word.into_value()),
+            BashPathToken::Redirect(op) => {
+                if matches!(tokens.peek(), Some(BashPathToken::Word(_)))
+                    && let Some(BashPathToken::Word(target)) = tokens.next()
                     && let Some(access) = redirection_access(&op, &target)
                 {
-                    redirects.push((target, access));
+                    redirects.push((target.into_value(), access));
                 }
             }
         }
@@ -2065,29 +2026,96 @@ pub fn sensitive_path_token_for_tool_args(tool_name: &str, args: &Value) -> Opti
 mod tests {
     use super::*;
 
-    struct EnvGuard {
-        key: &'static str,
-        previous: Option<String>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: &std::path::Path) -> Self {
-            let previous = std::env::var(key).ok();
-            unsafe { std::env::set_var(key, value) };
-            Self { key, previous }
+    #[test]
+    fn shell_operand_syntax_does_not_waive_path_protection() {
+        assert!(bash_protected_path_denial("du -sh --exclude .env workspace").is_none());
+        for command in [
+            "stat .env",
+            "./stat .env",
+            "du -sh .docker",
+            "du -s -X .env workspace",
+            "du -s --exclude-from=.env workspace",
+            "du --time .docker",
+        ] {
+            let hit = sensitive_path_match_for_shell_command(command).expect(command);
+            assert_eq!(hit.access, PathAccess::Read, "{command}");
         }
     }
 
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            unsafe {
-                if let Some(previous) = &self.previous {
-                    std::env::set_var(self.key, previous);
-                } else {
-                    std::env::remove_var(self.key);
-                }
+    #[cfg(unix)]
+    #[test]
+    fn declared_sources_and_structured_names_are_literal() {
+        const WORKSPACE: &str = "ASTRA_TEST_LITERAL_PATH_WORKSPACE";
+        let Some(workspace) = std::env::var_os(WORKSPACE).map(PathBuf::from) else {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join(".docker");
+            std::fs::create_dir(&home).unwrap();
+            // The synthetic HOME must be private to this test process.
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "permission::path_sensitivity::tests::declared_sources_and_structured_names_are_literal",
+                ])
+                .env("HOME", home)
+                .env(WORKSPACE, temp.path().join("workspace"))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && stdout.contains("1 passed"),
+                "{child:?}"
+            );
+            return;
+        };
+        let sources = ["$HOME/note.txt", "${HOME}/note.txt", "~/note.txt"].map(String::from);
+        for path in &sources {
+            let fixture = workspace.join(path);
+            std::fs::create_dir_all(fixture.parent().unwrap()).unwrap();
+            std::fs::write(fixture, "ordinary fixture").unwrap();
+        }
+        assert!(
+            bash_path_preflight(astra_tools::shell_ops::BashPreflightRequest::Command {
+                command: "true",
+                directory: &workspace,
+                workspace_root: &workspace,
+                source_artifacts: Some(&sources),
+                workspace_write_admitted: false,
+            })
+            .is_none()
+        );
+
+        use crate::permission::{
+            engine::{HardDecision, evaluate_permission},
+            types::{PermissionMode, PermissionSyncContext},
+        };
+        let context = PermissionSyncContext::root(PermissionMode::Auto);
+        for path in &sources {
+            for spelling in [path.clone(), format!("./{path}")] {
+                let args = serde_json::json!({"path": spelling});
+                let decision = evaluate_permission("read_file", &args, &context);
+                assert!(
+                    matches!(decision.decision, HardDecision::Allow),
+                    "{decision:?}"
+                );
+                let result = astra_tools::fs_ops::read_file(&workspace, &args);
+                assert!(
+                    !result.is_error && result.output.contains("ordinary fixture"),
+                    "{result:?}"
+                );
             }
         }
+
+        let context = context.with_path_resolver(|_, path| home_join(path.strip_prefix("~/")?));
+        let local = evaluate_permission(
+            "read_file",
+            &serde_json::json!({"path": "~/note.txt"}),
+            &context,
+        );
+        assert!(
+            matches!(local.decision, HardDecision::NeedExternal { .. }),
+            "{local:?}"
+        );
+        assert!(bash_protected_path_denial_in_directory(r#"stat "$HOME""#, &workspace).is_some());
     }
 
     fn create_current_session_artifact() -> (
@@ -3202,10 +3230,8 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(path_sensitivity_home)]
     fn agent_skill_content_is_editable_hidden_app_content() {
         let temp = tempfile::tempdir().unwrap();
-        let _guard = EnvGuard::set("HOME", temp.path());
         let absolute_astra = temp
             .path()
             .join(".astra/skills/code-review/SKILL.md")
@@ -3239,11 +3265,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(path_sensitivity_home)]
     fn agent_skill_credentials_and_control_files_remain_sensitive() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = EnvGuard::set("HOME", temp.path());
-
         for path in [
             "~/.astra/skills/code-review/.env",
             "~/.claude/skills/code-review/credentials.json",

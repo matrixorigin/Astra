@@ -713,6 +713,18 @@ Credential file markers use filename boundaries rather than arbitrary
 substrings in unrelated directory names. Explicit credential directories and
 environment-file variants remain protected. System paths are matched against
 the actual system boundary, not a similarly named tree inside a workspace.
+The shell selects the executable at runtime. A utility name alone grants no
+exception to protected-path checks. Workspace and shared path checks use the
+same shell word lexer. For a single comma list, the workspace check visits
+the projected paths and the form used when brace expansion is disabled. Each
+form checks known directory anchors as filesystem paths. Bash owns runtime
+word splitting and pathname expansion. When all denials select the same
+canonical directory, the executor binds one verified approval scope.
+Operand resolution preserves literal filename characters and passes the
+resulting path to the shared sensitive-path check.
+Typed paths are literal for shared file handlers. Where a CLI handler uses
+native filesystem shorthand, the same dispatch selection supplies that
+interpretation to permission admission on the execution host.
 The native provider projects the sandbox's path rules into its filesystem
 masks without consulting the Server filesystem. A provider's path-only mask
 may also hide a directory whose name matches a sensitive filename pattern.
@@ -721,7 +733,7 @@ The executor retains its workspace and command-risk checks. Protected-path
 preflight examines known operand roles instead of treating path-like text in
 arbitrary command arguments as a file access. GNU date can be selected through
 `PATH` on any host, so its file options are checked even where BSD date uses
-the same short options for data. GNU `find -files0-from`, `wc`, `file`, and
+the same short options for data. GNU `find -files0-from`, `du`, `wc`, `file`, and
 `sort`, explicit `git config --file` operands, and `find` file-output and
 literal execute actions are checked according to their read or write role,
 including when the command itself is not read-only.
@@ -733,8 +745,8 @@ best-effort check, not a filesystem sandbox: dynamic expansions, arbitrary
 executable behavior, paths supplied through indirect lists, hard links and Git
 object contents are not resolved, so those commands remain available.
 Ordinary date formats and timestamps remain available. Declared source artifacts are
-validated and checked as workspace-relative reads before capture, independent
-of the command text. Advisory source inference checks candidate operands and
+validated and checked as literal workspace-relative reads before capture,
+independent of the command text. Advisory source inference checks candidate operands and
 adjacent sidecars before opening them; if any is protected, it omits the whole
 advisory capture. An omitted capture does not prevent the command from running.
 Pathname checks do not eliminate concurrent filesystem changes.
