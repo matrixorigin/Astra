@@ -88,6 +88,45 @@ async fn quoted_shell_paths_resolve_the_same_way_with_and_without_the_workspace_
 
 #[cfg(unix)]
 #[tokio::test]
+async fn known_directory_anchors_with_literal_characters_use_the_workspace_policy() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    let executor = executor(root);
+    let mut policy = SandboxPolicy::for_project(root);
+    policy.clear_allowed_paths();
+    *executor.sandbox_policy.write().unwrap() = Some(policy);
+
+    for (name, command) in [
+        ("review[archive", "IFS=; cat $PWD/report.txt"),
+        ("review[archive]", "IFS=; set -f; cat $PWD/report.txt"),
+        ("monthly reports", "IFS=; cat $PWD/report.txt"),
+    ] {
+        let workdir = root.join(name);
+        std::fs::create_dir(&workdir).unwrap();
+        std::fs::write(workdir.join("report.txt"), name).unwrap();
+        let result = executor
+            .execute_with_metadata("bash", &json!({"command": command, "workdir": &workdir}))
+            .await;
+        assert!(!result.is_error, "{name}: {result:?}");
+        assert_eq!(result.output.trim(), name);
+    }
+
+    let unresolved = executor
+        .execute_with_metadata(
+            "bash",
+            &json!({"command": r#"cat "$FIXTURE_DIRECTORY"/report.txt"#}),
+        )
+        .await;
+    assert!(unresolved.is_error, "{unresolved:?}");
+    let facts = unresolved
+        .tool_result_fields
+        .expect("pre-start denial facts");
+    assert_eq!(facts["execution_started"], false);
+    assert_eq!(facts["recovery_evidence"]["cause"], "permission_boundary");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn find_expression_operands_use_the_shell_path_boundary() {
     let workspace = tempfile::tempdir().unwrap();
     let secret = workspace.path().join(".env");

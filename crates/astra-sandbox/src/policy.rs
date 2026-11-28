@@ -70,21 +70,6 @@ impl SandboxApprovalScope {
         Ok(scope)
     }
 
-    /// A concrete leaf may authorize its existing parent. Missing directory
-    /// chains never widen to the nearest existing ancestor.
-    pub fn for_target(path: &Path) -> Option<Self> {
-        let path = canonicalize_parent_and_append(path).ok()?;
-        if is_never_readable_path(&path) {
-            return None;
-        }
-        let dir = if path.is_dir() {
-            path.as_path()
-        } else {
-            path.parent()?
-        };
-        Self::for_directory(dir).ok()
-    }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -1026,10 +1011,18 @@ mod tests {
 
     #[test]
     fn approval_scope_never_selects_an_ancestor_of_a_missing_parent() {
-        let tmp = tempfile::tempdir().unwrap();
-        assert!(
-            super::SandboxApprovalScope::for_target(&tmp.path().join("missing/leaf")).is_none()
-        );
-        assert!(super::SandboxApprovalScope::for_target(&tmp.path().join("new-leaf")).is_some());
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let mut policy = SandboxPolicy::for_project(workspace.path());
+        policy.clear_allowed_paths();
+        for (name, can_bind) in [("missing/leaf", false), ("new-leaf", true)] {
+            let path = outside.path().join(name);
+            let denial = crate::validate_path(&policy, path.to_str().unwrap()).unwrap_err();
+            let directory = denial.approval_directory().unwrap();
+            assert_eq!(
+                SandboxApprovalScope::for_directory(directory).is_ok(),
+                can_bind
+            );
+        }
     }
 }

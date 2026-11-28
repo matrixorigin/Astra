@@ -294,16 +294,11 @@ fn unquoted_tilde_prefix(mut tail: BashChars<'_>) -> bool {
 /// A terminator keeps e.g. `$HO"ME"` distinct from `$HOME`.
 fn push_parameter_or_dollar(word: &mut String, chars: &mut BashChars<'_>, quote: Option<char>) {
     skip_line_continuations(chars);
-    let terminator = if quote.is_some() {
-        QUOTED_PARAMETER
-    } else {
-        UNQUOTED_PARAMETER
-    };
     match chars.peek().map(|&(_, ch)| ch) {
         Some(next) if next.is_ascii_alphabetic() || next == '_' => {
             word.push('$');
             push_parameter_name(word, chars);
-            word.push_str(terminator);
+            word.push_str(PARAMETER_END);
         }
         Some(next)
             if next.is_ascii_digit() || matches!(next, '$' | '?' | '#' | '-' | '!' | '*' | '@') =>
@@ -321,7 +316,7 @@ fn push_parameter_or_dollar(word: &mut String, chars: &mut BashChars<'_>, quote:
                 && fragment.next_if(|&(_, ch)| ch == '}').is_some()
             {
                 word.push('}');
-                word.push_str(terminator);
+                word.push_str(PARAMETER_END);
                 *chars = fragment;
             } else {
                 word.truncate(start);
@@ -363,8 +358,7 @@ fn push_parameter_name(word: &mut String, chars: &mut BashChars<'_>) -> bool {
 // NUL cannot occur in an executable shell word. The two-byte annotations
 // leave ordinary words unchanged and do not reserve any valid filename bytes.
 const LITERAL: char = '\0';
-const QUOTED_PARAMETER: &str = "\0q";
-const UNQUOTED_PARAMETER: &str = "\0p";
+const PARAMETER_END: &str = "\0v";
 
 /// Ignore shell control punctuation the lexer found at an operand's edges.
 /// Quoted or escaped punctuation is part of the filename.
@@ -419,12 +413,12 @@ pub fn bash_home_suffix(word: &str) -> Option<&str> {
     word.strip_prefix('~')
         .and_then(directory_suffix)
         .or_else(|| {
-            let (name, suffix, _) = parameter_parts(word)?;
+            let (name, suffix) = parameter_parts(word)?;
             (name == "HOME").then(|| directory_suffix(suffix)).flatten()
         })
 }
 
-fn parameter_parts(word: &str) -> Option<(&str, &str, bool)> {
+fn parameter_parts(word: &str) -> Option<(&str, &str)> {
     let reference = word.strip_prefix('$')?;
     let variable = reference.strip_prefix('{').unwrap_or(reference);
     let end = variable
@@ -434,11 +428,7 @@ fn parameter_parts(word: &str) -> Option<(&str, &str, bool)> {
     if reference.starts_with('{') {
         suffix = suffix.strip_prefix('}')?;
     }
-    if let Some(suffix) = suffix.strip_prefix(QUOTED_PARAMETER) {
-        Some((name, suffix, true))
-    } else {
-        Some((name, suffix.strip_prefix(UNQUOTED_PARAMETER)?, false))
-    }
+    Some((name, suffix.strip_prefix(PARAMETER_END)?))
 }
 
 fn directory_suffix(suffix: &str) -> Option<&str> {
@@ -450,6 +440,7 @@ fn directory_suffix(suffix: &str) -> Option<&str> {
 
 /// Expand statically known directory anchors in an already lexed path. The
 /// workspace executor supplies directory values from its launch context.
+/// Bash applies runtime word splitting and pathname expansion at execution.
 pub fn resolve_bash_path_word<'a, 'dir>(
     word: &'a str,
     mut directory: impl FnMut(&str) -> Option<&'dir Path>,
@@ -486,16 +477,12 @@ pub fn resolve_bash_path_word<'a, 'dir>(
     while let Some(index) = rest.find('$') {
         let (prefix, reference) = rest.split_at(index);
         output.push_str(&decode_bash_path_word(prefix));
-        if let Some((name, suffix, quoted)) = parameter_parts(reference)
+        if let Some((name, suffix)) = parameter_parts(reference)
             && let Some(value) = directory(name)
         {
-            let value = value.to_string_lossy();
-            if !quoted && value.contains([' ', '\t', '\n', '*', '?', '[']) {
-                return Err("shell variable expansion that may produce multiple paths");
-            }
             anchored |=
                 rest.len() == word.len() && prefix.is_empty() && directory_suffix(suffix).is_some();
-            output.push_str(&value);
+            output.push_str(&value.to_string_lossy());
             rest = suffix;
             continue;
         }
@@ -531,7 +518,7 @@ pub fn decode_bash_path_word(word: &str) -> Cow<'_, str> {
     let mut decoded = String::with_capacity(word.len());
     let mut chars = word.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == LITERAL && chars.next_if(|next| matches!(next, 'q' | 'p')).is_some() {
+        if ch == LITERAL && chars.next_if_eq(&'v').is_some() {
             continue;
         }
         if ch == LITERAL

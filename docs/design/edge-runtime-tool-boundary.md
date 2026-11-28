@@ -717,9 +717,9 @@ The shell selects the executable at runtime. A utility name alone grants no
 exception to protected-path checks. Workspace and shared path checks use the
 same shell word lexer. For a single comma list, the workspace check visits
 the projected paths and the form used when brace expansion is disabled. Each
-form uses the same directory-anchor resolution and path validation. The
-existing approval scope applies when all denials select the same verified
-directory.
+form checks known directory anchors as filesystem paths. Bash owns runtime
+word splitting and pathname expansion. When all denials select the same
+canonical directory, the executor binds one verified approval scope.
 Operand resolution preserves literal filename characters and passes the
 resulting path to the shared sensitive-path check.
 Typed paths are literal for shared file handlers. Where a CLI handler uses

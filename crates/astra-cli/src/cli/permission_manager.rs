@@ -2805,31 +2805,43 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial]
     async fn typed_path_admission_follows_the_cli_handler() {
         use crate::edge_tools::{ToolExecutor, all_tool_schemas};
-        use crate::test_utils::{HomeGuard, test_temp_dir};
+        use crate::test_utils::{run_home_fixture, test_temp_dir};
         use serde_json::json;
 
-        let workspace = test_temp_dir();
-        let root = workspace.path();
-        let literal_directory = root.join("$HOME");
-        fs::create_dir(&literal_directory).unwrap();
-        fs::write(literal_directory.join("report.txt"), "workspace report").unwrap();
-        let native_home = root.join("user-home");
-        fs::create_dir(&native_home).unwrap();
-        fs::write(native_home.join("report.txt"), "home report").unwrap();
-        let protected_home_label = root.join(".docker");
-        fs::create_dir(&protected_home_label).unwrap();
+        const WORKSPACE: &str = "ASTRA_TEST_CLI_TYPED_PATH_WORKSPACE";
+        let Some(workspace) = std::env::var_os(WORKSPACE).map(std::path::PathBuf::from) else {
+            let workspace = test_temp_dir();
+            let root = workspace.path();
+            for (directory, contents) in
+                [("$HOME", "workspace report"), ("user-home", "home report")]
+            {
+                let directory = root.join(directory);
+                fs::create_dir(&directory).unwrap();
+                fs::write(directory.join("report.txt"), contents).unwrap();
+            }
+            let protected = root.join(".docker");
+            fs::create_dir(&protected).unwrap();
+            for home in [&protected, &root.join("user-home")] {
+                run_home_fixture(
+                    "cli::permission_manager::tests::typed_path_admission_follows_the_cli_handler",
+                    WORKSPACE,
+                    root,
+                    home,
+                );
+            }
+            return;
+        };
 
-        let executor = ToolExecutor::new(root);
+        let executor = ToolExecutor::new(&workspace);
         executor.set_current_visible_tool_schemas(&all_tool_schemas());
         let mut pm = PermissionManager::new(false);
         pm.set_mode(PermissionMode::Auto);
 
         let read = json!({"path": "$HOME/report.txt"});
-        {
-            let _home = HomeGuard::set(&protected_home_label);
+        let home = dirs::home_dir().unwrap();
+        if home == workspace.join(".docker") {
             assert!(matches!(
                 pm.check_nonblocking("read_file", &read),
                 GateOutcome::Deny(_)
@@ -2846,9 +2858,10 @@ mod tests {
                     "{result:?}"
                 );
             }
+            return;
         }
 
-        let _home = HomeGuard::set(&native_home);
+        assert_eq!(home, workspace.join("user-home"));
         assert!(matches!(
             pm.check_nonblocking("read_file", &read),
             GateOutcome::Allow

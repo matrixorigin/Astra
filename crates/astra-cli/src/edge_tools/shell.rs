@@ -1,5 +1,5 @@
 use std::cell::OnceCell;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -1146,77 +1146,73 @@ fn validate_command_path_value(
         "OLDPWD" => oldpwd,
         _ => None,
     };
-    let mut pending: Option<ShellRunError> = None;
+    let mut denial: Option<(String, Option<PathBuf>)> = None;
     let checked = word.visit_path_forms(path, |form| {
-        let Some(error) = validate_plain_command_path_arg(policy, form, &directory) else {
+        let resolved = astra_sandbox::resolve_bash_path_word(form, &directory).map_err(|kind| {
+            ShellRunError::from(format!(
+                "{}The command references '{}' using {} which cannot be statically validated against the project directory '{}'. Use a literal path within the project or a typed file tool so the access scope can be checked. Access outside the project requires permission.",
+                SANDBOX_DENIED_PREFIX,
+                astra_sandbox::decode_bash_path_word(form),
+                kind,
+                policy.project_root.display(),
+            ))
+        })?;
+        let resolved = policy.working_dir.join(resolved.as_ref());
+        let Err(error) = validate_path(policy, &resolved.to_string_lossy()) else {
             return Ok(());
         };
-        let Some(scope) = error.approval_scope.as_ref() else {
-            return Err(error);
+        let Some(candidate) = error.approval_directory() else {
+            return Err(ShellRunError::from(format!(
+                "{SANDBOX_DENIED_PREFIX}Sandbox: {error}"
+            )));
         };
-        if let Some(previous) = pending.as_mut() {
-            if previous
-                .approval_scope
-                .as_ref()
-                .is_some_and(|existing| existing.path() != scope.path())
-            {
-                previous.approval_scope = None;
-                previous.message = format!(
-                    "{}The path expression '{}' requires approval for more than one directory. Use separate commands to request access to each directory.",
-                    SANDBOX_DENIED_PREFIX,
-                    astra_sandbox::decode_bash_path_word(path),
-                );
+        if let Some((_, common)) = denial.as_mut() {
+            if common.as_deref() != Some(candidate) {
+                *common = None;
             }
         } else {
-            pending = Some(error);
+            denial = Some((
+                astra_sandbox::decode_bash_path_word(form).into_owned(),
+                Some(candidate.to_path_buf()),
+            ));
         }
         Ok(())
     });
     match checked {
-        Ok(()) => pending,
-        Err(BashPathFormError::Rejected(error)) => Some(error),
-        Err(BashPathFormError::UnresolvedBraceExpansion) => Some(ShellRunError::from(format!(
-            "{}The command references '{}' using brace expansion that cannot be resolved to one list of paths. Use concrete paths so each access can be checked.",
-            SANDBOX_DENIED_PREFIX,
-            astra_sandbox::decode_bash_path_word(path),
-        ))),
-    }
-}
-
-fn validate_plain_command_path_arg<'dir>(
-    policy: &BashPathContext<'_>,
-    arg: &str,
-    directory: impl FnMut(&str) -> Option<&'dir Path>,
-) -> Option<ShellRunError> {
-    let resolved = match astra_sandbox::resolve_bash_path_word(arg, directory) {
-        Ok(path) => policy.working_dir.join(path.as_ref()),
-        Err(kind) => {
+        Ok(()) => {}
+        Err(BashPathFormError::Rejected(error)) => return Some(error),
+        Err(BashPathFormError::UnresolvedBraceExpansion) => {
             return Some(ShellRunError::from(format!(
-                "{}The command references '{}' using {} which cannot be statically validated against the project directory '{}'. Use a literal path within the project or a typed file tool so the access scope can be checked. Access outside the project requires permission.",
+                "{}The command references '{}' using brace expansion that cannot be resolved to one list of paths. Use concrete paths so each access can be checked.",
                 SANDBOX_DENIED_PREFIX,
-                astra_sandbox::decode_bash_path_word(arg),
-                kind,
-                policy.project_root.display(),
+                astra_sandbox::decode_bash_path_word(path),
             )));
         }
-    };
-    let path_str = resolved.to_string_lossy();
-    if let Err(error) = validate_path(policy, &path_str) {
-        if error.is_boundary_violation() {
-            let mut error = ShellRunError::new(format!(
-                "{}The command references '{}' which is outside the project directory '{}'. Ask the user for permission before accessing files outside the project.",
-                SANDBOX_DENIED_PREFIX,
-                astra_sandbox::decode_bash_path_word(arg),
-                policy.project_root.display(),
-            ));
-            error.approval_scope = astra_sandbox::SandboxApprovalScope::for_target(&resolved);
-            return Some(error);
-        }
-        return Some(ShellRunError::from(format!(
-            "{SANDBOX_DENIED_PREFIX}Sandbox: {error}"
-        )));
     }
-    None
+
+    let (form, common) = denial?;
+    let Some(common) = common else {
+        return Some(ShellRunError::from(format!(
+            "{}The path expression '{}' requires approval for more than one directory. Use separate commands to request access to each directory.",
+            SANDBOX_DENIED_PREFIX,
+            astra_sandbox::decode_bash_path_word(path),
+        )));
+    };
+    let approval_scope = astra_sandbox::SandboxApprovalScope::for_directory(&common)
+        .ok()
+        .filter(|scope| scope.path() == common);
+    let guidance = if approval_scope.is_some() {
+        "Ask the user for permission before accessing files outside the project."
+    } else {
+        "Use an authorized path or an existing directory that can be approved."
+    };
+    Some(ShellRunError {
+        approval_scope,
+        ..ShellRunError::new(format!(
+            "{SANDBOX_DENIED_PREFIX}The command references '{form}' which is outside the project directory '{}'. {guidance}",
+            policy.project_root.display(),
+        ))
+    })
 }
 
 fn check_shell_interpreter_path_boundary(
@@ -8122,15 +8118,25 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial]
     async fn composed_bash_paths_match_the_workspace_candidates() {
         use crate::edge_tools::all_tool_schemas;
-        use crate::test_utils::{HomeGuard, test_temp_dir};
+        use crate::test_utils::{run_home_fixture, test_temp_dir};
 
         use astra_runtime::tool_sandbox::SandboxPolicy;
 
-        let workspace = test_temp_dir();
-        let root = &workspace.path().canonicalize().unwrap();
+        const WORKSPACE: &str = "ASTRA_TEST_COMPOSED_BASH_WORKSPACE";
+        let Some(root) = std::env::var_os(WORKSPACE).map(std::path::PathBuf::from) else {
+            let workspace = test_temp_dir();
+            let root = workspace.path().canonicalize().unwrap();
+            run_home_fixture(
+                "edge_tools::shell::tests::composed_bash_paths_match_the_workspace_candidates",
+                WORKSPACE,
+                &root,
+                &root.join("home/child"),
+            );
+            return;
+        };
+        let root = root.as_path();
         let home = root.join("home/child");
         for directory in [&home, &root.join("reports/child"), &root.join("~")] {
             std::fs::create_dir_all(directory).unwrap();
@@ -8144,8 +8150,6 @@ mod tests {
         let disabled = root.join(format!("{{.,{}}}/report.txt", root.display()));
         std::fs::create_dir_all(disabled.parent().unwrap()).unwrap();
         std::fs::write(disabled, "brace expansion disabled\n").unwrap();
-        let _home = HomeGuard::set(&home);
-
         let executor = ToolExecutor::new(root);
         executor.set_current_visible_tool_schemas(&all_tool_schemas());
         let mut standard = SandboxPolicy::for_project(root);
