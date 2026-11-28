@@ -231,10 +231,16 @@ async fn concurrent_acceptance_materializes_one_graph_revision_and_is_exactly_id
         .accept_plan_proposal(common::plan_acceptance(&later, &common::id("accept-later")))
         .await
         .expect("later branch advance");
+    let work_lock = common::lock_work_root(&pool, &owner_id, &work_id).await;
+    let replay = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        repository.accept_plan_proposal(command.clone()),
+    )
+    .await;
+    work_lock.rollback().await.expect("release Work root lock");
     assert_eq!(
-        repository
-            .accept_plan_proposal(command.clone())
-            .await
+        replay
+            .expect("accepted retry must not wait for a Work writer")
             .expect("accepted retry after later branch advance"),
         left,
         "idempotent acceptance returns its original immutable result"
@@ -532,13 +538,6 @@ async fn sibling_branches_allocate_distinct_successors_from_one_item_revision() 
     .execute(pool.get())
     .await
     .expect("sibling branch");
-
-    // The explicit sibling fixture needs the proposal admission row that
-    // production branch creation installs alongside work_branches.
-    sqlx::query(
-        "INSERT INTO work_proposal_sequences (owner_id, work_id, branch_id, last_proposal_seq) VALUES (?, ?, ?, 0)",
-    ).bind(&owner_id).bind(&work_id).bind(&sibling_branch)
-        .execute(pool.get()).await.expect("sibling proposal sequence");
 
     let replan = |branch_id: &str, objective: &str| {
         let mut plan = proposal(

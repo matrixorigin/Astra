@@ -678,7 +678,6 @@ class FreshDatabaseContractTests(unittest.TestCase):
         self.assertEqual(
             conditional,
             {
-                "llm_provider_admission_pacing",
                 "llm_provider_admission_windows",
             },
         )
@@ -724,14 +723,10 @@ class FreshDatabaseContractTests(unittest.TestCase):
                 missing_counts,
                 optional_absent=conditional,
             )
-        partial_conditional = actual | {"llm_provider_admission_windows"}
-        with self.assertRaisesRegex(contract.ContractError, "conditional.*pacing"):
-            contract._validate_closed_schema_counts(
-                canonical,
-                partial_conditional,
-                {**counts, "llm_provider_admission_windows": 0},
-                optional_absent=conditional,
-            )
+        enabled_counts = {**counts, "llm_provider_admission_windows": 0}
+        contract._validate_closed_schema_counts(
+            canonical, canonical, enabled_counts, optional_absent=conditional
+        )
 
     def test_runtime_system_baseline_is_source_owned_and_exact(self):
         repo = MODULE_PATH.parents[2]

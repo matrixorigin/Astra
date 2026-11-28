@@ -27,10 +27,7 @@ pub use astra_server_types::{
     WorkCreateCriterionV1, WorkCreateRequestV1, WorkExecutionPlacementV1, WorkExecutionStateV1,
     WorkExecutionSwitchOperationV1, WorkExecutionSwitchRequestV1,
     WorkExecutionSwitchRetryRequestV1, WorkExecutionSwitchStateV1, WorkExecutionTargetPageV1,
-    WorkExecutionTargetRequestV1, WorkExecutionTargetV1, WorkExecutionViewV1,
-    WorkRecoveryPointCaptureRequestV1, WorkRecoveryPointCursorV1, WorkRecoveryPointPageV1,
-    WorkRecoveryPointReasonV1, WorkRecoveryPointStatusV1, WorkRecoveryPointViewV1,
-    WorkTurnRequestV1,
+    WorkExecutionTargetRequestV1, WorkExecutionTargetV1, WorkExecutionViewV1, WorkTurnRequestV1,
 };
 pub use client::ThinClient;
 /// Allow the server's bounded dependency lookup to return its classified error

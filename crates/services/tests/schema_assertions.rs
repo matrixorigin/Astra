@@ -167,7 +167,7 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
         .await
         .expect("load generated core schema table authority");
     assert!(
-        contracts.len() >= 84,
+        contracts.len() >= 75,
         "bootstrap must publish the complete generated authority, got {} claims",
         contracts.len()
     );
@@ -179,7 +179,9 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
     assert!(missing.is_empty(), "missing catalog tables: {missing:?}");
     assert!(contracts.iter().all(|table| table.ddl_sha256.len() == 64));
     for expected in [
-        "work_proposal_sequences",
+        "work_branches",
+        "work_events",
+        "work_event_sequences",
         "work_proposals",
         "auth_refresh_tokens",
     ] {
@@ -193,6 +195,16 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
         );
     }
     for retired in [
+        "session_device_lease_events",
+        "skill_settings",
+        "skill_resource_bindings",
+        "llm_provider_admission_pacing",
+        "work_proposal_sequences",
+        "work_recovery_points",
+        "session_artifact_content_chunks",
+        "session_artifact_content_refs",
+        "session_artifact_content_upload_leases",
+        "session_artifact_content_reservations",
         "context_manifests",
         "context_manifest_items",
         "work_patch_artifacts",
@@ -284,9 +296,14 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
             "retired additive-only proposal column must not survive the clean schema cut: {retired}"
         );
     }
+    let branch_columns = column_names(&pool, &schema, "work_branches").await;
     assert!(
-        !column_names(&pool, &schema, "work_proposal_sequences")
-            .await
+        branch_columns
+            .iter()
+            .any(|column| column == "last_proposal_seq")
+    );
+    assert!(
+        !branch_columns
             .iter()
             .any(|column| column == "pending_count"),
         "pending rows are the sole bounded queue truth; do not restore a mutable counter"
@@ -1997,51 +2014,6 @@ async fn phase2_web_hydration_schema_contract() {
         primary_key_columns(&pool, &schema, "session_device_challenges").await,
         ["user_id", "challenge_id"],
         "device challenges must be owner-bound"
-    );
-
-    let lease_events = column_names(&pool, &schema, "session_device_lease_events").await;
-    for expected in [
-        "lease_event_id",
-        "lease_id",
-        "user_id",
-        "session_id",
-        "device_id",
-        "device_fingerprint",
-        "event_type",
-        "reason",
-        "ended_at_server",
-    ] {
-        assert!(
-            lease_events.iter().any(|column| column == expected),
-            "session_device_lease_events missing {expected}"
-        );
-    }
-    assert_eq!(
-        primary_key_columns(&pool, &schema, "session_device_lease_events").await,
-        ["user_id", "lease_event_id"],
-        "session_device_lease_events primary key must carry the owner boundary"
-    );
-    assert_eq!(
-        index_columns(
-            &pool,
-            &schema,
-            "session_device_lease_events",
-            "idx_lease_events_owner_session_device"
-        )
-        .await,
-        ["user_id", "session_id", "device_id", "created_at"],
-        "device lease event session/device lookups must stay owner-bound"
-    );
-    assert!(
-        index_columns(
-            &pool,
-            &schema,
-            "session_device_lease_events",
-            "idx_lease_events_session_device"
-        )
-        .await
-        .is_empty(),
-        "session_device_lease_events must not keep ownerless session/device index idx_lease_events_session_device"
     );
 
     let transcript_pk = primary_key_columns(&pool, &schema, "session_transcript_items").await;

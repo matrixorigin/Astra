@@ -46,7 +46,6 @@ pub enum WorkEventKind {
     ProposalRejected,
     CheckRecorded,
     GapsAccepted,
-    RecoveryPointCaptured,
 }
 
 impl WorkEventKind {
@@ -65,7 +64,6 @@ impl WorkEventKind {
             Self::ProposalRejected => "proposal_rejected",
             Self::CheckRecorded => "check_recorded",
             Self::GapsAccepted => "gaps_accepted",
-            Self::RecoveryPointCaptured => "recovery_point_captured",
         }
     }
 
@@ -84,7 +82,6 @@ impl WorkEventKind {
             "proposal_rejected" => Some(Self::ProposalRejected),
             "check_recorded" => Some(Self::CheckRecorded),
             "gaps_accepted" => Some(Self::GapsAccepted),
-            "recovery_point_captured" => Some(Self::RecoveryPointCaptured),
             _ => None,
         }
     }

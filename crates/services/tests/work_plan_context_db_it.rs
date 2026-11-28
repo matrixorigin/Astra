@@ -345,16 +345,6 @@ async fn session_plan_context_is_bounded_canonical_and_owner_scoped() {
     .execute(pool.get())
     .await
     .expect("fork branch");
-    sqlx::query(
-        "INSERT INTO work_proposal_sequences
-         (owner_id, work_id, branch_id, last_proposal_seq) VALUES (?, ?, ?, 0)",
-    )
-    .bind(&owner_id)
-    .bind(&work_id)
-    .bind(&fork_branch_id)
-    .execute(pool.get())
-    .await
-    .expect("fork proposal sequence");
     let fork_context = repository
         .load_plan_context_for_session(
             &WorkOwnerId::parse(&owner_id).expect("owner"),

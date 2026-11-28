@@ -205,12 +205,25 @@ async fn concurrent_acceptance_is_atomic_idempotent_and_keeps_branch_basis_expli
     ));
     let (left, right) = tokio::join!(
         repository.accept_criteria_proposal(command.clone()),
-        concurrent.accept_criteria_proposal(command)
+        concurrent.accept_criteria_proposal(command.clone())
     );
     let left = left.expect("first acceptance");
     let right = right.expect("exact retry");
     assert_eq!(left, right);
     assert_eq!(left.status, WorkProposalStatus::Accepted);
+    let work_lock = common::lock_work_root(&pool, &owner_id, &work_id).await;
+    let replay = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        repository.accept_criteria_proposal(command),
+    )
+    .await;
+    work_lock.rollback().await.expect("release Work root lock");
+    assert_eq!(
+        replay
+            .expect("accepted retry must not wait for a Work writer")
+            .expect("accepted retry returns the original receipt"),
+        left
+    );
     let resolution = left.resolution.expect("accepted resolution");
     assert_eq!(
         resolution.result_work_revision,

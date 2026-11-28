@@ -16,7 +16,6 @@ const EVENT_LABELS: Record<WorkEventKind, string> = {
   proposal_rejected: "Suggestion rejected",
   check_recorded: "Verification evidence recorded",
   gaps_accepted: "Known gaps accepted for review",
-  recovery_point_captured: "Progress saved",
 };
 
 export function WorkActivityCard({

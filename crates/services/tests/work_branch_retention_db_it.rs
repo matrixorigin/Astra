@@ -199,16 +199,6 @@ async fn branch_deletion_fence_waits_for_runs_and_invalidates_old_writer_authori
     .execute(pool.get())
     .await
     .expect("seed branch-owned subject");
-    sqlx::query(
-        "INSERT INTO work_proposal_sequences (owner_id, work_id, branch_id, last_proposal_seq)
-         VALUES (?, ?, ?, 0)",
-    )
-    .bind(&owner_id)
-    .bind(&work_id)
-    .bind(&branch_id)
-    .execute(pool.get())
-    .await
-    .expect("seed branch-owned proposal sequence");
     let root_session_id = common::id("root-session");
     let descendant_session_id = common::id("descendant-session");
     sqlx::query(
@@ -437,6 +427,36 @@ async fn branch_deletion_fence_waits_for_runs_and_invalidates_old_writer_authori
             .await,
         Err(SessionContextCoordinatorError::SessionLifecycleFenced)
     ));
+    let rebind_session = "UPDATE work_branches SET session_id = ?
+                          WHERE owner_id = ? AND work_id = ? AND branch_id = ?";
+    sqlx::query(rebind_session)
+        .bind(common::id("foreign-branch-session"))
+        .bind(&owner_id)
+        .bind(&work_id)
+        .bind(&branch_id)
+        .execute(pool.get())
+        .await
+        .expect("simulate a changed branch Session");
+    assert!(matches!(
+        deletion
+            .cleanup_session(
+                &WorkOwnerId::parse(&owner_id).unwrap(),
+                &WorkId::parse(&work_id).unwrap(),
+                &WorkBranchId::parse(&branch_id).unwrap(),
+                &admission.operation.operation_id,
+                &token,
+            )
+            .await,
+        Err(WorkBranchDeletionError::NeedsRepair(_))
+    ));
+    sqlx::query(rebind_session)
+        .bind(&session_id)
+        .bind(&owner_id)
+        .bind(&work_id)
+        .bind(&branch_id)
+        .execute(pool.get())
+        .await
+        .expect("restore branch Session");
     let cleaned = deletion
         .cleanup_session(
             &WorkOwnerId::parse(&owner_id).unwrap(),
@@ -611,9 +631,6 @@ async fn branch_deletion_fence_waits_for_runs_and_invalidates_old_writer_authori
                 (SELECT COUNT(*) FROM work_branches b
                  WHERE b.owner_id = w.owner_id AND b.work_id = w.work_id
                    AND b.branch_id = ?) AS branch_rows,
-                (SELECT COUNT(*) FROM work_proposal_sequences p
-                 WHERE p.owner_id = w.owner_id AND p.work_id = w.work_id
-                   AND p.branch_id = ?) AS proposal_sequence_rows,
                 (SELECT COUNT(*) FROM work_item_attempts s
                  WHERE s.owner_id = w.owner_id AND s.work_id = w.work_id
                    AND s.branch_id = ?) AS settlement_rows,
@@ -622,7 +639,6 @@ async fn branch_deletion_fence_waits_for_runs_and_invalidates_old_writer_authori
                    AND c.branch_id = ? AND c.terminal_graph_revision IS NOT NULL) AS terminal_cut_rows
          FROM works w WHERE w.owner_id = ? AND w.work_id = ?",
     )
-    .bind(&branch_id)
     .bind(&branch_id)
     .bind(&branch_id)
     .bind(&branch_id)
@@ -636,12 +652,6 @@ async fn branch_deletion_fence_waits_for_runs_and_invalidates_old_writer_authori
         delivery_branch_id
     );
     assert_eq!(terminal.try_get::<i64, _>("branch_rows").unwrap(), 0);
-    assert_eq!(
-        terminal
-            .try_get::<i64, _>("proposal_sequence_rows")
-            .unwrap(),
-        0
-    );
     assert_eq!(terminal.try_get::<i64, _>("settlement_rows").unwrap(), 0);
     assert_eq!(terminal.try_get::<i64, _>("terminal_cut_rows").unwrap(), 0);
     assert_eq!(

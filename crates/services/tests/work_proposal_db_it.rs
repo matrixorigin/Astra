@@ -142,7 +142,7 @@ async fn proposal_is_canonical_idempotent_non_authoritative_and_revision_pinned(
         GraphRevision::INITIAL
     );
     let sequence = sqlx::query(
-        "SELECT last_proposal_seq FROM work_proposal_sequences
+        "SELECT last_proposal_seq FROM work_branches
          WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
     )
     .bind(&owner_id)
@@ -404,7 +404,7 @@ async fn pending_capacity_is_bounded_and_expiry_reclaims_one_slot() {
         .expect("expired proposal frees capacity");
     assert_eq!(admitted.proposal_seq, 9);
     let sequence = sqlx::query(
-        "SELECT last_proposal_seq FROM work_proposal_sequences
+        "SELECT last_proposal_seq FROM work_branches
          WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
     )
     .bind(&owner_id)
@@ -493,7 +493,7 @@ async fn proposal_event_conflict_rolls_back_capacity_and_payload() {
         })
     ));
     let sequence = sqlx::query(
-        "SELECT last_proposal_seq FROM work_proposal_sequences
+        "SELECT last_proposal_seq FROM work_branches
          WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
     )
     .bind(&owner_id)

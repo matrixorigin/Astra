@@ -102,13 +102,13 @@ class SchemaInventoryTest(unittest.TestCase):
                 'const WINDOWS: &str = "CREATE TABLE IF NOT EXISTS '
                 'llm_provider_admission_windows (bucket_key VARCHAR(64) PRIMARY KEY)";\n'
                 'const PACING: &str = "CREATE TABLE IF NOT EXISTS '
-                'llm_provider_admission_pacing (bucket_key VARCHAR(64) PRIMARY KEY)";\n',
+                'sample_runtime_lease (bucket_key VARCHAR(64) PRIMARY KEY)";\n',
                 encoding="utf-8",
             )
             inventory = schema_inventory.build_inventory(root, sources=(source,))
             self.assertEqual(
                 {row["table"] for row in inventory["tables"]},
-                {"llm_provider_admission_windows", "llm_provider_admission_pacing"},
+                {"llm_provider_admission_windows", "sample_runtime_lease"},
             )
             self.assertEqual(
                 {row["startup_owner"] for row in inventory["tables"]},
@@ -148,7 +148,6 @@ class SchemaInventoryTest(unittest.TestCase):
             "work_branch_creation_operations",
             "work_branch_control_operations",
             "work_branch_deletion_operations",
-            "work_proposal_sequences",
             "work_proposals",
             "work_check_runs",
             "work_acceptance_decisions",
@@ -156,13 +155,12 @@ class SchemaInventoryTest(unittest.TestCase):
             "work_event_sequences",
             "work_item_attempts",
             "work_events",
-            "work_recovery_points",
         }
         actual = {
             row["table"] for row in self.inventory["tables"] if row["domain"] == "work"
         }
         self.assertEqual(expected, actual)
-        self.assertEqual(19, len(actual))
+        self.assertEqual(17, len(actual))
 
     def test_storage_and_work_metadata_are_explicit_and_closed_world(self) -> None:
         inventory_names = {row["table"] for row in self.inventory["tables"]}
@@ -182,7 +180,6 @@ class SchemaInventoryTest(unittest.TestCase):
         self.assertIn("evidence", self.tables["work_check_runs"]["merge_guidance"])
         self.assertIn("canonical history", self.tables["work_events"]["state_class"])
         self.assertIn("Run journal", self.tables["work_events"]["merge_guidance"])
-        self.assertIn("canonical verification", self.tables["work_recovery_points"]["merge_guidance"])
         self.assertIn("terminal graph", self.tables["work_item_attempts"]["state_class"])
 
     def test_work_retention_and_coverage_metadata_is_explicit(self) -> None:
@@ -454,7 +451,6 @@ fn char_literal() { let slash = '/'; }
     def test_state_task_workspace_tables_have_semantic_metadata(self) -> None:
         second_batch = {
             "session_device_leases",
-            "session_device_lease_events",
             "sweeper_leases",
             "workspace_records",
             "workspace_cleanup_debts",
@@ -482,10 +478,6 @@ fn char_literal() { let slash = '/'; }
         self.assertIn(
             "mutable current state",
             self.tables["session_device_leases"]["merge_guidance"],
-        )
-        self.assertIn(
-            "append-only audit",
-            self.tables["session_device_lease_events"]["merge_guidance"],
         )
         self.assertIn(
             "cleanup debt can outlive the workspace record",
@@ -579,8 +571,6 @@ fn char_literal() { let slash = '/'; }
         skill_agent_tables = {
             "skills_registry",
             "skill_installations",
-            "skill_settings",
-            "skill_resource_bindings",
             "agent_bindings",
         }
         for table in skill_agent_tables:
@@ -612,14 +602,6 @@ fn char_literal() { let slash = '/'; }
             self.tables["skill_installations"]["merge_guidance"],
         )
         self.assertIn(
-            "different secrecy and lookup semantics",
-            self.tables["skill_settings"]["merge_guidance"],
-        )
-        self.assertIn(
-            "external resources",
-            self.tables["skill_resource_bindings"]["merge_guidance"],
-        )
-        self.assertIn(
             "idempotent creation semantics",
             self.tables["agent_bindings"]["merge_guidance"],
         )
@@ -627,10 +609,6 @@ fn char_literal() { let slash = '/'; }
         session_workflow_tables = {
             "agent_event_edges",
             "session_artifacts",
-            "session_artifact_content_chunks",
-            "session_artifact_content_refs",
-            "session_artifact_content_reservations",
-            "session_artifact_content_upload_leases",
             "user_preferences",
             "edge_agent_registry",
             "plans",

@@ -13,7 +13,7 @@ use super::{
 };
 use chrono::{DateTime, Duration, Utc};
 use sqlx::mysql::MySqlRow;
-use sqlx::{Row, query};
+use sqlx::{MySql, Row, Transaction, query};
 
 pub(super) const SELECT_WORK_PROPOSAL: &str =
     "SELECT owner_id, work_id, proposal_id, branch_id, proposal_seq, proposal_kind,
@@ -28,7 +28,42 @@ pub(super) const SELECT_WORK_PROPOSAL: &str =
             DATE_FORMAT(expires_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS expires_at,
             DATE_FORMAT(resolved_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS resolved_at
      FROM work_proposals
-     WHERE owner_id = ? AND work_id = ? AND proposal_id = ? LIMIT 1";
+     WHERE owner_id = ? AND work_id = ? AND proposal_id = ?";
+
+pub(super) async fn load_terminal_proposal(
+    repository: &DatabaseWorkRepository,
+    owner_id: &WorkOwnerId,
+    work_id: &WorkId,
+    branch_id: &WorkBranchId,
+    proposal_id: &WorkProposalId,
+) -> Result<Option<MySqlRow>, WorkRepositoryError> {
+    let select = format!("{SELECT_WORK_PROPOSAL} AND branch_id = ? AND status <> 'pending'");
+    query(sqlx::AssertSqlSafe(select))
+        .bind(owner_id.as_str())
+        .bind(work_id.as_str())
+        .bind(proposal_id.as_str())
+        .bind(branch_id.as_str())
+        .fetch_optional(repository.pool.get())
+        .await
+        .map_err(|source| WorkRepositoryError::persistence("read terminal Work proposal", source))
+}
+
+pub(super) async fn lock_proposal(
+    transaction: &mut Transaction<'_, MySql>,
+    owner_id: &WorkOwnerId,
+    work_id: &WorkId,
+    proposal_id: &WorkProposalId,
+) -> Result<MySqlRow, WorkRepositoryError> {
+    let select = format!("{SELECT_WORK_PROPOSAL} FOR UPDATE");
+    query(sqlx::AssertSqlSafe(select))
+        .bind(owner_id.as_str())
+        .bind(work_id.as_str())
+        .bind(proposal_id.as_str())
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(|source| WorkRepositoryError::persistence("lock Work proposal", source))?
+        .ok_or(WorkRepositoryError::NotFound)
+}
 
 pub(super) struct WorkProposalEnvelope<'a> {
     pub(super) owner_id: &'a WorkOwnerId,
@@ -86,7 +121,7 @@ pub(super) async fn admit_proposal(
         WorkRepositoryError::persistence("begin Work proposal transaction", source)
     })?;
     let sequence = query(
-        "SELECT last_proposal_seq FROM work_proposal_sequences
+        "SELECT last_proposal_seq FROM work_branches
          WHERE owner_id = ? AND work_id = ? AND branch_id = ? FOR UPDATE",
     )
     .bind(envelope.owner_id.as_str())
@@ -153,12 +188,11 @@ pub(super) async fn admit_proposal(
         )
     })?;
     let sequence_update = query(
-        "UPDATE work_proposal_sequences
-         SET last_proposal_seq = ?, updated_at = ?
+        "UPDATE work_branches
+         SET last_proposal_seq = ?
          WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
     )
     .bind(proposal_seq)
-    .bind(proposed_at.naive_utc())
     .bind(envelope.owner_id.as_str())
     .bind(envelope.work_id.as_str())
     .bind(envelope.branch_id.as_str())

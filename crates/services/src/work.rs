@@ -49,7 +49,6 @@ mod proposal_acceptance_repository;
 mod proposal_identity;
 mod proposal_queue;
 mod proposal_repository;
-mod recovery_point;
 mod repository;
 mod subject;
 mod subject_repository;
@@ -172,16 +171,10 @@ pub use proposal::{
     WorkProposalSourceKind, WorkProposalStatus,
 };
 pub use proposal_identity::WorkProposalInvocationIdentity;
-pub use recovery_point::{
-    DatabaseWorkRecoveryPointRepository, WORK_RECOVERY_POINT_SCHEMA_VERSION,
-    WorkRecoveryPointCaptureRequest, WorkRecoveryPointCursor, WorkRecoveryPointPage,
-    WorkRecoveryPointQuery, WorkRecoveryPointRecord, WorkRecoveryPointStatus,
-    WorkWorkspaceRecoveryPointCaptureRequest,
-};
 pub use repository::{
     CreatedWork, DatabaseWorkRepository, WorkAcceptanceBasisResource, WorkCheckBasisResource,
-    WorkConflictResource, WorkGenesis, WorkGenesisParts, WorkProposalBasisResource,
-    WorkRecoveryPointBlocker, WorkRepository, WorkRepositoryError,
+    WorkConflictResource, WorkGenesis, WorkGenesisParts, WorkProposalBasisResource, WorkRepository,
+    WorkRepositoryError,
 };
 pub use subject::{
     WorkBranchSubject, WorkBranchSubjectChange, WorkBranchSubjectInvalidation,
@@ -309,6 +302,7 @@ pub(crate) const WORK_BRANCHES_CREATE_SQL: &str =
     work_id VARCHAR(64) NOT NULL,
     branch_id VARCHAR(64) NOT NULL,
     branch_revision BIGINT NOT NULL,
+    last_proposal_seq BIGINT NOT NULL DEFAULT 0,
     session_id VARCHAR(64) NOT NULL,
     origin_branch_id VARCHAR(64) NULL,
     fork_cursor VARCHAR(512) NULL,
@@ -330,6 +324,7 @@ pub(crate) const WORK_BRANCHES_CREATE_SQL: &str =
     subject_created_at DATETIME(6) NULL,
     subject_updated_at DATETIME(6) NULL,
     PRIMARY KEY (owner_id, work_id, branch_id),
+    CONSTRAINT chk_work_branch_proposal_seq CHECK (last_proposal_seq >= 0),
     UNIQUE KEY uq_work_branches_session (owner_id, session_id),
     INDEX idx_work_branches_owner_work_updated (owner_id, work_id, updated_at, branch_id),
     INDEX idx_work_branches_owner_archive (owner_id, work_id, archived_at, branch_id),
@@ -556,17 +551,6 @@ pub(crate) const WORK_BRANCH_CREATION_OPERATIONS_CREATE_SQL: &str =
         (operation_state = 'pending' AND executor_token IS NOT NULL
          AND executor_lease_expires_at IS NOT NULL)
     )
-)";
-
-pub(crate) const WORK_PROPOSAL_SEQUENCES_CREATE_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS work_proposal_sequences (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    branch_id VARCHAR(64) NOT NULL,
-    last_proposal_seq BIGINT NOT NULL,
-    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    PRIMARY KEY (owner_id, work_id, branch_id),
-    CONSTRAINT chk_work_proposal_sequence CHECK (last_proposal_seq >= 0)
 )";
 
 pub(crate) const WORK_PROPOSALS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS work_proposals (
@@ -913,7 +897,7 @@ pub(crate) const WORK_EVENTS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS work
         'graph_replaced', 'delivery_branch_selected', 'branch_archived', 'branch_restored',
         'subject_changed',
         'plan_proposed', 'criteria_proposed', 'proposal_rejected',
-        'check_recorded', 'gaps_accepted', 'recovery_point_captured'
+        'check_recorded', 'gaps_accepted'
     )),
     CONSTRAINT chk_work_event_work_revision CHECK (
         work_revision IS NULL OR work_revision > 0
@@ -929,44 +913,6 @@ pub(crate) const WORK_EVENTS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS work
     ),
     CONSTRAINT chk_work_event_graph_revision CHECK (
         graph_revision IS NULL OR graph_revision > 0
-    )
-)";
-
-pub(crate) const WORK_RECOVERY_POINTS_CREATE_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS work_recovery_points (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    branch_id VARCHAR(64) NOT NULL,
-    recovery_point_id VARCHAR(128) NOT NULL,
-    request_id VARCHAR(256) NOT NULL,
-    request_hash CHAR(71) NOT NULL,
-    status VARCHAR(16) NOT NULL,
-    manifest_json LONGTEXT NULL,
-    manifest_hash CHAR(71) NULL,
-    failure_reason VARCHAR(1024) NULL,
-    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    ready_at DATETIME(6) NULL,
-    PRIMARY KEY (owner_id, work_id, recovery_point_id),
-    UNIQUE KEY uq_work_recovery_point_request (owner_id, work_id, request_id),
-    INDEX idx_work_recovery_points_branch_status (
-        owner_id, work_id, branch_id, status, created_at, recovery_point_id
-    ),
-    INDEX idx_work_recovery_points_owner_created (
-        owner_id, created_at, work_id, recovery_point_id
-    ),
-    CONSTRAINT chk_work_recovery_point_status CHECK (
-        status IN ('preparing', 'captured', 'ready', 'failed', 'aborted')
-    ),
-    CONSTRAINT chk_work_recovery_point_ready_shape CHECK (
-        (status = 'ready'
-         AND manifest_json IS NOT NULL AND manifest_hash IS NOT NULL AND ready_at IS NOT NULL
-         AND failure_reason IS NULL)
-        OR (status <> 'ready' AND ready_at IS NULL)
-    ),
-    CONSTRAINT chk_work_recovery_point_failure_shape CHECK (
-        (status = 'failed' AND failure_reason IS NOT NULL)
-        OR (status <> 'failed' AND failure_reason IS NULL)
     )
 )";
 
@@ -1002,10 +948,6 @@ pub(crate) const WORK_SCHEMA_TABLES: &[(&str, &str)] = &[
         "work_branch_deletion_operations",
         WORK_BRANCH_DELETION_OPERATIONS_CREATE_SQL,
     ),
-    (
-        "work_proposal_sequences",
-        WORK_PROPOSAL_SEQUENCES_CREATE_SQL,
-    ),
     ("work_proposals", WORK_PROPOSALS_CREATE_SQL),
     ("work_check_runs", WORK_CHECK_RUNS_CREATE_SQL),
     (
@@ -1019,7 +961,6 @@ pub(crate) const WORK_SCHEMA_TABLES: &[(&str, &str)] = &[
     ("work_event_sequences", WORK_EVENT_SEQUENCES_CREATE_SQL),
     ("work_item_attempts", WORK_ITEM_ATTEMPTS_CREATE_SQL),
     ("work_events", WORK_EVENTS_CREATE_SQL),
-    ("work_recovery_points", WORK_RECOVERY_POINTS_CREATE_SQL),
 ];
 
 const WORK_ID_MAX_CHARS: usize = 64;
