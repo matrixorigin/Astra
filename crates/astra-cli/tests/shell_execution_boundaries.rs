@@ -62,6 +62,9 @@ async fn quoted_shell_paths_resolve_the_same_way_with_and_without_the_workspace_
             r#"cat "$PWD"'/literal}.txt'"#,
             r#"cat "literal}.txt""#,
             r#"cat "${PWD}/literal}.txt""#,
+            concat!(r#"cat "${P"#, "\\", "\n", r#"WD}/literal}.txt""#),
+            r#"cat "$PWD"//literal\}.txt"#,
+            r#"cat ~+//"literal}.txt""#,
             r#"bash -c 'cat "\$HOME/fixture"'"#,
         ] {
             let result = executor

@@ -83,7 +83,7 @@ use astra_tools::truncate_output;
 pub(crate) mod background_tasks;
 #[path = "edge_tools/fs.rs"]
 mod fs_tools;
-pub(crate) use fs_tools::expand_home_path_arg;
+pub(crate) use fs_tools::resolve_native_tool_path;
 #[path = "edge_tools/lsp_stdio_session.rs"]
 mod lsp_stdio_session;
 #[path = "edge_tools/mo_tools.rs"]
@@ -5679,41 +5679,12 @@ impl ToolExecutor {
             *source_is_error = Some(result.is_error);
             *tool_result_fields = result.metadata;
             result.output
-        } else {
-            match name {
-                "bash" => {
-                    let outcome = self
-                        .bash_outcome_with_cancel_async(args, invocation, cancel_token)
-                        .await;
-                    *tool_result_fields = outcome.tool_result_fields.clone();
-                    *source_is_error = Some(outcome.is_error);
-                    *sandbox_approval_scope = outcome.sandbox_approval_scope;
-                    outcome.output
-                }
-                #[cfg(windows)]
-                "powershell" => {
-                    let outcome = self.powershell_with_cancel(args, cancel_token, invocation);
-                    *source_is_error = Some(outcome.is_error);
-                    *tool_result_fields = outcome.tool_result_fields;
-                    outcome.output
-                }
-                // Activation primitive for the deferred tool layer.
-                // Uses the local CLI catalog plus plugin-installed schemas,
-                // so `select:NAME` matches the tools this surface actually
-                // exposes while still resolving MCP/skill-backed tools.
-                "tool_search" => {
-                    let result = self.tool_search(args);
-                    *source_is_error = Some(result.is_error);
-                    *tool_result_fields = result.metadata;
-                    result.output
-                }
-                "read_file" => {
-                    let result = self.read_file_with_metadata(args);
-                    *source_is_error = Some(result.is_error);
-                    *tool_result_fields = result.metadata;
-                    result.output
-                }
-                "write_file" => {
+        } else if let Some(tool) = fs_tools::NativePathTool::from_name(name) {
+            use fs_tools::NativePathTool::*;
+
+            match tool {
+                ReadFile => facts.absorb_tool_result(self.read_file_with_metadata(args)),
+                WriteFile => {
                     // delete=true routes to delete_file handler
                     let (output, applied, already_desired) =
                         if args.get("delete").and_then(Value::as_bool).unwrap_or(false) {
@@ -5766,23 +5737,7 @@ impl ToolExecutor {
                     }
                     output
                 }
-                "rollback_database_snapshots"
-                | "rollback_file_edits"
-                | "rollback_session_state" => {
-                    let result = match name {
-                        "rollback_database_snapshots" => self.rollback_database_snapshots(args),
-                        "rollback_file_edits" => self.rollback_file_edits(args).await,
-                        _ => self.rollback_session_state(args).await,
-                    };
-                    if let Some(success) = serde_json::from_str::<Value>(&result)
-                        .ok()
-                        .and_then(|value| value.get("success").and_then(Value::as_bool))
-                    {
-                        *source_is_error = Some(!success);
-                    }
-                    result
-                }
-                "str_replace" => {
+                StrReplace => {
                     let args =
                         match astra_tools::fs_ops::normalize_str_replace_invocation_args(args) {
                             Ok(args) => args,
@@ -5796,10 +5751,7 @@ impl ToolExecutor {
                     // wrapper so both same-file and per-edit path batches
                     // share one contract.
                     if args.get("edits").and_then(Value::as_array).is_some() {
-                        let result = self.str_replace_batch_result(&args);
-                        *source_is_error = Some(result.is_error);
-                        *tool_result_fields = result.metadata.clone();
-                        result.output
+                        facts.absorb_tool_result(self.str_replace_batch_result(&args))
                     } else {
                         let (result, applied) = self.str_replace_with_applied(&args);
                         *source_is_error = Some(result.is_error);
@@ -5815,17 +5767,80 @@ impl ToolExecutor {
                         result.output
                     }
                 }
-                "list_dir" => {
-                    let result = self.list_dir(args);
+                ListDir => facts.absorb_tool_result(self.list_dir(args)),
+                Grep => facts.absorb_tool_result(self.grep(args, cancel_token).await),
+                FindDefinition => self.find_definition(args),
+                FindReferences => self.find_references(args),
+                CallGraph => self.call_graph(args),
+                RenameSymbol => self.rename_symbol(args),
+                DeadCode => self.dead_code(args),
+                Symbols => self.symbols(args),
+                DisplaySixel => {
+                    let mut resolved = args.clone();
+                    if let Some(path) = args.get("path").and_then(Value::as_str) {
+                        match self.resolve_checked_result(path) {
+                            Ok(path) => {
+                                resolved["path"] =
+                                    Value::String(path.to_string_lossy().into_owned())
+                            }
+                            Err(error) => {
+                                let result = error.into_tool_result().with_execution_not_started();
+                                *source_is_error = Some(result.is_error);
+                                *tool_result_fields = result.metadata;
+                                return result.output;
+                            }
+                        }
+                    }
+                    let result =
+                        astra_tools::ToolExecutor::execute(&self.default_executor, name, &resolved)
+                            .await;
+                    *source_is_error = Some(result.is_error);
+                    result.output
+                }
+            }
+        } else {
+            match name {
+                "bash" => {
+                    let outcome = self
+                        .bash_outcome_with_cancel_async(args, invocation, cancel_token)
+                        .await;
+                    *tool_result_fields = outcome.tool_result_fields.clone();
+                    *source_is_error = Some(outcome.is_error);
+                    *sandbox_approval_scope = outcome.sandbox_approval_scope;
+                    outcome.output
+                }
+                #[cfg(windows)]
+                "powershell" => {
+                    let outcome = self.powershell_with_cancel(args, cancel_token, invocation);
+                    *source_is_error = Some(outcome.is_error);
+                    *tool_result_fields = outcome.tool_result_fields;
+                    outcome.output
+                }
+                // Activation primitive for the deferred tool layer.
+                // Uses the local CLI catalog plus plugin-installed schemas,
+                // so `select:NAME` matches the tools this surface actually
+                // exposes while still resolving MCP/skill-backed tools.
+                "tool_search" => {
+                    let result = self.tool_search(args);
                     *source_is_error = Some(result.is_error);
                     *tool_result_fields = result.metadata;
                     result.output
                 }
-                "grep" => {
-                    let result = self.grep(args, cancel_token).await;
-                    *source_is_error = Some(result.is_error);
-                    *tool_result_fields = result.metadata;
-                    result.output
+                "rollback_database_snapshots"
+                | "rollback_file_edits"
+                | "rollback_session_state" => {
+                    let result = match name {
+                        "rollback_database_snapshots" => self.rollback_database_snapshots(args),
+                        "rollback_file_edits" => self.rollback_file_edits(args).await,
+                        _ => self.rollback_session_state(args).await,
+                    };
+                    if let Some(success) = serde_json::from_str::<Value>(&result)
+                        .ok()
+                        .and_then(|value| value.get("success").and_then(Value::as_bool))
+                    {
+                        *source_is_error = Some(!success);
+                    }
+                    result
                 }
                 // Glob is owned by the shared executor so CLI-local,
                 // CLI+Server edge callbacks, and pure Server runs have one
@@ -5849,16 +5864,10 @@ impl ToolExecutor {
                     outcome.output
                 }
 
-                "find_definition" => self.find_definition(args),
-                "find_references" => self.find_references(args),
-                "call_graph" => self.call_graph(args),
-                "rename_symbol" => self.rename_symbol(args),
-                "dead_code" => self.dead_code(args),
                 "extract_members" => self.extract_members(args),
                 "type_hierarchy" => self.type_hierarchy(args),
                 "hover_info" => self.hover_info(args),
                 "symbol_search" => self.symbol_search(args),
-                "symbols" => self.symbols(args),
                 "mo_query" => {
                     let outcome = self.mo_query_with_metadata(args, cancel_token);
                     *source_is_error = Some(outcome.is_error);
@@ -5881,28 +5890,6 @@ impl ToolExecutor {
                     .await;
                     *source_is_error = Some(result.is_error);
                     *tool_result_fields = result.metadata;
-                    result.output
-                }
-                "display_sixel" => {
-                    let mut resolved = args.clone();
-                    if let Some(path) = args.get("path").and_then(Value::as_str) {
-                        match self.resolve_checked_result(path) {
-                            Ok(path) => {
-                                resolved["path"] =
-                                    Value::String(path.to_string_lossy().into_owned())
-                            }
-                            Err(error) => {
-                                let result = error.into_tool_result().with_execution_not_started();
-                                *source_is_error = Some(result.is_error);
-                                *tool_result_fields = result.metadata;
-                                return result.output;
-                            }
-                        }
-                    }
-                    let result =
-                        astra_tools::ToolExecutor::execute(&self.default_executor, name, &resolved)
-                            .await;
-                    *source_is_error = Some(result.is_error);
                     result.output
                 }
                 "run_script" => {

@@ -5,7 +5,7 @@ use crate::cli::workspace_trust::{
     TrustState, WorkspaceTrustEvaluation, WorkspaceTrustLedger, WorkspaceTrustReason,
     evaluate_workspace_trust, project_permissions_hash,
 };
-use crate::edge_tools::expand_home_path_arg;
+use crate::edge_tools::resolve_native_tool_path;
 use astra_thin_client::ApprovalKind;
 use astra_turn_core::cloud_approval_policy::{
     CloudGatedToolKind, cloud_gated_tool_kind, cloud_gated_tool_kind_with_args,
@@ -20,7 +20,7 @@ use astra_turn_core::permission::match_target::{
 };
 use astra_turn_core::permission::memory_profile::resolved_write_path;
 use astra_turn_core::permission::path_sensitivity::{
-    PathSensitivity, ToolPathResolver, append_shell_match_text, classify_path_sensitivity,
+    PathSensitivity, append_shell_match_text, classify_path_sensitivity,
     sensitive_path_token_for_tool_args,
 };
 use astra_turn_core::tool_argument_hints::{
@@ -97,7 +97,7 @@ fn auto_mode_sensitive_path_denial_reason(tool_name: &str, path: &str) -> String
         append_shell_match_text(&mut reason, path);
         return reason;
     }
-    let resolved = expand_home_path_arg(path);
+    let resolved = resolve_native_tool_path(tool_name, path);
     let resolved = resolved.as_deref().map(Path::to_string_lossy);
     match classify_path_sensitivity(resolved.as_deref().unwrap_or(path)) {
         PathSensitivity::Sensitive => {
@@ -1497,7 +1497,7 @@ impl PermissionManager {
         &self,
         fps: &[astra_turn_core::approval_fingerprint::ApprovalFingerprint],
         sensitive_path: bool,
-        resolve_path: Option<ToolPathResolver>,
+        resolve_path: impl FnOnce(&str) -> Option<PathBuf>,
     ) -> Option<bool> {
         let (stored, allowed) = self.matching_override_any(fps)?;
         if !sensitive_path
@@ -1820,7 +1820,7 @@ impl PermissionManager {
         // re-ask regardless of `approval_kind` or `quiet`. This also
         // means silent sub-runs can honour `Always` instead of
         // auto-denying.
-        if let Some(allowed) = self.check_overrides_for_request(&fps, sensitive_path, None) {
+        if let Some(allowed) = self.check_overrides_for_request(&fps, sensitive_path, |_| None) {
             return Some(if allowed {
                 ApprovalDecision::Allow
             } else {
@@ -1965,7 +1965,7 @@ impl PermissionManager {
         &self,
     ) -> astra_runtime::orchestration::PermissionSyncContext {
         self.evaluation_context()
-            .with_path_resolver(expand_home_path_arg)
+            .with_path_resolver(resolve_native_tool_path)
     }
 
     pub(crate) fn subscribe_permission_policy(&self) -> PermissionPolicySubscription {
@@ -2533,7 +2533,7 @@ impl PermissionManager {
             if let Some(allowed) = self.check_overrides_for_request(
                 &approval_lookup_fingerprint_candidates(name, args),
                 true,
-                Some(expand_home_path_arg),
+                |path| resolve_native_tool_path(name, path),
             ) {
                 return if allowed {
                     GateOutcome::Allow
@@ -2801,6 +2801,63 @@ mod tests {
 
     fn bare_fp(tool: &str) -> astra_turn_core::approval_fingerprint::ApprovalFingerprint {
         astra_turn_core::approval_fingerprint::ApprovalFingerprint::bare(tool)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn typed_path_admission_follows_the_cli_handler() {
+        use crate::edge_tools::{ToolExecutor, all_tool_schemas};
+        use crate::test_utils::{HomeGuard, test_temp_dir};
+        use serde_json::json;
+
+        let workspace = test_temp_dir();
+        let root = workspace.path();
+        let literal_directory = root.join("$HOME");
+        fs::create_dir(&literal_directory).unwrap();
+        fs::write(literal_directory.join("report.txt"), "workspace report").unwrap();
+        let native_home = root.join("user-home");
+        fs::create_dir(&native_home).unwrap();
+        fs::write(native_home.join("report.txt"), "home report").unwrap();
+        let protected_home_label = root.join(".docker");
+        fs::create_dir(&protected_home_label).unwrap();
+
+        let executor = ToolExecutor::new(root);
+        executor.set_current_visible_tool_schemas(&all_tool_schemas());
+        let mut pm = PermissionManager::new(false);
+        pm.set_mode(PermissionMode::Auto);
+
+        let read = json!({"path": "$HOME/report.txt"});
+        {
+            let _home = HomeGuard::set(&protected_home_label);
+            assert!(matches!(
+                pm.check_nonblocking("read_file", &read),
+                GateOutcome::Deny(_)
+            ));
+            for path in ["$HOME", "./$HOME"] {
+                let args = json!({"path": path, "pattern": "*.txt"});
+                assert!(
+                    matches!(pm.check_nonblocking("glob", &args), GateOutcome::Allow),
+                    "{path}"
+                );
+                let result = executor.execute_with_metadata("glob", &args).await;
+                assert!(
+                    !result.is_error && result.output.contains("$HOME/report.txt"),
+                    "{result:?}"
+                );
+            }
+        }
+
+        let _home = HomeGuard::set(&native_home);
+        assert!(matches!(
+            pm.check_nonblocking("read_file", &read),
+            GateOutcome::Allow
+        ));
+        let result = executor.execute_with_metadata("read_file", &read).await;
+        assert!(
+            !result.is_error && result.output.contains("home report"),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
@@ -4874,21 +4931,21 @@ mod tests {
 
         let safe_exact = ApprovalFingerprint::file_op_exact("file_write", Some("src/lib.rs"));
         assert!(
-            !super::stored_override_allows_sensitive_path(&safe_exact, None),
+            !super::stored_override_allows_sensitive_path(&safe_exact, |_| None),
             "exact non-sensitive path approval must not be treated as a sensitive-path override"
         );
 
         let skill_exact =
             ApprovalFingerprint::file_op_exact("file_write", Some(".astra/skills/rust/SKILL.md"));
         assert!(
-            !super::stored_override_allows_sensitive_path(&skill_exact, None),
+            !super::stored_override_allows_sensitive_path(&skill_exact, |_| None),
             "skill content is intentionally normal file content, not sensitive app state"
         );
 
         let sensitive_exact =
             ApprovalFingerprint::file_op_exact("file_write", Some(".astra/config.toml"));
         assert!(
-            super::stored_override_allows_sensitive_path(&sensitive_exact, None),
+            super::stored_override_allows_sensitive_path(&sensitive_exact, |_| None),
             "exact sensitive path approval should remain content-specific and reusable"
         );
     }

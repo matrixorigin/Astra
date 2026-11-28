@@ -1083,8 +1083,8 @@ impl PermissionSyncContext {
         }
     }
 
-    /// Use the local executor's shorthand for typed path admission. This
-    /// is an execution-host dependency, outside the inherited permissions.
+    /// Let the local dispatcher resolve typed shorthand for the selected
+    /// tool. This dependency stays on the execution host.
     pub fn with_path_resolver(
         mut self,
         resolve: super::path_sensitivity::ToolPathResolver,

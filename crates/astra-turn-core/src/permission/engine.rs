@@ -51,7 +51,7 @@ use astra_tools::agent_tool_contract::{
     AgentAction, AgentFanoutAction, agent_action_from_args, agent_fanout_action_from_args,
 };
 use serde_json::Value;
-use std::{cell::LazyCell, collections::BTreeSet};
+use std::{cell::LazyCell, collections::BTreeSet, path::PathBuf};
 
 use crate::action_compensation::{explicit_approval_reason, primary_approval_reason};
 use crate::approval_fingerprint::{ApprovalFingerprint, FingerprintedOverrides};
@@ -64,8 +64,8 @@ use crate::permission::match_target::{
 };
 use crate::permission::memory_profile::resolved_write_path;
 use crate::permission::path_sensitivity::{
-    PathSensitivity, ToolPathResolver, sensitive_path_match_for_shell_command,
-    sensitive_path_match_for_tool_args, sensitive_path_match_for_tool_args_with_resolver,
+    PathSensitivity, sensitive_path_match_for_shell_command, sensitive_path_match_for_tool_args,
+    sensitive_path_match_for_tool_args_with_resolver,
 };
 use crate::permission::types::{ManualApprovalPolicy, PermissionMode, PermissionSyncContext};
 use crate::safety_middleware::{SafetyMiddlewareDecision, evaluate_tool_safety_request};
@@ -530,8 +530,13 @@ fn evaluate_permission_once(
     approved_protected_write: bool,
 ) -> DecisionEnvelope {
     let mut trace = Vec::with_capacity(EVALUATION_ORDER.len());
+    let resolve_path = |path: &str| {
+        ctx.path_resolver
+            .filter(|_| provider_policy.is_none())
+            .and_then(|resolve| resolve(tool_name, path))
+    };
     let sensitive_path = LazyCell::new(|| {
-        sensitive_path_match_for_tool_args_with_resolver(tool_name, args, ctx.path_resolver)
+        sensitive_path_match_for_tool_args_with_resolver(tool_name, args, resolve_path)
     });
     let mut risk_tags = collect_risk_tags(tool_name, args, || sensitive_path.is_some());
     if let Some(policy) = provider_policy {
@@ -767,7 +772,14 @@ fn evaluate_permission_once(
     if let Some(hit) = sensitive_path.as_ref()
         && !(approved_protected_write && hit.sensitivity == PathSensitivity::WriteSensitive)
     {
-        match resolve_sensitive_path_guard(tool_name, args, ctx, &hit.token, &risk_tags) {
+        match resolve_sensitive_path_guard(
+            tool_name,
+            args,
+            ctx,
+            &hit.token,
+            &risk_tags,
+            resolve_path,
+        ) {
             GuardResolution::Continue(notes) => {
                 for note in notes {
                     push_skipped(&mut trace, EvaluationStep::SensitivePath, &note);
@@ -1551,6 +1563,7 @@ fn resolve_sensitive_path_guard(
     ctx: &PermissionSyncContext,
     path: &str,
     risk_tags: &[RiskTag],
+    resolve_path: impl FnOnce(&str) -> Option<PathBuf>,
 ) -> GuardResolution {
     let mut skipped_notes = Vec::new();
     if ctx.mode() == PermissionMode::Deny {
@@ -1567,7 +1580,7 @@ fn resolve_sensitive_path_guard(
     }
 
     if let Some((stored_override, allowed)) = fingerprinted_override_match(tool_name, args, ctx) {
-        if allowed && !stored_override_allows_sensitive_path(&stored_override, ctx.path_resolver) {
+        if allowed && !stored_override_allows_sensitive_path(&stored_override, resolve_path) {
             skipped_notes.push("broad session override cannot bypass sensitive path".to_string());
         } else if ctx.inherited.allowed_tools.is_some() {
             skipped_notes.push(
@@ -1719,7 +1732,7 @@ fn stored_override_allows_git_safety(stored: &ApprovalFingerprint) -> bool {
 
 pub fn stored_override_allows_sensitive_path(
     stored: &ApprovalFingerprint,
-    resolve_path: Option<ToolPathResolver>,
+    resolve_path: impl FnOnce(&str) -> Option<PathBuf>,
 ) -> bool {
     if let Some(command) = stored
         .command_exact

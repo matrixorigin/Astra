@@ -660,7 +660,8 @@ fn canonicalize_existing_or_nearest(path: &Path) -> Option<PathBuf> {
     }
 }
 
-pub fn path_requires_sensitive_gate(path: &str, access: PathAccess) -> Option<SensitivePathMatch> {
+#[cfg(test)]
+fn path_requires_sensitive_gate(path: &str, access: PathAccess) -> Option<SensitivePathMatch> {
     PathSensitivityContext::new(None).requires_gate(Path::new(path), path, access)
 }
 
@@ -670,17 +671,17 @@ pub fn sensitive_path_match_for_tool_args(
     tool_name: &str,
     args: &Value,
 ) -> Option<SensitivePathMatch> {
-    sensitive_path_match_for_tool_args_with_resolver(tool_name, args, None)
+    sensitive_path_match_for_tool_args_with_resolver(tool_name, args, |_| None)
 }
 
 /// Resolve shorthand only when the execution boundary defines it. Ordinary
 /// typed arguments are filenames, while Bash uses its own source syntax.
-pub type ToolPathResolver = fn(&str) -> Option<PathBuf>;
+pub type ToolPathResolver = fn(tool_name: &str, path: &str) -> Option<PathBuf>;
 
 pub(crate) fn sensitive_path_match_for_tool_args_with_resolver(
     tool_name: &str,
     args: &Value,
-    resolve_path: Option<ToolPathResolver>,
+    resolve_path: impl FnOnce(&str) -> Option<PathBuf>,
 ) -> Option<SensitivePathMatch> {
     if let Some(path) = path_hint_from_args(args)
         && !path.is_empty()
@@ -690,7 +691,7 @@ pub(crate) fn sensitive_path_match_for_tool_args_with_resolver(
         } else {
             PathAccess::Write
         };
-        let resolved = resolve_path.and_then(|resolve| resolve(&path));
+        let resolved = resolve_path(&path);
         return PathSensitivityContext::new(None).requires_gate(
             resolved.as_deref().unwrap_or_else(|| Path::new(&path)),
             &path,
@@ -2113,7 +2114,7 @@ mod tests {
             }
         }
 
-        let context = context.with_path_resolver(|path| home_join(path.strip_prefix("~/")?));
+        let context = context.with_path_resolver(|_, path| home_join(path.strip_prefix("~/")?));
         let local = evaluate_permission(
             "read_file",
             &serde_json::json!({"path": "~/note.txt"}),

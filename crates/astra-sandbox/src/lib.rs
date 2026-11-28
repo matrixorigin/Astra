@@ -27,7 +27,8 @@ pub use bash_ast::{
 };
 pub use bash_path_words::{
     BashPathScan, BashPathToken, bash_home_suffix, bash_parameter_suffix, bash_path_tokens,
-    decode_bash_path_word, mark_literal_bash_path_word, trim_bash_control_punctuation,
+    bash_tilde_suffix, decode_bash_path_word, mark_literal_bash_path_word,
+    trim_bash_control_punctuation,
 };
 pub use command::{
     BashCommandPathOperands, CommandRisk, SandboxCommandError, analyze_command_risks,

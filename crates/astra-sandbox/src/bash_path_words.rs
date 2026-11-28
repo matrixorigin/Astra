@@ -146,10 +146,7 @@ fn push_parameter_or_dollar(
     match chars.peek().copied() {
         Some(next) if next.is_ascii_alphabetic() || next == '_' => {
             word.push('$');
-            while let Some(ch) = chars.next_if(|ch| ch.is_ascii_alphanumeric() || *ch == '_') {
-                word.push(ch);
-                skip_line_continuations(chars);
-            }
+            push_parameter_name(word, chars);
             if matches!(chars.peek(), Some('"' | '\\'))
                 || quote.is_none() && chars.peek() == Some(&'\'')
             {
@@ -168,8 +165,13 @@ fn push_parameter_or_dollar(
             chars.next();
             // Preserve simple braced references. Other expansions stay
             // unresolved rather than acquiring a guessed path.
-            if let Some(len) = simple_parameter_len(chars.clone()) {
-                word.extend(chars.by_ref().take(len));
+            let mut parameter = chars.clone();
+            let name_start = word.len();
+            if push_parameter_name(word, &mut parameter) && parameter.next_if_eq(&'}').is_some() {
+                word.push('}');
+                *chars = parameter;
+            } else {
+                word.truncate(name_start);
             }
         }
         Some('{' | '(' | '[') => word.push('$'),
@@ -189,20 +191,19 @@ fn skip_line_continuations(chars: &mut Peekable<Chars<'_>>) {
     }
 }
 
-fn simple_parameter_len(mut chars: Peekable<Chars<'_>>) -> Option<usize> {
-    let first = chars.next()?;
-    if first != '_' && !first.is_ascii_alphabetic() {
-        return None;
+fn push_parameter_name(word: &mut String, chars: &mut Peekable<Chars<'_>>) -> bool {
+    skip_line_continuations(chars);
+    if !chars
+        .peek()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || *ch == '_')
+    {
+        return false;
     }
-    let mut len = 2;
-    for ch in chars {
-        match ch {
-            '}' => return Some(len),
-            ch if ch == '_' || ch.is_ascii_alphanumeric() => len += 1,
-            _ => return None,
-        }
+    while let Some(ch) = chars.next_if(|ch| ch.is_ascii_alphanumeric() || *ch == '_') {
+        word.push(ch);
+        skip_line_continuations(chars);
     }
-    None
+    true
 }
 
 // NUL cannot occur in an executable shell word. The two-byte annotations
@@ -263,9 +264,12 @@ pub fn mark_literal_bash_path_word(word: &mut String) {
 /// The suffix of a recognized home-directory reference, before literal
 /// annotations are decoded. An empty suffix denotes the home itself.
 pub fn bash_home_suffix(word: &str) -> Option<&str> {
-    word.strip_prefix('~')
-        .and_then(directory_suffix)
-        .or_else(|| bash_parameter_suffix(word, "HOME"))
+    bash_tilde_suffix(word, "~").or_else(|| bash_parameter_suffix(word, "HOME"))
+}
+
+/// Match an unquoted tilde anchor and return its relative suffix.
+pub fn bash_tilde_suffix<'a>(word: &'a str, anchor: &str) -> Option<&'a str> {
+    word.strip_prefix(anchor).and_then(directory_suffix)
 }
 
 pub fn bash_parameter_suffix<'a>(word: &'a str, parameter: &str) -> Option<&'a str> {
@@ -282,7 +286,7 @@ pub fn bash_parameter_suffix<'a>(word: &'a str, parameter: &str) -> Option<&'a s
 fn directory_suffix(suffix: &str) -> Option<&str> {
     match suffix {
         "" => Some(""),
-        tail => tail.strip_prefix('/'),
+        tail => Some(tail.strip_prefix('/')?.trim_start_matches('/')),
     }
 }
 
@@ -334,6 +338,11 @@ mod tests {
             ("~\\\n/fixture", Some("fixture")),
             (r#""$HOME"/fixture"#, Some("fixture")),
             (r#""${HOME}/fixture""#, Some("fixture")),
+            (
+                concat!(r#""${H"#, "\\", "\n", r#"OME}//fixture""#),
+                Some("fixture"),
+            ),
+            ("~//fixture", Some("fixture")),
             (r#""$"'HOME/fixture'"#, None),
             (r#"$HO"ME/fixture""#, None),
             (r#"$HO\ME/fixture"#, None),
