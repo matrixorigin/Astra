@@ -844,5 +844,41 @@ async fn corrupt_retention_source_rolls_back_the_new_check_and_event_sequence() 
         0
     );
 
+    // A deleted branch has already released its evidence, but its event
+    // still counts toward the Work-wide retention window.
+    sqlx::query(
+        "UPDATE work_events SET branch_id = ?
+         WHERE owner_id = ? AND work_id = ? AND event_seq = 6",
+    )
+    .bind(common::id("deleted-branch"))
+    .bind(&owner_id)
+    .bind(&work_id)
+    .execute(pool.get())
+    .await
+    .expect("simulate the retained event of a deleted branch");
+    repository
+        .record_check_run(check(
+            &owner_id,
+            &work_id,
+            &branch_id,
+            &criterion_id,
+            &new_check_id,
+        ))
+        .await
+        .expect("a deleted branch cannot block future event appends");
+    assert_eq!(check_count(&pool, &owner_id, &work_id).await, 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM work_events
+             WHERE owner_id = ? AND work_id = ? AND event_seq = 6",
+        )
+        .bind(&owner_id)
+        .bind(&work_id)
+        .fetch_one(pool.get())
+        .await
+        .expect("expired event count"),
+        0
+    );
+
     common::cleanup_work_owner(&pool, &owner_id).await;
 }

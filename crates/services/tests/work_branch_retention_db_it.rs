@@ -427,6 +427,36 @@ async fn branch_deletion_fence_waits_for_runs_and_invalidates_old_writer_authori
             .await,
         Err(SessionContextCoordinatorError::SessionLifecycleFenced)
     ));
+    let rebind_session = "UPDATE work_branches SET session_id = ?
+                          WHERE owner_id = ? AND work_id = ? AND branch_id = ?";
+    sqlx::query(rebind_session)
+        .bind(common::id("foreign-branch-session"))
+        .bind(&owner_id)
+        .bind(&work_id)
+        .bind(&branch_id)
+        .execute(pool.get())
+        .await
+        .expect("simulate a changed branch Session");
+    assert!(matches!(
+        deletion
+            .cleanup_session(
+                &WorkOwnerId::parse(&owner_id).unwrap(),
+                &WorkId::parse(&work_id).unwrap(),
+                &WorkBranchId::parse(&branch_id).unwrap(),
+                &admission.operation.operation_id,
+                &token,
+            )
+            .await,
+        Err(WorkBranchDeletionError::NeedsRepair(_))
+    ));
+    sqlx::query(rebind_session)
+        .bind(&session_id)
+        .bind(&owner_id)
+        .bind(&work_id)
+        .bind(&branch_id)
+        .execute(pool.get())
+        .await
+        .expect("restore branch Session");
     let cleaned = deletion
         .cleanup_session(
             &WorkOwnerId::parse(&owner_id).unwrap(),

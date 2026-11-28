@@ -756,14 +756,26 @@ impl DatabaseWorkBranchDeletionService {
         }
         let session_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(
-                 SELECT 1 FROM agent_sessions WHERE user_id = ? AND session_id = ?
-             )",
+                 SELECT 1 FROM agent_sessions
+                 WHERE user_id = b.owner_id AND session_id = b.session_id
+             )
+             FROM work_branches b
+             WHERE b.owner_id = ? AND b.work_id = ? AND b.branch_id = ?
+               AND b.session_id = ? AND b.deletion_operation_id = ?",
         )
         .bind(owner_id.as_str())
+        .bind(work_id.as_str())
+        .bind(branch_id.as_str())
         .bind(admission.session_id.as_str())
-        .fetch_one(self.pool.get())
+        .bind(operation_id)
+        .fetch_optional(self.pool.get())
         .await
-        .map_err(|source| database_error("check branch deletion session", source))?;
+        .map_err(|source| database_error("check branch deletion session", source))?
+        .ok_or_else(|| {
+            WorkBranchDeletionError::NeedsRepair(
+                "the deletion operation no longer owns the branch Session".into(),
+            )
+        })?;
         if session_exists {
             let outcome = crate::session_lifecycle::hard_delete_session(
                 self.pool.get(),
