@@ -302,7 +302,7 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
             .any(|column| column == "last_proposal_seq")
     );
     let event_columns = column_names(&pool, &schema, "work_events").await;
-    for expected in ["last_event_seq", "retained_from_event_seq"] {
+    for expected in ["last_event_seq", "retained_from_event_seq", "updated_at"] {
         assert!(event_columns.iter().any(|column| column == expected));
     }
     assert!(

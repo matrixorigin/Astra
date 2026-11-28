@@ -1,9 +1,9 @@
 mod common;
 
 use astra_services::work::{
-    DatabaseWorkRepository, WorkConflictResource, WorkEventCoverage, WorkEventPageLimit,
-    WorkEventQuery, WorkEventSeq, WorkGenesis, WorkId, WorkOwnerId, WorkRepository,
-    WorkRepositoryError,
+    DatabaseWorkRepository, WorkCatalogPageLimit, WorkCatalogQuery, WorkConflictResource,
+    WorkEventCoverage, WorkEventPageLimit, WorkEventQuery, WorkEventSeq, WorkGenesis, WorkId,
+    WorkOwnerId, WorkRepository, WorkRepositoryError,
 };
 use sqlx::Row;
 
@@ -362,6 +362,25 @@ async fn event_retention_advances_in_constant_work_at_the_window_boundary() {
     .await
     .expect("place event sequence at the retention boundary");
 
+    sqlx::query(
+        "UPDATE work_events SET updated_at = '2000-01-01 00:00:00'
+         WHERE owner_id = ? AND work_id = ? AND event_seq = 1",
+    )
+    .bind(&owner_id)
+    .bind(&work_id)
+    .execute(pool.get())
+    .await
+    .expect("set a known catalog activity timestamp");
+    let catalog_query = WorkCatalogQuery {
+        owner_id: WorkOwnerId::parse(&owner_id).expect("owner"),
+        before: None,
+        limit: WorkCatalogPageLimit::new(1).expect("limit"),
+    };
+    let before = repository
+        .list_catalog(catalog_query.clone())
+        .await
+        .expect("catalog before append");
+
     repository
         .propose_plan(event_proposal(
             &owner_id,
@@ -371,6 +390,13 @@ async fn event_retention_advances_in_constant_work_at_the_window_boundary() {
         ))
         .await
         .expect("append boundary event");
+
+    let after = repository
+        .list_catalog(catalog_query)
+        .await
+        .expect("catalog after append");
+    assert_eq!(after.entries[0].event_head.get(), 10001);
+    assert!(after.entries[0].last_activity_at > before.entries[0].last_activity_at);
 
     let sequence = sqlx::query(
         "SELECT last_event_seq, retained_from_event_seq

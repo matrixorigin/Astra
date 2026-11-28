@@ -29,7 +29,8 @@ pub(super) async fn append_event_with_payload_hash(
          SET retained_from_event_seq = CASE
                  WHEN last_event_seq >= ? THEN last_event_seq - ? ELSE 1
              END,
-             last_event_seq = last_event_seq + 1
+             last_event_seq = last_event_seq + 1,
+             updated_at = NOW(6)
          WHERE owner_id = ? AND work_id = ? AND event_seq = 1 AND last_event_seq < ?",
     )
     .bind(super::events::WORK_EVENT_RETENTION_PER_WORK - 1)

@@ -876,6 +876,7 @@ pub(crate) const WORK_EVENTS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS work
     last_event_seq BIGINT NULL,
     retained_from_event_seq BIGINT NULL,
     created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     PRIMARY KEY (owner_id, work_id, event_seq),
     UNIQUE KEY uq_work_event_source (owner_id, work_id, event_kind, source_ref),
     INDEX idx_work_events_branch_seq (owner_id, work_id, branch_id, event_seq),
