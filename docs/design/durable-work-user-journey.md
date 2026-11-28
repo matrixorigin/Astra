@@ -381,12 +381,10 @@ Run claims that operation stopped; repeating it requires inspecting current
 state. The same invocation identity is never automatically redelivered merely
 because its result was lost.
 
-Idle controller changes and recovery-point capture inspect actual Session
-execution occupancy under the same canonical Session/Run fences as Run admission. An
-active child, paused Run awaiting input, or terminal executor
-with a live owner lease blocks that boundary even when no Controller writer
-lease exists. Recovery capture reports active execution and publishes no point
-until that execution has settled.
+Idle controller changes inspect actual Session execution occupancy under the
+same canonical Session/Run fences as Run admission. An active child, paused Run
+awaiting input, or terminal executor with a live owner lease blocks the change
+even when no Controller writer lease exists.
 
 ## Unhappy paths
 
@@ -512,52 +510,9 @@ until that execution has settled.
   labels, and connection registry ids are never used as a checkout fallback.
   The identity file lives in Edge local state rather than the repository, so
   attestation does not manufacture a dirty workspace.
-- Recovery-point foundations now have one shared typed manifest for Work,
-  branch, Session cursor/context head, Run frontier, execution binding,
-  Workspace snapshot, Artifact references, and environment requirements. The
-  Workspace manifest validates the capture declaration shape, matching
-  fingerprints, canonical paths, content aggregates, file/blob digests,
-  symlink boundaries, and MatrixOne Git4Data source references. The Work
-  repository captures owner-scoped, idempotent boundaries in one transaction
-  after verifying Work/branch revisions, immutable graph basis, Session context
-  head, quiescent invocation state and execution binding. `captured` is logical
-  progress for observation; it does not promise file or unfinished Run restoration.
-  Sealed workspace publication reads only manifest/descriptor metadata at the
-  HTTP boundary, then verifies the full package and current Session/Work basis
-  and attaches its Artifact retention reference in the canonical transaction.
-  The HTTP read does not authorize content integrity; corruption after seal or
-  a changed basis rejects publication without leaving a recovery point. This
-  avoids loading the full package twice for one publication while retaining
-  the transaction's integrity boundary; the point remains `captured`. An exact
-  retry replays the original committed publication receipt; it does not certify
-  the current bytes again. The verified artifact GET remains the current-content
-  integrity boundary, including for corruption after a successful publication.
-  The retired two-commit preparing/mark-captured write API is removed. The logical capture
-  path is `POST /v1/works/{work}/branches/{branch}/recovery-points`; TUI exposes
-  it as `/work save` (with `/work checkpoint` as an alias), and Web lists the
-  resulting boundaries under **Saved progress**. The action is intentionally
-  explicit and non-restoring: it records the current conversation/Work point,
-  reports the missing workspace and effect coverage, and never silently
-  changes Session or execution authority. This is still not cross-Edge
-  migration or Server Run-owner recovery.
-- The shared Artifact catalog now has an owner-scoped, content-addressed byte
-  backend with resumable chunk puts, one artifact-level upload lease, temporary
-  reachability edges, and an atomic seal verifier. Work workspace capture reads
-  a canonical basis (including the opaque bound `logical_workspace_id`) before
-  local files are collected, echoes its five expectation fields at
-  upload admission, and rejects a changed Session/Work head instead of
-  relabelling an old filesystem snapshot. A verified Work artifact read returns
-  the typed manifest and deterministic blob layout, so a second Web/TUI/Edge
-  client can discover, download, and hash the package through the HTTP/SDK
-  boundary, without the uploader's in-memory state. Local capture and installation
-  are not wired into CLI, Web, or Rust Thin Client product flows; their unused Rust
-  implementations are retired. The shared package verifier remains responsible
-  for content integrity and symlink boundaries, hashing each unique blob once. Session
-  hard-delete refuses while a
-  preparing/captured/ready Work recovery point still depends on the Session
-  provenance; the canonical Work branch-deletion operation releases those
-  points before deleting the Session, so neither ordinary Session deletion nor
-  cleanup can silently discard a saved boundary.
+- Reopening a Work reads its current branch and committed Session transcript.
+  Work saved-progress capture, its Web panel, and its workspace snapshot
+  upload/download protocol are retired.
 - Work branch-control operations and Session handoff already implement
   authorized client-controller transfer with fencing and effect sealing. The
   Web force-takeover copy currently says `Moving this Work here`, which can be

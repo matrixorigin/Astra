@@ -86,7 +86,7 @@ pub(super) async fn admit_proposal(
         WorkRepositoryError::persistence("begin Work proposal transaction", source)
     })?;
     let sequence = query(
-        "SELECT last_proposal_seq FROM work_proposal_sequences
+        "SELECT last_proposal_seq FROM work_branches
          WHERE owner_id = ? AND work_id = ? AND branch_id = ? FOR UPDATE",
     )
     .bind(envelope.owner_id.as_str())
@@ -153,12 +153,11 @@ pub(super) async fn admit_proposal(
         )
     })?;
     let sequence_update = query(
-        "UPDATE work_proposal_sequences
-         SET last_proposal_seq = ?, updated_at = ?
+        "UPDATE work_branches
+         SET last_proposal_seq = ?
          WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
     )
     .bind(proposal_seq)
-    .bind(proposed_at.naive_utc())
     .bind(envelope.owner_id.as_str())
     .bind(envelope.work_id.as_str())
     .bind(envelope.branch_id.as_str())

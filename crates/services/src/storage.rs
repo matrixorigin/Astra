@@ -106,7 +106,7 @@ pub const AGENT_ID_LEN: usize = 255;
 pub const AGENT_EVENT_ID_LEN: usize = 128;
 static CORE_SCHEMA_INIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 const CORE_SCHEMA_CONTRACT_COMPONENT: &str = "astra-core";
-pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-11-28-v132";
+pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-11-28-v133";
 
 /// Serialize text for durable storage without buffering beyond its byte budget.
 pub(crate) fn encode_bounded_json<T: serde::Serialize>(
@@ -4350,89 +4350,11 @@ async fn ensure_core_schema_while_leased(
             reference_id VARCHAR(128) NOT NULL,
             created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
             CONSTRAINT chk_artifact_reference_kind CHECK (
-                reference_kind IN ('invocation_ledger', 'manifest', 'citation', 'recovery_point', 'session_transcript')
+                reference_kind IN ('invocation_ledger', 'manifest', 'citation', 'session_transcript')
             ),
             PRIMARY KEY (user_id, session_id, artifact_id, reference_kind, reference_id),
             INDEX idx_artifact_references_owner_reference
                 (user_id, session_id, reference_kind, reference_id, artifact_id)
-        )",
-    )
-    .execute(&pool)
-    .await?;
-
-    // Byte payloads are content-addressed and owner-scoped.  The catalog and
-    // its durable references remain the authority for access and retention;
-    // these rows only hold deduplicated bytes and the artifact-to-content
-    // edges needed by the verifier and garbage collector.
-    core_schema_create!(
-        pool,
-        "session_artifact_content_chunks",
-        "CREATE TABLE IF NOT EXISTS session_artifact_content_chunks (
-            user_id VARCHAR(128) NOT NULL,
-            content_digest CHAR(71) NOT NULL,
-            byte_size BIGINT UNSIGNED NOT NULL,
-            content LONGBLOB NOT NULL,
-            created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            PRIMARY KEY (user_id, content_digest),
-            INDEX idx_artifact_content_chunks_updated (user_id, updated_at, content_digest)
-        )",
-    )
-    .execute(&pool)
-    .await?;
-
-    core_schema_create!(
-        pool,
-        "session_artifact_content_refs",
-        "CREATE TABLE IF NOT EXISTS session_artifact_content_refs (
-            user_id VARCHAR(128) NOT NULL,
-            session_id VARCHAR(64) NOT NULL,
-            artifact_id VARCHAR(64) NOT NULL,
-            chunk_index BIGINT UNSIGNED NOT NULL,
-            content_digest CHAR(71) NOT NULL,
-            byte_size BIGINT UNSIGNED NOT NULL,
-            created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            PRIMARY KEY (user_id, session_id, artifact_id, chunk_index),
-            INDEX idx_artifact_content_refs_digest (user_id, content_digest)
-        )",
-    )
-    .execute(&pool)
-    .await?;
-
-    core_schema_create!(
-        pool,
-        "session_artifact_content_upload_leases",
-        "CREATE TABLE IF NOT EXISTS session_artifact_content_upload_leases (
-            user_id VARCHAR(128) NOT NULL,
-            session_id VARCHAR(64) NOT NULL,
-            artifact_id VARCHAR(64) NOT NULL,
-            expires_at DATETIME(6) NOT NULL,
-            created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            PRIMARY KEY (user_id, session_id, artifact_id),
-            INDEX idx_artifact_content_upload_leases_expiry
-                (user_id, expires_at, session_id, artifact_id)
-        )",
-    )
-    .execute(&pool)
-    .await?;
-
-    core_schema_create!(
-        pool,
-        "session_artifact_content_reservations",
-        "CREATE TABLE IF NOT EXISTS session_artifact_content_reservations (
-            user_id VARCHAR(128) NOT NULL,
-            session_id VARCHAR(64) NOT NULL,
-            artifact_id VARCHAR(64) NOT NULL,
-            content_digest CHAR(71) NOT NULL,
-            expires_at DATETIME(6) NOT NULL,
-            created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            PRIMARY KEY (user_id, session_id, artifact_id, content_digest),
-            INDEX idx_artifact_content_reservations_expiry
-                (user_id, expires_at, content_digest),
-            INDEX idx_artifact_content_reservations_digest
-                (user_id, content_digest, expires_at)
         )",
     )
     .execute(&pool)
@@ -4457,26 +4379,6 @@ async fn ensure_core_schema_while_leased(
     .execute(&pool)
     .await?;
 
-    core_schema_create!(pool, "skill_settings",
-        "CREATE TABLE IF NOT EXISTS skill_settings (
-            setting_id    VARCHAR(36) PRIMARY KEY,
-            skill_id      VARCHAR(36),
-            skill_name    VARCHAR(128) NOT NULL,
-            setting_name  VARCHAR(128) NOT NULL,
-            setting_value TEXT,
-            is_secret     SMALLINT NOT NULL DEFAULT 0,
-            scope_type    VARCHAR(32) NOT NULL DEFAULT 'global',
-            scope_id      VARCHAR(36),
-            updated_by    VARCHAR(128),
-            created_at    DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            updated_at    DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
-            UNIQUE INDEX idx_ss_skill_setting_scope (skill_name, setting_name, scope_type, scope_id),
-            INDEX idx_ss_skill (skill_name)
-        )",
-    )
-    .execute(&pool)
-    .await?;
-
     core_schema_create!(pool, "runtime_llm_trusted_domains",
         "CREATE TABLE IF NOT EXISTS runtime_llm_trusted_domains (
             domain_id     VARCHAR(36) PRIMARY KEY,
@@ -4490,26 +4392,6 @@ async fn ensure_core_schema_while_leased(
             updated_at    DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
             UNIQUE INDEX idx_rld_host_port (domain_host, domain_port),
             INDEX idx_rld_enabled (is_enabled)
-        )",
-    )
-    .execute(&pool)
-    .await?;
-
-    core_schema_create!(pool, "skill_resource_bindings",
-        "CREATE TABLE IF NOT EXISTS skill_resource_bindings (
-            binding_id    VARCHAR(36) PRIMARY KEY,
-            user_id       VARCHAR(128) NOT NULL,
-            skill_name    VARCHAR(128) NOT NULL,
-            resource_type VARCHAR(64) NOT NULL,
-            resource_key  VARCHAR(128) NOT NULL,
-            binding_name  VARCHAR(128) NOT NULL,
-            binding_value TEXT,
-            is_secret     SMALLINT NOT NULL DEFAULT 0,
-            updated_by    VARCHAR(128),
-            created_at    DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            updated_at    DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
-            INDEX idx_srb_user_skill (user_id, skill_name),
-            INDEX idx_srb_resource (resource_type, resource_key)
         )",
     )
     .execute(&pool)
@@ -5546,65 +5428,6 @@ async fn verify_core_schema_shape(
             "artifact_id",
         ],
     )?;
-    ensure_index_shape(
-        &indexes,
-        "session_artifact_content_chunks",
-        "PRIMARY",
-        &["user_id", "content_digest"],
-    )?;
-    ensure_index_shape(
-        &indexes,
-        "session_artifact_content_chunks",
-        "idx_artifact_content_chunks_updated",
-        &["user_id", "updated_at", "content_digest"],
-    )?;
-    ensure_index_shape(
-        &indexes,
-        "session_artifact_content_refs",
-        "PRIMARY",
-        &["user_id", "session_id", "artifact_id", "chunk_index"],
-    )?;
-    ensure_index_shape(
-        &indexes,
-        "session_artifact_content_refs",
-        "idx_artifact_content_refs_digest",
-        &["user_id", "content_digest"],
-    )?;
-    ensure_index_shape(
-        &indexes,
-        "session_artifact_content_upload_leases",
-        "PRIMARY",
-        &["user_id", "session_id", "artifact_id"],
-    )?;
-    ensure_index_shape(
-        &indexes,
-        "session_artifact_content_upload_leases",
-        "idx_artifact_content_upload_leases_expiry",
-        &["user_id", "expires_at", "session_id", "artifact_id"],
-    )?;
-    ensure_index_shape(
-        &indexes,
-        "session_artifact_content_reservations",
-        "PRIMARY",
-        &["user_id", "session_id", "artifact_id", "content_digest"],
-    )?;
-    for (index, expected_columns) in [
-        (
-            "idx_artifact_content_reservations_expiry",
-            &["user_id", "expires_at", "content_digest"][..],
-        ),
-        (
-            "idx_artifact_content_reservations_digest",
-            &["user_id", "content_digest", "expires_at"][..],
-        ),
-    ] {
-        ensure_index_shape(
-            &indexes,
-            "session_artifact_content_reservations",
-            index,
-            expected_columns,
-        )?;
-    }
     fail_if_obsolete_shape(
         pool,
         database,

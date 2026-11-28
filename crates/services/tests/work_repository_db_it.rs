@@ -305,8 +305,6 @@ async fn session_binding_is_owner_scoped_and_same_owner_conflict_rolls_back_ever
         "work_item_revisions",
         "work_graph_revisions",
         "work_branches",
-        "work_proposal_sequences",
-        "work_event_sequences",
         "work_events",
     ] {
         assert_eq!(
@@ -354,9 +352,9 @@ async fn event_retention_advances_in_constant_work_at_the_window_boundary() {
         .expect("Work genesis");
 
     sqlx::query(
-        "UPDATE work_event_sequences
+        "UPDATE work_events
          SET last_event_seq = 10000, retained_from_event_seq = 1
-         WHERE owner_id = ? AND work_id = ?",
+         WHERE owner_id = ? AND work_id = ? AND event_seq = 1",
     )
     .bind(&owner_id)
     .bind(&work_id)
@@ -376,7 +374,7 @@ async fn event_retention_advances_in_constant_work_at_the_window_boundary() {
 
     let sequence = sqlx::query(
         "SELECT last_event_seq, retained_from_event_seq
-         FROM work_event_sequences WHERE owner_id = ? AND work_id = ?",
+         FROM work_events WHERE owner_id = ? AND work_id = ? AND event_seq = 1",
     )
     .bind(&owner_id)
     .bind(&work_id)
@@ -393,7 +391,7 @@ async fn event_retention_advances_in_constant_work_at_the_window_boundary() {
             .expect("retained floor"),
         2
     );
-    let expired_event_count = sqlx::query(
+    let genesis_row_count = sqlx::query(
         "SELECT COUNT(*) AS count FROM work_events
          WHERE owner_id = ? AND work_id = ? AND event_seq = 1",
     )
@@ -401,12 +399,12 @@ async fn event_retention_advances_in_constant_work_at_the_window_boundary() {
     .bind(&work_id)
     .fetch_one(pool.get())
     .await
-    .expect("expired event count")
+    .expect("genesis row count")
     .try_get::<i64, _>("count")
     .expect("count");
     assert_eq!(
-        expired_event_count, 0,
-        "one append must prune exactly the event leaving the fixed window"
+        genesis_row_count, 1,
+        "the journal head stays on genesis while the visible window advances"
     );
     let boundary_event = sqlx::query(
         "SELECT event_kind FROM work_events
@@ -518,17 +516,8 @@ async fn event_pages_are_bounded_contiguous_owner_scoped_and_retention_explicit(
     ));
 
     sqlx::query(
-        "DELETE FROM work_events
+        "UPDATE work_events SET retained_from_event_seq = 2
          WHERE owner_id = ? AND work_id = ? AND event_seq = 1",
-    )
-    .bind(&owner_id)
-    .bind(&work_id)
-    .execute(pool.get())
-    .await
-    .expect("simulate completed retention of event 1");
-    sqlx::query(
-        "UPDATE work_event_sequences SET retained_from_event_seq = 2
-         WHERE owner_id = ? AND work_id = ?",
     )
     .bind(&owner_id)
     .bind(&work_id)

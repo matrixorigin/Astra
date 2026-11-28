@@ -75,7 +75,7 @@ per-attempt artifact-evidence list are also retired. Live assembly/SSE/CLI trace
 and actual provider evidence remain, without claiming to reproduce those lists.
 The diagnostic-only artifact reference counter is removed. An otherwise
 unreferenced artifact can expire at its existing deadline; canonical tool,
-transcript, recovery-point and other durable reference edges still protect it.
+transcript and other durable reference edges still protect it.
 
 The dedicated runtime-promotion reporting plane is retired. The built-in runtime
 has no producer of promotion verdicts; it no longer carries an empty verdict

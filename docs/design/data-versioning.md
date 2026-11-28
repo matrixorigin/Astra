@@ -50,8 +50,7 @@ Track versions or stable references for:
 
 ## Work branches and database administration
 
-Work branches use the owner-scoped Work contracts and canonical recovery-point
-capture. The legacy `/branches` create, diff, merge, delete, and cost-estimate
+Work branches use owner-scoped revision and Session context contracts. The legacy `/branches` create, diff, merge, delete, and cost-estimate
 routes are retired. They are not database administration: snapshot restore must
 never be exposed as an authenticated Work merge, and estimated costs require
 actual model pricing and usage evidence.

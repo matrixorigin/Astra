@@ -47,8 +47,7 @@ rules; provider discovery and exact-name duplicate validation remain.
 
 The unused Marketplace credential bucket and its POST/DELETE
 `/marketplace/credentials` API are retired. No runtime consumed those encrypted
-values. Skill configuration/resource bindings, CLI authentication and MCP binding
-credentials keep their existing owners. Existing encrypted bucket rows are not
+values. CLI authentication and MCP binding credentials keep their existing owners. Existing encrypted bucket rows are not
 automatically dropped, exported or migrated; the application no longer offers
 save or delete access to them. Owners control any existing-secret disposal
 separately. Fresh same-version deployments omit both retired tables and their

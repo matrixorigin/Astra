@@ -150,12 +150,6 @@ pub(crate) enum SlashBackgroundRead {
         profile: Option<String>,
         session_id: String,
     },
-    WorkRecoveryPointCapture {
-        api: astra_thin_client::ThinClient,
-        profile: Option<String>,
-        session_id: String,
-        request_id: String,
-    },
     WorkCatalog {
         api: astra_thin_client::ThinClient,
         profile: Option<String>,
@@ -221,7 +215,6 @@ pub(crate) enum WorkCommandRoute {
     Catalog,
     Tasks,
     Execution,
-    SaveProgress,
     Start(String),
     Continue { work_id: String, message: String },
     Retry(String),
@@ -237,7 +230,6 @@ pub(crate) fn work_command_route(args: &str) -> WorkCommandRoute {
         "" | "list" if remainder.trim().is_empty() => WorkCommandRoute::Catalog,
         "status" if remainder.trim().is_empty() => WorkCommandRoute::Tasks,
         "execution" if remainder.trim().is_empty() => WorkCommandRoute::Execution,
-        "save" | "checkpoint" if remainder.trim().is_empty() => WorkCommandRoute::SaveProgress,
         "start" if remainder.trim().is_empty() => WorkCommandRoute::MissingGoal,
         "start" => WorkCommandRoute::Start(remainder.trim().to_owned()),
         "continue" if remainder.trim().is_empty() => WorkCommandRoute::MissingContinueInput,
@@ -520,28 +512,6 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                     session_id,
                 })
             }
-            WorkCommandRoute::SaveProgress => {
-                let Some(session_id) = ctx
-                    .state
-                    .session_id
-                    .as_deref()
-                    .filter(|session_id| !session_id.is_empty())
-                    .map(str::to_owned)
-                else {
-                    ctx.show_error(
-                        "There is no Work checkpoint to save yet. Use `/work start <goal>` first, or `/work` to choose an existing task."
-                            .to_string(),
-                    );
-                    return SlashResult::Handled;
-                };
-                ctx.show_response("Saving Work progress…".to_string());
-                SlashResult::background_read(SlashBackgroundRead::WorkRecoveryPointCapture {
-                    api: ctx.api.clone(),
-                    profile: ctx.profile.map(str::to_owned),
-                    session_id,
-                    request_id: format!("tui-recovery-{}", uuid::Uuid::new_v4().simple()),
-                })
-            }
             WorkCommandRoute::MissingGoal => {
                 ctx.show_info(
                     "Start a tracked task in this TUI. Example: `/work start Fix the flaky API test`"
@@ -621,7 +591,7 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
             }
             WorkCommandRoute::Unsupported => {
                 ctx.show_error(
-                    "Usage: /work [start <goal> | list | status | continue <work-id> <message> | execution | save | retry <request-id>]".to_string(),
+                    "Usage: /work [start <goal> | list | status | continue <work-id> <message> | execution | retry <request-id>]".to_string(),
                 );
                 SlashResult::Handled
             }
@@ -4326,11 +4296,6 @@ mod routing_tests {
         assert_eq!(
             work_command_route(" execution "),
             WorkCommandRoute::Execution
-        );
-        assert_eq!(work_command_route("save"), WorkCommandRoute::SaveProgress);
-        assert_eq!(
-            work_command_route(" checkpoint "),
-            WorkCommandRoute::SaveProgress
         );
         assert_eq!(
             work_command_route("start ship the durable flow"),

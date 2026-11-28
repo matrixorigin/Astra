@@ -594,17 +594,6 @@ impl DatabaseWorkBranchCreationService {
                 "pending operation did not materialize one child branch".into(),
             ));
         }
-        sqlx::query(
-            "INSERT INTO work_proposal_sequences
-             (owner_id, work_id, branch_id, last_proposal_seq)
-             VALUES (?, ?, ?, 0)",
-        )
-        .bind(request.owner_id.as_str())
-        .bind(request.work_id.as_str())
-        .bind(admission.operation.child_branch_id.as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(|source| database_error("initialize child proposal sequence", source))?;
         let completion = sqlx::query(
             "UPDATE work_branch_creation_operations
              SET operation_state = 'succeeded', operation_outcome = 'created',

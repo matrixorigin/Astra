@@ -8,22 +8,6 @@ pub(super) async fn insert_genesis_event(
     event: &NewWorkEvent,
 ) -> Result<WorkEventSeq, WorkRepositoryError> {
     let event_seq = WorkEventSeq::INITIAL;
-    query(
-        "INSERT INTO work_event_sequences
-         (owner_id, work_id, last_event_seq, retained_from_event_seq)
-         VALUES (?, ?, 1, 1)",
-    )
-    .bind(event.owner_id.as_str())
-    .bind(event.work_id.as_str())
-    .execute(&mut **transaction)
-    .await
-    .map_err(|source| {
-        WorkRepositoryError::insert(
-            "insert Work event sequence",
-            WorkConflictResource::WorkEventSequence,
-            source,
-        )
-    })?;
     insert_event(transaction, event, event_seq, None).await?;
     Ok(event_seq)
 }
@@ -41,13 +25,12 @@ pub(super) async fn append_event_with_payload_hash(
     payload_hash: Option<&super::WorkContentHash>,
 ) -> Result<WorkEventSeq, WorkRepositoryError> {
     let updated = query(
-        "UPDATE work_event_sequences
+        "UPDATE work_events
          SET retained_from_event_seq = CASE
                  WHEN last_event_seq >= ? THEN last_event_seq - ? ELSE 1
              END,
-             last_event_seq = last_event_seq + 1,
-             updated_at = NOW(6)
-         WHERE owner_id = ? AND work_id = ? AND last_event_seq < ?",
+             last_event_seq = last_event_seq + 1
+         WHERE owner_id = ? AND work_id = ? AND event_seq = 1 AND last_event_seq < ?",
     )
     .bind(super::events::WORK_EVENT_RETENTION_PER_WORK - 1)
     .bind(super::events::WORK_EVENT_RETENTION_PER_WORK - 2)
@@ -64,8 +47,8 @@ pub(super) async fn append_event_with_payload_hash(
         ));
     }
     let sequence = query(
-        "SELECT last_event_seq, retained_from_event_seq FROM work_event_sequences
-         WHERE owner_id = ? AND work_id = ? LIMIT 1",
+        "SELECT last_event_seq, retained_from_event_seq FROM work_events
+         WHERE owner_id = ? AND work_id = ? AND event_seq = 1",
     )
     .bind(event.owner_id.as_str())
     .bind(event.work_id.as_str())
@@ -87,7 +70,8 @@ pub(super) async fn append_event_with_payload_hash(
         ));
     }
     insert_event(transaction, event, event_seq, payload_hash).await?;
-    if retained_floor > 1 {
+    // The genesis row owns the journal head and stays outside the retained page.
+    if retained_floor > 2 {
         prune_expired_event_fact(transaction, event, retained_floor - 1).await?;
         let deleted = query(
             "DELETE FROM work_events
@@ -166,8 +150,7 @@ async fn prune_expired_event_fact(
         | WorkEventKind::SubjectChanged
         | WorkEventKind::PlanProposed
         | WorkEventKind::CriteriaProposed
-        | WorkEventKind::ProposalRejected
-        | WorkEventKind::RecoveryPointCaptured => None,
+        | WorkEventKind::ProposalRejected => None,
     };
     if let Some((statement, entity)) = deletion {
         let deleted = query(statement)
@@ -193,12 +176,13 @@ async fn insert_event(
     event_seq: WorkEventSeq,
     payload_hash: Option<&super::WorkContentHash>,
 ) -> Result<(), WorkRepositoryError> {
+    let genesis_head = (event_seq == WorkEventSeq::INITIAL).then_some(1_i64);
     let insert_sql = matrixone_statement_with_null_shape(
         "INSERT INTO work_events
          (owner_id, work_id, event_seq, branch_id, event_kind, work_revision,
           goal_revision, criterion_set_revision, branch_revision, graph_revision, source_ref,
-          payload_hash)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          payload_hash, last_event_seq, retained_from_event_seq)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             event.branch_id.is_some(),
             event.work_revision.is_some(),
@@ -207,6 +191,8 @@ async fn insert_event(
             event.branch_revision.is_some(),
             event.graph_revision.is_some(),
             payload_hash.is_some(),
+            genesis_head.is_some(),
+            genesis_head.is_some(),
         ],
     );
     query(insert_sql)
@@ -222,6 +208,8 @@ async fn insert_event(
         .bind(event.graph_revision.map(|revision| revision.get()))
         .bind(event.source_ref.as_str())
         .bind(payload_hash.map(super::WorkContentHash::as_str))
+        .bind(genesis_head)
+        .bind(genesis_head)
         .execute(&mut **transaction)
         .await
         .map_err(|source| {

@@ -57,9 +57,9 @@ fn validate_acceptance_identity(
 
 async fn lock_acceptance_work_basis(
     transaction: &mut sqlx::Transaction<'_, MySql>,
-    proposal: &NewWorkPlanProposal,
-) -> Result<GraphRevision, WorkRepositoryError> {
-    let row = query(
+    acceptance: &WorkPlanProposalAcceptance,
+) -> Result<sqlx::mysql::MySqlRow, WorkRepositoryError> {
+    query(
         "SELECT w.work_revision, w.current_goal_revision, w.current_criteria_set_revision,
                 w.last_graph_revision,
                 CASE WHEN w.archived_at IS NULL THEN 0 ELSE 1 END AS work_archived,
@@ -70,12 +70,18 @@ async fn lock_acceptance_work_basis(
           AND cs.revision = w.current_criteria_set_revision
          WHERE w.owner_id = ? AND w.work_id = ? LIMIT 1 FOR UPDATE",
     )
-    .bind(proposal.owner_id.as_str())
-    .bind(proposal.work_id.as_str())
+    .bind(acceptance.owner_id.as_str())
+    .bind(acceptance.work_id.as_str())
     .fetch_optional(&mut **transaction)
     .await
     .map_err(|source| WorkRepositoryError::persistence("lock proposal Work basis", source))?
-    .ok_or(WorkRepositoryError::NotFound)?;
+    .ok_or(WorkRepositoryError::NotFound)
+}
+
+fn validate_acceptance_work_basis(
+    row: &sqlx::mysql::MySqlRow,
+    proposal: &NewWorkPlanProposal,
+) -> Result<GraphRevision, WorkRepositoryError> {
     let integer = |field: &'static str| {
         row.try_get::<i64, _>(field)
             .map_err(|source| WorkRepositoryError::corrupt("plan proposal Work basis", source))
@@ -247,8 +253,10 @@ pub(super) async fn accept_plan_proposal(
     let mut transaction = repository.pool.get().begin().await.map_err(|source| {
         WorkRepositoryError::persistence("begin plan proposal acceptance", source)
     })?;
+    // Work mutations that also lock a branch acquire the Work root first.
+    let work_basis = lock_acceptance_work_basis(&mut transaction, &acceptance).await?;
     query(
-        "SELECT last_proposal_seq FROM work_proposal_sequences
+        "SELECT last_proposal_seq FROM work_branches
          WHERE owner_id = ? AND work_id = ? AND branch_id = ? FOR UPDATE",
     )
     .bind(acceptance.owner_id.as_str())
@@ -337,8 +345,7 @@ pub(super) async fn accept_plan_proposal(
         });
     }
     let result = async {
-        let graph_revision =
-            lock_acceptance_work_basis(&mut transaction, &recorded.proposal).await?;
+        let graph_revision = validate_acceptance_work_basis(&work_basis, &recorded.proposal)?;
         let graph_change =
             load_acceptance_graph_change(&mut transaction, &recorded.proposal).await?;
         let prepared = super::graph_repository::prepare_graph_change(graph_change, graph_revision)?;

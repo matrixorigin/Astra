@@ -142,8 +142,8 @@ impl DatabaseWorkBranchComparisonService {
              JOIN work_branches b
                ON b.owner_id = w.owner_id AND b.work_id = w.work_id
               AND b.archived_at IS NULL
-             LEFT JOIN work_event_sequences es
-               ON es.owner_id = w.owner_id AND es.work_id = w.work_id
+             LEFT JOIN work_events es
+               ON es.owner_id = w.owner_id AND es.work_id = w.work_id AND es.event_seq = 1
              LEFT JOIN work_criterion_sets cs
                ON cs.owner_id = b.owner_id AND cs.work_id = b.work_id
               AND cs.revision = b.criteria_set_revision_ref

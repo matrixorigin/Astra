@@ -7,7 +7,6 @@ import type {
   WorkBranchComparisonReportV2,
   WorkOverviewV1,
   WorkBranchInteractionPageV1,
-  WorkRecoveryPointPageV1,
 } from "@astra/sdk";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ComponentProps } from "react";
@@ -412,72 +411,6 @@ function committedAttachment(): WorkBranchAttachmentV1 {
   };
 }
 
-function portableRecoveryPointPage(): WorkRecoveryPointPageV1 {
-  return {
-    schema_version: 1,
-    work_id: "work-1",
-    branch_id: "branch-1",
-    points: [
-      {
-        schema_version: 1,
-        work_id: "work-1",
-        branch_id: "branch-1",
-        recovery_point_id: "recovery-1",
-        request_id: "request-1",
-        status: "captured",
-        reason: "user_requested",
-        created_at: "2026-08-01T00:00:00Z",
-        updated_at: "2026-08-01T00:00:00Z",
-        manifest_hash: `sha256:${"a".repeat(64)}`,
-        work_revision: 2,
-        branch_revision: 1,
-        graph_revision: 1,
-        goal_revision: 1,
-        criteria_set_revision: 1,
-        session_cursor: {
-          completed_turn: 1,
-          journal_event_seq: 2,
-          conversation_seq: 2,
-          canonical_root_hash: `sha256:${"b".repeat(64)}`,
-          compaction_generation: 0,
-        },
-        execution: {
-          placement: "edge",
-          executor_id: "edge-1",
-          binding_generation: 1,
-        },
-        workspace: {
-          snapshot_id: "snapshot-1",
-          logical_workspace_id: "workspace-1",
-          manifest_hash: `sha256:${"c".repeat(64)}`,
-          content_root: `sha256:${"d".repeat(64)}`,
-          byte_size: 12,
-          complete: true,
-          artifact_id: "artifact-1",
-          artifact_type: "workspace_snapshot",
-          content_digest: `sha256:${"e".repeat(64)}`,
-        },
-        artifacts: [],
-        coverage: {
-          session_state: true,
-          work_state: true,
-          workspace: true,
-          run_frontier: false,
-          artifacts: false,
-        },
-        capabilities: {
-          can_restore_conversation: false,
-          can_continue_in_original_environment: false,
-          has_portable_workspace: true,
-          requires_target_environment_check: true,
-          requires_effect_review: false,
-        },
-      },
-    ],
-    next_cursor: null,
-  };
-}
-
 function forkOperation(
   overrides: Partial<WorkBranchCreationOperationV1> = {},
 ): WorkBranchCreationOperationV1 {
@@ -834,27 +767,6 @@ test("keeps the latest Work observation when the polling cadence changes", async
     vi.useRealTimers();
     vi.restoreAllMocks();
   }
-});
-
-test("describes a saved portable workspace package without promising conversation restore", () => {
-  render(
-    <TestWorkOverviewPage
-      initial={snapshot()}
-      recoveryPoints={portableRecoveryPointPage()}
-    />,
-  );
-
-  expect(
-    screen.getByText(
-      "Conversation, Work state, and a verified workspace package are recorded at stable points.",
-    ),
-  ).toBeVisible();
-  expect(
-    screen.getByText(
-      "The verified workspace package can be downloaded through the Work API. Conversation restore and live environment migration still require an explicit target check.",
-    ),
-  ).toBeVisible();
-  expect(screen.queryByText(/Code files are not included yet/u)).not.toBeInTheDocument();
 });
 
 test("keeps retrying the server projection while an observed event is unapplied", async () => {

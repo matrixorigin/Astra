@@ -616,16 +616,23 @@ are also retired. They do not create database snapshots or expose lineage
 traversal. Skill registry/install and canonical `/events` APIs remain.
 
 The seven Work `patch-artifacts`, `patch-materializations` and `patch-commits`
-paths are also retired for all their methods. Work branches, graphs, evidence,
-recovery-point capture and ordinary authorized Git tools remain. No replacement
-patch API or compatibility route is registered.
+paths are also retired for all their methods. The Work branch
+`recovery-points`, `workspace-recovery-basis` and
+`workspace-recovery-artifacts` routes have been removed, including chunk and
+seal subroutes. Work progress is available through the branch observation and
+transcript APIs.
+
+Skill `/skills/{skill_name}/config...` and
+`/skills/{skill_name}/resources...` registration routes are retired.
+Configured Skill loading and live MCP resource discovery use their respective
+Skill and MCP owners.
 
 Run projection no longer includes the prompt-hash `observability` object. Session
 `projection_observability` no longer contains `prompt_request_count` or
 `latest_prompt_request`; canonical heads and actual model-request coverage remain.
 Session state also omits `latest_context_manifest`. Artifact responses omit
 `referenced_by_manifest_count`; only the retired diagnostic counter is removed.
-Real durable reference edges, citation counts and upload retention remain.
+Durable reference edges and citation counts still govern JSON artifact retention.
 The retired hash-diff history is not equivalent to measured provider cache usage.
 
 `POST /sessions/{id}/resume` returns canonical hydration (`session_id`,
@@ -639,7 +646,7 @@ activating the Session. Corrupt canonical state fails without activation.
 Agent configuration CRUD (`/agents`, `/agents/{agent_id}`), personal Skill
 sources/versions/activation (`/skills/user...`) and `/admin/model-router/...`
 are removed. Edge registration/heartbeat, AgentBindings, executable Skill
-registry/install/configuration and deterministic Auto remain. The platform
+registry/install and deterministic Auto remain. The platform
 snapshot omits `agents`; Session state omits `state_summary` and `anchor_memory`.
 Artifact responses omit `referenced_by_state_items_count`, and reference requests
 reject `state_item`. Explain assembly omits and rejects `edge_memory_selection`.

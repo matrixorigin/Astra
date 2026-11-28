@@ -533,13 +533,6 @@ async fn sibling_branches_allocate_distinct_successors_from_one_item_revision() 
     .await
     .expect("sibling branch");
 
-    // The explicit sibling fixture needs the proposal admission row that
-    // production branch creation installs alongside work_branches.
-    sqlx::query(
-        "INSERT INTO work_proposal_sequences (owner_id, work_id, branch_id, last_proposal_seq) VALUES (?, ?, ?, 0)",
-    ).bind(&owner_id).bind(&work_id).bind(&sibling_branch)
-        .execute(pool.get()).await.expect("sibling proposal sequence");
-
     let replan = |branch_id: &str, objective: &str| {
         let mut plan = proposal(
             &owner_id,
@@ -835,7 +828,7 @@ async fn acceptance_event_conflict_rolls_back_graph_items_branch_and_proposal() 
          JOIN works w ON w.owner_id = p.owner_id AND w.work_id = p.work_id
          JOIN work_branches b ON b.owner_id = p.owner_id AND b.work_id = p.work_id
           AND b.branch_id = p.branch_id
-         JOIN work_event_sequences es ON es.owner_id = p.owner_id AND es.work_id = p.work_id
+         JOIN work_events es ON es.owner_id = p.owner_id AND es.work_id = p.work_id AND es.event_seq = 1
          WHERE p.owner_id = ? AND p.work_id = ? AND p.proposal_id = ?",
     )
     .bind(&owner_id)
@@ -949,7 +942,7 @@ async fn competing_proposal_acceptances_have_one_complete_winner() {
          JOIN works w ON w.owner_id = p.owner_id AND w.work_id = p.work_id
          JOIN work_branches b ON b.owner_id = p.owner_id AND b.work_id = p.work_id
           AND b.branch_id = p.branch_id
-         JOIN work_event_sequences es ON es.owner_id = p.owner_id AND es.work_id = p.work_id
+         JOIN work_events es ON es.owner_id = p.owner_id AND es.work_id = p.work_id AND es.event_seq = 1
          WHERE p.owner_id = ? AND p.work_id = ? AND p.proposal_id = ?",
     )
     .bind(&owner_id)

@@ -35,50 +35,8 @@ pub enum WorkConflictResource {
     WorkItemRevision,
     CheckRunIdentity,
     AcceptanceDecisionIdentity,
-    WorkEventSequence,
     WorkEventIdentity,
     WorkProposalIdentity,
-    RecoveryPointIdentity,
-    RecoveryPointRequest,
-}
-
-/// Typed lifecycle blockers for a recovery-point capture. HTTP adapters use
-/// these variants to choose an actionable status without parsing explanatory
-/// prose, while the Display text remains useful in local logs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-pub enum WorkRecoveryPointBlocker {
-    #[error("the Work Session is unavailable for a stable capture")]
-    SessionUnavailable,
-    #[error("the Work branch Session changed during capture admission")]
-    SessionChanged,
-    #[error("the Work or branch revision changed; refresh before saving progress")]
-    BasisChanged,
-    #[error(
-        "the branch plan basis is behind the current Work plan; refresh before saving progress"
-    )]
-    BranchBasisChanged,
-    #[error("the Work Run is still active; finish or pause it before saving progress")]
-    ActiveRun,
-    #[error("the Work Session still has an active turn reservation")]
-    ActiveReservation,
-    #[error("the Work Session has an unresolved tool invocation")]
-    UnresolvedInvocation,
-    #[error("the Work execution environment is changing or needs attention")]
-    ExecutionChanging,
-    #[error("the Session context head changed since capture began")]
-    ContextChanged,
-    #[error("the Session execution binding changed since capture began")]
-    ExecutionChanged,
-    #[error("the current Edge executor has no canonical identity")]
-    EdgeIdentityMissing,
-    #[error("the current executor kind is not recoverable")]
-    UnsupportedExecutor,
-    #[error("the canonical Session context is missing or requires repair")]
-    ContextUnavailable,
-    #[error("the workspace recovery package is missing or not sealed")]
-    WorkspaceArtifactUnavailable,
-    #[error("the sealed workspace recovery package failed integrity verification")]
-    WorkspaceArtifactInvalid,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,8 +123,6 @@ pub enum WorkRepositoryError {
     BranchActive,
     #[error("the Work branch has a durable deletion in progress")]
     BranchDeleting,
-    #[error("Work recovery point cannot be captured: {reason}")]
-    RecoveryPointNotCapturable { reason: WorkRecoveryPointBlocker },
     #[error("branch retention has a stale or incoherent {resource:?} basis")]
     StaleBranchRetention {
         resource: super::WorkBranchRetentionBasisResource,
@@ -1037,24 +993,6 @@ async fn insert_genesis_rows(
         WorkRepositoryError::insert(
             "bind initial Work branch",
             WorkConflictResource::BranchSessionBinding,
-            source,
-        )
-    })?;
-
-    query(
-        "INSERT INTO work_proposal_sequences
-         (owner_id, work_id, branch_id, last_proposal_seq)
-         VALUES (?, ?, ?, 0)",
-    )
-    .bind(owner_id)
-    .bind(work_id)
-    .bind(branch_id)
-    .execute(&mut **transaction)
-    .await
-    .map_err(|source| {
-        WorkRepositoryError::insert(
-            "insert plan proposal sequence",
-            WorkConflictResource::WorkProposalIdentity,
             source,
         )
     })?;

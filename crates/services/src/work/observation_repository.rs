@@ -49,9 +49,9 @@ const SELECT_DECLARED_WORK_OBSERVATION_SQL: &str = "SELECT
     gr.edge_count AS graph_edge_count,
     gr.manifest_hash AS graph_manifest_hash
 FROM works w
-LEFT JOIN work_event_sequences es
+LEFT JOIN work_events es
   ON es.owner_id = w.owner_id
- AND es.work_id = w.work_id
+ AND es.work_id = w.work_id AND es.event_seq = 1
 LEFT JOIN work_criterion_sets cs
   ON cs.owner_id = w.owner_id
  AND cs.work_id = w.work_id

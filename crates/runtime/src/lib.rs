@@ -174,9 +174,6 @@ pub use astra_services::{
         ModelUsageBrief, SessionAuditService, ToolUsageBrief, UnconfiguredSessionAuditService,
     },
     session_journal,
-    skill_config::{
-        DatabaseSkillConfigService, SkillConfigService, UnconfiguredSkillConfigService,
-    },
     skills::{DatabaseSkillService, SkillRecord, SkillService, UnconfiguredSkillService},
 };
 

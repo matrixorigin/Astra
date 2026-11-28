@@ -44,7 +44,7 @@ primary key prevents identity reuse without a separate identity table.
 
 ## Canonical storage for Work and server coordination
 
-The fresh schema contains 91 table declarations, including 19 Work tables.
+The fresh schema contains 81 table declarations, including 16 Work tables.
 The Work root stores the initial goal. A terminal attempt stores the graph
 revision and control epoch it finalized, with one winner per branch graph.
 The establishment operation retains the exact trigger attempts for its
@@ -58,14 +58,22 @@ The schema component row owns its bootstrap lease and publishes the complete
 table manifest with the readiness version in one fenced update. The account
 row owns the two built-in role grants, `astra_admin` and `astra_user`. The
 runtime sweeper row retains its tool-compaction cursor across lease takeovers.
-These changes ship with fresh schema contract v132.
+The Work genesis event owns the journal head and retained floor. It stays in
+storage once the visible replay window has moved past it. Branch rows own the
+proposal high-water mark. Provider admission stores fixed-window counts and
+one pacing clock per bucket in the same optional table.
+
+Fresh schema contract v133 retires Work saved-progress capture and the
+workspace snapshot upload protocol. Web Work pages read the current branch and
+its committed transcript directly. Artifact retention uses the existing JSON
+catalog and durable reference edges. The skill settings and resource-binding
+APIs are retired alongside their registration tables.
 
 ## Persistence simplification boundary
 
 The v120 production schema inventory contained 112 table declarations. The earlier
 retirement of diagnostic projections and separation of immutable Run openings
-are already part of the baseline. This wave removes the five authoring and
-adaptation tables listed below; it adds no replacement table.
+are already part of the baseline. Earlier waves retired duplicate diagnostics and unused authoring state.
 
 | Journey | Boundary and disposition |
 | --- | --- |
@@ -74,14 +82,13 @@ adaptation tables listed below; it adds no replacement table.
 | Canonical Context, fork and handoff | Preserve heads, immutable nodes, pins, receipts and execution switching. |
 | Event audit and other diagnostics | Preserve the event DAG, semantic/model evidence and identity-collision diagnostics. Generic Context/Decision captures and Server harness snapshot products are retired. |
 | Inference and model routing | Preserve physical provider identity, admission, settlement, usage and route policy; metrics remain a derived projection. |
-| Tools and artifacts | Preserve uncertain-effect recovery, durable reference edges, upload leases, reservations and sealed bytes. |
+| Tools and artifacts | Preserve uncertain-effect recovery and owner-scoped JSON artifacts with durable references. |
 | Workspace, agents, Edge and messaging | Preserve selected provider ownership, dispatch and message coordination. |
 | MCP and skills | Preserve installed capabilities, credentials and version/evaluation journeys. MCP discovery remains a projection. |
 | Plan, session state and semantic reads | Preserve actual authoring gates, owner state and read observations; Work is not an automatic replacement for these callers. |
 | Quotas, bootstrap and maintenance | Preserve admission limits, schema ownership and bounded maintenance progress. |
 | Work roots, revisions, decisions and operations | Preserve branches, evidence, ordering, recovery and cross-Session operations; do not replace sequence high-water marks with retained-row MAX. |
 | Run terminal delivery | Persist outcomes in the Run journal and use the existing Run replay and status APIs. |
-| Work saved-progress capture | Preserve real capture, package/download and artifact/Context retention. |
 
 The earlier wave removed prompt hash-diff diagnostics (two tables),
 legacy database-versioning HTTP checkpoints (one), Work-specific patch

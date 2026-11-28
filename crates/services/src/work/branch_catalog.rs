@@ -255,8 +255,8 @@ impl DatabaseWorkBranchCatalogService {
              JOIN work_branches b
                ON b.owner_id = w.owner_id AND b.work_id = w.work_id
               AND b.archived_at IS NULL
-             LEFT JOIN work_event_sequences es
-               ON es.owner_id = w.owner_id AND es.work_id = w.work_id
+             LEFT JOIN work_events es
+               ON es.owner_id = w.owner_id AND es.work_id = w.work_id AND es.event_seq = 1
              LEFT JOIN agent_runs active
            ON active.user_id = w.owner_id AND active.session_id = b.session_id
           AND active.parent_run_id IS NULL AND active.retry_of IS NULL

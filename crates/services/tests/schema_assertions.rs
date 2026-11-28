@@ -167,7 +167,7 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
         .await
         .expect("load generated core schema table authority");
     assert!(
-        contracts.len() >= 84,
+        contracts.len() >= 75,
         "bootstrap must publish the complete generated authority, got {} claims",
         contracts.len()
     );
@@ -179,7 +179,8 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
     assert!(missing.is_empty(), "missing catalog tables: {missing:?}");
     assert!(contracts.iter().all(|table| table.ddl_sha256.len() == 64));
     for expected in [
-        "work_proposal_sequences",
+        "work_branches",
+        "work_events",
         "work_proposals",
         "auth_refresh_tokens",
     ] {
@@ -193,6 +194,16 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
         );
     }
     for retired in [
+        "skill_settings",
+        "skill_resource_bindings",
+        "llm_provider_admission_pacing",
+        "work_event_sequences",
+        "work_proposal_sequences",
+        "work_recovery_points",
+        "session_artifact_content_chunks",
+        "session_artifact_content_refs",
+        "session_artifact_content_upload_leases",
+        "session_artifact_content_reservations",
         "context_manifests",
         "context_manifest_items",
         "work_patch_artifacts",
@@ -284,9 +295,18 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
             "retired additive-only proposal column must not survive the clean schema cut: {retired}"
         );
     }
+    let branch_columns = column_names(&pool, &schema, "work_branches").await;
     assert!(
-        !column_names(&pool, &schema, "work_proposal_sequences")
-            .await
+        branch_columns
+            .iter()
+            .any(|column| column == "last_proposal_seq")
+    );
+    let event_columns = column_names(&pool, &schema, "work_events").await;
+    for expected in ["last_event_seq", "retained_from_event_seq"] {
+        assert!(event_columns.iter().any(|column| column == expected));
+    }
+    assert!(
+        !branch_columns
             .iter()
             .any(|column| column == "pending_count"),
         "pending rows are the sole bounded queue truth; do not restore a mutable counter"

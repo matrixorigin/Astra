@@ -50,7 +50,6 @@ export default async function WorkPage({
       executionResult,
       transcriptResult,
       archivedBranchesResult,
-      recoveryPointsResult,
       interactionsResult,
     ] =
       await Promise.allSettled([
@@ -66,7 +65,6 @@ export default async function WorkPage({
       runtime.sdk.getWorkBranchExecution(workId, branchId),
       runtime.sdk.getWorkBranchTranscript(workId, branchId, { limit: 50 }),
       runtime.sdk.listArchivedWorkBranches(workId, { limit: 20 }),
-      runtime.sdk.listWorkBranchRecoveryPoints(workId, branchId, { limit: 10 }),
       runtime.sdk.getWorkBranchInteractions(workId, branchId),
     ]);
     const readOrThrow = <T,>(result: PromiseSettledResult<T>): T | null => {
@@ -104,7 +102,6 @@ export default async function WorkPage({
         initialExecution={readOrThrow(executionResult)}
         transcript={readOrThrow(transcriptResult)}
         archivedBranches={readOrThrow(archivedBranchesResult)}
-        recoveryPoints={readOrThrow(recoveryPointsResult)}
         initialInteractions={readOrThrow<WorkBranchInteractionPageV1>(interactionsResult)}
       />
     );

@@ -23,12 +23,12 @@ pub(super) async fn list_events(
                 e.event_seq, e.branch_id, e.event_kind, e.work_revision, e.goal_revision,
                 e.criterion_set_revision, e.branch_revision, e.graph_revision, e.source_ref,
                 DATE_FORMAT(e.created_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS created_at
-         FROM work_event_sequences s
+         FROM work_events s
          LEFT JOIN work_events e
            ON e.owner_id = s.owner_id AND e.work_id = s.work_id
           AND e.owner_id = ? AND e.work_id = ? AND e.event_seq > ?
           AND e.event_seq BETWEEN s.retained_from_event_seq AND s.last_event_seq
-         WHERE s.owner_id = ? AND s.work_id = ?
+         WHERE s.owner_id = ? AND s.work_id = ? AND s.event_seq = 1
          ORDER BY e.event_seq LIMIT ?",
     )
     .bind(owner_id)

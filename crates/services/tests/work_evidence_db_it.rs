@@ -784,9 +784,9 @@ async fn corrupt_retention_source_rolls_back_the_new_check_and_event_sequence() 
     .await
     .expect("simulate corrupt missing check detail");
     sqlx::query(
-        "UPDATE work_event_sequences
+        "UPDATE work_events
          SET last_event_seq = 10005, retained_from_event_seq = 6
-         WHERE owner_id = ? AND work_id = ?",
+         WHERE owner_id = ? AND work_id = ? AND event_seq = 1",
     )
     .bind(&owner_id)
     .bind(&work_id)
@@ -813,8 +813,8 @@ async fn corrupt_retention_source_rolls_back_the_new_check_and_event_sequence() 
         "the new check insert must roll back with retention failure"
     );
     let sequence = sqlx::query(
-        "SELECT last_event_seq, retained_from_event_seq FROM work_event_sequences
-         WHERE owner_id = ? AND work_id = ?",
+        "SELECT last_event_seq, retained_from_event_seq FROM work_events
+         WHERE owner_id = ? AND work_id = ? AND event_seq = 1",
     )
     .bind(&owner_id)
     .bind(&work_id)

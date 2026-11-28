@@ -407,7 +407,6 @@ const TUI_WORK_SUBCOMMANDS: &[(&str, &str)] = &[
         "Inspect or change the Edge that runs this Work",
     ),
     ("retry", "Retry an unconfirmed Work request"),
-    ("save", "Save a recovery point for this Work"),
 ];
 // The bare command opens the editor; `edit` is only an alias.
 const TUI_CONFIG_SUBCOMMANDS: &[(&str, &str)] = &[];
