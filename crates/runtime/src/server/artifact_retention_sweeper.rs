@@ -394,6 +394,7 @@ pub(crate) fn spawn_artifact_retention_sweeper(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::Row;
 
     async fn setup_live_pool() -> SharedPool {
         assert_eq!(
