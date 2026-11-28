@@ -1,3 +1,4 @@
+use super::proposal_queue::{load_terminal_proposal, lock_proposal};
 use super::proposal_repository::decode_recorded;
 use super::repository::{
     DatabaseWorkRepository, WorkProposalBasisResource, WorkRepositoryError, invalid_mutation,
@@ -123,11 +124,11 @@ fn validate_acceptance_work_basis(
     current.checked_next().map_err(invalid_mutation)
 }
 
-async fn load_acceptance_graph_change(
+async fn lock_acceptance_branch_basis(
     transaction: &mut sqlx::Transaction<'_, MySql>,
-    proposal: &NewWorkPlanProposal,
-) -> Result<WorkGraphChange, WorkRepositoryError> {
-    let row = query(
+    acceptance: &WorkPlanProposalAcceptance,
+) -> Result<sqlx::mysql::MySqlRow, WorkRepositoryError> {
+    query(
         "SELECT b.branch_revision, b.goal_revision_ref, b.criteria_set_revision_ref,
                 b.current_graph_revision,
                 CASE WHEN b.archived_at IS NULL THEN 0 ELSE 1 END AS branch_archived,
@@ -137,15 +138,21 @@ async fn load_acceptance_graph_change(
          LEFT JOIN work_graph_revisions gr
            ON gr.owner_id = b.owner_id AND gr.work_id = b.work_id
           AND gr.revision = b.current_graph_revision
-         WHERE b.owner_id = ? AND b.work_id = ? AND b.branch_id = ? LIMIT 1",
+         WHERE b.owner_id = ? AND b.work_id = ? AND b.branch_id = ? LIMIT 1 FOR UPDATE",
     )
-    .bind(proposal.owner_id.as_str())
-    .bind(proposal.work_id.as_str())
-    .bind(proposal.branch_id.as_str())
+    .bind(acceptance.owner_id.as_str())
+    .bind(acceptance.work_id.as_str())
+    .bind(acceptance.branch_id.as_str())
     .fetch_optional(&mut **transaction)
     .await
-    .map_err(|source| WorkRepositoryError::persistence("load proposal graph basis", source))?
-    .ok_or(WorkRepositoryError::NotFound)?;
+    .map_err(|source| WorkRepositoryError::persistence("lock proposal graph basis", source))?
+    .ok_or(WorkRepositoryError::NotFound)
+}
+
+fn prepare_acceptance_graph_change(
+    row: &sqlx::mysql::MySqlRow,
+    proposal: &NewWorkPlanProposal,
+) -> Result<WorkGraphChange, WorkRepositoryError> {
     let integer = |field: &'static str| {
         row.try_get::<i64, _>(field)
             .map_err(|source| WorkRepositoryError::corrupt("plan proposal branch basis", source))
@@ -246,70 +253,60 @@ async fn load_acceptance_graph_change(
     })
 }
 
-pub(super) async fn accept_plan_proposal(
-    repository: &DatabaseWorkRepository,
-    acceptance: WorkPlanProposalAcceptance,
+fn replay_plan_acceptance(
+    recorded: RecordedWorkPlanProposal,
+    acceptance: &WorkPlanProposalAcceptance,
 ) -> Result<RecordedWorkPlanProposal, WorkRepositoryError> {
-    let mut transaction = repository.pool.get().begin().await.map_err(|source| {
-        WorkRepositoryError::persistence("begin plan proposal acceptance", source)
-    })?;
-    // Work mutations that also lock a branch acquire the Work root first.
-    let work_basis = lock_acceptance_work_basis(&mut transaction, &acceptance).await?;
-    query(
-        "SELECT last_proposal_seq FROM work_branches
-         WHERE owner_id = ? AND work_id = ? AND branch_id = ? FOR UPDATE",
-    )
-    .bind(acceptance.owner_id.as_str())
-    .bind(acceptance.work_id.as_str())
-    .bind(acceptance.branch_id.as_str())
-    .fetch_optional(&mut *transaction)
-    .await
-    .map_err(|source| WorkRepositoryError::persistence("lock plan proposal sequence", source))?
-    .ok_or(WorkRepositoryError::NotFound)?;
-    let row = query(
-        "SELECT owner_id, work_id, proposal_id, branch_id, proposal_seq, proposal_kind,
-                expected_work_revision, expected_goal_revision,
-                expected_criteria_set_revision, expected_branch_revision,
-                expected_graph_revision, payload_json, payload_hash,
-                item_change_count, dependency_change_count, criterion_count, source_kind, source_ref,
-                status, resolution_ref,
-                result_work_revision, result_criteria_set_revision,
-                result_branch_revision, result_graph_revision,
-                DATE_FORMAT(proposed_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS proposed_at,
-                DATE_FORMAT(expires_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS expires_at,
-                DATE_FORMAT(resolved_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS resolved_at
-         FROM work_proposals
-         WHERE owner_id = ? AND work_id = ? AND proposal_id = ? LIMIT 1 FOR UPDATE",
-    )
-    .bind(acceptance.owner_id.as_str())
-    .bind(acceptance.work_id.as_str())
-    .bind(acceptance.proposal_id.as_str())
-    .fetch_optional(&mut *transaction)
-    .await
-    .map_err(|source| WorkRepositoryError::persistence("lock plan proposal", source))?
-    .ok_or(WorkRepositoryError::NotFound)?;
-    let mut recorded = decode_recorded(&row)?;
-    validate_acceptance_identity(&recorded, &acceptance)?;
     if recorded.status == WorkProposalStatus::Accepted
         && recorded
             .resolution
             .as_ref()
             .is_some_and(|resolution| resolution.resolution_ref == acceptance.resolution_ref)
     {
-        transaction.rollback().await.map_err(|source| {
-            WorkRepositoryError::persistence("release accepted proposal lock", source)
-        })?;
         return Ok(recorded);
     }
+    Err(WorkRepositoryError::WorkProposalAlreadyResolved {
+        status: recorded.status,
+    })
+}
+
+pub(super) async fn accept_plan_proposal(
+    repository: &DatabaseWorkRepository,
+    acceptance: WorkPlanProposalAcceptance,
+) -> Result<RecordedWorkPlanProposal, WorkRepositoryError> {
+    if let Some(row) = load_terminal_proposal(
+        repository,
+        &acceptance.owner_id,
+        &acceptance.work_id,
+        &acceptance.branch_id,
+        &acceptance.proposal_id,
+    )
+    .await?
+    {
+        let recorded = decode_recorded(&row)?;
+        validate_acceptance_identity(&recorded, &acceptance)?;
+        return replay_plan_acceptance(recorded, &acceptance);
+    }
+    let mut transaction = repository.pool.get().begin().await.map_err(|source| {
+        WorkRepositoryError::persistence("begin plan proposal acceptance", source)
+    })?;
+    // Work mutations that also lock a branch acquire the Work root first.
+    let work_basis = lock_acceptance_work_basis(&mut transaction, &acceptance).await?;
+    let branch_basis = lock_acceptance_branch_basis(&mut transaction, &acceptance).await?;
+    let row = lock_proposal(
+        &mut transaction,
+        &acceptance.owner_id,
+        &acceptance.work_id,
+        &acceptance.proposal_id,
+    )
+    .await?;
+    let mut recorded = decode_recorded(&row)?;
+    validate_acceptance_identity(&recorded, &acceptance)?;
     if recorded.status != WorkProposalStatus::Pending {
-        return Err(rollback_transaction(
-            transaction,
-            "rollback resolved proposal acceptance",
-            WorkRepositoryError::WorkProposalAlreadyResolved {
-                status: recorded.status,
-            },
-        )
-        .await);
+        transaction.rollback().await.map_err(|source| {
+            WorkRepositoryError::persistence("release resolved proposal lock", source)
+        })?;
+        return replay_plan_acceptance(recorded, &acceptance);
     }
     let resolved_at = DateTime::<Utc>::from_timestamp_micros(Utc::now().timestamp_micros())
         .expect("current timestamp");
@@ -346,8 +343,7 @@ pub(super) async fn accept_plan_proposal(
     }
     let result = async {
         let graph_revision = validate_acceptance_work_basis(&work_basis, &recorded.proposal)?;
-        let graph_change =
-            load_acceptance_graph_change(&mut transaction, &recorded.proposal).await?;
+        let graph_change = prepare_acceptance_graph_change(&branch_basis, &recorded.proposal)?;
         let prepared = super::graph_repository::prepare_graph_change(graph_change, graph_revision)?;
         let branch = super::graph_repository::apply_prepared_graph_change(
             &mut transaction,

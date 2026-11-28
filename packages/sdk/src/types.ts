@@ -63,8 +63,6 @@ export type StreamEventType =
   | "approval_required"
   | "user_prompt_required"
   | "ping"
-  | "device_revoked"
-  | "device_lease_expired"
   | "tool_execution_started"
   | "tool_output_delta"
   | "tool_execution_completed";
@@ -1006,16 +1004,6 @@ export type PingEvent = {
   heartbeat_interval_ms?: number;
 };
 
-export type DeviceLeaseEndedEvent = {
-  type: "device_revoked" | "device_lease_expired";
-  lease_id: string;
-  session_id: string;
-  device_id: string;
-  device_fingerprint: string;
-  reason: string;
-  ended_at_server: string;
-};
-
 export type ToolExecutionStartedEvent = {
   type: "tool_execution_started";
   call_id: string;
@@ -1095,7 +1083,6 @@ export type StreamEvent = (
   | ApprovalRequiredEvent
   | UserPromptRequiredEvent
   | PingEvent
-  | DeviceLeaseEndedEvent
   | ToolExecutionStartedEvent
   | ToolOutputDeltaEvent
   | ToolExecutionCompletedEvent

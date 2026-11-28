@@ -231,10 +231,16 @@ async fn concurrent_acceptance_materializes_one_graph_revision_and_is_exactly_id
         .accept_plan_proposal(common::plan_acceptance(&later, &common::id("accept-later")))
         .await
         .expect("later branch advance");
+    let work_lock = common::lock_work_root(&pool, &owner_id, &work_id).await;
+    let replay = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        repository.accept_plan_proposal(command.clone()),
+    )
+    .await;
+    work_lock.rollback().await.expect("release Work root lock");
     assert_eq!(
-        repository
-            .accept_plan_proposal(command.clone())
-            .await
+        replay
+            .expect("accepted retry must not wait for a Work writer")
             .expect("accepted retry after later branch advance"),
         left,
         "idempotent acceptance returns its original immutable result"

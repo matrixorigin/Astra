@@ -641,10 +641,9 @@ header with `created_at`. Both full and `?continuation_only=true` restore
 require valid owner-scoped canonical Context; missing state returns 404 without
 activating the Session. Corrupt canonical state fails without activation.
 
-Device lease revocation and passive expiry publish live notifications on
-`/sessions/{session_id}/device/events`. On reconnect, read the current
-owner-scoped lease state through the devices API. Historical notification
-replay is retired.
+Read the owner-scoped lease state, including revocation and expiry, through
+`GET /sessions/{session_id}/devices`. Revocation returns its result in the
+HTTP response. An optional revocation reason may contain up to 64 characters.
 
 ## Retired authoring and adaptation APIs
 

@@ -357,7 +357,7 @@ pub(crate) struct DeviceTrustResponse {
     pub lease: DeviceLeaseResponse,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Serialize)]
 pub(crate) struct DeviceLeaseEndedPayload {
     pub r#type: String,
     pub lease_id: String,
@@ -1556,6 +1556,16 @@ pub(crate) async fn revoke_session_device_handler(
     Json(request): Json<DeviceRevokeRequest>,
 ) -> Result<Json<DeviceRevokeResponse>, (StatusCode, Json<ErrorResponse>)> {
     let user = state.auth_service.current_user(&headers).await?;
+    if request
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.chars().nth(64).is_some())
+    {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "device revoke reason exceeds 64 characters",
+        ));
+    }
     let _ = state
         .session_service
         .get_session(session_id.clone(), user.user_id.clone())
@@ -1641,9 +1651,6 @@ pub(crate) async fn revoke_session_device_handler(
             .unwrap_or_else(|| "explicit_revoke".to_string()),
         ended_at_server: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
     };
-    if let Ok(value) = serde_json::to_value(&payload) {
-        super::device_lease_sweeper::publish_device_lease_event(&user.user_id, &session_id, value);
-    }
     Ok(Json(DeviceRevokeResponse {
         event: payload,
         idempotent: false,
@@ -1739,37 +1746,6 @@ pub(crate) async fn trust_session_device_handler(
         ))
     })?;
     Ok(Json(DeviceTrustResponse { lease }))
-}
-
-pub(crate) async fn session_device_events_handler(
-    State(state): State<AppState>,
-    Path(session_id): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    let user = match state.auth_service.current_user(&headers).await {
-        Ok(user) => user,
-        Err((status, error)) => return sse_error_response(status, error.0.detail),
-    };
-    if let Err((status, error)) = state
-        .session_service
-        .get_session(session_id.clone(), user.user_id.clone())
-        .await
-    {
-        return sse_error_response(status, error.0.detail);
-    }
-    let mut rx = super::device_lease_sweeper::subscribe_device_lease_events();
-    let stream = async_stream::stream! {
-        while let Ok(event) = rx.recv().await {
-            if !event.belongs_to(&user.user_id, &session_id) {
-                continue;
-            }
-            yield Ok::<_, std::convert::Infallible>(format!(
-                "data: {}\n\n",
-                serde_json::to_string(&event.payload).unwrap_or_default()
-            ));
-        }
-    };
-    crate::server::http_helpers::sse_stream_response(StatusCode::OK, Body::from_stream(stream))
 }
 
 pub(crate) async fn delete_session_handler(

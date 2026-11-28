@@ -1,5 +1,5 @@
 use super::criteria_proposal_repository::decode_recorded;
-use super::proposal_queue::SELECT_WORK_PROPOSAL;
+use super::proposal_queue::{load_terminal_proposal, lock_proposal};
 use super::repository::{
     CriteriaAcceptanceMetadata, DatabaseWorkRepository, WorkProposalBasisResource,
     WorkRepositoryError, apply_prepared_criteria_change, prepare_criteria_change,
@@ -107,30 +107,17 @@ fn validate_decision_identity(
     Ok(())
 }
 
-async fn lock_proposal(
+async fn lock_criteria_proposal(
     transaction: &mut sqlx::Transaction<'_, MySql>,
     decision: &impl CriteriaProposalDecision,
 ) -> Result<RecordedWorkCriteriaProposal, WorkRepositoryError> {
-    query(
-        "SELECT last_proposal_seq FROM work_branches
-         WHERE owner_id = ? AND work_id = ? AND branch_id = ? FOR UPDATE",
+    let row = lock_proposal(
+        transaction,
+        decision.owner_id(),
+        decision.work_id(),
+        decision.proposal_id(),
     )
-    .bind(decision.owner_id().as_str())
-    .bind(decision.work_id().as_str())
-    .bind(decision.branch_id().as_str())
-    .fetch_optional(&mut **transaction)
-    .await
-    .map_err(|source| WorkRepositoryError::persistence("lock Work proposal sequence", source))?
-    .ok_or(WorkRepositoryError::NotFound)?;
-    let select = format!("{SELECT_WORK_PROPOSAL} FOR UPDATE");
-    let row = query(sqlx::AssertSqlSafe(select))
-        .bind(decision.owner_id().as_str())
-        .bind(decision.work_id().as_str())
-        .bind(decision.proposal_id().as_str())
-        .fetch_optional(&mut **transaction)
-        .await
-        .map_err(|source| WorkRepositoryError::persistence("lock criteria proposal", source))?
-        .ok_or(WorkRepositoryError::NotFound)?;
+    .await?;
     let recorded = decode_recorded(&row)?;
     validate_decision_identity(&recorded, decision)?;
     Ok(recorded)
@@ -189,9 +176,36 @@ async fn lock_current_work_basis(
     .ok_or(WorkRepositoryError::NotFound)
 }
 
-async fn validate_current_basis(
+async fn lock_current_branch_basis(
     transaction: &mut sqlx::Transaction<'_, MySql>,
+    acceptance: &WorkCriteriaProposalAcceptance,
+) -> Result<sqlx::mysql::MySqlRow, WorkRepositoryError> {
+    query(
+        "SELECT b.branch_revision, b.goal_revision_ref, b.criteria_set_revision_ref,
+                b.current_graph_revision,
+                CASE WHEN b.archived_at IS NULL THEN 0 ELSE 1 END AS branch_archived,
+                gr.revision AS materialized_graph_revision
+         FROM work_branches b
+         LEFT JOIN work_graph_revisions gr
+           ON gr.owner_id = b.owner_id AND gr.work_id = b.work_id
+          AND gr.revision = b.current_graph_revision
+         WHERE b.owner_id = ? AND b.work_id = ? AND b.branch_id = ?
+         LIMIT 1 FOR UPDATE",
+    )
+    .bind(acceptance.owner_id.as_str())
+    .bind(acceptance.work_id.as_str())
+    .bind(acceptance.branch_id.as_str())
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|source| {
+        WorkRepositoryError::persistence("lock criteria proposal branch basis", source)
+    })?
+    .ok_or(WorkRepositoryError::NotFound)
+}
+
+fn validate_current_basis(
     work: &sqlx::mysql::MySqlRow,
+    branch: &sqlx::mysql::MySqlRow,
     proposal: &NewWorkCriteriaProposal,
 ) -> Result<(), WorkRepositoryError> {
     let work_integer = |field: &'static str| {
@@ -231,27 +245,6 @@ async fn validate_current_basis(
         ));
     }
 
-    let branch = query(
-        "SELECT b.branch_revision, b.goal_revision_ref, b.criteria_set_revision_ref,
-                b.current_graph_revision,
-                CASE WHEN b.archived_at IS NULL THEN 0 ELSE 1 END AS branch_archived,
-                gr.revision AS materialized_graph_revision
-         FROM work_branches b
-         LEFT JOIN work_graph_revisions gr
-           ON gr.owner_id = b.owner_id AND gr.work_id = b.work_id
-          AND gr.revision = b.current_graph_revision
-         WHERE b.owner_id = ? AND b.work_id = ? AND b.branch_id = ?
-         LIMIT 1 FOR UPDATE",
-    )
-    .bind(proposal.owner_id.as_str())
-    .bind(proposal.work_id.as_str())
-    .bind(proposal.branch_id.as_str())
-    .fetch_optional(&mut **transaction)
-    .await
-    .map_err(|source| {
-        WorkRepositoryError::persistence("lock criteria proposal branch basis", source)
-    })?
-    .ok_or(WorkRepositoryError::NotFound)?;
     let branch_integer = |field: &'static str| {
         branch.try_get::<i64, _>(field).map_err(|source| {
             WorkRepositoryError::corrupt("criteria proposal branch basis", source)
@@ -291,35 +284,51 @@ async fn validate_current_basis(
     Ok(())
 }
 
-pub(super) async fn accept_criteria_proposal(
-    repository: &DatabaseWorkRepository,
-    acceptance: WorkCriteriaProposalAcceptance,
+fn replay_criteria_acceptance(
+    recorded: RecordedWorkCriteriaProposal,
+    acceptance: &WorkCriteriaProposalAcceptance,
 ) -> Result<RecordedWorkCriteriaProposal, WorkRepositoryError> {
-    let mut transaction = repository.pool.get().begin().await.map_err(|source| {
-        WorkRepositoryError::persistence("begin criteria proposal acceptance", source)
-    })?;
-    let work_basis = lock_current_work_basis(&mut transaction, &acceptance).await?;
-    let mut recorded = lock_proposal(&mut transaction, &acceptance).await?;
     if recorded.status == WorkProposalStatus::Accepted
         && recorded
             .resolution
             .as_ref()
             .is_some_and(|resolution| resolution.resolution_ref == acceptance.resolution_ref)
     {
-        transaction.rollback().await.map_err(|source| {
-            WorkRepositoryError::persistence("release accepted criteria proposal lock", source)
-        })?;
         return Ok(recorded);
     }
+    Err(WorkRepositoryError::WorkProposalAlreadyResolved {
+        status: recorded.status,
+    })
+}
+
+pub(super) async fn accept_criteria_proposal(
+    repository: &DatabaseWorkRepository,
+    acceptance: WorkCriteriaProposalAcceptance,
+) -> Result<RecordedWorkCriteriaProposal, WorkRepositoryError> {
+    if let Some(row) = load_terminal_proposal(
+        repository,
+        &acceptance.owner_id,
+        &acceptance.work_id,
+        &acceptance.branch_id,
+        &acceptance.proposal_id,
+    )
+    .await?
+    {
+        let recorded = decode_recorded(&row)?;
+        validate_decision_identity(&recorded, &acceptance)?;
+        return replay_criteria_acceptance(recorded, &acceptance);
+    }
+    let mut transaction = repository.pool.get().begin().await.map_err(|source| {
+        WorkRepositoryError::persistence("begin criteria proposal acceptance", source)
+    })?;
+    let work_basis = lock_current_work_basis(&mut transaction, &acceptance).await?;
+    let branch_basis = lock_current_branch_basis(&mut transaction, &acceptance).await?;
+    let mut recorded = lock_criteria_proposal(&mut transaction, &acceptance).await?;
     if recorded.status != WorkProposalStatus::Pending {
-        return Err(rollback_transaction(
-            transaction,
-            "rollback resolved criteria proposal acceptance",
-            WorkRepositoryError::WorkProposalAlreadyResolved {
-                status: recorded.status,
-            },
-        )
-        .await);
+        transaction.rollback().await.map_err(|source| {
+            WorkRepositoryError::persistence("release resolved criteria proposal lock", source)
+        })?;
+        return replay_criteria_acceptance(recorded, &acceptance);
     }
     let resolved_at = DateTime::<Utc>::from_timestamp_micros(Utc::now().timestamp_micros())
         .expect("current timestamp");
@@ -333,7 +342,7 @@ pub(super) async fn accept_criteria_proposal(
     }
 
     let result = async {
-        validate_current_basis(&mut transaction, &work_basis, &recorded.proposal).await?;
+        validate_current_basis(&work_basis, &branch_basis, &recorded.proposal)?;
         let prepared = prepare_criteria_change(WorkCriteriaChange {
             owner_id: recorded.proposal.owner_id.clone(),
             work_id: recorded.proposal.work_id.clone(),
@@ -408,7 +417,19 @@ pub(super) async fn reject_criteria_proposal(
     let mut transaction = repository.pool.get().begin().await.map_err(|source| {
         WorkRepositoryError::persistence("begin criteria proposal rejection", source)
     })?;
-    let mut recorded = lock_proposal(&mut transaction, &rejection).await?;
+    // Proposal writers serialize on the owner branch before locking a proposal.
+    query(
+        "SELECT branch_id FROM work_branches
+         WHERE owner_id = ? AND work_id = ? AND branch_id = ? FOR UPDATE",
+    )
+    .bind(rejection.owner_id.as_str())
+    .bind(rejection.work_id.as_str())
+    .bind(rejection.branch_id.as_str())
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|source| WorkRepositoryError::persistence("lock criteria proposal branch", source))?
+    .ok_or(WorkRepositoryError::NotFound)?;
+    let mut recorded = lock_criteria_proposal(&mut transaction, &rejection).await?;
     if recorded.status == WorkProposalStatus::Rejected
         && recorded
             .resolution

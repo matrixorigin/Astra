@@ -25,7 +25,6 @@ use astra_thin_client::{
 };
 use async_trait::async_trait;
 use axum::{Json, Router, http::HeaderMap, http::StatusCode};
-use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -692,76 +691,6 @@ async fn revoke_device_as(
     );
     serde_json::from_str(&body)
         .unwrap_or_else(|error| panic!("device revoke response must be JSON: {error}; body={body}"))
-}
-
-async fn open_device_event_stream(
-    client: &Client,
-    addr: SocketAddr,
-    authorization: &str,
-    session_id: &str,
-) -> reqwest::Response {
-    let response = client
-        .get(format!("http://{addr}/sessions/{session_id}/device/events"))
-        .header("authorization", authorization)
-        .send()
-        .await
-        .expect("owner-scoped device event stream must reach the joint E2E router");
-    assert_eq!(
-        response.status(),
-        reqwest::StatusCode::OK,
-        "owner-scoped device event stream must authenticate"
-    );
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    assert!(
-        content_type.starts_with("text/event-stream"),
-        "device event route must return SSE, got {content_type:?}"
-    );
-    response
-}
-
-async fn read_device_events_until_barrier(
-    response: reqwest::Response,
-    barrier_id: String,
-) -> Vec<Value> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let mut stream = response.bytes_stream();
-    let mut pending = Vec::<u8>::new();
-    let mut events = Vec::new();
-
-    loop {
-        while let Some(frame_end) = pending.windows(2).position(|window| window == b"\n\n") {
-            let frame = pending.drain(..frame_end + 2).collect::<Vec<_>>();
-            let frame = std::str::from_utf8(&frame[..frame_end])
-                .expect("device event SSE frame must be UTF-8");
-            let Some(data) = frame.lines().find_map(|line| line.strip_prefix("data: ")) else {
-                continue;
-            };
-            let event: Value = serde_json::from_str(data)
-                .unwrap_or_else(|error| panic!("device event SSE data must be JSON: {error}"));
-            if event.get("barrier_id").and_then(Value::as_str) == Some(barrier_id.as_str()) {
-                return events;
-            }
-            events.push(event);
-        }
-
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(
-            !remaining.is_zero(),
-            "timed out before owner barrier {barrier_id}; events={events:?}"
-        );
-        let chunk = tokio::time::timeout(remaining, stream.next())
-            .await
-            .unwrap_or_else(|_| {
-                panic!("timed out before owner barrier {barrier_id}; events={events:?}")
-            })
-            .unwrap_or_else(|| panic!("device event SSE closed before owner barrier {barrier_id}"))
-            .expect("device event SSE body chunk must be readable");
-        pending.extend_from_slice(&chunk);
-    }
 }
 
 async fn cleanup_device_owner_fixture(pool: &SharedPool, user_id: &str, session_id: &str) {
@@ -1648,7 +1577,7 @@ async fn e2e_joint_4_s10_five_level_delegation_and_retry_node() {
 #[allow(unused_attributes)]
 #[ignore = "requires ASTRA_TEST_DB_IT=1"]
 #[ignore = "e2e_joint"]
-async fn four_devices_hydrate_revoke_and_receive_lease_expiry_events() {
+async fn four_devices_hydrate_revoke_and_enforce_lease_expiry() {
     let pool = setup_pool().await;
     let matrixone = require_db_it_env();
     let user_id = id("user");
@@ -2011,7 +1940,6 @@ async fn four_devices_hydrate_revoke_and_receive_lease_expiry_events() {
         "S14 rejected hydration must not erase revocation evidence"
     );
 
-    let mut rx = astra_runtime::server::device_lease_sweeper::subscribe_device_lease_events();
     sqlx::query(
         "UPDATE session_device_leases
          SET expires_at = DATE_SUB(NOW(6), INTERVAL 1 SECOND), updated_at = NOW(6)
@@ -2021,46 +1949,32 @@ async fn four_devices_hydrate_revoke_and_receive_lease_expiry_events() {
     .execute(pool.get())
     .await
     .expect("S14 device-2 lease must be made due for expiry");
-    let expired = astra_runtime::server::device_lease_sweeper::expire_due_device_leases_once(
-        pool.clone(),
-        10,
-    )
-    .await
-    .expect("S14 device lease sweeper must expire due leases");
+    let expired =
+        astra_runtime::server::device_lease_sweeper::expire_due_device_leases_once(&pool, 10)
+            .await
+            .expect("S14 device lease sweeper must expire due leases");
     assert!(
         expired >= 1,
         "S14 sweeper must expire at least device-2 lease, got {expired}"
     );
-    // The sweeper publishes one event per expired lease across the
-    // process-wide broadcast channel. When other concurrent tests
-    // also leak stale leases, our `rx` sees their events too — so we
-    // can't take the first event blindly. Drain the channel until we
-    // find the one keyed to *our* session_id and device_id (or time out).
-    let event = {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let ev = tokio::time::timeout(remaining, rx.recv())
-                .await
-                .expect("S14 device lease SSE parity event must be published")
-                .expect("S14 device lease event receiver must be open");
-            if ev.belongs_to(&user_id, &session_id)
-                && ev.payload.get("device_id").and_then(Value::as_str) == Some("device-2")
-            {
-                break ev;
-            }
-            // Foreign session/device — keep draining until we hit ours.
-        }
-    };
-    assert!(
-        event.payload.get("type").and_then(Value::as_str) == Some("device_lease_expired")
-            && event.payload.get("device_id").and_then(Value::as_str) == Some("device-2"),
-        "S14 passive expiry event must have symmetric device_lease_expired payload, got {event:?}"
-    );
-    assert_eq!(
-        event.payload.get("reason").and_then(Value::as_str),
-        Some("auto_expire")
-    );
+    let devices: Value = client
+        .get(format!("http://{addr}/sessions/{session_id}/devices"))
+        .header("authorization", HTTP_TOKEN)
+        .send()
+        .await
+        .expect("S14 device list must reach the router")
+        .error_for_status()
+        .expect("S14 device list must succeed")
+        .json()
+        .await
+        .expect("S14 device list must return JSON");
+    let device = devices["devices"]
+        .as_array()
+        .expect("S14 device list must contain a devices array")
+        .iter()
+        .find(|device| device["device_id"] == "device-2")
+        .expect("S14 expired lease must remain visible in the device list");
+    assert_eq!(device["status"], "expired");
     let expired_challenge = client
         .post(format!(
             "http://{addr}/sessions/{session_id}/device/challenge"
@@ -2101,180 +2015,76 @@ async fn four_devices_hydrate_revoke_and_receive_lease_expiry_events() {
 #[allow(unused_attributes)]
 #[ignore = "requires ASTRA_TEST_DB_IT=1"]
 #[ignore = "e2e_joint"]
-async fn device_event_sse_isolates_two_owners_with_the_same_session_id() {
+async fn device_revoke_and_list_are_isolated_by_owner() {
     let pool = setup_pool().await;
     let owner_a = id("owner-a");
     let owner_b = id("owner-b");
     let session_id = id("shared-session");
-    let device_a1 = id("device-a1");
-    let device_b1 = id("device-b1");
-    let device_a2 = id("device-a2");
+    let device_id = id("shared-device");
     insert_session(&pool, &owner_a, &session_id).await;
     insert_session(&pool, &owner_b, &session_id).await;
 
     let app = build_two_owner_session_app(pool.clone(), owner_a.clone(), owner_b.clone());
     let (addr, handle) = spawn_tcp_router(app).await;
     let client = local_client();
-
-    enroll_device_as(
-        &client,
-        addr,
-        OWNER_A_HTTP_TOKEN,
-        &session_id,
-        &device_a1,
-        &id("fingerprint-a1"),
-    )
-    .await;
-    enroll_device_as(
-        &client,
-        addr,
-        OWNER_B_HTTP_TOKEN,
-        &session_id,
-        &device_b1,
-        &id("fingerprint-b1"),
-    )
-    .await;
-    enroll_device_as(
-        &client,
-        addr,
-        OWNER_A_HTTP_TOKEN,
-        &session_id,
-        &device_a2,
-        &id("fingerprint-a2"),
-    )
-    .await;
-
-    let response_a = open_device_event_stream(&client, addr, OWNER_A_HTTP_TOKEN, &session_id).await;
-    let response_b = open_device_event_stream(&client, addr, OWNER_B_HTTP_TOKEN, &session_id).await;
-    let barrier_a = id("barrier-a");
-    let barrier_b = id("barrier-b");
-    let reader_a = tokio::spawn(read_device_events_until_barrier(
-        response_a,
-        barrier_a.clone(),
-    ));
-    let reader_b = tokio::spawn(read_device_events_until_barrier(
-        response_b,
-        barrier_b.clone(),
-    ));
-
-    let revoke_a1 = revoke_device_as(
-        &client,
-        addr,
-        OWNER_A_HTTP_TOKEN,
-        &session_id,
-        &device_a1,
-        "owner_isolation_a1",
-    )
-    .await;
-    let revoke_b1 = revoke_device_as(
-        &client,
-        addr,
-        OWNER_B_HTTP_TOKEN,
-        &session_id,
-        &device_b1,
-        "owner_isolation_b1",
-    )
-    .await;
-    let revoke_a2 = revoke_device_as(
-        &client,
-        addr,
-        OWNER_A_HTTP_TOKEN,
-        &session_id,
-        &device_a2,
-        "owner_isolation_a2",
-    )
-    .await;
-
-    for (response, expected_device_id, expected_reason) in [
-        (&revoke_a1, device_a1.as_str(), "owner_isolation_a1"),
-        (&revoke_b1, device_b1.as_str(), "owner_isolation_b1"),
-        (&revoke_a2, device_a2.as_str(), "owner_isolation_a2"),
-    ] {
-        assert_eq!(
-            response.pointer("/event/type").and_then(Value::as_str),
-            Some("device_revoked")
-        );
-        assert_eq!(
-            response
-                .pointer("/event/session_id")
-                .and_then(Value::as_str),
-            Some(session_id.as_str())
-        );
-        assert_eq!(
-            response.pointer("/event/device_id").and_then(Value::as_str),
-            Some(expected_device_id)
-        );
-        assert_eq!(
-            response.pointer("/event/reason").and_then(Value::as_str),
-            Some(expected_reason)
-        );
-        assert_eq!(
-            response.get("idempotent").and_then(Value::as_bool),
-            Some(false)
-        );
+    let owners = [
+        (OWNER_A_HTTP_TOKEN, "fingerprint-a", "revoked"),
+        (OWNER_B_HTTP_TOKEN, "fingerprint-b", "active"),
+    ];
+    for (authorization, fingerprint, _) in owners {
+        enroll_device_as(
+            &client,
+            addr,
+            authorization,
+            &session_id,
+            &device_id,
+            fingerprint,
+        )
+        .await;
     }
 
-    // The barriers close each owner's observation window with a positive
-    // protocol event. They avoid inferring isolation from a timing-based
-    // "nothing arrived" assertion while leaving all product events on the
-    // real HTTP revoke -> broadcast -> SSE route.
-    astra_runtime::server::device_lease_sweeper::publish_device_lease_event(
-        &owner_a,
-        &session_id,
-        json!({
-            "type": "owner_isolation_barrier",
-            "barrier_id": barrier_a,
-            "session_id": session_id,
-        }),
-    );
-    astra_runtime::server::device_lease_sweeper::publish_device_lease_event(
-        &owner_b,
-        &session_id,
-        json!({
-            "type": "owner_isolation_barrier",
-            "barrier_id": barrier_b,
-            "session_id": session_id,
-        }),
-    );
+    let oversized = client
+        .post(format!("http://{addr}/sessions/{session_id}/device/revoke"))
+        .header("authorization", OWNER_A_HTTP_TOKEN)
+        .json(&json!({"device_id": device_id, "reason": "a".repeat(65)}))
+        .send()
+        .await
+        .expect("device revoke must reach the router");
+    assert_eq!(oversized.status(), reqwest::StatusCode::BAD_REQUEST);
 
-    let events_a = reader_a
-        .await
-        .expect("owner A SSE reader must finish at its structured barrier");
-    let events_b = reader_b
-        .await
-        .expect("owner B SSE reader must finish at its structured barrier");
-    for event in events_a.iter().chain(events_b.iter()) {
-        assert_eq!(
-            event.get("type").and_then(Value::as_str),
-            Some("device_revoked"),
-            "only durable revoke events may precede the owner barrier: {event}"
-        );
-        assert_eq!(
-            event.get("session_id").and_then(Value::as_str),
-            Some(session_id.as_str()),
-            "SSE event must preserve the shared session identity: {event}"
-        );
-        assert!(
-            event.get("lease_id").and_then(Value::as_str).is_some(),
-            "SSE event must retain its durable lease identity: {event}"
-        );
+    let reason = "é".repeat(64);
+    let revoke = revoke_device_as(
+        &client,
+        addr,
+        OWNER_A_HTTP_TOKEN,
+        &session_id,
+        &device_id,
+        &reason,
+    )
+    .await;
+    assert_eq!(revoke["idempotent"], false);
+    assert_eq!(revoke["event"]["type"], "device_revoked");
+    assert_eq!(revoke["event"]["device_id"], device_id);
+    assert_eq!(revoke["event"]["reason"], reason);
+
+    for (authorization, fingerprint, status) in owners {
+        let response: Value = client
+            .get(format!("http://{addr}/sessions/{session_id}/devices"))
+            .header("authorization", authorization)
+            .send()
+            .await
+            .expect("device list must reach the router")
+            .error_for_status()
+            .expect("owner-scoped device list must succeed")
+            .json()
+            .await
+            .expect("device list must return JSON");
+        let devices = response["devices"].as_array().expect("device array");
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0]["device_id"], device_id);
+        assert_eq!(devices[0]["device_fingerprint"], fingerprint);
+        assert_eq!(devices[0]["status"], status);
     }
-    assert_eq!(
-        events_a
-            .iter()
-            .filter_map(|event| event.get("device_id").and_then(Value::as_str))
-            .collect::<Vec<_>>(),
-        [device_a1.as_str(), device_a2.as_str()],
-        "owner A must observe A1 then A2, never B1"
-    );
-    assert_eq!(
-        events_b
-            .iter()
-            .filter_map(|event| event.get("device_id").and_then(Value::as_str))
-            .collect::<Vec<_>>(),
-        [device_b1.as_str()],
-        "owner B must observe B1 only, never A1 or A2"
-    );
 
     handle.abort();
     cleanup_device_owner_fixture(&pool, &owner_a, &session_id).await;
@@ -2285,7 +2095,7 @@ async fn device_event_sse_isolates_two_owners_with_the_same_session_id() {
 #[allow(unused_attributes)]
 #[ignore = "requires ASTRA_TEST_DB_IT=1"]
 #[ignore = "e2e_joint"]
-async fn device_lease_sweeper_cas_keeps_same_lease_id_owner_scoped() {
+async fn device_lease_sweeper_expires_only_the_selected_owner() {
     let pool = setup_pool().await;
     let owner_a = id("sweeper-owner-a");
     let owner_b = id("sweeper-owner-b");
@@ -2327,9 +2137,8 @@ async fn device_lease_sweeper_cas_keeps_same_lease_id_owner_scoped() {
         .expect("insert same lease identity under an independent owner");
     }
 
-    let mut events = astra_runtime::server::device_lease_sweeper::subscribe_device_lease_events();
     let expired =
-        astra_runtime::server::device_lease_sweeper::expire_due_device_leases_once(pool.clone(), 1)
+        astra_runtime::server::device_lease_sweeper::expire_due_device_leases_once(&pool, 1)
             .await
             .expect("owner-scoped lease sweeper pass must succeed");
     assert_eq!(
@@ -2364,40 +2173,7 @@ async fn device_lease_sweeper_cas_keeps_same_lease_id_owner_scoped() {
     assert_eq!(status_a, "expired", "earliest owner A lease must expire");
     assert_eq!(
         status_b, "active",
-        "same lease_id under owner B must not be mutated by owner A's CAS"
-    );
-
-    let event = {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let event = tokio::time::timeout(remaining, events.recv())
-                .await
-                .expect("selected owner expiry must publish an event")
-                .expect("device lease event channel must remain open");
-            if event.belongs_to(&owner_a, &session_id)
-                && event.payload.get("lease_id").and_then(Value::as_str) == Some(lease_id.as_str())
-            {
-                break event;
-            }
-        }
-    };
-    assert_eq!(
-        event.payload.get("type").and_then(Value::as_str),
-        Some("device_lease_expired")
-    );
-    assert_eq!(
-        event
-            .payload
-            .get("device_fingerprint")
-            .and_then(Value::as_str),
-        Some(fingerprint_a.as_str()),
-        "published event must come from the selected owner A row"
-    );
-
-    assert_eq!(
-        event.payload.get("reason").and_then(Value::as_str),
-        Some("auto_expire")
+        "same lease_id under owner B must remain active"
     );
 
     cleanup_device_owner_fixture(&pool, &owner_a, &session_id).await;
