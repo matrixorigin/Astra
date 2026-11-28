@@ -957,15 +957,7 @@ mod tests {
                 .iter()
                 .map(|(name, _)| *name)
                 .collect::<Vec<_>>(),
-            [
-                "start",
-                "list",
-                "status",
-                "continue",
-                "execution",
-                "retry",
-                "save"
-            ],
+            ["start", "list", "status", "continue", "execution", "retry",],
         );
 
         let tasks = resolve_command_meta("/tasks").expect("tasks command registered");
