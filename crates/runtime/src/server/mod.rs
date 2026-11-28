@@ -679,7 +679,6 @@ pub use astra_server_types::edge_connection_pool;
 
 #[cfg(test)]
 mod tests {
-    use crate::{AppState, ServiceInfo};
     use std::sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -692,12 +691,7 @@ mod tests {
         multi_agent::{EdgeDispatchIdentity, EdgeDispatchRow, EdgeDispatchService},
     };
     use async_trait::async_trait;
-    use axum::{
-        Json,
-        body::Body,
-        http::{Method, Request, StatusCode},
-    };
-    use tower::ServiceExt;
+    use axum::{Json, http::StatusCode};
 
     #[tokio::test(start_paused = true)]
     async fn periodic_sweep_preserves_an_active_refresh_round() {

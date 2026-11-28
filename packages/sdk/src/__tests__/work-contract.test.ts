@@ -1,6 +1,4 @@
 import { readSseFixture } from "./sse-fixture-helpers";
-import { createServer } from "node:http";
-import { gzipSync } from "node:zlib";
 import { readFileSync } from "node:fs";
 import {
   ASTRA_WORK_API_MAJOR,

@@ -23,7 +23,7 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -88,7 +88,6 @@ enum WorkApiActionHint {
     RetryRead,
     RetryWrite,
     RetryAttach,
-    ReviewEffects,
 }
 
 #[derive(Debug, Serialize)]

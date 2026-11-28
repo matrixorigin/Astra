@@ -3213,7 +3213,6 @@ export type WorkApiErrorV1 = {
     | "retry_read"
     | "retry_write"
     | "retry_attach"
-    | "review_effects"
   )[];
   request_id?: string;
 };
