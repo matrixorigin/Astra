@@ -794,6 +794,20 @@ pub(crate) const WORK_CURRENT_GAP_ACCEPTANCES_CREATE_SQL: &str =
     )
 )";
 
+pub(crate) const WORK_EVENT_SEQUENCES_CREATE_SQL: &str =
+    "CREATE TABLE IF NOT EXISTS work_event_sequences (
+    owner_id VARCHAR(128) NOT NULL,
+    work_id VARCHAR(64) NOT NULL,
+    last_event_seq BIGINT NOT NULL,
+    retained_from_event_seq BIGINT NOT NULL,
+    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (owner_id, work_id),
+    CONSTRAINT chk_work_event_sequence CHECK (last_event_seq > 0),
+    CONSTRAINT chk_work_event_retention CHECK (
+        retained_from_event_seq > 0 AND retained_from_event_seq <= last_event_seq
+    )
+)";
+
 pub(crate) const WORK_ITEM_ATTEMPTS_CREATE_SQL: &str =
     "CREATE TABLE IF NOT EXISTS work_item_attempts (
     owner_id VARCHAR(128) NOT NULL,
@@ -873,21 +887,11 @@ pub(crate) const WORK_EVENTS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS work
     graph_revision BIGINT NULL,
     source_ref VARCHAR(256) NOT NULL,
     payload_hash CHAR(71) NULL,
-    last_event_seq BIGINT NULL,
-    retained_from_event_seq BIGINT NULL,
     created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     PRIMARY KEY (owner_id, work_id, event_seq),
     UNIQUE KEY uq_work_event_source (owner_id, work_id, event_kind, source_ref),
     INDEX idx_work_events_branch_seq (owner_id, work_id, branch_id, event_seq),
     CONSTRAINT chk_work_event_seq CHECK (event_seq > 0),
-    CONSTRAINT chk_work_event_head CHECK (
-        (event_seq = 1 AND event_kind = 'work_created'
-         AND last_event_seq IS NOT NULL AND retained_from_event_seq IS NOT NULL
-         AND retained_from_event_seq >= 1 AND retained_from_event_seq <= last_event_seq)
-        OR (event_seq > 1 AND event_kind <> 'work_created'
-            AND last_event_seq IS NULL AND retained_from_event_seq IS NULL)
-    ),
     CONSTRAINT chk_work_event_kind CHECK (event_kind IN (
         'work_created', 'criteria_accepted', 'branch_basis_adopted',
         'graph_replaced', 'delivery_branch_selected', 'branch_archived', 'branch_restored',
@@ -954,6 +958,7 @@ pub(crate) const WORK_SCHEMA_TABLES: &[(&str, &str)] = &[
         "work_current_gap_acceptances",
         WORK_CURRENT_GAP_ACCEPTANCES_CREATE_SQL,
     ),
+    ("work_event_sequences", WORK_EVENT_SEQUENCES_CREATE_SQL),
     ("work_item_attempts", WORK_ITEM_ATTEMPTS_CREATE_SQL),
     ("work_events", WORK_EVENTS_CREATE_SQL),
 ];

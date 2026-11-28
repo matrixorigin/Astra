@@ -359,6 +359,7 @@ async fn cleanup_owner(pool: &SharedPool, owner_id: &str) {
         ("work_item_attempts", "owner_id"),
         ("session_artifact_references", "user_id"),
         ("session_artifacts", "user_id"),
+        ("work_event_sequences", "owner_id"),
         ("work_events", "owner_id"),
         ("work_current_gap_acceptances", "owner_id"),
         ("work_acceptance_decisions", "owner_id"),

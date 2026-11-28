@@ -784,9 +784,9 @@ async fn event_retention_prunes_history_without_erasing_current_gap_acceptance()
     // Jump to the fixed retention boundary instead of performing 9,998
     // irrelevant writes. Events 6 and 7 are the check and decision above.
     sqlx::query(
-        "UPDATE work_events
+        "UPDATE work_event_sequences
          SET last_event_seq = 10005, retained_from_event_seq = 6
-         WHERE owner_id = ? AND work_id = ? AND event_seq = 1",
+         WHERE owner_id = ? AND work_id = ?",
     )
     .bind(&owner_id)
     .bind(&work_id)

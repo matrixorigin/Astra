@@ -216,10 +216,6 @@ const SESSION_DELETE_DIRECT_TABLES: &[SessionDeleteStatement] = &[
         sql: "DELETE FROM tool_invocation_archive_chunks WHERE session_id = ? AND user_id = ?",
     },
     SessionDeleteStatement {
-        label: "session_device_lease_events",
-        sql: "DELETE FROM session_device_lease_events WHERE session_id = ? AND user_id = ?",
-    },
-    SessionDeleteStatement {
         label: "session_device_challenges",
         sql: "DELETE FROM session_device_challenges WHERE session_id = ? AND user_id = ?",
     },

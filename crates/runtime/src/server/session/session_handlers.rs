@@ -1630,13 +1630,17 @@ pub(crate) async fn revoke_session_device_handler(
     .await
     .map_err(internal_error)?;
 
-    let payload = insert_device_lease_event(
-        pool,
-        &lease,
-        "device_revoked",
-        request.reason.as_deref().unwrap_or("explicit_revoke"),
-    )
-    .await?;
+    let payload = DeviceLeaseEndedPayload {
+        r#type: "device_revoked".to_string(),
+        lease_id: lease.lease_id,
+        session_id: lease.session_id,
+        device_id: lease.device_id,
+        device_fingerprint: lease.device_fingerprint,
+        reason: request
+            .reason
+            .unwrap_or_else(|| "explicit_revoke".to_string()),
+        ended_at_server: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+    };
     if let Ok(value) = serde_json::to_value(&payload) {
         super::device_lease_sweeper::publish_device_lease_event(&user.user_id, &session_id, value);
     }
@@ -1753,27 +1757,8 @@ pub(crate) async fn session_device_events_handler(
     {
         return sse_error_response(status, error.0.detail);
     }
-    let Some(pool) = state.shared_pool.as_ref() else {
-        return sse_error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "shared MatrixOne pool is not configured",
-        );
-    };
-    let buffered = match load_device_lease_event_payloads(pool, &user.user_id, &session_id).await {
-        Ok(events) => events
-            .into_iter()
-            .filter_map(|event| serde_json::to_value(event).ok())
-            .collect::<Vec<_>>(),
-        Err((status, error)) => return sse_error_response(status, error.0.detail),
-    };
     let mut rx = super::device_lease_sweeper::subscribe_device_lease_events();
     let stream = async_stream::stream! {
-        for event in buffered {
-            yield Ok::<_, std::convert::Infallible>(format!(
-                "data: {}\n\n",
-                serde_json::to_string(&event).unwrap_or_default()
-            ));
-        }
         while let Ok(event) = rx.recv().await {
             if !event.belongs_to(&user.user_id, &session_id) {
                 continue;
@@ -4039,87 +4024,6 @@ async fn load_device_lease_for_revoke(
     })
 }
 
-async fn insert_device_lease_event(
-    pool: &SharedPool,
-    lease: &DeviceLeaseRow,
-    event_type: &str,
-    reason: &str,
-) -> Result<DeviceLeaseEndedPayload, (StatusCode, Json<ErrorResponse>)> {
-    let ended_at_server = chrono::Utc::now().naive_utc();
-    sqlx::query(
-        "INSERT INTO session_device_lease_events
-         (lease_event_id, lease_id, user_id, session_id, device_id, device_fingerprint,
-          event_type, reason, ended_at_server, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(6))",
-    )
-    .bind(Uuid::new_v4().to_string())
-    .bind(&lease.lease_id)
-    .bind(&lease.user_id)
-    .bind(&lease.session_id)
-    .bind(&lease.device_id)
-    .bind(&lease.device_fingerprint)
-    .bind(event_type)
-    .bind(reason)
-    .bind(ended_at_server)
-    .execute(pool.get())
-    .await
-    .map_err(internal_error)?;
-    Ok(DeviceLeaseEndedPayload {
-        r#type: event_type.to_string(),
-        lease_id: lease.lease_id.clone(),
-        session_id: lease.session_id.clone(),
-        device_id: lease.device_id.clone(),
-        device_fingerprint: lease.device_fingerprint.clone(),
-        reason: reason.to_string(),
-        ended_at_server: ended_at_server.format("%Y-%m-%dT%H:%M:%S").to_string(),
-    })
-}
-
-async fn load_device_lease_event_payloads(
-    pool: &SharedPool,
-    user_id: &str,
-    session_id: &str,
-) -> Result<Vec<DeviceLeaseEndedPayload>, (StatusCode, Json<ErrorResponse>)> {
-    let rows = sqlx::query(
-        "SELECT lease_id, session_id, device_id, device_fingerprint, event_type, reason,
-                DATE_FORMAT(ended_at_server, '%Y-%m-%dT%H:%i:%s') AS ended_at_server
-         FROM session_device_lease_events
-         WHERE user_id = ? AND session_id = ?
-         ORDER BY created_at ASC
-         LIMIT 200",
-    )
-    .bind(user_id)
-    .bind(session_id)
-    .fetch_all(pool.get())
-    .await
-    .map_err(internal_error)?;
-    rows.into_iter()
-        .map(|row| decode_device_lease_event_payload(&row))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| {
-            internal_error(format!(
-                "decode device lease event payload failed for session {session_id}: {error}"
-            ))
-        })
-}
-
-fn decode_device_lease_event_payload(row: &impl RowExt) -> Result<DeviceLeaseEndedPayload, String> {
-    let event_type = session_row_string(row, "event_type")?;
-    Ok(DeviceLeaseEndedPayload {
-        r#type: if event_type == "auto_expire" {
-            "device_lease_expired".to_string()
-        } else {
-            event_type
-        },
-        lease_id: session_row_string(row, "lease_id")?,
-        session_id: session_row_string(row, "session_id")?,
-        device_id: session_row_string(row, "device_id")?,
-        device_fingerprint: session_row_string(row, "device_fingerprint")?,
-        reason: session_row_string(row, "reason")?,
-        ended_at_server: session_row_string(row, "ended_at_server")?,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5246,38 +5150,6 @@ mod tests {
             assert!(
                 err.contains(&format!("decode column `{column}`")),
                 "error should identify missing device lease row column {column}: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn device_lease_event_payload_decode_maps_auto_expire_and_fails_loudly() {
-        let payload = decode_device_lease_event_payload(&FakeSessionRow::complete())
-            .expect("event payload decodes");
-        assert_eq!(payload.r#type, "device_lease_expired");
-        assert_eq!(payload.lease_id, "lease-1");
-        assert_eq!(payload.session_id, "session-1");
-        assert_eq!(payload.device_id, "device-1");
-        assert_eq!(payload.device_fingerprint, "fingerprint-1");
-        assert_eq!(payload.reason, "stale");
-        assert_eq!(payload.ended_at_server, "2026-06-26T13:00:00");
-
-        for column in [
-            "event_type",
-            "lease_id",
-            "session_id",
-            "device_id",
-            "device_fingerprint",
-            "reason",
-            "ended_at_server",
-        ] {
-            let err = match decode_device_lease_event_payload(&FakeSessionRow::fail_on(column)) {
-                Ok(_) => panic!("missing device lease event column must fail: {column}"),
-                Err(err) => err,
-            };
-            assert!(
-                err.contains(&format!("decode column `{column}`")),
-                "error should identify missing lease event column {column}: {err}"
             );
         }
     }

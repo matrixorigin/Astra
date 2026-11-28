@@ -181,6 +181,7 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
     for expected in [
         "work_branches",
         "work_events",
+        "work_event_sequences",
         "work_proposals",
         "auth_refresh_tokens",
     ] {
@@ -194,10 +195,10 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
         );
     }
     for retired in [
+        "session_device_lease_events",
         "skill_settings",
         "skill_resource_bindings",
         "llm_provider_admission_pacing",
-        "work_event_sequences",
         "work_proposal_sequences",
         "work_recovery_points",
         "session_artifact_content_chunks",
@@ -301,10 +302,6 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
             .iter()
             .any(|column| column == "last_proposal_seq")
     );
-    let event_columns = column_names(&pool, &schema, "work_events").await;
-    for expected in ["last_event_seq", "retained_from_event_seq", "updated_at"] {
-        assert!(event_columns.iter().any(|column| column == expected));
-    }
     assert!(
         !branch_columns
             .iter()
@@ -2017,51 +2014,6 @@ async fn phase2_web_hydration_schema_contract() {
         primary_key_columns(&pool, &schema, "session_device_challenges").await,
         ["user_id", "challenge_id"],
         "device challenges must be owner-bound"
-    );
-
-    let lease_events = column_names(&pool, &schema, "session_device_lease_events").await;
-    for expected in [
-        "lease_event_id",
-        "lease_id",
-        "user_id",
-        "session_id",
-        "device_id",
-        "device_fingerprint",
-        "event_type",
-        "reason",
-        "ended_at_server",
-    ] {
-        assert!(
-            lease_events.iter().any(|column| column == expected),
-            "session_device_lease_events missing {expected}"
-        );
-    }
-    assert_eq!(
-        primary_key_columns(&pool, &schema, "session_device_lease_events").await,
-        ["user_id", "lease_event_id"],
-        "session_device_lease_events primary key must carry the owner boundary"
-    );
-    assert_eq!(
-        index_columns(
-            &pool,
-            &schema,
-            "session_device_lease_events",
-            "idx_lease_events_owner_session_device"
-        )
-        .await,
-        ["user_id", "session_id", "device_id", "created_at"],
-        "device lease event session/device lookups must stay owner-bound"
-    );
-    assert!(
-        index_columns(
-            &pool,
-            &schema,
-            "session_device_lease_events",
-            "idx_lease_events_session_device"
-        )
-        .await
-        .is_empty(),
-        "session_device_lease_events must not keep ownerless session/device index idx_lease_events_session_device"
     );
 
     let transcript_pk = primary_key_columns(&pool, &schema, "session_transcript_items").await;

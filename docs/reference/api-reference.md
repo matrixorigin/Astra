@@ -641,6 +641,11 @@ header with `created_at`. Both full and `?continuation_only=true` restore
 require valid owner-scoped canonical Context; missing state returns 404 without
 activating the Session. Corrupt canonical state fails without activation.
 
+Device lease revocation and passive expiry publish live notifications on
+`/sessions/{session_id}/device/events`. On reconnect, read the current
+owner-scoped lease state through the devices API. Historical notification
+replay is retired.
+
 ## Retired authoring and adaptation APIs
 
 Agent configuration CRUD (`/agents`, `/agents/{agent_id}`), personal Skill

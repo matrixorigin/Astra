@@ -771,12 +771,6 @@ async fn cleanup_device_owner_fixture(pool: &SharedPool, user_id: &str, session_
         .execute(pool.get())
         .await
         .expect("clean owner-scoped device challenges");
-    sqlx::query("DELETE FROM session_device_lease_events WHERE user_id = ? AND session_id = ?")
-        .bind(user_id)
-        .bind(session_id)
-        .execute(pool.get())
-        .await
-        .expect("clean owner-scoped device lease events");
     sqlx::query("DELETE FROM session_device_leases WHERE user_id = ? AND session_id = ?")
         .bind(user_id)
         .bind(session_id)
@@ -2063,20 +2057,9 @@ async fn four_devices_hydrate_revoke_and_receive_lease_expiry_events() {
             && event.payload.get("device_id").and_then(Value::as_str) == Some("device-2"),
         "S14 passive expiry event must have symmetric device_lease_expired payload, got {event:?}"
     );
-    let reason = sqlx::query(
-        "SELECT reason FROM session_device_lease_events
-         WHERE session_id = ? AND device_id = 'device-2' AND event_type = 'auto_expire'
-         ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(&session_id)
-    .fetch_one(pool.get())
-    .await
-    .expect("S14 device lease event row must be inserted")
-    .try_get::<String, _>("reason")
-    .unwrap_or_default();
-    assert!(
-        reason == "auto_expire",
-        "S14 passive expiry DB event reason must match SSE reason, got {reason}"
+    assert_eq!(
+        event.payload.get("reason").and_then(Value::as_str),
+        Some("auto_expire")
     );
     let expired_challenge = client
         .post(format!(
@@ -2412,33 +2395,9 @@ async fn device_lease_sweeper_cas_keeps_same_lease_id_owner_scoped() {
         "published event must come from the selected owner A row"
     );
 
-    let owner_event_counts = sqlx::query(
-        "SELECT user_id, COUNT(*) AS event_count
-         FROM session_device_lease_events
-         WHERE lease_id = ? AND session_id = ?
-         GROUP BY user_id",
-    )
-    .bind(&lease_id)
-    .bind(&session_id)
-    .fetch_all(pool.get())
-    .await
-    .expect("owner-scoped expiry event counts must be queryable");
     assert_eq!(
-        owner_event_counts.len(),
-        1,
-        "only the selected owner may receive a durable expiry event"
-    );
-    assert_eq!(
-        owner_event_counts[0]
-            .try_get::<String, _>("user_id")
-            .expect("event owner must decode"),
-        owner_a
-    );
-    assert_eq!(
-        owner_event_counts[0]
-            .try_get::<i64, _>("event_count")
-            .expect("event count must decode"),
-        1
+        event.payload.get("reason").and_then(Value::as_str),
+        Some("auto_expire")
     );
 
     cleanup_device_owner_fixture(&pool, &owner_a, &session_id).await;

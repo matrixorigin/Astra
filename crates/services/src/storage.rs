@@ -3720,29 +3720,6 @@ async fn ensure_core_schema_while_leased(
     )
     .execute(&pool)
     .await?;
-    core_schema_create!(pool, "session_device_lease_events",
-        "CREATE TABLE IF NOT EXISTS session_device_lease_events (
-            lease_event_id VARCHAR(128) NOT NULL,
-            lease_id VARCHAR(128) NOT NULL,
-            user_id VARCHAR(128) NOT NULL,
-            session_id VARCHAR(128) NOT NULL,
-            device_id VARCHAR(128) NOT NULL,
-            device_fingerprint VARCHAR(128) NOT NULL,
-            event_type VARCHAR(64) NOT NULL,
-            reason VARCHAR(64) NOT NULL,
-            ended_at_server DATETIME(6) NOT NULL,
-            request_id VARCHAR(128) NULL,
-            trace_id VARCHAR(128) NULL,
-            created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            PRIMARY KEY (user_id, lease_event_id),
-            INDEX idx_lease_events_user_created (user_id, created_at),
-            INDEX idx_lease_events_owner_session_device (user_id, session_id, device_id, created_at),
-            INDEX idx_lease_events_type_created (event_type, created_at)
-        )",
-    )
-    .execute(&pool)
-    .await?;
-
     // ── Sweeper leader election (prevents duplicate background work in
     // multi-pod deployments). One row per sweeper type; pods CAS-update
     // the lease every TTL/2 seconds. Only the lease holder runs work.
@@ -5081,12 +5058,6 @@ async fn verify_core_schema_shape(
         "session_device_leases",
         "PRIMARY",
         &["user_id", "lease_id"],
-    )?;
-    ensure_index_shape(
-        &indexes,
-        "session_device_lease_events",
-        "idx_lease_events_owner_session_device",
-        &["user_id", "session_id", "device_id", "created_at"],
     )?;
     fail_if_obsolete_shape(
         pool,

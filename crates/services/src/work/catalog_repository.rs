@@ -43,8 +43,8 @@ pub(super) async fn list_catalog(
          LEFT JOIN work_graph_revisions gr
            ON gr.owner_id = b.owner_id AND gr.work_id = b.work_id
           AND gr.revision = b.current_graph_revision
-         LEFT JOIN work_events es
-           ON es.owner_id = w.owner_id AND es.work_id = w.work_id AND es.event_seq = 1
+         LEFT JOIN work_event_sequences es
+           ON es.owner_id = w.owner_id AND es.work_id = w.work_id
          LEFT JOIN agent_runs active
            ON active.user_id = w.owner_id AND active.session_id = b.session_id
           AND active.parent_run_id IS NULL AND active.retry_of IS NULL

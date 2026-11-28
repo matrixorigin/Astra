@@ -435,8 +435,8 @@ async fn acceptance_event_conflict_rolls_back_work_criteria_and_proposal() {
          FROM works w
          JOIN work_proposals p
            ON p.owner_id = w.owner_id AND p.work_id = w.work_id AND p.proposal_id = ?
-         JOIN work_events es
-           ON es.owner_id = w.owner_id AND es.work_id = w.work_id AND es.event_seq = 1
+         JOIN work_event_sequences es
+           ON es.owner_id = w.owner_id AND es.work_id = w.work_id
          WHERE w.owner_id = ? AND w.work_id = ?",
     )
     .bind(&proposal_id)

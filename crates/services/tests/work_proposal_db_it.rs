@@ -513,7 +513,7 @@ async fn proposal_event_conflict_rolls_back_capacity_and_payload() {
     .expect("proposal count");
     assert_eq!(proposal_count, 0);
     let event_head: i64 = sqlx::query_scalar(
-        "SELECT last_event_seq FROM work_events WHERE owner_id = ? AND work_id = ? AND event_seq = 1",
+        "SELECT last_event_seq FROM work_event_sequences WHERE owner_id = ? AND work_id = ?",
     )
     .bind(&owner_id)
     .bind(&work_id)

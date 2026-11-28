@@ -828,7 +828,7 @@ async fn acceptance_event_conflict_rolls_back_graph_items_branch_and_proposal() 
          JOIN works w ON w.owner_id = p.owner_id AND w.work_id = p.work_id
          JOIN work_branches b ON b.owner_id = p.owner_id AND b.work_id = p.work_id
           AND b.branch_id = p.branch_id
-         JOIN work_events es ON es.owner_id = p.owner_id AND es.work_id = p.work_id AND es.event_seq = 1
+         JOIN work_event_sequences es ON es.owner_id = p.owner_id AND es.work_id = p.work_id
          WHERE p.owner_id = ? AND p.work_id = ? AND p.proposal_id = ?",
     )
     .bind(&owner_id)
@@ -942,7 +942,7 @@ async fn competing_proposal_acceptances_have_one_complete_winner() {
          JOIN works w ON w.owner_id = p.owner_id AND w.work_id = p.work_id
          JOIN work_branches b ON b.owner_id = p.owner_id AND b.work_id = p.work_id
           AND b.branch_id = p.branch_id
-         JOIN work_events es ON es.owner_id = p.owner_id AND es.work_id = p.work_id AND es.event_seq = 1
+         JOIN work_event_sequences es ON es.owner_id = p.owner_id AND es.work_id = p.work_id
          WHERE p.owner_id = ? AND p.work_id = ? AND p.proposal_id = ?",
     )
     .bind(&owner_id)

@@ -44,7 +44,7 @@ primary key prevents identity reuse without a separate identity table.
 
 ## Canonical storage for Work and server coordination
 
-The fresh schema contains 81 table declarations, including 16 Work tables.
+The fresh schema contains 81 table declarations, including 17 Work tables.
 The Work root stores the initial goal. A terminal attempt stores the graph
 revision and control epoch it finalized, with one winner per branch graph.
 The establishment operation retains the exact trigger attempts for its
@@ -58,16 +58,18 @@ The schema component row owns its bootstrap lease and publishes the complete
 table manifest with the readiness version in one fenced update. The account
 row owns the two built-in role grants, `astra_admin` and `astra_user`. The
 runtime sweeper row retains its tool-compaction cursor across lease takeovers.
-The Work genesis event owns the journal head and retained floor. It stays in
-storage once the visible replay window has moved past it. Branch rows own the
-proposal high-water mark. Provider admission stores fixed-window counts and
-one pacing clock per bucket in the same optional table.
+Work replay reads the high-water mark and retained floor from its own ordering
+row. Branch rows own their proposal high-water mark. Provider admission
+stores fixed-window counts and one pacing clock per bucket in the same
+optional table.
 
 Fresh schema contract v133 retires Work saved-progress capture and the
 workspace snapshot upload protocol. Web Work pages read the current branch and
 its committed transcript directly. Artifact retention uses the existing JSON
 catalog and durable reference edges. The skill settings and resource-binding
-APIs are retired alongside their registration tables.
+APIs are retired alongside their registration tables. Device lease revocation
+and expiry persist the authoritative transition on the lease and publish live
+notifications from it.
 
 ## Persistence simplification boundary
 

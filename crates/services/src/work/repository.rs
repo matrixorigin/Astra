@@ -35,6 +35,7 @@ pub enum WorkConflictResource {
     WorkItemRevision,
     CheckRunIdentity,
     AcceptanceDecisionIdentity,
+    WorkEventSequence,
     WorkEventIdentity,
     WorkProposalIdentity,
 }

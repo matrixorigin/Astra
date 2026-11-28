@@ -152,6 +152,7 @@ class SchemaInventoryTest(unittest.TestCase):
             "work_check_runs",
             "work_acceptance_decisions",
             "work_current_gap_acceptances",
+            "work_event_sequences",
             "work_item_attempts",
             "work_events",
         }
@@ -159,7 +160,7 @@ class SchemaInventoryTest(unittest.TestCase):
             row["table"] for row in self.inventory["tables"] if row["domain"] == "work"
         }
         self.assertEqual(expected, actual)
-        self.assertEqual(16, len(actual))
+        self.assertEqual(17, len(actual))
 
     def test_storage_and_work_metadata_are_explicit_and_closed_world(self) -> None:
         inventory_names = {row["table"] for row in self.inventory["tables"]}
@@ -188,9 +189,10 @@ class SchemaInventoryTest(unittest.TestCase):
         self.assertIn("fixed retention window", events["retention_policy"])
         self.assertIn("payload_hash", events["rebuildability"])
 
+        sequences = self.tables["work_event_sequences"]
         for field in ["state_class", "primary_query", "retention_policy"]:
-            self.assertIn("retained_from_event_seq", events[field])
-        self.assertIn("coverage floor", events["primary_query"])
+            self.assertIn("retained_from_event_seq", sequences[field])
+        self.assertIn("coverage floor", sequences["primary_query"])
 
         for table in ["work_check_runs", "work_acceptance_decisions"]:
             with self.subTest(table=table):
@@ -449,7 +451,6 @@ fn char_literal() { let slash = '/'; }
     def test_state_task_workspace_tables_have_semantic_metadata(self) -> None:
         second_batch = {
             "session_device_leases",
-            "session_device_lease_events",
             "sweeper_leases",
             "workspace_records",
             "workspace_cleanup_debts",
@@ -477,10 +478,6 @@ fn char_literal() { let slash = '/'; }
         self.assertIn(
             "mutable current state",
             self.tables["session_device_leases"]["merge_guidance"],
-        )
-        self.assertIn(
-            "append-only audit",
-            self.tables["session_device_lease_events"]["merge_guidance"],
         )
         self.assertIn(
             "cleanup debt can outlive the workspace record",

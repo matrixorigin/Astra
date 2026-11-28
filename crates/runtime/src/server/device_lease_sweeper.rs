@@ -2,7 +2,6 @@ use super::*;
 use crate::db_row::RowExt;
 use std::{fmt::Display, sync::OnceLock};
 use tokio::sync::broadcast;
-use uuid::Uuid;
 
 const SWEEP_INTERVAL_SECS: u64 = 300;
 
@@ -128,22 +127,6 @@ pub async fn expire_due_device_leases_once(
         }
 
         let ended_at_server = chrono::Utc::now().naive_utc();
-        sqlx::query(
-            "INSERT INTO session_device_lease_events
-             (lease_event_id, lease_id, user_id, session_id, device_id, device_fingerprint,
-             event_type, reason, ended_at_server, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, 'auto_expire', 'auto_expire', ?, NOW(6))",
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(&lease.lease_id)
-        .bind(&lease.user_id)
-        .bind(&lease.session_id)
-        .bind(&lease.device_id)
-        .bind(&lease.device_fingerprint)
-        .bind(ended_at_server)
-        .execute(pool.get())
-        .await?;
-
         publish_device_lease_event(
             &lease.user_id,
             &lease.session_id,

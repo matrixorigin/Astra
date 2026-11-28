@@ -1,9 +1,9 @@
 mod common;
 
 use astra_services::work::{
-    DatabaseWorkRepository, WorkCatalogPageLimit, WorkCatalogQuery, WorkConflictResource,
-    WorkEventCoverage, WorkEventPageLimit, WorkEventQuery, WorkEventSeq, WorkGenesis, WorkId,
-    WorkOwnerId, WorkRepository, WorkRepositoryError,
+    DatabaseWorkRepository, WorkConflictResource, WorkEventCoverage, WorkEventPageLimit,
+    WorkEventQuery, WorkEventSeq, WorkGenesis, WorkId, WorkOwnerId, WorkRepository,
+    WorkRepositoryError,
 };
 use sqlx::Row;
 
@@ -305,6 +305,7 @@ async fn session_binding_is_owner_scoped_and_same_owner_conflict_rolls_back_ever
         "work_item_revisions",
         "work_graph_revisions",
         "work_branches",
+        "work_event_sequences",
         "work_events",
     ] {
         assert_eq!(
@@ -352,34 +353,15 @@ async fn event_retention_advances_in_constant_work_at_the_window_boundary() {
         .expect("Work genesis");
 
     sqlx::query(
-        "UPDATE work_events
+        "UPDATE work_event_sequences
          SET last_event_seq = 10000, retained_from_event_seq = 1
-         WHERE owner_id = ? AND work_id = ? AND event_seq = 1",
+         WHERE owner_id = ? AND work_id = ?",
     )
     .bind(&owner_id)
     .bind(&work_id)
     .execute(pool.get())
     .await
     .expect("place event sequence at the retention boundary");
-
-    sqlx::query(
-        "UPDATE work_events SET updated_at = '2000-01-01 00:00:00'
-         WHERE owner_id = ? AND work_id = ? AND event_seq = 1",
-    )
-    .bind(&owner_id)
-    .bind(&work_id)
-    .execute(pool.get())
-    .await
-    .expect("set a known catalog activity timestamp");
-    let catalog_query = WorkCatalogQuery {
-        owner_id: WorkOwnerId::parse(&owner_id).expect("owner"),
-        before: None,
-        limit: WorkCatalogPageLimit::new(1).expect("limit"),
-    };
-    let before = repository
-        .list_catalog(catalog_query.clone())
-        .await
-        .expect("catalog before append");
 
     repository
         .propose_plan(event_proposal(
@@ -391,16 +373,9 @@ async fn event_retention_advances_in_constant_work_at_the_window_boundary() {
         .await
         .expect("append boundary event");
 
-    let after = repository
-        .list_catalog(catalog_query)
-        .await
-        .expect("catalog after append");
-    assert_eq!(after.entries[0].event_head.get(), 10001);
-    assert!(after.entries[0].last_activity_at > before.entries[0].last_activity_at);
-
     let sequence = sqlx::query(
         "SELECT last_event_seq, retained_from_event_seq
-         FROM work_events WHERE owner_id = ? AND work_id = ? AND event_seq = 1",
+         FROM work_event_sequences WHERE owner_id = ? AND work_id = ?",
     )
     .bind(&owner_id)
     .bind(&work_id)
@@ -417,7 +392,7 @@ async fn event_retention_advances_in_constant_work_at_the_window_boundary() {
             .expect("retained floor"),
         2
     );
-    let genesis_row_count = sqlx::query(
+    let expired_event_count = sqlx::query(
         "SELECT COUNT(*) AS count FROM work_events
          WHERE owner_id = ? AND work_id = ? AND event_seq = 1",
     )
@@ -425,12 +400,12 @@ async fn event_retention_advances_in_constant_work_at_the_window_boundary() {
     .bind(&work_id)
     .fetch_one(pool.get())
     .await
-    .expect("genesis row count")
+    .expect("expired event count")
     .try_get::<i64, _>("count")
     .expect("count");
     assert_eq!(
-        genesis_row_count, 1,
-        "the journal head stays on genesis while the visible window advances"
+        expired_event_count, 0,
+        "one append must prune exactly the event leaving the fixed window"
     );
     let boundary_event = sqlx::query(
         "SELECT event_kind FROM work_events
@@ -542,8 +517,17 @@ async fn event_pages_are_bounded_contiguous_owner_scoped_and_retention_explicit(
     ));
 
     sqlx::query(
-        "UPDATE work_events SET retained_from_event_seq = 2
+        "DELETE FROM work_events
          WHERE owner_id = ? AND work_id = ? AND event_seq = 1",
+    )
+    .bind(&owner_id)
+    .bind(&work_id)
+    .execute(pool.get())
+    .await
+    .expect("simulate completed retention of event 1");
+    sqlx::query(
+        "UPDATE work_event_sequences SET retained_from_event_seq = 2
+         WHERE owner_id = ? AND work_id = ?",
     )
     .bind(&owner_id)
     .bind(&work_id)

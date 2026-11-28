@@ -18,57 +18,29 @@ pub(super) async fn list_events(
         .unwrap_or(0);
     let owner_id = query_value.owner_id.as_str();
     let work_id = query_value.work_id.as_str();
-    let limit = usize::from(query_value.limit.get());
-    let page_rows = if requested_after == 0 {
-        // Keep the first page on one ordered scan. An expired genesis row
-        // still supplies the retained floor and consumes one extra row.
-        query(
-            "SELECT last_event_seq, retained_from_event_seq,
-                    event_seq, branch_id, event_kind, work_revision, goal_revision,
-                    criterion_set_revision, branch_revision, graph_revision, source_ref,
-                    DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS created_at
-             FROM work_events WHERE owner_id = ? AND work_id = ?
-             ORDER BY event_seq LIMIT ?",
-        )
-        .bind(owner_id)
-        .bind(work_id)
-        .bind(i64::from(query_value.limit.get()) + 2)
-    } else {
-        // Keep the cursor as a range filter on the event side. OR-ing
-        // genesis into that filter makes tail reads scan older data.
-        query(
-            "SELECT s.last_event_seq, s.retained_from_event_seq,
-                    e.event_seq, e.branch_id, e.event_kind, e.work_revision, e.goal_revision,
-                    e.criterion_set_revision, e.branch_revision, e.graph_revision, e.source_ref,
-                    DATE_FORMAT(e.created_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS created_at
-             FROM work_events s
-             LEFT JOIN work_events e
-               ON e.owner_id = s.owner_id AND e.work_id = s.work_id
-              AND e.owner_id = ? AND e.work_id = ? AND e.event_seq > ?
-              AND e.event_seq BETWEEN s.retained_from_event_seq AND s.last_event_seq
-             WHERE s.owner_id = ? AND s.work_id = ? AND s.event_seq = 1
-             ORDER BY e.event_seq LIMIT ?",
-        )
-        .bind(owner_id)
-        .bind(work_id)
-        .bind(requested_after)
-        .bind(owner_id)
-        .bind(work_id)
-        .bind(i64::from(query_value.limit.get()) + 1)
-    };
-    let rows = page_rows
-        .fetch_all(repository.pool.get())
-        .await
-        .map_err(|source| WorkRepositoryError::persistence("load bounded Work events", source))?;
+    let rows = query(
+        "SELECT s.last_event_seq, s.retained_from_event_seq,
+                e.event_seq, e.branch_id, e.event_kind, e.work_revision, e.goal_revision,
+                e.criterion_set_revision, e.branch_revision, e.graph_revision, e.source_ref,
+                DATE_FORMAT(e.created_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS created_at
+         FROM work_event_sequences s
+         LEFT JOIN work_events e
+           ON e.owner_id = s.owner_id AND e.work_id = s.work_id
+          AND e.owner_id = ? AND e.work_id = ? AND e.event_seq > ?
+          AND e.event_seq BETWEEN s.retained_from_event_seq AND s.last_event_seq
+         WHERE s.owner_id = ? AND s.work_id = ?
+         ORDER BY e.event_seq LIMIT ?",
+    )
+    .bind(owner_id)
+    .bind(work_id)
+    .bind(requested_after)
+    .bind(owner_id)
+    .bind(work_id)
+    .bind(i64::from(query_value.limit.get()) + 1)
+    .fetch_all(repository.pool.get())
+    .await
+    .map_err(|source| WorkRepositoryError::persistence("load bounded Work events", source))?;
     let metadata = rows.first().ok_or(WorkRepositoryError::NotFound)?;
-    if requested_after == 0
-        && metadata
-            .try_get::<i64, _>("event_seq")
-            .map_err(|source| WorkRepositoryError::corrupt("Work event page", source))?
-            != WorkEventSeq::INITIAL.get()
-    {
-        return Err(WorkRepositoryError::NotFound);
-    }
     let integer = |field: &'static str| {
         metadata
             .try_get::<i64, _>(field)
@@ -91,23 +63,17 @@ pub(super) async fn list_events(
         WorkEventCoverage::Complete
     };
     let effective_after = requested_after.max(retained_after);
-    let mut events = Vec::with_capacity(rows.len().min(limit + 1));
-    for row in rows {
+    let mut events = Vec::with_capacity(rows.len());
+    for (index, row) in rows.into_iter().enumerate() {
         let Some(event_seq) = row
             .try_get::<Option<i64>, _>("event_seq")
             .map_err(|source| WorkRepositoryError::corrupt("Work event page", source))?
         else {
             break;
         };
-        if event_seq <= effective_after {
-            continue;
-        }
-        if event_seq > event_head.get() || events.len() > limit {
-            break;
-        }
         let event = decode_event(row, event_seq)?;
         let expected_seq = effective_after
-            .checked_add(i64::try_from(events.len() + 1).expect("bounded page index"))
+            .checked_add(i64::try_from(index + 1).expect("bounded page index"))
             .ok_or_else(|| {
                 WorkRepositoryError::corrupt(
                     "Work event page",
@@ -122,7 +88,7 @@ pub(super) async fn list_events(
         }
         events.push(event);
     }
-    let has_more = events.len() > limit;
+    let has_more = events.len() > usize::from(query_value.limit.get());
     if has_more {
         events.pop();
     }
