@@ -2004,13 +2004,13 @@ fn shell_path_operands(input: &str) -> (Vec<String>, Vec<(String, PathAccess)>) 
         .peekable();
     while let Some(token) = tokens.next() {
         match token {
-            BashPathToken::Word(word) => words.push(word),
+            BashPathToken::Word(word) => words.push(word.into_value()),
             BashPathToken::Redirect(op) => {
                 if matches!(tokens.peek(), Some(BashPathToken::Word(_)))
                     && let Some(BashPathToken::Word(target)) = tokens.next()
                     && let Some(access) = redirection_access(&op, &target)
                 {
-                    redirects.push((target, access));
+                    redirects.push((target.into_value(), access));
                 }
             }
         }

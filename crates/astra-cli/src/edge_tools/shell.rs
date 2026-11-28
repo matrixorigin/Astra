@@ -10,6 +10,7 @@ use astra_core::work_unit::{
     WorkUnitObservation, WorkUnitObservationMode, WorkUnitStatus, WorkUnitWakePolicy,
 };
 use astra_runtime::tool_sandbox::{IsolationLevel, SandboxPolicy, filter_environment};
+use astra_sandbox::BashPathWord;
 use astra_tools::detach::render_bash_detached_marker;
 use astra_tools::exit_semantics;
 use astra_tools::shell_output_capture::BashOutputCapture;
@@ -899,7 +900,7 @@ fn check_bash_sensitive_path_boundary(
     })
 }
 
-fn shell_path_words(input: &str) -> Vec<String> {
+fn shell_path_words(input: &str) -> Vec<BashPathWord<'_>> {
     astra_sandbox::bash_path_tokens(input, astra_sandbox::BashPathScan::PathExpressions)
         .into_iter()
         .filter_map(|token| match token {
@@ -1053,7 +1054,7 @@ fn is_shell_assignment_token(token: &str) -> bool {
         && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
 }
 
-fn first_segment_subcommand(parts: &[String]) -> Option<&str> {
+fn first_segment_subcommand<'a>(parts: &'a [BashPathWord<'_>]) -> Option<&'a str> {
     let mut idx = 0usize;
     while parts
         .get(idx)
@@ -1125,14 +1126,35 @@ fn shell_flag_value_kind(flag: &str) -> Option<ShellFlagValueKind> {
 
 fn validate_command_path_arg(
     policy: &BashPathContext<'_>,
-    arg: &str,
+    word: &BashPathWord<'_>,
     oldpwd: Option<&std::path::Path>,
 ) -> Option<ShellRunError> {
-    if let Some(msg) = validate_brace_expansion_path_arg(policy, arg, oldpwd) {
-        return Some(msg);
-    }
+    validate_command_path_value(policy, word, word.as_str(), oldpwd)
+}
 
-    validate_plain_command_path_arg(policy, arg, oldpwd)
+fn validate_command_path_value(
+    policy: &BashPathContext<'_>,
+    word: &BashPathWord<'_>,
+    path: &str,
+    oldpwd: Option<&std::path::Path>,
+) -> Option<ShellRunError> {
+    use astra_sandbox::BashBracePaths;
+
+    let requires_review = match word.brace_paths(path) {
+        Some(BashBracePaths::Expanded(candidates)) => candidates
+            .iter()
+            .any(|candidate| validate_plain_command_path_arg(policy, candidate, oldpwd).is_some()),
+        Some(BashBracePaths::RequiresReview) => true,
+        None => false,
+    };
+
+    if requires_review {
+        return Some(ShellRunError::from(
+            brace_expansion_boundary_review_message(policy, path),
+        ));
+    }
+    // Bash options can disable brace expansion. Check the literal spelling too.
+    validate_plain_command_path_arg(policy, path, oldpwd)
 }
 
 fn validate_plain_command_path_arg(
@@ -1178,28 +1200,6 @@ fn validate_plain_command_path_arg(
     None
 }
 
-fn validate_brace_expansion_path_arg(
-    policy: &BashPathContext<'_>,
-    arg: &str,
-    oldpwd: Option<&std::path::Path>,
-) -> Option<ShellRunError> {
-    match brace_expansion_candidates(arg)? {
-        BraceExpansionCandidates::RequiresReview => Some(ShellRunError::from(
-            brace_expansion_boundary_review_message(policy, arg),
-        )),
-        BraceExpansionCandidates::Expanded(candidates) => {
-            for candidate in candidates {
-                if validate_plain_command_path_arg(policy, &candidate, oldpwd).is_some() {
-                    return Some(ShellRunError::from(
-                        brace_expansion_boundary_review_message(policy, arg),
-                    ));
-                }
-            }
-            None
-        }
-    }
-}
-
 fn brace_expansion_boundary_review_message(policy: &BashPathContext<'_>, arg: &str) -> String {
     format!(
         "{}The command references '{}' using shell brace expansion, which may fan out to multiple paths that cannot be statically validated against the project directory '{}'. Ask the user for permission before accessing files outside the project.",
@@ -1211,7 +1211,7 @@ fn brace_expansion_boundary_review_message(policy: &BashPathContext<'_>, arg: &s
 
 fn check_shell_interpreter_path_boundary(
     policy: &BashPathContext<'_>,
-    parts: &[String],
+    parts: &[BashPathWord<'_>],
     oldpwd: Option<&std::path::Path>,
 ) -> Option<ShellRunError> {
     // The outer shell passes decoded text as the inner shell's source.
@@ -1224,7 +1224,8 @@ fn check_shell_interpreter_path_boundary(
     };
     let mut idx = 1usize;
     while idx < parts.len() {
-        let arg = parts[idx].as_str();
+        let word = &parts[idx];
+        let arg = word.as_str();
 
         if let Some(inner) = arg.strip_prefix("--command=") {
             return check_command(inner);
@@ -1240,7 +1241,7 @@ fn check_shell_interpreter_path_boundary(
             .strip_prefix("--rcfile=")
             .or_else(|| arg.strip_prefix("--init-file="))
         {
-            if let Some(msg) = validate_command_path_arg(policy, path, oldpwd) {
+            if let Some(msg) = validate_command_path_value(policy, word, path, oldpwd) {
                 return Some(msg);
             }
             idx += 1;
@@ -1256,7 +1257,7 @@ fn check_shell_interpreter_path_boundary(
         if is_nested_shell_c_flag(arg) || arg == "--command" {
             return parts
                 .get(idx + 1)
-                .map(String::as_str)
+                .map(BashPathWord::as_str)
                 .and_then(check_command);
         }
 
@@ -1295,7 +1296,7 @@ fn check_shell_interpreter_path_boundary(
             continue;
         }
 
-        return validate_command_path_arg(policy, arg, oldpwd);
+        return validate_command_path_arg(policy, word, oldpwd);
     }
 
     None
@@ -1408,66 +1409,6 @@ fn contains_unresolved_shell_variable(arg: &str) -> bool {
         }
     }
     false
-}
-
-enum BraceExpansionCandidates {
-    Expanded(Vec<String>),
-    RequiresReview,
-}
-
-fn brace_expansion_candidates(arg: &str) -> Option<BraceExpansionCandidates> {
-    let mut start = None;
-    let mut end = None;
-    let mut depth = 0usize;
-    let mut saw_comma = false;
-
-    for (idx, ch) in arg.char_indices() {
-        match ch {
-            '{' => {
-                if depth == 0 {
-                    start = Some(idx);
-                } else {
-                    return Some(BraceExpansionCandidates::RequiresReview);
-                }
-                depth += 1;
-            }
-            '}' => {
-                if depth == 0 {
-                    return Some(BraceExpansionCandidates::RequiresReview);
-                }
-                depth -= 1;
-                if depth == 0 {
-                    end = Some(idx);
-                    break;
-                }
-            }
-            ',' if depth == 1 => saw_comma = true,
-            _ => {}
-        }
-    }
-
-    let (start, end) = match (start, end) {
-        (Some(start), Some(end)) if saw_comma => (start, end),
-        _ => return None,
-    };
-
-    if arg[end + 1..].contains('{') || arg[end + 1..].contains('}') {
-        return Some(BraceExpansionCandidates::RequiresReview);
-    }
-
-    let prefix = &arg[..start];
-    let suffix = &arg[end + 1..];
-    let inner = &arg[start + 1..end];
-    if inner.contains('{') || inner.contains('}') {
-        return Some(BraceExpansionCandidates::RequiresReview);
-    }
-
-    Some(BraceExpansionCandidates::Expanded(
-        inner
-            .split(',')
-            .map(|part| format!("{prefix}{part}{suffix}"))
-            .collect(),
-    ))
 }
 
 fn process_substitution_commands(command: &str) -> Vec<&str> {
@@ -2258,7 +2199,7 @@ fn shell_loop_body_subcommand_requires_boundary_review(body: &str) -> Option<Str
     None
 }
 
-fn shell_loop_segment_requires_boundary_review(base: &str, parts: &[String]) -> bool {
+fn shell_loop_segment_requires_boundary_review(base: &str, parts: &[BashPathWord<'_>]) -> bool {
     if is_shell_interpreter_command(base) {
         return true;
     }
@@ -2283,7 +2224,7 @@ impl std::fmt::Display for ShellLoopKind {
     }
 }
 
-fn xargs_subcommand_requires_boundary_review(parts: &[String]) -> Option<String> {
+fn xargs_subcommand_requires_boundary_review(parts: &[BashPathWord<'_>]) -> Option<String> {
     let mut idx = 1usize;
     while idx < parts.len() {
         let token = parts[idx].as_str();
@@ -2341,7 +2282,9 @@ fn xargs_flag_requires_value(flag: &str) -> bool {
             && !flag.starts_with("--")
 }
 
-fn find_exec_subcommand_requires_boundary_review(parts: &[String]) -> Option<(String, String)> {
+fn find_exec_subcommand_requires_boundary_review(
+    parts: &[BashPathWord<'_>],
+) -> Option<(String, String)> {
     let mut idx = 1usize;
     while idx < parts.len() {
         let token = parts[idx].as_str();
@@ -2366,7 +2309,7 @@ fn find_exec_subcommand_requires_boundary_review(parts: &[String]) -> Option<(St
     None
 }
 
-fn fd_subcommand_requires_boundary_review(parts: &[String]) -> Option<(String, String)> {
+fn fd_subcommand_requires_boundary_review(parts: &[BashPathWord<'_>]) -> Option<(String, String)> {
     let mut idx = 1usize;
     while idx < parts.len() {
         let token = parts[idx].as_str();
@@ -2400,7 +2343,7 @@ fn fd_subcommand_requires_boundary_review(parts: &[String]) -> Option<(String, S
     None
 }
 
-fn parallel_subcommand_requires_boundary_review(parts: &[String]) -> Option<String> {
+fn parallel_subcommand_requires_boundary_review(parts: &[BashPathWord<'_>]) -> Option<String> {
     let separator_idx = parts
         .iter()
         .position(|part| matches!(part.as_str(), ":::" | "::::" | ":::+" | "::::+"))?;
@@ -2444,21 +2387,22 @@ fn parallel_flag_consumed_tokens(flag: &str) -> usize {
 
 fn check_awk_path_boundary(
     policy: &BashPathContext<'_>,
-    parts: &[String],
+    parts: &[BashPathWord<'_>],
     oldpwd: Option<&std::path::Path>,
 ) -> Option<ShellRunError> {
     let mut idx = 1usize;
     let mut skipped_program = false;
 
     while idx < parts.len() {
-        let arg = parts[idx].as_str();
+        let word = &parts[idx];
+        let arg = word.as_str();
         if arg == "--" {
             idx += 1;
             break;
         }
 
         if let Some(path) = awk_inline_path_flag_value(arg) {
-            if let Some(msg) = validate_command_path_arg(policy, path, oldpwd) {
+            if let Some(msg) = validate_command_path_value(policy, word, path, oldpwd) {
                 return Some(msg);
             }
             idx += 1;
@@ -2490,7 +2434,7 @@ fn check_awk_path_boundary(
             idx += 1;
             continue;
         }
-        if let Some(msg) = validate_command_path_arg(policy, arg, oldpwd) {
+        if let Some(msg) = validate_command_path_arg(policy, word, oldpwd) {
             return Some(msg);
         }
         idx += 1;
@@ -2530,21 +2474,22 @@ fn awk_inline_non_path_flag_value(flag: &str) -> bool {
 
 fn check_sed_path_boundary(
     policy: &BashPathContext<'_>,
-    parts: &[String],
+    parts: &[BashPathWord<'_>],
     oldpwd: Option<&std::path::Path>,
 ) -> Option<ShellRunError> {
     let mut idx = 1usize;
     let mut skipped_program = false;
 
     while idx < parts.len() {
-        let arg = parts[idx].as_str();
+        let word = &parts[idx];
+        let arg = word.as_str();
         if arg == "--" {
             idx += 1;
             break;
         }
 
         if let Some(path) = sed_inline_path_flag_value(arg) {
-            if let Some(msg) = validate_command_path_arg(policy, path, oldpwd) {
+            if let Some(msg) = validate_command_path_value(policy, word, path, oldpwd) {
                 return Some(msg);
             }
             idx += 1;
@@ -2576,7 +2521,7 @@ fn check_sed_path_boundary(
             idx += 1;
             continue;
         }
-        if let Some(msg) = validate_command_path_arg(policy, arg, oldpwd) {
+        if let Some(msg) = validate_command_path_arg(policy, word, oldpwd) {
             return Some(msg);
         }
         idx += 1;
@@ -2613,17 +2558,17 @@ fn sed_inline_non_path_flag_value(flag: &str) -> bool {
 
 fn validate_command_path_operand(
     policy: &BashPathContext<'_>,
-    arg: &str,
+    arg: &BashPathWord<'_>,
     oldpwd: Option<&std::path::Path>,
 ) -> Option<ShellRunError> {
-    (arg != "-")
+    (arg.as_str() != "-")
         .then(|| validate_command_path_arg(policy, arg, oldpwd))
         .flatten()
 }
 
 fn check_tar_path_boundary(
     policy: &BashPathContext<'_>,
-    parts: &[String],
+    parts: &[BashPathWord<'_>],
     oldpwd: Option<&std::path::Path>,
 ) -> Option<ShellRunError> {
     let mut idx = 1usize;
@@ -2645,14 +2590,17 @@ fn check_tar_path_boundary(
         }
     } else {
         while idx < parts.len() {
-            let arg = parts[idx].as_str();
+            let word = &parts[idx];
+            let arg = word.as_str();
             if arg == "--" {
                 idx += 1;
                 break;
             }
 
             if let Some(path) = tar_inline_path_flag_value(arg) {
-                if let Some(msg) = validate_command_path_operand(policy, path, oldpwd) {
+                if path != "-"
+                    && let Some(msg) = validate_command_path_value(policy, word, path, oldpwd)
+                {
                     return Some(msg);
                 }
                 idx += 1;
@@ -2725,19 +2673,22 @@ fn tar_inline_path_flag_value(flag: &str) -> Option<&str> {
 
 fn check_patch_path_boundary(
     policy: &BashPathContext<'_>,
-    parts: &[String],
+    parts: &[BashPathWord<'_>],
     oldpwd: Option<&std::path::Path>,
 ) -> Option<ShellRunError> {
     let mut idx = 1usize;
     while idx < parts.len() {
-        let arg = parts[idx].as_str();
+        let word = &parts[idx];
+        let arg = word.as_str();
         if arg == "--" {
             idx += 1;
             break;
         }
 
         if let Some(path) = patch_inline_path_flag_value(arg) {
-            if let Some(msg) = validate_command_path_operand(policy, path, oldpwd) {
+            if path != "-"
+                && let Some(msg) = validate_command_path_value(policy, word, path, oldpwd)
+            {
                 return Some(msg);
             }
             idx += 1;
@@ -2760,7 +2711,7 @@ fn check_patch_path_boundary(
             idx += 1;
             continue;
         }
-        if let Some(msg) = validate_command_path_operand(policy, arg, oldpwd) {
+        if let Some(msg) = validate_command_path_operand(policy, word, oldpwd) {
             return Some(msg);
         }
         idx += 1;
@@ -8305,6 +8256,48 @@ mod tests {
             result.is_none(),
             "simple in-project brace expansions should remain allowed"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn composed_bash_paths_match_the_workspace_candidates() {
+        use crate::edge_tools::all_tool_schemas;
+        use crate::test_utils::{HomeGuard, test_temp_dir};
+
+        use astra_runtime::tool_sandbox::SandboxPolicy;
+
+        let workspace = test_temp_dir();
+        let root = workspace.path();
+        let home = root.join("home/child");
+        for directory in [&home, &root.join("reports/child"), &root.join("~")] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::write(root.join("report.txt"), "workspace report\n").unwrap();
+        std::fs::write(home.join("report.txt"), "home report\n").unwrap();
+        std::fs::write(root.join("~/report.txt"), "literal report\n").unwrap();
+        let _home = HomeGuard::set(&home);
+
+        let executor = ToolExecutor::new(root);
+        executor.set_current_visible_tool_schemas(&all_tool_schemas());
+        let mut standard = SandboxPolicy::for_project(root);
+        standard.clear_allowed_paths();
+        for policy in [Some(standard), None] {
+            *executor.sandbox_policy.write().unwrap() = policy;
+            for (command, expected) in [
+                (
+                    "cat {~,./reports/child}/../../report.txt",
+                    "workspace report\nworkspace report",
+                ),
+                ("cat {~,'~'}/report.txt", "home report\nliteral report"),
+            ] {
+                let result = executor
+                    .execute_with_metadata("bash", &serde_json::json!({"command": command}))
+                    .await;
+                assert!(!result.is_error, "{command}: {result:?}");
+                assert_eq!(result.output.trim(), expected, "{command}");
+            }
+        }
     }
 
     #[test]

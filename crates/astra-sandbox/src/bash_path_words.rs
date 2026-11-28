@@ -1,8 +1,33 @@
-use std::{borrow::Cow, iter::Peekable, str::Chars};
+use std::{borrow::Cow, iter::Peekable, ops::Deref, str::CharIndices};
 
-pub enum BashPathToken {
-    Word(String),
+type BashChars<'a> = Peekable<CharIndices<'a>>;
+
+pub enum BashPathToken<'a> {
+    Word(BashPathWord<'a>),
     Redirect(String),
+}
+
+pub struct BashPathWord<'a> {
+    value: String,
+    brace_source: Option<&'a str>,
+}
+
+impl BashPathWord<'_> {
+    pub fn as_str(&self) -> &str {
+        &self.value
+    }
+
+    pub fn into_value(self) -> String {
+        self.value
+    }
+}
+
+impl Deref for BashPathWord<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
 }
 
 /// A workspace check examines shell path expressions. An operand check
@@ -17,63 +42,91 @@ pub enum BashPathScan {
 /// Split shell words while keeping literal syntax distinct from expansion
 /// syntax. This is a lexical view for path checks. Bash owns execution and
 /// dynamic expansion.
-pub fn bash_path_tokens(input: &str, scan: BashPathScan) -> Vec<BashPathToken> {
+pub fn bash_path_tokens(input: &str, scan: BashPathScan) -> Vec<BashPathToken<'_>> {
+    scan_bash_path_words(input, scan, |_, _| {})
+}
+
+fn scan_bash_path_words(
+    input: &str,
+    scan: BashPathScan,
+    mut on_brace_syntax: impl FnMut(usize, char),
+) -> Vec<BashPathToken<'_>> {
     use BashPathToken::{Redirect, Word};
 
     let mut tokens = Vec::new();
     let mut word = String::new();
-    let mut started = false;
+    let mut word_start = None;
+    let mut brace_syntax = false;
     let mut plain_number = true;
-    let mut chars = input.chars().peekable();
+    let mut chars = input.char_indices().peekable();
     let mut quote = None;
     let path_expressions = matches!(scan, BashPathScan::PathExpressions);
 
-    while let Some(ch) = chars.next() {
+    let flush_word = |tokens: &mut Vec<_>,
+                      word: &mut String,
+                      start: &mut Option<usize>,
+                      brace_syntax: &mut bool,
+                      end| {
+        if let Some(start) = start.take() {
+            tokens.push(Word(BashPathWord {
+                value: std::mem::take(word),
+                brace_source: std::mem::take(brace_syntax).then(|| &input[start..end]),
+            }));
+        }
+    };
+
+    while let Some((index, ch)) = chars.next() {
         match ch {
             '"' | '\'' if quote.is_none() || quote == Some(ch) => {
                 quote = if quote.is_some() { None } else { Some(ch) };
-                started = true;
+                word_start.get_or_insert(index);
                 plain_number = false;
             }
             '\\' if quote != Some('\'') => {
                 if quote == Some('"')
                     && chars
                         .peek()
-                        .is_some_and(|next| !matches!(next, '$' | '`' | '"' | '\\' | '\n'))
+                        .is_some_and(|&(_, next)| !matches!(next, '$' | '`' | '"' | '\\' | '\n'))
                 {
                     word.push(ch);
-                } else if let Some(next) = chars.next() {
+                } else if let Some((_, next)) = chars.next() {
                     if matches!(next, '\n' | '\r') {
                         continue;
                     }
-                    push_literal(&mut word, next, path_expressions);
+                    push_literal(&mut word, next);
                 }
-                started = true;
+                word_start.get_or_insert(index);
                 plain_number = false;
             }
             '$' if quote != Some('\'') => {
-                push_parameter_or_dollar(&mut word, &mut chars, quote, path_expressions);
-                started = true;
+                push_parameter_or_dollar(&mut word, &mut chars, quote);
+                word_start.get_or_insert(index);
                 plain_number = false;
             }
             '(' | ')' | ';' if !path_expressions && quote.is_none() => {
                 word.push(LITERAL);
                 word.push(ch);
-                started = true;
+                word_start.get_or_insert(index);
                 plain_number = false;
             }
             '>' | '<' if !path_expressions && quote.is_none() => {
                 let mut op = String::new();
-                if started && plain_number && !word.is_empty() {
+                if plain_number && !word.is_empty() {
                     op.push_str(&word);
                     word.clear();
-                } else if started {
-                    tokens.push(Word(std::mem::take(&mut word)));
+                    word_start = None;
+                } else {
+                    flush_word(
+                        &mut tokens,
+                        &mut word,
+                        &mut word_start,
+                        &mut brace_syntax,
+                        index,
+                    );
                 }
-                started = false;
                 plain_number = true;
                 op.push(ch);
-                if chars.next_if_eq(&ch).is_some() {
+                if chars.next_if(|&(_, next)| next == ch).is_some() {
                     op.push(ch);
                 }
                 let operator = op.trim_start_matches(|ch: char| ch.is_ascii_digit());
@@ -84,48 +137,125 @@ pub fn bash_path_tokens(input: &str, scan: BashPathScan) -> Vec<BashPathToken> {
                     _ => None,
                 };
                 if let Some(suffix) = suffix
-                    && chars.next_if_eq(&suffix).is_some()
+                    && chars.next_if(|&(_, next)| next == suffix).is_some()
                 {
                     op.push(suffix);
                 }
-                if chars.next_if_eq(&'&').is_some() {
+                if chars.next_if(|&(_, next)| next == '&').is_some() {
                     op.push('&');
                 }
                 tokens.push(Redirect(op));
             }
             ch if ch.is_whitespace() && quote.is_none() => {
-                if started {
-                    tokens.push(Word(std::mem::take(&mut word)));
-                }
-                started = false;
+                flush_word(
+                    &mut tokens,
+                    &mut word,
+                    &mut word_start,
+                    &mut brace_syntax,
+                    index,
+                );
                 plain_number = true;
             }
             _ => {
+                if path_expressions && quote.is_none() && matches!(ch, '{' | '}' | ',') {
+                    brace_syntax |= ch != ',';
+                    on_brace_syntax(index, ch);
+                }
                 if quote.is_some()
-                    || ch == '~' && (started || !unquoted_tilde_prefix(chars.clone()))
+                    || ch == '~' && (word_start.is_some() || !unquoted_tilde_prefix(chars.clone()))
                 {
-                    push_literal(&mut word, ch, path_expressions);
+                    push_literal(&mut word, ch);
                 } else {
                     word.push(ch);
                 }
-                started = true;
+                word_start.get_or_insert(index);
                 plain_number &= ch.is_ascii_digit() && quote.is_none();
             }
         }
     }
 
-    if started {
-        tokens.push(Word(word));
-    }
+    flush_word(
+        &mut tokens,
+        &mut word,
+        &mut word_start,
+        &mut brace_syntax,
+        input.len(),
+    );
     tokens
+}
+
+pub enum BashBracePaths {
+    Expanded(Vec<String>),
+    RequiresReview,
+}
+
+impl BashPathWord<'_> {
+    /// Project the bounded brace alternatives from source, then lex each
+    /// candidate. The path can be the whole word or its attached value.
+    pub fn brace_paths(&self, path: &str) -> Option<BashBracePaths> {
+        use BashBracePaths::{Expanded, RequiresReview};
+
+        let source = self.brace_source?;
+        if !path.contains(['{', '}']) {
+            return None;
+        }
+        let prefix = self.value.strip_suffix(path)?;
+        let mut open = None;
+        let mut close = None;
+        let mut separators = Vec::new();
+        let mut requires_review = false;
+        scan_bash_path_words(
+            source,
+            BashPathScan::PathExpressions,
+            |index, ch| match ch {
+                '{' if open.is_none() => open = Some(index),
+                '}' if open.is_some() && close.is_none() => close = Some(index),
+                '{' | '}' => requires_review = true,
+                ',' if open.is_some() && close.is_none() => separators.push(index),
+                _ => {}
+            },
+        );
+        if requires_review {
+            return Some(RequiresReview);
+        }
+        let (Some(open), Some(close)) = (open, close) else {
+            return None;
+        };
+        if separators.is_empty() {
+            return None;
+        }
+
+        let mut start = open + 1;
+        let mut paths = Vec::new();
+        for end in separators.into_iter().chain(std::iter::once(close)) {
+            let candidate = format!(
+                "{}{}{}",
+                &source[..open],
+                &source[start..end],
+                &source[close + 1..],
+            );
+            start = end + 1;
+            let tokens = bash_path_tokens(&candidate, BashPathScan::PathExpressions);
+            let word = match tokens.as_slice() {
+                [] => "",
+                [BashPathToken::Word(word)] => word.as_str(),
+                _ => return Some(RequiresReview),
+            };
+            let Some(path) = word.strip_prefix(prefix) else {
+                return Some(RequiresReview);
+            };
+            paths.push(path.to_owned());
+        }
+        Some(Expanded(paths))
+    }
 }
 
 /// Bash expands a tilde only when the whole prefix before the first
 /// unquoted slash or word boundary is unquoted.
-fn unquoted_tilde_prefix(mut tail: Peekable<Chars<'_>>) -> bool {
+fn unquoted_tilde_prefix(mut tail: BashChars<'_>) -> bool {
     loop {
         skip_line_continuations(&mut tail);
-        match tail.next() {
+        match tail.next().map(|(_, ch)| ch) {
             None | Some('/' | '|' | '&' | ';' | '(' | ')' | '<' | '>') => return true,
             Some(ch) if ch.is_whitespace() => return true,
             Some('\'' | '"' | '\\') => return false,
@@ -136,20 +266,14 @@ fn unquoted_tilde_prefix(mut tail: Peekable<Chars<'_>>) -> bool {
 
 /// Consume a complete unbraced parameter before merging adjacent fragments.
 /// A terminator keeps e.g. `$HO"ME"` distinct from `$HOME`.
-fn push_parameter_or_dollar(
-    word: &mut String,
-    chars: &mut Peekable<Chars<'_>>,
-    quote: Option<char>,
-    path_expressions: bool,
-) {
+fn push_parameter_or_dollar(word: &mut String, chars: &mut BashChars<'_>, quote: Option<char>) {
     skip_line_continuations(chars);
-    match chars.peek().copied() {
+    match chars.peek().map(|&(_, ch)| ch) {
         Some(next) if next.is_ascii_alphabetic() || next == '_' => {
             word.push('$');
             push_parameter_name(word, chars);
-            if matches!(chars.peek(), Some('"' | '\\'))
-                || quote.is_none() && chars.peek() == Some(&'\'')
-            {
+            let next = chars.peek().map(|&(_, ch)| ch);
+            if matches!(next, Some('"' | '\\')) || quote.is_none() && next == Some('\'') {
                 word.push_str(PARAMETER_END);
             }
         }
@@ -160,46 +284,47 @@ fn push_parameter_or_dollar(
             word.push(next);
             chars.next();
         }
-        Some('{') if path_expressions && quote == Some('"') => {
-            word.push_str("${");
-            chars.next();
-            // Preserve simple braced references. Other expansions stay
-            // unresolved rather than acquiring a guessed path.
+        Some('{') => {
             let mut parameter = chars.clone();
+            parameter.next();
+            word.push('$');
             let name_start = word.len();
-            if push_parameter_name(word, &mut parameter) && parameter.next_if_eq(&'}').is_some() {
+            word.push('{');
+            if push_parameter_name(word, &mut parameter)
+                && parameter.next_if(|&(_, ch)| ch == '}').is_some()
+            {
                 word.push('}');
                 *chars = parameter;
             } else {
                 word.truncate(name_start);
             }
         }
-        Some('{' | '(' | '[') => word.push('$'),
+        Some('(' | '[') => word.push('$'),
         Some('\'' | '"') if quote.is_none() => word.push('$'),
-        _ => push_literal(word, '$', false),
+        _ => push_literal(word, '$'),
     }
 }
 
-fn skip_line_continuations(chars: &mut Peekable<Chars<'_>>) {
-    while chars.peek() == Some(&'\\') {
+fn skip_line_continuations(chars: &mut BashChars<'_>) {
+    while chars.peek().is_some_and(|&(_, ch)| ch == '\\') {
         let mut rest = chars.clone();
         rest.next();
-        if rest.next() != Some('\n') {
+        if !rest.next().is_some_and(|(_, ch)| ch == '\n') {
             break;
         }
         *chars = rest;
     }
 }
 
-fn push_parameter_name(word: &mut String, chars: &mut Peekable<Chars<'_>>) -> bool {
+fn push_parameter_name(word: &mut String, chars: &mut BashChars<'_>) -> bool {
     skip_line_continuations(chars);
     if !chars
         .peek()
-        .is_some_and(|ch| ch.is_ascii_alphabetic() || *ch == '_')
+        .is_some_and(|&(_, ch)| ch.is_ascii_alphabetic() || ch == '_')
     {
         return false;
     }
-    while let Some(ch) = chars.next_if(|ch| ch.is_ascii_alphanumeric() || *ch == '_') {
+    while let Some((_, ch)) = chars.next_if(|&(_, ch)| ch.is_ascii_alphanumeric() || ch == '_') {
         word.push(ch);
         skip_line_continuations(chars);
     }
@@ -230,19 +355,16 @@ pub fn trim_bash_control_punctuation(mut word: &str) -> &str {
     word
 }
 
-fn literal_tag(ch: char, path_expressions: bool) -> Option<char> {
+fn literal_tag(ch: char) -> Option<char> {
     Some(match ch {
         '~' => 't',
         '$' => 'd',
-        '{' if path_expressions => 'o',
-        '}' if path_expressions => 'c',
-        ',' if path_expressions => 'm',
         _ => return None,
     })
 }
 
-fn push_literal(word: &mut String, ch: char, path_expressions: bool) {
-    if let Some(tag) = literal_tag(ch, path_expressions) {
+fn push_literal(word: &mut String, ch: char) {
+    if let Some(tag) = literal_tag(ch) {
         word.push(LITERAL);
         word.push(tag);
     } else {
@@ -255,7 +377,7 @@ pub fn mark_literal_bash_path_word(word: &mut String) {
     if word.contains(['~', '$']) {
         let mut marked = String::with_capacity(word.len());
         for ch in word.chars() {
-            push_literal(&mut marked, ch, false);
+            push_literal(&mut marked, ch);
         }
         *word = marked;
     }
@@ -307,9 +429,6 @@ pub fn decode_bash_path_word(word: &str) -> Cow<'_, str> {
             && let Some(literal) = match chars.peek() {
                 Some('t') => Some('~'),
                 Some('d') => Some('$'),
-                Some('o') => Some('{'),
-                Some('c') => Some('}'),
-                Some('m') => Some(','),
                 Some(control @ ('(' | ')' | ';')) => Some(*control),
                 _ => None,
             }
@@ -326,6 +445,22 @@ pub fn decode_bash_path_word(word: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brace_paths_keep_the_source_boundaries_of_attached_values() {
+        let tokens = bash_path_tokens(
+            r#"-f{plain,"draft,review"}.sed"#,
+            BashPathScan::PathExpressions,
+        );
+        let [BashPathToken::Word(word)] = tokens.as_slice() else {
+            panic!("expected one word");
+        };
+        let path = word.strip_prefix("-f").unwrap();
+        let Some(BashBracePaths::Expanded(paths)) = word.brace_paths(path) else {
+            panic!("expected brace alternatives");
+        };
+        assert_eq!(paths, ["plain.sed", "draft,review.sed"]);
+    }
 
     #[test]
     fn home_reference_depends_on_source_syntax() {

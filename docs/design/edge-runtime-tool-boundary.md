@@ -715,9 +715,10 @@ environment-file variants remain protected. System paths are matched against
 the actual system boundary, not a similarly named tree inside a workspace.
 The shell selects the executable at runtime. A utility name alone grants no
 exception to protected-path checks. Workspace and shared path checks use the
-same shell word lexer. Expansion is recognized in the source word before
-joining quoted fragments. Operand resolution preserves literal filename
-characters and passes the resulting path to the shared sensitive-path check.
+same shell word lexer. The workspace check retains the source spelling for
+bounded brace alternatives and lexes each resulting word before resolving its
+directory anchor. Operand resolution preserves literal filename characters and
+passes the resulting path to the shared sensitive-path check.
 Typed paths are literal for shared file handlers. Where a CLI handler uses
 native filesystem shorthand, the same dispatch selection supplies that
 interpretation to permission admission on the execution host.
