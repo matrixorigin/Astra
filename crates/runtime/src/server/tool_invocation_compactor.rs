@@ -5,7 +5,7 @@ use chrono::NaiveDateTime;
 
 const COMPACTION_INTERVAL_SECS: u64 = 300;
 const COMPACTION_CURSOR_NAME: &str = "runtime_sweepers";
-const COMPACTION_CURSOR_EPOCH: NaiveDateTime = chrono::DateTime::UNIX_EPOCH.naive_utc();
+const COMPACTION_CURSOR_EPOCH: &str = "1970-01-01 00:00:00.000000";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ToolInvocationCompactionSweepOutcome {
@@ -117,13 +117,15 @@ async fn claim_compaction_candidates(
     cursor_name: &str,
     limit: i64,
 ) -> Result<(Vec<(String, String, String)>, bool), sqlx::Error> {
+    let epoch = NaiveDateTime::parse_from_str(COMPACTION_CURSOR_EPOCH, "%Y-%m-%d %H:%M:%S%.f")
+        .expect("static compaction cursor epoch is valid");
     let mut connection = pool.get().acquire().await?;
     sqlx::query(
         "INSERT IGNORE INTO sweeper_leases (sweeper_name, owner_pod_id, expires_at)
          VALUES (?, '', ?)",
     )
     .bind(cursor_name)
-    .bind(COMPACTION_CURSOR_EPOCH)
+    .bind(epoch)
     .execute(&mut *connection)
     .await?;
     let (cursor_updated_at, cursor_user_id, cursor_run_id, scan_generation, lease_owner): (
@@ -151,26 +153,19 @@ async fn claim_compaction_candidates(
     )
     .await?;
     let cursor_wrapped = candidates.is_empty()
-        && (!cursor_user_id.is_empty()
-            || !cursor_run_id.is_empty()
-            || cursor_updated_at != COMPACTION_CURSOR_EPOCH);
+        && (!cursor_user_id.is_empty() || !cursor_run_id.is_empty() || cursor_updated_at != epoch);
     if cursor_wrapped {
-        candidates = load_compaction_candidates_after(
-            &mut connection,
-            COMPACTION_CURSOR_EPOCH,
-            "",
-            "",
-            limit,
-        )
-        .await?;
+        candidates =
+            load_compaction_candidates_after(&mut connection, epoch, "", "", limit).await?;
     }
     if candidates.is_empty() && !cursor_wrapped {
         return Ok((Vec::new(), false));
     }
-    let (next_updated_at, next_user_id, next_run_id) = candidates.last().map_or(
-        (COMPACTION_CURSOR_EPOCH, "", ""),
-        |(user_id, _, run_id, updated_at)| (*updated_at, user_id.as_str(), run_id.as_str()),
-    );
+    let (next_updated_at, next_user_id, next_run_id) = candidates
+        .last()
+        .map_or((epoch, "", ""), |(user_id, _, run_id, updated_at)| {
+            (*updated_at, user_id.as_str(), run_id.as_str())
+        });
     let advanced = sqlx::query(
         "UPDATE sweeper_leases
          SET cursor_updated_at = ?, cursor_user_id = ?, cursor_run_id = ?,
