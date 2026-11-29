@@ -8,7 +8,7 @@
 //!
 //! Split from the monolithic `multi_agent.rs`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -369,6 +369,18 @@ pub trait EdgeDispatchService: Send + Sync {
         ))
     }
 
+    /// Scope the local wake to the selected connection. The durable request
+    /// stays eligible for a successor to claim.
+    async fn admit_dispatch_with_wake_target(
+        &self,
+        identity: &EdgeDispatchIdentity,
+        edge_agent_id: &str,
+        payload: &serde_json::Value,
+        _wake_connection_id: Option<&str>,
+    ) -> Result<EdgeDispatchAdmission, EdgeDispatchAdmissionError> {
+        self.admit_dispatch(identity, edge_agent_id, payload).await
+    }
+
     /// Atomically admit and claim direct delivery without a registry lease,
     /// such as a CLI callback.
     async fn admit_and_claim_direct_dispatch(
@@ -516,8 +528,8 @@ pub trait EdgeDispatchService: Send + Sync {
         timeout: Option<std::time::Duration>,
     ) -> Result<Option<String>, String>;
 
-    /// Explicitly inspect one run's retained dispatches. This is never used
-    /// for ordinary callbacks or normal child result collection.
+    /// Inspect one run's retained dispatches. An exact read can also
+    /// reconcile a single invocation when its delivery route is unavailable.
     async fn inspect_run_dispatches(
         &self,
         _user_id: &str,
@@ -683,7 +695,7 @@ impl std::fmt::Display for EdgeDispatchAdmissionError {
 impl std::error::Error for EdgeDispatchAdmissionError {}
 
 enum EdgeAdmissionMode<'a> {
-    Relay,
+    Relay(Option<&'a str>),
     Direct(Option<&'a str>),
 }
 
@@ -813,9 +825,9 @@ impl DatabaseEdgeDispatchService {
             .get("tool")
             .and_then(serde_json::Value::as_str)
             .filter(|name| name.len() <= 255);
-        let (relay, connection_id) = match mode {
-            EdgeAdmissionMode::Relay => (true, None),
-            EdgeAdmissionMode::Direct(connection_id) => (false, connection_id),
+        let (relay, connection_id, wake_connection_id) = match mode {
+            EdgeAdmissionMode::Relay(wake_connection_id) => (true, None, wake_connection_id),
+            EdgeAdmissionMode::Direct(connection_id) => (false, connection_id, None),
         };
         let (payload_json, digest) = if relay {
             let json = crate::storage::encode_bounded_json(payload, MAX_RELAY_REQUEST_BYTES)
@@ -880,7 +892,9 @@ impl DatabaseEdgeDispatchService {
                     metrics.dispatch_queue_depth.fetch_add(1, Ordering::Relaxed);
                 }
                 return Ok(Some(if relay {
-                    self.wake_hub.notify(&identity.user_id, edge_agent_id).await;
+                    self.wake_hub
+                        .notify(&identity.user_id, edge_agent_id, wake_connection_id)
+                        .await;
                     EdgeDirectDispatchAdmission::Observing
                 } else {
                     EdgeDirectDispatchAdmission::Claimed
@@ -986,7 +1000,9 @@ impl DatabaseEdgeDispatchService {
             .await
             .map_err(|error| edge_admission_database_error(Stage::Commit, error))?;
         if wake {
-            self.wake_hub.notify(&identity.user_id, edge_agent_id).await;
+            self.wake_hub
+                .notify(&identity.user_id, edge_agent_id, wake_connection_id)
+                .await;
         }
         Ok(Some(outcome))
     }
@@ -1032,9 +1048,9 @@ impl EdgeDispatchWake {
 }
 
 // Owner, Runner, and the registry connection ID. Local-only subscriptions use
-// an empty connection ID. Ordering supports a prefix lookup for local admits.
+// an empty connection ID.
 type WakeTarget = (String, String, String);
-type WakeSubscriptions = BTreeMap<WakeTarget, watch::Sender<EdgeDispatchWake>>;
+type WakeSubscriptions = HashMap<WakeTarget, watch::Sender<EdgeDispatchWake>>;
 
 fn notify_live_subscribers(subscribers: &mut WakeSubscriptions) {
     subscribers.retain(|_, sender| {
@@ -1131,16 +1147,17 @@ impl EdgeDispatchWakeHub {
         receiver
     }
 
-    async fn notify(&self, user_id: &str, edge_agent_id: &str) {
-        let first = (user_id.to_owned(), edge_agent_id.to_owned(), String::new());
+    async fn notify(&self, user_id: &str, edge_agent_id: &str, connection_id: Option<&str>) {
+        let target = (
+            user_id.to_owned(),
+            edge_agent_id.to_owned(),
+            connection_id.unwrap_or_default().to_owned(),
+        );
         let subscribers = self.subscribers.lock().await;
-        for ((user, edge, _), sender) in subscribers.range(first..) {
-            if user != user_id || edge != edge_agent_id {
-                break;
-            }
-            if sender.receiver_count() > 0 {
-                sender.send_modify(EdgeDispatchWake::admitted);
-            }
+        if let Some(sender) = subscribers.get(&target)
+            && sender.receiver_count() > 0
+        {
+            sender.send_modify(EdgeDispatchWake::admitted);
         }
     }
 
@@ -2700,8 +2717,24 @@ impl EdgeDispatchService for DatabaseEdgeDispatchService {
         edge_agent_id: &str,
         payload: &serde_json::Value,
     ) -> Result<EdgeDispatchAdmission, EdgeDispatchAdmissionError> {
+        self.admit_dispatch_with_wake_target(identity, edge_agent_id, payload, None)
+            .await
+    }
+
+    async fn admit_dispatch_with_wake_target(
+        &self,
+        identity: &EdgeDispatchIdentity,
+        edge_agent_id: &str,
+        payload: &serde_json::Value,
+        wake_connection_id: Option<&str>,
+    ) -> Result<EdgeDispatchAdmission, EdgeDispatchAdmissionError> {
         let admission = self
-            .admit(identity, edge_agent_id, payload, EdgeAdmissionMode::Relay)
+            .admit(
+                identity,
+                edge_agent_id,
+                payload,
+                EdgeAdmissionMode::Relay(wake_connection_id),
+            )
             .await?
             .ok_or(EdgeDispatchAdmissionError::OutcomeUnknown(
                 EdgeDispatchFailureStage::Verify.into(),
@@ -4082,22 +4115,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_wakeup_is_owner_and_edge_scoped_and_coalescing() {
+    async fn pending_wakeup_is_connection_scoped_and_coalescing() {
         let hub = Arc::new(EdgeDispatchWakeHub::default());
-        let mut intended = hub.subscribe("owner-a", "edge-a", None).await;
-        let other_owner = hub.subscribe("owner-b", "edge-a", None).await;
-        let other_edge = hub.subscribe("owner-a", "edge-b", None).await;
+        let mut intended = hub.subscribe("owner-a", "edge-a", Some("current")).await;
+        let old_socket = hub.subscribe("owner-a", "edge-a", Some("old")).await;
+        let other_owner = hub.subscribe("owner-b", "edge-a", Some("current")).await;
+        let other_edge = hub.subscribe("owner-a", "edge-b", Some("current")).await;
 
-        hub.notify("owner-a", "edge-a").await;
+        hub.notify("owner-a", "edge-a", Some("current")).await;
         intended.changed().await.unwrap();
         assert_eq!(intended.borrow().revision, 1);
+        assert!(!old_socket.has_changed().unwrap());
         assert!(!other_owner.has_changed().unwrap());
         assert!(!other_edge.has_changed().unwrap());
 
         // Watch notifications intentionally coalesce; durable polling still
         // claims every queued row.
-        hub.notify("owner-a", "edge-a").await;
-        hub.notify("owner-a", "edge-a").await;
+        hub.notify("owner-a", "edge-a", Some("current")).await;
+        hub.notify("owner-a", "edge-a", Some("current")).await;
         intended.changed().await.unwrap();
         assert_eq!(intended.borrow().revision, 3);
     }

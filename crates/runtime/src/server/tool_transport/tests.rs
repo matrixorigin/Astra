@@ -134,6 +134,7 @@ struct StaticEdgeDispatch {
     corrupt_recovered_hash: bool,
     recovered_wrong_edge: bool,
     direct_claimed: AtomicBool,
+    on_direct_claim: Option<Box<dyn Fn() + Send + Sync>>,
     receipt_result: Result<bool, &'static str>,
     fail_result: Result<bool, &'static str>,
     unconfirmed_direct_settlements: AtomicUsize,
@@ -160,6 +161,7 @@ impl Default for StaticEdgeDispatch {
             corrupt_recovered_hash: false,
             recovered_wrong_edge: false,
             direct_claimed: AtomicBool::new(false),
+            on_direct_claim: None,
             receipt_result: Ok(true),
             fail_result: Ok(true),
             unconfirmed_direct_settlements: AtomicUsize::new(0),
@@ -302,6 +304,9 @@ impl astra_services::multi_agent::EdgeDispatchService for StaticEdgeDispatch {
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
                 {
+                    if let Some(on_claim) = &self.on_direct_claim {
+                        on_claim();
+                    }
                     EdgeDirectDispatchAdmission::Claimed
                 } else {
                     EdgeDirectDispatchAdmission::Observing
@@ -3102,6 +3107,69 @@ async fn approved_provider_runner_dispatch_reaches_real_bash_with_process_grant(
     ));
     assert!(!task.await.unwrap().is_error);
     server.abort();
+}
+
+#[tokio::test]
+async fn direct_claim_cannot_enqueue_on_a_replacement_socket() {
+    use astra_server_types::edge_connection_pool::EdgeConnectionPool;
+
+    let pool = EdgeConnectionPool::new();
+    let edge = "edge-selected";
+    let register = move |pool: &EdgeConnectionPool, sender| {
+        pool.register_with_capabilities(
+            "user-1",
+            edge,
+            None,
+            Some("/Users/test/project".into()),
+            Some(edge_runtime_environment_advertisement(edge)),
+            None,
+            sender,
+        );
+    };
+    let (original_tx, mut original_rx) = tokio::sync::mpsc::channel(1);
+    let (replacement_tx, mut replacement_rx) = tokio::sync::mpsc::channel(1);
+    register(&pool, original_tx);
+    let pool_on_claim = pool.clone();
+    let dispatch = Arc::new(StaticEdgeDispatch {
+        on_direct_claim: Some(Box::new(move || {
+            register(&pool_on_claim, replacement_tx.clone())
+        })),
+        ..StaticEdgeDispatch::default()
+    });
+    let service = ToolExecutionService::builder()
+        .edge_connection_pool(pool)
+        .edge_dispatch_service(dispatch.clone())
+        .build();
+    let mut request = request(
+        "read_file",
+        WorkspaceBinding::edge_workspace(
+            "Runner",
+            "/Users/test/project",
+            WorkspaceAuthority::ReadWrite,
+        ),
+        ExecutorBinding::edge_agent(
+            edge,
+            "Runner",
+            ToolTransportKind::EdgeWs,
+            ExecutorStatus::Online,
+        ),
+    );
+    request.args = json!({"path":"notes.txt"});
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        service.execute(request, &CountingLocalTransport::new()),
+    )
+    .await
+    .expect("changing the selected connection must reject before sending");
+    assert!(result.is_error);
+    assert_eq!(result.metadata.unwrap()["execution_started"], false);
+    assert!(original_rx.try_recv().is_err());
+    assert!(replacement_rx.try_recv().is_err());
+    let receipts = dispatch.delivered_receipts.lock().unwrap();
+    assert_eq!(receipts.len(), 1);
+    let receipt: astra_thin_client::ToolResultRequest =
+        serde_json::from_str(&receipts[0].2).unwrap();
+    assert_eq!(receipt.status, "rejected");
 }
 
 #[tokio::test]

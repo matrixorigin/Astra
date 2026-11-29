@@ -165,7 +165,7 @@ pub struct DurablyAdmittedEdgeInvocation<'a> {
         Option<&'a tokio::sync::watch::Sender<Option<ProviderStageDispatchBinding>>>,
     pub execution_ceiling: Option<&'a crate::edge_ws_protocol::EdgeExecutionCeiling>,
     pub approved_bash_write: Option<&'a astra_turn_types::ApprovedBashWrite>,
-    /// Socket selected before a request-scoped provider authorization callback.
+    /// Socket selected for this invocation's admission and authorization.
     pub expected_connection: Option<&'a EdgeConnectionInfo>,
     pub connection_user_id: &'a str,
     pub identity: &'a ToolInvocationIdentity,
@@ -1288,7 +1288,7 @@ impl EdgeConnectionPool {
                     || conn.registry_id != expected.registry_id
             }) {
                 return Err(EdgeInvocationDeliveryError::NotSent(
-                    "Runner connection changed during provider authorization",
+                    "Runner connection changed before tool delivery",
                 ));
             }
             if let Some(scope) = approved_bash_write {

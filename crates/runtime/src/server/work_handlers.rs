@@ -4541,7 +4541,16 @@ async fn attest_edge_workspace(
     let dispatch = &state.execution.edge_dispatch_service;
     let admission = tokio::time::timeout_at(
         cutoff,
-        dispatch.admit_dispatch(&dispatch_identity, &record.edge_agent_id, &payload),
+        dispatch.admit_dispatch_with_wake_target(
+            &dispatch_identity,
+            &record.edge_agent_id,
+            &payload,
+            state
+                .execution
+                .edge_registry_service
+                .has_durable_routing()
+                .then_some(record.edge_id.as_str()),
+        ),
     )
     .await;
     let decode_result = |json: &str| {
