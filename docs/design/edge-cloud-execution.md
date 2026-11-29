@@ -222,8 +222,10 @@ the check may arrive after sending starts. On one Server, the current connection
 generation is checked before starting a relay claim and through the first send
 poll. The existing durable relay claim and direct socket admission also check
 the exact registry connection ID and the 90-second lease using the database
-clock, including across Servers. A claim already in progress can race with
-replacement. Results still settle by invocation identity.
+clock, including across Servers. The existing batched wake observer also
+matches the current lease and supplies a count to size the claim. Local and
+recovery notifications can still request a sizing probe. A claim already in
+progress can race with replacement. Results still settle by invocation identity.
 Direct request writes
 retain their existing five-second timeout; after an uncertain partial write,
 cancellation across reconnect remains best effort.
@@ -417,8 +419,10 @@ The registry records the last heartbeat on the owner-scoped Edge row. Status,
 durable dispatch, and Work target selection use the database clock to filter
 published rows to the same 90-second lease window before decoding capabilities
 or applying the target limit. Connection age comes from the exact local
-generation. Pinned native dispatch resolves its owner and Edge by connection
-key before applying workspace and capability checks. Durable dispatch to a
+generation. During publication, only the finalized socket's heartbeats
+renew its lease. A rollback restores the predecessor's heartbeat evidence
+from the registration snapshot. Pinned native dispatch resolves its owner
+and Edge by connection key before applying workspace and capability checks. Durable dispatch to a
 pinned same-owner Edge also loads just that registry record. HTTP binding and
 callback authorization still resolve the published owner, identity, and scope
 because their heartbeat cadence is independent of the WebSocket lease window.

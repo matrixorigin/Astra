@@ -250,7 +250,7 @@ fn heartbeat_generation_query<'q>(
 ) -> sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments> {
     sqlx::query(
         "UPDATE edge_agent_registry \
-         SET last_heartbeat_at = NOW(6), \
+         SET last_heartbeat_at = CASE WHEN edge_id = ? THEN NOW(6) ELSE last_heartbeat_at END, \
              registration_claim_expires_at = CASE \
                  WHEN registration_state = 2 AND edge_id = ? \
                       AND registration_claim_id = ? \
@@ -262,6 +262,7 @@ fn heartbeat_generation_query<'q>(
                 OR (registration_state = 2 AND edge_id = ? \
                     AND registration_claim_id = ?))",
     )
+    .bind(edge_id)
     .bind(edge_id)
     .bind(claim_id)
     .bind(user_id)
@@ -1128,7 +1129,8 @@ impl DatabaseEdgeRegistryService {
                         sqlx::query(
                             "UPDATE edge_agent_registry \
                              SET edge_id = ?, hostname = ?, worktree_path = ?, capabilities_json = ?, \
-                                 workspace_id = ?, materialization_id = ?, last_heartbeat_at = NOW(6), \
+                                 workspace_id = ?, materialization_id = ?, \
+                                 last_heartbeat_at = CASE WHEN registration_state = 2 THEN CAST(? AS DATETIME(6)) ELSE last_heartbeat_at END, \
                                  registration_claim_id = NULL, registration_claim_expires_at = NULL, \
                                  registration_state = 1, registration_previous_edge_id = NULL \
                              WHERE user_id = ? AND registry_id = ? AND registration_claim_id = ?",
@@ -1139,6 +1141,7 @@ impl DatabaseEdgeRegistryService {
                         .bind(&previous_capabilities)
                         .bind(&previous.workspace_id)
                         .bind(&previous.materialization_id)
+                        .bind(&previous.last_heartbeat_at)
                         .bind(&lease.current.user_id)
                         .bind(registry_id)
                         .bind(claim_id)
@@ -1763,13 +1766,9 @@ impl EdgeRegistryService for DatabaseEdgeRegistryService {
         edge_id_header: &str,
         registration_claim_id: Option<&str>,
     ) -> Result<(), HeartbeatError> {
-        // Guard on edge_id so a stale connection cannot refresh (or resurrect)
-        // the row after a newer connection has replaced it. register_or_update
-        // already set edge_id to the current connection's value, so we only
-        // touch last_heartbeat_at and never rewrite edge_id here. If a newer
-        // connection has taken over (edge_id differs), this matches 0 rows. A
-        // finalized current generation also remains healthy if releasing its
-        // durable claim had an outcome-unknown storage failure.
+        // A predecessor can settle its work while publication is pending.
+        // Only the current edge_id renews the lease. SQLx counts matched rows
+        // for a predecessor heartbeat, which leaves the timestamp unchanged.
         let mut connection = CancellationSafePoolConnection::acquire(&self.pool)
             .await
             .map_err(|e| HeartbeatError::StorageFailure(format!("edge heartbeat acquire: {e}")))?;

@@ -834,6 +834,18 @@ async fn edge_dispatch_claims_follow_registry_generation_through_handoff() {
     let pending = dispatch_identity(&user, "pending");
     let fresh = dispatch_identity(&user, "fresh");
     let payload = serde_json::json!({"tool":"grep", "args":{}});
+    let expire_lease = async |connection_id: &str| {
+        sqlx::query(
+            "UPDATE edge_agent_registry SET last_heartbeat_at = DATE_SUB(NOW(6), INTERVAL 91 SECOND) \
+             WHERE user_id = ? AND edge_agent_id = ? AND edge_id = ?",
+        )
+        .bind(&user)
+        .bind(edge)
+        .bind(connection_id)
+        .execute(pool.get())
+        .await
+        .unwrap();
+    };
 
     assert_eq!(
         dispatch
@@ -847,7 +859,7 @@ async fn edge_dispatch_claims_follow_registry_generation_through_handoff() {
         .await
         .unwrap();
     let prepared = dispatch
-        .prepare_poll_pending(&user, edge, Some(old))
+        .prepare_poll_pending(&user, edge, Some(old), None)
         .await
         .unwrap()
         .unwrap();
@@ -891,10 +903,21 @@ async fn edge_dispatch_claims_follow_registry_generation_through_handoff() {
         Some(EdgeDirectDispatchAdmission::Terminal(result.into()))
     );
 
-    // The replacement already owns the socket once finalized, even while
-    // release is pending. The original relay payload must still be intact.
+    expire_lease(new).await;
+    registry.heartbeat_connected(&predecessor).await.unwrap();
+    assert_eq!(
+        dispatch
+            .admit_and_claim_socket_dispatch(&fresh, edge, &payload, new)
+            .await,
+        Ok(None),
+        "a predecessor heartbeat acknowledges its own custody without renewing the successor"
+    );
+    registry.heartbeat_connected(&replacement).await.unwrap();
+
+    // The finalized successor can claim before publication once it renews
+    // its own lease. The original relay payload must still be intact.
     let prepared = dispatch
-        .prepare_poll_pending(&user, edge, Some(new))
+        .prepare_poll_pending(&user, edge, Some(new), None)
         .await
         .unwrap()
         .unwrap();
@@ -934,20 +957,11 @@ async fn edge_dispatch_claims_follow_registry_generation_through_handoff() {
         .await
         .unwrap();
     let prepared = dispatch
-        .prepare_poll_pending(&user, edge, Some(new))
+        .prepare_poll_pending(&user, edge, Some(new), None)
         .await
         .unwrap()
         .unwrap();
-    sqlx::query(
-        "UPDATE edge_agent_registry SET last_heartbeat_at = DATE_SUB(NOW(6), INTERVAL 91 SECOND) \
-         WHERE user_id = ? AND edge_agent_id = ? AND edge_id = ?",
-    )
-    .bind(&user)
-    .bind(edge)
-    .bind(new)
-    .execute(pool.get())
-    .await
-    .unwrap();
+    expire_lease(new).await;
 
     assert_eq!(
         dispatch
@@ -987,7 +1001,7 @@ async fn edge_dispatch_claims_follow_registry_generation_through_handoff() {
 
     registry.heartbeat(&user, edge, new, None).await.unwrap();
     let prepared = dispatch
-        .prepare_poll_pending(&user, edge, Some(new))
+        .prepare_poll_pending(&user, edge, Some(new), None)
         .await
         .unwrap()
         .unwrap();
@@ -3118,6 +3132,11 @@ async fn edge_registry_registration_lease_restores_the_exact_predecessor() {
         .next()
         .expect("restored predecessor record");
     assert_eq!(restored.edge_id, old_edge_id);
+    assert_eq!(
+        restored.last_heartbeat_at,
+        replacement.previous.as_ref().unwrap().last_heartbeat_at,
+        "rollback restores peer evidence from the predecessor's claim snapshot"
+    );
     assert_eq!(restored.hostname.as_deref(), Some("old-host"));
     assert_eq!(restored.worktree_path.as_deref(), Some("/old/worktree"));
     assert_eq!(restored.capabilities, Some(old_capabilities));

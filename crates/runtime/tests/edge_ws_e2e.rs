@@ -706,6 +706,7 @@ impl astra_services::multi_agent::EdgeDispatchService for TestEdgeDispatch {
         &self,
         user_id: &str,
         edge_agent_id: &str,
+        _connection_id: Option<&str>,
     ) -> Result<
         Option<
             tokio::sync::watch::Receiver<
@@ -737,6 +738,7 @@ impl astra_services::multi_agent::EdgeDispatchService for TestEdgeDispatch {
         user_id: &'a str,
         edge_agent_id: &'a str,
         _connection_id: Option<&'a str>,
+        _observed_pending: Option<usize>,
     ) -> Result<Option<PreparedEdgeDispatch<'a>>, String> {
         let count = self
             .rows
@@ -3250,18 +3252,32 @@ async fn matrixone_cross_server_handoff_blocks_new_work_on_open_predecessor() {
         .unwrap();
     let prior_request = next_edge_message(&mut predecessor).await;
     assert_eq!(prior_request["request_id"], prior.request_id);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while registry_a
-            .find_by_user_and_agent(&prior.user_id, &edge)
-            .await
-            .unwrap()
-            .is_none()
-        {
+    let predecessor_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(record) = registry_a
+                .find_by_user_and_agent(&prior.user_id, &edge)
+                .await
+                .unwrap()
+            {
+                break record.edge_id;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .expect("the predecessor publishes its lease before the next registration");
+    let mut predecessor_wake = service_a
+        .subscribe_pending_wakeup(&prior.user_id, &edge, Some(&predecessor_id))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        predecessor_wake.wait_for(|wake| !wake.may_have_work()),
+    )
+    .await
+    .expect("observer confirms that the predecessor drained its first request")
+    .unwrap();
 
     // The successor can finish auth but cannot race the predecessor for the
     // first claim while its claim budget is held here.
@@ -3277,16 +3293,17 @@ async fn matrixone_cross_server_handoff_blocks_new_work_on_open_predecessor() {
             .has_connected_edge(&prior.user_id)
     );
     let (next, payload) = test_relay_request(seed.wrapping_add(1));
-    service_a
+    service_b
         .admit_dispatch(&next, &edge, &parse_dispatch_payload(&payload))
         .await
         .unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_secs(1), predecessor.next())
-            .await
-            .is_err(),
-        "the old socket must not receive new work after the handoff"
-    );
+    tokio::select! {
+        frame = predecessor.next() => panic!("predecessor received a frame: {frame:?}"),
+        wake = predecessor_wake.wait_for(|wake| wake.may_have_work()) => {
+            panic!("the database woke the predecessor for the successor's queue: {wake:?}")
+        }
+        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+    }
     drop(budget);
     assert_eq!(
         next_edge_message(&mut successor).await["request_id"],

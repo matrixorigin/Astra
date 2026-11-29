@@ -556,12 +556,19 @@ async fn handle_edge_connection(
     let relay_supports_protected_write =
         astra_server_types::edge_ws_protocol::supports_protected_bash_write(capabilities.as_ref());
 
+    let edge_registry = state.execution.edge_registry_service.clone();
+    let edge_id_for_registry = format!("ws-{}", uuid::Uuid::new_v4());
+    let check_registry_generation = edge_registry.has_durable_routing();
     // Subscribe before publishing this connection. A wake is only a hint: the
     // durable observer also finds work committed before this subscription.
     let dispatch_wakeup = match state
         .execution
         .edge_dispatch_service
-        .subscribe_pending_wakeup(&user_id, &edge_agent_id)
+        .subscribe_pending_wakeup(
+            &user_id,
+            &edge_agent_id,
+            check_registry_generation.then_some(edge_id_for_registry.as_str()),
+        )
         .await
     {
         Ok(wakeup) => wakeup,
@@ -594,8 +601,6 @@ async fn handle_edge_connection(
     // commit (which could leave the DB pointing at one incarnation and the pool
     // at another). The guard is released right after commit/abort, NOT held for
     // the connection's lifetime — a later reconnect must be able to supersede.
-    let edge_registry = state.execution.edge_registry_service.clone();
-    let edge_id_for_registry = format!("ws-{}", uuid::Uuid::new_v4());
     let reconnect_mutex = state
         .edge_connection_pool
         .reconnect_lock(&user_id, &edge_agent_id);
@@ -1048,7 +1053,6 @@ async fn handle_edge_connection(
     let dispatch_sink = Arc::downgrade(&ws_sink);
     let dispatch_inflight = inflight_dispatches.clone();
     let relay_cleanup = Arc::clone(&cleanup.cleanup);
-    let check_registry_generation = edge_registry.has_durable_routing();
     let relay_pool = state.edge_connection_pool.clone();
     let forward_abort = forward_task.abort_handle();
     let relay_attestation_edge_id = registration_lease
@@ -1132,15 +1136,17 @@ async fn handle_edge_connection(
                     if !owns_relay(&dispatch_cancel_rx) {
                         break;
                     }
-                    if !dispatch_wakeup.borrow_and_update().may_have_work() {
+                    let wake = *dispatch_wakeup.borrow_and_update();
+                    if !wake.may_have_work() {
                         continue;
                     }
-                    // Keep the permit until the submitted query returns.
+                    // Keep the permit until any submitted probe returns.
                     let probe = dispatch_svc
                         .prepare_poll_pending(
                             &dispatch_user_id,
                             &dispatch_agent_id,
                             dispatch_connection_id,
+                            wake.observed_pending(),
                         )
                         .await;
                     drop(probe_permit);
@@ -2540,7 +2546,7 @@ mod inflight_dispatch_tracker_tests {
             let edge = format!("edge-{i}");
             let identity = EdgeDispatchIdentity::new(&user, "session", "run", "chain", &edge);
             let mut wake = owner
-                .subscribe_pending_wakeup(&user, &edge)
+                .subscribe_pending_wakeup(&user, &edge, None)
                 .await
                 .unwrap()
                 .unwrap();
@@ -2563,7 +2569,7 @@ mod inflight_dispatch_tracker_tests {
 
         let (healthy, _, mut healthy_wake) = rows.pop().unwrap();
         let prepared = owner
-            .prepare_poll_pending(&user, &healthy.request_id, None)
+            .prepare_poll_pending(&user, &healthy.request_id, None, None)
             .await
             .unwrap()
             .unwrap();
