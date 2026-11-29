@@ -310,9 +310,13 @@ is acknowledged; ordinary observation uses the run stream.
 
 ### GET /sessions
 
-Query params: `agent_id`, `session_status`, `limit`, `after_updated_at`, and
-`after_session_id`. The two `after_*` values form a seek cursor and must be
-provided together; `offset` pagination is not supported.
+Query params include `agent_id`, `session_status`, `exclude_session_status`,
+`source`, `web_chat_id`, `limit`, `after_updated_at`, and
+`after_session_id`. All rows are scoped to
+the authenticated owner. `source` matches the stored Session metadata.
+`web_chat_id` matches either the Session ID or the stored Web chat alias.
+Filters are applied before pagination. Supply both `after_*` values for the
+seek cursor.
 
 ### GET /sessions/{session_id}
 

@@ -1008,6 +1008,9 @@ pub struct SessionUpdateRequest {
 pub struct SessionListQuery {
     pub agent_id: Option<String>,
     pub session_status: Option<String>,
+    pub exclude_session_status: Option<String>,
+    pub source: Option<String>,
+    pub web_chat_id: Option<String>,
     #[serde(default = "default_session_limit")]
     pub limit: u32,
     pub after_updated_at: Option<String>,

@@ -2106,10 +2106,9 @@ async fn session_lists_derive_activity_from_established_heads_with_stable_seek_p
         let page = service
             .list_sessions(SessionListFilter {
                 user_id: owner.clone(),
-                agent_id: None,
-                status: None,
                 limit: 2,
                 cursor: after,
+                ..Default::default()
             })
             .await
             .unwrap();

@@ -287,11 +287,14 @@ may advance on separate durable cursors/revisions. The UI labels freshness per
 projection and recovers retention gaps with a bounded snapshot. The Work
 detail page reads the selected branch's root Run activity and its Work's event
 head in one request. It checks about every two seconds while active and every
-ten seconds while idle. A Run started from another surface is visible through
+thirty seconds while idle. A Run started from another surface is visible through
 the same read, and a newer event head triggers a bounded snapshot refresh.
+Only one background route refresh loads the snapshot at a time. A snapshot
+that has not reached the observed head is reconciled on subsequent reads.
 The detail snapshot reads up to 12 recent semantic events in one bounded
 request. The latest `/now` page refreshes its first 20-entry keyset page about
-every 10 seconds and groups pending decisions using their count. Work detail
+every 10 seconds while it shows active Work and every 30 seconds otherwise.
+It groups pending decisions using their count. Work detail
 refreshes its task graph while the Run is active. A newly observed Run pause
 position triggers one graph reconciliation, even when the Work event head
 stays the same. If another client archives the selected branch, the page
@@ -468,7 +471,7 @@ even when no Controller writer lease exists.
   while visible. Opening a Work reads bounded, revision-pinned Server
   projections and the selected branch's authoritative activity. Visible Work pages discover remote Run
   activity with an owner-scoped single-branch read about every 2 seconds while
-  active and every 10 seconds while idle. Active task graphs refresh their
+  active and every 30 seconds while idle. Active task graphs refresh their
   first bounded page about every 2 seconds even for TUI-originated Runs. Both
   loops pause in hidden tabs, add jitter, back off after errors, and avoid
   overlapping requests. Connecting to continue opens a branch attachment

@@ -450,6 +450,9 @@ pub(crate) async fn list_sessions_handler(
             user_id: user.user_id,
             agent_id: query.agent_id,
             status: query.session_status,
+            exclude_status: query.exclude_session_status,
+            source: query.source,
+            web_chat_id: query.web_chat_id,
             limit: query.limit,
             cursor,
         })

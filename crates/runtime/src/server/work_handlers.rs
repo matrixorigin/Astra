@@ -1364,11 +1364,6 @@ pub(super) async fn get_work_branch_transcript_handler(
         .map_err(map_work_attachment_coordinator_error)?
         .map(|head| work_conversation_head(head.cursor));
     let transcript_cursor = canonical_head.clone();
-    let mut tx = pool
-        .get()
-        .begin()
-        .await
-        .map_err(|error| work_transcript_projection_degraded(work_id.as_str(), error))?;
     let mut items = Vec::new();
     let mut has_more = false;
     if let Some(cursor) = transcript_cursor.as_ref() {
@@ -1400,7 +1395,7 @@ pub(super) async fn get_work_branch_transcript_handler(
         .bind(i64::from(cursor.completed_turn))
         .bind(before_item_seq)
         .bind(i64::from(limit) + 1)
-        .fetch_all(&mut *tx)
+        .fetch_all(pool.get())
         .await
         .map_err(|error| work_transcript_projection_degraded(work_id.as_str(), error))?;
         has_more = rows.len() > usize::from(limit);
@@ -1412,9 +1407,6 @@ pub(super) async fn get_work_branch_transcript_handler(
             .map_err(|error| work_transcript_projection_degraded(work_id.as_str(), error))?;
         items.reverse();
     }
-    tx.commit()
-        .await
-        .map_err(|error| work_transcript_projection_degraded(work_id.as_str(), error))?;
     let sync = WorkBranchSyncStateV1::Current;
     let next_before_item_seq = has_more
         .then(|| items.first().map(|item| item.item_seq))

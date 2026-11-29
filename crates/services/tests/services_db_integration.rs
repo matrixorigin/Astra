@@ -1310,10 +1310,9 @@ async fn events_sessions_admin_and_marketplace_installed_pagination() {
     let slist = sess
         .list_sessions(SessionListFilter {
             user_id: user_id.clone(),
-            agent_id: None,
-            status: None,
             limit: 50_000,
             cursor: None,
+            ..Default::default()
         })
         .await
         .expect("list_sessions");
@@ -1322,10 +1321,9 @@ async fn events_sessions_admin_and_marketplace_installed_pagination() {
     let first_session_page = sess
         .list_sessions(SessionListFilter {
             user_id: user_id.clone(),
-            agent_id: None,
-            status: None,
             limit: 1,
             cursor: None,
+            ..Default::default()
         })
         .await
         .expect("list first session page");
@@ -1340,10 +1338,9 @@ async fn events_sessions_admin_and_marketplace_installed_pagination() {
     let second_session_page = sess
         .list_sessions(SessionListFilter {
             user_id: user_id.clone(),
-            agent_id: None,
-            status: None,
             limit: 1,
             cursor: first_session_page.next_cursor.clone(),
+            ..Default::default()
         })
         .await
         .expect("list second session page");
@@ -1356,6 +1353,56 @@ async fn events_sessions_admin_and_marketplace_installed_pagination() {
         vec![session_id_2.as_str()]
     );
     assert!(second_session_page.next_cursor.is_none());
+
+    sqlx::query(
+        "UPDATE agent_sessions SET status = 'archived',
+         `metadata` = '{\"source\": \"web_v1\", \"web_chat_id\": \"web-archive\"}'
+         WHERE user_id = ? AND session_id = ?",
+    )
+    .bind(&user_id)
+    .bind(&session_id_2)
+    .execute(&pool)
+    .await
+    .expect("archive Web session");
+    for web_chat_id in [None, Some("web-archive"), Some(session_id_2.as_str())] {
+        let selected = sess
+            .list_sessions(SessionListFilter {
+                user_id: user_id.clone(),
+                status: Some("archived".into()),
+                source: Some("web_v1".into()),
+                web_chat_id: web_chat_id.map(str::to_owned),
+                limit: 1,
+                ..Default::default()
+            })
+            .await
+            .expect("list scoped Web session page");
+        assert_eq!(selected.sessions.len(), 1);
+        assert_eq!(selected.sessions[0].session_id, session_id_2);
+        assert!(selected.next_cursor.is_none());
+    }
+    let recent = sess
+        .list_sessions(SessionListFilter {
+            user_id: user_id.clone(),
+            exclude_status: Some("archived".into()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .expect("list unarchived Sessions");
+    assert_eq!(recent.sessions.len(), 1);
+    assert_eq!(recent.sessions[0].session_id, session_id);
+    assert!(recent.next_cursor.is_none());
+    let foreign = sess
+        .list_sessions(SessionListFilter {
+            user_id: format!("{user_id}-foreign"),
+            source: Some("web_v1".into()),
+            web_chat_id: Some("web-archive".into()),
+            limit: 2,
+            ..Default::default()
+        })
+        .await
+        .expect("list Sessions for another owner");
+    assert!(foreign.sessions.is_empty());
 
     for (log_id, action, ts) in [
         (
