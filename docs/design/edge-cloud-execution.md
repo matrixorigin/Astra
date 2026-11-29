@@ -296,12 +296,13 @@ outcome remains unknown where another delivery path cannot be ruled out.
 Expiry after polling closes the writer so buffered bytes
 cannot be flushed by later work. A shorter-lived request can still expire
 behind older reservations when retained payloads fill the shared byte budget.
-Sockets spread their first heartbeat over the first 30 seconds and renew every
-30 seconds thereafter. Heartbeat waits run beside frame reads and have a
-ten-second limit. The Server groups 5 to 64 published generations per update
-with a 500 ms collection window and at most two batches in flight. Smaller
-groups use the per-generation path. The bulk SQL matches the registry primary
-key, active state, and exact connection. The shared checkout uses a one-second
+Sockets renew first after 30 seconds. The second renewal is spread over the
+following 15 to 30 seconds, then each socket renews every 30 seconds. Heartbeat
+waits run beside frame reads and have a ten-second limit. The Server groups 5
+to 64 published generations per update with a 500 ms collection window and at
+most two batches in flight. Smaller groups use the per-generation path.
+The bulk SQL matches the registry primary key, active state, and exact
+connection. The shared checkout uses a one-second
 database lock wait during the bulk write, then restores its original setting
 before reuse. An incomplete receipt, a lock conflict, or overlapping
 generations use the existing generation-scoped renewal. Three consecutive

@@ -1507,14 +1507,15 @@ async fn handle_edge_connection(
     let read_loop = async {
         let heartbeat = async {
             let cadence = Duration::from_secs(EDGE_HEARTBEAT_INTERVAL_SECS);
-            let first_delay =
-                Duration::from_millis(fastrand::u64(1_000..=EDGE_HEARTBEAT_INTERVAL_SECS * 1_000));
-            let mut ticks =
-                tokio::time::interval_at(tokio::time::Instant::now() + first_delay, cadence);
+            tokio::time::sleep(cadence).await;
+            // Batch the first renewal after reconnect, then spread the fleet's
+            // steady cadence without moving the first publication check.
+            let cadence_ms = EDGE_HEARTBEAT_INTERVAL_SECS * 1_000;
+            let phase = Duration::from_millis(fastrand::u64(cadence_ms / 2..=cadence_ms));
+            let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + phase, cadence);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut failures = 0;
             loop {
-                ticks.tick().await;
                 // Coalesce hints while the writer owns a frame.
                 pong_wake.notify_one();
                 let result = tokio::time::timeout(
@@ -1548,6 +1549,7 @@ async fn handle_edge_connection(
                         }
                     }
                 }
+                ticks.tick().await;
             }
         };
         tokio::pin!(heartbeat);
