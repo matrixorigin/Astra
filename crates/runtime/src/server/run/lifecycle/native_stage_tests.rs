@@ -148,7 +148,9 @@ async fn native_stage_receipt_journey(scenario: Scenario) {
     assert!(registry.finalize_registration(&lease).await.unwrap());
     let edge_pool = EdgeConnectionPool::new();
     let (edge_tx, mut edge_rx) = mpsc::channel(8);
-    edge_pool.register_with_capabilities_registry_and_materialization_id(
+    let reconnect = edge_pool.begin_reconnect(&user, "selected-runner");
+    edge_pool.commit_reconnect_with_registry_and_materialization_id(
+        reconnect,
         &user,
         "selected-runner",
         None,
@@ -156,7 +158,8 @@ async fn native_stage_receipt_journey(scenario: Scenario) {
         Some(advertised_capabilities),
         None,
         Some(lease.current.registry_id.clone()),
-        Some("fixture-materialization".into()),
+        lease.current.materialization_id.clone(),
+        Some(lease.current.edge_id.clone()),
         edge_tx,
     );
     let cancelled = Arc::new(CancellationToken::new());
