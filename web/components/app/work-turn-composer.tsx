@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
   SSEClient,
   isOwnedRunFinishedEvent,
   requiresRunCompletionProjection,
@@ -546,6 +547,7 @@ export function WorkTurnComposer({
         message: turn.message,
       }),
       maxRetries: 0,
+      heartbeatTimeoutMs: ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
       decodeHttpError,
       onEvent: event => handleEvent(event, recovering),
       onStateChange: (connection) => {

@@ -189,7 +189,7 @@ import {
   workBranchExecutionSwitchRetryPath,
   workSessionBindingPath,
 } from "./paths";
-import { SSEClient, readSseReplay } from "./sse-client";
+import { ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, SSEClient, readSseReplay } from "./sse-client";
 import {
   headersInitToRecord,
   readAstraError,
@@ -1770,6 +1770,7 @@ export class AstraClient {
         };
       },
       maxRetries: 0,
+      heartbeatTimeoutMs: ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
       signal: callbacks.signal,
     });
     client.connect().catch(() => {});
@@ -2499,6 +2500,7 @@ export class AstraClient {
       onStateChange: callbacks.onStateChange,
       onRawLine: callbacks.onRawLine,
       maxRetries: 0,
+      heartbeatTimeoutMs: ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
       requireTerminalEvent: true,
       signal: callbacks.signal,
     });

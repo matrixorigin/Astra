@@ -15,6 +15,56 @@ function stalledResponse(signal: AbortSignal, terminal = false, prefix?: string)
   }));
 }
 
+test.each(['GET', 'POST'] as const)('bounds a %s whose response headers never arrive', async method => {
+  vi.useFakeTimers();
+  const transport = vi.fn<NonNullable<ConstructorParameters<typeof SSEClient>[0]['transport']>>()
+    .mockImplementationOnce((_url, { signal }) => new Promise((_resolve, reject) => {
+      signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }))
+    .mockImplementation(async () => new Response('data: [DONE]\n\n'));
+  const events: StreamEvent[] = [];
+  const client = new SSEClient({
+    url: 'https://example.test/stream', method, transport,
+    heartbeatTimeoutMs: 100, retryDelayMs: 10, maxRetries: 1,
+    requireTerminalEvent: true, onEvent: event => events.push(event),
+  });
+  const pending = client.connect();
+  try {
+    await vi.advanceTimersByTimeAsync(110);
+    expect(events).toEqual([expect.objectContaining({
+      type: 'error', code: 'stream_observation_interrupted',
+      message: expect.stringContaining('waiting for response headers'),
+      retryable: method === 'GET',
+    })]);
+    expect(transport).toHaveBeenCalledTimes(method === 'GET' ? 2 : 1);
+    await pending;
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    client.close();
+    await pending;
+  }
+});
+
+test('a stalled HTTP error body retains the status and does not retry a rejection', async () => {
+  vi.useFakeTimers();
+  const transport = vi.fn(async (_url: string, { signal }: RequestInit) =>
+    new Response(stalledResponse(signal!).body, { status: 401 }));
+  const events: StreamEvent[] = [];
+  const client = new SSEClient({
+    url: 'https://example.test/stream', transport, heartbeatTimeoutMs: 100,
+    onEvent: event => events.push(event),
+  });
+  const pending = client.connect();
+  await vi.runAllTimersAsync();
+  await pending;
+  expect(events).toEqual([expect.objectContaining({
+    type: 'error', code: 'stream_observation_interrupted', http_status: 401,
+    message: expect.stringContaining('reading the HTTP error response'), retryable: false,
+  })]);
+  expect(transport).toHaveBeenCalledTimes(1);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
 test('heartbeat timeout reconnects after backoff and emits only one retryable error', async () => {
   vi.useFakeTimers();
   const fetch = vi.fn().mockImplementationOnce((_url, init) => Promise.resolve(stalledResponse(init.signal)))

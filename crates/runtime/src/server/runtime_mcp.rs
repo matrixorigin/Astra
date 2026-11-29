@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use astra_core::sse_blocks::{SseBlankLineUtf8Buf, event_data};
 use astra_core::{ErrorResponse, error_response_coded};
 use astra_mcp::{
     MAX_RESULT_CONTENT_LENGTH, McpClientManager, McpServerConfig, McpTool, McpToolCallResult,
@@ -1025,7 +1026,7 @@ async fn post_agent_binding_mcp_rpc_with_risk(
     let _permit = crate::capability_endpoint_pool::try_acquire_endpoint_permit(endpoint_url)
         .map_err(agent_binding_mcp_rpc_error)?;
 
-    let (status, body) = tokio::time::timeout(timeout, async {
+    tokio::time::timeout(timeout, async {
         let mut response = agent_binding_mcp_http_client()
             .post(endpoint_url)
             .header(reqwest::header::AUTHORIZATION, authorization)
@@ -1041,60 +1042,64 @@ async fn post_agent_binding_mcp_rpc_with_risk(
                 agent_binding_mcp_rpc_error(format!(
                     "Agent Binding MCP RPC to '{endpoint_url}' failed: {error}"
                 ))
-                .after_send(risk)
             })?;
         let status = response.status();
         if response
             .content_length()
             .is_some_and(|length| length > AGENT_BINDING_MCP_MAX_RESPONSE_BYTES as u64)
         {
-            return Err(agent_binding_mcp_rpc_error(
-                "Agent Binding MCP response exceeds byte budget",
-            )
-            .after_send(risk));
+            return Err(mcp_response_too_large());
         }
+        if status.is_success()
+            && response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(';').next())
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
+        {
+            return read_agent_binding_mcp_sse(&mut response, request_id).await;
+        }
+
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|error| {
-            agent_binding_mcp_rpc_error(format!(
-                "Agent Binding MCP RPC to '{endpoint_url}' failed while reading response: {error}"
-            ))
-            .after_send(risk)
-        })? {
+        while let Some(chunk) = response.chunk().await.map_err(mcp_body_read_error)? {
             if chunk.len() > AGENT_BINDING_MCP_MAX_RESPONSE_BYTES.saturating_sub(bytes.len()) {
-                return Err(agent_binding_mcp_rpc_error(
-                    "Agent Binding MCP response exceeds byte budget",
-                )
-                .after_send(risk));
+                return Err(mcp_response_too_large());
             }
             bytes.extend_from_slice(&chunk);
         }
-        let body = String::from_utf8(bytes).map_err(|_| {
-            agent_binding_mcp_rpc_error("Agent Binding MCP response is not UTF-8").after_send(risk)
-        })?;
-        Ok::<_, AgentBindingMcpRpcError>((status, body))
+        let body = String::from_utf8(bytes)
+            .map_err(|_| agent_binding_mcp_rpc_error("Agent Binding MCP response is not UTF-8"))?;
+        let result = decode_agent_binding_mcp_rpc_response(&body, request_id);
+        if status.is_success()
+            || result
+                .as_ref()
+                .is_err_and(|error| error.provider_acknowledged)
+        {
+            return result;
+        }
+        Err(agent_binding_mcp_rpc_error(format!(
+            "Agent Binding MCP RPC to '{endpoint_url}' returned HTTP {status}: {body}"
+        )))
     })
     .await
-    .map_err(|_| {
-        agent_binding_mcp_timeout_error(format!(
+    .unwrap_or_else(|_| {
+        Err(agent_binding_mcp_timeout_error(format!(
             "Agent Binding MCP RPC to '{endpoint_url}' timed out after {}ms",
             timeout.as_millis()
-        ))
-        .after_send(risk)
-    })??;
+        )))
+    })
+    .map_err(|error| error.after_send(risk))
+}
 
-    if !status.is_success() {
-        if let Err(error) = decode_agent_binding_mcp_rpc_response(&body, request_id)
-            && error.provider_acknowledged
-        {
-            return Err(error);
-        }
-        return Err(agent_binding_mcp_rpc_error(format!(
-            "Agent Binding MCP RPC to '{endpoint_url}' returned HTTP {status}: {body}"
-        ))
-        .after_send(risk));
-    }
+fn mcp_response_too_large() -> AgentBindingMcpRpcError {
+    agent_binding_mcp_rpc_error("Agent Binding MCP response exceeds byte budget")
+}
 
-    decode_agent_binding_mcp_rpc_response(&body, request_id).map_err(|error| error.after_send(risk))
+fn mcp_body_read_error(error: reqwest::Error) -> AgentBindingMcpRpcError {
+    agent_binding_mcp_rpc_error(format!(
+        "Agent Binding MCP response body read failed: {error}"
+    ))
 }
 
 async fn notify_agent_binding_mcp_cancelled(
@@ -1137,33 +1142,79 @@ fn decode_agent_binding_mcp_rpc_response(
     if let Ok(value) = astra_turn_types::parse_unique_json(body.as_bytes()) {
         return json_rpc_result(value, request_id);
     }
+    let mut frames = SseBlankLineUtf8Buf::new();
+    if let Some(result) = mcp_sse_chunk(&mut frames, body.as_bytes(), request_id)? {
+        return Ok(result);
+    }
+    finish_mcp_sse(frames, request_id)
+}
 
-    for value in sse_json_values(body)? {
-        // A stream may include notifications, server requests and responses
-        // for other exchanges. Only a response can settle this exchange.
-        if value.get("method").is_none() && value.get("id") == Some(request_id) {
-            return json_rpc_result(value, request_id);
+async fn read_agent_binding_mcp_sse(
+    response: &mut reqwest::Response,
+    request_id: &Value,
+) -> Result<Value, AgentBindingMcpRpcError> {
+    let mut frames = SseBlankLineUtf8Buf::new();
+    let mut remaining = AGENT_BINDING_MCP_MAX_RESPONSE_BYTES;
+    while let Some(chunk) = response.chunk().await.map_err(mcp_body_read_error)? {
+        let within_budget = chunk.len().min(remaining);
+        if let Some(result) = mcp_sse_chunk(&mut frames, &chunk[..within_budget], request_id)? {
+            return Ok(result);
+        }
+        if chunk.len() > within_budget {
+            return Err(mcp_response_too_large());
+        }
+        remaining -= within_budget;
+    }
+    finish_mcp_sse(frames, request_id)
+}
+
+fn mcp_sse_chunk(
+    frames: &mut SseBlankLineUtf8Buf,
+    mut input: &[u8],
+    request_id: &Value,
+) -> Result<Option<Value>, AgentBindingMcpRpcError> {
+    while let Some(frame) = frames.next_frame(&mut input, None).map_err(mcp_sse_error)? {
+        if let Some(result) = mcp_sse_result(&frame, request_id)? {
+            return Ok(Some(result));
         }
     }
+    Ok(None)
+}
 
+fn finish_mcp_sse(
+    mut frames: SseBlankLineUtf8Buf,
+    request_id: &Value,
+) -> Result<Value, AgentBindingMcpRpcError> {
+    if let Some(frame) = frames.finish().map_err(mcp_sse_error)?
+        && let Some(result) = mcp_sse_result(&frame, request_id)?
+    {
+        return Ok(result);
+    }
     Err(agent_binding_mcp_rpc_error(
         "Agent Binding MCP response did not contain a matching JSON-RPC response",
     ))
 }
 
-fn sse_json_values(body: &str) -> Result<Vec<Value>, AgentBindingMcpRpcError> {
-    body.lines()
-        .filter_map(|line| line.trim().strip_prefix("data:"))
-        .map(str::trim)
-        .filter(|data| !data.is_empty() && *data != "[DONE]")
-        .map(|data| {
-            astra_turn_types::parse_unique_json(data.as_bytes()).map_err(|error| {
-                agent_binding_mcp_rpc_error(format!(
-                    "Agent Binding MCP SSE data is invalid: {error}"
-                ))
-            })
-        })
-        .collect()
+fn mcp_sse_error(error: impl std::fmt::Display) -> AgentBindingMcpRpcError {
+    agent_binding_mcp_rpc_error(format!("Agent Binding MCP SSE data is invalid: {error}"))
+}
+
+fn mcp_sse_result(
+    frame: &str,
+    request_id: &Value,
+) -> Result<Option<Value>, AgentBindingMcpRpcError> {
+    let Some(data) = event_data(frame) else {
+        return Ok(None);
+    };
+    if matches!(data.trim(), "" | "[DONE]") {
+        return Ok(None);
+    }
+    let value = astra_turn_types::parse_unique_json(data.as_bytes()).map_err(mcp_sse_error)?;
+    // Notifications, peer requests, and other exchanges cannot settle this call.
+    if value.get("method").is_none() && value.get("id") == Some(request_id) {
+        return json_rpc_result(value, request_id).map(Some);
+    }
+    Ok(None)
 }
 
 fn json_rpc_result(value: Value, request_id: &Value) -> Result<Value, AgentBindingMcpRpcError> {
@@ -2452,6 +2503,44 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn agent_binding_sse_settles_matching_result_before_body_closes() {
+        use axum::{Router, body::Body, routing::post};
+        use futures_util::StreamExt;
+
+        let app = Router::new().route(
+            "/mcp",
+            post(|Json(request): Json<Value>| async move {
+                let reply = format!(
+                    ": keepalive\r\n\r\ndata: {{\"jsonrpc\":\"2.0\",\"id\":\"other\",\"result\":false}}\r\n\r\n\
+                     data: {{\"jsonrpc\":\"2.0\",\"id\":{},\r\ndata: \"result\":\"已完成\"}}\r\n\r\n\
+                     data: malformed trailing event\r\n\r\n",
+                    request["id"],
+                );
+                let split = reply.find('完').unwrap() + 1;
+                let chunks = [&reply.as_bytes()[..split], &reply.as_bytes()[split..]].map(|chunk| {
+                    Ok::<_, std::convert::Infallible>(axum::body::Bytes::copy_from_slice(chunk))
+                });
+                let stream = futures_util::stream::iter(chunks).chain(futures_util::stream::pending());
+                ([("content-type", "text/event-stream; charset=utf-8")], Body::from_stream(stream))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let result = post_agent_binding_mcp_rpc_with_risk(
+            &endpoint,
+            "Bearer fixture",
+            json!({"jsonrpc":"2.0","id":"call","method":"tools/call"}),
+            Duration::from_secs(2),
+            AgentBindingMcpRpcRisk::ToolInvocation,
+        )
+        .await;
+        server.abort();
+        assert_eq!(result.unwrap(), "已完成");
     }
 
     #[tokio::test]

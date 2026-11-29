@@ -156,6 +156,12 @@ invalid tail after clean HTTP body EOF; neither attributes blame to a gateway,
 provider, proxy or network. Failed-round facts contain no response body,
 reasoning or tool arguments.
 
+| Failure case | Evidence and recovery |
+| --- | --- |
+| Chat or Work response headers, HTTP error body, or live SSE stops progressing | The SDK and Web Work composer use a five-minute idle budget. A timeout reports which part of observation stalled and preserves any received HTTP status. A chat or Work POST is never automatically repeated. Use the existing Run or Work turn identity to recover its state. |
+| MCP delivers a matching JSON-RPC result before the SSE response closes | The tool channel accepts the framed reply within the existing byte and time budgets. A reset before matching evidence leaves a dispatched call's outcome unknown. |
+| A streamed provider call returns headers, then times out, rejects, or disconnects | An available validated upstream request ID stays on the failed model round and the `llm.call` span as `provider.request.id`. Use it to join provider diagnostics with the Run's existing failure kind, deadline phase, and partial-delivery evidence. |
+
 For later analysis, use owner-scoped Session facts and structured service logs.
 For example, query `agent_events` with the authenticated owner and Session,
 selecting `JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.error_kind'))` for failure

@@ -317,16 +317,27 @@ fn attach_provider_request_id(
     status: u16,
     request_id: Option<&str>,
 ) -> astra_core::ClassifiedError {
+    if let Some(request_id) = request_id
+        && !error.message.contains(request_id)
+    {
+        error.message = append_envelope_cause(error.message, None, Some(request_id));
+    }
+    attach_provider_request_details(error, status, request_id)
+}
+
+fn attach_provider_request_details(
+    error: astra_core::ClassifiedError,
+    status: u16,
+    request_id: Option<&str>,
+) -> astra_core::ClassifiedError {
     let Some(request_id) = request_id else {
         return error;
     };
-    if !error.message.contains(request_id) {
-        error.message = append_envelope_cause(error.message, None, Some(request_id));
-    }
     let mut details = error
         .details_json
         .as_deref()
         .and_then(|details| serde_json::from_str::<Value>(details).ok())
+        .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
     details["http_status"] = Value::from(status);
     details["request_id"] = Value::String(request_id.to_owned());
@@ -6747,37 +6758,7 @@ async fn call_prepared_llm_attempts(
                     .await
                 }
             };
-            match stream_result {
-                Err(StreamCollectError::Provider {
-                    error,
-                    partial,
-                    rejected,
-                }) => {
-                    let error = if error.kind == astra_core::ErrorKind::StreamTransport {
-                        attach_stream_diagnostics(error, status, provider_request_id.as_deref())
-                    } else {
-                        error
-                    };
-                    let error = attach_llm_result_details(error, &partial);
-                    if rejected {
-                        finish_observed_provider_error_with_partial(
-                            attempt_observer,
-                            observed_attempt,
-                            &error,
-                            &partial,
-                        )
-                        .await?;
-                    } else {
-                        finish_observed_provider_delivery_unknown_with_partial(
-                            attempt_observer,
-                            observed_attempt,
-                            &error,
-                            &partial,
-                        )
-                        .await?;
-                    }
-                    return Err(error);
-                }
+            let (error, partial, rejected) = match stream_result {
                 Ok(mut result) => {
                     result.judgment_provenance = judgment_provenance;
                     reconcile_missing_output_cap_finish_reason(&mut result, wire_output_limit);
@@ -6802,23 +6783,19 @@ async fn call_prepared_llm_attempts(
                     llm_attempt.succeed();
                     return Ok(result);
                 }
-                Err(StreamCollectError::Cancelled { partial }) => {
-                    let error = attach_partial_details(
-                        astra_core::ClassifiedError::new(
-                            astra_core::ErrorKind::Cancelled,
-                            "LLM stream cancelled after provider delivery",
-                        ),
-                        &partial,
-                    );
-                    finish_observed_provider_delivery_unknown_with_partial(
-                        attempt_observer,
-                        observed_attempt,
-                        &error,
-                        &partial,
-                    )
-                    .await?;
-                    return Err(error);
-                }
+                Err(StreamCollectError::Provider {
+                    error,
+                    partial,
+                    rejected,
+                }) => (error, partial, rejected),
+                Err(StreamCollectError::Cancelled { partial }) => (
+                    astra_core::ClassifiedError::new(
+                        astra_core::ErrorKind::Cancelled,
+                        "LLM stream cancelled after provider delivery",
+                    ),
+                    partial,
+                    false,
+                ),
                 Err(StreamCollectError::ProviderWorkDeadline {
                     elapsed_ms,
                     partial,
@@ -6828,49 +6805,25 @@ async fn call_prepared_llm_attempts(
                         "consuming the provider stream",
                         "stream exceeded the invocation-wide provider work budget",
                         std::time::Duration::from_millis(elapsed_ms),
-                        Some(&partial),
+                        None,
                     );
-                    finish_observed_provider_delivery_unknown_with_partial(
-                        attempt_observer,
-                        observed_attempt,
-                        &error,
-                        &partial,
-                    )
-                    .await?;
-                    return Err(error);
+                    (error, partial, false)
                 }
                 Err(StreamCollectError::Transport { error, partial }) => {
-                    let kind = if stream_budget.is_some_and(|budget| started.elapsed() >= budget) {
-                        astra_core::ErrorKind::ProviderDeadline
-                    } else {
-                        astra_core::ErrorKind::StreamTransport
-                    };
-                    let observed_error = if kind == astra_core::ErrorKind::ProviderDeadline {
+                    let error = if stream_budget.is_some_and(|budget| started.elapsed() >= budget) {
                         provider_deadline_from_transport(
                             "consuming the provider stream",
                             &error,
                             started.elapsed(),
-                            Some(&partial),
+                            None,
                         )
                     } else {
-                        let error = attach_stream_diagnostics(
-                            astra_core::ClassifiedError::new(
-                                kind,
-                                format!("LLM stream transport error: {error}"),
-                            ),
-                            status,
-                            provider_request_id.as_deref(),
-                        );
-                        attach_partial_details(error, &partial)
+                        astra_core::ClassifiedError::new(
+                            astra_core::ErrorKind::StreamTransport,
+                            format!("LLM stream transport error: {error}"),
+                        )
                     };
-                    finish_observed_provider_delivery_unknown_with_partial(
-                        attempt_observer,
-                        observed_attempt,
-                        &observed_error,
-                        &partial,
-                    )
-                    .await?;
-                    return Err(observed_error);
+                    (error, partial, false)
                 }
                 Err(StreamCollectError::IdleTimeout {
                     elapsed_ms,
@@ -6878,21 +6831,11 @@ async fn call_prepared_llm_attempts(
                     ..
                 }) => {
                     llm_attempt.reason = Some("idle_timeout");
-                    let observed_error = attach_partial_details(
-                        astra_core::ClassifiedError::new(
-                            astra_core::ErrorKind::StreamIdle,
-                            format!("stream idle timeout after {elapsed_ms}ms"),
-                        ),
-                        &partial,
+                    let error = astra_core::ClassifiedError::new(
+                        astra_core::ErrorKind::StreamIdle,
+                        format!("stream idle timeout after {elapsed_ms}ms"),
                     );
-                    finish_observed_provider_delivery_unknown_with_partial(
-                        attempt_observer,
-                        observed_attempt,
-                        &observed_error,
-                        &partial,
-                    )
-                    .await?;
-                    return Err(observed_error);
+                    (error, partial, false)
                 }
                 Err(StreamCollectError::SemanticProgressTimeout {
                     elapsed_ms,
@@ -6910,30 +6853,43 @@ async fn call_prepared_llm_attempts(
                             "actionable_delivery_observed": made_semantic_progress,
                             "retry_safety": "convergence_only"
                         },
-                        "partial_full_text": partial.full_text,
-                        "partial_reasoning": partial.reasoning,
-                        "reasoning_signature": partial.reasoning_signature,
-                        "tool_calls": partial.tool_calls,
-                        "usage": partial.usage,
-                        "finish_reason": partial.finish_reason,
-                        "effective_finish_reason": partial.effective_finish_reason,
-                        "model_used": partial.model_used,
                     });
-                    let observed_error = astra_core::ClassifiedError::new(
+                    let error = astra_core::ClassifiedError::new(
                         astra_core::ErrorKind::ProviderDeadline,
                         format!("provider stream produced no semantic progress for {elapsed_ms}ms"),
                     )
                     .with_details_json(details.to_string());
-                    finish_observed_provider_delivery_unknown_with_partial(
-                        attempt_observer,
-                        observed_attempt,
-                        &observed_error,
-                        &partial,
-                    )
-                    .await?;
-                    return Err(observed_error);
+                    (error, partial, false)
                 }
+            };
+            let request_id = provider_request_id.as_deref();
+            if let Some(request_id) = request_id {
+                llm_attempt.span.record("provider.request.id", request_id);
             }
+            let error = if error.kind == astra_core::ErrorKind::StreamTransport {
+                attach_stream_diagnostics(error, status, request_id)
+            } else {
+                attach_provider_request_details(error, status, request_id)
+            };
+            let error = attach_llm_result_details(error, &partial);
+            if rejected {
+                finish_observed_provider_error_with_partial(
+                    attempt_observer,
+                    observed_attempt,
+                    &error,
+                    &partial,
+                )
+                .await?;
+            } else {
+                finish_observed_provider_delivery_unknown_with_partial(
+                    attempt_observer,
+                    observed_attempt,
+                    &error,
+                    &partial,
+                )
+                .await?;
+            }
+            return Err(error);
         }
 
         // Parse retry-after header
@@ -11215,6 +11171,7 @@ mod tests {
                 Response::builder()
                     .status(200)
                     .header("content-type", "text/event-stream")
+                    .header("x-request-id", "req_0123456789abcdef")
                     .body(Body::from_stream(stream))
                     .unwrap()
             }),
@@ -11276,6 +11233,8 @@ mod tests {
             details["deadline"]["phase"],
             "consuming the provider stream"
         );
+        assert_eq!(details["request_id"], "req_0123456789abcdef");
+        assert_eq!(details["http_status"], 200);
         assert!(details["underlying_error"].is_string());
         assert_eq!(
             *observer.finished.lock().expect("finished"),
