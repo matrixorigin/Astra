@@ -7,7 +7,7 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 
-use super::{EdgeAgentRecord, HeartbeatError};
+use super::EdgeAgentRecord;
 use crate::cancellation_safe_db::CancellationSafePoolConnection;
 
 const BATCH_SIZE: usize = 64;
@@ -27,7 +27,7 @@ struct Renewal {
     registry_id: String,
     agent_id: String,
     edge_id: String,
-    result: oneshot::Sender<Result<bool, HeartbeatError>>,
+    result: oneshot::Sender<bool>,
 }
 
 impl HeartbeatBatcher {
@@ -38,22 +38,19 @@ impl HeartbeatBatcher {
     }
 
     /// A false receipt leaves renewal to the socket's generation-aware path.
-    pub(super) async fn renew(&self, edge: &EdgeAgentRecord) -> Result<bool, HeartbeatError> {
+    pub(super) async fn renew(&self, edge: &EdgeAgentRecord) -> bool {
         let (result, receiver) = oneshot::channel();
-        self.sender
-            .try_send(Renewal {
-                user_id: edge.user_id.clone(),
-                registry_id: edge.registry_id.clone(),
-                agent_id: edge.edge_agent_id.clone(),
-                edge_id: edge.edge_id.clone(),
-                result,
-            })
-            .map_err(|_| HeartbeatError::StorageFailure("heartbeat queue unavailable".into()))?;
-        receiver.await.unwrap_or_else(|_| {
-            Err(HeartbeatError::StorageFailure(
-                "heartbeat worker stopped".into(),
-            ))
-        })
+        let request = Renewal {
+            user_id: edge.user_id.clone(),
+            registry_id: edge.registry_id.clone(),
+            agent_id: edge.edge_agent_id.clone(),
+            edge_id: edge.edge_id.clone(),
+            result,
+        };
+        if self.sender.try_send(request).is_err() {
+            return false;
+        }
+        receiver.await.unwrap_or(false)
     }
 }
 
@@ -91,26 +88,21 @@ async fn renew_batch(pool: &MySqlPool, batch: Vec<Renewal>) {
     let receipt = if batch.len() >= MIN_BATCH_SIZE && distinct {
         match timeout(WRITE_TIMEOUT, renew_published(pool, &batch)).await {
             // A partial receipt does not identify the unmatched generations.
-            Ok(Ok(updated)) => Ok(updated == batch.len() as u64),
-            Ok(Err(sqlx::Error::Database(error)))
-                if error
-                    .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
-                    .is_some_and(|error| matches!(error.number(), 1205 | 1213)) =>
-            {
-                Ok(false)
+            Ok(Ok(updated)) => updated == batch.len() as u64,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, batch = batch.len(), "batched edge heartbeat failed");
+                false
             }
-            Ok(Err(error)) => Err(format!("batched edge heartbeat: {error}")),
             Err(_) => {
                 tracing::warn!(batch = batch.len(), "batched edge heartbeat timed out");
-                Ok(false)
+                false
             }
         }
     } else {
-        Ok(false)
+        false
     };
     for request in batch {
-        let result = receipt.clone().map_err(HeartbeatError::StorageFailure);
-        let _ = request.result.send(result);
+        let _ = request.result.send(receipt);
     }
 }
 
@@ -120,7 +112,10 @@ async fn renew_published(pool: &MySqlPool, batch: &[Renewal]) -> Result<u64, sql
          WHERE registration_state = 1 AND (",
     );
     let mut candidates = query.separated(" OR ");
-    for request in batch {
+    // Cache only the 8-, 16-, 32- and 64-row prepared shapes. Repeating an
+    // existing OR term preserves the matched rows and the aggregate receipt.
+    let padding = batch.len().next_power_of_two() - batch.len();
+    for request in batch.iter().chain(std::iter::repeat_n(&batch[0], padding)) {
         candidates
             .push("(user_id = ")
             .push_bind_unseparated(&request.user_id)
@@ -144,12 +139,7 @@ async fn renew_published(pool: &MySqlPool, batch: &[Renewal]) -> Result<u64, sql
     sqlx::raw_sql("SET SESSION lock_wait_timeout = 1")
         .execute(connection.connection_mut())
         .await?;
-    let updated = match query
-        .build()
-        .persistent(false)
-        .execute(connection.connection_mut())
-        .await
-    {
+    let updated = match query.build().execute(connection.connection_mut()).await {
         result @ (Ok(_) | Err(sqlx::Error::Database(_))) => result,
         Err(error) => return Err(error),
     };

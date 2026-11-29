@@ -1814,7 +1814,7 @@ impl EdgeRegistryService for DatabaseEdgeRegistryService {
     ) -> Result<(), HeartbeatError> {
         let edge = &lease.current;
         if let Some(batcher) = &self.heartbeat_batcher
-            && batcher.renew(edge).await?
+            && batcher.renew(edge).await
         {
             return Ok(());
         }
