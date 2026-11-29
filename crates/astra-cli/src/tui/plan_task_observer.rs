@@ -1522,8 +1522,7 @@ mod tests {
                                 "updated_at": "2026-08-03T00:00:00Z"
                             }
                         },
-                        "delivery": {"status": "unreported", "summary": null, "blocker_kind": null, "unavailable_capabilities": []},
-                        "verification": {"status": "unknown", "latest_check": null}
+                        "delivery": {"status": "unreported", "summary": null, "blocker_kind": null, "unavailable_capabilities": []}
                     },
                     {
                         "item_id": "apply",
@@ -1533,8 +1532,7 @@ mod tests {
                         "expected_result": "All records use the new schema",
                         "declaration_state": "active",
                         "execution": {"status": "not_started", "terminal": false, "run": null},
-                        "delivery": {"status": "unreported", "summary": null, "blocker_kind": null, "unavailable_capabilities": []},
-                        "verification": {"status": "unknown", "latest_check": null}
+                        "delivery": {"status": "unreported", "summary": null, "blocker_kind": null, "unavailable_capabilities": []}
                     },
                     {
                         "item_id": "inspect",
@@ -1544,8 +1542,7 @@ mod tests {
                         "expected_result": "Migration evidence is collected",
                         "declaration_state": "active",
                         "execution": {"status": "not_started", "terminal": false, "run": null},
-                        "delivery": {"status": "unreported", "summary": null, "blocker_kind": null, "unavailable_capabilities": []},
-                        "verification": {"status": "unknown", "latest_check": null}
+                        "delivery": {"status": "unreported", "summary": null, "blocker_kind": null, "unavailable_capabilities": []}
                     }
                 ]
             },

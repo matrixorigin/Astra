@@ -1143,7 +1143,7 @@ async fn work_branch_recovers_and_answers_a_child_protected_write() {
         app.clone(),
         &owner,
         serde_json::json!({
-            "request_id":"child-approval-work", "goal":"Review the delegated change.", "criteria":[]
+            "request_id":"child-approval-work", "goal":"Review the delegated change."
         }),
     )
     .await;
@@ -1352,7 +1352,6 @@ async fn post_work_is_atomic_owner_scoped_and_exactly_idempotent_under_race() {
         left.1["overview"]["delivery"]["status"],
         "subject_unavailable"
     );
-    assert_eq!(left.1["overview"]["criteria"]["member_count"], 2);
     assert_eq!(left.1["overview"]["event_head"], 1);
     assert_field_absent(&left.1, "session_id");
     let work_count: i64 =
@@ -1375,13 +1374,7 @@ async fn post_work_is_atomic_owner_scoped_and_exactly_idempotent_under_race() {
         &owner_id,
         serde_json::json!({
             "request_id": "start-work-race",
-            "goal": "Ship one atomic public Work creation boundary.",
-            "criteria": [{
-                "criterion_id": "tests-pass",
-                "kind": "test_check",
-                "statement": "A different verification contract.",
-                "command": "cargo test -p astra-runtime work_handlers"
-            }]
+            "goal": "Ship the Work with a different completion requirement."
         }),
     )
     .await;
@@ -1434,7 +1427,7 @@ async fn work_catalog_is_owner_scoped_and_projects_activity() {
         &owner_id,
         serde_json::json!({
             "request_id": "catalog-newer",
-            "goal": "Newer Work with a decision waiting.",
+            "goal": "Newer Work with an active Run.",
         }),
     )
     .await;
@@ -1537,7 +1530,7 @@ async fn work_catalog_is_owner_scoped_and_projects_activity() {
     assert_eq!(first["entries"].as_array().map(Vec::len), Some(1));
     assert_eq!(first["entries"][0]["work_id"], newer_id);
     assert_eq!(first["entries"][0]["delivery_branch_activity"], "working");
-    assert_eq!(first["entries"][0]["event_head"], 2);
+    assert_eq!(first["entries"][0]["event_head"], 1);
     assert_field_absent(&first, "session_id");
     let cursor_time = first["next_cursor"]["created_at"]
         .as_str()
@@ -1560,7 +1553,7 @@ async fn work_catalog_is_owner_scoped_and_projects_activity() {
     assert_eq!(active["work_id"], newer_id);
     assert_eq!(active["branch_id"], newer_branch);
     assert_eq!(active["branch_revision"], 1);
-    assert_eq!(active["event_head"], 2);
+    assert_eq!(active["event_head"], 1);
     assert_eq!(active["activity"], "working");
     assert_eq!(active["pause_cursor"], Value::Null);
     assert!(active["observed_at"].as_str().is_some());
@@ -3245,7 +3238,6 @@ async fn work_fork_is_exact_durable_owner_scoped_and_preserves_a_retained_prefix
         serde_json::json!([
             {"dimension": "conversation", "disposition": "shared"},
             {"dimension": "goal", "disposition": "shared"},
-            {"dimension": "criteria", "disposition": "shared"},
             {"dimension": "task_graph", "disposition": "shared"},
             {"dimension": "checkpoint", "disposition": "gap"},
             {"dimension": "workspace", "disposition": "gap"},
@@ -3277,9 +3269,6 @@ async fn work_fork_is_exact_durable_owner_scoped_and_preserves_a_retained_prefix
     assert_eq!(comparison["left"]["is_delivery"], true);
     assert_eq!(comparison["right"]["branch_id"], child_branch_id);
     assert_eq!(comparison["right"]["is_delivery"], false);
-
-
-
 
     assert_eq!(
         comparison["coverage_gaps"],
@@ -5036,7 +5025,6 @@ async fn thousand_work_observer_refreshes_have_bounded_read_only_sql() {
                 project_id: None,
                 original_intent_ref: OriginalIntentRef::parse(id("observer-load-intent")).unwrap(),
                 goal: WorkGoal::parse("Observe retained Work without writing it.").unwrap(),
-                criteria: vec![],
             })
             .unwrap(),
         )

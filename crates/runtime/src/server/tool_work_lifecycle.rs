@@ -1044,7 +1044,6 @@ pub(super) async fn execute_start_work(
     let request = WorkCreateRequestV1 {
         request_id: start_work_operation_id(&owner_id, &session_id, turn_chain_id, &args),
         goal: args.goal.clone(),
-        // Model-authored Done-when remains provisional. Starting Work never
     };
     let mut creation = match super::work_handlers::derive_work_creation(&owner_id, request) {
         Ok(creation) => creation,

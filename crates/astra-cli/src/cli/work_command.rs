@@ -532,8 +532,7 @@ mod tests {
             "expected_result": "Verify task-b",
             "declaration_state": "active",
             "execution": {"status": "not_started", "terminal": false, "run": null},
-            "delivery": {"status": "unreported", "summary": null, "blocker_kind": null, "unavailable_capabilities": []},
-            "verification": {"status": "unknown", "latest_check": null}
+            "delivery": {"status": "unreported", "summary": null, "blocker_kind": null, "unavailable_capabilities": []}
         }]);
         value["dependencies"]["offset"] = json!(1);
         value["dependencies"]["entries"] = json!([]);

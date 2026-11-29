@@ -9283,7 +9283,7 @@ impl ServerAgenticLoopHost {
                 status = "skipped",
                 policy = auxiliary_llm_policy_label(),
                 reason,
-                "Work admission preflight skipped by capacity policy"
+                "Work admission preflight skipped by auxiliary policy"
             );
             return false;
         }
@@ -20311,7 +20311,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 target: "astra::skill_auto_route_judge",
                 policy = auxiliary_llm_policy_label(),
                 reason,
-                "skill auto-route judge skipped by capacity policy"
+                "skill auto-route judge skipped by auxiliary policy"
             );
             return None;
         }
@@ -24857,7 +24857,6 @@ mod tests {
                 astra_server_types::WorkCreateRequestV1 {
                     request_id: request.operation_id.clone(),
                     goal: "Finish the original admitted graph".into(),
-                    criteria: vec![],
                 },
             )
             .unwrap();
@@ -25234,7 +25233,6 @@ mod tests {
                     astra_server_types::WorkCreateRequestV1 {
                         request_id: request.operation_id.clone(),
                         goal: "Observe the current runtime".into(),
-                        criteria: vec![],
                     },
                 )
                 .unwrap();
@@ -52976,7 +52974,7 @@ mod tests {
                 if suppress_observer {
                     "boundary_only"
                 } else {
-                    "capacity_aware"
+                    "always"
                 },
             );
             let request = astra_services::work_admission_judgment::user_turn_observation_request(
@@ -53097,6 +53095,9 @@ mod tests {
             let hub = crate::turn::agentic_loop::host::tests::make_hub();
             state.telemetry.observability_hub = Some(Arc::clone(&hub));
             host.on_turn_started(&state);
+            // Start the observation through the request preflight before
+            // the optional speculative Work judge can claim the same slot.
+            host.start_user_observation_preflight(&state).await;
             crate::turn::agentic_loop::lifecycle::prepare_turn_iteration(&mut host, &mut state, 0)
                 .await
                 .expect("real preparation starts the source-bound task");
@@ -53240,7 +53241,7 @@ mod tests {
             let provider = ProviderGateway::start(vec![ProviderScript::new(
                 "primary without optional observation",
                 |wire| wire.path == "/v1/chat/completions" && wire.body["model"] == "primary-model",
-                vec![ProviderResponse::OpenAi(json!({"model":"primary-model","choices":[{"index":0,"message":{"role":"assistant","content":"continued"},"finish_reason":"stop"}],"usage":{"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"prompt_tokens":11,"completion_tokens":2}}))].into_iter().filter(|_| admission_mode == "disabled").collect(),
+                vec![ProviderResponse::OpenAi(json!({"model":"primary-model","choices":[{"index":0,"message":{"role":"assistant","content":"continued"},"finish_reason":"stop"}],"usage":{"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"prompt_tokens":11,"completion_tokens":2}}))],
             )]).await;
             let ledger = ProviderObservationsFixture::default();
             let session = "capacity-gated-observation";

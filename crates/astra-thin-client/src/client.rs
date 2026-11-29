@@ -3516,8 +3516,7 @@ mod tests {
             "expected_result": "Verify task-b",
             "declaration_state": "active",
             "execution": {"status": "not_started", "terminal": false, "run": null},
-            "delivery": {"status": "unreported", "summary": null, "blocker_kind": null, "unavailable_capabilities": []},
-            "verification": {"status": "unknown", "latest_check": null}
+            "delivery": {"status": "unreported", "summary": null, "blocker_kind": null, "unavailable_capabilities": []}
         }]);
         continuation["dependencies"]["offset"] = serde_json::json!(1);
         continuation["dependencies"]["entries"] = serde_json::json!([]);
@@ -3678,8 +3677,7 @@ mod tests {
             .and(header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR))
             .and(body_json(serde_json::json!({
                 "request_id": "promote-1",
-                "goal": "Track this conversation as Work.",
-                "criteria": []
+                "goal": "Track this conversation as Work."
             })))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
                 "overview": {"work_id": "work-1"}
