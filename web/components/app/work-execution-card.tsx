@@ -2,7 +2,7 @@
 
 import type {
   WorkBranchAttachmentV1,
-  WorkBranchControlBasisV1,
+  WorkBranchControlOperationV2,
   WorkExecutionSwitchOperationV1,
   WorkExecutionTargetPageV1,
   WorkExecutionViewV1,
@@ -84,15 +84,13 @@ export function WorkExecutionCard({
   branchId,
   initialExecution,
   attachment,
-  branchRevision,
-  controlBasis,
+  onControlResult,
 }: {
   workId: string;
   branchId: string;
   initialExecution?: WorkExecutionViewV1 | null;
   attachment?: WorkBranchAttachmentV1 | null;
-  branchRevision?: number;
-  controlBasis?: WorkBranchControlBasisV1;
+  onControlResult?: (operation: WorkBranchControlOperationV2) => void;
 }) {
   const [execution, setExecution] = useState<WorkExecutionViewV1 | null>(initialExecution ?? null);
   const [targets, setTargets] = useState<WorkExecutionTargetPageV1 | null>(null);
@@ -106,7 +104,7 @@ export function WorkExecutionCard({
   const [refreshing, setRefreshing] = useState(false);
   const operationGeneration = useRef(0);
   const requestId = useRef<string | null>(null);
-  const controlRequestId = useRef<string | null>(null);
+  const controlRequest = useRef<Parameters<typeof acquireWorkBranchControlAction>[0] | null>(null);
   const mounted = useRef(true);
   const router = useRouter();
 
@@ -196,7 +194,6 @@ export function WorkExecutionCard({
     setControllerReady(attachment?.mode === "controller");
     setError(null);
     requestId.current = null;
-    controlRequestId.current = null;
     const generation = operationGeneration.current + 1;
     operationGeneration.current = generation;
     void hydrateOperation(initialExecution ?? null, generation);
@@ -260,49 +257,55 @@ export function WorkExecutionCard({
     const isCurrent = () => mounted.current && operationGeneration.current === expectedGeneration;
     if (controllerReady) return true;
     if (!isCurrent()) return false;
-    if (!attachment?.attachment_id || branchRevision === undefined || !controlBasis) {
+    if (!attachment) {
       setError("Take control of this Work here before changing its next-turn device.");
       return false;
     }
-    const currentRequestId =
-      controlRequestId.current ?? `web-execution-control:${crypto.randomUUID()}`;
-    controlRequestId.current = currentRequestId;
-    const result = await acquireWorkBranchControlAction({
-      workId,
-      branchId,
-      attachmentId: attachment.attachment_id,
-      requestId: currentRequestId,
-      expectedBranchRevision: branchRevision,
-      expectedControlBasis: controlBasis,
-    });
+    const previous = controlRequest.current;
+    const request = previous?.workId === workId && previous.branchId === branchId
+      ? previous
+      : {
+          workId,
+          branchId,
+          attachmentId: attachment.attachment_id,
+          requestId: `web-execution-control:${crypto.randomUUID()}`,
+          expectedBranchRevision: attachment.branch_revision,
+          expectedControlBasis: attachment.control_basis,
+        };
+    controlRequest.current = request;
+    const result = await acquireWorkBranchControlAction(request);
     if (!isCurrent()) return false;
     if (!result.ok) {
       setError(actionErrorMessage(result.code ?? "controller_attachment_required"));
-      if (!result.retryable) controlRequestId.current = null;
+      if (!result.retryable) controlRequest.current = null;
       return false;
     }
-    if (result.operation.state === "pending") {
-      const operation = await waitForControl(
-        workId,
-        branchId,
-        result.operation.operation_id,
-        isCurrent,
-      );
-      if (!operation || operation.state !== "succeeded") {
-        if (!isCurrent()) return false;
-        setError("Control was not confirmed. The Work remains safe to view on the other device.");
-        return false;
-      }
-    } else if (result.operation.state !== "succeeded") {
-      if (!isCurrent()) return false;
-      setError("Control was not confirmed. The Work remains safe to view on the other device.");
+
+    const operation = result.operation.state === "pending"
+      ? await waitForControl(workId, branchId, result.operation.operation_id, isCurrent)
+      : result.operation;
+    if (!isCurrent()) return false;
+    if (!operation) {
+      setError("Control was not confirmed. Try again to check the same request.");
       return false;
     }
-    if (isCurrent()) {
-      controlRequestId.current = null;
+    controlRequest.current = null;
+    if (operation.state === "succeeded") {
+      onControlResult?.(operation);
       setControllerReady(true);
+      return true;
     }
-    return true;
+    if (operation.outcome === "head_conflict" || operation.outcome === "branch_revision_conflict") {
+      if (operation.control_basis && onControlResult) {
+        onControlResult(operation);
+        setError("The Work changed. Choose the device again.");
+      } else {
+        setError("The Work changed. Select Reconnect to Work before choosing another device.");
+      }
+      return false;
+    }
+    setError("Control was not confirmed. The Work remains safe to view on the other device.");
+    return false;
   }
 
   async function waitForControl(

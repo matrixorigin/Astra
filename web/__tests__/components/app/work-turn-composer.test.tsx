@@ -91,6 +91,42 @@ test("keeps continuation unavailable without a durable attachment", () => {
   expect(streamHarness.instances).toHaveLength(0);
 });
 
+test.each([false, true])("handles an expired attachment without guessing admission (%s)", async (recovering) => {
+  streamHarness.real = true;
+  const fetch = vi.spyOn(globalThis, "fetch");
+  if (recovering) fetch.mockResolvedValueOnce(new Response("Unconfirmed", { status: 503 }));
+  fetch.mockResolvedValueOnce(new Response(JSON.stringify({
+    code: "attachment_fenced", retryable: false, action_hints: ["retry_attach"],
+  }), { status: 409 }));
+
+  const props = { workId: "work-1", branchId: "branch-1", attachmentId: "attachment-1" };
+  const rendered = render(<WorkTurnComposer {...props} />);
+  const message = "Keep my guidance during reconnect";
+  try {
+    const draft = screen.getByRole("textbox", { name: "Guide this Work" });
+    fireEvent.change(draft, { target: { value: message } });
+    fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
+    if (recovering) fireEvent.click(await screen.findByRole("button", { name: "Reconnect" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("The Work connection expired");
+
+    rendered.rerender(<WorkTurnComposer {...props} attachmentId="attachment-2" />);
+    if (recovering) {
+      expect(draft).toHaveValue("");
+      expect(screen.getByRole("alert")).toHaveTextContent("original turn remains unconfirmed");
+      expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+      expect(fetch.mock.calls[1][1]?.body).toEqual(fetch.mock.calls[0][1]?.body);
+    } else {
+      expect(draft).toHaveValue(message);
+      expect(screen.queryByText("You", { exact: true })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Send guidance" })).toBeEnabled();
+      expect(fetch).toHaveBeenCalledOnce();
+    }
+  } finally {
+    rendered.unmount();
+    fetch.mockRestore();
+  }
+});
+
 test("shows hook configuration warnings and continues the same Work turn", async () => {
   render(<ToastProvider><WorkTurnComposer workId="work-1" branchId="branch-1" attachmentId="attachment-1" /></ToastProvider>);
   fireEvent.change(screen.getByRole("textbox", { name: "Guide this Work" }), { target: { value: "Continue" } });

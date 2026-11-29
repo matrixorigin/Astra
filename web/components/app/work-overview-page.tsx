@@ -8,6 +8,7 @@ import type {
   WorkBranchCatalogEntryV1,
   WorkBranchCatalogV1,
   WorkBranchCreationOperationV1,
+  WorkBranchControlOperationV2,
   WorkBranchDeletionOperationV1,
   WorkBranchComparisonReportV2,
   WorkObservationFactCodeV1,
@@ -804,6 +805,28 @@ export function WorkOverviewPage({
     }
   }
 
+  function observeControlResult(operation: WorkBranchControlOperationV2) {
+    const basis = operation.control_basis;
+    if (!attachment || !basis ||
+        operation.work_id !== workId || operation.branch_id !== branchId ||
+        operation.attachment_id !== attachment.attachment_id) {
+      return;
+    }
+    setAttachment(current => {
+      // A reconnect or another observation may have replaced the snapshot.
+      if (current !== attachment ||
+          operation.branch_revision < current.branch_revision ||
+          basis.writer_epoch < current.control_basis.writer_epoch) {
+        return current;
+      }
+      return {
+        ...current,
+        branch_revision: operation.branch_revision,
+        control_basis: basis,
+      };
+    });
+  }
+
   async function connect() {
     setConnecting(true);
     setConnectionError(null);
@@ -1149,6 +1172,7 @@ export function WorkOverviewPage({
               attachmentId={attachment?.attachment_id}
               branchRevision={attachment?.branch_revision}
               controlBasis={attachment?.control_basis}
+              onControlResult={observeControlResult}
               initialDraft={overview.goal.goal}
               initialInteractions={initialInteractions}
               pollInteractions={activityNeedsGraphRefresh}
@@ -1164,8 +1188,7 @@ export function WorkOverviewPage({
               branchId={branchId}
               initialExecution={initialExecution}
               attachment={attachment}
-              branchRevision={attachment?.branch_revision}
-              controlBasis={attachment?.control_basis}
+              onControlResult={observeControlResult}
             />
 
             <Card>

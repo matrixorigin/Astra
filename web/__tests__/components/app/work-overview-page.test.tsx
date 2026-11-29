@@ -1,5 +1,6 @@
 import type {
   WorkBranchAttachmentV1,
+  WorkBranchControlOperationV2,
   WorkBranchCreationOperationV1,
   WorkBranchActivityResponseV1,
   WorkBranchComparisonReportV2,
@@ -18,6 +19,9 @@ vi.mock("next/navigation", () => ({
 }));
 
 vi.mock("@/app/(workspace)/works/[workId]/actions", () => ({
+  attachWorkBranchAction: vi.fn(),
+  forceTakeoverWorkBranchAction: vi.fn(),
+  getWorkReauthenticationOptionsAction: vi.fn().mockResolvedValue({ method: "password" }),
   createWorkBranchAction: vi.fn(),
   observeWorkBranchCreationAction: vi.fn(),
   abortWorkBranchCreationAction: vi.fn(),
@@ -34,6 +38,8 @@ vi.mock("@/app/(workspace)/works/[workId]/actions", () => ({
 }));
 
 import {
+  attachWorkBranchAction,
+  forceTakeoverWorkBranchAction,
   abortWorkBranchCreationAction,
   compareWorkBranchesAction,
   changeWorkBranchRetentionAction,
@@ -849,6 +855,80 @@ test("shows committed continuity in a read-only view", () => {
   expect(screen.getByText("Synced · 2 committed turns")).toBeVisible();
   expect(screen.getAllByText("Result pending").length).toBeGreaterThan(0);
   expect(screen.queryByText(/^Working$/)).not.toBeInTheDocument();
+});
+
+test("uses the control receipt after a conflict and preserves an unconfirmed retry", async () => {
+  const oldAttachment = committedAttachment();
+  const currentBasis = { writer_epoch: 2, canonical_root_hash: "b".repeat(64) };
+  const conflict = {
+    schema_version: 2,
+    operation_id: "control-1",
+    work_id: oldAttachment.work_id,
+    branch_id: oldAttachment.branch_id,
+    attachment_id: oldAttachment.attachment_id,
+    kind: "force_takeover",
+    state: "conflict",
+    outcome: "branch_revision_conflict",
+    branch_revision: 2,
+    control_basis: currentBasis,
+    created_at: oldAttachment.attached_at,
+    completed_at: oldAttachment.attached_at,
+  } satisfies WorkBranchControlOperationV2;
+  const takeControl = vi.mocked(forceTakeoverWorkBranchAction);
+  takeControl
+    .mockResolvedValueOnce({ ok: true, operation: conflict })
+    .mockResolvedValueOnce({ ok: false, status: 503, code: "unavailable", retryable: true })
+    .mockResolvedValueOnce({ ok: false, status: 403, code: "reauthentication_required", retryable: false });
+  const attach = vi.mocked(attachWorkBranchAction);
+  attach.mockResolvedValueOnce({
+    ok: true,
+    attachment: { ...oldAttachment, branch_revision: 3, control_basis: {
+      writer_epoch: 3, canonical_root_hash: "c".repeat(64),
+    } },
+  });
+  vi.mocked(crypto.randomUUID)
+    .mockReturnValueOnce("00000000-0000-4000-8000-000000000001")
+    .mockReturnValueOnce("00000000-0000-4000-8000-000000000002")
+    .mockReturnValueOnce("00000000-0000-4000-8000-000000000003");
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(
+    JSON.stringify({ code: "writer_conflict", retryable: false, action_hints: ["refresh_work"] }),
+    { status: 409 },
+  ));
+  const rendered = render(
+    <TestWorkOverviewPage initial={snapshot()} attachment={oldAttachment} />,
+  );
+  const confirm = async () => {
+    fireEvent.change(await screen.findByLabelText("Password"), { target: { value: "test-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+  };
+
+  try {
+    fireEvent.change(screen.getByRole("textbox", { name: "Guide this Work" }), {
+      target: { value: "Continue this Work" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Continue here" }));
+    await confirm();
+    expect(await screen.findByText(/Confirm again to take control/)).toBeVisible();
+
+    await confirm();
+    expect(await screen.findByText(/You can safely try again/)).toBeVisible();
+    expect(takeControl.mock.calls[1][0]).toMatchObject({
+      expectedBranchRevision: 2, expectedControlBasis: currentBasis,
+    });
+    expect(takeControl.mock.calls[1][0].requestId).not.toBe(takeControl.mock.calls[0][0].requestId);
+    expect(attach).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect to Work" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Reconnect to Work" })).toBeEnabled());
+    await confirm();
+    await waitFor(() => expect(takeControl).toHaveBeenCalledTimes(3));
+    expect(takeControl.mock.calls[2][0]).toEqual(takeControl.mock.calls[1][0]);
+  } finally {
+    rendered.unmount();
+    fetch.mockRestore();
+  }
 });
 
 test("forks from a newly committed turn without reconnecting", async () => {
