@@ -13,7 +13,7 @@ use astra_server_types::edge_connection_pool::{
 use astra_server_types::edge_ws_protocol::*;
 use astra_services::multi_agent::edge_dispatch::EDGE_RELAY_OWNER_LIMIT;
 use astra_services::multi_agent::edge_registry::{
-    WORK_ATTESTATION_CAPABILITY, WORK_ATTESTATION_TOOL,
+    EDGE_HEARTBEAT_ATTEMPT_TIMEOUT, WORK_ATTESTATION_CAPABILITY, WORK_ATTESTATION_TOOL,
 };
 use astra_services::multi_agent::{
     EdgeDispatchDelivery, EdgeDispatchDeliveryError, EdgeDispatchIdentity, EdgeDispatchRow,
@@ -41,7 +41,6 @@ use tokio_util::sync::CancellationToken;
 /// Maximum concurrent edge WebSocket connections.
 const MAX_EDGE_WS_CONNECTIONS: usize = EDGE_RELAY_OWNER_LIMIT;
 const EDGE_HEARTBEAT_STORAGE_FAILURE_BUDGET: usize = 3;
-const EDGE_HEARTBEAT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 const EDGE_RESULT_SLOTS_PER_SOCKET: usize = 8;
 const EDGE_RESULT_CONFIRMATION_BUDGET: Duration = Duration::from_secs(1);
 const RELAY_WRITE_IDLE_LIMIT: Duration = Duration::from_secs(30);
@@ -1507,22 +1506,20 @@ async fn handle_edge_connection(
     let read_loop = async {
         let heartbeat = async {
             let cadence = Duration::from_secs(EDGE_HEARTBEAT_INTERVAL_SECS);
-            let mut ticks =
-                tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
+            tokio::time::sleep(cadence).await;
+            // Batch the first renewal after reconnect, then spread the fleet's
+            // steady cadence without moving the first publication check.
+            let cadence_ms = EDGE_HEARTBEAT_INTERVAL_SECS * 1_000;
+            let phase = Duration::from_millis(fastrand::u64(cadence_ms / 2..=cadence_ms));
+            let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + phase, cadence);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut failures = 0;
             loop {
-                ticks.tick().await;
                 // Coalesce hints while the writer owns a frame.
                 pong_wake.notify_one();
                 let result = tokio::time::timeout(
                     EDGE_HEARTBEAT_ATTEMPT_TIMEOUT,
-                    edge_registry.heartbeat(
-                        &user_id,
-                        &edge_agent_id,
-                        &edge_id_for_registry,
-                        registration_lease.claim_id.as_deref(),
-                    ),
+                    edge_registry.heartbeat_connected(&registration_lease),
                 )
                 .await
                 .unwrap_or_else(|_| {
@@ -1551,6 +1548,7 @@ async fn handle_edge_connection(
                         }
                     }
                 }
+                ticks.tick().await;
             }
         };
         tokio::pin!(heartbeat);

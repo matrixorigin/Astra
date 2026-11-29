@@ -82,10 +82,6 @@ pub(crate) async fn execute_edge_bound(
         selected_executor_id = ?plan.selected_executor_id(),
         executor_transport = ?request.executor.transport,
         executor_status = ?request.executor.status,
-        connected_edges = edge_connection_pool
-            .as_ref()
-            .map(|p| p.get_all_user_edges(&request.user_id).len())
-            .unwrap_or(0),
         "edge_dispatch: begin edge-bound tool execution"
     );
 
@@ -227,19 +223,7 @@ async fn try_edge_websocket(
         .workspace_record
         .as_ref()
         .map(|w| w.workspace_id.as_str());
-    let edges = pool.get_user_edges(&request.user_id, requesting_workspace_id);
-    tracing::info!(
-        target: "astra_runtime::edge_dispatch_diag",
-        tool = %request.tool_name,
-        selected_executor_id = ?plan.selected_executor_id(),
-        edge_ids = ?edges.iter().map(|e| e.edge_agent_id.as_str()).collect::<Vec<_>>(),
-        "edge_dispatch: try_edge_websocket connected edges for user"
-    );
-
-    // When the user-scoped lookup returns nothing but a specific executor is
-    // requested, attempt a cross-user lookup by agent ID.  This handles the
-    // case where a sandbox edge agent connects using a service-account user ID
-    // that is different from the workspace user issuing the chat request.
+    let selected_executor = plan.selected_executor_id();
     let provider_scope = plan
         .approved_bash_write()
         .and_then(|scope| match &scope.authority {
@@ -249,181 +233,61 @@ async fn try_edge_websocket(
             } => Some((provider, connection_user_id)),
             _ => None,
         });
-    let (edge, edge_owner_user_id) = if let Some((provider, owner)) = provider_scope {
-        let Some(agent_id) = plan.selected_executor_id() else {
+    let pinned;
+    let cross_owner;
+    let unpinned;
+    let (candidates, edge_owner_user_id) = if let Some((provider, owner)) = provider_scope {
+        let Some(agent_id) = selected_executor else {
             return EdgeTransportAttempt::Unavailable;
         };
-        let Some(found) = pool.find_user_edge_by_agent_and_workspace(
+        let Some(edge) = pool.find_user_edge_by_agent_and_workspace(
             owner,
             agent_id,
             Some(&provider.provider_scope_id),
         ) else {
             return EdgeTransportAttempt::Unavailable;
         };
-        if found.provider_id.as_deref() != Some(provider.provider_id.as_str()) {
+        if edge.provider_id.as_deref() != Some(provider.provider_id.as_str()) {
             return EdgeTransportAttempt::AdmissionRejected(
                 "selected Runner provider changed after approval".into(),
             );
         }
-        match select_capable_connected_edge(
-            std::slice::from_ref(&found),
-            Some(agent_id),
-            request,
-            tool_registry,
+        pinned = edge;
+        (std::slice::from_ref(&pinned), owner.as_str())
+    } else if let Some(agent_id) = selected_executor {
+        if let Some(edge) = pool.find_user_edge_by_agent_and_workspace(
+            &request.user_id,
+            agent_id,
+            requesting_workspace_id,
         ) {
-            Ok(Some(_)) => (found, owner.clone()),
-            Ok(None) => return EdgeTransportAttempt::Unavailable,
-            Err(err) => {
-                return EdgeTransportAttempt::Delivered(capability_denied_result(
-                    request,
-                    &err.0,
-                    err.1.clone(),
-                ));
-            }
-        }
-    } else if edges.is_empty() {
-        if let Some(agent_id) = plan.selected_executor_id() {
-            if requesting_workspace_id.is_none() {
-                tracing::warn!(
-                    target: "astra_runtime::edge_dispatch_diag",
-                    tool = %request.tool_name,
-                    selected_executor_id = %agent_id,
-                    "edge_dispatch: refusing unscoped cross-user edge lookup"
-                );
-                return EdgeTransportAttempt::Unavailable;
-            }
-            match pool.find_edge_by_agent_id(agent_id, requesting_workspace_id) {
-                Some((owner_user_id, found_edge)) => {
-                    // Enforce capability surface checks even on cross-user lookups.
-                    match select_capable_connected_edge(
-                        std::slice::from_ref(&found_edge),
-                        Some(agent_id),
-                        request,
-                        tool_registry,
-                    ) {
-                        Ok(Some(_)) => {}
-                        Ok(None) => return EdgeTransportAttempt::Unavailable,
-                        Err(ref err) => {
-                            return EdgeTransportAttempt::Delivered(capability_denied_result(
-                                request,
-                                &err.0,
-                                err.1.clone(),
-                            ));
-                        }
-                    }
-                    tracing::info!(
-                        target: "astra_runtime::edge_dispatch_diag",
-                        tool = %request.tool_name,
-                        edge_agent_id = %found_edge.edge_agent_id,
-                        owner_user_id = %owner_user_id,
-                        requester_user_id = %request.user_id,
-                        "edge_dispatch: try_edge_websocket cross-user edge found"
-                    );
-                    (found_edge, owner_user_id)
-                }
-                None => {
-                    tracing::warn!(
-                        target: "astra_runtime::edge_dispatch_diag",
-                        tool = %request.tool_name,
-                        selected_executor_id = ?plan.selected_executor_id(),
-                        "edge_dispatch: try_edge_websocket no capable connected edge matched (Unavailable)"
-                    );
-                    return EdgeTransportAttempt::Unavailable;
-                }
-            }
+            pinned = edge;
+            (std::slice::from_ref(&pinned), request.user_id.as_str())
+        } else if requesting_workspace_id.is_some()
+            && let Some((owner, edge)) =
+                pool.find_edge_by_agent_id(agent_id, requesting_workspace_id)
+        {
+            pinned = edge;
+            cross_owner = owner;
+            (std::slice::from_ref(&pinned), cross_owner.as_str())
         } else {
-            tracing::warn!(
-                target: "astra_runtime::edge_dispatch_diag",
-                tool = %request.tool_name,
-                selected_executor_id = ?plan.selected_executor_id(),
-                "edge_dispatch: try_edge_websocket no capable connected edge matched (Unavailable)"
-            );
             return EdgeTransportAttempt::Unavailable;
         }
     } else {
-        match select_capable_connected_edge(
-            &edges,
-            plan.selected_executor_id(),
-            request,
-            tool_registry,
-        ) {
-            Ok(Some(edge)) => (edge.clone(), request.user_id.clone()),
-            Ok(None) => {
-                // The pinned executor was not found among this user's edges.
-                // Fall back to a cross-user lookup — this handles the sandbox
-                // case where the edge agent connects under a service-account
-                // user ID different from the workspace user issuing the request.
-                if let Some(agent_id) = plan.selected_executor_id() {
-                    if requesting_workspace_id.is_none() {
-                        tracing::warn!(
-                            target: "astra_runtime::edge_dispatch_diag",
-                            tool = %request.tool_name,
-                            selected_executor_id = %agent_id,
-                            "edge_dispatch: refusing unscoped cross-user edge fallback"
-                        );
-                        return EdgeTransportAttempt::Unavailable;
-                    }
-                    match pool.find_edge_by_agent_id(agent_id, requesting_workspace_id) {
-                        Some((owner_user_id, found_edge)) => {
-                            match select_capable_connected_edge(
-                                std::slice::from_ref(&found_edge),
-                                Some(agent_id),
-                                request,
-                                tool_registry,
-                            ) {
-                                Ok(Some(_)) => {}
-                                Ok(None) => {
-                                    tracing::warn!(
-                                        target: "astra_runtime::edge_dispatch_diag",
-                                        tool = %request.tool_name,
-                                        selected_executor_id = ?plan.selected_executor_id(),
-                                        "edge_dispatch: try_edge_websocket cross-user edge found but capability check failed (Unavailable)"
-                                    );
-                                    return EdgeTransportAttempt::Unavailable;
-                                }
-                                Err(ref err) => {
-                                    return EdgeTransportAttempt::Delivered(
-                                        capability_denied_result(request, &err.0, err.1.clone()),
-                                    );
-                                }
-                            }
-                            tracing::info!(
-                                target: "astra_runtime::edge_dispatch_diag",
-                                tool = %request.tool_name,
-                                edge_agent_id = %found_edge.edge_agent_id,
-                                owner_user_id = %owner_user_id,
-                                requester_user_id = %request.user_id,
-                                "edge_dispatch: try_edge_websocket cross-user edge found (user had other edges)"
-                            );
-                            (found_edge, owner_user_id)
-                        }
-                        None => {
-                            tracing::warn!(
-                                target: "astra_runtime::edge_dispatch_diag",
-                                tool = %request.tool_name,
-                                selected_executor_id = ?plan.selected_executor_id(),
-                                "edge_dispatch: try_edge_websocket no capable connected edge matched (Unavailable)"
-                            );
-                            return EdgeTransportAttempt::Unavailable;
-                        }
-                    }
-                } else {
-                    tracing::warn!(
-                        target: "astra_runtime::edge_dispatch_diag",
-                        tool = %request.tool_name,
-                        selected_executor_id = ?plan.selected_executor_id(),
-                        "edge_dispatch: try_edge_websocket no capable connected edge matched (Unavailable)"
-                    );
-                    return EdgeTransportAttempt::Unavailable;
-                }
-            }
-            Err(ref err) => {
-                return EdgeTransportAttempt::Delivered(capability_denied_result(
-                    request,
-                    &err.0,
-                    err.1.clone(),
-                ));
-            }
+        unpinned = pool.get_user_edges(&request.user_id, requesting_workspace_id);
+        (unpinned.as_slice(), request.user_id.as_str())
+    };
+    let edge = match select_capable_connected_edge(
+        candidates,
+        selected_executor,
+        request,
+        tool_registry,
+    ) {
+        Ok(Some(edge)) => edge,
+        Ok(None) => return EdgeTransportAttempt::Unavailable,
+        Err(denial) => {
+            return EdgeTransportAttempt::Delivered(capability_denied_result(
+                request, &denial.0, denial.1,
+            ));
         }
     };
     if let Some(authorization) = plan.runtime_edge_dispatch_authorization() {
@@ -452,7 +316,7 @@ async fn try_edge_websocket(
         );
     }
     let plan = match plan.bind_execution_ceiling(
-        &edge_owner_user_id,
+        edge_owner_user_id,
         &edge.edge_agent_id,
         edge.workspace_dir.as_deref(),
         edge.workspace_id.as_deref(),
@@ -463,7 +327,7 @@ async fn try_edge_websocket(
     };
     let plan = &plan;
     let dispatch_identity = astra_services::multi_agent::EdgeDispatchIdentity::new(
-        &edge_owner_user_id,
+        edge_owner_user_id,
         &request.session_id,
         &request.run_id,
         &request.turn_chain_id,
@@ -591,10 +455,10 @@ async fn try_edge_websocket(
         .execute_durably_admitted_invocation_with_result_recovery(
             astra_server_types::edge_connection_pool::DurablyAdmittedEdgeInvocation {
                 provider_stage_dispatch: request.provider_stage_dispatch.as_ref(),
-                expected_connection: plan.runtime_edge_dispatch_authorization().map(|_| &edge),
+                expected_connection: plan.runtime_edge_dispatch_authorization().map(|_| edge),
                 execution_ceiling: plan.execution_ceiling(),
                 approved_bash_write: plan.approved_bash_write(),
-                connection_user_id: &edge_owner_user_id,
+                connection_user_id: edge_owner_user_id,
                 identity: plan.identity(),
                 edge_agent_id: &edge.edge_agent_id,
                 tool: &request.tool_name,
@@ -753,11 +617,9 @@ async fn try_edge_dispatch(
                 // Without an authorization scope, a pinned executor may only be
                 // resolved within the requesting user. Never scan other users by
                 // an unowned, self-reported edge_agent_id.
-                registry.list_by_user(&request.user_id).await.map(|agents| {
-                    agents
-                        .into_iter()
-                        .find(|agent| agent.edge_agent_id == executor_id)
-                })
+                registry
+                    .find_by_user_and_agent(&request.user_id, executor_id)
+                    .await
             }
         };
         let agent_result = if let Some(token) = cancel_token.as_ref() {

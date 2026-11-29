@@ -1234,25 +1234,40 @@ impl EdgeDispatchWakeHub {
             return Ok(Vec::new());
         }
         let mut query = sqlx::QueryBuilder::<MySql>::new(
-            "SELECT user_id, edge_agent_id FROM edge_pending_dispatch
-             WHERE status = 'pending' AND user_id IN (",
+            "SELECT d.user_id, d.edge_agent_id FROM edge_pending_dispatch AS d
+             JOIN (VALUES ",
         );
-        let users: HashSet<_> = targets.iter().map(|(user, _)| user.as_str()).collect();
-        let edges: HashSet<_> = targets.iter().map(|(_, edge)| edge.as_str()).collect();
-        for (index, user_id) in users.into_iter().enumerate() {
-            if index > 0 {
-                query.push(", ");
-            }
-            query.push_bind(user_id);
+        let mut owners = HashSet::new();
+        let mut agents = HashSet::new();
+        let mut pairs = query.separated(", ");
+        for (user, edge) in targets {
+            owners.insert(user.as_str());
+            agents.insert(edge.as_str());
+            pairs
+                .push("ROW(")
+                .push_bind_unseparated(user)
+                .push_unseparated(", ")
+                .push_bind_unseparated(edge)
+                .push_unseparated(")");
         }
-        query.push(") AND edge_agent_id IN (");
-        for (index, edge_agent_id) in edges.into_iter().enumerate() {
-            if index > 0 {
-                query.push(", ");
+        pairs.push_unseparated(
+            ") AS targets ON d.user_id = targets.column_0 AND d.edge_agent_id = targets.column_1
+             WHERE d.status = 'pending'",
+        );
+        // Keep the status/owner/agent index filters available to MatrixOne.
+        // The exact join still rejects the cross-pairs those filters can match.
+        for (predicate, targets) in [
+            (" AND d.user_id IN (", owners),
+            (" AND d.edge_agent_id IN (", agents),
+        ] {
+            query.push(predicate);
+            let mut filter = query.separated(", ");
+            for target in targets {
+                filter.push_bind(target);
             }
-            query.push_bind(edge_agent_id);
+            filter.push_unseparated(")");
         }
-        query.push(") GROUP BY user_id, edge_agent_id");
+        query.push(" GROUP BY d.user_id, d.edge_agent_id");
         let connection = pool.acquire().await.map_err(WakeQueryError::Acquire)?;
         if !self.has_live_targets(targets).await {
             return Ok(Vec::new());
