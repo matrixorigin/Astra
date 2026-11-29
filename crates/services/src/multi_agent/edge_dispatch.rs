@@ -1237,8 +1237,12 @@ impl EdgeDispatchWakeHub {
             "SELECT d.user_id, d.edge_agent_id FROM edge_pending_dispatch AS d
              JOIN (VALUES ",
         );
+        let mut owners = HashSet::new();
+        let mut agents = HashSet::new();
         let mut pairs = query.separated(", ");
         for (user, edge) in targets {
+            owners.insert(user.as_str());
+            agents.insert(edge.as_str());
             pairs
                 .push("ROW(")
                 .push_bind_unseparated(user)
@@ -1248,8 +1252,22 @@ impl EdgeDispatchWakeHub {
         }
         pairs.push_unseparated(
             ") AS targets ON d.user_id = targets.column_0 AND d.edge_agent_id = targets.column_1
-             WHERE d.status = 'pending' GROUP BY d.user_id, d.edge_agent_id",
+             WHERE d.status = 'pending'",
         );
+        // Keep the status/owner/agent index filters available to MatrixOne.
+        // The exact join still rejects the cross-pairs those filters can match.
+        for (predicate, targets) in [
+            (" AND d.user_id IN (", owners),
+            (" AND d.edge_agent_id IN (", agents),
+        ] {
+            query.push(predicate);
+            let mut filter = query.separated(", ");
+            for target in targets {
+                filter.push_bind(target);
+            }
+            filter.push_unseparated(")");
+        }
+        query.push(" GROUP BY d.user_id, d.edge_agent_id");
         let connection = pool.acquire().await.map_err(WakeQueryError::Acquire)?;
         if !self.has_live_targets(targets).await {
             return Ok(Vec::new());

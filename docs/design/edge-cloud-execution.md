@@ -190,12 +190,12 @@ they did not run; an uncertain outcome is not retried as a known failure.
 Server and Edge use the same round-trip-safe floating-point parser. Deploy them
 together; requests produced with an older parser are not rewritten on replay.
 There is no per-socket periodic dispatch query during normal observation.
-The observer batches up to 1,024 connected targets and joins pending dispatches
-to exact owner and Edge pairs. Idle sweeps wait 500 ms, so a remote admission
-after an idle sweep can take that long to be observed. The index permits a
-status-prefix scan without reading completed history; the chosen plan depends
-on MatrixOne. A Server may scan the global pending prefix when it observes an
-active backlog. Only matched targets reach grouping and delivery.
+The observer batches up to 1,024 connected targets. It applies status, owner,
+and Edge filters for index pruning, then joins exact owner and Edge pairs.
+Idle sweeps wait 500 ms, so a remote admission after an idle sweep can take
+that long to be observed. The chosen plan depends on MatrixOne. A batch with
+many owners may still scan the global pending prefix. Only matched targets
+reach grouping and delivery.
 A stalled observation query wakes connections for bounded-concurrency
 individual probes; failed batches also trigger their own recovery probes.
 Result acknowledgements and retirement notices use the bounded writer queue.
@@ -300,14 +300,17 @@ Sockets renew first after 30 seconds. The second renewal is spread over the
 following 15 to 30 seconds, then each socket renews every 30 seconds. Heartbeat
 waits run beside frame reads and have a ten-second limit. The Server groups 5
 to 64 published generations per update with a 500 ms collection window and at
-most two batches in flight. Smaller groups use the per-generation path.
-The bulk SQL matches the registry primary key, active state, and exact
-connection. The shared checkout uses a one-second
-database lock wait during the bulk write, then restores its original setting
-before reuse. An incomplete receipt, a lock conflict, or overlapping
-generations use the existing generation-scoped renewal. Three consecutive
-storage failures retire the socket. Closed sockets release their queued
-waits. A cancelled SQL checkout is closed before reuse.
+most two batches in flight. A full affected count confirms the batch. A partial
+write checks which exact published generations have a fresh heartbeat. Smaller
+batches and generations without confirmation use the per-generation path.
+Bulk and individual renewals share a pool-sized budget of at most four
+concurrent writes. Pools of at least three reserve a checkout for other
+traffic and permit two renewal writes to make progress around one blocked row.
+The bulk checkout uses a one-second database lock wait and restores its
+original setting before reuse. A batch checkout failure returns a storage
+error to each waiting socket. Three consecutive storage failures retire the
+socket. Closed sockets release their queued waits. A cancelled SQL checkout is
+closed before reuse.
 The CLI native delivery mode renews through that WebSocket. Generic interactive
 HTTP registration and its heartbeat are started only for the HTTP delivery mode.
 Registry cleanup has a single generation-fenced owner and runs independently

@@ -13,7 +13,7 @@ use astra_server_types::edge_connection_pool::{
 use astra_server_types::edge_ws_protocol::*;
 use astra_services::multi_agent::edge_dispatch::EDGE_RELAY_OWNER_LIMIT;
 use astra_services::multi_agent::edge_registry::{
-    WORK_ATTESTATION_CAPABILITY, WORK_ATTESTATION_TOOL,
+    EDGE_HEARTBEAT_ATTEMPT_TIMEOUT, WORK_ATTESTATION_CAPABILITY, WORK_ATTESTATION_TOOL,
 };
 use astra_services::multi_agent::{
     EdgeDispatchDelivery, EdgeDispatchDeliveryError, EdgeDispatchIdentity, EdgeDispatchRow,
@@ -41,7 +41,6 @@ use tokio_util::sync::CancellationToken;
 /// Maximum concurrent edge WebSocket connections.
 const MAX_EDGE_WS_CONNECTIONS: usize = EDGE_RELAY_OWNER_LIMIT;
 const EDGE_HEARTBEAT_STORAGE_FAILURE_BUDGET: usize = 3;
-const EDGE_HEARTBEAT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 const EDGE_RESULT_SLOTS_PER_SOCKET: usize = 8;
 const EDGE_RESULT_CONFIRMATION_BUDGET: Duration = Duration::from_secs(1);
 const RELAY_WRITE_IDLE_LIMIT: Duration = Duration::from_secs(30);

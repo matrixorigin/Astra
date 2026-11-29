@@ -163,6 +163,12 @@ async fn batched_edge_heartbeat_preserves_generation_and_status_boundaries() {
             .iter()
             .all(|row| row.edge_agent_id != *retired_agent)
     );
+    assert!(
+        connected
+            .iter()
+            .all(|row| row.last_heartbeat_at == connected[0].last_heartbeat_at),
+        "healthy generations must keep the shared batch timestamp after a partial receipt"
+    );
 
     let mut lock = pool.begin().await.unwrap();
     sqlx::query(
@@ -185,7 +191,29 @@ async fn batched_edge_heartbeat_preserves_generation_and_status_boundaries() {
         result.unwrap();
     }
 
-    cleanup_edge(pool, &owner, retired_agent).await;
+    leases.push(new);
+    let small_pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let busy = small_pool.acquire().await.unwrap();
+    let saturated_registry =
+        DatabaseEdgeRegistryService::new(small_pool.clone()).with_batched_heartbeats();
+    let results = tokio::time::timeout(
+        astra_services::multi_agent::edge_registry::EDGE_HEARTBEAT_ATTEMPT_TIMEOUT,
+        renew(&saturated_registry, &leases),
+    )
+    .await
+    .expect("pool exhaustion must complete the batch without a second checkout attempt");
+    for result in results {
+        assert!(
+            matches!(result, Err(HeartbeatError::StorageFailure(message))
+            if message.contains("checkout timed out"))
+        );
+    }
+    drop(busy);
+    small_pool.close().await;
     for lease in &leases {
         cleanup_edge(pool, &owner, &lease.current.edge_agent_id).await;
     }

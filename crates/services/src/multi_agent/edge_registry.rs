@@ -3,6 +3,7 @@
 //! Split from the monolithic `multi_agent.rs`.
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,7 @@ mod heartbeats;
 const CURRENT_READ_MAX_ATTEMPTS: u32 = 6;
 const CURRENT_READ_BASE_BACKOFF_MS: u64 = 25;
 const CONNECTED_STATUS_MAX_AGE_SECS: u16 = 90;
+pub const EDGE_HEARTBEAT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const WORK_ATTESTATION_TOOL: &str = "bash";
 /// Server-validated support for Work attestation through the WebSocket relay.
 pub const WORK_ATTESTATION_CAPABILITY: &str = "work_workspace_attestation_v1";
@@ -1813,11 +1815,14 @@ impl EdgeRegistryService for DatabaseEdgeRegistryService {
         lease: &EdgeRegistrationLease,
     ) -> Result<(), HeartbeatError> {
         let edge = &lease.current;
-        if let Some(batcher) = &self.heartbeat_batcher
-            && batcher.renew(edge).await
-        {
-            return Ok(());
-        }
+        let _permit = if let Some(batcher) = &self.heartbeat_batcher {
+            if batcher.renew(edge).await? {
+                return Ok(());
+            }
+            Some(batcher.recovery_permit().await)
+        } else {
+            None
+        };
         self.heartbeat(
             &edge.user_id,
             &edge.edge_agent_id,

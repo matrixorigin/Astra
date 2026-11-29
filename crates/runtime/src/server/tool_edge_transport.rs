@@ -82,10 +82,6 @@ pub(crate) async fn execute_edge_bound(
         selected_executor_id = ?plan.selected_executor_id(),
         executor_transport = ?request.executor.transport,
         executor_status = ?request.executor.status,
-        connected_edges = edge_connection_pool
-            .as_ref()
-            .map(|p| p.get_all_user_edges(&request.user_id).len())
-            .unwrap_or(0),
         "edge_dispatch: begin edge-bound tool execution"
     );
 
