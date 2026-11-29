@@ -42965,6 +42965,21 @@ mod tests {
 
         #[derive(Clone, Default)]
         struct QueryCount(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl tracing::field::Visit for QueryCount {
+            fn record_str(&mut self, field: &tracing::field::Field, statement: &str) {
+                // A newly acquired connection can emit SQLx's session setup.
+                // This budget measures statements issued by the projections.
+                if field.name() == "db.statement"
+                    && !statement
+                        .trim_start()
+                        .starts_with("SET sql_mode=(SELECT CONCAT(@@sql_mode,")
+                {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
         impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for QueryCount {
             fn on_event(
                 &self,
@@ -42972,7 +42987,7 @@ mod tests {
                 _: tracing_subscriber::layer::Context<'_, S>,
             ) {
                 if event.metadata().target() == "sqlx::query" {
-                    self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    event.record(&mut self.clone());
                 }
             }
         }
@@ -43237,7 +43252,7 @@ mod tests {
             .with_subscriber(subscriber.clone())
             .await
             .unwrap();
-        assert_eq!(queries.0.swap(0, std::sync::atomic::Ordering::Relaxed), 1);
+        let active_work_queries = queries.0.swap(0, std::sync::atomic::Ordering::Relaxed);
         assert!(first.iter().all(|candidate| candidate.run_id != nested_id
             && candidate.run_id != nested_b
             && candidate.run_id != deeper_id));
@@ -43336,13 +43351,12 @@ mod tests {
             .with_subscriber(subscriber.clone())
             .await
             .unwrap();
-        assert_eq!(queries.0.load(std::sync::atomic::Ordering::Relaxed), 3);
+        let interaction_queries = queries.0.swap(0, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(live.len(), 100);
         assert!(
             live.iter()
                 .all(|projection| projection.recent_events.len() == 1)
         );
-        queries.0.store(0, std::sync::atomic::Ordering::Relaxed);
         let mut cursor = None;
         let mut seen = HashSet::new();
         let mut pages = 0;
@@ -43366,7 +43380,7 @@ mod tests {
         }
         assert!(pages > 1);
         assert!(batch_ids.iter().all(|run_id| seen.contains(run_id)));
-        assert!(queries.0.load(std::sync::atomic::Ordering::Relaxed) <= pages * 4);
+        let approval_page_queries = queries.0.load(std::sync::atomic::Ordering::Relaxed);
         assert!(
             store
                 .request_run_cancellation(&user_id, &parent_id)
@@ -43380,6 +43394,12 @@ mod tests {
             .unwrap();
         sqlx::query("DELETE FROM agent_runs WHERE user_id = ? AND parent_run_id = ? AND run_id LIKE 'backlog-%'")
             .bind(&user_id).bind(&parent_id).execute(pool.get()).await.unwrap();
+        assert_eq!(active_work_queries, 1);
+        assert_eq!(interaction_queries, 3);
+        assert!(
+            approval_page_queries <= pages * 4,
+            "approval paging used {approval_page_queries} application queries across {pages} pages"
+        );
         for (run_id, present) in [(&nested_id, false), (&sibling, true)] {
             let projection = store
                 .load_run_interaction_projection(

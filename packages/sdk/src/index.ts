@@ -456,6 +456,7 @@ export {
   workBranchExecutionSwitchRetryPath,
 } from "./paths";
 export {
+  ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
   SSEClient,
   isOwnedRunFinishedEvent, isRunTerminalStatus, requiresRunCompletionProjection, isRunFinalizationHint,
   parseSseDataEvents,

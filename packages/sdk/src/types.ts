@@ -1283,7 +1283,7 @@ export type SSEClientOptions = {
   decodeHttpError?: (response: Response) => Promise<StreamEvent>;
   maxRetries?: number;
   retryDelayMs?: number;
-  /** Abort the stream when no SSE event arrives within this window. Defaults to disabled. */
+  /** Bound idle waits for headers, a failed HTTP body, or SSE events. Defaults to disabled. */
   heartbeatTimeoutMs?: number;
   /** Require the SSE [DONE] observation marker before accepting EOF. */
   requireTerminalEvent?: boolean;

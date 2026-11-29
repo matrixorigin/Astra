@@ -189,8 +189,9 @@ import {
   workBranchExecutionSwitchRetryPath,
   workSessionBindingPath,
 } from "./paths";
-import { SSEClient, readSseReplay } from "./sse-client";
+import { ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, SSEClient, readSseReplay } from "./sse-client";
 import {
+  decodeAstraError,
   headersInitToRecord,
   readAstraError,
 } from "./http";
@@ -715,6 +716,8 @@ export class AstraClient {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ refresh_token: revision.refreshToken }),
+        // A shared refresh has its own budget. Caller cancellation only removes that waiter.
+        signal: AbortSignal.timeout(30_000),
         cache: "no-store",
         redirect: "error", // Never forward refresh credentials to a redirect target.
       });
@@ -1756,7 +1759,7 @@ export class AstraClient {
       onStateChange: callbacks.onStateChange,
       onRawLine: callbacks.onRawLine,
       decodeHttpError: async (response) => {
-        const error = await readAstraError(response);
+        const error = decodeAstraError(response, await response.text());
         return {
           type: "error",
           ...(error.code ? { code: error.code, error_code: error.code } : {}),
@@ -1770,6 +1773,7 @@ export class AstraClient {
         };
       },
       maxRetries: 0,
+      heartbeatTimeoutMs: ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
       signal: callbacks.signal,
     });
     client.connect().catch(() => {});
@@ -2499,6 +2503,7 @@ export class AstraClient {
       onStateChange: callbacks.onStateChange,
       onRawLine: callbacks.onRawLine,
       maxRetries: 0,
+      heartbeatTimeoutMs: ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
       requireTerminalEvent: true,
       signal: callbacks.signal,
     });
