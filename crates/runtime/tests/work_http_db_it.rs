@@ -22,12 +22,9 @@ use astra_services::{
     },
     work::{
         DatabaseWorkBranchControlService, DatabaseWorkBranchCreationService,
-        DatabaseWorkRepository, ForkCursorRef, GraphRevision, InternalSessionId,
-        NewWorkCriteriaProposal, OriginalIntentRef, WorkBranchCreationRequest, WorkBranchId,
-        WorkBranchRevision, WorkBranchSubjectChange, WorkChangeRef, WorkContentHash, WorkGenesis,
-        WorkGenesisParts, WorkGoal, WorkId, WorkItemAttemptId, WorkItemId, WorkItemRevision,
-        WorkItemRevisionRef, WorkOwnerId, WorkProposalId, WorkProposalSourceKind, WorkRepository,
-        WorkRepositoryError, WorkRevision, WorkSubjectRef,
+        DatabaseWorkRepository, ForkCursorRef, GraphRevision, InternalSessionId, OriginalIntentRef,
+        WorkBranchCreationRequest, WorkBranchId, WorkBranchRevision, WorkContentHash, WorkGenesis,
+        WorkGenesisParts, WorkGoal, WorkId, WorkOwnerId, WorkRepository, WorkRepositoryError,
     },
 };
 use astra_turn_types::{
