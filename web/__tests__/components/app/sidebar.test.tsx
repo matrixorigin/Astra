@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { Sidebar } from "@/components/app/sidebar";
 import { getSidebarData } from "@/lib/api/sidebar";
@@ -128,4 +128,16 @@ test("idle sidebars do not poll and visible invalidations share one refresh", as
     visibility.mockRestore();
     vi.useRealTimers();
   }
+});
+
+test("offers a manual retry after the first sidebar read fails", async () => {
+  const read = vi.mocked(getSidebarData);
+  read.mockClear();
+  read.mockRejectedValueOnce(new Error("temporarily unavailable"));
+  render(<Sidebar onSearch={vi.fn()} />);
+
+  expect(await screen.findByRole("status")).toHaveTextContent("Recent chats unavailable");
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("No recent chats")).toBeVisible();
+  expect(read).toHaveBeenCalledTimes(2);
 });

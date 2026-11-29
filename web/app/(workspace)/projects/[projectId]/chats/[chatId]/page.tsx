@@ -1,19 +1,20 @@
 import { notFound } from "next/navigation";
 import { ChatView } from "@/components/app/chat-view";
-import { getCurrentUser } from "@/lib/auth/actions";
-import { getChat } from "@/lib/api/web-store";
+import { currentUserContext } from "@/lib/auth/current-user";
+import { getChat, getChatHydrated } from "@/lib/api/web-store";
 
 export default async function ProjectChatPage({
   params,
 }: {
   params: Promise<{ projectId: string; chatId: string }>;
 }) {
-  const user = await getCurrentUser();
-  if (!user) {
+  const auth = await currentUserContext();
+  if (!auth) {
     notFound();
   }
   const { projectId, chatId } = await params;
-  const detail = getChat(user.user_id, chatId);
+  const detail = getChat(auth.user.user_id, chatId) ??
+    await getChatHydrated(auth.user.user_id, chatId, auth.client);
   if (!detail || detail.chat.projectId !== projectId) {
     notFound();
   }

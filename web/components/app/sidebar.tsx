@@ -36,14 +36,6 @@ const nav: NavItem[] = [
   { href: '/projects', label: 'Projects', mark: 'project' },
 ];
 
-const emptySidebar: SidebarData = {
-  recentProjectGroups: [],
-  recentOtherChats: [],
-  untitled: [],
-  archivedChats: [],
-  user: { id: 'offline', name: 'Astra user', plan: 'free' },
-};
-
 function activeFor(pathname: string, href: string) {
   return pathname === href || pathname.startsWith(`${href}/`);
 }
@@ -51,15 +43,16 @@ function activeFor(pathname: string, href: string) {
 export function Sidebar({ onSearch }: { onSearch: () => void }) {
   const pathname = usePathname();
   const { collapsed, toggle } = useSidebar();
-  const [data, setData] = useState<SidebarData | null>(null);
+  const [sidebar, setSidebar] = useState<SidebarData | "unavailable" | null>(null);
+  const data = sidebar === "unavailable" ? null : sidebar;
   const lifecycle = useChatLifecycleActions();
 
   const readSidebar = useCallback(async () => {
     try {
-      setData(await getSidebarData({ signal: AbortSignal.timeout(15_000) }));
+      setSidebar(await getSidebarData({ signal: AbortSignal.timeout(15_000) }));
       return true;
     } catch {
-      setData((current) => current ?? emptySidebar);
+      setSidebar((current) => current ?? "unavailable");
       return false;
     }
   }, []);
@@ -169,6 +162,13 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
                 ) : (
                   <p className="px-3 py-2 text-sm text-text-muted">No recent chats</p>
                 )
+              ) : sidebar === "unavailable" ? (
+                <div className="px-3 py-2 text-sm text-text-muted">
+                  <p role="status">Recent chats unavailable</p>
+                  <button type="button" className="mt-1 text-accent" onClick={reloadSidebar}>
+                    Retry
+                  </button>
+                </div>
               ) : (
                 Array.from({ length: 5 }).map((_, index) => <div key={index} className="astra-sidebar-skeleton h-8 rounded-control" />)
               )}

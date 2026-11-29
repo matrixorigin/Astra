@@ -1,14 +1,18 @@
 // @vitest-environment node
 vi.mock("@/lib/api/auth-guard", () => ({ requireRuntimeUser: vi.fn() }));
+vi.mock("@/lib/auth/current-user", () => ({ currentUserContext: vi.fn() }));
+vi.mock("@/components/app/chat-view", () => ({ ChatView: () => null }));
 vi.mock("@/lib/runtime-client/server", () => ({
   WebRuntimeClient: class { constructor(public config: unknown) {} },
   getRuntimeClient: vi.fn(), requireRuntimeClient: vi.fn(),
 }));
 
 import { requireRuntimeUser } from "@/lib/api/auth-guard";
+import { currentUserContext } from "@/lib/auth/current-user";
 import { WebRuntimeClient, getRuntimeClient, requireRuntimeClient } from "@/lib/runtime-client/server";
 import { createProject, ensureChatBackendSession, updateChatModel, updateChatWorkspaceSelection, archiveChat, moveChat, deleteChat, getChat, getChatHydrated, getStore, listChats, queueDeferredRunInput, stopActiveRun, updateStreamingAssistantMessage } from "@/lib/api/web-store";
 import { GET as GETDetail, PATCH as PATCHDetail } from "@/app/api/chats/[chatId]/route";
+import ProjectChatPage from "@/app/(workspace)/projects/[projectId]/chats/[chatId]/page";
 import { DELETE as DELETEArchived } from "@/app/api/chats/route";
 import { POST as POSTMessage } from "@/app/api/chats/[chatId]/messages/route";
 import { GET, POST as POSTStream } from "@/app/api/chats/[chatId]/stream/route";
@@ -70,6 +74,29 @@ it("archives a sidebar chat on a cold Web process with one exact identity lookup
   );
   expect(runtime.sdk.listRuns).not.toHaveBeenCalled();
   expect(update).toHaveBeenCalledExactlyOnceWith("session", { status: "archived" });
+});
+
+it("opens a project chat on a cold Web process and checks its project", async () => {
+  const runtime = setup();
+  const aliased = {
+    ...session,
+    metadata: { source: "web_v1", web_chat_id: "web-chat", project_id: "project-1" },
+  };
+  runtime.sdk.listRuntimeSessions.mockResolvedValue({ sessions: [aliased] });
+  runtime.sdk.getSessionConversation.mockResolvedValue({ ...conversation(), session: aliased });
+  vi.mocked(currentUserContext).mockResolvedValue({
+    user: { user_id: "owner" }, client: runtime,
+  } as never);
+
+  const open = (projectId: string) =>
+    ProjectChatPage({ params: Promise.resolve({ projectId, chatId: "web-chat" }) });
+  await expect(open("project-1")).resolves.toMatchObject({
+    props: { initial: { chat: { id: "web-chat", projectId: "project-1" } } },
+  });
+  await expect(open("project-other")).rejects.toThrow("NEXT_HTTP_ERROR_FALLBACK;404");
+  expect(runtime.sdk.listRuntimeSessions).toHaveBeenCalledTimes(1);
+  expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(1);
+  expect(runtime.sdk.listRuns).not.toHaveBeenCalled();
 });
 
 it.each([true, false, null])('retains cancelled Context evidence across a cold read and successor (%s)', async observation => {

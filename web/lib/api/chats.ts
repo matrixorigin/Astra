@@ -13,7 +13,6 @@ import {
   mergeChatArtifacts,
 } from "@/lib/api/stream-artifacts";
 import { projectRunWaitingState } from "@/lib/run-status-messages";
-import { emitChatLifecycleChange } from "@/lib/chat-lifecycle-events";
 import {
   blockedWaitingFor,
   eventMessage,
@@ -56,13 +55,11 @@ export function listChats(params: {
   return requestJson<ChatListResponse>(`/api/chats${toQuery(params)}`);
 }
 
-export async function createChat(payload: CreateChatRequest) {
-  const result = await requestJson<CreateChatResponse>("/api/chats", {
+export function createChat(payload: CreateChatRequest) {
+  return requestJson<CreateChatResponse>("/api/chats", {
     method: "POST",
     body: JSON.stringify(payload),
   });
-  emitChatLifecycleChange({ action: "create", chatId: result.chatId });
-  return result;
 }
 
 export function getChat(chatId: string) {

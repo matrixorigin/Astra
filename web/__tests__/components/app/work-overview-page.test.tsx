@@ -9,7 +9,7 @@ import type {
   WorkTranscriptPageV1,
 } from "@astra/sdk";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import type { ComponentProps } from "react";
+import { startTransition, Suspense, use, useEffect, useState, type ComponentProps } from "react";
 import type { WorkOverviewSnapshot } from "@/lib/work-overview";
 
 const refresh = vi.fn();
@@ -649,15 +649,25 @@ test("coalesces slow route refreshes and retries an unapplied event head", async
   vi.useFakeTimers();
   vi.spyOn(Math, "random").mockReturnValue(0.5);
   try {
-    let finishRefresh!: () => void;
-    refresh.mockImplementationOnce(() =>
-      new Promise<void>((resolve) => { finishRefresh = resolve; }),
-    );
+    const initial = snapshot();
+    const route = Promise.withResolvers<WorkOverviewSnapshot>();
+    function RoutedWork() {
+      const [projection, setProjection] = useState(initial as WorkOverviewSnapshot | Promise<WorkOverviewSnapshot>);
+      useEffect(() => {
+        // Match Next's void router.refresh that starts a transition and
+        // publishes the pending route promise through React state.
+        refresh.mockImplementationOnce(() =>
+          startTransition(() => setProjection(route.promise)),
+        );
+      }, []);
+      const committed = projection instanceof Promise ? use(projection) : projection;
+      return <TestWorkOverviewPage initial={committed} initialActivity={idleActivity} />;
+    }
     refreshActivity.mockResolvedValue({
       ok: true,
       activity: { ...idleActivity, event_head: 4 },
     });
-    render(<TestWorkOverviewPage initial={snapshot()} initialActivity={idleActivity} />);
+    render(<Suspense fallback={null}><RoutedWork /></Suspense>);
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30_000);
@@ -670,7 +680,7 @@ test("coalesces slow route refreshes and retries an unapplied event head", async
     expect(refreshActivity).toHaveBeenCalledTimes(2);
     expect(refresh).toHaveBeenCalledTimes(1);
 
-    await act(async () => { finishRefresh(); });
+    await act(async () => { route.resolve(initial); });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10_000);
     });

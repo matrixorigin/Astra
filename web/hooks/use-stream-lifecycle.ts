@@ -1,6 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
+import { emitChatLifecycleChange } from "@/lib/chat-lifecycle-events";
 import { appendExplainFact, markExplainGap, beginExplainRepair, finishExplainRepair } from "@/lib/explain-analyze-observation";
 import {
   useCallback,
@@ -995,8 +996,9 @@ export function useStreamLifecycle(
               },
             }));
           },
-          onSessionBound: ({ sessionId }) => {
+          onSessionBound: ({ chatId, sessionId }) => {
             if (!canReceive()) return;
+            const firstBinding = streamSessionId === null && chatId === detail.chat.id;
             streamSessionId = sessionId;
             if (streamRunLease !== null && attachedRunLeaseRef.current === streamRunLease && attachedRunRef.current) {
               attachedRunRef.current = { ...attachedRunRef.current, sessionId };
@@ -1017,6 +1019,7 @@ export function useStreamLifecycle(
                 messageCount: current.messages.length,
               },
             }));
+            if (firstBinding) emitChatLifecycleChange({ action: "create", chatId });
           },
           onRunUpdated: (run) => {
             if (!canReceive()) return;
