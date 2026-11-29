@@ -1050,27 +1050,33 @@ async fn post_agent_binding_mcp_rpc_with_risk(
         {
             return Err(mcp_response_too_large());
         }
-        if status.is_success()
-            && response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.split(';').next())
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
-        {
-            return read_agent_binding_mcp_sse(&mut response, request_id).await;
-        }
-
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(mcp_body_read_error)? {
-            if chunk.len() > AGENT_BINDING_MCP_MAX_RESPONSE_BYTES.saturating_sub(bytes.len()) {
-                return Err(mcp_response_too_large());
+        let is_sse = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
+        let (result, body) = if is_sse {
+            (
+                read_agent_binding_mcp_sse(&mut response, request_id).await,
+                None,
+            )
+        } else {
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(mcp_body_read_error)? {
+                if chunk.len() > AGENT_BINDING_MCP_MAX_RESPONSE_BYTES.saturating_sub(bytes.len()) {
+                    return Err(mcp_response_too_large());
+                }
+                bytes.extend_from_slice(&chunk);
             }
-            bytes.extend_from_slice(&chunk);
-        }
-        let body = String::from_utf8(bytes)
-            .map_err(|_| agent_binding_mcp_rpc_error("Agent Binding MCP response is not UTF-8"))?;
-        let result = decode_agent_binding_mcp_rpc_response(&body, request_id);
+            let body = String::from_utf8(bytes).map_err(|_| {
+                agent_binding_mcp_rpc_error("Agent Binding MCP response is not UTF-8")
+            })?;
+            (
+                decode_agent_binding_mcp_rpc_response(&body, request_id),
+                Some(body),
+            )
+        };
         if status.is_success()
             || result
                 .as_ref()
@@ -1078,9 +1084,13 @@ async fn post_agent_binding_mcp_rpc_with_risk(
         {
             return result;
         }
-        Err(agent_binding_mcp_rpc_error(format!(
-            "Agent Binding MCP RPC to '{endpoint_url}' returned HTTP {status}: {body}"
-        )))
+        let mut message =
+            format!("Agent Binding MCP RPC to '{endpoint_url}' returned HTTP {status}");
+        if let Some(detail) = body.or_else(|| result.err().map(|error| error.detail)) {
+            message.push_str(": ");
+            message.push_str(&detail);
+        }
+        Err(agent_binding_mcp_rpc_error(message))
     })
     .await
     .unwrap_or_else(|_| {
@@ -2513,34 +2523,55 @@ mod tests {
         let app = Router::new().route(
             "/mcp",
             post(|Json(request): Json<Value>| async move {
+                let status = if request["id"] == "accepted" {
+                    StatusCode::OK
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                let terminal = if request["id"] == "declined" {
+                    r#""error":{"code":-32001,"message":"fixture declined"}"#
+                } else {
+                    r#""result":"已完成""#
+                };
                 let reply = format!(
                     ": keepalive\r\n\r\ndata: {{\"jsonrpc\":\"2.0\",\"id\":\"other\",\"result\":false}}\r\n\r\n\
-                     data: {{\"jsonrpc\":\"2.0\",\"id\":{},\r\ndata: \"result\":\"已完成\"}}\r\n\r\n\
+                     data: {{\"jsonrpc\":\"2.0\",\"id\":{},\r\ndata: {terminal}}}\r\n\r\n\
                      data: malformed trailing event\r\n\r\n",
                     request["id"],
                 );
-                let split = reply.find('完').unwrap() + 1;
+                let split = reply.find('完').map_or(reply.len() / 2, |index| index + 1);
                 let chunks = [&reply.as_bytes()[..split], &reply.as_bytes()[split..]].map(|chunk| {
                     Ok::<_, std::convert::Infallible>(axum::body::Bytes::copy_from_slice(chunk))
                 });
                 let stream = futures_util::stream::iter(chunks).chain(futures_util::stream::pending());
-                ([("content-type", "text/event-stream; charset=utf-8")], Body::from_stream(stream))
+                (status, [("content-type", "text/event-stream; charset=utf-8")], Body::from_stream(stream))
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let result = post_agent_binding_mcp_rpc_with_risk(
-            &endpoint,
-            "Bearer fixture",
-            json!({"jsonrpc":"2.0","id":"call","method":"tools/call"}),
-            Duration::from_secs(2),
-            AgentBindingMcpRpcRisk::ToolInvocation,
-        )
-        .await;
+        let call = |id| {
+            post_agent_binding_mcp_rpc_with_risk(
+                &endpoint,
+                "Bearer fixture",
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call"}),
+                Duration::from_secs(2),
+                AgentBindingMcpRpcRisk::ToolInvocation,
+            )
+        };
+        assert_eq!(call("accepted").await.unwrap(), "已完成");
+        let declined = call("declined").await.unwrap_err();
+        assert!(declined.provider_acknowledged());
+        assert!(!declined.is_timeout());
+        assert!(!declined.side_effects_maybe());
+        assert!(declined.detail.contains("fixture declined"));
+        let bad_status = call("unexpected_success").await.unwrap_err();
+        assert!(!bad_status.provider_acknowledged());
+        assert!(!bad_status.is_timeout());
+        assert!(bad_status.side_effects_maybe());
+        assert!(bad_status.detail.contains("HTTP 502"));
         server.abort();
-        assert_eq!(result.unwrap(), "已完成");
     }
 
     #[tokio::test]

@@ -6872,14 +6872,14 @@ async fn call_prepared_llm_attempts(
                 attach_provider_request_details(error, status, request_id)
             };
             let error = attach_llm_result_details(error, &partial);
-            if rejected {
+            let settlement = if rejected {
                 finish_observed_provider_error_with_partial(
                     attempt_observer,
                     observed_attempt,
                     &error,
                     &partial,
                 )
-                .await?;
+                .await
             } else {
                 finish_observed_provider_delivery_unknown_with_partial(
                     attempt_observer,
@@ -6887,8 +6887,11 @@ async fn call_prepared_llm_attempts(
                     &error,
                     &partial,
                 )
-                .await?;
-            }
+                .await
+            };
+            settlement.map_err(|settlement_error| {
+                attach_provider_request_details(settlement_error, status, request_id)
+            })?;
             return Err(error);
         }
 
@@ -11178,66 +11181,50 @@ mod tests {
         );
         let base = spawn_local_http_server(app).await;
         let messages = vec![json!({"role":"user","content":"x"})];
-        let observer = RecordingAttemptObserver::default();
-
-        let error = call_llm_and_collect_with_total_budget(
-            LlmCall {
-                purpose: astra_turn_types::InferencePurpose::SubAgent,
-                messages: &messages,
-                tools: &[],
-                cache_capability: None,
-                route: LlmExecutionRoute {
-                    usage_attestation: None,
-                    inference_protocol: None,
-                    response_scope: None,
-                    subscription: None,
-                    fixed_temperature: None,
-                    supported_reasoning_efforts: None,
-                    thinking_protocol: None,
-                    model_name: "m",
-                    wire_model_name: None,
-                    api_key: "k",
-                    base_url: &base,
-                    provider: "openai",
-                    header_overrides: None,
-                    request_body_overrides: None,
-                    completions_url_override: None,
-                    request_timeout: None,
-                },
-                max_output_tokens: None,
-                temperature: None,
-                thinking: &ThinkingConfig::Off,
-            },
-            LlmCancel::None,
-            None,
-            Some(&observer),
-            RuntimeToolChoice::Auto,
-            std::time::Duration::from_millis(40),
-        )
-        .await
-        .expect_err("the successful response body must still obey the hard total budget");
-
-        assert_eq!(error.kind, astra_core::ErrorKind::ProviderDeadline);
+        let recorded = RecordingAttemptObserver::default();
+        let settlement_failed = FailingFinishAttemptObserver(astra_core::ErrorKind::DatabaseError);
+        for (observer, expected_kind) in [
+            (
+                &recorded as &dyn ProviderAttemptObserver,
+                astra_core::ErrorKind::ProviderDeadline,
+            ),
+            (&settlement_failed, astra_core::ErrorKind::DatabaseError),
+        ] {
+            let mut call = trace_fixture_call(&messages, &base, "openai");
+            call.purpose = astra_turn_types::InferencePurpose::SubAgent;
+            let error = call_llm_and_collect_with_total_budget(
+                call,
+                LlmCancel::None,
+                None,
+                Some(observer),
+                RuntimeToolChoice::Auto,
+                Duration::from_millis(150),
+            )
+            .await
+            .expect_err("the successful response body must still obey the hard total budget");
+            assert_eq!(error.kind, expected_kind);
+            let details: Value =
+                serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+            assert_eq!(details["request_id"], "req_0123456789abcdef");
+            assert_eq!(details["http_status"], 200);
+            assert_eq!(details["partial_full_text"], "partial");
+            if expected_kind == astra_core::ErrorKind::ProviderDeadline {
+                assert_eq!(
+                    error.message,
+                    "LLM provider work deadline reached while consuming the provider stream"
+                );
+                assert_eq!(
+                    details["deadline"]["phase"],
+                    "consuming the provider stream"
+                );
+                assert!(details["underlying_error"].is_string());
+            } else {
+                assert_eq!(details["existing"], "retained");
+                assert_eq!(details["provider_terminal"]["status"], "delivery_unknown");
+            }
+        }
         assert_eq!(
-            error.message, "LLM provider work deadline reached while consuming the provider stream",
-            "a hard-budget decoder race must not be presented as a transport outage"
-        );
-        let details: Value = serde_json::from_str(
-            error
-                .details_json
-                .as_deref()
-                .expect("deadline diagnostics should preserve partial evidence"),
-        )
-        .expect("deadline details should be valid JSON");
-        assert_eq!(
-            details["deadline"]["phase"],
-            "consuming the provider stream"
-        );
-        assert_eq!(details["request_id"], "req_0123456789abcdef");
-        assert_eq!(details["http_status"], 200);
-        assert!(details["underlying_error"].is_string());
-        assert_eq!(
-            *observer.finished.lock().expect("finished"),
+            *recorded.finished.lock().expect("finished"),
             vec![(0, astra_services::InferenceTerminalStatus::DeliveryUnknown)]
         );
     }

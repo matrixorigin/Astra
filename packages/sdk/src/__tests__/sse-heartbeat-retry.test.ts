@@ -65,6 +65,46 @@ test('a stalled HTTP error body retains the status and does not retry a rejectio
   expect(vi.getTimerCount()).toBe(0);
 });
 
+test('valid event envelopes extend the idle budget while JSON noise does not', async () => {
+  vi.useFakeTimers();
+  const encoder = new TextEncoder();
+  let send: (data: string) => void;
+  const transport = vi.fn(async (_url: string, { signal }: RequestInit) =>
+    new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        send = data => controller.enqueue(encoder.encode('data: ' + data + '\n\n'));
+        signal?.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+      },
+    })));
+  const events: StreamEvent[] = [];
+  const client = new SSEClient({
+    url: 'https://example.test/stream', method: 'POST', transport,
+    heartbeatTimeoutMs: 100, onEvent: event => events.push(event),
+  });
+  const pending = client.connect();
+  try {
+    await vi.advanceTimersByTimeAsync(50);
+    send!('{"type":"future_event"}');
+    for (const noise of ['{}', 'null', '[]', '{"type":42}', '{"type":"  "}']) {
+      await vi.advanceTimersByTimeAsync(18);
+      send!(noise);
+    }
+    await vi.advanceTimersByTimeAsync(9);
+    expect(events[0]).toEqual({ type: 'future_event' });
+    expect(events.some(event => event?.type === 'error')).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(events.at(-1)).toMatchObject({
+      type: 'error', code: 'stream_observation_interrupted', retryable: false,
+    });
+    await pending;
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    client.close();
+    await pending;
+  }
+});
+
 test('heartbeat timeout reconnects after backoff and emits only one retryable error', async () => {
   vi.useFakeTimers();
   const fetch = vi.fn().mockImplementationOnce((_url, init) => Promise.resolve(stalledResponse(init.signal)))

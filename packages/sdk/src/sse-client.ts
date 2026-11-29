@@ -53,8 +53,7 @@ function collectSseReplay() {
     }
     const event = parseSseEvent(data);
     if (event === undefined) throw new TypeError('Invalid SSE event JSON');
-    if (!event || typeof event !== 'object' || Array.isArray(event) ||
-        typeof event.type !== 'string') throw new TypeError('Invalid SSE event envelope');
+    if (!isSseEventEnvelope(event)) throw new TypeError('Invalid SSE event envelope');
     events.push(event);
   });
   return {
@@ -103,6 +102,11 @@ function parseSseEvent(data: string): StreamEvent | undefined {
     // Ignore malformed JSON.
     return undefined;
   }
+}
+
+function isSseEventEnvelope(event: unknown): event is StreamEvent {
+  return event !== null && typeof event === 'object' && !Array.isArray(event)
+    && 'type' in event && typeof event.type === 'string' && event.type.trim() !== '';
 }
 
 /** Shared incremental line/data framing for buffered and live SSE consumers. */
@@ -416,10 +420,11 @@ export class SSEClient {
     const event = parseSseEvent(data);
     if (event === undefined) return;
     try {
-      this.resetHeartbeatTimer();
+      // A parseable payload still reaches the consumer's protocol validator.
+      if (isSseEventEnvelope(event)) this.resetHeartbeatTimer();
       this.options.onEvent(event);
     } catch {
-      // Preserve the existing tolerance for invalid events or callback errors.
+      // A consumer callback cannot terminate the transport.
     }
   }
 
