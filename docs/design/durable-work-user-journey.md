@@ -103,11 +103,14 @@ usable. Duplicate admission requests reuse an idempotency identity; unresolved
 external effects are reconciled through the invocation ledger before any retry
 that could repeat them.
 
-Web uses the observed branch revision and control basis from the control
-receipt on the next explicit attempt. Observing or refreshing the Work stays
-read-only. If the Server rejects a new turn before admission because its
-attachment expired, Web restores the draft for the user to resend after
-reconnecting. An unconfirmed turn retains its original request for recovery.
+Web uses the observed branch revision and control basis from the current
+attachment's control receipt on the next explicit attempt. A receipt for an
+expired attachment can settle its original request. Continuing a turn or
+switching devices requires control of the replacement attachment. Observing or
+refreshing the Work stays read-only. If the Server rejects a new turn before
+admission because its attachment expired, Web restores the draft for the user
+to resend after reconnecting. An unconfirmed turn retains its original request
+for recovery.
 
 On TUI, `/work` first opens the owner-scoped catalog and then presents two
 explicit actions for the selected item: **Observe Work** keeps the current

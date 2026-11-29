@@ -149,6 +149,56 @@ test("shows hook configuration warnings and continues the same Work turn", async
   expect(refresh).toHaveBeenCalledOnce();
 });
 
+test("an old takeover receipt cannot resume guidance on a new attachment", async () => {
+  const oldReceipt = {
+    schema_version: 2,
+    operation_id: "control-original",
+    work_id: "work-1",
+    branch_id: "branch-1",
+    attachment_id: "attachment-1",
+    kind: "force_takeover",
+    state: "succeeded",
+    outcome: "taken_over",
+    branch_revision: 3,
+    control_basis: { writer_epoch: 5, canonical_root_hash: null },
+    created_at: "2026-08-01T00:00:00Z",
+    completed_at: "2026-08-01T00:00:01Z",
+  };
+  forceTakeover
+    .mockResolvedValueOnce({ ok: false, status: 503, code: "unavailable", retryable: true })
+    .mockResolvedValueOnce({ ok: true, operation: oldReceipt })
+    .mockResolvedValueOnce({ ok: true, operation: { ...oldReceipt, attachment_id: "attachment-2" } });
+  const props = { workId: "work-1", branchId: "branch-1", branchRevision: 3,
+    controlBasis: { writer_epoch: 4, canonical_root_hash: null } };
+  const { rerender } = render(<WorkTurnComposer {...props} attachmentId="attachment-1" />);
+  fireEvent.change(screen.getByRole("textbox", { name: "Guide this Work" }), { target: { value: "Continue" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
+  act(() => streamHarness.instances[0]!.options.onEvent({
+    type: "error", code: "writer_conflict", message: "Active elsewhere", retryable: false, http_status: 409,
+  }));
+  fireEvent.click(screen.getByRole("button", { name: "Continue here" }));
+  const confirm = async () => {
+    fireEvent.change(await screen.findByLabelText("Password"), { target: { value: "test-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+  };
+  await confirm();
+  expect(await screen.findByText(/You can safely try again/)).toBeVisible();
+
+  rerender(<WorkTurnComposer {...props} attachmentId="attachment-2" />);
+  await confirm();
+  await waitFor(() => expect(forceTakeover).toHaveBeenCalledTimes(2));
+  expect(forceTakeover.mock.calls[1][0]).toEqual(forceTakeover.mock.calls[0][0]);
+  expect(await screen.findByText("The Work connection changed. Confirm again to take control here.")).toBeVisible();
+  expect(streamHarness.instances).toHaveLength(1);
+
+  await confirm();
+  await waitFor(() => expect(streamHarness.instances).toHaveLength(2));
+  expect(forceTakeover.mock.calls[2][0].attachmentId).toBe("attachment-2");
+  const original = JSON.parse(String(streamHarness.instances[0]!.options.body));
+  const resumed = JSON.parse(String(streamHarness.instances[1]!.options.body));
+  expect(resumed).toMatchObject({ request_id: original.request_id, attachment_id: "attachment-2" });
+});
+
 test("Memoria takeover requests fresh verification and submits no password", async () => {
   reauthOptions.mockResolvedValue({ method: "memoria", verification_url: "https://thememoria.ai/astra/reauthenticate" });
   forceTakeover.mockResolvedValue({ ok:false, status:403, code:"reauthentication_required", retryable:false });

@@ -167,8 +167,8 @@ export function WorkTurnComposer({
   const interactionRefresh = useRef<{ version: number; promise: Promise<boolean> } | null>(null);
   const interactionScope = useRef({ workId, branchId });
   const interactionVersion = useRef(0);
-  const workIdentity = useRef({ workId, branchId });
-  workIdentity.current = { workId, branchId };
+  const workIdentity = useRef({ workId, branchId, attachmentId });
+  workIdentity.current = { workId, branchId, attachmentId };
   const [submittingInteractions, setSubmittingInteractions] = useState<Set<string>>(() => new Set());
   const [promptDrafts, setPromptDrafts] = useState<Record<string, Record<string, PromptAnswer>>>({});
   const interactionKey = pendingInteraction
@@ -764,6 +764,10 @@ export function WorkTurnComposer({
     activeControlOperationId.current = null;
     setControlOperation(null);
     controlRequest.current = null;
+    if (operation.attachment_id !== workIdentity.current.attachmentId) {
+      setError("The Work connection changed. Confirm again to take control here.");
+      return;
+    }
     if (operation.state === "succeeded") {
       onControlResult?.(operation);
       controlBlocked.current = false;

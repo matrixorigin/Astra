@@ -453,6 +453,35 @@ test("reuses control facts from a conflict and keeps an ambiguous request across
   expect(acquireControl.mock.calls[2][0]).toEqual(acquireControl.mock.calls[1][0]);
 });
 
+test("an old control receipt cannot authorize a device change on a new attachment", async () => {
+  const replacement = { ...attachment, attachment_id: "attachment-2", attachment_epoch: 2 };
+  acquireControl
+    .mockResolvedValueOnce({ ok: false, status: 503, code: "unavailable", retryable: true })
+    .mockResolvedValueOnce({ ok: true, operation: controlSucceeded })
+    .mockResolvedValueOnce({ ok: true, operation: {
+      ...controlSucceeded, attachment_id: replacement.attachment_id,
+    } });
+  const props = { workId: "work-1", branchId: "branch-1", initialExecution: execution };
+  const { rerender } = render(<WorkExecutionCard {...props} attachment={attachment} />);
+  const chooseDesktop = async () => {
+    fireEvent.click(await screen.findByRole("button", { name: /Desktop/i }));
+  };
+  fireEvent.click(screen.getByRole("button", { name: "Choose device for next turn" }));
+  await chooseDesktop();
+  expect(await screen.findByText(/The device change was not confirmed/)).toBeVisible();
+
+  rerender(<WorkExecutionCard {...props} attachment={replacement} />);
+  await chooseDesktop();
+  await waitFor(() => expect(acquireControl).toHaveBeenCalledTimes(2));
+  expect(acquireControl.mock.calls[1][0]).toEqual(acquireControl.mock.calls[0][0]);
+  expect(await screen.findByText("The Work connection changed. Choose the device again.")).toBeVisible();
+  expect(switchExecution).not.toHaveBeenCalled();
+
+  await chooseDesktop();
+  await waitFor(() => expect(switchExecution).toHaveBeenCalledTimes(1));
+  expect(acquireControl.mock.calls[2][0].attachmentId).toBe(replacement.attachment_id);
+});
+
 test("keeps a failed durable device change retryable without submitting a new target", async () => {
   switchExecution.mockResolvedValueOnce({
     ok: true,

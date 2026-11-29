@@ -97,7 +97,11 @@ export function WorkExecutionCard({
   const [targetsOpen, setTargetsOpen] = useState(false);
   const [targetsLoading, setTargetsLoading] = useState(false);
   const [operation, setOperation] = useState<WorkExecutionSwitchOperationV1 | null>(null);
-  const [controllerReady, setControllerReady] = useState(attachment?.mode === "controller");
+  const attachmentId = attachment?.attachment_id;
+  const attachedControllerId = attachment?.mode === "controller" ? attachmentId : undefined;
+  const currentAttachmentId = useRef(attachmentId);
+  currentAttachmentId.current = attachmentId;
+  const controllerAttachmentId = useRef(attachedControllerId);
   const [busy, setBusy] = useState(false);
   const [busyAction, setBusyAction] = useState<"move" | "resume" | "check" | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -183,6 +187,10 @@ export function WorkExecutionCard({
   }, []);
 
   useEffect(() => {
+    controllerAttachmentId.current = attachedControllerId;
+  }, [attachmentId, attachedControllerId, attachment?.expires_at]);
+
+  useEffect(() => {
     setExecution(initialExecution ?? null);
     setTargets(null);
     setTargetsOpen(false);
@@ -191,13 +199,12 @@ export function WorkExecutionCard({
     setBusy(false);
     setBusyAction(null);
     setRefreshing(false);
-    setControllerReady(attachment?.mode === "controller");
     setError(null);
     requestId.current = null;
     const generation = operationGeneration.current + 1;
     operationGeneration.current = generation;
     void hydrateOperation(initialExecution ?? null, generation);
-  }, [attachment?.mode, branchId, hydrateOperation, initialExecution]);
+  }, [branchId, hydrateOperation, initialExecution]);
 
   const refreshExecution = useCallback(async (actionGeneration?: number) => {
     const generation = actionGeneration ?? operationGeneration.current + 1;
@@ -255,12 +262,12 @@ export function WorkExecutionCard({
 
   async function ensureController(expectedGeneration = operationGeneration.current): Promise<boolean> {
     const isCurrent = () => mounted.current && operationGeneration.current === expectedGeneration;
-    if (controllerReady) return true;
     if (!isCurrent()) return false;
     if (!attachment) {
       setError("Take control of this Work here before changing its next-turn device.");
       return false;
     }
+    if (controllerAttachmentId.current === attachment.attachment_id) return true;
     const previous = controlRequest.current;
     const request = previous?.workId === workId && previous.branchId === branchId
       ? previous
@@ -290,9 +297,14 @@ export function WorkExecutionCard({
       return false;
     }
     controlRequest.current = null;
+    if (operation.attachment_id !== currentAttachmentId.current ||
+        attachment.attachment_id !== currentAttachmentId.current) {
+      setError("The Work connection changed. Choose the device again.");
+      return false;
+    }
     if (operation.state === "succeeded") {
       onControlResult?.(operation);
-      setControllerReady(true);
+      controllerAttachmentId.current = operation.attachment_id;
       return true;
     }
     if (operation.outcome === "head_conflict" || operation.outcome === "branch_revision_conflict") {
@@ -329,6 +341,14 @@ export function WorkExecutionCard({
     return null;
   }
 
+  function reportSwitchError(code: string | null) {
+    if (attachmentId === currentAttachmentId.current &&
+        (code === "attachment_fenced" || code === "controller_attachment_required")) {
+      controllerAttachmentId.current = undefined;
+    }
+    setError(actionErrorMessage(code ?? "execution_switch_unavailable"));
+  }
+
   async function moveTo(executorId: string) {
     if (
       busy ||
@@ -348,7 +368,8 @@ export function WorkExecutionCard({
     setError(null);
     try {
       if (!(await ensureController(generation))) return;
-      if (!mounted.current || operationGeneration.current !== generation) return;
+      if (!mounted.current || operationGeneration.current !== generation ||
+          attachment.attachment_id !== currentAttachmentId.current) return;
       const currentRequestId =
         requestId.current ?? `web-execution-switch:${crypto.randomUUID()}`;
       requestId.current = currentRequestId;
@@ -362,7 +383,7 @@ export function WorkExecutionCard({
       });
       if (!mounted.current || operationGeneration.current !== generation) return;
       if (!result.ok) {
-        setError(actionErrorMessage(result.code ?? "execution_switch_unavailable"));
+        reportSwitchError(result.code);
         if (!result.retryable) requestId.current = null;
         return;
       }
@@ -423,7 +444,8 @@ export function WorkExecutionCard({
     setError(null);
     try {
       if (!(await ensureController(generation))) return;
-      if (!mounted.current || operationGeneration.current !== generation) return;
+      if (!mounted.current || operationGeneration.current !== generation ||
+          attachment.attachment_id !== currentAttachmentId.current) return;
       const result = await retryWorkExecutionSwitchAction({
         workId,
         branchId,
@@ -432,7 +454,7 @@ export function WorkExecutionCard({
       });
       if (!mounted.current || operationGeneration.current !== generation) return;
       if (!result.ok) {
-        setError(actionErrorMessage(result.code ?? "execution_switch_unavailable"));
+        reportSwitchError(result.code);
         return;
       }
       setOperation(result.operation);
