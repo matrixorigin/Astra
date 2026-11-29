@@ -220,8 +220,10 @@ Queued direct work is checked again after acquiring the socket writer: a request
 already cancelled or expired at that check is skipped. Cancellation racing with
 the check may arrive after sending starts. On one Server, the current connection
 generation is checked before starting a relay claim and through the first send
-poll. A claim already in progress can race with replacement; replacement on
-another Server is still detected through the existing registry heartbeat. Direct request writes
+poll. The existing durable relay claim and direct socket admission also check
+the exact registry connection ID, including across Servers. A claim already in
+progress can race with replacement. Results still settle by invocation identity.
+Direct request writes
 retain their existing five-second timeout; after an uncertain partial write,
 cancellation across reconnect remains best effort.
 The relay batches known unsent receipts into a conditional update with

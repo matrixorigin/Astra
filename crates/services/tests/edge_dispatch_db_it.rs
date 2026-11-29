@@ -819,6 +819,125 @@ async fn edge_dispatch_large_request_preserves_admission_and_replay() {
         .unwrap();
 }
 
+#[tokio::test]
+#[ignore = "requires MatrixOne; set ASTRA_TEST_DB_IT=1"]
+async fn edge_dispatch_claims_follow_registry_generation_through_handoff() {
+    require_env();
+    let pool = common::setup_pool().await;
+    let registry = DatabaseEdgeRegistryService::from_shared(&pool);
+    let dispatch = DatabaseEdgeDispatchService::from_shared(&pool);
+    let user = format!("ed-handoff-{}", unique_suffix());
+    let edge = "runner";
+    let predecessor = publish_registry_predecessor(&registry, &user, edge).await;
+    let old = predecessor.current.edge_id.as_str();
+    let in_flight = dispatch_identity(&user, "in-flight");
+    let pending = dispatch_identity(&user, "pending");
+    let fresh = dispatch_identity(&user, "fresh");
+    let payload = serde_json::json!({"tool":"grep", "args":{}});
+
+    assert_eq!(
+        dispatch
+            .admit_and_claim_socket_dispatch(&in_flight, edge, &payload, old)
+            .await
+            .unwrap(),
+        Some(EdgeDirectDispatchAdmission::Claimed)
+    );
+    dispatch
+        .admit_dispatch(&pending, edge, &payload)
+        .await
+        .unwrap();
+    let prepared = dispatch
+        .prepare_poll_pending(&user, edge, Some(old))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let replacement = claim_registry_successor(&registry, &user, edge).await;
+    assert!(registry.finalize_registration(&replacement).await.unwrap());
+    let new = replacement.current.edge_id.as_str();
+    let limits = dispatch.pending_limits().unwrap();
+    let (rows, _) = prepared
+        .claim(limits.reserve_relay_request().await.unwrap())
+        .await
+        .unwrap();
+    assert!(rows.is_empty(), "the pre-handoff probe confers no claim");
+    assert_eq!(
+        dispatch
+            .admit_and_claim_socket_dispatch(&fresh, edge, &payload, old)
+            .await,
+        Ok(None)
+    );
+    for identity in [&pending, &in_flight] {
+        assert_eq!(
+            dispatch
+                .admit_and_claim_socket_dispatch(identity, edge, &payload, old)
+                .await
+                .unwrap(),
+            Some(EdgeDirectDispatchAdmission::Observing)
+        );
+    }
+    let result = r#"{"status":"completed","output":"settled after the handoff"}"#;
+    assert!(
+        dispatch
+            .deliver_result(&in_flight, edge, result)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        dispatch
+            .admit_and_claim_socket_dispatch(&in_flight, edge, &payload, old)
+            .await
+            .unwrap(),
+        Some(EdgeDirectDispatchAdmission::Terminal(result.into()))
+    );
+
+    // The replacement already owns the socket once finalized, even while
+    // release is pending. The original relay payload must still be intact.
+    let prepared = dispatch
+        .prepare_poll_pending(&user, edge, Some(new))
+        .await
+        .unwrap()
+        .unwrap();
+    let (rows, _) = prepared
+        .claim(limits.reserve_relay_request().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].identity(), pending);
+    assert_eq!(parse_dispatch_payload(&rows[0].payload_json), payload);
+    assert_eq!(
+        dispatch
+            .admit_and_claim_socket_dispatch(&fresh, edge, &serde_json::json!({}), new)
+            .await
+            .unwrap(),
+        Some(EdgeDirectDispatchAdmission::Claimed)
+    );
+
+    assert!(registry.release_registration(&replacement).await.unwrap());
+    let pending_direct = dispatch_identity(&user, "pending-direct");
+    dispatch
+        .admit_dispatch(&pending_direct, edge, &payload)
+        .await
+        .unwrap();
+    assert_eq!(
+        dispatch
+            .admit_and_claim_socket_dispatch(&pending_direct, edge, &payload, new)
+            .await
+            .unwrap(),
+        Some(EdgeDirectDispatchAdmission::Claimed)
+    );
+    sqlx::query("DELETE FROM edge_pending_dispatch WHERE user_id = ?")
+        .bind(&user)
+        .execute(pool.get())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM edge_agent_registry WHERE user_id = ?")
+        .bind(&user)
+        .execute(pool.get())
+        .await
+        .unwrap();
+}
+
 const BATCHED_RESULT_SELECT: &[u8] =
     b"SELECT user_id, session_id, run_id, turn_chain_id, request_id, status, result_json";
 const OBSERVED_RECEIPT: &str = r#"{"status":"completed","output":"ready"}"#;

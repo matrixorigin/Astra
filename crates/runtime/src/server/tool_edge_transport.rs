@@ -157,6 +157,9 @@ pub(crate) async fn execute_edge_bound(
         &plan,
         edge_connection_pool.as_ref(),
         edge_dispatch_service.as_ref(),
+        edge_registry_service
+            .as_ref()
+            .is_some_and(|registry| registry.has_durable_routing()),
         tool_registry,
         cancel_token.as_deref(),
     )
@@ -191,12 +194,14 @@ pub(crate) async fn execute_edge_bound(
     edge_transport_failure_result(&request, binding, diagnostics, outcome_may_be_unknown, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_edge_websocket(
     request: &ToolExecutionRequest,
     binding: &astra_runtime_env::RunBinding,
     plan: &EdgeBoundExecutionPlan,
     pool: Option<&astra_server_types::edge_connection_pool::EdgeConnectionPool>,
     dispatch: Option<&Arc<dyn astra_services::multi_agent::EdgeDispatchService>>,
+    check_registry_generation: bool,
     tool_registry: &astra_runtime_env::ToolRegistry,
     cancel_token: Option<&CancellationToken>,
 ) -> EdgeTransportAttempt {
@@ -291,6 +296,14 @@ async fn try_edge_websocket(
             ));
         }
     };
+    let connection_id = if check_registry_generation {
+        let Some(connection_id) = edge.registry_edge_id.as_deref() else {
+            return EdgeTransportAttempt::Unavailable("socket_registration_missing");
+        };
+        Some(connection_id)
+    } else {
+        None
+    };
     if let Some(authorization) = plan.runtime_edge_dispatch_authorization() {
         if authorization.executor_id != edge.edge_agent_id {
             return EdgeTransportAttempt::AdmissionRejected(
@@ -352,11 +365,23 @@ async fn try_edge_websocket(
             body,
         )
     };
-    match dispatch
-        .admit_and_claim_direct_dispatch(&dispatch_identity, &edge.edge_agent_id, &payload)
-        .await
-    {
-        Ok(astra_services::multi_agent::EdgeDirectDispatchAdmission::Claimed) => {
+    let admission = if let Some(connection_id) = connection_id {
+        dispatch
+            .admit_and_claim_socket_dispatch(
+                &dispatch_identity,
+                &edge.edge_agent_id,
+                &payload,
+                connection_id,
+            )
+            .await
+    } else {
+        dispatch
+            .admit_and_claim_direct_dispatch(&dispatch_identity, &edge.edge_agent_id, &payload)
+            .await
+            .map(Some)
+    };
+    match admission {
+        Ok(Some(astra_services::multi_agent::EdgeDirectDispatchAdmission::Claimed)) => {
             if let Some(authorization) = plan.runtime_edge_dispatch_authorization()
                 && let Err(error) = authorize_edge_dispatch(authorization, request).await
             {
@@ -383,7 +408,7 @@ async fn try_edge_websocket(
                 };
             }
         }
-        Ok(astra_services::multi_agent::EdgeDirectDispatchAdmission::Observing) => {
+        Ok(Some(astra_services::multi_agent::EdgeDirectDispatchAdmission::Observing)) => {
             let wait = dispatch.wait_result(&dispatch_identity, plan.wait_timeout());
             let result = if let Some(token) = cancel_token.as_ref() {
                 tokio::select! {
@@ -402,8 +427,21 @@ async fn try_edge_websocket(
                 Ok(None) | Err(_) => EdgeTransportAttempt::TransportDisconnected,
             };
         }
-        Ok(astra_services::multi_agent::EdgeDirectDispatchAdmission::Terminal(result_json)) => {
+        Ok(Some(astra_services::multi_agent::EdgeDirectDispatchAdmission::Terminal(
+            result_json,
+        ))) => {
             return deliver(&result_json);
+        }
+        Ok(None) => {
+            tracing::debug!(
+                target: "astra_runtime::edge_dispatch_diag",
+                user_id = %edge_owner_user_id,
+                edge_agent_id = %edge.edge_agent_id,
+                ?connection_id,
+                request_id = %dispatch_identity.request_id,
+                "Edge direct admission skipped for a superseded socket"
+            );
+            return EdgeTransportAttempt::Unavailable("stale_socket_registration");
         }
         Err(astra_services::multi_agent::EdgeDispatchAdmissionError::Rejected(error)) => {
             return EdgeTransportAttempt::AdmissionRejected(error);

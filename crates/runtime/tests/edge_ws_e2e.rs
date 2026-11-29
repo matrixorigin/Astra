@@ -736,6 +736,7 @@ impl astra_services::multi_agent::EdgeDispatchService for TestEdgeDispatch {
         &'a self,
         user_id: &'a str,
         edge_agent_id: &'a str,
+        _connection_id: Option<&'a str>,
     ) -> Result<Option<PreparedEdgeDispatch<'a>>, String> {
         let count = self
             .rows
@@ -3211,6 +3212,121 @@ async fn matrixone_relay_settles_expired_suffix_while_head_frame_is_blocked() {
     .unwrap()
     .unwrap();
     server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1 and MATRIXONE_* settings"]
+async fn matrixone_cross_server_handoff_blocks_new_work_on_open_predecessor() {
+    use astra_services::multi_agent::{
+        DatabaseEdgeDispatchService, DatabaseEdgeRegistryService, EdgeRegistryService,
+    };
+
+    assert_eq!(std::env::var("ASTRA_TEST_DB_IT").as_deref(), Ok("1"));
+    let settings = astra_core::MatrixOneSettings::from_env();
+    astra_services::storage::ensure_core_schema(&settings, "mysql")
+        .await
+        .unwrap();
+    let pool_a = astra_core::SharedPool::new(&settings).await.unwrap();
+    let pool_b = astra_core::SharedPool::new(&settings).await.unwrap();
+    let service_a = Arc::new(DatabaseEdgeDispatchService::from_shared(&pool_a));
+    let service_b = Arc::new(DatabaseEdgeDispatchService::from_shared(&pool_b));
+    let registry_a = Arc::new(DatabaseEdgeRegistryService::from_shared(&pool_a));
+    let (addr_a, state_a, server_a) =
+        spawn_test_server_with_services(Some(service_a.clone()), Some(registry_a.clone()), None)
+            .await;
+    let (addr_b, _, server_b) = spawn_test_server_with_services(
+        Some(service_b.clone()),
+        Some(Arc::new(DatabaseEdgeRegistryService::from_shared(&pool_b))),
+        None,
+    )
+    .await;
+    let edge = format!("edge-handoff-{}", uuid::Uuid::new_v4());
+    let seed = uuid::Uuid::new_v4().as_u128() as usize;
+    let (prior, payload) = test_relay_request(seed);
+    let mut predecessor = ws_auth(addr_a, &edge, "host-a").await;
+    service_a
+        .admit_dispatch(&prior, &edge, &parse_dispatch_payload(&payload))
+        .await
+        .unwrap();
+    let prior_request = next_edge_message(&mut predecessor).await;
+    assert_eq!(prior_request["request_id"], prior.request_id);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while registry_a
+            .find_by_user_and_agent(&prior.user_id, &edge)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the predecessor publishes its lease before the next registration");
+
+    // The successor can finish auth but cannot race the predecessor for the
+    // first claim while its claim budget is held here.
+    let claim = &service_b.pending_limits().unwrap().claim;
+    let budget = claim
+        .acquire_many(claim.available_permits() as u32)
+        .await
+        .unwrap();
+    let mut successor = ws_auth(addr_b, &edge, "host-b").await;
+    assert!(
+        state_a
+            .edge_connection_pool
+            .has_connected_edge(&prior.user_id)
+    );
+    let (next, payload) = test_relay_request(seed.wrapping_add(1));
+    service_a
+        .admit_dispatch(&next, &edge, &parse_dispatch_payload(&payload))
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), predecessor.next())
+            .await
+            .is_err(),
+        "the old socket must not receive new work after the handoff"
+    );
+    drop(budget);
+    assert_eq!(
+        next_edge_message(&mut successor).await["request_id"],
+        next.request_id
+    );
+
+    predecessor
+        .send(Message::Text(
+            json!({
+                "type": "edge_tool_result",
+                "request_id": prior_request["request_id"],
+                "identity": prior_request["identity"],
+                "delivery_generation": prior_request["delivery_generation"],
+                "output": "finished on the original connection",
+                "is_error": false,
+                "duration_ms": 1,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ack = next_edge_message(&mut predecessor).await;
+    assert_eq!(ack["type"], "edge_tool_result_ack");
+    assert_eq!(ack["request_id"], prior.request_id);
+
+    server_a.abort();
+    server_b.abort();
+    sqlx::query("DELETE FROM edge_pending_dispatch WHERE user_id = ? AND edge_agent_id = ?")
+        .bind(&prior.user_id)
+        .bind(&edge)
+        .execute(pool_a.get())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM edge_agent_registry WHERE user_id = ? AND edge_agent_id = ?")
+        .bind(&prior.user_id)
+        .bind(&edge)
+        .execute(pool_a.get())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

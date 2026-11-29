@@ -1046,6 +1046,7 @@ async fn handle_edge_connection(
     let dispatch_sink = Arc::downgrade(&ws_sink);
     let dispatch_inflight = inflight_dispatches.clone();
     let relay_cleanup = Arc::clone(&cleanup.cleanup);
+    let check_registry_generation = edge_registry.has_durable_routing();
     let relay_pool = state.edge_connection_pool.clone();
     let forward_abort = forward_task.abort_handle();
     let relay_attestation_edge_id = registration_lease
@@ -1063,6 +1064,8 @@ async fn handle_edge_connection(
             let _ = dispatch_cancel_rx.changed().await;
             return;
         };
+        let dispatch_connection_id =
+            check_registry_generation.then_some(relay_cleanup.edge_id.as_str());
         let mut next_claim = None;
         'dispatch: loop {
             let prepared = next_claim.take();
@@ -1132,7 +1135,11 @@ async fn handle_edge_connection(
                     }
                     // Keep the permit until the submitted query returns.
                     let probe = dispatch_svc
-                        .prepare_poll_pending(&dispatch_user_id, &dispatch_agent_id)
+                        .prepare_poll_pending(
+                            &dispatch_user_id,
+                            &dispatch_agent_id,
+                            dispatch_connection_id,
+                        )
                         .await;
                     drop(probe_permit);
                     match probe {
@@ -2554,7 +2561,7 @@ mod inflight_dispatch_tracker_tests {
 
         let (healthy, _, mut healthy_wake) = rows.pop().unwrap();
         let prepared = owner
-            .prepare_poll_pending(&user, &healthy.request_id)
+            .prepare_poll_pending(&user, &healthy.request_id, None)
             .await
             .unwrap()
             .unwrap();

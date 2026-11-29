@@ -367,7 +367,8 @@ pub trait EdgeDispatchService: Send + Sync {
         ))
     }
 
-    /// Atomically admit and claim a request for direct socket delivery.
+    /// Atomically admit and claim direct delivery without a registry lease,
+    /// such as a CLI callback.
     async fn admit_and_claim_direct_dispatch(
         &self,
         _identity: &EdgeDispatchIdentity,
@@ -376,6 +377,20 @@ pub trait EdgeDispatchService: Send + Sync {
     ) -> Result<EdgeDirectDispatchAdmission, EdgeDispatchAdmissionError> {
         Err(EdgeDispatchAdmissionError::Rejected(
             "direct Edge admission is unavailable".to_string(),
+        ))
+    }
+
+    /// Admit a direct WebSocket delivery under the exact registry lease.
+    /// Returns `None` when the socket lost its lease and no invocation exists.
+    async fn admit_and_claim_socket_dispatch(
+        &self,
+        _identity: &EdgeDispatchIdentity,
+        _edge_agent_id: &str,
+        _payload: &serde_json::Value,
+        _connection_id: &str,
+    ) -> Result<Option<EdgeDirectDispatchAdmission>, EdgeDispatchAdmissionError> {
+        Err(EdgeDispatchAdmissionError::Rejected(
+            "registered Edge socket admission is unavailable".into(),
         ))
     }
 
@@ -401,6 +416,7 @@ pub trait EdgeDispatchService: Send + Sync {
         &'a self,
         _user_id: &'a str,
         _edge_agent_id: &'a str,
+        _connection_id: Option<&'a str>,
     ) -> Result<Option<PreparedEdgeDispatch<'a>>, String> {
         Err("edge dispatch pending probe is unavailable".into())
     }
@@ -660,10 +676,27 @@ impl std::fmt::Display for EdgeDispatchAdmissionError {
 
 impl std::error::Error for EdgeDispatchAdmissionError {}
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EdgeAdmissionMode {
+enum EdgeAdmissionMode<'a> {
     Relay,
-    Direct,
+    Direct(Option<&'a str>),
+}
+
+fn push_current_socket(
+    query: &mut sqlx::QueryBuilder<MySql>,
+    user_id: &str,
+    edge_agent_id: &str,
+    connection_id: &str,
+) {
+    // A finalized registration may already have a local sender while its
+    // publication to remote route discovery is still in progress.
+    query
+        .push("EXISTS (SELECT 1 FROM edge_agent_registry WHERE user_id = ")
+        .push_bind(user_id)
+        .push(" AND edge_agent_id = ")
+        .push_bind(edge_agent_id)
+        .push(" AND edge_id = ")
+        .push_bind(connection_id)
+        .push(" AND registration_state IN (1, 2))");
 }
 
 pub struct DatabaseEdgeDispatchService {
@@ -740,8 +773,8 @@ impl DatabaseEdgeDispatchService {
         identity: &EdgeDispatchIdentity,
         edge_agent_id: &str,
         payload: &serde_json::Value,
-        mode: EdgeAdmissionMode,
-    ) -> Result<EdgeDirectDispatchAdmission, EdgeDispatchAdmissionError> {
+        mode: EdgeAdmissionMode<'_>,
+    ) -> Result<Option<EdgeDirectDispatchAdmission>, EdgeDispatchAdmissionError> {
         use EdgeDispatchAdmissionError::{OutcomeUnknown, Rejected};
         use EdgeDispatchFailureStage as Stage;
 
@@ -772,7 +805,10 @@ impl DatabaseEdgeDispatchService {
             .get("tool")
             .and_then(serde_json::Value::as_str)
             .filter(|name| name.len() <= 255);
-        let relay = mode == EdgeAdmissionMode::Relay;
+        let (relay, connection_id) = match mode {
+            EdgeAdmissionMode::Relay => (true, None),
+            EdgeAdmissionMode::Direct(connection_id) => (false, connection_id),
+        };
         let (payload_json, digest) = if relay {
             let json = crate::storage::encode_bounded_json(payload, MAX_RELAY_REQUEST_BYTES)
                 .map_err(|_| Rejected(format!(
@@ -792,49 +828,63 @@ impl DatabaseEdgeDispatchService {
             .acquire()
             .await
             .map_err(|error| edge_admission_database_error(Stage::Begin, error))?;
-        let sql = astra_core::matrixone_statement_with_null_shape(
+        let mut insert = sqlx::QueryBuilder::<MySql>::new(
             "INSERT INTO edge_pending_dispatch \
              (user_id, session_id, run_id, turn_chain_id, edge_agent_id, request_id, \
-              run_owner_user_id, tool_name, payload_digest, payload_json, status, dispatched_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, IF(?, NULL, NOW(6)))",
-            [tool.is_some(), payload_json.is_some()],
+              run_owner_user_id, tool_name, payload_digest, payload_json, status, dispatched_at)",
         );
-        let insert = sqlx::query(sql)
-            .bind(&identity.user_id)
-            .bind(&identity.session_id)
-            .bind(&identity.run_id)
-            .bind(&identity.turn_chain_id)
-            .bind(edge_agent_id)
-            .bind(&identity.request_id)
-            .bind(&run_owner)
-            .bind(tool)
-            .bind(&payload_digest)
-            .bind(payload_json.as_deref())
-            .bind(if relay { "pending" } else { "dispatched" })
-            .bind(relay)
-            .execute(connection.connection_mut())
-            .await;
-        match insert {
-            Ok(result) => {
+        insert.push(if connection_id.is_some() {
+            " SELECT "
+        } else {
+            " VALUES ("
+        });
+        insert
+            .separated(", ")
+            .push_bind(&identity.user_id)
+            .push_bind(&identity.session_id)
+            .push_bind(&identity.run_id)
+            .push_bind(&identity.turn_chain_id)
+            .push_bind(edge_agent_id)
+            .push_bind(&identity.request_id)
+            .push_bind(&run_owner)
+            .push_bind(tool)
+            .push_bind(&payload_digest)
+            .push_bind(payload_json.as_deref())
+            .push_bind(if relay { "pending" } else { "dispatched" })
+            .push("IF(")
+            .push_bind_unseparated(relay)
+            .push_unseparated(", NULL, NOW(6))");
+        if let Some(connection_id) = connection_id {
+            insert.push(" WHERE ");
+            push_current_socket(&mut insert, &identity.user_id, edge_agent_id, connection_id);
+        } else {
+            insert.push(")");
+        }
+        insert.push(astra_core::matrixone_null_shape_comment([
+            tool.is_some(),
+            payload_json.is_some(),
+        ]));
+        let insert = insert.build().execute(connection.connection_mut()).await;
+        let socket_unavailable = match insert {
+            Ok(result) if result.rows_affected() == 1 => {
                 connection.release();
-                if result.rows_affected() != 1 {
-                    return Err(OutcomeUnknown(Stage::Insert.into()));
-                }
                 if let Some(metrics) = &self.metrics {
                     metrics.dispatch_queue_depth.fetch_add(1, Ordering::Relaxed);
                 }
-                return if relay {
+                return Ok(Some(if relay {
                     self.wake_hub.notify(&identity.user_id, edge_agent_id).await;
-                    Ok(EdgeDirectDispatchAdmission::Observing)
+                    EdgeDirectDispatchAdmission::Observing
                 } else {
-                    Ok(EdgeDirectDispatchAdmission::Claimed)
-                };
+                    EdgeDirectDispatchAdmission::Claimed
+                }));
             }
-            Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {}
+            Ok(result) if connection_id.is_some() && result.rows_affected() == 0 => true,
+            Ok(_) => return Err(OutcomeUnknown(Stage::Insert.into())),
+            Err(sqlx::Error::Database(error)) if error.is_unique_violation() => false,
             Err(error) => return Err(edge_admission_database_error(Stage::Insert, error)),
-        }
-        // A duplicate may be pending, already owned by an executor, or terminal.
-        // Only that path needs a locked read and the existing claim transition.
+        };
+        // Reconcile existing invocations even when this socket no longer owns
+        // the registration. Only a new physical claim needs a current lease.
         let mut tx = CancellationSafeTransaction::begin_on(connection)
             .await
             .map_err(|error| edge_admission_database_error(Stage::Verify, error))?;
@@ -851,8 +901,17 @@ impl DatabaseEdgeDispatchService {
         .bind(&identity.request_id)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|error| edge_admission_database_error(Stage::Verify, error))?
-        .ok_or(OutcomeUnknown(Stage::Verify.into()))?;
+        .map_err(|error| edge_admission_database_error(Stage::Verify, error))?;
+        let Some(row) = row else {
+            tx.rollback()
+                .await
+                .map_err(|error| edge_admission_database_error(Stage::Rollback, error))?;
+            return if socket_unavailable {
+                Ok(None)
+            } else {
+                Err(OutcomeUnknown(Stage::Verify.into()))
+            };
+        };
         let stored_edge: String = row
             .try_get("edge_agent_id")
             .map_err(|error| edge_admission_database_error(Stage::Verify, error))?;
@@ -871,27 +930,38 @@ impl DatabaseEdgeDispatchService {
         let status: String = row
             .try_get("status")
             .map_err(|error| edge_admission_database_error(Stage::Verify, error))?;
-        let wake = mode == EdgeAdmissionMode::Relay && status == "pending";
+        let wake = relay && status == "pending";
         let outcome = match status.as_str() {
-            "pending" if mode == EdgeAdmissionMode::Direct => {
-                let updated = sqlx::query(
+            "pending" if !relay && !socket_unavailable => {
+                let mut update = sqlx::QueryBuilder::<MySql>::new(
                     "UPDATE edge_pending_dispatch SET status = 'dispatched', dispatched_at = NOW(6), payload_json = NULL \
-                     WHERE user_id = ? AND session_id = ? AND run_id = ? AND turn_chain_id = ? \
-                       AND request_id = ? AND edge_agent_id = ? AND status = 'pending'",
-                )
-                .bind(&identity.user_id)
-                .bind(&identity.session_id)
-                .bind(&identity.run_id)
-                .bind(&identity.turn_chain_id)
-                .bind(&identity.request_id)
-                .bind(edge_agent_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|error| edge_admission_database_error(Stage::Claim, error))?;
-                if updated.rows_affected() != 1 {
-                    return Err(OutcomeUnknown(Stage::Claim.into()));
+                     WHERE ",
+                );
+                push_edge_dispatch_keys(&mut update, [identity]);
+                update
+                    .push(" AND edge_agent_id = ")
+                    .push_bind(edge_agent_id)
+                    .push(" AND status = 'pending'");
+                if let Some(connection_id) = connection_id {
+                    update.push(" AND ");
+                    push_current_socket(
+                        &mut update,
+                        &identity.user_id,
+                        edge_agent_id,
+                        connection_id,
+                    );
                 }
-                EdgeDirectDispatchAdmission::Claimed
+                let updated = update
+                    .build()
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|error| edge_admission_database_error(Stage::Claim, error))?;
+                match updated.rows_affected() {
+                    1 => EdgeDirectDispatchAdmission::Claimed,
+                    // A successor can still claim the existing pending work.
+                    0 if connection_id.is_some() => EdgeDirectDispatchAdmission::Observing,
+                    _ => return Err(OutcomeUnknown(Stage::Claim.into())),
+                }
             }
             "pending" => EdgeDirectDispatchAdmission::Observing,
             "dispatched" => EdgeDirectDispatchAdmission::Observing,
@@ -910,7 +980,7 @@ impl DatabaseEdgeDispatchService {
         if wake {
             self.wake_hub.notify(&identity.user_id, edge_agent_id).await;
         }
-        Ok(outcome)
+        Ok(Some(outcome))
     }
 }
 
@@ -2450,6 +2520,7 @@ impl DatabaseEdgeDispatchService {
         &self,
         user_id: &str,
         edge_agent_id: &str,
+        connection_id: Option<&str>,
         mut capacity: tokio::sync::OwnedSemaphorePermit,
         limit: usize,
     ) -> Result<Vec<EdgeDispatchRow>, String> {
@@ -2463,17 +2534,23 @@ impl DatabaseEdgeDispatchService {
             .map_err(|e| format!("edge_dispatch poll begin tx: {e}"))?;
         let payload_read_started = tokio::time::Instant::now();
         let selected = async {
-            let mut rows = sqlx::query(
+            let mut claim = sqlx::QueryBuilder::<MySql>::new(
                 "SELECT user_id, session_id, run_id, turn_chain_id, edge_agent_id, request_id, \
                  payload_json, COALESCE(TIMESTAMPDIFF(MICROSECOND, created_at, NOW(6)), 0) AS pending_wait_us \
-                 FROM edge_pending_dispatch \
-                 WHERE status = 'pending' AND user_id = ? AND edge_agent_id = ? \
-                 ORDER BY created_at, request_id, session_id, run_id, turn_chain_id LIMIT ? FOR UPDATE",
-            )
-            .bind(user_id)
-            .bind(edge_agent_id)
-            .bind(limit as i64)
-            .fetch(&mut *tx);
+                 FROM edge_pending_dispatch WHERE status = 'pending' AND user_id = ",
+            );
+            claim.push_bind(user_id).push(" AND edge_agent_id = ").push_bind(edge_agent_id);
+            // The earlier probe is only a sizing hint. Authorize the current
+            // socket in the same read that selects and locks the payloads.
+            if let Some(connection_id) = connection_id {
+                claim.push(" AND ");
+                push_current_socket(&mut claim, user_id, edge_agent_id, connection_id);
+            }
+            claim
+                .push(" ORDER BY created_at, request_id, session_id, run_id, turn_chain_id LIMIT ")
+                .push_bind(limit as i64)
+                .push(" FOR UPDATE");
+            let mut rows = claim.build().fetch(&mut *tx);
             let mut claimed = Vec::with_capacity(limit);
             while let Some(row) = rows
                 .try_next()
@@ -2581,10 +2658,13 @@ impl EdgeDispatchService for DatabaseEdgeDispatchService {
         edge_agent_id: &str,
         payload: &serde_json::Value,
     ) -> Result<EdgeDispatchAdmission, EdgeDispatchAdmissionError> {
-        match self
+        let admission = self
             .admit(identity, edge_agent_id, payload, EdgeAdmissionMode::Relay)
             .await?
-        {
+            .ok_or(EdgeDispatchAdmissionError::OutcomeUnknown(
+                EdgeDispatchFailureStage::Verify.into(),
+            ))?;
+        match admission {
             EdgeDirectDispatchAdmission::Terminal(result) => {
                 Ok(EdgeDispatchAdmission::Terminal(result))
             }
@@ -2600,8 +2680,32 @@ impl EdgeDispatchService for DatabaseEdgeDispatchService {
         edge_agent_id: &str,
         payload: &serde_json::Value,
     ) -> Result<EdgeDirectDispatchAdmission, EdgeDispatchAdmissionError> {
-        self.admit(identity, edge_agent_id, payload, EdgeAdmissionMode::Direct)
-            .await
+        self.admit(
+            identity,
+            edge_agent_id,
+            payload,
+            EdgeAdmissionMode::Direct(None),
+        )
+        .await?
+        .ok_or(EdgeDispatchAdmissionError::OutcomeUnknown(
+            EdgeDispatchFailureStage::Verify.into(),
+        ))
+    }
+
+    async fn admit_and_claim_socket_dispatch(
+        &self,
+        identity: &EdgeDispatchIdentity,
+        edge_agent_id: &str,
+        payload: &serde_json::Value,
+        connection_id: &str,
+    ) -> Result<Option<EdgeDirectDispatchAdmission>, EdgeDispatchAdmissionError> {
+        self.admit(
+            identity,
+            edge_agent_id,
+            payload,
+            EdgeAdmissionMode::Direct(Some(connection_id)),
+        )
+        .await
     }
 
     async fn subscribe_pending_wakeup(
@@ -2623,7 +2727,9 @@ impl EdgeDispatchService for DatabaseEdgeDispatchService {
             .acquire()
             .await
             .map_err(|_| "edge dispatch claim budget closed")?;
-        let prepared = self.prepare_poll_pending(user_id, edge_agent_id).await?;
+        let prepared = self
+            .prepare_poll_pending(user_id, edge_agent_id, None)
+            .await?;
         drop(probe);
         let Some(prepared) = prepared else {
             return Ok(vec![]);
@@ -2646,6 +2752,7 @@ impl EdgeDispatchService for DatabaseEdgeDispatchService {
         &'a self,
         user_id: &'a str,
         edge_agent_id: &'a str,
+        connection_id: Option<&'a str>,
     ) -> Result<Option<PreparedEdgeDispatch<'a>>, String> {
         let mut connection = self
             .wait_coordinator
@@ -2674,7 +2781,7 @@ impl EdgeDispatchService for DatabaseEdgeDispatchService {
         Ok(PreparedEdgeDispatch::from_probe(
             count,
             move |capacity, limit| {
-                self.claim_pending(user_id, edge_agent_id, capacity, limit)
+                self.claim_pending(user_id, edge_agent_id, connection_id, capacity, limit)
                     .boxed()
             },
         ))
