@@ -111,7 +111,7 @@ async function decodeHttpError(response: Response): Promise<StreamEvent> {
         : body.code === "writer_conflict"
           ? "This Work is active elsewhere. You can keep viewing it here."
           : body.code === "attachment_fenced"
-            ? "This view is no longer attached. Refresh before continuing."
+            ? "The Work connection expired. Select Reconnect to Work before continuing."
         : response.status === 409
           ? "This Work changed before the turn could start."
           : "The Work turn could not start.",
@@ -614,7 +614,7 @@ export function WorkTurnComposer({
       if (!result.ok) {
         setError(
           result.code === "attachment_fenced"
-            ? "This Work view expired. Refresh to answer the request from a fresh attachment."
+            ? "The Work connection expired. Select Reconnect to Work, then answer again."
             : result.code === "interaction_response_conflict"
               ? "Another surface already answered this request. Refresh to see the current Work state."
               : result.retryable
@@ -892,9 +892,11 @@ export function WorkTurnComposer({
               ? "Identity verification was not accepted or your sign-in expired. The Work stayed on the other device."
             : result.code === "reauthentication_required" || result.status === 403
               ? "Identity verification was not accepted. The Work stayed on the other device."
-            : result.retryable
-              ? "This Work could not be continued here yet. You can safely try again."
-              : "This Work could not continue on this device.",
+            : result.code === "attachment_fenced"
+              ? "The Work connection expired. Select Reconnect to Work, then try again."
+              : result.retryable
+                ? "This Work could not be continued here yet. You can safely try again."
+                : "This Work could not continue on this device.",
         );
         return;
       }
@@ -1124,7 +1126,7 @@ export function WorkTurnComposer({
             </div>
           )}
           {!attachmentId ? (
-            <p className="mt-3 text-xs text-warning">This view cannot answer yet because its attachment expired. Refresh the Work.</p>
+            <p className="mt-3 text-xs text-warning">Connect to continue before answering this request.</p>
           ) : null}
         </div>
       ) : null}

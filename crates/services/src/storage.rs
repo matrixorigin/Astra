@@ -3448,7 +3448,6 @@ async fn ensure_core_schema_while_leased(
             transition_seq BIGINT NOT NULL,
             deadline_ms BIGINT NOT NULL,
             record_json LONGTEXT NOT NULL,
-            transition_receipts_json LONGTEXT NOT NULL,
             created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
             updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
             PRIMARY KEY (isolation_domain, owner_user_id, session_id, branch_id, handoff_id),

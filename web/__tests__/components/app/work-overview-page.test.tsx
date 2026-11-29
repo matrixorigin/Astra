@@ -5,6 +5,7 @@ import type {
   WorkBranchComparisonReportV2,
   WorkOverviewV1,
   WorkBranchInteractionPageV1,
+  WorkTranscriptPageV1,
 } from "@astra/sdk";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ComponentProps } from "react";
@@ -278,6 +279,22 @@ function committedAttachment(): WorkBranchAttachmentV1 {
     },
     attached_at: "2026-08-01T00:00:00Z",
     expires_at: "2026-08-01T00:15:00Z",
+  };
+}
+
+function transcriptWithHead(
+  head = committedAttachment().head,
+): WorkTranscriptPageV1 {
+  return {
+    schema_version: 1,
+    work_id: "work-1",
+    branch_id: "branch-1",
+    sync: "current",
+    canonical_head: head,
+    transcript_cursor: head,
+    items: [],
+    next_before_item_seq: null,
+    has_more: false,
   };
 }
 
@@ -824,38 +841,9 @@ test("resets the conversation composer when the selected approach changes", () =
   expect(screen.queryByDisplayValue("Only for the first approach")).not.toBeInTheDocument();
 });
 
-test("shows committed continuity without inferring activity from delivery state", () => {
+test("shows committed continuity in a read-only view", () => {
   render(
-    <TestWorkOverviewPage
-      initial={snapshot()}
-      attachment={
-        {
-          schema_version: 1,
-          work_id: "work-1",
-          branch_id: "branch-1",
-          attachment_id: "attachment-1",
-          attachment_epoch: 1,
-          branch_revision: 1,
-          mode: "read_only",
-          sync: "current",
-          control_basis: {
-            writer_epoch: 1,
-            canonical_root_hash: "a".repeat(64),
-          },
-          head: {
-            completed_turn: 2,
-            journal_event_seq: 4,
-            conversation_seq: 4,
-            canonical_root_hash: "a".repeat(64),
-            projection_schema: 2,
-            compaction_generation: 0,
-            config_version_id: null,
-          },
-          attached_at: "2026-08-01T00:00:00Z",
-          expires_at: "2026-08-01T00:15:00Z",
-        }
-      }
-    />,
+    <TestWorkOverviewPage initial={snapshot()} transcript={transcriptWithHead()} />,
   );
 
   expect(screen.getByText("Synced · 2 committed turns")).toBeVisible();
@@ -863,11 +851,29 @@ test("shows committed continuity without inferring activity from delivery state"
   expect(screen.queryByText(/^Working$/)).not.toBeInTheDocument();
 });
 
-test("creates an alternative only from the exact durable attachment head", async () => {
-  const attachment = committedAttachment();
-  createBranch.mockResolvedValue({ ok: true, operation: forkOperation() });
-  render(<TestWorkOverviewPage initial={snapshot()} attachment={attachment} />);
+test("forks from a newly committed turn without reconnecting", async () => {
+  const attachment = { ...committedAttachment(), head: null };
+  const initial = snapshot();
+  const { rerender } = render(
+    <TestWorkOverviewPage
+      initial={initial}
+      attachment={attachment}
+      transcript={transcriptWithHead(null)}
+    />,
+  );
 
+  expect(screen.getByText("Synced · no committed turns yet")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Start a separate approach" })).toBeDisabled();
+
+  const next = snapshot();
+  next.report.overview.delivery_branch.branch_revision = 2;
+  const transcript = transcriptWithHead();
+  rerender(
+    <TestWorkOverviewPage initial={next} attachment={attachment} transcript={transcript} />,
+  );
+
+  createBranch.mockResolvedValue({ ok: true, operation: forkOperation() });
+  expect(screen.getByText("Synced · 2 committed turns")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Start a separate approach" }));
 
   await waitFor(() => expect(createBranch).toHaveBeenCalledTimes(1));
@@ -875,10 +881,38 @@ test("creates an alternative only from the exact durable attachment head", async
     workId: "work-1",
     originBranchId: "branch-1",
     requestId: "work-alternative:00000000-0000-4000-8000-000000000001",
-    expectedBranchRevision: 1,
-    committedCursor: attachment.head,
+    expectedBranchRevision: 2,
+    committedCursor: transcript.canonical_head,
   });
   expect(push).toHaveBeenCalledWith("/works/work-1?branch=branch-2");
+});
+
+test("retries the same fork request after the committed turn advances", async () => {
+  const transcript = transcriptWithHead();
+  const { rerender } = render(
+    <TestWorkOverviewPage initial={snapshot()} transcript={transcript} />,
+  );
+  createBranch
+    .mockResolvedValueOnce({ ok: false, status: 503, code: "unavailable", retryable: true })
+    .mockResolvedValueOnce({ ok: true, operation: forkOperation() });
+
+  fireEvent.click(screen.getByRole("button", { name: "Start a separate approach" }));
+  await screen.findByText("Alternative creation did not finish. It is safe to try again.");
+
+  const next = snapshot();
+  next.report.overview.delivery_branch.branch_revision = 2;
+  const head = {
+    ...transcript.canonical_head!,
+    completed_turn: 3,
+    journal_event_seq: 6,
+    conversation_seq: 6,
+  };
+  rerender(<TestWorkOverviewPage initial={next} transcript={transcriptWithHead(head)} />);
+  expect(screen.getByText("Synced · 3 committed turns")).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: "Start a separate approach" }));
+  await waitFor(() => expect(createBranch).toHaveBeenCalledTimes(2));
+  expect(createBranch.mock.calls[1]).toEqual(createBranch.mock.calls[0]);
 });
 
 test("does not invent a fork boundary before any turn is committed", () => {
@@ -1354,7 +1388,7 @@ test("keeps pending creation observable and stops the same durable operation", a
   render(
     <TestWorkOverviewPage
       initial={snapshot()}
-      attachment={committedAttachment()}
+      transcript={transcriptWithHead()}
     />,
   );
 
@@ -1383,7 +1417,7 @@ test("bounds background observation when durable creation remains pending", asyn
     render(
       <TestWorkOverviewPage
         initial={snapshot()}
-        attachment={committedAttachment()}
+        transcript={transcriptWithHead()}
       />,
     );
 

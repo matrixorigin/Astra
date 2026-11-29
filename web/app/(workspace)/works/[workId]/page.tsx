@@ -55,7 +55,7 @@ export default async function WorkPage({
     };
     return (
       <WorkOverviewPage
-        key={branchId}
+        key={JSON.stringify([workId, branchId])}
         initial={initial}
         branchCatalog={catalog}
         selectedBranch={selectedBranch}

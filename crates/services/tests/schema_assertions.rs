@@ -291,14 +291,12 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
     for expected in ["last_event_seq", "retained_from_event_seq", "last_event_at"] {
         assert!(work.iter().any(|column| column == expected));
     }
-    let handoffs = column_names(&pool, &schema, "session_handoffs").await;
-    assert!(
-        handoffs
-            .iter()
-            .any(|column| column == "transition_receipts_json")
-    );
     let branch_columns = column_names(&pool, &schema, "work_branches").await;
-    for retired in ["last_proposal_seq", "pending_count", "criteria_set_revision_ref"] {
+    for retired in [
+        "last_proposal_seq",
+        "pending_count",
+        "criteria_set_revision_ref",
+    ] {
         assert!(
             !branch_columns.iter().any(|column| column == retired),
             "fresh Work branches must omit the retired column {retired}"
@@ -1803,11 +1801,11 @@ async fn phase1_run_durability_schema_contract() {
         "handoff records must carry the complete SessionKey"
     );
     assert!(
-        column_names(&pool, &schema, "session_handoffs")
+        !column_names(&pool, &schema, "session_handoffs")
             .await
             .iter()
             .any(|column| column == "transition_receipts_json"),
-        "handoff transitions retain an exact replay receipt with the handoff",
+        "handoff rows must not accumulate transition receipt history",
     );
     assert_eq!(
         index_columns(

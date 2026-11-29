@@ -152,7 +152,8 @@ export function WorkOverviewPage({
     "live" | "delayed" | "refreshing" | "unavailable"
   >("live");
   const actionIds = useRef(new Map<string, string>());
-  const forkRequestId = useRef<string | null>(null);
+  const [forkRequest, setForkRequest] =
+    useState<Parameters<typeof createWorkBranchAction>[0] | null>(null);
   const forkPollAttempt = useRef(0);
   const [forkOperation, setForkOperation] =
     useState<WorkBranchCreationOperationV1 | null>(null);
@@ -240,6 +241,14 @@ export function WorkOverviewPage({
 
   const overview = snapshot.report.overview;
   const branchId = selectedBranch.branch_id;
+  const currentTranscript =
+    transcript?.work_id === workId &&
+    transcript.branch_id === branchId &&
+    transcript.sync === "current"
+      ? transcript
+      : null;
+  const committedHead = currentTranscript?.canonical_head;
+  const canFork = forkRequest !== null || (committedHead?.completed_turn ?? 0) > 0;
   const currentObservation =
     branchActivity?.work_id === overview.work_id && branchActivity.branch_id === branchId
       ? branchActivity
@@ -393,7 +402,7 @@ export function WorkOverviewPage({
         return;
       }
       setForkOperation(null);
-      forkRequestId.current = null;
+      setForkRequest(null);
       if (operation.state === "succeeded" && operation.outcome === "created") {
         router.push(
           `/works/${encodeURIComponent(overview.work_id)}?branch=${encodeURIComponent(operation.child_branch_id)}`,
@@ -465,7 +474,7 @@ export function WorkOverviewPage({
   }, [acceptForkOperation, branchId, forkOperation, overview.work_id]);
 
   useEffect(() => {
-    forkRequestId.current = null;
+    setForkRequest(null);
     forkPollAttempt.current = 0;
     setForkOperation(null);
     setForkError(null);
@@ -732,23 +741,26 @@ export function WorkOverviewPage({
   }
 
   async function createAlternative() {
-    if (!attachment?.head || forkStarting || forkOperation?.state === "pending") return;
+    if (forkStarting || forkOperation?.state === "pending") return;
+    let request = forkRequest;
+    if (!request) {
+      if (!committedHead || committedHead.completed_turn === 0) return;
+      request = {
+        workId,
+        originBranchId: branchId,
+        requestId: `work-alternative:${crypto.randomUUID()}`,
+        expectedBranchRevision: selectedBranch.branch_revision,
+        committedCursor: committedHead,
+      };
+      setForkRequest(request);
+    }
     setForkError(null);
     setForkStarting(true);
     forkPollAttempt.current = 0;
-    const requestId =
-      forkRequestId.current ?? `work-alternative:${crypto.randomUUID()}`;
-    forkRequestId.current = requestId;
     try {
-      const result = await createWorkBranchAction({
-        workId: overview.work_id,
-        originBranchId: branchId,
-        requestId,
-        expectedBranchRevision: attachment.branch_revision,
-        committedCursor: attachment.head,
-      });
+      const result = await createWorkBranchAction(request);
       if (!result.ok) {
-        if (!result.retryable) forkRequestId.current = null;
+        if (!result.retryable) setForkRequest(null);
         setForkError(
           result.retryable
             ? "Alternative creation did not finish. It is safe to try again."
@@ -781,7 +793,7 @@ export function WorkOverviewPage({
         );
         return;
       }
-      forkRequestId.current = null;
+      setForkRequest(null);
       forkPollAttempt.current = 0;
       setForkOperation(null);
       setForkError("Alternative creation stopped before it became visible.");
@@ -821,11 +833,11 @@ export function WorkOverviewPage({
               {overview.goal.goal}
             </h1>
             <p className="mt-3 text-xs tabular-nums text-text-muted">
-              {attachment
-                ? attachment.head
-                  ? `Synced · ${attachment.head.completed_turn} committed ${attachment.head.completed_turn === 1 ? "turn" : "turns"}`
+              {currentTranscript
+                ? committedHead?.completed_turn
+                  ? `Synced · ${committedHead.completed_turn} committed ${committedHead.completed_turn === 1 ? "turn" : "turns"}`
                   : "Synced · no committed turns yet"
-                  : "Viewing this branch"}
+                : "Viewing this branch"}
             </p>
             <p
               className="mt-2 text-xs font-medium text-text-secondary"
@@ -880,7 +892,7 @@ export function WorkOverviewPage({
           disabled={connecting}
           onClick={() => void connect()}
         >
-          {connecting ? "Connecting…" : attachment ? "Reconnect" : "Connect to continue"}
+          {connecting ? "Connecting…" : attachment ? "Reconnect to Work" : "Connect to continue"}
         </Button>
 
         {connectionError ? (
@@ -916,9 +928,11 @@ export function WorkOverviewPage({
                     {isDeliveryBranch ? "Main result" : `Alternative · ${branchLabel}`}
                   </p>
                   <p className="mt-1 text-xs leading-5 text-text-muted">
-                    {attachment?.head
-                      ? "Start a separate approach from this saved turn. The current turn keeps running here; the new approach gets its own checks."
-                      : "Save the first turn before starting a separate approach."}
+                    {canFork
+                      ? "Start a separate approach from a saved turn. The current approach can keep running."
+                      : currentTranscript
+                        ? "Save the first turn before starting a separate approach."
+                        : "The saved turn is unavailable. Refresh to try again."}
                   </p>
                   {selectedBranch.materialization ? (
                     <ForkMaterializationSummary
@@ -974,7 +988,7 @@ export function WorkOverviewPage({
                       size="sm"
                       variant="secondary"
                       leadingIcon={GitFork}
-                      disabled={!attachment?.head || forkStarting}
+                      disabled={!canFork || forkStarting}
                       onClick={() => void createAlternative()}
                     >
                       {forkStarting ? "Creating…" : "Start a separate approach"}

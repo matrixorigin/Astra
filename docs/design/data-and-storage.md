@@ -58,8 +58,9 @@ table manifest with the readiness version in one fenced update. The account
 row owns the two built-in role grants, `astra_admin` and `astra_user`. The
 runtime sweeper row retains its tool-compaction cursor across lease takeovers.
 Work replay reads the high-water mark and retained floor from the Work root
-together with the bounded activity page. Session handoff transitions and their
-idempotency receipts commit in the same handoff row. Trusted model endpoints
+together with the bounded activity page. Each Session handoff transition
+commits its exact retry receipt in the existing session operation receipt table
+in the same transaction as the current handoff update. Trusted model endpoints
 keep their exact host and port rules in a reserved admin configuration namespace.
 
 Work goals can include completion requirements in ordinary language. Execution

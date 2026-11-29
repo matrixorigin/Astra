@@ -42,8 +42,9 @@ function operationStateLabel(operation: WorkExecutionSwitchOperationV1): string 
 
 function actionErrorMessage(code: string): string {
   switch (code) {
+    case "attachment_fenced":
     case "controller_attachment_required":
-      return "Take control of this Work here before choosing another device.";
+      return "Connect or reconnect to Work before choosing another device.";
     case "execution_switch_conflict":
     case "execution_binding_fenced":
       return "This Work changed elsewhere. Refresh to see the device that owns the next turn.";
