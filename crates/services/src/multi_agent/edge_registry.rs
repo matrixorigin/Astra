@@ -11,8 +11,11 @@ use super::metrics::SharedMultiAgentMetrics;
 use crate::cancellation_safe_db::{CancellationSafePoolConnection, CancellationSafeTransaction};
 use crate::db_row::RowExt as EdgeRegistryDbRow;
 
+mod heartbeats;
+
 const CURRENT_READ_MAX_ATTEMPTS: u32 = 6;
 const CURRENT_READ_BASE_BACKOFF_MS: u64 = 25;
+const CONNECTED_STATUS_MAX_AGE_SECS: u16 = 90;
 pub const WORK_ATTESTATION_TOOL: &str = "bash";
 /// Server-validated support for Work attestation through the WebSocket relay.
 pub const WORK_ATTESTATION_CAPABILITY: &str = "work_workspace_attestation_v1";
@@ -530,6 +533,22 @@ pub trait EdgeRegistryService: Send + Sync {
         registration_claim_id: Option<&str>,
     ) -> Result<(), HeartbeatError>;
 
+    /// Renew a published socket using the registry identity returned by its
+    /// registration. Durable stores can share this write across sockets.
+    async fn heartbeat_connected(
+        &self,
+        lease: &EdgeRegistrationLease,
+    ) -> Result<(), HeartbeatError> {
+        let edge = &lease.current;
+        self.heartbeat(
+            &edge.user_id,
+            &edge.edge_agent_id,
+            &edge.edge_id,
+            lease.claim_id.as_deref(),
+        )
+        .await
+    }
+
     /// Find the most-recently-active registry record for a given edge_agent_id,
     /// scoped to a workspace when `workspace_id` is `Some`.  Used by the
     /// cross-pod dispatch path to locate a sandbox edge registered under a
@@ -546,6 +565,19 @@ pub trait EdgeRegistryService: Send + Sync {
         edge_agent_id: &str,
         workspace_id: Option<&str>,
     ) -> Result<Option<EdgeAgentRecord>, String>;
+
+    /// Resolve a pinned agent within a known registry owner.
+    async fn find_by_user_and_agent(
+        &self,
+        user_id: &str,
+        edge_agent_id: &str,
+    ) -> Result<Option<EdgeAgentRecord>, String> {
+        Ok(self
+            .list_by_user(user_id)
+            .await?
+            .into_iter()
+            .find(|edge| edge.edge_agent_id == edge_agent_id))
+    }
 
     /// Find one active Edge owned by this exact user, agent identity, and
     /// workspace scope. The owner predicate is part of the lookup contract so
@@ -592,6 +624,15 @@ pub trait EdgeRegistryService: Send + Sync {
 
     /// List all registered edge agents for a user (for cross-pod dispatch routing).
     async fn list_by_user(&self, user_id: &str) -> Result<Vec<EdgeAgentRecord>, String>;
+
+    /// Read fresh published connections with the durable store's clock.
+    /// A backend without a durable registry leaves status to the socket pool.
+    async fn list_connected_by_user(
+        &self,
+        _user_id: &str,
+    ) -> Result<Option<Vec<EdgeAgentRecord>>, String> {
+        Ok(None)
+    }
 
     /// Remove only the exact connection incarnation registered by this socket.
     /// Durable backends retain an inactive, non-routable owner row so a later
@@ -642,6 +683,7 @@ pub trait EdgeRegistryService: Send + Sync {
 pub struct DatabaseEdgeRegistryService {
     pool: sqlx::Pool<sqlx::MySql>,
     metrics: Option<SharedMultiAgentMetrics>,
+    heartbeat_batcher: Option<heartbeats::HeartbeatBatcher>,
 }
 
 impl DatabaseEdgeRegistryService {
@@ -649,19 +691,47 @@ impl DatabaseEdgeRegistryService {
         Self {
             pool,
             metrics: None,
+            heartbeat_batcher: None,
         }
     }
 
     pub fn from_shared(shared: &astra_core::SharedPool) -> Self {
-        Self {
-            pool: shared.get().clone(),
-            metrics: None,
-        }
+        Self::new(shared.get().clone())
     }
 
     pub fn with_metrics(mut self, metrics: SharedMultiAgentMetrics) -> Self {
         self.metrics = Some(metrics);
         self
+    }
+
+    pub fn with_batched_heartbeats(mut self) -> Self {
+        self.heartbeat_batcher = Some(heartbeats::HeartbeatBatcher::start(self.pool.clone()));
+        self
+    }
+
+    async fn list_published_by_user(
+        &self,
+        user_id: &str,
+        max_age_secs: Option<u16>,
+    ) -> Result<Vec<EdgeAgentRecord>, String> {
+        let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(format!(
+            "SELECT {EDGE_AGENT_RECORD_COLUMNS} FROM edge_agent_registry
+             WHERE registration_state = 1 AND user_id = "
+        ));
+        query.push_bind(user_id);
+        if let Some(max_age_secs) = max_age_secs {
+            query
+                .push(" AND last_heartbeat_at >= DATE_SUB(NOW(6), INTERVAL ")
+                .push_bind(max_age_secs)
+                .push(" SECOND)");
+        }
+        query.push(" ORDER BY last_heartbeat_at DESC");
+        let rows = query
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("edge_registry list published edges: {e}"))?;
+        rows.iter().map(decode_edge_agent_record).collect()
     }
 
     async fn load_registration_state_for_update(
@@ -1737,6 +1807,25 @@ impl EdgeRegistryService for DatabaseEdgeRegistryService {
         }
         Ok(())
     }
+
+    async fn heartbeat_connected(
+        &self,
+        lease: &EdgeRegistrationLease,
+    ) -> Result<(), HeartbeatError> {
+        let edge = &lease.current;
+        if let Some(batcher) = &self.heartbeat_batcher
+            && batcher.renew(edge).await?
+        {
+            return Ok(());
+        }
+        self.heartbeat(
+            &edge.user_id,
+            &edge.edge_agent_id,
+            &edge.edge_id,
+            lease.claim_id.as_deref(),
+        )
+        .await
+    }
     #[tracing::instrument(skip(self), fields(user_id = %user_id, edge_agent_id = %edge_agent_id))]
     async fn unregister_generation(
         &self,
@@ -1873,45 +1962,50 @@ impl EdgeRegistryService for DatabaseEdgeRegistryService {
     }
 
     #[tracing::instrument(skip(self), fields(user_id = %user_id, edge_agent_id = %edge_agent_id))]
+    async fn find_by_user_and_agent(
+        &self,
+        user_id: &str,
+        edge_agent_id: &str,
+    ) -> Result<Option<EdgeAgentRecord>, String> {
+        let lookup_sql = format!(
+            "SELECT {EDGE_AGENT_RECORD_COLUMNS} FROM edge_agent_registry \
+             WHERE user_id = ? AND edge_agent_id = ? AND registration_state = 1"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(lookup_sql))
+            .bind(user_id)
+            .bind(edge_agent_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("edge_registry find_by_user_and_agent: {e}"))?;
+        let record = row.as_ref().map(decode_edge_agent_record).transpose()?;
+        Ok(record.filter(|edge| edge.user_id == user_id && edge.edge_agent_id == edge_agent_id))
+    }
+
     async fn find_by_user_agent_and_workspace(
         &self,
         user_id: &str,
         edge_agent_id: &str,
         workspace_id: Option<&str>,
     ) -> Result<Option<EdgeAgentRecord>, String> {
-        let lookup_sql = format!(
-            "SELECT {EDGE_AGENT_RECORD_COLUMNS} FROM edge_agent_registry \
-             WHERE user_id = ? AND edge_agent_id = ? \
-               AND registration_state = 1 \
-               AND ((? IS NOT NULL AND workspace_id = ?) OR (? IS NULL AND workspace_id IS NULL)) \
-             LIMIT 1"
-        );
-        let row = sqlx::query(sqlx::AssertSqlSafe(lookup_sql))
-            .bind(user_id)
-            .bind(edge_agent_id)
-            .bind(workspace_id)
-            .bind(workspace_id)
-            .bind(workspace_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| format!("edge_registry find_by_user_agent_and_workspace: {e}"))?;
-        row.as_ref().map(decode_edge_agent_record).transpose()
+        Ok(self
+            .find_by_user_and_agent(user_id, edge_agent_id)
+            .await?
+            .filter(|edge| edge.workspace_id.as_deref() == workspace_id))
     }
 
     #[tracing::instrument(skip(self), fields(user_id = %user_id))]
     async fn list_by_user(&self, user_id: &str) -> Result<Vec<EdgeAgentRecord>, String> {
-        let list_sql = format!(
-            "SELECT {EDGE_AGENT_RECORD_COLUMNS} FROM edge_agent_registry \
-             WHERE user_id = ? AND registration_state = 1 \
-             ORDER BY last_heartbeat_at DESC"
-        );
-        let rows = sqlx::query(sqlx::AssertSqlSafe(list_sql))
-            .bind(user_id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| format!("edge_registry list_by_user: {e}"))?;
+        self.list_published_by_user(user_id, None).await
+    }
 
-        rows.iter().map(decode_edge_agent_record).collect()
+    #[tracing::instrument(skip(self), fields(user_id = %user_id))]
+    async fn list_connected_by_user(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<Vec<EdgeAgentRecord>>, String> {
+        self.list_published_by_user(user_id, Some(CONNECTED_STATUS_MAX_AGE_SECS))
+            .await
+            .map(Some)
     }
 
     #[tracing::instrument(skip(self), fields(user_id = %user_id))]

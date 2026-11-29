@@ -190,13 +190,12 @@ they did not run; an uncertain outcome is not retried as a known failure.
 Server and Edge use the same round-trip-safe floating-point parser. Deploy them
 together; requests produced with an older parser are not rewritten on replay.
 There is no per-socket periodic dispatch query during normal observation.
-The observer batches up to 1,024 connected targets and uses the
-status-leading dispatch index. Its SQL can match cross-pairs; only exact local
-subscriptions are notified. Idle sweeps wait 500 ms, so a remote admission
+The observer batches up to 1,024 connected targets and joins pending dispatches
+to exact owner and Edge pairs. Idle sweeps wait 500 ms, so a remote admission
 after an idle sweep can take that long to be observed. The index permits a
 status-prefix scan without reading completed history; the chosen plan depends
-on MatrixOne. Each Server may still scan the global pending backlog and the
-database may aggregate cross-pairs.
+on MatrixOne. A Server may scan the global pending prefix when it observes an
+active backlog. Only matched targets reach grouping and delivery.
 A stalled observation query wakes connections for bounded-concurrency
 individual probes; failed batches also trigger their own recovery probes.
 Result acknowledgements and retirement notices use the bounded writer queue.
@@ -297,10 +296,17 @@ outcome remains unknown where another delivery path cannot be ruled out.
 Expiry after polling closes the writer so buffered bytes
 cannot be flushed by later work. A shorter-lived request can still expire
 behind older reservations when retained payloads fill the shared byte budget.
-The generation-fenced registration heartbeat is polled beside frame reads.
-Each attempt has a ten-second limit and is cancelled on disconnect. Three
-consecutive storage failures retire the socket. A cancelled heartbeat checkout
-is closed so the pool cannot reuse it while a response is still pending.
+Sockets spread their first heartbeat over the first 30 seconds and renew every
+30 seconds thereafter. Heartbeat waits run beside frame reads and have a
+ten-second limit. The Server groups 5 to 64 published generations per update
+with a 500 ms collection window and at most two batches in flight. Smaller
+groups use the per-generation path. The bulk SQL matches the registry primary
+key, active state, and exact connection. The shared checkout uses a one-second
+database lock wait during the bulk write, then restores its original setting
+before reuse. An incomplete receipt, a lock conflict, or overlapping
+generations use the existing generation-scoped renewal. Three consecutive
+storage failures retire the socket. Closed sockets release their queued
+waits. A cancelled SQL checkout is closed before reuse.
 The CLI native delivery mode renews through that WebSocket. Generic interactive
 HTTP registration and its heartbeat are started only for the HTTP delivery mode.
 Registry cleanup has a single generation-fenced owner and runs independently
@@ -392,9 +398,11 @@ and `agent_runs` has a `(user_id, run_id)` primary key. The actual cleanup
 plan depends on MatrixOne's optimizer.
 
 The registry records the last heartbeat on the owner-scoped Edge row. Service
-status orders that owner's records by heartbeat when it reads them. The fresh
-schema keeps the owner and agent keys for lookup, so a periodic heartbeat
-updates one base row without a heartbeat index entry.
+status uses the database clock to select published rows fresh within 90
+seconds before decoding capabilities. Connection age comes from the exact
+local generation. Pinned native dispatch resolves its owner and Edge by
+connection key before applying the workspace and capability checks. Durable
+dispatch to a pinned same-owner Edge also loads just that registry record.
 
 Work workspace attestation uses durable relay admission even when the Edge
 socket is local. The relay checks the selected connection incarnation, its

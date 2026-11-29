@@ -1507,8 +1507,10 @@ async fn handle_edge_connection(
     let read_loop = async {
         let heartbeat = async {
             let cadence = Duration::from_secs(EDGE_HEARTBEAT_INTERVAL_SECS);
+            let first_delay =
+                Duration::from_millis(fastrand::u64(1_000..=EDGE_HEARTBEAT_INTERVAL_SECS * 1_000));
             let mut ticks =
-                tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
+                tokio::time::interval_at(tokio::time::Instant::now() + first_delay, cadence);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut failures = 0;
             loop {
@@ -1517,12 +1519,7 @@ async fn handle_edge_connection(
                 pong_wake.notify_one();
                 let result = tokio::time::timeout(
                     EDGE_HEARTBEAT_ATTEMPT_TIMEOUT,
-                    edge_registry.heartbeat(
-                        &user_id,
-                        &edge_agent_id,
-                        &edge_id_for_registry,
-                        registration_lease.claim_id.as_deref(),
-                    ),
+                    edge_registry.heartbeat_connected(&registration_lease),
                 )
                 .await
                 .unwrap_or_else(|_| {

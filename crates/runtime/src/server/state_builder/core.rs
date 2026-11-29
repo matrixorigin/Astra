@@ -227,7 +227,9 @@ pub(super) fn install_execution_services(
     }
     let metrics = state.multi_agent_metrics.clone();
     let edge_registry_service: Arc<dyn EdgeRegistryService> = Arc::new(
-        DatabaseEdgeRegistryService::from_shared(shared_pool).with_metrics(metrics.clone()),
+        DatabaseEdgeRegistryService::from_shared(shared_pool)
+            .with_metrics(metrics.clone())
+            .with_batched_heartbeats(),
     );
     let edge_dispatch_service: Arc<dyn EdgeDispatchService> = Arc::new(
         DatabaseEdgeDispatchService::from_shared(shared_pool).with_metrics(metrics.clone()),
