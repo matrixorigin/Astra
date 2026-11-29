@@ -19,7 +19,6 @@ impl WorkProposalInvocationIdentity<'_> {
     fn digest(&self, kind: WorkProposalKind) -> Result<String, String> {
         let domain = match kind {
             WorkProposalKind::PlanPatch => "work-plan-invocation-v1",
-            WorkProposalKind::CriteriaSet => "work-criteria-invocation-v1",
         };
         let mut hasher = Sha256::new();
         for segment in [
@@ -56,7 +55,6 @@ impl WorkProposalInvocationIdentity<'_> {
             .map_err(|e| e.to_string())?;
         let argument_domain: &[u8] = match kind {
             WorkProposalKind::PlanPatch => b"work-plan-arguments-v1",
-            WorkProposalKind::CriteriaSet => b"work-criteria-arguments-v1",
         };
         let mut hasher = Sha256::new();
         hasher.update(argument_domain);

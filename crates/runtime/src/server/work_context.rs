@@ -79,7 +79,6 @@ fn canonical_work_context_payload(page: &WorkTaskGraphPage) -> Value {
                 "delivery_summary_authority": "model_derived_non_authoritative",
                 "blocker_kind": item.delivery.blocker_kind,
                 "unavailable_capabilities": item.delivery.unavailable_capabilities,
-                "verification_status": item.verification.status,
             })
         })
         .collect::<Vec<_>>();
@@ -93,7 +92,6 @@ fn canonical_work_context_payload(page: &WorkTaskGraphPage) -> Value {
         "branch_id": basis.branch_id,
         "graph_revision": basis.graph_revision,
         "goal": bounded_text(basis.goal.as_str()),
-        "criteria_member_count": basis.criteria_member_count,
         "task_count": page.items().total,
         "tasks": tasks,
         "has_more_tasks": page.next_cursor().is_some(),

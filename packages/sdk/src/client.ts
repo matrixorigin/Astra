@@ -85,12 +85,6 @@ import type {
   WorkDeliverySelectionInputV1,
   WorkDeliverySelectionReceiptV1,
   WorkTranscriptPageV1,
-  WorkCriteriaCursorV1,
-  WorkCriteriaPageV1,
-  WorkCriteriaProposalDecisionInput,
-  WorkCriteriaProposalDetailV1,
-  WorkCriteriaProposalListV1,
-  WorkCriteriaProposalSummaryV1,
   WorkObservationReportV1,
   WorkEventPageV1,
   WorkTaskGraphCursorV1,
@@ -172,7 +166,6 @@ import {
   workBranchesPath,
   workBranchComparisonsPath,
   workActionsPath,
-  workCriteriaPath,
   workEventsPath,
   workBranchTurnsPath,
   workBranchInteractionsPath,
@@ -195,9 +188,6 @@ import {
   workBranchExecutionSwitchPath,
   workBranchExecutionSwitchRetryPath,
   workSessionBindingPath,
-  workBranchCriteriaProposalsPath,
-  workBranchCriteriaProposalPath,
-  workBranchCriteriaProposalDecisionPath,
 } from "./paths";
 import { SSEClient, readSseReplay } from "./sse-client";
 import {
@@ -219,10 +209,6 @@ import {
   decodeWorkDeliverySelectionReceiptV1,
   decodeWorkConversationHeadV1,
   decodeWorkTranscriptPageV1,
-  decodeWorkCriteriaPageV1,
-  decodeWorkCriteriaProposalDetailV1,
-  decodeWorkCriteriaProposalListV1,
-  decodeWorkCriteriaProposalSummaryV1,
   decodeWorkEventPageV1,
   decodeWorkTaskGraphPageV2,
   decodeWorkSessionBindingV1,
@@ -913,77 +899,9 @@ export class AstraClient {
         "goal must be non-empty and at most 8192 UTF-8 bytes",
       );
     }
-    if (!Array.isArray(input.criteria) || input.criteria.length > 128) {
-      throw new TypeError("criteria must be an array with at most 128 members");
-    }
-    const criterionIds = new Set<string>();
-    let criteriaPayloadBytes = 0;
-    const criteria = input.criteria.map((criterion) => {
-      if (
-        criterion.criterionId.length === 0 ||
-        criterion.criterionId.length > 64 ||
-        criterion.criterionId === "." ||
-        criterion.criterionId === ".." ||
-        !/^[A-Za-z0-9._-]+$/.test(criterion.criterionId)
-      ) {
-        throw new TypeError(
-          "criterionId must be a safe resource identity of at most 64 characters",
-        );
-      }
-      if (criterionIds.has(criterion.criterionId)) {
-        throw new TypeError(`criteria repeats criterionId ${criterion.criterionId}`);
-      }
-      criterionIds.add(criterion.criterionId);
-      if (
-        criterion.kind !== "command_check" &&
-        criterion.kind !== "test_check" &&
-        criterion.kind !== "human_review"
-      ) {
-        throw new TypeError("criterion kind is not supported by Start Work");
-      }
-      const statementBytes = new TextEncoder().encode(criterion.statement).length;
-      if (criterion.statement.trim().length === 0 || statementBytes > 16 * 1024) {
-        throw new TypeError(
-          "criterion statement must be non-empty and at most 16384 UTF-8 bytes",
-        );
-      }
-      criteriaPayloadBytes += criterion.criterionId.length + statementBytes;
-      if (criterion.kind === "human_review") {
-        return {
-          criterion_id: criterion.criterionId,
-          kind: criterion.kind,
-          statement: criterion.statement,
-        };
-      }
-      const commandBytes = new TextEncoder().encode(criterion.command).length;
-      if (criterion.command.trim().length === 0 || commandBytes > 64 * 1024) {
-        throw new TypeError(
-          "criterion command must be non-empty and at most 65536 UTF-8 bytes",
-        );
-      }
-      criteriaPayloadBytes += commandBytes;
-      return {
-        criterion_id: criterion.criterionId,
-        kind: criterion.kind,
-        statement: criterion.statement,
-        command: criterion.command,
-      };
-    });
-    if (criteriaPayloadBytes > 1024 * 1024) {
-      throw new TypeError(
-        "criterion definitions must total at most 1048576 UTF-8 bytes",
-      );
-    }
-    criteria.sort((left, right) =>
-      left.criterion_id < right.criterion_id
-        ? -1
-        : left.criterion_id > right.criterion_id
-          ? 1
-          : 0,
-    );
     const raw = await this.post<unknown>(
       PATH_WORKS,
-      { request_id: input.requestId, goal: input.goal, criteria },
+      { request_id: input.requestId, goal: input.goal },
       { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
     );
     return decodeWorkObservationReportV1(raw);
@@ -1205,7 +1123,6 @@ export class AstraClient {
       ["expectedWorkRevision", input.expectedWorkRevision],
       ["expectedBranchRevision", input.expectedBranchRevision],
       ["expectedGoalRevision", input.expectedGoalRevision],
-      ["expectedCriteriaSetRevision", input.expectedCriteriaSetRevision],
       ["expectedGraphRevision", input.expectedGraphRevision],
     ] as const) {
       if (!Number.isSafeInteger(revision) || revision < 1) {
@@ -1229,7 +1146,6 @@ export class AstraClient {
           branch_id: input.branchId,
           expected_branch_revision: input.expectedBranchRevision,
           expected_goal_revision: input.expectedGoalRevision,
-          expected_criteria_set_revision: input.expectedCriteriaSetRevision,
           expected_graph_revision: input.expectedGraphRevision,
           expected_subject:
             input.expectedSubject === null
@@ -1239,7 +1155,6 @@ export class AstraClient {
                   subject_ref: input.expectedSubject.subjectRef,
                   subject_revision: input.expectedSubject.subjectRevision,
                 },
-          expected_evidence_manifest_hash: input.expectedEvidenceManifestHash,
         },
       },
       { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
@@ -1250,8 +1165,7 @@ export class AstraClient {
       receipt.request_id !== input.requestId ||
       receipt.delivery_branch_id !== input.branchId ||
       receipt.branch_revision !== input.expectedBranchRevision ||
-      receipt.graph_revision !== input.expectedGraphRevision ||
-      receipt.evidence_manifest_hash !== input.expectedEvidenceManifestHash
+      receipt.graph_revision !== input.expectedGraphRevision
     ) {
       throw new TypeError("Work delivery selection receipt disagrees with the request");
     }
@@ -1611,142 +1525,6 @@ export class AstraClient {
       throw new TypeError("Work transcript identity disagrees with the requested branch");
     }
     return page;
-  }
-
-  /** Read one bounded, revision-pinned slice of accepted Done-when criteria. */
-  async getWorkCriteria(
-    workId: string,
-    options: { cursor?: WorkCriteriaCursorV1; limit?: number } = {},
-  ): Promise<WorkCriteriaPageV1> {
-    const cursor = options.cursor;
-    if (
-      cursor !== undefined &&
-      (!Number.isSafeInteger(cursor.criteria_set_revision) ||
-        cursor.criteria_set_revision < 1 ||
-        !Number.isSafeInteger(cursor.offset) ||
-        cursor.offset < 0 ||
-        cursor.offset > 128)
-    ) {
-      throw new TypeError("cursor is not a bounded canonical Work criteria cursor");
-    }
-    if (
-      options.limit !== undefined &&
-      (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 8)
-    ) {
-      throw new TypeError("limit must be a safe integer between 1 and 8");
-    }
-    const raw = await this.fetch<unknown>(
-      `${workCriteriaPath(workId)}${buildQueryString({
-        criteria_set_revision: cursor?.criteria_set_revision,
-        offset: cursor?.offset,
-        limit: options.limit,
-      })}`,
-      { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
-    );
-    const page = decodeWorkCriteriaPageV1(raw);
-    if (page.basis.work_id !== workId) {
-      throw new TypeError("Work criteria page belongs to a different Work");
-    }
-    if (
-      cursor !== undefined &&
-      (page.cursor.criteria_set_revision !== cursor.criteria_set_revision ||
-        page.cursor.offset !== cursor.offset)
-    ) {
-      throw new TypeError("Work criteria page does not continue the requested cursor");
-    }
-    return page;
-  }
-
-  /** Discover the bounded pending Done-when proposal inbox for one branch. */
-  async listWorkCriteriaProposals(
-    workId: string,
-    branchId: string,
-  ): Promise<WorkCriteriaProposalListV1> {
-    const raw = await this.fetch<unknown>(
-      workBranchCriteriaProposalsPath(workId, branchId),
-      { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
-    );
-    const list = decodeWorkCriteriaProposalListV1(raw);
-    if (list.work_id !== workId || list.branch_id !== branchId) {
-      throw new TypeError("Work criteria proposal inbox belongs to a different branch");
-    }
-    return list;
-  }
-
-  /** Load one exact provisional Done-when payload for review. */
-  async getWorkCriteriaProposal(
-    workId: string,
-    branchId: string,
-    proposalId: string,
-  ): Promise<WorkCriteriaProposalDetailV1> {
-    const raw = await this.fetch<unknown>(
-      workBranchCriteriaProposalPath(workId, branchId, proposalId),
-      { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
-    );
-    const detail = decodeWorkCriteriaProposalDetailV1(raw);
-    if (
-      detail.proposal.work_id !== workId ||
-      detail.proposal.branch_id !== branchId ||
-      detail.proposal.proposal_id !== proposalId
-    ) {
-      throw new TypeError("Work criteria proposal response has a different identity");
-    }
-    return detail;
-  }
-
-  /** Accept or reject one immutable proposal using its full observed basis. */
-  async resolveWorkCriteriaProposal(
-    workId: string,
-    branchId: string,
-    proposal: WorkCriteriaProposalSummaryV1,
-    input: WorkCriteriaProposalDecisionInput,
-  ): Promise<WorkCriteriaProposalDetailV1> {
-    const exactProposal = decodeWorkCriteriaProposalSummaryV1(proposal);
-    if (
-      exactProposal.work_id !== workId ||
-      exactProposal.branch_id !== branchId ||
-      exactProposal.status !== "pending"
-    ) {
-      throw new TypeError("only a pending proposal from the requested branch can be resolved");
-    }
-    try {
-      assertWorkRequestId(input.requestId);
-    } catch {
-      throw new TypeError("proposal decision must have a typed action and bounded requestId");
-    }
-    if (input.decision !== "accept" && input.decision !== "reject") {
-      throw new TypeError("proposal decision must have a typed action and bounded requestId");
-    }
-    const raw = await this.put<unknown>(
-      workBranchCriteriaProposalDecisionPath(
-        workId,
-        branchId,
-        exactProposal.proposal_id,
-      ),
-      {
-        request_id: input.requestId,
-        decision: input.decision,
-        payload_hash: exactProposal.payload_hash,
-        expected_work_revision: exactProposal.basis.work_revision,
-        expected_goal_revision: exactProposal.basis.goal_revision,
-        expected_criteria_set_revision: exactProposal.basis.criteria_set_revision,
-        expected_branch_revision: exactProposal.basis.branch_revision,
-        expected_graph_revision: exactProposal.basis.graph_revision,
-      },
-      { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
-    );
-    const detail = decodeWorkCriteriaProposalDetailV1(raw);
-    if (
-      detail.proposal.work_id !== workId ||
-      detail.proposal.branch_id !== branchId ||
-      detail.proposal.proposal_id !== exactProposal.proposal_id ||
-      detail.proposal.payload_hash !== exactProposal.payload_hash ||
-      detail.proposal.status !==
-        (input.decision === "accept" ? "accepted" : "rejected")
-    ) {
-      throw new TypeError("Work criteria proposal resolution is not the requested action");
-    }
-    return detail;
   }
 
   /** Read a bounded semantic event page. */

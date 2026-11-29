@@ -6,13 +6,9 @@
     "work_revision": 1,
     "goal_revision": 1,
     "goal": "Ship a bounded planning context.",
-    "criteria_set_revision": 1,
-    "criteria_member_count": 0,
-    "criteria_manifest_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "branch_id": "branch-1",
     "branch_revision": 1,
     "branch_goal_revision": 1,
-    "branch_criteria_set_revision": 1,
     "branch_basis_graph_revision": 1,
     "graph_revision": 1,
     "graph_item_count": 2,
@@ -58,26 +54,6 @@
           "summary": "migration applied",
           "blocker_kind": null,
           "unavailable_capabilities": []
-        },
-        "verification": {
-          "status": "evidence_available",
-          "latest_check": {
-            "check_run_id": "check-1",
-            "criterion": {
-              "criterion_id": "criterion-1",
-              "revision": 1
-            },
-            "criterion_set_revision": 1,
-            "graph_revision": 1,
-            "verifier_kind": "test",
-            "outcome": "passed",
-            "coverage": "complete",
-            "subject_revision": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-            "evidence_ref_count": 1,
-            "produced_at": "2026-08-01T12:00:00Z",
-            "expires_at": null,
-            "freshness": "current"
-          }
         }
       }
     ]

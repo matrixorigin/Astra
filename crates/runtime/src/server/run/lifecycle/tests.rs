@@ -1946,7 +1946,6 @@ async fn exercise_primary_attempt_continuation(fixture: ContinuationFixture) {
                 .expect("intent"),
                 goal: WorkGoal::parse("Resume one durable task across a run boundary.")
                     .expect("goal"),
-                criteria: Vec::new(),
             })
             .expect("genesis"),
         )
@@ -1974,8 +1973,8 @@ async fn exercise_primary_attempt_continuation(fixture: ContinuationFixture) {
         )
         .await
         .expect("initialize server execution binding");
-    let proposed = repository
-        .propose_plan(astra_services::work::NewWorkPlanProposal {
+    repository
+        .apply_plan_patch(astra_services::work::NewWorkPlanProposal {
             owner_id: owner_id.clone(),
             work_id: work_id.clone(),
             branch_id: branch_id.clone(),
@@ -1995,7 +1994,6 @@ async fn exercise_primary_attempt_continuation(fixture: ContinuationFixture) {
             proposal_id: astra_services::work::WorkProposalId::parse(format!("continuation-proposal-{}", Uuid::new_v4())).expect("proposal"),
             expected_work_revision: astra_services::work::WorkRevision::INITIAL,
             expected_goal_revision: astra_services::work::GoalRevision::INITIAL,
-            expected_criteria_set_revision: astra_services::work::CriterionSetRevision::INITIAL,
             source_kind: astra_services::work::WorkProposalSourceKind::Model,
             revisions: Vec::new(),
             dependency_removals: Vec::new(),
@@ -2003,24 +2001,6 @@ async fn exercise_primary_attempt_continuation(fixture: ContinuationFixture) {
         })
         .await
         .expect("replace graph");
-
-    repository
-        .accept_plan_proposal(astra_services::work::WorkPlanProposalAcceptance {
-            owner_id: proposed.proposal.owner_id.clone(),
-            work_id: proposed.proposal.work_id.clone(),
-            branch_id: proposed.proposal.branch_id.clone(),
-            proposal_id: proposed.proposal.proposal_id.clone(),
-            payload_hash: proposed.payload_hash.clone(),
-            expected_work_revision: proposed.proposal.expected_work_revision,
-            expected_goal_revision: proposed.proposal.expected_goal_revision,
-            expected_criteria_set_revision: proposed.proposal.expected_criteria_set_revision,
-            expected_branch_revision: proposed.proposal.expected_branch_revision,
-            expected_graph_revision: proposed.proposal.expected_graph_revision,
-            resolution_ref: WorkChangeRef::parse(format!("accept-continuation-{}", Uuid::new_v4()))
-                .expect("resolution"),
-        })
-        .await
-        .expect("accept continuation plan");
 
     if matches!(fixture, ContinuationFixture::Unassigned) {
         exercise_primary_continuation_entry(
@@ -14646,7 +14626,6 @@ async fn work_runtime_binding_validation_is_explicit_owner_safe_and_branch_exact
                 original_intent_ref: OriginalIntentRef::parse(format!("intent-{}", Uuid::new_v4()))
                     .expect("intent"),
                 goal: WorkGoal::parse("Validate the explicit Work runtime binding.").expect("goal"),
-                criteria: Vec::new(),
             })
             .expect("Work genesis"),
         )
@@ -14980,7 +14959,6 @@ async fn work_subject_is_exact_after_git_observation_and_absent_when_observation
                 original_intent_ref: OriginalIntentRef::parse(format!("intent-{}", Uuid::new_v4()))
                     .expect("intent"),
                 goal: WorkGoal::parse("Track the exact Git workspace subject.").expect("goal"),
-                criteria: Vec::new(),
             })
             .expect("Work genesis"),
         )
@@ -22296,41 +22274,6 @@ fn finalize_run_events_preserves_host_event_route_contract_code() {
         events[1]["data"]["error_code"],
         "host_event_route_contract_violation"
     );
-}
-
-#[test]
-fn finalize_run_events_distinguishes_provider_admission_rejection() {
-    let svc = test_service();
-    let request = test_request("admission");
-    let state = svc.build_initial_state(
-        "test-user",
-        &request,
-        "session-1",
-        "run-1",
-        None,
-        None,
-        None,
-    );
-
-    let classified = astra_core::ClassifiedError::new(
-        astra_core::ErrorKind::RateLimit,
-        "LLM provider admission rpm limit reached",
-    )
-    .with_details_json(json!({"source": "llm_provider_admission"}).to_string());
-    let (events, status, _error) =
-        AgenticRunLifecycleService::finalize_run_events(Err(classified), vec![], &state);
-
-    assert_eq!(status, RunStatus::Failed);
-    assert_eq!(
-        events[0]["data"]["error_code"],
-        "llm_provider_admission_rejected"
-    );
-    assert_eq!(events[0]["data"]["error_kind"], "rate_limit");
-    assert_eq!(
-        events[1]["data"]["error_code"],
-        "llm_provider_admission_rejected"
-    );
-    assert_eq!(events[1]["data"]["error_kind"], "rate_limit");
 }
 
 #[test]

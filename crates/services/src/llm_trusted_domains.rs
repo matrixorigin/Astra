@@ -1,10 +1,75 @@
 use async_trait::async_trait;
 use axum::{Json, http::StatusCode};
+use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, query};
-use uuid::Uuid;
+use sha2::{Digest, Sha256};
+use sqlx::{MySql, Row, query, query_scalar};
 
 use astra_core::{ErrorResponse, MatrixOneSettings, SharedPool, error_response, internal_error};
+
+pub(crate) const TRUSTED_DOMAIN_PREFIX: &str = "llm-trusted-domain/";
+
+fn domain_identity(host: &str, port: Option<u16>) -> String {
+    let mut digest = Sha256::new();
+    digest.update(host.as_bytes());
+    digest.update([0]);
+    digest.update(port.unwrap_or(0).to_be_bytes());
+    format!("{:x}", digest.finalize())
+}
+
+fn config_key(domain_id: &str) -> String {
+    format!("{TRUSTED_DOMAIN_PREFIX}{domain_id}")
+}
+
+/// Resolve exact normalized host/port pairs with one bounded PK query.
+/// Portless entries authorize the default HTTPS port only.
+pub(crate) async fn enabled_trusted_domains(
+    pool: &sqlx::Pool<MySql>,
+    endpoints: &[(String, u16)],
+) -> Result<Vec<(String, u16)>, String> {
+    let mut keys = std::collections::BTreeSet::new();
+    for (host, port) in endpoints {
+        keys.insert(config_key(&domain_identity(host, Some(*port))));
+        if *port == 443 {
+            keys.insert(config_key(&domain_identity(host, None)));
+        }
+    }
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut query = sqlx::QueryBuilder::<MySql>::new(
+        "SELECT config_key, config_value FROM admin_config WHERE config_key IN (",
+    );
+    let mut params = query.separated(", ");
+    for key in keys {
+        params.push_bind(key);
+    }
+    params.push_unseparated(")");
+    let rows = query
+        .build()
+        .fetch_all(pool)
+        .await
+        .map_err(|_| "Unable to check the model endpoint policy")?;
+    let mut enabled = Vec::new();
+    for row in rows {
+        let value: String = row
+            .try_get("config_value")
+            .map_err(|_| "Unable to check the model endpoint policy")?;
+        let key: String = row
+            .try_get("config_key")
+            .map_err(|_| "Unable to check the model endpoint policy")?;
+        let domain: LlmTrustedDomainRecord = serde_json::from_str(&value)
+            .map_err(|_| "Unable to check the model endpoint policy")?;
+        let expected_id = domain_identity(&domain.domain_host, domain.domain_port);
+        if domain.domain_id != expected_id || key != config_key(&expected_id) {
+            return Err("Unable to check the model endpoint policy".into());
+        }
+        if domain.is_enabled {
+            enabled.push((domain.domain_host, domain.domain_port.unwrap_or(443)));
+        }
+    }
+    Ok(enabled)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmTrustedDomainRecord {
@@ -132,58 +197,6 @@ impl DatabaseLlmTrustedDomainService {
         };
         Ok(host.to_ascii_lowercase())
     }
-
-    fn map_row(
-        row: &sqlx::mysql::MySqlRow,
-    ) -> Result<LlmTrustedDomainRecord, (StatusCode, Json<ErrorResponse>)> {
-        let domain_id: String = row.try_get("domain_id").map_err(internal_error)?;
-        let domain_host: String = row.try_get("domain_host").map_err(internal_error)?;
-        let domain_port_raw: i64 = row.try_get("domain_port").map_err(internal_error)?;
-        let domain_port = match domain_port_raw {
-            0 => None,
-            raw if (1..=65_535).contains(&raw) => Some(raw as u16),
-            raw => {
-                return Err(internal_error(format!(
-                    "trusted domain '{domain_id}' has invalid domain_port value {raw}"
-                )));
-            }
-        };
-        let is_enabled: i16 = row.try_get("is_enabled").map_err(internal_error)?;
-        Ok(LlmTrustedDomainRecord {
-            domain_id,
-            domain_host,
-            domain_port,
-            is_enabled: is_enabled == 1,
-            description: row.try_get("description").map_err(internal_error)?,
-            created_at: row.try_get("created_at").map_err(internal_error)?,
-            updated_at: row.try_get("updated_at").map_err(internal_error)?,
-        })
-    }
-
-    async fn fetch_by_id(
-        &self,
-        pool: &sqlx::Pool<sqlx::MySql>,
-        domain_id: &str,
-    ) -> Result<LlmTrustedDomainRecord, (StatusCode, Json<ErrorResponse>)> {
-        let row = query(
-            "SELECT domain_id, domain_host, IFNULL(domain_port, 0) AS domain_port, is_enabled, description, \
-                    DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS created_at, \
-                    DATE_FORMAT(updated_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS updated_at \
-             FROM runtime_llm_trusted_domains \
-             WHERE domain_id = ?",
-        )
-        .bind(domain_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(internal_error)?;
-        let row = row.ok_or_else(|| {
-            error_response(
-                StatusCode::NOT_FOUND,
-                format!("trusted domain '{domain_id}' not found"),
-            )
-        })?;
-        Self::map_row(&row)
-    }
 }
 
 #[async_trait]
@@ -192,19 +205,22 @@ impl LlmTrustedDomainService for DatabaseLlmTrustedDomainService {
         &self,
     ) -> Result<Vec<LlmTrustedDomainRecord>, (StatusCode, Json<ErrorResponse>)> {
         let pool = self.get_pool().await.map_err(internal_error)?;
-        let rows = query(
-            "SELECT domain_id, domain_host, IFNULL(domain_port, 0) AS domain_port, is_enabled, description, \
-                    DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS created_at, \
-                    DATE_FORMAT(updated_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS updated_at \
-             FROM runtime_llm_trusted_domains \
-             ORDER BY domain_host ASC, domain_port ASC, domain_id ASC",
-        )
-        .fetch_all(&pool)
-        .await
-        .map_err(internal_error)?;
-        rows.iter()
-            .map(Self::map_row)
-            .collect::<Result<Vec<_>, _>>()
+        let values: Vec<String> =
+            query_scalar("SELECT config_value FROM admin_config WHERE config_key LIKE ?")
+                .bind(format!("{TRUSTED_DOMAIN_PREFIX}%"))
+                .fetch_all(&pool)
+                .await
+                .map_err(internal_error)?;
+        let mut domains = values
+            .iter()
+            .map(|value| {
+                serde_json::from_str::<LlmTrustedDomainRecord>(value).map_err(internal_error)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        domains.sort_by(|left, right| {
+            (&left.domain_host, left.domain_port).cmp(&(&right.domain_host, right.domain_port))
+        });
+        Ok(domains)
     }
 
     async fn upsert_trusted_domain(
@@ -220,67 +236,48 @@ impl LlmTrustedDomainService for DatabaseLlmTrustedDomainService {
                 "domain_port must be between 1 and 65535 when provided",
             ));
         }
-        // Persist absent port as sentinel `0` so `(domain_host, domain_port)` uniqueness
-        // also applies to host-only records.
-        let domain_port = i64::from(request.domain_port.unwrap_or(0));
-        let description = request
-            .description
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        let is_enabled: i16 = if request.is_enabled { 1 } else { 0 };
-        let updated_by = updated_by
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(String::from);
-
-        let existing = query(
-            "SELECT domain_id \
-             FROM runtime_llm_trusted_domains \
-             WHERE domain_host = ? AND IFNULL(domain_port, 0) = ? \
-             LIMIT 1",
+        let domain_id = domain_identity(&domain_host, request.domain_port);
+        let key = config_key(&domain_id);
+        let mut transaction = pool.begin().await.map_err(internal_error)?;
+        let existing: Option<String> =
+            query_scalar("SELECT config_value FROM admin_config WHERE config_key = ? FOR UPDATE")
+                .bind(&key)
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(internal_error)?;
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true);
+        let created_at = existing
+            .as_ref()
+            .map(|value| serde_json::from_str::<LlmTrustedDomainRecord>(value))
+            .transpose()
+            .map_err(internal_error)?
+            .map_or_else(|| now.clone(), |domain| domain.created_at);
+        let domain = LlmTrustedDomainRecord {
+            domain_id,
+            domain_host,
+            domain_port: request.domain_port,
+            is_enabled: request.is_enabled,
+            description: request
+                .description
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty()),
+            created_at,
+            updated_at: now,
+        };
+        query(
+            "INSERT INTO admin_config (config_key, config_value, updated_by, updated_at)
+             VALUES (?, ?, ?, NOW(6))
+             ON DUPLICATE KEY UPDATE config_value = VALUES(config_value),
+                 updated_by = VALUES(updated_by), updated_at = VALUES(updated_at)",
         )
-        .bind(&domain_host)
-        .bind(domain_port)
-        .fetch_optional(&pool)
+        .bind(&key)
+        .bind(serde_json::to_string(&domain).map_err(internal_error)?)
+        .bind(updated_by.map(str::trim).filter(|value| !value.is_empty()))
+        .execute(&mut *transaction)
         .await
         .map_err(internal_error)?;
-
-        let domain_id = if let Some(row) = existing {
-            let domain_id: String = row.try_get("domain_id").map_err(internal_error)?;
-            query(
-                "UPDATE runtime_llm_trusted_domains \
-                 SET is_enabled = ?, description = ?, updated_by = ? \
-                 WHERE domain_id = ?",
-            )
-            .bind(is_enabled)
-            .bind(&description)
-            .bind(&updated_by)
-            .bind(&domain_id)
-            .execute(&pool)
-            .await
-            .map_err(internal_error)?;
-            domain_id
-        } else {
-            let domain_id = Uuid::new_v4().to_string();
-            query(
-                "INSERT INTO runtime_llm_trusted_domains \
-                 (domain_id, domain_host, domain_port, is_enabled, description, created_by, updated_by) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&domain_id)
-            .bind(&domain_host)
-            .bind(domain_port)
-            .bind(is_enabled)
-            .bind(&description)
-            .bind(&updated_by)
-            .bind(&updated_by)
-            .execute(&pool)
-            .await
-            .map_err(internal_error)?;
-            domain_id
-        };
-
-        self.fetch_by_id(&pool, &domain_id).await
+        transaction.commit().await.map_err(internal_error)?;
+        Ok(domain)
     }
 
     async fn delete_trusted_domain(
@@ -289,14 +286,18 @@ impl LlmTrustedDomainService for DatabaseLlmTrustedDomainService {
     ) -> Result<LlmTrustedDomainDeleteResponse, (StatusCode, Json<ErrorResponse>)> {
         let pool = self.get_pool().await.map_err(internal_error)?;
         let domain_id = domain_id.trim();
-        if domain_id.is_empty() {
+        if domain_id.len() != 64
+            || !domain_id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
             return Err(error_response(
                 StatusCode::BAD_REQUEST,
-                "domain_id must not be empty",
+                "invalid trusted domain identity",
             ));
         }
-        let result = query("DELETE FROM runtime_llm_trusted_domains WHERE domain_id = ?")
-            .bind(domain_id)
+        let result = query("DELETE FROM admin_config WHERE config_key = ?")
+            .bind(config_key(domain_id))
             .execute(&pool)
             .await
             .map_err(internal_error)?;

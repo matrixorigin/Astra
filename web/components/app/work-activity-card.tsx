@@ -4,18 +4,11 @@ import { Card } from "@/components/ui/card";
 
 const EVENT_LABELS: Record<WorkEventKind, string> = {
   work_created: "Work started",
-  criteria_accepted: "Done-when criteria accepted",
-  branch_basis_adopted: "Branch aligned with current Work",
   graph_replaced: "Plan updated",
   delivery_branch_selected: "Main result changed",
   branch_archived: "Approach archived",
   branch_restored: "Approach restored",
   subject_changed: "Current result changed",
-  plan_proposed: "Plan expanded",
-  criteria_proposed: "Done-when criteria suggested",
-  proposal_rejected: "Suggestion rejected",
-  check_recorded: "Verification evidence recorded",
-  gaps_accepted: "Known gaps accepted for review",
 };
 
 export function WorkActivityCard({

@@ -1747,7 +1747,6 @@ mod task_board_draw_tests {
                     branch_id: "main".into(),
                     goal: "Show durable work immediately".into(),
                     graph_revision: 1,
-                    criteria_member_count: 0,
                     milestone_count: 0,
                 },
                 tasks: vec![active],

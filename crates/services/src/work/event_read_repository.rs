@@ -3,8 +3,7 @@ use super::events::{
 };
 use super::repository::{DatabaseWorkRepository, WorkRepositoryError};
 use super::{
-    CriterionSetRevision, GoalRevision, GraphRevision, WorkBranchId, WorkBranchRevision,
-    WorkChangeRef, WorkRevision,
+    GoalRevision, GraphRevision, WorkBranchId, WorkBranchRevision, WorkChangeRef, WorkRevision,
 };
 use sqlx::{Row, query};
 
@@ -21,9 +20,9 @@ pub(super) async fn list_events(
     let rows = query(
         "SELECT s.last_event_seq, s.retained_from_event_seq,
                 e.event_seq, e.branch_id, e.event_kind, e.work_revision, e.goal_revision,
-                e.criterion_set_revision, e.branch_revision, e.graph_revision, e.source_ref,
+                e.branch_revision, e.graph_revision, e.source_ref,
                 DATE_FORMAT(e.created_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS created_at
-         FROM work_event_sequences s
+         FROM works s
          LEFT JOIN work_events e
            ON e.owner_id = s.owner_id AND e.work_id = s.work_id
           AND e.owner_id = ? AND e.work_id = ? AND e.event_seq > ?
@@ -154,10 +153,6 @@ fn decode_event(
             .map_err(|source| WorkRepositoryError::corrupt("Work event", source))?,
         goal_revision: optional_revision("goal_revision")?
             .map(GoalRevision::new)
-            .transpose()
-            .map_err(|source| WorkRepositoryError::corrupt("Work event", source))?,
-        criterion_set_revision: optional_revision("criterion_set_revision")?
-            .map(CriterionSetRevision::new)
             .transpose()
             .map_err(|source| WorkRepositoryError::corrupt("Work event", source))?,
         branch_revision: optional_revision("branch_revision")?

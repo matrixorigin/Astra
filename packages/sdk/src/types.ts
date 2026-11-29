@@ -391,7 +391,7 @@ export type WorkTaskBoardUpdateEvent = {
     work_id: string;
     branch_id: string;
     tasks: WorkTaskBoardTaskV1[];
-  } & ({ kind: "snapshot"; goal: string; graph_revision: number; criteria_member_count: number }
+  } & ({ kind: "snapshot"; goal: string; graph_revision: number; }
     | { kind: "upsert"; graph_revision: number | null });
 };
 
@@ -2143,33 +2143,10 @@ export type EdgeHeartbeatRequestBody = {
   edge_agent_id: string;
 };
 
-// ─── Work-first public contract ────────────────────────────────────
-
-export type WorkCreateCriterion =
-  | {
-      criterionId: string;
-      kind: "command_check";
-      statement: string;
-      command: string;
-    }
-  | {
-      criterionId: string;
-      kind: "test_check";
-      statement: string;
-      command: string;
-    }
-  | {
-      criterionId: string;
-      kind: "human_review";
-      statement: string;
-    };
-
 export type WorkCreateInput = {
   /** Stable identity for one logical Start Work action and its exact retries. */
   requestId: string;
   goal: string;
-  /** Explicit Done-when criteria; use [] when the user has not accepted any. */
-  criteria: readonly WorkCreateCriterion[];
 };
 
 export type WorkTurnInput = {
@@ -2246,7 +2223,6 @@ export type WorkObservationScope = "declared_work";
 export type WorkObservationSourceKind =
   | "work"
   | "goal"
-  | "criterion_set"
   | "delivery_branch"
   | "graph"
   | "work_events";
@@ -2254,7 +2230,6 @@ export type WorkObservationSourceKind =
 export type WorkObservationCursorV1 = {
   work_revision: number;
   goal_revision: number;
-  criteria_set_revision: number;
   delivery_branch_revision: number;
   graph_revision: number;
   event_head: number;
@@ -2263,11 +2238,6 @@ export type WorkObservationCursorV1 = {
 export type WorkObservationSourceRevisionV1 =
   | { source: "work"; revision: number }
   | { source: "goal"; revision: number }
-  | {
-      source: "criterion_set";
-      revision: number;
-      content_hash: WorkContentHash;
-    }
   | { source: "delivery_branch"; revision: number }
   | {
       source: "graph";
@@ -2284,47 +2254,23 @@ export type WorkObservationCoverageGapV1 = {
 export type WorkObservationCoherenceV1 = "coherent";
 
 export type WorkObservationFactCodeV1 =
-  | "criteria_not_accepted"
   | "branch_basis_out_of_date"
   | "subject_unavailable"
-  | "verification_required"
   | "ready_for_review";
 
 export type WorkObservationCauseCodeV1 =
-  | "accepted_criteria_empty"
   | "branch_basis_stale"
   | "current_subject_missing"
-  | "current_evidence_incomplete"
-  | "current_evidence_complete";
+  | "current_subject_available";
 
 export type WorkObservationFindingV1 = {
   fact_code: WorkObservationFactCodeV1;
   cause_code: WorkObservationCauseCodeV1;
 };
 
-export type WorkObservationSatisfactionEvidenceRefV1 =
-  | {
-      kind: "check_run";
-      criterion: { criterion_id: string; revision: number };
-      check_run_id: string;
-      payload_hash: WorkContentHash;
-    }
-  | {
-      kind: "acceptance_decision";
-      criterion: { criterion_id: string; revision: number };
-      decision_id: string;
-      payload_hash: WorkContentHash;
-    };
-
 export type WorkGoalOverviewV1 = {
   revision: number;
   goal: string;
-};
-
-export type WorkCriteriaSummaryV1 = {
-  revision: number;
-  member_count: number;
-  manifest_hash: WorkContentHash;
 };
 
 export type WorkBranchOverviewV1 = {
@@ -2335,8 +2281,6 @@ export type WorkBranchOverviewV1 = {
   fork_cursor: string | null;
   goal_revision_ref: number;
   goal_alignment: WorkRevisionAlignment;
-  criteria_set_revision_ref: number;
-  criteria_alignment: WorkRevisionAlignment;
   basis_graph_revision: number;
   current_graph_revision: number;
   retention_state: WorkRetentionState;
@@ -2352,21 +2296,13 @@ export type WorkGraphSummaryV1 = {
 };
 
 export type WorkDeliveryStatusV1 =
-  | "criteria_not_accepted"
   | "branch_basis_out_of_date"
   | "subject_unavailable"
-  | "verification_required"
   | "ready_for_review";
 
 export type WorkDeliverySummaryV1 = {
   status: WorkDeliveryStatusV1;
-  required_criterion_count: number;
-  satisfied_criterion_count: number;
-  fresh_check_count: number;
-  accepted_gap_count: number;
-  remaining_criterion_count: number;
   subject_revision: WorkContentHash | null;
-  freshness_valid_until: string | null;
 };
 
 export type WorkOverviewV1 = {
@@ -2375,7 +2311,6 @@ export type WorkOverviewV1 = {
   project_id: string | null;
   original_intent_ref: string;
   goal: WorkGoalOverviewV1;
-  criteria: WorkCriteriaSummaryV1;
   delivery_branch: WorkBranchOverviewV1;
   graph: WorkGraphSummaryV1;
   delivery: WorkDeliverySummaryV1;
@@ -2395,7 +2330,6 @@ export type WorkObservationReportV1 = {
   coherence: WorkObservationCoherenceV1;
   coverage_gaps: WorkObservationCoverageGapV1[];
   finding: WorkObservationFindingV1;
-  satisfaction_evidence_refs: WorkObservationSatisfactionEvidenceRefV1[];
   overview: WorkOverviewV1;
 };
 
@@ -2486,7 +2420,6 @@ export type WorkCatalogEntryV1 = {
   delivery_branch_revision: number;
   graph_revision: number;
   graph_item_count: number;
-  pending_decision_count: number;
   event_head: number;
   delivery_branch_activity: WorkBranchActivityV1;
   created_at: string;
@@ -2660,7 +2593,6 @@ export type WorkBranchCatalogEntryV1 = {
   origin_branch_id: string | null;
   fork_cursor: WorkContentHash | null;
   goal_revision_ref: number;
-  criteria_set_revision_ref: number;
   basis_graph_revision: number;
   current_graph_revision: number;
   materialization: WorkBranchDimensionSummaryV1[] | null;
@@ -2670,7 +2602,6 @@ export type WorkBranchCatalogEntryV1 = {
 export type WorkBranchDimensionV1 =
   | "conversation"
   | "goal"
-  | "criteria"
   | "task_graph"
   | "checkpoint"
   | "workspace"
@@ -2726,7 +2657,7 @@ export type WorkArchivedBranchListParamsV1 = {
 export type WorkBranchComparisonRelationV2 = "same" | "different" | "unavailable";
 export type WorkBranchComparisonBlockerV2 =
   | "goal_revision_differs"
-  | "criteria_revision_differs";
+ ;
 export type WorkBranchComparisonCoverageGapV2 =
   | "change_details"
   | "risks"
@@ -2737,7 +2668,6 @@ export type WorkBranchComparisonSideV2 = {
   branch_revision: number;
   is_delivery: boolean;
   goal_revision_ref: number;
-  criteria: { revision: number; manifest_hash: WorkContentHash; member_count: number };
   graph: {
     basis_revision: number;
     current_revision: number;
@@ -2752,13 +2682,6 @@ export type WorkBranchComparisonSideV2 = {
   } | null;
 };
 
-export type WorkBranchComparisonEvidenceV2 = {
-  manifest_hash: WorkContentHash;
-  required_count: number;
-  fresh_check_count: number;
-  accepted_gap_count: number;
-};
-
 export type WorkBranchComparisonReportV2 = {
   schema_version: 2;
   work_id: string;
@@ -2767,11 +2690,8 @@ export type WorkBranchComparisonReportV2 = {
   blockers: WorkBranchComparisonBlockerV2[];
   graph_relation: WorkBranchComparisonRelationV2;
   subject_relation: WorkBranchComparisonRelationV2;
-  evidence_relation: WorkBranchComparisonRelationV2;
   left: WorkBranchComparisonSideV2;
   right: WorkBranchComparisonSideV2;
-  left_evidence: WorkBranchComparisonEvidenceV2;
-  right_evidence: WorkBranchComparisonEvidenceV2;
   coverage_gaps: WorkBranchComparisonCoverageGapV2[];
 };
 
@@ -2787,10 +2707,8 @@ export type WorkDeliverySelectionInputV1 = {
   expectedWorkRevision: number;
   expectedBranchRevision: number;
   expectedGoalRevision: number;
-  expectedCriteriaSetRevision: number;
   expectedGraphRevision: number;
   expectedSubject: WorkDeliverySelectionSubjectV1 | null;
-  expectedEvidenceManifestHash: WorkContentHash;
 };
 
 export type WorkDeliverySelectionReceiptV1 = {
@@ -2801,7 +2719,6 @@ export type WorkDeliverySelectionReceiptV1 = {
   work_revision: number;
   branch_revision: number;
   graph_revision: number;
-  evidence_manifest_hash: WorkContentHash;
   outcome: "selected" | "already_selected";
 };
 
@@ -2824,18 +2741,12 @@ export type WorkBranchRetentionReceiptV1 = {
 
 export type WorkEventKind =
   | "work_created"
-  | "criteria_accepted"
-  | "branch_basis_adopted"
   | "graph_replaced"
   | "delivery_branch_selected"
   | "branch_archived"
   | "branch_restored"
   | "subject_changed"
-  | "plan_proposed"
-  | "criteria_proposed"
-  | "proposal_rejected"
-  | "check_recorded"
-  | "gaps_accepted";
+;
 
 export type WorkEventRecordV1 = {
   event_seq: number;
@@ -2843,7 +2754,6 @@ export type WorkEventRecordV1 = {
   kind: WorkEventKind;
   work_revision: number | null;
   goal_revision: number | null;
-  criterion_set_revision: number | null;
   branch_revision: number | null;
   graph_revision: number | null;
   source_ref: string;
@@ -2862,127 +2772,14 @@ export type WorkEventPageV1 = {
   events: WorkEventRecordV1[];
 };
 
-export type WorkCriteriaBasisV1 = {
-  work_id: string;
-  work_revision: number;
-  criteria_set_revision: number;
-  manifest_hash: WorkContentHash;
-  member_count: number;
-};
-
-export type WorkCriterionV1 = {
-  criterion_id: string;
-  revision: number;
-  definition_hash: WorkContentHash;
-} & (
-  | { kind: "command_check"; statement: string; command: string }
-  | { kind: "test_check"; statement: string; command: string }
-  | { kind: "human_review"; statement: string }
-);
-
-export type WorkCriteriaCursorV1 = {
-  criteria_set_revision: number;
-  offset: number;
-};
-
-export type WorkCriteriaPageV1 = {
-  schema_version: 1;
-  basis: WorkCriteriaBasisV1;
-  cursor: WorkCriteriaCursorV1;
-  next_cursor: WorkCriteriaCursorV1 | null;
-  criteria: {
-    offset: number;
-    limit: number;
-    total: number;
-    entries: WorkCriterionV1[];
-  };
-};
-
-export type WorkProposalSourceKind = "model" | "reflection";
-export type WorkProposalStatus =
-  | "pending"
-  | "accepted"
-  | "rejected"
-  | "stale"
-  | "superseded"
-  | "expired";
-
-export type WorkCriteriaProposalBasisV1 = {
-  work_revision: number;
-  goal_revision: number;
-  criteria_set_revision: number;
-  branch_revision: number;
-  graph_revision: number;
-};
-
-export type WorkCriteriaProposalMemberV1 =
-  | {
-      member_kind: "existing";
-      criterion_id: string;
-      revision: number;
-    }
-  | {
-      member_kind: "new";
-      criterion_id: string;
-      definition:
-        | { kind: "command_check"; statement: string; command: string }
-        | { kind: "test_check"; statement: string; command: string }
-        | { kind: "human_review"; statement: string };
-    };
-
-export type WorkCriteriaProposalSummaryV1 = {
-  work_id: string;
-  branch_id: string;
-  proposal_id: string;
-  proposal_seq: number;
-  payload_hash: WorkContentHash;
-  status: WorkProposalStatus;
-  basis: WorkCriteriaProposalBasisV1;
-  member_count: number;
-  source_kind: WorkProposalSourceKind;
-  proposed_at: string;
-  expires_at: string;
-};
-
-export type WorkCriteriaProposalResolutionV1 = {
-  resolution_ref: string;
-  resolved_at: string;
-  result_work_revision: number | null;
-  result_criteria_set_revision: number | null;
-};
-
-export type WorkCriteriaProposalDetailV1 = {
-  schema_version: 1;
-  proposal: WorkCriteriaProposalSummaryV1;
-  members: WorkCriteriaProposalMemberV1[];
-  resolution: WorkCriteriaProposalResolutionV1 | null;
-};
-
-export type WorkCriteriaProposalListV1 = {
-  schema_version: 1;
-  work_id: string;
-  branch_id: string;
-  proposals: WorkCriteriaProposalSummaryV1[];
-};
-
-export type WorkCriteriaProposalDecisionInput = {
-  /** Stable identity for one exact accept or reject action and its retries. */
-  requestId: string;
-  decision: "accept" | "reject";
-};
-
 export type WorkTaskGraphBasisV1 = {
   work_id: string;
   work_revision: number;
   goal_revision: number;
   goal: string;
-  criteria_set_revision: number;
-  criteria_member_count: number;
-  criteria_manifest_hash: WorkContentHash;
   branch_id: string;
   branch_revision: number;
   branch_goal_revision: number;
-  branch_criteria_set_revision: number;
   branch_basis_graph_revision: number;
   graph_revision: number;
   graph_item_count: number;
@@ -3007,7 +2804,6 @@ export type WorkTaskGraphItemV2 = {
   declaration_state: "active" | "superseded" | "cancelled";
   execution: WorkItemExecutionV1;
   delivery: WorkItemDeliveryV1;
-  verification: WorkItemVerificationV1;
 };
 
 export type WorkItemDeliveryStatusV1 =
@@ -3066,39 +2862,6 @@ export type WorkItemExecutionV1 =
       terminal: true;
       run: WorkItemExecutionRunRefV1;
     };
-
-export type WorkCheckFreshnessV1 =
-  | "current"
-  | "criteria_changed"
-  | "graph_changed"
-  | "subject_unavailable"
-  | "subject_changed"
-  | "expired";
-
-export type WorkItemVerificationStatusV1 =
-  | "unknown"
-  | "evidence_available"
-  | "stale_evidence";
-
-export type WorkItemCheckFactV1 = {
-  check_run_id: string;
-  criterion: { criterion_id: string; revision: number };
-  criterion_set_revision: number;
-  graph_revision: number;
-  verifier_kind: "command" | "test";
-  outcome: "passed" | "failed" | "error" | "cancelled";
-  coverage: "complete" | "partial" | "unavailable";
-  subject_revision: WorkContentHash;
-  evidence_ref_count: number;
-  produced_at: string;
-  expires_at: string | null;
-  freshness: WorkCheckFreshnessV1;
-};
-
-export type WorkItemVerificationV1 = {
-  status: WorkItemVerificationStatusV1;
-  latest_check: WorkItemCheckFactV1 | null;
-};
 
 export type WorkTaskGraphDependencyV1 = {
   predecessor_item_id: string;

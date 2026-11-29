@@ -11087,9 +11087,7 @@ pub(crate) mod tests {
         );
         assert!(
             !exec.supports_server_tool_name("inspect_work_plan")
-                && !exec.supports_server_tool_name("propose_work_plan")
-                && !exec.supports_server_tool_name("inspect_work_criteria")
-                && !exec.supports_server_tool_name("propose_work_criteria"),
+                && !exec.supports_server_tool_name("propose_work_plan"),
             "Work planning tools must stay hidden without an owner/session-validated binding"
         );
     }

@@ -32,7 +32,6 @@ fn event_proposal(
         proposal_id: WorkProposalId::parse(common::id("proposal")).expect("proposal"),
         expected_work_revision: WorkRevision::INITIAL,
         expected_goal_revision: GoalRevision::INITIAL,
-        expected_criteria_set_revision: CriterionSetRevision::INITIAL,
         expected_branch_revision: WorkBranchRevision::INITIAL,
         expected_graph_revision: GraphRevision::INITIAL,
         additions: vec![NewWorkItem {
@@ -305,7 +304,6 @@ async fn session_binding_is_owner_scoped_and_same_owner_conflict_rolls_back_ever
         "work_item_revisions",
         "work_graph_revisions",
         "work_branches",
-        "work_event_sequences",
         "work_events",
     ] {
         assert_eq!(
@@ -353,7 +351,7 @@ async fn event_retention_advances_in_constant_work_at_the_window_boundary() {
         .expect("Work genesis");
 
     sqlx::query(
-        "UPDATE work_event_sequences
+        "UPDATE works
          SET last_event_seq = 10000, retained_from_event_seq = 1
          WHERE owner_id = ? AND work_id = ?",
     )
@@ -364,7 +362,7 @@ async fn event_retention_advances_in_constant_work_at_the_window_boundary() {
     .expect("place event sequence at the retention boundary");
 
     repository
-        .propose_plan(event_proposal(
+        .apply_plan_patch(event_proposal(
             &owner_id,
             &work_id,
             &branch_id,
@@ -375,7 +373,7 @@ async fn event_retention_advances_in_constant_work_at_the_window_boundary() {
 
     let sequence = sqlx::query(
         "SELECT last_event_seq, retained_from_event_seq
-         FROM work_event_sequences WHERE owner_id = ? AND work_id = ?",
+         FROM works WHERE owner_id = ? AND work_id = ?",
     )
     .bind(&owner_id)
     .bind(&work_id)
@@ -445,7 +443,7 @@ async fn event_pages_are_bounded_contiguous_owner_scoped_and_retention_explicit(
         .await
         .expect("Work genesis");
     repository
-        .propose_plan(event_proposal(
+        .apply_plan_patch(event_proposal(
             &owner_id,
             &work_id,
             &branch_id,
@@ -484,7 +482,7 @@ async fn event_pages_are_bounded_contiguous_owner_scoped_and_retention_explicit(
     assert_eq!(second.events[0].event_seq.get(), 2);
     assert_eq!(
         second.events[0].kind,
-        astra_services::work::WorkEventKind::PlanProposed
+        astra_services::work::WorkEventKind::GraphReplaced
     );
     assert_eq!(second.next_after_event_seq.map(WorkEventSeq::get), Some(2));
     let at_head = repository
@@ -526,7 +524,7 @@ async fn event_pages_are_bounded_contiguous_owner_scoped_and_retention_explicit(
     .await
     .expect("simulate completed retention of event 1");
     sqlx::query(
-        "UPDATE work_event_sequences SET retained_from_event_seq = 2
+        "UPDATE works SET retained_from_event_seq = 2
          WHERE owner_id = ? AND work_id = ?",
     )
     .bind(&owner_id)

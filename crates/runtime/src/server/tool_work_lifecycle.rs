@@ -399,7 +399,6 @@ fn task_board_update_from_snapshot(
             change: WorkTaskBoardChangeV1::Snapshot {
                 goal: task_board_display_text(goal),
                 graph_revision: snapshot.basis().graph_revision.get(),
-                criteria_member_count: 0,
                 tasks,
             },
         },
@@ -870,7 +869,6 @@ pub(super) fn canonical_work_establishment_request(
         WorkCreateRequestV1 {
             request_id,
             goal: args.goal.clone(),
-            criteria: Vec::new(),
         },
     )
     .map_err(|_| "canonical start_work goal is invalid or too large".to_string())?;
@@ -1047,8 +1045,6 @@ pub(super) async fn execute_start_work(
         request_id: start_work_operation_id(&owner_id, &session_id, turn_chain_id, &args),
         goal: args.goal.clone(),
         // Model-authored Done-when remains provisional. Starting Work never
-        // silently accepts criteria on the user's behalf.
-        criteria: Vec::new(),
     };
     let mut creation = match super::work_handlers::derive_work_creation(&owner_id, request) {
         Ok(creation) => creation,
@@ -1194,7 +1190,6 @@ pub(super) async fn execute_start_work(
             WorkCreateRequestV1 {
                 request_id: establishment_request.operation_id.clone(),
                 goal: args.goal.clone(),
-                criteria: Vec::new(),
             },
         ) {
             Ok(creation) => creation,
@@ -3589,7 +3584,6 @@ mod tests {
                 astra_server_types::WorkCreateRequestV1 {
                     request_id: request.operation_id.clone(),
                     goal: goal.clone(),
-                    criteria: Vec::new(),
                 },
             )
             .expect("operation-owned genesis");
@@ -3715,7 +3709,6 @@ mod tests {
             astra_server_types::WorkCreateRequestV1 {
                 request_id: format!("foreign-{}", Uuid::new_v4()),
                 goal: "Foreign already-bound Work".to_string(),
-                criteria: Vec::new(),
             },
         )
         .expect("foreign genesis");

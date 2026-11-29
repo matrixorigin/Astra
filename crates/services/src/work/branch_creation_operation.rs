@@ -157,7 +157,7 @@ impl DatabaseWorkBranchCreationService {
         }
         let origin = sqlx::query(
             "SELECT branch_revision, session_id, goal_revision_ref,
-                    criteria_set_revision_ref, current_graph_revision, archived_at,
+                    current_graph_revision, archived_at,
                     deletion_operation_id
              FROM work_branches
              WHERE owner_id = ? AND work_id = ? AND branch_id = ? FOR UPDATE",
@@ -235,8 +235,8 @@ impl DatabaseWorkBranchCreationService {
               origin_session_id, child_session_id, fork_cursor,
               operation_state, operation_outcome, expected_branch_revision,
               observed_branch_revision, goal_revision_ref,
-              criteria_set_revision_ref, graph_revision_ref, created_at, completed_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              graph_revision_ref, created_at, completed_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(request.owner_id.as_str())
         .bind(request.work_id.as_str())
@@ -256,13 +256,6 @@ impl DatabaseWorkBranchCreationService {
             origin
                 .try_get::<i64, _>("goal_revision_ref")
                 .map_err(|source| database_error("decode branch creation Goal basis", source))?,
-        )
-        .bind(
-            origin
-                .try_get::<i64, _>("criteria_set_revision_ref")
-                .map_err(|source| {
-                    database_error("decode branch creation criteria basis", source)
-                })?,
         )
         .bind(
             origin
@@ -572,10 +565,10 @@ impl DatabaseWorkBranchCreationService {
             "INSERT INTO work_branches
              (owner_id, work_id, branch_id, branch_revision, session_id,
               origin_branch_id, fork_cursor, goal_revision_ref,
-              criteria_set_revision_ref, basis_graph_revision, current_graph_revision)
+              basis_graph_revision, current_graph_revision)
              SELECT owner_id, work_id, child_branch_id, 1, child_session_id,
                     origin_branch_id, fork_cursor, goal_revision_ref,
-                    criteria_set_revision_ref, graph_revision_ref, graph_revision_ref
+                    graph_revision_ref, graph_revision_ref
              FROM work_branch_creation_operations
              WHERE owner_id = ? AND work_id = ? AND origin_branch_id = ?
                AND operation_id = ? AND operation_state = 'pending'

@@ -106,7 +106,7 @@ pub const AGENT_ID_LEN: usize = 255;
 pub const AGENT_EVENT_ID_LEN: usize = 128;
 static CORE_SCHEMA_INIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 const CORE_SCHEMA_CONTRACT_COMPONENT: &str = "astra-core";
-pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-11-28-v133";
+pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-11-29-v134";
 
 /// Serialize text for durable storage without buffering beyond its byte budget.
 pub(crate) fn encode_bounded_json<T: serde::Serialize>(
@@ -2027,22 +2027,8 @@ async fn verify_work_canonical_schema(
     }
 
     let required_columns: &[(&str, &[&str])] = &[
-        (
-            "work_check_runs",
-            &["work_item_id", "work_item_revision", "work_item_attempt_id"],
-        ),
         ("works", &["goal_text", "last_graph_revision"]),
         ("work_item_revisions", &["parent_revision"]),
-        (
-            "work_proposals",
-            &[
-                "item_change_count",
-                "dependency_change_count",
-                "criterion_count",
-                "result_work_revision",
-                "result_criteria_set_revision",
-            ],
-        ),
         ("work_establishment_operations", &["mutation_triggers_json"]),
         (
             "work_item_attempts",
@@ -2081,7 +2067,6 @@ async fn verify_work_canonical_schema(
                 "executor_lease_expires_at",
             ],
         ),
-        ("work_criterion_sets", &["member_count"]),
         ("work_graph_revisions", &["item_count", "edge_count"]),
     ];
     let mut mismatches = Vec::new();
@@ -2117,33 +2102,6 @@ async fn verify_work_canonical_schema(
             "works",
             "idx_works_owner_created",
             &["owner_id", "created_at", "work_id"],
-        ),
-        (
-            "work_check_runs",
-            "idx_work_check_runs_item_attempt_time",
-            &[
-                "owner_id",
-                "work_id",
-                "branch_id",
-                "work_item_id",
-                "work_item_revision",
-                "work_item_attempt_id",
-                "produced_at",
-                "check_run_id",
-            ],
-        ),
-        (
-            "work_check_runs",
-            "idx_work_check_runs_branch_criterion_time",
-            &[
-                "owner_id",
-                "work_id",
-                "branch_id",
-                "criterion_id",
-                "criterion_revision",
-                "produced_at",
-                "check_run_id",
-            ],
         ),
         (
             "work_graph_revisions",
@@ -3490,35 +3448,13 @@ async fn ensure_core_schema_while_leased(
             transition_seq BIGINT NOT NULL,
             deadline_ms BIGINT NOT NULL,
             record_json LONGTEXT NOT NULL,
+            transition_receipts_json LONGTEXT NOT NULL,
             created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
             updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
             PRIMARY KEY (isolation_domain, owner_user_id, session_id, branch_id, handoff_id),
             UNIQUE KEY uq_session_handoff_idempotency
                 (isolation_domain, owner_user_id, session_id, branch_id, idempotency_hash),
             INDEX idx_session_handoffs_state_deadline (state, deadline_ms)
-        )",
-    )
-    .execute(&pool)
-    .await?;
-
-    core_schema_create!(
-        pool,
-        "session_handoff_events",
-        "CREATE TABLE IF NOT EXISTS session_handoff_events (
-            isolation_domain VARCHAR(128) NOT NULL,
-            owner_user_id VARCHAR(128) NOT NULL,
-            session_id VARCHAR(128) NOT NULL,
-            branch_id VARCHAR(128) NOT NULL,
-            handoff_id CHAR(36) NOT NULL,
-            transition_seq BIGINT NOT NULL,
-            request_hash CHAR(64) NOT NULL,
-            from_state VARCHAR(32) NULL,
-            to_state VARCHAR(32) NOT NULL,
-            event_json LONGTEXT NOT NULL,
-            created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            PRIMARY KEY (isolation_domain, owner_user_id, session_id, branch_id, handoff_id, transition_seq),
-            INDEX idx_session_handoff_events_created
-                (isolation_domain, owner_user_id, session_id, branch_id, created_at)
         )",
     )
     .execute(&pool)
@@ -4351,24 +4287,6 @@ async fn ensure_core_schema_while_leased(
             updated_at       DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
             UNIQUE INDEX idx_si_user_skill (user_id, skill_name),
             INDEX idx_si_status (status)
-        )",
-    )
-    .execute(&pool)
-    .await?;
-
-    core_schema_create!(pool, "runtime_llm_trusted_domains",
-        "CREATE TABLE IF NOT EXISTS runtime_llm_trusted_domains (
-            domain_id     VARCHAR(36) PRIMARY KEY,
-            domain_host   VARCHAR(255) NOT NULL,
-            domain_port   INT NOT NULL DEFAULT 0,
-            is_enabled    SMALLINT NOT NULL DEFAULT 1,
-            description   VARCHAR(255),
-            created_by    VARCHAR(128),
-            updated_by    VARCHAR(128),
-            created_at    DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            updated_at    DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
-            UNIQUE INDEX idx_rld_host_port (domain_host, domain_port),
-            INDEX idx_rld_enabled (is_enabled)
         )",
     )
     .execute(&pool)

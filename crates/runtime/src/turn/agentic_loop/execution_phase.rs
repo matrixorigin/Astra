@@ -2286,18 +2286,6 @@ fn alert_dispatch_session_id(session_id: Option<&str>) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn is_llm_provider_admission_error(error: &astra_core::ClassifiedError) -> bool {
-    let Some(details_json) = error.details_json.as_deref() else {
-        return false;
-    };
-    let Ok(serde_json::Value::Object(details)) =
-        serde_json::from_str::<serde_json::Value>(details_json)
-    else {
-        return false;
-    };
-    details.get("source").and_then(serde_json::Value::as_str) == Some("llm_provider_admission")
-}
-
 fn exhausted_provider_recovery_action(state: &AgenticLoopState) -> ResumeAction {
     ResumeAction::RequiresIntervention {
         description: format!(
@@ -2345,7 +2333,7 @@ fn record_direct_llm_error_state(
     error: &astra_core::ClassifiedError,
 ) {
     match error.kind {
-        astra_core::ErrorKind::RateLimit if !is_llm_provider_admission_error(error) => {
+        astra_core::ErrorKind::RateLimit => {
             state.rate_limit_cooldown.record_429(None);
         }
         astra_core::ErrorKind::ServerError => {
@@ -11736,50 +11724,6 @@ mod tests {
         assert!(state.provider_adaptation.safe_recovery_pending);
         assert!(state.interruption.is_none());
         assert!(state.stall.tool_call_records.is_empty());
-    }
-
-    #[tokio::test]
-    async fn direct_provider_admission_rejection_records_interruption_without_provider_cooldown() {
-        let mut state = make_state();
-        let mut host = DirectErrorHost::new(
-            astra_core::ClassifiedError::new(
-                astra_core::ErrorKind::RateLimit,
-                "LLM provider admission rejected request before provider call",
-            )
-            .with_details_json(
-                serde_json::json!({
-                    "source": "llm_provider_admission",
-                    "scope": "provider",
-                    "limit": 20
-                })
-                .to_string(),
-            ),
-        );
-
-        let result = execute_turn_and_ingest_phase(
-            &mut host,
-            &mut state,
-            0,
-            TurnIterationPrep {
-                quiet: true,
-                turn_start_time: Instant::now(),
-            },
-        )
-        .await;
-
-        assert!(result.is_err());
-        let interruption = state
-            .interruption
-            .as_ref()
-            .expect("admission rejection must be represented as an interruption");
-        assert_eq!(interruption.kind, InterruptionKind::RateLimited);
-        assert_eq!(state.llm_rounds_completed, 1);
-        let metrics = state.rate_limit_cooldown.metrics();
-        assert_eq!(
-            metrics.total_429_errors, 0,
-            "local admission rejection must not be counted as a provider 429"
-        );
-        assert_eq!(metrics.consecutive_errors, 0);
     }
 
     #[test]

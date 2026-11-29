@@ -3715,7 +3715,6 @@ mod tests {
                 &WorkCreateRequestV1 {
                     request_id: "promote-1".into(),
                     goal: "Track this conversation as Work.".into(),
-                    criteria: Vec::new(),
                 },
             )
             .await
@@ -3737,7 +3736,6 @@ mod tests {
                 &WorkCreateRequestV1 {
                     request_id: "promote-unsafe".into(),
                     goal: "Never send this request.".into(),
-                    criteria: Vec::new(),
                 },
             )
             .await

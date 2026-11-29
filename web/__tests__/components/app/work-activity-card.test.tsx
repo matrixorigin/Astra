@@ -6,10 +6,9 @@ const events: WorkEventRecordV1[] = [
   {
     event_seq: 3,
     branch_id: "branch-1",
-    kind: "plan_proposed",
+    kind: "graph_replaced",
     work_revision: 1,
     goal_revision: 1,
-    criterion_set_revision: 1,
     branch_revision: 1,
     graph_revision: 1,
     source_ref: "proposal-1",
@@ -21,7 +20,6 @@ const events: WorkEventRecordV1[] = [
     kind: "graph_replaced",
     work_revision: null,
     goal_revision: null,
-    criterion_set_revision: null,
     branch_revision: null,
     graph_revision: 1,
     source_ref: "proposal-2",
@@ -35,7 +33,7 @@ test("renders the bounded retained history newest first", () => {
   expect(screen.getByRole("heading", { name: "Recent activity" })).toBeVisible();
   expect(screen.getByText("Showing the latest 2 updates.")).toBeVisible();
   expect(within(screen.getByRole("list")).getAllByRole("listitem").map((item) => item.textContent))
-    .toEqual(["Plan updated", "Plan expanded"]);
+    .toEqual(["Plan updated", "Plan updated"]);
 });
 
 test("omits an empty history", () => {

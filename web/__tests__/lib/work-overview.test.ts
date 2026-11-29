@@ -1,14 +1,11 @@
 import type {
-  WorkCriteriaPageV1,
   WorkBranchCatalogV1,
-  WorkCriteriaProposalListV1,
   WorkEventPageV1,
   WorkObservationReportV1,
   WorkTaskGraphPageV2,
 } from "@astra/sdk";
 import {
   getWorkBranchPresentation,
-  getWorkOverviewSnapshot,
   RequestedWorkBranchNotFound,
 } from "@/lib/work-overview";
 
@@ -20,7 +17,6 @@ const report: WorkObservationReportV1 = {
   as_of: {
     work_revision: 2,
     goal_revision: 1,
-    criteria_set_revision: 1,
     delivery_branch_revision: 1,
     graph_revision: 1,
     event_head: 3,
@@ -29,17 +25,15 @@ const report: WorkObservationReportV1 = {
   coherence: "coherent",
   coverage_gaps: [],
   finding: {
-    fact_code: "criteria_not_accepted",
-    cause_code: "accepted_criteria_empty",
+    fact_code: "subject_unavailable",
+    cause_code: "current_subject_missing",
   },
-  satisfaction_evidence_refs: [],
   overview: {
     work_id: "work-1",
     work_revision: 2,
     project_id: null,
     original_intent_ref: "intent-1",
     goal: { revision: 1, goal: "Ship a reliable change" },
-    criteria: { revision: 1, member_count: 0, manifest_hash: "sha256:criteria" },
     delivery_branch: {
       work_id: "work-1",
       branch_id: "delivery-branch",
@@ -48,8 +42,6 @@ const report: WorkObservationReportV1 = {
       fork_cursor: null,
       goal_revision_ref: 1,
       goal_alignment: "current",
-      criteria_set_revision_ref: 1,
-      criteria_alignment: "current",
       basis_graph_revision: 1,
       current_graph_revision: 1,
       retention_state: "active",
@@ -58,41 +50,14 @@ const report: WorkObservationReportV1 = {
     },
     graph: { revision: 1, item_count: 1, edge_count: 0, manifest_hash: "sha256:graph" },
     delivery: {
-      status: "criteria_not_accepted",
-      required_criterion_count: 0,
-      satisfied_criterion_count: 0,
-      fresh_check_count: 0,
-      accepted_gap_count: 0,
-      remaining_criterion_count: 0,
+      status: "subject_unavailable",
       subject_revision: null,
-      freshness_valid_until: null,
     },
     event_head: 3,
     retention_state: "active",
     created_at: "2026-08-01T00:00:00Z",
     archived_at: null,
   },
-};
-
-const criteria: WorkCriteriaPageV1 = {
-  schema_version: 1,
-  basis: {
-    work_id: "work-1",
-    work_revision: 2,
-    criteria_set_revision: 1,
-    manifest_hash: "sha256:criteria",
-    member_count: 0,
-  },
-  cursor: { criteria_set_revision: 1, offset: 0 },
-  next_cursor: null,
-  criteria: { offset: 0, limit: 8, total: 0, entries: [] },
-};
-
-const proposals: WorkCriteriaProposalListV1 = {
-  schema_version: 1,
-  work_id: "work-1",
-  branch_id: "delivery-branch",
-  proposals: [],
 };
 
 const taskGraph: WorkTaskGraphPageV2 = {
@@ -103,13 +68,9 @@ const taskGraph: WorkTaskGraphPageV2 = {
     work_revision: 2,
     goal_revision: 1,
     goal: "Ship a reliable change",
-    criteria_set_revision: 1,
-    criteria_member_count: 0,
-    criteria_manifest_hash: "sha256:criteria",
     branch_id: "delivery-branch",
     branch_revision: 1,
     branch_goal_revision: 1,
-    branch_criteria_set_revision: 1,
     branch_basis_graph_revision: 1,
     graph_revision: 1,
     graph_item_count: 1,
@@ -135,10 +96,9 @@ const activityPage: WorkEventPageV1 = {
     {
       event_seq: 2,
       branch_id: "delivery-branch",
-      kind: "plan_proposed",
+      kind: "graph_replaced",
       work_revision: 2,
       goal_revision: 1,
-      criterion_set_revision: 1,
       branch_revision: 1,
       graph_revision: 1,
       source_ref: "proposal-1",
@@ -147,10 +107,9 @@ const activityPage: WorkEventPageV1 = {
     {
       event_seq: 3,
       branch_id: "delivery-branch",
-      kind: "criteria_proposed",
+      kind: "graph_replaced",
       work_revision: 2,
       goal_revision: 1,
-      criterion_set_revision: 1,
       branch_revision: 1,
       graph_revision: 1,
       source_ref: "proposal-2",
@@ -172,7 +131,6 @@ const branchCatalog: WorkBranchCatalogV1 = {
       origin_branch_id: null,
       fork_cursor: null,
       goal_revision_ref: 1,
-      criteria_set_revision_ref: 1,
       basis_graph_revision: 1,
       current_graph_revision: 1,
       materialization: null,
@@ -185,13 +143,11 @@ const branchCatalog: WorkBranchCatalogV1 = {
       origin_branch_id: "delivery-branch",
       fork_cursor: `sha256:${"a".repeat(64)}`,
       goal_revision_ref: 1,
-      criteria_set_revision_ref: 1,
       basis_graph_revision: 1,
       current_graph_revision: 1,
       materialization: [
         { dimension: "conversation", disposition: "shared" },
         { dimension: "goal", disposition: "shared" },
-        { dimension: "criteria", disposition: "shared" },
         { dimension: "task_graph", disposition: "shared" },
         { dimension: "checkpoint", disposition: "gap" },
         { dimension: "workspace", disposition: "gap" },
@@ -203,139 +159,52 @@ const branchCatalog: WorkBranchCatalogV1 = {
   ],
 };
 
-test("first Work paint loads bounded summaries without proposal payloads", async () => {
-  const getWorkOverview = vi.fn().mockResolvedValue(report);
-  const getWorkCriteria = vi.fn().mockResolvedValue(criteria);
-  const listWorkCriteriaProposals = vi.fn().mockResolvedValue(proposals);
-  const getWorkTaskGraph = vi.fn().mockResolvedValue(taskGraph);
-  const listWorkEvents = vi.fn().mockResolvedValue(activityPage);
+function reader() {
+  return {
+    getWorkOverview: vi.fn().mockResolvedValue(report),
+    listWorkBranches: vi.fn().mockResolvedValue(branchCatalog),
+    getWorkTaskGraph: vi.fn().mockResolvedValue(taskGraph),
+    listWorkEvents: vi.fn().mockResolvedValue(activityPage),
+  };
+}
 
-  const result = await getWorkOverviewSnapshot(
-    {
-      getWorkOverview,
-      getWorkCriteria,
-      listWorkCriteriaProposals,
-      getWorkTaskGraph,
-      listWorkEvents,
-    },
-    "work-1",
-  );
-
-  expect(result).toEqual({
-    report,
-    criteria,
-    proposals,
-    taskGraph,
-    activity: activityPage.events,
-  });
-  expect(getWorkOverview).toHaveBeenCalledWith("work-1");
-  expect(getWorkCriteria).toHaveBeenCalledWith("work-1", {
-    cursor: { criteria_set_revision: 1, offset: 0 },
-    limit: 8,
-  });
-  expect(listWorkCriteriaProposals).toHaveBeenCalledWith(
-    "work-1",
-    "delivery-branch",
-  );
-  expect(getWorkTaskGraph).toHaveBeenCalledWith("work-1", "delivery-branch", {
+test("reads a bounded snapshot of the delivery branch", async () => {
+  const sdk = reader();
+  const result = await getWorkBranchPresentation(sdk, "work-1");
+  expect(result.snapshot).toEqual({ report, taskGraph, activity: activityPage.events });
+  expect(sdk.getWorkTaskGraph).toHaveBeenCalledExactlyOnceWith("work-1", "delivery-branch", {
     cursor: { graph_revision: 1, item_offset: 0, dependency_offset: 0 },
     itemLimit: 8,
     dependencyLimit: 16,
   });
-  expect(listWorkEvents).toHaveBeenCalledExactlyOnceWith("work-1", { limit: 12 });
+  expect(sdk.listWorkEvents).toHaveBeenCalledExactlyOnceWith("work-1", { limit: 12 });
 });
 
-test("retries one causally mixed first paint and never returns the mixed projections", async () => {
-  const staleCriteria = structuredClone(criteria);
-  staleCriteria.basis.work_revision = 3;
-  const getWorkOverview = vi.fn().mockResolvedValue(report);
-  const getWorkCriteria = vi
-    .fn()
-    .mockResolvedValueOnce(staleCriteria)
-    .mockResolvedValueOnce(criteria);
-  const listWorkCriteriaProposals = vi.fn().mockResolvedValue(proposals);
-  const getWorkTaskGraph = vi.fn().mockResolvedValue(taskGraph);
-  const listWorkEvents = vi.fn().mockResolvedValue(activityPage);
-
-  const result = await getWorkOverviewSnapshot(
-    {
-      getWorkOverview,
-      getWorkCriteria,
-      listWorkCriteriaProposals,
-      getWorkTaskGraph,
-      listWorkEvents,
-    },
-    "work-1",
-  );
-
-  expect(getWorkOverview).toHaveBeenCalledTimes(2);
-  expect(result.criteria.basis.work_revision).toBe(2);
-  expect(result.activity).toEqual(activityPage.events);
+test("retries a mixed graph and Work revision once", async () => {
+  const sdk = reader();
+  const stale = structuredClone(taskGraph);
+  stale.basis.work_revision += 1;
+  sdk.getWorkTaskGraph.mockResolvedValueOnce(stale);
+  const result = await getWorkBranchPresentation(sdk, "work-1");
+  expect(result.snapshot.taskGraph).toBe(taskGraph);
+  expect(sdk.getWorkOverview).toHaveBeenCalledTimes(2);
 });
 
-test("loads an alternative by exact catalog identity and revision-pinned projections", async () => {
-  const alternativeProposals = { ...proposals, branch_id: "alternative-branch" };
-  const alternativeGraph = structuredClone(taskGraph);
-  alternativeGraph.basis.branch_id = "alternative-branch";
-  const getWorkOverview = vi.fn().mockResolvedValue(report);
-  const getWorkCriteria = vi.fn().mockResolvedValue(criteria);
-  const listWorkCriteriaProposals = vi.fn((_: string, branchId: string) =>
-    Promise.resolve(
-      branchId === "alternative-branch" ? alternativeProposals : proposals,
-    ),
-  );
-  const getWorkTaskGraph = vi.fn((_: string, branchId: string) =>
-    Promise.resolve(branchId === "alternative-branch" ? alternativeGraph : taskGraph),
-  );
-  const listWorkEvents = vi.fn().mockResolvedValue(activityPage);
-  const listWorkBranches = vi.fn().mockResolvedValue(branchCatalog);
-
-  const result = await getWorkBranchPresentation(
-    {
-      getWorkOverview,
-      getWorkCriteria,
-      listWorkCriteriaProposals,
-      getWorkTaskGraph,
-      listWorkEvents,
-      listWorkBranches,
-    },
-    "work-1",
-    "alternative-branch",
-  );
-
+test("reads the exact requested alternative branch", async () => {
+  const sdk = reader();
+  const alternative = structuredClone(taskGraph);
+  alternative.basis.branch_id = "alternative-branch";
+  sdk.getWorkTaskGraph.mockResolvedValue(alternative);
+  const result = await getWorkBranchPresentation(sdk, "work-1", "alternative-branch");
   expect(result.selectedBranch.branch_id).toBe("alternative-branch");
-  expect(result.snapshot.taskGraph).toBe(alternativeGraph);
-  expect(result.snapshot.proposals).toBe(alternativeProposals);
-  expect(getWorkCriteria).toHaveBeenCalledTimes(1);
-  expect(getWorkTaskGraph).toHaveBeenCalledTimes(1);
-  expect(getWorkCriteria).toHaveBeenLastCalledWith("work-1", {
-    cursor: { criteria_set_revision: 1, offset: 0 },
-    limit: 8,
-  });
-  expect(getWorkTaskGraph).toHaveBeenLastCalledWith(
-    "work-1",
-    "alternative-branch",
-    {
-      cursor: { graph_revision: 1, item_offset: 0, dependency_offset: 0 },
-      itemLimit: 8,
-      dependencyLimit: 16,
-    },
-  );
+  expect(result.snapshot.taskGraph).toBe(alternative);
+  expect(sdk.getWorkTaskGraph).toHaveBeenCalledTimes(1);
 });
 
-test("rejects an unknown branch instead of guessing from branch text", async () => {
-  const listWorkEvents = vi.fn().mockResolvedValue(activityPage);
-  const reader = {
-    getWorkOverview: vi.fn().mockResolvedValue(report),
-    getWorkCriteria: vi.fn().mockResolvedValue(criteria),
-    listWorkCriteriaProposals: vi.fn().mockResolvedValue(proposals),
-    getWorkTaskGraph: vi.fn().mockResolvedValue(taskGraph),
-    listWorkEvents,
-    listWorkBranches: vi.fn().mockResolvedValue(branchCatalog),
-  };
-
-  await expect(
-    getWorkBranchPresentation(reader, "work-1", "Alternative 1"),
-  ).rejects.toBeInstanceOf(RequestedWorkBranchNotFound);
-  expect(reader.getWorkTaskGraph).not.toHaveBeenCalled();
+test("rejects an unknown branch before reading its graph", async () => {
+  const sdk = reader();
+  await expect(getWorkBranchPresentation(sdk, "work-1", "missing")).rejects.toThrow(
+    "requested Work branch is not active",
+  );
+  expect(sdk.getWorkTaskGraph).not.toHaveBeenCalled();
 });

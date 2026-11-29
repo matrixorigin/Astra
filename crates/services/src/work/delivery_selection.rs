@@ -1,6 +1,6 @@
 use super::{
-    CriterionSetRevision, GoalRevision, GraphRevision, WorkBranchId, WorkBranchRevision,
-    WorkChangeRef, WorkContentHash, WorkId, WorkOwnerId, WorkRevision, WorkSubjectRef,
+    GoalRevision, GraphRevision, WorkBranchId, WorkBranchRevision, WorkChangeRef, WorkContentHash,
+    WorkId, WorkOwnerId, WorkRevision, WorkSubjectRef,
 };
 use serde::Serialize;
 
@@ -22,10 +22,8 @@ pub struct WorkDeliverySelection {
     pub expected_work_revision: WorkRevision,
     pub expected_branch_revision: WorkBranchRevision,
     pub expected_goal_revision: GoalRevision,
-    pub expected_criteria_set_revision: CriterionSetRevision,
     pub expected_graph_revision: GraphRevision,
     pub expected_subject: Option<WorkDeliverySelectionSubject>,
-    pub expected_evidence_manifest_hash: WorkContentHash,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -44,7 +42,6 @@ pub struct WorkDeliverySelectionReceipt {
     pub work_revision: WorkRevision,
     pub branch_revision: WorkBranchRevision,
     pub graph_revision: GraphRevision,
-    pub evidence_manifest_hash: WorkContentHash,
     pub outcome: WorkDeliverySelectionOutcome,
 }
 
@@ -55,8 +52,6 @@ pub enum WorkDeliverySelectionBasisResource {
     WorkDefinition,
     BranchRevision,
     GoalRevision,
-    CriterionSetRevision,
     GraphRevision,
     Subject,
-    Evidence,
 }

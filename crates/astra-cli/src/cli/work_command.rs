@@ -3,14 +3,11 @@ use crate::cli::cli_config::cli_args::{
 };
 use crate::cli::exit_code::ExitCode;
 use crate::cli::sse_utils::stream_sse_markdown;
-use astra_thin_client::work::{
-    WorkTaskCheckFreshnessV2, WorkTaskCheckOutcomeV2, WorkTaskDeclarationStateV2,
-};
+use astra_thin_client::work::WorkTaskDeclarationStateV2;
 use astra_thin_client::{
     ThinClient, WorkBranchAttachRequestV1, WorkBranchControlCommandV1,
-    WorkBranchControlOperationRequestV1, WorkCreateCriterionV1, WorkCreateRequestV1,
-    WorkItemDeliveryStatusV2, WorkItemExecutionStatusV2, WorkItemVerificationStatusV2,
-    WorkTaskGraphPageV2, WorkTurnRequestV1,
+    WorkBranchControlOperationRequestV1, WorkCreateRequestV1, WorkItemDeliveryStatusV2,
+    WorkItemExecutionStatusV2, WorkTaskGraphPageV2, WorkTurnRequestV1,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -32,23 +29,17 @@ pub(crate) async fn execute_work_command(
 }
 
 async fn start_work(api: &ThinClient, token: &str, args: WorkStartArgs) -> Result<(), String> {
-    let goal = args.goal.join(" ");
-    let criteria = args
-        .done_when
-        .into_iter()
-        .enumerate()
-        .map(|(index, statement)| WorkCreateCriterionV1::HumanReview {
-            criterion_id: format!("done-when-{:02}", index + 1),
-            statement,
-        })
-        .collect();
+    let mut goal = args.goal.join(" ");
+    if !args.done_when.is_empty() {
+        goal.push_str("\n\nDone when:\n- ");
+        goal.push_str(&args.done_when.join("\n- "));
+    }
     let observation = api
         .post_work(
             token,
             &WorkCreateRequestV1 {
                 request_id: request_id("start"),
                 goal: goal.clone(),
-                criteria,
             },
         )
         .await
@@ -444,48 +435,7 @@ fn work_item_presentation(
         {
             ("!", "Result not reported")
         }
-        WorkItemExecutionStatusV2::Completed => {
-            let current_passed = item.verification.status
-                == WorkItemVerificationStatusV2::EvidenceAvailable
-                && item
-                    .verification
-                    .latest_check
-                    .as_ref()
-                    .is_some_and(|check| {
-                        check.freshness == WorkTaskCheckFreshnessV2::Current
-                            && check.outcome == WorkTaskCheckOutcomeV2::Passed
-                    });
-            if current_passed {
-                ("✓", "Checked")
-            } else if item
-                .verification
-                .latest_check
-                .as_ref()
-                .is_some_and(|check| {
-                    check.freshness == WorkTaskCheckFreshnessV2::Current
-                        && matches!(
-                            check.outcome,
-                            WorkTaskCheckOutcomeV2::Failed
-                                | WorkTaskCheckOutcomeV2::Error
-                                | WorkTaskCheckOutcomeV2::Cancelled
-                        )
-                })
-            {
-                // A current check failure is an actionable verification
-                // result. Keep it visible in the CLI snapshot just as the
-                // TUI task board does; execution completed, but the declared
-                // completion evidence did not.
-                ("!", "Check failed")
-            } else if item.verification.status == WorkItemVerificationStatusV2::StaleEvidence {
-                ("!", "Needs recheck")
-            } else {
-                // A delivered Work item is complete from the execution
-                // contract's perspective. Verification is an independent
-                // evidence projection; when no criterion/check exists it
-                // must not turn a finished task into an attention item.
-                ("✓", "Completed")
-            }
-        }
+        WorkItemExecutionStatusV2::Completed => ("✓", "Completed"),
     }
 }
 
@@ -603,52 +553,13 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_renders_delivery_and_verification_without_false_completion() {
+    fn snapshot_renders_delivery_and_blockers_without_false_completion() {
         let observation = observation();
-        let mut graph = complete_graph();
+        let graph = complete_graph();
 
         let rendered = render_work_snapshot(&observation, &graph).expect("snapshot");
-        assert!(rendered.contains("✓ Implement task-a  [task-a · Checked]"));
+        assert!(rendered.contains("✓ Implement task-a  [task-a · Completed]"));
         assert!(rendered.contains("task-a → task-b"));
-
-        for outcome in [
-            WorkTaskCheckOutcomeV2::Failed,
-            WorkTaskCheckOutcomeV2::Error,
-            WorkTaskCheckOutcomeV2::Cancelled,
-        ] {
-            let mut check_failed = graph.clone();
-            check_failed.items.entries[0]
-                .verification
-                .latest_check
-                .as_mut()
-                .expect("fixture has a current check")
-                .outcome = outcome;
-            check_failed
-                .validate()
-                .expect("valid failed check projection");
-            let rendered = render_work_snapshot(&observation, &check_failed).expect("snapshot");
-            assert!(
-                rendered.contains("! Implement task-a  [task-a · Check failed]"),
-                "{rendered}"
-            );
-        }
-
-        // Delivery is the terminal execution fact for a Work item when no
-        // durable verification evidence exists. The CLI must agree with the
-        // TUI and avoid inventing a review obligation from `unknown` alone.
-        let completed_without_check = graph.items.entries[0].clone();
-        graph.items.entries[1].execution = completed_without_check.execution;
-        graph.items.entries[1].delivery = completed_without_check.delivery;
-        graph.items.entries[1].verification = astra_thin_client::work::WorkTaskVerificationV2 {
-            status: WorkItemVerificationStatusV2::Unknown,
-            latest_check: None,
-        };
-        graph
-            .validate()
-            .expect("coherent delivered task without check");
-        let rendered = render_work_snapshot(&observation, &graph).expect("snapshot");
-        assert!(rendered.contains("✓ Implement task-b  [task-b · Completed]"));
-        assert!(!rendered.contains("Delivered · review"));
 
         let mut blocked = graph;
         blocked.items.entries[0].delivery.status = WorkItemDeliveryStatusV2::Blocked;
@@ -656,8 +567,6 @@ mod tests {
         blocked.items.entries[0].delivery.blocker_kind =
             Some(astra_thin_client::WorkItemDeliveryBlockerKindV2::CapabilityUnavailable);
         blocked.items.entries[0].delivery.unavailable_capabilities = vec!["web_fetch".into()];
-        blocked.items.entries[0].verification.status = WorkItemVerificationStatusV2::Unknown;
-        blocked.items.entries[0].verification.latest_check = None;
         blocked.validate().expect("coherent blocked Task");
         let rendered = render_work_snapshot(&observation, &blocked).expect("blocked snapshot");
         assert!(rendered.contains("! Implement task-a  [task-a · Blocked]"));
@@ -767,12 +676,10 @@ mod tests {
             .and(path("/v1/works"))
             .and(header("authorization", "Bearer token"))
             .and(body_partial_json(json!({
-                "goal": "Ship the feature",
-                "criteria": [{
-                    "kind": "human_review",
-                    "criterion_id": "done-when-01",
-                    "statement": "The user accepts the result"
-                }]
+                "goal": "Ship the feature
+
+Done when:
+- The user accepts the result"
             })))
             .respond_with(ResponseTemplate::new(201).set_body_json(observation()))
             .expect(1)

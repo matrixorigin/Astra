@@ -54,26 +54,11 @@ const criteriaPage = {
   basis: {
     work_id: "work-1",
     work_revision: 1,
-    criteria_set_revision: 1,
     manifest_hash: `sha256:${"a".repeat(64)}`,
     member_count: 2,
   },
-  cursor: { criteria_set_revision: 1, offset: 0 },
-  next_cursor: { criteria_set_revision: 1, offset: 1 },
-  criteria: {
-    offset: 0,
-    limit: 1,
-    total: 2,
-    entries: [
-      {
-        criterion_id: "review-complete",
-        revision: 1,
-        kind: "human_review",
-        statement: "The result is reviewable.",
-        definition_hash: `sha256:${"b".repeat(64)}`,
-      },
-    ],
-  },
+  cursor: { offset: 0 },
+  next_cursor: { offset: 1 },
 };
 
 const criteriaProposalSummary = {
@@ -86,7 +71,6 @@ const criteriaProposalSummary = {
   basis: {
     work_revision: 1,
     goal_revision: 1,
-    criteria_set_revision: 1,
     branch_revision: 1,
     graph_revision: 1,
   },
@@ -117,7 +101,6 @@ const criteriaProposalList = {
   schema_version: 1,
   work_id: "work-1",
   branch_id: "branch-1",
-  proposals: [criteriaProposalSummary],
 } as const;
 
 function response(status: number, body: unknown): Response {
@@ -178,7 +161,6 @@ test("shared Rust/TypeScript fixture decodes with coherent causal sources", () =
   expect(report.source_revisions.map((source) => source.source)).toEqual([
     "work",
     "goal",
-    "criterion_set",
     "delivery_branch",
     "graph",
     "work_events",
@@ -205,75 +187,15 @@ test("decoder rejects unknown fields and cross-source revision drift", () => {
   };
   vacuousReady.overview.delivery.status = "ready_for_review";
   expect(() => decodeWorkObservationReportV1(vacuousReady)).toThrow(
-    "status disagrees",
-  );
-
-  const inventedEvidence = structuredClone(fixture) as {
-    satisfaction_evidence_refs: unknown[];
-  };
-  inventedEvidence.satisfaction_evidence_refs.push({
-    kind: "check_run",
-    criterion: { criterion_id: "criterion-1", revision: 1 },
-    check_run_id: "check-1",
-    payload_hash: `sha256:${"a".repeat(64)}`,
-  });
-  expect(() => decodeWorkObservationReportV1(inventedEvidence)).toThrow(
-    "evidence refs disagree",
+    "disagrees",
   );
 
   const inventedCause = structuredClone(fixture) as {
     finding: { cause_code: string };
   };
-  inventedCause.finding.cause_code = "current_evidence_complete";
+  inventedCause.finding.cause_code = "current_subject_available";
   expect(() => decodeWorkObservationReportV1(inventedCause)).toThrow(
     "finding disagrees",
-  );
-});
-
-test("decoder preserves exact current evidence identities for human and agent projections", () => {
-  const evidenced = structuredClone(fixture) as {
-    finding: { fact_code: string; cause_code: string };
-    satisfaction_evidence_refs: unknown[];
-    overview: {
-      criteria: { member_count: number };
-      delivery: {
-        status: string;
-        required_criterion_count: number;
-        satisfied_criterion_count: number;
-        fresh_check_count: number;
-        accepted_gap_count: number;
-        remaining_criterion_count: number;
-        subject_revision: string | null;
-      };
-    };
-  };
-  evidenced.overview.criteria.member_count = 1;
-  Object.assign(evidenced.overview.delivery, {
-    status: "ready_for_review",
-    required_criterion_count: 1,
-    satisfied_criterion_count: 1,
-    fresh_check_count: 1,
-    accepted_gap_count: 0,
-    remaining_criterion_count: 0,
-    subject_revision: `sha256:${"b".repeat(64)}`,
-  });
-  evidenced.finding = {
-    fact_code: "ready_for_review",
-    cause_code: "current_evidence_complete",
-  };
-  evidenced.satisfaction_evidence_refs = [
-    {
-      kind: "check_run",
-      criterion: { criterion_id: "criterion-1", revision: 1 },
-      check_run_id: "check-1",
-      payload_hash: `sha256:${"c".repeat(64)}`,
-    },
-  ];
-
-  const report = decodeWorkObservationReportV1(evidenced);
-  expect(report.finding.fact_code).toBe("ready_for_review");
-  expect(report.satisfaction_evidence_refs).toEqual(
-    evidenced.satisfaction_evidence_refs,
   );
 });
 
@@ -288,7 +210,6 @@ const workCatalogPage = {
       delivery_branch_revision: 2,
       graph_revision: 2,
       graph_item_count: 3,
-      pending_decision_count: 1,
       event_head: 4,
       delivery_branch_activity: "waiting",
       created_at: "2026-08-01T02:00:00.000002Z",
@@ -302,7 +223,6 @@ const workCatalogPage = {
       delivery_branch_revision: 1,
       graph_revision: 1,
       graph_item_count: 1,
-      pending_decision_count: 0,
       event_head: 2,
       delivery_branch_activity: "working",
       created_at: "2026-08-01T02:00:00.000001Z",
@@ -343,7 +263,7 @@ test("Work catalog rejects invalid ordering and unbounded input", async () => {
   const unboundedDecisions = structuredClone(workCatalogPage);
   unboundedDecisions.entries[0]!.pending_decision_count = 9;
   expect(() => decodeWorkCatalogPageV1(unboundedDecisions)).toThrow(
-    "pending_decision_count",
+    "unsupported field set",
   );
 
   const unknownActivity = structuredClone(workCatalogPage) as {
@@ -518,7 +438,6 @@ const deletionOperation = {
 const forkMaterialization = [
   { dimension: "conversation", disposition: "shared" },
   { dimension: "goal", disposition: "shared" },
-  { dimension: "criteria", disposition: "shared" },
   { dimension: "task_graph", disposition: "shared" },
   { dimension: "checkpoint", disposition: "gap" },
   { dimension: "workspace", disposition: "gap" },
@@ -539,7 +458,6 @@ const branchCatalog = {
       origin_branch_id: null,
       fork_cursor: null,
       goal_revision_ref: 2,
-      criteria_set_revision_ref: 3,
       basis_graph_revision: 1,
       current_graph_revision: 5,
       materialization: null,
@@ -552,7 +470,6 @@ const branchCatalog = {
       origin_branch_id: "branch-1",
       fork_cursor: `sha256:${"c".repeat(64)}`,
       goal_revision_ref: 2,
-      criteria_set_revision_ref: 3,
       basis_graph_revision: 5,
       current_graph_revision: 5,
       materialization: forkMaterialization,
@@ -569,17 +486,11 @@ const branchComparison = {
   blockers: [],
   graph_relation: "same",
   subject_relation: "unavailable",
-  evidence_relation: "same",
   left: {
     branch_id: "branch-1",
     branch_revision: 4,
     is_delivery: true,
     goal_revision_ref: 2,
-    criteria: {
-      revision: 3,
-      manifest_hash: `sha256:${"d".repeat(64)}`,
-      member_count: 2,
-    },
     graph: {
       basis_revision: 1,
       current_revision: 5,
@@ -594,11 +505,6 @@ const branchComparison = {
     branch_revision: 1,
     is_delivery: false,
     goal_revision_ref: 2,
-    criteria: {
-      revision: 3,
-      manifest_hash: `sha256:${"d".repeat(64)}`,
-      member_count: 2,
-    },
     graph: {
       basis_revision: 5,
       current_revision: 5,
@@ -607,18 +513,6 @@ const branchComparison = {
       edge_count: 2,
     },
     subject: null,
-  },
-  left_evidence: {
-    manifest_hash: `sha256:${"f".repeat(64)}`,
-    required_count: 2,
-    fresh_check_count: 0,
-    accepted_gap_count: 0,
-  },
-  right_evidence: {
-    manifest_hash: `sha256:${"f".repeat(64)}`,
-    required_count: 2,
-    fresh_check_count: 0,
-    accepted_gap_count: 0,
   },
   coverage_gaps: ["change_details", "risks", "time_cost"],
 } as const;
@@ -1093,15 +987,6 @@ test("Work branch comparison rejects contradictory and non-canonical facts", () 
       },
     }),
   ).toThrow("contradictory graph manifest counts");
-  expect(() =>
-    decodeWorkBranchComparisonReportV2({
-      ...branchComparison,
-      right_evidence: {
-        ...branchComparison.right_evidence,
-        fresh_check_count: 1,
-      },
-    }),
-  ).toThrow("evidence_relation contradicts evidence facts");
 });
 
 test("selectWorkDeliveryBranch sends the complete comparison basis and seals its receipt", async () => {
@@ -1113,7 +998,6 @@ test("selectWorkDeliveryBranch sends the complete comparison basis and seals its
     work_revision: 5,
     branch_revision: 1,
     graph_revision: 5,
-    evidence_manifest_hash: branchComparison.right_evidence.manifest_hash,
     outcome: "selected",
   } as const;
   const fetchMock = vi.fn().mockResolvedValue(response(200, receipt));
@@ -1127,10 +1011,8 @@ test("selectWorkDeliveryBranch sends the complete comparison basis and seals its
       expectedWorkRevision: branchComparison.work_revision,
       expectedBranchRevision: branchComparison.right.branch_revision,
       expectedGoalRevision: branchComparison.right.goal_revision_ref,
-      expectedCriteriaSetRevision: branchComparison.right.criteria.revision,
       expectedGraphRevision: branchComparison.right.graph.current_revision,
       expectedSubject: null,
-      expectedEvidenceManifestHash: branchComparison.right_evidence.manifest_hash,
     }),
   ).resolves.toEqual(receipt);
   const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
@@ -1143,10 +1025,8 @@ test("selectWorkDeliveryBranch sends the complete comparison basis and seals its
       branch_id: "branch-alternative-1",
       expected_branch_revision: 1,
       expected_goal_revision: 2,
-      expected_criteria_set_revision: 3,
       expected_graph_revision: 5,
       expected_subject: null,
-      expected_evidence_manifest_hash: `sha256:${"f".repeat(64)}`,
     },
   });
   expect(decodeWorkDeliverySelectionReceiptV1(receipt)).toEqual(receipt);
@@ -1383,19 +1263,6 @@ test("createWork sends one strict idempotent Start Work command", async () => {
   const report = await client.createWork({
     requestId: "start-work-1",
     goal: "Ship the typed Work creation boundary.",
-    criteria: [
-      {
-        criterionId: "tests-pass",
-        kind: "test_check",
-        statement: "Relevant tests pass.",
-        command: "npm test",
-      },
-      {
-        criterionId: "review-complete",
-        kind: "human_review",
-        statement: "The result is reviewable.",
-      },
-    ],
   });
   expect(report.overview.work_id).toBe("work-1");
   const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
@@ -1404,19 +1271,6 @@ test("createWork sends one strict idempotent Start Work command", async () => {
   expect(JSON.parse(String(init.body))).toEqual({
     request_id: "start-work-1",
     goal: "Ship the typed Work creation boundary.",
-    criteria: [
-      {
-        criterion_id: "review-complete",
-        kind: "human_review",
-        statement: "The result is reviewable.",
-      },
-      {
-        criterion_id: "tests-pass",
-        kind: "test_check",
-        statement: "Relevant tests pass.",
-        command: "npm test",
-      },
-    ],
   });
   expect((init.headers as Record<string, string>)[ASTRA_WORK_API_MAJOR_HEADER]).toBe(
     ASTRA_WORK_API_MAJOR,
@@ -1429,159 +1283,18 @@ test("createWork rejects ambiguous identity and oversized goals before transport
   const client = new AstraClient({ baseUrl: "https://astra.example" });
 
   await expect(
-    client.createWork({ requestId: "", goal: "A real goal", criteria: [] }),
+    client.createWork({ requestId: "", goal: "A real goal", }),
   ).rejects.toThrow("requestId");
   await expect(
-    client.createWork({ requestId: "bad\u0085request", goal: "A real goal", criteria: [] }),
+    client.createWork({ requestId: "bad\u0085request", goal: "A real goal", }),
   ).rejects.toThrow("requestId");
   await expect(
-    client.createWork({ requestId: "界".repeat(86), goal: "A real goal", criteria: [] }),
+    client.createWork({ requestId: "界".repeat(86), goal: "A real goal", }),
   ).rejects.toThrow("256 UTF-8 bytes");
   await expect(
-    client.createWork({ requestId: "start-work-1", goal: "x".repeat(8193), criteria: [] }),
+    client.createWork({ requestId: "start-work-1", goal: "x".repeat(8193), }),
   ).rejects.toThrow("8192 UTF-8 bytes");
   expect(fetchMock).not.toHaveBeenCalled();
-});
-
-test("createWork rejects incoherent or unbounded criteria before transport", async () => {
-  const fetchMock = vi.fn();
-  globalThis.fetch = fetchMock;
-  const client = new AstraClient({ baseUrl: "https://astra.example" });
-  const base = { requestId: "start-work-criteria", goal: "Ship it." };
-
-  await expect(
-    client.createWork({
-      ...base,
-      criteria: [
-        { criterionId: "same", kind: "human_review", statement: "First." },
-        { criterionId: "same", kind: "human_review", statement: "Second." },
-      ],
-    }),
-  ).rejects.toThrow("repeats criterionId");
-  await expect(
-    client.createWork({
-      ...base,
-      criteria: [
-        { criterionId: "../unsafe", kind: "human_review", statement: "Review." },
-      ],
-    }),
-  ).rejects.toThrow("safe resource identity");
-  await expect(
-    client.createWork({
-      ...base,
-      criteria: Array.from({ length: 16 }, (_, index) => ({
-        criterionId: `criterion-${index}`,
-        kind: "command_check" as const,
-        statement: "Bound the request.",
-        command: "x".repeat(64 * 1024),
-      })),
-    }),
-  ).rejects.toThrow("1048576 UTF-8 bytes");
-  expect(fetchMock).not.toHaveBeenCalled();
-});
-
-test("getWorkCriteria reads one strict revision-pinned Done-when page", async () => {
-  const fetchMock = vi.fn().mockResolvedValue(response(200, criteriaPage));
-  globalThis.fetch = fetchMock;
-  const client = new AstraClient({ baseUrl: "https://astra.example" });
-
-  const page = await client.getWorkCriteria("work-1", { limit: 1 });
-  expect(page.criteria.entries[0].criterion_id).toBe("review-complete");
-  const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-  expect(url).toBe("https://astra.example/v1/works/work-1/criteria?limit=1");
-  expect((init.headers as Record<string, string>)[ASTRA_WORK_API_MAJOR_HEADER]).toBe(
-    ASTRA_WORK_API_MAJOR,
-  );
-
-  const torn = structuredClone(criteriaPage);
-  torn.next_cursor = null as unknown as { criteria_set_revision: number; offset: number };
-  expect(() => decodeWorkCriteriaPageV1(torn)).toThrow("next_cursor");
-  const unsupported = structuredClone(criteriaPage) as {
-    criteria: { entries: Array<{ kind: string }> };
-  };
-  unsupported.criteria.entries[0].kind = "model_assessment";
-  expect(() => decodeWorkCriteriaPageV1(unsupported)).toThrow("unsupported value");
-});
-
-test("criteria proposal inbox, detail, and exact decision share one typed contract", async () => {
-  const accepted = structuredClone(criteriaProposalDetail) as Record<string, unknown> & {
-    proposal: { status: string };
-    resolution: unknown;
-  };
-  accepted.proposal.status = "accepted";
-  accepted.resolution = {
-    resolution_ref: "criteria-decision-1",
-    resolved_at: "2026-08-01T00:01:00Z",
-    result_work_revision: 2,
-    result_criteria_set_revision: 2,
-  };
-  const fetchMock = vi
-    .fn()
-    .mockResolvedValueOnce(response(200, criteriaProposalList))
-    .mockResolvedValueOnce(response(200, criteriaProposalDetail))
-    .mockResolvedValueOnce(response(200, accepted));
-  globalThis.fetch = fetchMock;
-  const client = new AstraClient({ baseUrl: "https://astra.example" });
-
-  const inbox = await client.listWorkCriteriaProposals("work-1", "branch-1");
-  const detail = await client.getWorkCriteriaProposal(
-    "work-1",
-    "branch-1",
-    "proposal-1",
-  );
-  const resolved = await client.resolveWorkCriteriaProposal(
-    "work-1",
-    "branch-1",
-    detail.proposal,
-    { requestId: "accept-1", decision: "accept" },
-  );
-  expect(inbox.proposals).toHaveLength(1);
-  expect(resolved.proposal.status).toBe("accepted");
-  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-    "https://astra.example/v1/works/work-1/branches/branch-1/criteria-proposals",
-    "https://astra.example/v1/works/work-1/branches/branch-1/criteria-proposals/proposal-1",
-    "https://astra.example/v1/works/work-1/branches/branch-1/criteria-proposals/proposal-1/decision",
-  ]);
-  const decisionInit = fetchMock.mock.calls[2][1] as RequestInit;
-  expect(decisionInit.method).toBe("PUT");
-  expect(JSON.parse(String(decisionInit.body))).toEqual({
-    request_id: "accept-1",
-    decision: "accept",
-    payload_hash: criteriaProposalSummary.payload_hash,
-    expected_work_revision: 1,
-    expected_goal_revision: 1,
-    expected_criteria_set_revision: 1,
-    expected_branch_revision: 1,
-    expected_graph_revision: 1,
-  });
-});
-
-test("criteria proposal decoders reject amplification and lifecycle drift", () => {
-  const oversizedInbox = structuredClone(criteriaProposalList);
-  oversizedInbox.proposals = Array.from({ length: 9 }, (_, index) => ({
-    ...criteriaProposalSummary,
-    proposal_id: `proposal-${index}`,
-    proposal_seq: index + 1,
-  }));
-  expect(() => decodeWorkCriteriaProposalListV1(oversizedInbox)).toThrow(
-    "ordered bounded pending inbox",
-  );
-
-  const acceptedWithoutResolution = structuredClone(criteriaProposalDetail) as {
-    proposal: { status: string };
-  };
-  acceptedWithoutResolution.proposal.status = "accepted";
-  expect(() => decodeWorkCriteriaProposalDetailV1(acceptedWithoutResolution)).toThrow(
-    "status and resolution are incoherent",
-  );
-
-  const leakedSummary = structuredClone(criteriaProposalList) as {
-    proposals: Array<Record<string, unknown>>;
-  };
-  leakedSummary.proposals[0].members = [];
-  expect(() => decodeWorkCriteriaProposalListV1(leakedSummary)).toThrow(
-    "unsupported field set",
-  );
 });
 
 test("getWorkOverview sends the exact major and returns the strict projection", async () => {
@@ -1649,7 +1362,6 @@ test("listWorkEvents preserves the exact bounded cursor query", async () => {
         kind: "graph_replaced",
         work_revision: null,
         goal_revision: null,
-        criterion_set_revision: null,
         branch_revision: null,
         graph_revision: 1,
         source_ref: "proposal-2",
@@ -1690,7 +1402,6 @@ test("event-page decoder rejects gaps and client rejects unbounded limits", asyn
         kind: "work_created",
         work_revision: 1,
         goal_revision: 1,
-        criterion_set_revision: 1,
         branch_revision: 1,
         graph_revision: 1,
         source_ref: "intent-1",
@@ -1716,7 +1427,6 @@ test("Work event reconciliation is contiguous, duplicate-safe, and fail-closed",
     kind: "graph_replaced" as const,
     work_revision: null,
     goal_revision: null,
-    criterion_set_revision: null,
     branch_revision: null,
     graph_revision: 1,
     source_ref: `proposal-${event_seq}`,
@@ -1806,13 +1516,9 @@ const taskGraphPage = {
     work_revision: 1,
     goal_revision: 1,
     goal: "Ship a proven feature.",
-    criteria_set_revision: 1,
-    criteria_member_count: 0,
-    criteria_manifest_hash: `sha256:${"a".repeat(64)}`,
     branch_id: "branch-1",
     branch_revision: 2,
     branch_goal_revision: 1,
-    branch_criteria_set_revision: 1,
     branch_basis_graph_revision: 1,
     graph_revision: 2,
     graph_item_count: 2,
@@ -1840,7 +1546,6 @@ const taskGraphPage = {
           blocker_kind: null,
           unavailable_capabilities: [],
         },
-        verification: { status: "unknown", latest_check: null },
       },
     ],
   },
@@ -1977,23 +1682,6 @@ test("getWorkTaskGraph forwards the complete pinned continuation cursor", async 
             blocker_kind: null,
             unavailable_capabilities: [],
           },
-          verification: {
-            status: "evidence_available",
-            latest_check: {
-              check_run_id: "check-1",
-              criterion: { criterion_id: "criterion-1", revision: 1 },
-              criterion_set_revision: 2,
-              graph_revision: 2,
-              verifier_kind: "test",
-              outcome: "passed",
-              coverage: "complete",
-              subject_revision: `sha256:${"c".repeat(64)}`,
-              evidence_ref_count: 2,
-              produced_at: "2026-08-01T12:00:00.000000Z",
-              expires_at: null,
-              freshness: "current",
-            },
-          },
         },
       ],
     },
@@ -2074,7 +1762,7 @@ test("Task Graph boundary rejects torn cursors and malformed pages before use", 
     latest_check: null,
   };
   expect(() => decodeWorkTaskGraphPageV2(inferredVerification)).toThrow(
-    "status disagrees",
+    "unsupported field set",
   );
 
   const incoherentDelivery = structuredClone(taskGraphPage);

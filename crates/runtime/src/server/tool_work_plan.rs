@@ -1,18 +1,17 @@
 use astra_services::work::{
-    NewWorkItem, NewWorkPlanProposal, RecordedWorkPlanProposal, WorkBranchRevision,
-    WorkChangeReason, WorkChangeRef, WorkDomainError, WorkItemDeclarationState, WorkItemEdge,
-    WorkItemEdgeKind, WorkItemId, WorkItemKind, WorkItemRevision, WorkItemRevisionChange,
-    WorkItemText, WorkObservationQuery, WorkObservationReport, WorkPlanProposalAcceptance,
-    WorkPlanProposalViolation, WorkProposalBasisResource, WorkProposalId, WorkProposalSourceKind,
-    WorkProposalStatus, WorkRepository, WorkRepositoryError,
+    AppliedWorkPlanPatch, NewWorkItem, NewWorkPlanProposal, WorkChangeReason, WorkChangeRef,
+    WorkDomainError, WorkItemDeclarationState, WorkItemEdge, WorkItemEdgeKind, WorkItemId,
+    WorkItemKind, WorkItemRevision, WorkItemRevisionChange, WorkItemText, WorkObservationQuery,
+    WorkObservationReport, WorkPlanProposalViolation, WorkProposalBasisResource, WorkProposalId,
+    WorkProposalSourceKind, WorkRepository, WorkRepositoryError,
 };
-use astra_tools::tool_engine::{ToolInvocationAdmissionSource, ToolInvocationMetadata};
+use astra_tools::tool_engine::ToolInvocationMetadata;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::runtime_tool_executor::{RuntimeToolExecutor, WorkRuntimeBinding};
-use super::tool_work_proposal::{RuntimeWorkProposalKind, invocation_identity};
+use super::tool_work_proposal::invocation_identity;
 
 const INSPECT_WORK_PLAN_ITEM_PAGE_SIZE: usize = 8;
 const INSPECT_WORK_PLAN_DEPENDENCY_PAGE_SIZE: usize = 128;
@@ -192,18 +191,15 @@ fn map_repository_error(error: WorkRepositoryError) -> astra_tools::ToolResult {
             "The session is no longer bound to the validated Work branch",
             false,
         ),
+        WorkRepositoryError::InvalidWorkProposalBasis {
+            resource: WorkProposalBasisResource::ProposalPayloadHash,
+        } => work_plan_rejection(
+            "work_plan_invocation_conflict",
+            "The tool invocation was already applied with different arguments",
+            false,
+        ),
         WorkRepositoryError::InvalidWorkProposalBasis { .. } => work_plan_context_stale_error(
             "The Work plan changed; inspect the current context before proposing again",
-        ),
-        WorkRepositoryError::WorkProposalCapacityExceeded => work_plan_error(
-            "work_plan_proposal_capacity",
-            "This Work branch has reached its bounded pending-proposal capacity",
-            true,
-        ),
-        WorkRepositoryError::WorkProposalAlreadyResolved { .. } => work_plan_error(
-            "work_plan_proposal_resolved",
-            "This plan proposal has already reached a terminal state",
-            false,
         ),
         WorkRepositoryError::NotFound | WorkRepositoryError::Archived => work_plan_error(
             "work_plan_binding_not_found",
@@ -274,7 +270,6 @@ async fn load_observation(
     if report.overview().work_id != basis.work_id
         || as_of.work_revision != basis.work_revision
         || as_of.goal_revision != basis.goal_revision
-        || as_of.criteria_set_revision != basis.criteria_set_revision
     {
         return Err(work_plan_context_stale_error(
             "The Work observation changed while its plan was being inspected",
@@ -375,7 +370,6 @@ pub(super) async fn inspect(
             "coherence": observation.coherence(),
             "coverage_gaps": observation.coverage_gaps(),
             "finding": observation.finding(),
-            "satisfaction_evidence_refs": observation.satisfaction_evidence_refs(),
         },
         "basis": context.basis(),
         "execution_contract": {
@@ -420,164 +414,59 @@ pub(super) async fn inspect(
     astra_tools::ToolResult::text(output)
 }
 
-fn pending_result(
-    proposal: &RecordedWorkPlanProposal,
-    reason: &'static str,
+fn accepted_result(
+    proposal_id: &WorkProposalId,
+    receipt: &AppliedWorkPlanPatch,
+    mutations: Value,
 ) -> astra_tools::ToolResult {
-    astra_tools::ToolResult::text(
-        json!({
-            "status": "pending",
-            "proposal_id": proposal.proposal.proposal_id.as_str(),
-            "payload_hash": proposal.payload_hash.as_str(),
-            "admission": {
-                "mode": "needs_review",
-                "reason": reason,
-            },
-        })
-        .to_string(),
-    )
-}
-
-fn admission_resolution_ref(
-    proposal: &RecordedWorkPlanProposal,
-    source: ToolInvocationAdmissionSource,
-) -> WorkChangeRef {
-    let source = match source {
-        ToolInvocationAdmissionSource::Policy => "policy",
-        ToolInvocationAdmissionSource::ImplicitPolicy => "implicit-policy",
-        ToolInvocationAdmissionSource::ParentApproval => "parent-approval",
-        ToolInvocationAdmissionSource::UserApproval => "user-approval",
-    };
-    let digest = proposal
-        .payload_hash
-        .as_str()
-        .strip_prefix("sha256:")
-        .expect("Work content hashes have a validated sha256 prefix");
-    WorkChangeRef::parse(format!("work-plan-{source}-v1-{digest}"))
-        .expect("a versioned admission decision is a valid change reference")
-}
-
-fn acceptance(
-    proposal: &RecordedWorkPlanProposal,
-    resolution_ref: WorkChangeRef,
-) -> WorkPlanProposalAcceptance {
-    WorkPlanProposalAcceptance {
-        owner_id: proposal.proposal.owner_id.clone(),
-        work_id: proposal.proposal.work_id.clone(),
-        branch_id: proposal.proposal.branch_id.clone(),
-        proposal_id: proposal.proposal.proposal_id.clone(),
-        payload_hash: proposal.payload_hash.clone(),
-        expected_work_revision: proposal.proposal.expected_work_revision,
-        expected_goal_revision: proposal.proposal.expected_goal_revision,
-        expected_criteria_set_revision: proposal.proposal.expected_criteria_set_revision,
-        expected_branch_revision: proposal.proposal.expected_branch_revision,
-        expected_graph_revision: proposal.proposal.expected_graph_revision,
-        resolution_ref,
-    }
-}
-
-async fn admit_or_hold(
-    binding: &WorkRuntimeBinding,
-    proposal: RecordedWorkPlanProposal,
-    admission_source: Option<ToolInvocationAdmissionSource>,
-) -> astra_tools::ToolResult {
-    let Some(admission_source) = admission_source else {
-        return pending_result(&proposal, "invocation_not_policy_admitted");
-    };
-    let resolution_ref = admission_resolution_ref(&proposal, admission_source);
-    binding
-        .repository
-        .accept_plan_proposal(acceptance(&proposal, resolution_ref))
-        .await
-        .map_or_else(map_repository_error, |accepted| accepted_result(&accepted))
-}
-
-fn accepted_result(proposal: &RecordedWorkPlanProposal) -> astra_tools::ToolResult {
-    let resolution = proposal
-        .resolution
-        .as_ref()
-        .expect("an accepted proposal has a resolution");
     astra_tools::ToolResult::text(
         json!({
             "status": "accepted",
-            "proposal_id": proposal.proposal.proposal_id.as_str(),
-            "payload_hash": proposal.payload_hash.as_str(),
-            "result_branch_revision": resolution.result_branch_revision.map(WorkBranchRevision::get),
-            "result_graph_revision": resolution.result_graph_revision.map(|revision| revision.get()),
-            "applied_mutations": applied_mutations(&proposal.proposal),
+            "proposal_id": proposal_id.as_str(),
+            "payload_hash": receipt.payload_hash.as_str(),
+            "result_branch_revision": receipt.branch_revision.get(),
+            "result_graph_revision": receipt.graph_revision.get(),
+            "applied_mutations": mutations,
         })
         .to_string(),
     )
 }
 
-/// Project the immutable graph patch into a bounded receipt for the model.
-///
-/// An accepted proposal is already canonicalized and persisted, so this
-/// summary is replay-stable and does not need to query the current board. The
-/// receipt intentionally reports the pinned source revision, but not a target
-/// revision: sibling branches allocate successor revisions under a shared
-/// item identity, so the target is not derivable from this proposal alone.
-fn applied_mutations(proposal: &NewWorkPlanProposal) -> Value {
-    let added_items = proposal
+fn applied_mutations(args: &ProposeWorkPlanArgs) -> Value {
+    let added = args
         .additions
+        .iter()
+        .map(|item| json!({ "item_id": item.item_id, "revision": WorkItemRevision::INITIAL.get() }))
+        .collect::<Vec<_>>();
+    let revised = args
+        .revisions
         .iter()
         .map(|item| {
             json!({
-                "item_id": item.item_id.as_str(),
-                "revision": WorkItemRevision::INITIAL.get(),
+                "item_id": item.item_id,
+                "from_revision": item.expected_revision,
+                "declaration_state": item.declaration_state.as_str(),
             })
         })
         .collect::<Vec<_>>();
-    let revised_items = proposal
-        .revisions
-        .iter()
-        .map(|revision| {
-            json!({
-                "item_id": revision.item_id.as_str(),
-                "from_revision": revision.expected_revision.get(),
-                "declaration_state": revision.declaration_state.as_str(),
-            })
-        })
-        .collect::<Vec<_>>();
-    let dependencies = |edges: &[WorkItemEdge]| {
+    let dependencies = |edges: &[ProposedDependency]| {
         edges
             .iter()
             .map(|edge| {
                 json!({
-                    "predecessor_item_id": edge.predecessor_item_id.as_str(),
-                    "successor_item_id": edge.successor_item_id.as_str(),
-                    "kind": edge.kind.as_str(),
+                    "predecessor_item_id": edge.predecessor_item_id,
+                    "successor_item_id": edge.successor_item_id,
+                    "kind": "dependency",
                 })
             })
             .collect::<Vec<_>>()
     };
-
     json!({
-        "added_items": added_items,
-        "revised_items": revised_items,
-        "dependencies_added": dependencies(&proposal.dependencies),
-        "dependencies_removed": dependencies(&proposal.dependency_removals),
+        "added_items": added,
+        "revised_items": revised,
+        "dependencies_added": dependencies(&args.dependencies),
+        "dependencies_removed": dependencies(&args.dependency_removals),
     })
-}
-
-fn verify_retry_identity(
-    binding: &WorkRuntimeBinding,
-    existing: &RecordedWorkPlanProposal,
-    source_ref: &WorkChangeRef,
-) -> Result<(), astra_tools::ToolResult> {
-    if existing.proposal.owner_id != binding.owner_id
-        || existing.proposal.work_id != binding.work_id
-        || existing.proposal.branch_id != binding.branch_id
-        || existing.proposal.source_kind != WorkProposalSourceKind::Model
-        || &existing.proposal.source_ref != source_ref
-    {
-        return Err(work_plan_error(
-            "work_plan_invocation_conflict",
-            "The trusted invocation identity conflicts with an existing proposal",
-            false,
-        ));
-    }
-    Ok(())
 }
 
 fn canonical_plan_identity_arguments(
@@ -775,11 +664,16 @@ pub(super) async fn propose(
             .cmp(&right.predecessor_item_id)
             .then_with(|| left.successor_item_id.cmp(&right.successor_item_id))
     });
-    // `context_id` is the optimistic-concurrency precondition for the first
-    // commit, not part of the operation's semantic identity.  Once the
-    // proposal is durable, its recorded basis is the WAL: a retry after that
-    // commit must find the same proposal even though the graph context has
-    // advanced.  The exact typed mutations remain identity-bound.
+    if invocation.admission_source.is_none() {
+        return work_plan_rejection(
+            "work_plan_admission_required",
+            "Applying a Work plan change requires tool admission",
+            false,
+        );
+    }
+    let mutations = applied_mutations(&args);
+    // The context is a precondition for the first commit. An exact retry
+    // replays the graph revision even after the context has advanced.
     let canonical_arguments = match canonical_plan_identity_arguments(&args) {
         Ok(arguments) => arguments,
         Err(_) => {
@@ -801,53 +695,36 @@ pub(super) async fn propose(
             false,
         );
     };
-    let (proposal_id, source_ref) = match invocation_identity(
-        binding,
-        invocation,
-        RuntimeWorkProposalKind::Plan,
-        &canonical_arguments,
-    ) {
-        Ok(identity) => identity,
-        Err(()) => {
-            return work_plan_error(
-                "work_plan_invocation_identity_required",
-                "propose_work_plan requires a complete trusted run/turn/tool-call identity",
-                false,
-            );
-        }
-    };
+    let (proposal_id, source_ref) =
+        match invocation_identity(binding, invocation, &canonical_arguments) {
+            Ok(identity) => identity,
+            Err(()) => {
+                return work_plan_error(
+                    "work_plan_invocation_identity_required",
+                    "propose_work_plan requires a complete trusted run/turn/tool-call identity",
+                    false,
+                );
+            }
+        };
 
     let existing = match binding
         .repository
-        .load_plan_proposal(&binding.owner_id, &binding.work_id, &proposal_id)
+        .load_applied_plan_patch(
+            &binding.owner_id,
+            &binding.work_id,
+            &proposal_id,
+            &source_ref,
+        )
         .await
     {
         Ok(existing) => existing,
         Err(error) => return map_repository_error(error),
     };
     if let Some(existing) = existing {
-        if let Err(error) = verify_retry_identity(binding, &existing, &source_ref) {
-            return error;
-        }
-        let result = match existing.status {
-            WorkProposalStatus::Accepted => accepted_result(&existing),
-            WorkProposalStatus::Pending => {
-                admit_or_hold(binding, existing, invocation.admission_source).await
-            }
-            WorkProposalStatus::Rejected
-            | WorkProposalStatus::Stale
-            | WorkProposalStatus::Superseded
-            | WorkProposalStatus::Expired => work_plan_error(
-                "work_plan_proposal_resolved",
-                "This plan proposal has already reached a terminal state",
-                false,
-            ),
-        };
+        let result = accepted_result(&proposal_id, &existing, mutations);
         return reconcile_retired_active_attempt(executor, &revised_bases, result);
     }
 
-    // Exact recorded receipts above win on replay. A new proposal must use
-    // the context namespace before its optimistic revision is compared.
     if !astra_services::work::WorkPlanContext::is_context_id(&args.context_id) {
         return work_plan_rejection(
             "work_plan_arguments_invalid",
@@ -861,7 +738,6 @@ pub(super) async fn propose(
     };
     if args.context_id != context.context_id()
         || context.basis().branch_goal_revision != context.basis().goal_revision
-        || context.basis().branch_criteria_set_revision != context.basis().criteria_set_revision
     {
         return work_plan_context_stale_error(
             "The Work plan changed; inspect the current context before proposing again",
@@ -897,10 +773,9 @@ pub(super) async fn propose(
         owner_id: binding.owner_id.clone(),
         work_id: binding.work_id.clone(),
         branch_id: binding.branch_id.clone(),
-        proposal_id,
+        proposal_id: proposal_id.clone(),
         expected_work_revision: context.basis().work_revision,
         expected_goal_revision: context.basis().goal_revision,
-        expected_criteria_set_revision: context.basis().criteria_set_revision,
         expected_branch_revision: context.basis().branch_revision,
         expected_graph_revision: context.basis().graph_revision,
         additions,
@@ -911,8 +786,8 @@ pub(super) async fn propose(
         source_kind: WorkProposalSourceKind::Model,
         source_ref,
     };
-    let result = match binding.repository.propose_plan(proposal).await {
-        Ok(proposed) => admit_or_hold(binding, proposed, invocation.admission_source).await,
+    let result = match binding.repository.apply_plan_patch(proposal).await {
+        Ok(receipt) => accepted_result(&proposal_id, &receipt, mutations),
         Err(error) => map_repository_error(error),
     };
     reconcile_retired_active_attempt(executor, &revised_bases, result)
@@ -970,6 +845,7 @@ mod tests {
         InternalSessionId, OriginalIntentRef, WorkBranchId, WorkGenesis, WorkGenesisParts,
         WorkGoal, WorkId, WorkOwnerId,
     };
+    use astra_tools::tool_engine::ToolInvocationAdmissionSource;
     use serde_json::json;
     use tempfile::TempDir;
     use uuid::Uuid;
@@ -1104,54 +980,20 @@ mod tests {
 
     #[test]
     fn applied_mutation_receipt_reports_each_canonical_graph_change() {
-        let proposal = NewWorkPlanProposal {
-            owner_id: WorkOwnerId::parse("owner").expect("owner"),
-            work_id: WorkId::parse("work").expect("work"),
-            branch_id: WorkBranchId::parse("branch").expect("branch"),
-            proposal_id: WorkProposalId::parse("proposal").expect("proposal"),
-            expected_work_revision: astra_services::work::WorkRevision::INITIAL,
-            expected_goal_revision: astra_services::work::GoalRevision::INITIAL,
-            expected_criteria_set_revision: astra_services::work::CriterionSetRevision::INITIAL,
-            expected_branch_revision: WorkBranchRevision::INITIAL,
-            expected_graph_revision: astra_services::work::GraphRevision::INITIAL,
-            additions: vec![NewWorkItem {
-                item_id: WorkItemId::parse("task-successor").expect("item id"),
-                kind: WorkItemKind::Task,
-                objective: WorkItemText::parse("Implement the successor").expect("objective"),
-                expected_result: WorkItemText::parse("Successor is verified").expect("result"),
-            }],
-            revisions: vec![
-                WorkItemRevisionChange::new(
-                    WorkItemId::parse("task-live").expect("item id"),
-                    WorkItemRevision::INITIAL,
-                    WorkItemKind::Task,
-                    WorkItemText::parse("Continue the live task").expect("objective"),
-                    WorkItemText::parse("Live task is verified").expect("result"),
-                    WorkItemDeclarationState::Active,
-                ),
-                WorkItemRevisionChange::new(
-                    WorkItemId::parse("task-old").expect("item id"),
-                    WorkItemRevision::new(3).expect("revision"),
-                    WorkItemKind::Task,
-                    WorkItemText::parse("Retire the old task").expect("objective"),
-                    WorkItemText::parse("Retirement is recorded").expect("result"),
-                    WorkItemDeclarationState::Cancelled,
-                ),
-            ],
-            dependencies: vec![WorkItemEdge {
-                predecessor_item_id: WorkItemId::parse("task-old").expect("predecessor"),
-                successor_item_id: WorkItemId::parse("task-successor").expect("successor"),
-                kind: WorkItemEdgeKind::Dependency,
-            }],
-            dependency_removals: vec![WorkItemEdge {
-                predecessor_item_id: WorkItemId::parse("task-live").expect("predecessor"),
-                successor_item_id: WorkItemId::parse("task-old").expect("successor"),
-                kind: WorkItemEdgeKind::Dependency,
-            }],
-            reason: WorkChangeReason::parse("Replace obsolete execution path").expect("reason"),
-            source_kind: WorkProposalSourceKind::Model,
-            source_ref: WorkChangeRef::parse("model-invocation").expect("source"),
+        let item = |id: &str, revision: i64, declaration_state: &str| {
+            json!({
+                "item_id": id, "expected_revision": revision, "declaration_state": declaration_state,
+                "kind": "task", "objective": "Update the task", "expected_result": "A reviewable result",
+            })
         };
+        let proposal: ProposeWorkPlanArgs = serde_json::from_value(json!({
+            "context_id": "context", "reason": "Replace obsolete execution path",
+            "additions": [{"item_id": "task-successor", "kind": "task",
+                "objective": "Implement the successor", "expected_result": "Successor works"}],
+            "revisions": [item("task-live", 1, "active"), item("task-old", 3, "cancelled")],
+            "dependencies": [{"predecessor_item_id": "task-old", "successor_item_id": "task-successor"}],
+            "dependency_removals": [{"predecessor_item_id": "task-live", "successor_item_id": "task-old"}],
+        })).expect("typed patch");
 
         let expected = json!({
             "added_items": [{"item_id": "task-successor", "revision": 1}],
@@ -1354,7 +1196,6 @@ mod tests {
                     project_id: None,
                     original_intent_ref: OriginalIntentRef::parse(id("intent")).expect("intent"),
                     goal: WorkGoal::parse("Prove typed root-loop Work planning.").expect("goal"),
-                    criteria: Vec::new(),
                 })
                 .expect("Work genesis"),
             )
@@ -1423,7 +1264,7 @@ mod tests {
         assert_eq!(inspected["observation"]["coherence"], "coherent");
         assert_eq!(
             inspected["observation"]["finding"]["fact_code"],
-            "criteria_not_accepted"
+            "subject_unavailable"
         );
         assert_eq!(
             inspected["observation"]["as_of"]["work_revision"],
@@ -1504,7 +1345,7 @@ mod tests {
             } if code == "work_plan_proposal_invalid"
         ));
         let proposal_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM work_proposals WHERE owner_id = ? AND work_id = ?",
+            "SELECT COUNT(*) FROM work_graph_revisions WHERE owner_id = ? AND work_id = ? AND patch_ref IS NOT NULL",
         )
         .bind(owner.as_str())
         .bind(work.as_str())
@@ -1555,29 +1396,6 @@ mod tests {
             "work_plan_invocation_conflict"
         );
 
-        let first_proposal_id = WorkProposalId::parse(
-            first_output["proposal_id"]
-                .as_str()
-                .expect("proposal identity"),
-        )
-        .expect("typed proposal identity");
-        let admitted = repository
-            .load_plan_proposal(&owner, &work, &first_proposal_id)
-            .await
-            .expect("load proposal")
-            .expect("admitted proposal");
-        assert_eq!(admitted.status, WorkProposalStatus::Accepted);
-        assert!(
-            admitted
-                .resolution
-                .as_ref()
-                .expect("policy resolution")
-                .resolution_ref
-                .as_str()
-                .starts_with("work-plan-policy-v1-"),
-            "automatic admission must retain the existing policy grant source"
-        );
-
         let stale = propose(
             &executor,
             &proposal_args(first_context_id, "task-stale"),
@@ -1591,7 +1409,7 @@ mod tests {
             "work_plan_context_stale"
         );
         let proposal_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM work_proposals WHERE owner_id = ? AND work_id = ?",
+            "SELECT COUNT(*) FROM work_graph_revisions WHERE owner_id = ? AND work_id = ? AND patch_ref IS NOT NULL",
         )
         .bind(owner.as_str())
         .bind(work.as_str())
@@ -1629,14 +1447,9 @@ mod tests {
             None,
         )
         .await;
-        assert!(!needs_review.is_error, "pending review is a valid outcome");
-        let needs_review: Value =
-            serde_json::from_str(&needs_review.output).expect("review outcome");
-        assert_eq!(needs_review["status"], "pending");
-        assert_eq!(
-            needs_review["admission"]["reason"],
-            "invocation_not_policy_admitted"
-        );
+        assert!(needs_review.is_error);
+        let rejected: Value = serde_json::from_str(&needs_review.output).expect("admission error");
+        assert_eq!(rejected["error"]["code"], "work_plan_admission_required");
         let unchanged = inspect(&executor, &json!({}), None).await;
         let unchanged: Value =
             serde_json::from_str(&unchanged.output).expect("unchanged context JSON");
@@ -1654,26 +1467,6 @@ mod tests {
         .await;
         let approved: Value = serde_json::from_str(&approved.output).expect("approved outcome");
         assert_eq!(approved["status"], "accepted");
-        let approved_record = repository
-            .load_plan_proposal(
-                &owner,
-                &work,
-                &WorkProposalId::parse(needs_review["proposal_id"].as_str().expect("proposal id"))
-                    .expect("proposal id"),
-            )
-            .await
-            .expect("load approved proposal")
-            .expect("approved proposal");
-        assert!(
-            approved_record
-                .resolution
-                .as_ref()
-                .expect("approval resolution")
-                .resolution_ref
-                .as_str()
-                .starts_with("work-plan-parent-approval-v1-")
-        );
-
         let replan_basis = inspect(&executor, &json!({}), None).await;
         let replan_basis: Value = serde_json::from_str(&replan_basis.output).expect("replan basis");
         let replan_context_id = replan_basis["context_id"]
@@ -1779,7 +1572,7 @@ mod tests {
         assert!(!right.is_error, "right concurrent proposal: {right:?}");
         assert_eq!(left.output, right.output);
         let proposal_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM work_proposals WHERE owner_id = ? AND work_id = ?",
+            "SELECT COUNT(*) FROM work_graph_revisions WHERE owner_id = ? AND work_id = ? AND patch_ref IS NOT NULL",
         )
         .bind(owner.as_str())
         .bind(work.as_str())
@@ -1887,7 +1680,6 @@ mod tests {
                     original_intent_ref: OriginalIntentRef::parse(id("intent-second"))
                         .expect("second intent"),
                     goal: WorkGoal::parse("Keep a second session isolated.").expect("second goal"),
-                    criteria: Vec::new(),
                 })
                 .expect("second Work genesis"),
             )

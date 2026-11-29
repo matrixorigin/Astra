@@ -1,6 +1,6 @@
 use super::{
-    CriterionSetRevision, GoalRevision, GraphRevision, WorkBranchId, WorkBranchRevision,
-    WorkContentHash, WorkId, WorkOwnerId, WorkRevision, WorkSubjectRef,
+    GoalRevision, GraphRevision, WorkBranchId, WorkBranchRevision, WorkContentHash, WorkId,
+    WorkOwnerId, WorkRevision, WorkSubjectRef,
 };
 use astra_core::SharedPool;
 use serde::Serialize;
@@ -13,14 +13,12 @@ pub const WORK_BRANCH_COMPARISON_SCHEMA_VERSION: u16 = 2;
 #[serde(rename_all = "snake_case")]
 pub enum WorkBranchComparisonBlocker {
     GoalRevisionDiffers,
-    CriteriaRevisionDiffers,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkBranchComparisonCoverageGap {
     ChangeDetails,
-    FreshChecks,
     Risks,
     TimeCost,
 }
@@ -31,13 +29,6 @@ pub enum WorkBranchComparisonRelation {
     Same,
     Different,
     Unavailable,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct WorkBranchComparisonCriteria {
-    pub revision: CriterionSetRevision,
-    pub manifest_hash: WorkContentHash,
-    pub member_count: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -62,17 +53,8 @@ pub struct WorkBranchComparisonSide {
     pub branch_revision: WorkBranchRevision,
     pub is_delivery: bool,
     pub goal_revision_ref: GoalRevision,
-    pub criteria: WorkBranchComparisonCriteria,
     pub graph: WorkBranchComparisonGraph,
     pub subject: Option<WorkBranchComparisonSubject>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct WorkBranchComparisonEvidence {
-    pub manifest_hash: WorkContentHash,
-    pub required_count: u16,
-    pub fresh_check_count: u16,
-    pub accepted_gap_count: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -84,11 +66,8 @@ pub struct WorkBranchComparisonReport {
     pub blockers: Vec<WorkBranchComparisonBlocker>,
     pub graph_relation: WorkBranchComparisonRelation,
     pub subject_relation: WorkBranchComparisonRelation,
-    pub evidence_relation: WorkBranchComparisonRelation,
     pub left: WorkBranchComparisonSide,
     pub right: WorkBranchComparisonSide,
-    pub left_evidence: WorkBranchComparisonEvidence,
-    pub right_evidence: WorkBranchComparisonEvidence,
     pub coverage_gaps: Vec<WorkBranchComparisonCoverageGap>,
 }
 
@@ -124,15 +103,11 @@ impl DatabaseWorkBranchComparisonService {
         if left_branch_id == right_branch_id {
             return Err(WorkBranchComparisonError::SameBranch);
         }
-        let mut transaction = self.pool.get().begin().await?;
         let rows = sqlx::query(
-            "SELECT w.work_revision, w.delivery_branch_id, es.last_event_seq,
+            "SELECT w.work_revision, w.delivery_branch_id,
                     b.branch_id, b.branch_revision, b.goal_revision_ref,
-                    b.criteria_set_revision_ref, b.basis_graph_revision,
+                    b.basis_graph_revision,
                     b.current_graph_revision,
-                    cs.member_manifest_hash AS criteria_manifest_hash,
-                    cs.member_count AS criteria_member_count,
-                    cs.member_manifest_json AS criteria_member_manifest_json,
                     gr.manifest_hash AS graph_manifest_hash,
                     gr.item_count AS graph_item_count,
                     gr.edge_count AS graph_edge_count,
@@ -142,11 +117,6 @@ impl DatabaseWorkBranchComparisonService {
              JOIN work_branches b
                ON b.owner_id = w.owner_id AND b.work_id = w.work_id
               AND b.archived_at IS NULL
-             LEFT JOIN work_event_sequences es
-               ON es.owner_id = w.owner_id AND es.work_id = w.work_id
-             LEFT JOIN work_criterion_sets cs
-               ON cs.owner_id = b.owner_id AND cs.work_id = b.work_id
-              AND cs.revision = b.criteria_set_revision_ref
              LEFT JOIN work_graph_revisions gr
                ON gr.owner_id = b.owner_id AND gr.work_id = b.work_id
               AND gr.revision = b.current_graph_revision
@@ -157,7 +127,7 @@ impl DatabaseWorkBranchComparisonService {
         .bind(work_id.as_str())
         .bind(left_branch_id.as_str())
         .bind(right_branch_id.as_str())
-        .fetch_all(&mut *transaction)
+        .fetch_all(self.pool.get())
         .await?;
         if rows.len() != 2 {
             return Err(WorkBranchComparisonError::NotFound);
@@ -193,49 +163,9 @@ impl DatabaseWorkBranchComparisonService {
         };
         let left = decode(left_branch_id)?;
         let right = decode(right_branch_id)?;
-        let left_row = if first_branch_id == *left_branch_id {
-            &rows[0]
-        } else {
-            &rows[1]
-        };
-        let right_row = if first_branch_id == *right_branch_id {
-            &rows[0]
-        } else {
-            &rows[1]
-        };
-        let left_evidence = load_evidence(
-            &mut transaction,
-            owner_id,
-            work_id,
-            work_revision,
-            left_row,
-            &left,
-        )
-        .await?;
-        let right_evidence = load_evidence(
-            &mut transaction,
-            owner_id,
-            work_id,
-            work_revision,
-            right_row,
-            &right,
-        )
-        .await?;
         let mut blockers = Vec::new();
         if left.goal_revision_ref != right.goal_revision_ref {
             blockers.push(WorkBranchComparisonBlocker::GoalRevisionDiffers);
-        }
-        if left.criteria.revision != right.criteria.revision
-            || left.criteria.manifest_hash != right.criteria.manifest_hash
-        {
-            blockers.push(WorkBranchComparisonBlocker::CriteriaRevisionDiffers);
-        }
-        if left.criteria.manifest_hash == right.criteria.manifest_hash
-            && left.criteria.member_count != right.criteria.member_count
-        {
-            return Err(WorkBranchComparisonError::NeedsRepair(
-                "one criterion manifest has contradictory member counts".into(),
-            ));
         }
         let graph_relation = if left.graph.manifest_hash == right.graph.manifest_hash {
             if left.graph.item_count != right.graph.item_count
@@ -266,12 +196,6 @@ impl DatabaseWorkBranchComparisonService {
             (Some(_), Some(_)) => WorkBranchComparisonRelation::Different,
             _ => WorkBranchComparisonRelation::Unavailable,
         };
-        let evidence_relation = if left_evidence.manifest_hash == right_evidence.manifest_hash {
-            WorkBranchComparisonRelation::Same
-        } else {
-            WorkBranchComparisonRelation::Different
-        };
-        transaction.commit().await?;
         Ok(WorkBranchComparisonReport {
             schema_version: WORK_BRANCH_COMPARISON_SCHEMA_VERSION,
             work_id: work_id.clone(),
@@ -280,11 +204,8 @@ impl DatabaseWorkBranchComparisonService {
             blockers,
             graph_relation,
             subject_relation,
-            evidence_relation,
             left,
             right,
-            left_evidence,
-            right_evidence,
             coverage_gaps: vec![
                 WorkBranchComparisonCoverageGap::ChangeDetails,
                 WorkBranchComparisonCoverageGap::Risks,
@@ -292,52 +213,6 @@ impl DatabaseWorkBranchComparisonService {
             ],
         })
     }
-}
-
-async fn load_evidence(
-    transaction: &mut sqlx::Transaction<'_, sqlx::MySql>,
-    owner_id: &WorkOwnerId,
-    work_id: &WorkId,
-    work_revision: WorkRevision,
-    row: &sqlx::mysql::MySqlRow,
-    side: &WorkBranchComparisonSide,
-) -> Result<WorkBranchComparisonEvidence, WorkBranchComparisonError> {
-    let criteria = super::repository::decode_criterion_set_manifest(
-        &text(row, "criteria_member_manifest_json")?,
-        i64::from(side.criteria.member_count),
-    )
-    .map_err(repair)?;
-    let event_head = super::WorkEventSeq::new(integer(row, "last_event_seq")?).map_err(repair)?;
-    let basis = side.subject.as_ref().and_then(|subject| {
-        (subject.graph_revision == side.graph.current_revision).then_some(
-            super::observation_repository::DeliveryEvidenceBasis {
-                owner_id,
-                work_id,
-                branch_id: &side.branch_id,
-                work_revision,
-                goal_revision: side.goal_revision_ref,
-                branch_revision: side.branch_revision,
-                graph_revision: side.graph.current_revision,
-                criterion_set_revision: side.criteria.revision,
-                event_head,
-                subject_ref: &subject.subject_ref,
-                subject_revision: &subject.subject_revision,
-            },
-        )
-    });
-    let evidence = super::observation_repository::load_delivery_evidence_projection(
-        transaction,
-        basis.as_ref(),
-        &criteria,
-    )
-    .await
-    .map_err(repair)?;
-    Ok(WorkBranchComparisonEvidence {
-        manifest_hash: evidence.manifest_hash,
-        required_count: bounded_usize(criteria.len(), 128)?,
-        fresh_check_count: bounded_usize(evidence.fresh_checks.len(), 128)?,
-        accepted_gap_count: bounded_usize(evidence.accepted_gaps.len(), 128)?,
-    })
 }
 
 fn decode_side(
@@ -386,13 +261,6 @@ fn decode_side(
             .map_err(repair)?,
         is_delivery,
         goal_revision_ref: GoalRevision::new(integer(row, "goal_revision_ref")?).map_err(repair)?,
-        criteria: WorkBranchComparisonCriteria {
-            revision: CriterionSetRevision::new(integer(row, "criteria_set_revision_ref")?)
-                .map_err(repair)?,
-            manifest_hash: WorkContentHash::parse(text(row, "criteria_manifest_hash")?)
-                .map_err(repair)?,
-            member_count: bounded_count(integer(row, "criteria_member_count")?, 128)?,
-        },
         graph: WorkBranchComparisonGraph {
             basis_revision,
             current_revision,
@@ -413,10 +281,6 @@ fn bounded_count(value: i64, maximum: u16) -> Result<u16, WorkBranchComparisonEr
         ));
     }
     Ok(value)
-}
-
-fn bounded_usize(value: usize, maximum: u16) -> Result<u16, WorkBranchComparisonError> {
-    bounded_count(i64::try_from(value).map_err(repair)?, maximum)
 }
 
 fn text(

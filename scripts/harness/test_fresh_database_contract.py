@@ -675,12 +675,7 @@ class FreshDatabaseContractTests(unittest.TestCase):
         manifest = contract._canonical_schema_manifest(repo)
         canonical = set(manifest["tables"])
         conditional = set(manifest["conditional_tables"])
-        self.assertEqual(
-            conditional,
-            {
-                "llm_provider_admission_windows",
-            },
-        )
+        self.assertEqual(conditional, set())
         actual = canonical - conditional
         counts = {table: 0 for table in actual}
         counts.update(
@@ -723,10 +718,6 @@ class FreshDatabaseContractTests(unittest.TestCase):
                 missing_counts,
                 optional_absent=conditional,
             )
-        enabled_counts = {**counts, "llm_provider_admission_windows": 0}
-        contract._validate_closed_schema_counts(
-            canonical, canonical, enabled_counts, optional_absent=conditional
-        )
 
     def test_runtime_system_baseline_is_source_owned_and_exact(self):
         repo = MODULE_PATH.parents[2]

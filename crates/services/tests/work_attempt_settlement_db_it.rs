@@ -38,7 +38,6 @@ fn task_plan(
         proposal_id: WorkProposalId::parse(common::id("task-proposal")).expect("proposal"),
         expected_work_revision: WorkRevision::INITIAL,
         expected_goal_revision: GoalRevision::INITIAL,
-        expected_criteria_set_revision: CriterionSetRevision::INITIAL,
         expected_branch_revision: WorkBranchRevision::INITIAL,
         expected_graph_revision: GraphRevision::INITIAL,
         additions,
@@ -74,20 +73,14 @@ async fn one_primary_run_executes_multiple_attempts_without_child_run_identity_a
         ))
         .await
         .expect("create Work");
-    let proposed = repository
-        .propose_plan(task_plan(
-            &owner_id,
-            &work_id,
-            &branch_id,
-            vec![task(&task_a), task(&task_b)],
-        ))
-        .await
-        .expect("task proposal");
+    let proposed = task_plan(
+        &owner_id,
+        &work_id,
+        &branch_id,
+        vec![task(&task_a), task(&task_b)],
+    );
     repository
-        .accept_plan_proposal(common::plan_acceptance(
-            &proposed,
-            &common::id("accept-tasks"),
-        ))
+        .apply_plan_patch(proposed.clone())
         .await
         .expect("accept tasks");
     let mut root_run = item_run(&owner_id, &run_id, &session_id, &work_id, &branch_id);
@@ -384,20 +377,9 @@ async fn competing_terminal_cut_rolls_back_the_attempt_settlement() {
         ))
         .await
         .expect("create Work");
-    let proposed = repository
-        .propose_plan(task_plan(
-            &owner_id,
-            &work_id,
-            &branch_id,
-            vec![task(&task_id)],
-        ))
-        .await
-        .expect("task proposal");
+    let proposed = task_plan(&owner_id, &work_id, &branch_id, vec![task(&task_id)]);
     repository
-        .accept_plan_proposal(common::plan_acceptance(
-            &proposed,
-            &common::id("accept-tasks"),
-        ))
+        .apply_plan_patch(proposed.clone())
         .await
         .expect("accept tasks");
     let mut root_run = item_run(&owner_id, &run_id, &session_id, &work_id, &branch_id);
@@ -511,20 +493,14 @@ async fn blocked_primary_settlement_continues_independent_work() {
         ))
         .await
         .expect("create Work");
-    let proposed = repository
-        .propose_plan(task_plan(
-            &owner_id,
-            &work_id,
-            &branch_id,
-            vec![task(&task_a), task(&task_b)],
-        ))
-        .await
-        .expect("task proposal");
+    let proposed = task_plan(
+        &owner_id,
+        &work_id,
+        &branch_id,
+        vec![task(&task_a), task(&task_b)],
+    );
     repository
-        .accept_plan_proposal(common::plan_acceptance(
-            &proposed,
-            &common::id("accept-tasks"),
-        ))
+        .apply_plan_patch(proposed.clone())
         .await
         .expect("accept tasks");
     let mut root_run = item_run(&owner_id, &run_id, &session_id, &work_id, &branch_id);
@@ -629,20 +605,9 @@ async fn paused_primary_attempt_takeover_requires_inactive_old_run_and_same_sess
         ))
         .await
         .expect("create Work");
-    let proposed = repository
-        .propose_plan(task_plan(
-            &owner_id,
-            &work_id,
-            &branch_id,
-            vec![task(&task_id)],
-        ))
-        .await
-        .expect("task proposal");
+    let proposed = task_plan(&owner_id, &work_id, &branch_id, vec![task(&task_id)]);
     repository
-        .accept_plan_proposal(common::plan_acceptance(
-            &proposed,
-            &common::id("accept-tasks"),
-        ))
+        .apply_plan_patch(proposed.clone())
         .await
         .expect("accept tasks");
     let run_store = DatabaseRunStateStore::new(pool.clone());

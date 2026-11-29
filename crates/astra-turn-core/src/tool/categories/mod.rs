@@ -199,7 +199,6 @@ static TOOL_TABLE: &[ToolMeta] = &[
     tool("model_catalog", RO, C),
     tool("reflect", RO, C),
     tool("inspect_work_plan", RO, C.union(OR)),
-    tool("inspect_work_criteria", RO, C.union(OR)),
     tool("context_analysis", RO, OR),
     tool("diagnose", RO, OR),
     // ── Consultative ─────────────────────────────────────────────────
@@ -254,12 +253,6 @@ static TOOL_TABLE: &[ToolMeta] = &[
     ),
     tool_idem(
         "propose_work_plan",
-        MU,
-        OR.union(ToolFlags::TASK_MGMT),
-        ToolIdempotency::IdempotentWrite,
-    ),
-    tool_idem(
-        "propose_work_criteria",
         MU,
         OR.union(ToolFlags::TASK_MGMT),
         ToolIdempotency::IdempotentWrite,
@@ -1886,11 +1879,11 @@ mod tests {
     #[test]
     fn work_planning_classification_matches_deterministic_runtime_contract() {
         let registry = registry();
-        for name in ["inspect_work_plan", "inspect_work_criteria"] {
+        for name in ["inspect_work_plan"] {
             assert_eq!(registry.category(name), ToolCategory::ReadOnly);
             assert_eq!(registry.idempotency(name), ToolIdempotency::PureRead);
         }
-        for name in ["propose_work_plan", "propose_work_criteria"] {
+        for name in ["propose_work_plan"] {
             assert_eq!(registry.category(name), ToolCategory::Mutating);
             assert_eq!(registry.idempotency(name), ToolIdempotency::IdempotentWrite);
             assert!(registry.flags(name).contains(ToolFlags::TASK_MGMT));

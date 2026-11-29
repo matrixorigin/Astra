@@ -113,9 +113,8 @@ pub(super) async fn load_graph_mutation_barrier(
                     .map_err(&corrupt)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // A graph revision is the canonical acceptance fact: graph change and
-        // proposal resolution commit together, while terminal proposal rows
-        // may later be pruned. `patch_ref` is the server-derived proposal ID,
+        // The graph revision is the applied patch receipt. `patch_ref` is its
+        // server-derived ID,
         // so this bounded lookup remains branch-safe without scanning history.
         let mut query = QueryBuilder::<MySql>::new(
             "SELECT patch_ref AS proposal_id, revision AS result_graph_revision
@@ -171,40 +170,6 @@ pub(super) async fn load_graph_mutation_barrier(
             }
         }
 
-        // An accepted proposal must have produced a graph revision in the
-        // same transaction. Detect a corrupt live row before treating it as a
-        // pending mutation; otherwise recovery could attempt a duplicate.
-        let mut accepted_rows = QueryBuilder::<MySql>::new(
-            "SELECT proposal_id FROM work_proposals
-              WHERE owner_id = ",
-        );
-        accepted_rows
-            .push_bind(owner.as_str())
-            .push(" AND work_id = ")
-            .push_bind(snapshot.basis().work_id.as_str())
-            .push(" AND branch_id = ")
-            .push_bind(snapshot.basis().branch_id.as_str())
-            .push(" AND proposal_kind = 'plan_patch' AND status = 'accepted' AND proposal_id IN (");
-        let mut accepted_ids = accepted_rows.separated(", ");
-        for id in &proposal_ids {
-            accepted_ids.push_bind(id.as_str());
-        }
-        accepted_ids.push_unseparated(")");
-        for row in accepted_rows
-            .build()
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(|e| WorkRepositoryError::persistence("verify accepted Work mutations", e))?
-        {
-            let proposal_id: String = row
-                .try_get("proposal_id")
-                .map_err(|e| WorkRepositoryError::corrupt("Work mutation proposal identity", e))?;
-            if !accepted.contains_key(&proposal_id) {
-                return Err(corrupt(
-                    "accepted Work mutation has no canonical graph revision".into(),
-                ));
-            }
-        }
         let trigger_items = plan
             .mutation_groups
             .iter()

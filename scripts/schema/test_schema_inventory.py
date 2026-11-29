@@ -51,7 +51,6 @@ class SchemaInventoryTest(unittest.TestCase):
             "agent_message_broadcast_delivery": "messaging",
             "resource_limits": "resource_governor",
             "resource_usage": "resource_governor",
-            "llm_provider_admission_windows": "runtime_admission",
             "workspace_records": "workspace_records",
             "workspace_cleanup_debts": "workspace_records",
         }
@@ -87,38 +86,6 @@ class SchemaInventoryTest(unittest.TestCase):
             "core bootstrap tables must appear in the schema inventory",
         )
 
-    def test_runtime_admission_ddl_after_test_helper_is_inventoried(self) -> None:
-        source = next(
-            source
-            for source in schema_inventory.SCHEMA_SOURCES
-            if source.domain == "runtime_admission"
-        )
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            path = root / source.path
-            path.parent.mkdir(parents=True)
-            path.write_text(
-                '#[cfg(test)]\nmod mysql_response_proxy;\n'
-                'const WINDOWS: &str = "CREATE TABLE IF NOT EXISTS '
-                'llm_provider_admission_windows (bucket_key VARCHAR(64) PRIMARY KEY)";\n'
-                'const PACING: &str = "CREATE TABLE IF NOT EXISTS '
-                'sample_runtime_lease (bucket_key VARCHAR(64) PRIMARY KEY)";\n',
-                encoding="utf-8",
-            )
-            inventory = schema_inventory.build_inventory(root, sources=(source,))
-            self.assertEqual(
-                {row["table"] for row in inventory["tables"]},
-                {"llm_provider_admission_windows", "sample_runtime_lease"},
-            )
-            self.assertEqual(
-                {row["startup_owner"] for row in inventory["tables"]},
-                {"ensure_llm_provider_admission_schema_if_configured"},
-            )
-            self.assertEqual(
-                schema_inventory.discover_production_ddl_source_paths(root),
-                [source.path],
-            )
-
     def test_work_schema_source_and_exact_table_set(self) -> None:
         work_source = next(
             source
@@ -140,19 +107,12 @@ class SchemaInventoryTest(unittest.TestCase):
         expected = {
             "works",
             "work_establishment_operations",
-            "work_criterion_revisions",
-            "work_criterion_sets",
             "work_graph_revisions",
             "work_item_revisions",
             "work_branches",
             "work_branch_creation_operations",
             "work_branch_control_operations",
             "work_branch_deletion_operations",
-            "work_proposals",
-            "work_check_runs",
-            "work_acceptance_decisions",
-            "work_current_gap_acceptances",
-            "work_event_sequences",
             "work_item_attempts",
             "work_events",
         }
@@ -160,7 +120,7 @@ class SchemaInventoryTest(unittest.TestCase):
             row["table"] for row in self.inventory["tables"] if row["domain"] == "work"
         }
         self.assertEqual(expected, actual)
-        self.assertEqual(17, len(actual))
+        self.assertEqual(10, len(actual))
 
     def test_storage_and_work_metadata_are_explicit_and_closed_world(self) -> None:
         inventory_names = {row["table"] for row in self.inventory["tables"]}
@@ -177,7 +137,6 @@ class SchemaInventoryTest(unittest.TestCase):
         self.assertIn("immutable initial goal", self.tables["works"]["merge_guidance"])
         self.assertIn("ordering authority", self.tables["works"]["rebuildability"])
         self.assertIn("idempotency/recovery", self.tables["work_branch_control_operations"]["merge_guidance"])
-        self.assertIn("evidence", self.tables["work_check_runs"]["merge_guidance"])
         self.assertIn("canonical history", self.tables["work_events"]["state_class"])
         self.assertIn("Run journal", self.tables["work_events"]["merge_guidance"])
         self.assertIn("terminal graph", self.tables["work_item_attempts"]["state_class"])
@@ -189,23 +148,10 @@ class SchemaInventoryTest(unittest.TestCase):
         self.assertIn("fixed retention window", events["retention_policy"])
         self.assertIn("payload_hash", events["rebuildability"])
 
-        sequences = self.tables["work_event_sequences"]
+        work = self.tables["works"]
         for field in ["state_class", "primary_query", "retention_policy"]:
-            self.assertIn("retained_from_event_seq", sequences[field])
-        self.assertIn("coverage floor", sequences["primary_query"])
-
-        for table in ["work_check_runs", "work_acceptance_decisions"]:
-            with self.subTest(table=table):
-                self.assertIn("source", self.tables[table]["retention_policy"])
-                self.assertIn("detail", self.tables[table]["retention_policy"])
-                self.assertIn("leaves the retention window", self.tables[table]["retention_policy"])
-        current = self.tables["work_current_gap_acceptances"]
-        self.assertIn("bounded current fact", current["retention_policy"])
-        self.assertIn("current acceptance", current["retention_policy"])
-
-        proposals = self.tables["work_proposals"]
-        self.assertIn("WORK_PROPOSAL_RETAINED_TERMINAL_PER_BRANCH=64", proposals["retention_policy"])
-        self.assertIn("prune terminal proposals", proposals["retention_policy"])
+            self.assertIn("retained_from_event_seq", work[field])
+        self.assertIn("coverage floor", work["primary_query"])
 
         attempts = self.tables["work_item_attempts"]
         self.assertIn("mutable durable", attempts["state_class"])
@@ -496,7 +442,6 @@ fn char_literal() { let slash = '/'; }
             "auth_tokens",
             "auth_audit_logs",
             "infra_llm_models",
-            "runtime_llm_trusted_domains",
         }
         for table in config_security_tables:
             with self.subTest(table=table):
@@ -564,7 +509,7 @@ fn char_literal() { let slash = '/'; }
         )
         self.assertIn(
             "host/port trust policy",
-            self.tables["runtime_llm_trusted_domains"]["merge_guidance"],
+            self.tables["admin_config"]["merge_guidance"],
         )
 
     def test_skill_and_agent_tables_have_semantic_metadata(self) -> None:
@@ -837,11 +782,26 @@ fn char_literal() { let slash = '/'; }
             "edge_pending_dispatch",
             "resource_limits",
             "resource_usage",
-            "llm_provider_admission_windows",
         ]:
             with self.subTest(table=table):
                 self.assertNotEqual(self.tables[table]["state_class"], "unclassified")
                 self.assertNotEqual(self.tables[table]["primary_query"], "unclassified")
+
+    def test_retired_work_and_coordination_tables_are_absent(self) -> None:
+        retired = {
+            "llm_provider_admission_windows",
+            "runtime_llm_trusted_domains",
+            "session_handoff_events",
+            "work_acceptance_decisions",
+            "work_check_runs",
+            "work_criterion_revisions",
+            "work_criterion_sets",
+            "work_current_gap_acceptances",
+            "work_event_sequences",
+            "work_proposals",
+        }
+        self.assertTrue(retired.isdisjoint(self.tables))
+        self.assertEqual(self.summary["unique_table_count"], 71)
 
     def test_global_inventory_has_no_duplicate_table_names(self) -> None:
         self.assertEqual({}, self.summary["duplicate_table_names"])

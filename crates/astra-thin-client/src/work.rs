@@ -12,7 +12,6 @@ const MAX_ITEMS: u16 = 256;
 const MAX_EDGES: u16 = 1024;
 const MAX_ITEM_PAGE: u16 = 8;
 const MAX_EDGE_PAGE: u16 = 128;
-const MAX_CRITERIA: u16 = 128;
 const MAX_CAPABILITIES: usize = 16;
 const MAX_SAFE_INTEGER: i64 = (1_i64 << 53) - 1;
 
@@ -29,7 +28,6 @@ pub struct WorkCatalogEntryV1 {
     pub delivery_branch_revision: u64,
     pub graph_revision: u64,
     pub graph_item_count: u16,
-    pub pending_decision_count: u16,
     pub event_head: u64,
     pub delivery_branch_activity: astra_server_types::WorkBranchActivityV1,
     pub created_at: String,
@@ -145,13 +143,9 @@ pub struct WorkTaskGraphBasisV2 {
     pub work_revision: i64,
     pub goal_revision: i64,
     pub goal: String,
-    pub criteria_set_revision: i64,
-    pub criteria_member_count: u16,
-    pub criteria_manifest_hash: String,
     pub branch_id: String,
     pub branch_revision: i64,
     pub branch_goal_revision: i64,
-    pub branch_criteria_set_revision: i64,
     pub branch_basis_graph_revision: i64,
     pub graph_revision: i64,
     pub graph_item_count: u16,
@@ -196,7 +190,6 @@ pub struct WorkTaskGraphItemV2 {
     pub declaration_state: WorkTaskDeclarationStateV2,
     pub execution: WorkTaskExecutionV2,
     pub delivery: WorkTaskDeliveryV2,
-    pub verification: WorkTaskVerificationV2,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -317,133 +310,6 @@ pub struct WorkTaskDeliveryV2 {
     pub unavailable_capabilities: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkItemVerificationStatusV2 {
-    Unknown,
-    EvidenceAvailable,
-    StaleEvidence,
-}
-
-impl WorkItemVerificationStatusV2 {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Unknown => "unknown",
-            Self::EvidenceAvailable => "evidence_available",
-            Self::StaleEvidence => "stale_evidence",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct WorkTaskVerificationV2 {
-    pub status: WorkItemVerificationStatusV2,
-    pub latest_check: Option<WorkTaskCheckV2>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct WorkTaskCheckV2 {
-    pub check_run_id: String,
-    pub criterion: WorkTaskCriterionRefV2,
-    pub criterion_set_revision: i64,
-    pub graph_revision: i64,
-    pub verifier_kind: WorkTaskVerifierKindV2,
-    pub outcome: WorkTaskCheckOutcomeV2,
-    pub coverage: WorkTaskCheckCoverageV2,
-    pub subject_revision: String,
-    pub evidence_ref_count: u16,
-    pub produced_at: String,
-    pub expires_at: Option<String>,
-    pub freshness: WorkTaskCheckFreshnessV2,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct WorkTaskCriterionRefV2 {
-    pub criterion_id: String,
-    pub revision: i64,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkTaskVerifierKindV2 {
-    Command,
-    Test,
-}
-
-impl WorkTaskVerifierKindV2 {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Command => "command",
-            Self::Test => "test",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkTaskCheckOutcomeV2 {
-    Passed,
-    Failed,
-    Error,
-    Cancelled,
-}
-
-impl WorkTaskCheckOutcomeV2 {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Passed => "passed",
-            Self::Failed => "failed",
-            Self::Error => "error",
-            Self::Cancelled => "cancelled",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkTaskCheckCoverageV2 {
-    Complete,
-    Partial,
-    Unavailable,
-}
-
-impl WorkTaskCheckCoverageV2 {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "complete",
-            Self::Partial => "partial",
-            Self::Unavailable => "unavailable",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkTaskCheckFreshnessV2 {
-    Current,
-    CriteriaChanged,
-    GraphChanged,
-    SubjectUnavailable,
-    SubjectChanged,
-    Expired,
-}
-
-impl WorkTaskCheckFreshnessV2 {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Current => "current",
-            Self::CriteriaChanged => "criteria_changed",
-            Self::GraphChanged => "graph_changed",
-            Self::SubjectUnavailable => "subject_unavailable",
-            Self::SubjectChanged => "subject_changed",
-            Self::Expired => "expired",
-        }
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WorkTaskGraphDependencyV2 {
@@ -538,29 +404,21 @@ impl WorkTaskGraphBasisV2 {
         validate_text("goal", &self.goal, 16 * 1024)?;
         validate_positive("work_revision", self.work_revision)?;
         validate_positive("goal_revision", self.goal_revision)?;
-        validate_positive("criteria_set_revision", self.criteria_set_revision)?;
         validate_positive("branch_revision", self.branch_revision)?;
         validate_positive("branch_goal_revision", self.branch_goal_revision)?;
-        validate_positive(
-            "branch_criteria_set_revision",
-            self.branch_criteria_set_revision,
-        )?;
         validate_positive(
             "branch_basis_graph_revision",
             self.branch_basis_graph_revision,
         )?;
         validate_positive("graph_revision", self.graph_revision)?;
-        validate_content_hash("criteria_manifest_hash", &self.criteria_manifest_hash)?;
         validate_content_hash("graph_manifest_hash", &self.graph_manifest_hash)?;
-        if self.criteria_member_count > MAX_CRITERIA
-            || self.graph_item_count > MAX_ITEMS
+        if self.graph_item_count > MAX_ITEMS
             || self.graph_edge_count > MAX_EDGES
             || usize::from(self.graph_edge_count)
                 > usize::from(self.graph_item_count)
                     .saturating_mul(usize::from(self.graph_item_count).saturating_sub(1))
                     / 2
             || self.branch_goal_revision > self.goal_revision
-            || self.branch_criteria_set_revision > self.criteria_set_revision
             || self.graph_revision < self.branch_basis_graph_revision
         {
             return Err("Task Graph basis contains incoherent revisions or counts".into());
@@ -611,9 +469,7 @@ impl WorkTaskGraphItemV2 {
                 return Err("Task Graph Run contains out-of-range attempt state".into());
             }
         }
-        self.delivery.validate()?;
-        self.verification
-            .validate(self.execution.run.is_some(), current_graph_revision)
+        self.delivery.validate()
     }
 }
 
@@ -655,51 +511,6 @@ impl WorkTaskDeliveryV2 {
         coherent
             .then_some(())
             .ok_or_else(|| "Task delivery facts are incoherent".into())
-    }
-}
-
-impl WorkTaskVerificationV2 {
-    fn validate(&self, has_run: bool, current_graph_revision: i64) -> Result<(), String> {
-        let freshness = self.latest_check.as_ref().map(|check| check.freshness);
-        let shape_is_valid = match self.status {
-            WorkItemVerificationStatusV2::Unknown => self.latest_check.is_none(),
-            WorkItemVerificationStatusV2::EvidenceAvailable => {
-                freshness == Some(WorkTaskCheckFreshnessV2::Current)
-            }
-            WorkItemVerificationStatusV2::StaleEvidence => {
-                freshness.is_some_and(|value| value != WorkTaskCheckFreshnessV2::Current)
-            }
-        };
-        if !shape_is_valid {
-            return Err("Task verification status disagrees with its latest Check".into());
-        }
-        let Some(check) = &self.latest_check else {
-            return Ok(());
-        };
-        validate_resource_identity("check_run_id", &check.check_run_id)?;
-        validate_resource_identity("criterion_id", &check.criterion.criterion_id)?;
-        validate_positive("criterion revision", check.criterion.revision)?;
-        validate_positive("criterion set revision", check.criterion_set_revision)?;
-        validate_positive("check graph revision", check.graph_revision)?;
-        validate_content_hash("check subject revision", &check.subject_revision)?;
-        let produced_at = validate_timestamp("check produced_at", &check.produced_at)?;
-        if let Some(expires_at) = check.expires_at.as_deref() {
-            let expires_at = validate_timestamp("check expires_at", expires_at)?;
-            if expires_at <= produced_at {
-                return Err("Task Check expiry does not follow production".into());
-            }
-        }
-        if !has_run
-            || check.graph_revision > current_graph_revision
-            || (check.outcome == WorkTaskCheckOutcomeV2::Passed
-                && (check.coverage != WorkTaskCheckCoverageV2::Complete
-                    || check.evidence_ref_count == 0))
-            || (check.outcome == WorkTaskCheckOutcomeV2::Failed && check.evidence_ref_count == 0)
-            || check.evidence_ref_count > 32
-        {
-            return Err("Task Check lacks an admissible attempt or coherent evidence".into());
-        }
-        Ok(())
     }
 }
 

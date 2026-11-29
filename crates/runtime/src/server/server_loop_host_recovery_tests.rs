@@ -160,7 +160,6 @@ async fn recovery_effort_only_wire_can_deliver_after_the_suppressed_cap() {
     use astra_core::model_wire::thinking::ThinkingProtocol;
     use astra_services::models::ThinkingCapability;
     use astra_turn_core::thinking_config::ThinkingEffort;
-    let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
     let release = Arc::new(tokio::sync::Notify::new());
     let stream = ProviderResponse::Stream {
         content_type: "text/event-stream",
@@ -267,7 +266,6 @@ async fn exhausted_provider_recovery_is_visible_and_closes_each_trace() {
 }
 
 async fn assert_exhausted_provider_recovery_trace(measured: bool) {
-    let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
     let response = || {
         let mut chunk =
             json!({"choices":[{"delta":{"reasoning_content":"fixture"},"finish_reason":null}]});
@@ -382,7 +380,6 @@ async fn assert_exhausted_provider_recovery_trace(measured: bool) {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
 async fn clean_empty_recovery_reaches_run_finalizer_with_intervention() {
-    let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
     let responses = [(8, 3), (5, 2)].map(|(input, output)| ProviderResponse::Stream {
         content_type: "text/event-stream",
         chunks: vec![format!(
@@ -464,7 +461,6 @@ async fn clean_empty_recovery_reaches_run_finalizer_with_intervention() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
 async fn provider_completion_trace_needs_no_inference_receipt() {
-    let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
     let _budget = EnvVarGuard::set("ASTRA_LLM_TOTAL_BUDGET_S", "1");
     let provider = ProviderGateway::start(vec![ProviderScript::new(
         "completed provider, delayed receipt",
@@ -520,7 +516,6 @@ async fn provider_completion_trace_needs_no_inference_receipt() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
 async fn completed_empty_response_uses_loop_settlement_once() {
-    let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
     for final_text in ["settled answer", ""] {
         let response = |text: &str| {
             ProviderResponse::Stream {

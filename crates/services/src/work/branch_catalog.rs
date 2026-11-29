@@ -1,7 +1,7 @@
 use super::catalog::{WorkBranchActivity, activity_from_durable_run_status};
 use super::{
-    CriterionSetRevision, ForkCursorRef, GoalRevision, GraphRevision, WORK_ACTIVE_BRANCH_MAX,
-    WorkBranchId, WorkBranchRevision, WorkEventSeq, WorkId, WorkOwnerId, WorkRevision,
+    ForkCursorRef, GoalRevision, GraphRevision, WORK_ACTIVE_BRANCH_MAX, WorkBranchId,
+    WorkBranchRevision, WorkEventSeq, WorkId, WorkOwnerId, WorkRevision,
 };
 use astra_core::SharedPool;
 use chrono::{DateTime, Utc};
@@ -17,7 +17,6 @@ pub const WORK_ARCHIVED_BRANCH_PAGE_MAX_ITEMS: u16 = 100;
 pub enum WorkBranchDimension {
     Conversation,
     Goal,
-    Criteria,
     TaskGraph,
     Checkpoint,
     Workspace,
@@ -49,7 +48,6 @@ pub struct WorkBranchCatalogEntry {
     pub origin_branch_id: Option<WorkBranchId>,
     pub fork_cursor: Option<ForkCursorRef>,
     pub goal_revision_ref: GoalRevision,
-    pub criteria_set_revision_ref: CriterionSetRevision,
     pub basis_graph_revision: GraphRevision,
     pub current_graph_revision: GraphRevision,
     pub materialization: Option<Vec<WorkBranchDimensionSummary>>,
@@ -137,7 +135,7 @@ impl DatabaseWorkBranchCatalogService {
             "SELECT w.work_revision, w.delivery_branch_id,
                     b.branch_id, b.branch_revision, b.origin_branch_id,
                     b.fork_cursor, b.goal_revision_ref,
-                    b.criteria_set_revision_ref, b.basis_graph_revision,
+                    b.basis_graph_revision,
                     b.current_graph_revision, b.created_at
              FROM works w
              LEFT JOIN work_branches b
@@ -206,11 +204,6 @@ impl DatabaseWorkBranchCatalogService {
                 fork_cursor,
                 goal_revision_ref: GoalRevision::new(integer(row, "goal_revision_ref")?)
                     .map_err(repair)?,
-                criteria_set_revision_ref: CriterionSetRevision::new(integer(
-                    row,
-                    "criteria_set_revision_ref",
-                )?)
-                .map_err(repair)?,
                 basis_graph_revision,
                 current_graph_revision,
                 materialization: is_fork.then(fork_materialization_summary),
@@ -242,7 +235,7 @@ impl DatabaseWorkBranchCatalogService {
     ) -> Result<WorkBranchActivityObservation, WorkBranchCatalogError> {
         let row = sqlx::query(
             "SELECT b.branch_revision, b.session_id AS branch_session_id,
-                    es.last_event_seq,
+                    w.last_event_seq,
                     active.run_id AS active_run_id,
                     active.status AS active_run_status,
                     active.last_event_idx AS active_run_last_event_idx,
@@ -255,8 +248,6 @@ impl DatabaseWorkBranchCatalogService {
              JOIN work_branches b
                ON b.owner_id = w.owner_id AND b.work_id = w.work_id
               AND b.archived_at IS NULL
-             LEFT JOIN work_event_sequences es
-               ON es.owner_id = w.owner_id AND es.work_id = w.work_id
              LEFT JOIN agent_runs active
            ON active.user_id = w.owner_id AND active.session_id = b.session_id
           AND active.parent_run_id IS NULL AND active.retry_of IS NULL
@@ -445,7 +436,6 @@ fn fork_materialization_summary() -> Vec<WorkBranchDimensionSummary> {
     [
         (Dimension::Conversation, Disposition::Shared),
         (Dimension::Goal, Disposition::Shared),
-        (Dimension::Criteria, Disposition::Shared),
         (Dimension::TaskGraph, Disposition::Shared),
         (Dimension::Checkpoint, Disposition::Gap),
         (Dimension::Workspace, Disposition::Gap),

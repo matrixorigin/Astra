@@ -24,7 +24,7 @@ pub use astra_server_types::{
     SessionRunLifecycleStatus, SessionRunNode, SessionRunPermissionFacts, SessionRunRuntimeFacts,
     SessionRunTreeSnapshot, WorkBranchActivityResponseV1, WorkBranchActivityV1,
     WorkBranchAttachRequestV1, WorkBranchControlCommandV1, WorkBranchControlOperationRequestV1,
-    WorkCreateCriterionV1, WorkCreateRequestV1, WorkExecutionPlacementV1, WorkExecutionStateV1,
+    WorkCreateRequestV1, WorkExecutionPlacementV1, WorkExecutionStateV1,
     WorkExecutionSwitchOperationV1, WorkExecutionSwitchRequestV1,
     WorkExecutionSwitchRetryRequestV1, WorkExecutionSwitchStateV1, WorkExecutionTargetPageV1,
     WorkExecutionTargetRequestV1, WorkExecutionTargetV1, WorkExecutionViewV1, WorkTurnRequestV1,
@@ -59,9 +59,8 @@ pub use protocol::{
 pub use reqwest::Response as HttpResponse;
 pub use work::{
     WorkCatalogCursorV1, WorkCatalogEntryV1, WorkCatalogPageV1, WorkItemDeliveryBlockerKindV2,
-    WorkItemDeliveryStatusV2, WorkItemExecutionStatusV2, WorkItemVerificationStatusV2,
-    WorkTaskGraphBasisV2, WorkTaskGraphCursorV2, WorkTaskGraphDependencyV2, WorkTaskGraphItemV2,
-    WorkTaskGraphPageV2,
+    WorkItemDeliveryStatusV2, WorkItemExecutionStatusV2, WorkTaskGraphBasisV2,
+    WorkTaskGraphCursorV2, WorkTaskGraphDependencyV2, WorkTaskGraphItemV2, WorkTaskGraphPageV2,
 };
 
 pub use protocol::{

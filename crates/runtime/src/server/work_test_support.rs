@@ -21,7 +21,6 @@ pub(crate) async fn cleanup_work_owner(pool: &SharedPool, owner_id: &str) {
         ("work_current_gap_acceptances", "owner_id"),
         ("work_acceptance_decisions", "owner_id"),
         ("work_check_runs", "owner_id"),
-        ("work_proposals", "owner_id"),
         ("work_branches", "owner_id"),
         ("work_item_revisions", "owner_id"),
         ("work_graph_revisions", "owner_id"),

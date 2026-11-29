@@ -61,10 +61,6 @@ pub(super) fn add_routes(router: Router<AppState>) -> Router<AppState> {
             get(crate::server::work_handlers::get_work_events_handler),
         )
         .route(
-            "/v1/works/{work_id}/criteria",
-            get(crate::server::work_handlers::get_work_criteria_handler),
-        )
-        .route(
             "/v1/works/{work_id}/branches/{branch_id}/turns",
             post(crate::server::work_handlers::post_work_branch_turn_handler),
         )
@@ -123,20 +119,6 @@ pub(super) fn add_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/v1/works/{work_id}/branches/{branch_id}/task-graph",
             get(crate::server::work_handlers::get_work_task_graph_handler),
-        )
-        .route(
-            "/v1/works/{work_id}/branches/{branch_id}/criteria-proposals",
-            get(crate::server::work_handlers::list_work_criteria_proposals_handler),
-        )
-        .route(
-            "/v1/works/{work_id}/branches/{branch_id}/criteria-proposals/{proposal_id}",
-            get(crate::server::work_handlers::get_work_criteria_proposal_handler),
-        )
-        .route(
-            "/v1/works/{work_id}/branches/{branch_id}/criteria-proposals/{proposal_id}/decision",
-            axum::routing::put(
-                crate::server::work_handlers::put_work_criteria_proposal_decision_handler,
-            ),
         )
         .route(
             "/runs",

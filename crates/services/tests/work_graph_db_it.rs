@@ -43,7 +43,6 @@ fn proposal(
         proposal_id: WorkProposalId::parse(common::id("proposal")).expect("proposal"),
         expected_work_revision: WorkRevision::INITIAL,
         expected_goal_revision: GoalRevision::INITIAL,
-        expected_criteria_set_revision: CriterionSetRevision::INITIAL,
         expected_branch_revision: WorkBranchRevision::INITIAL,
         expected_graph_revision: GraphRevision::INITIAL,
         additions,
@@ -97,26 +96,23 @@ async fn accepted_graph_is_canonical_immutable_and_branch_local() {
         .await
         .expect("genesis");
 
-    let recorded = repository
-        .propose_plan(proposal(
-            &owner_id,
-            &work_id,
-            &branch_id,
-            vec![
-                new_item(&second, WorkItemKind::Task),
-                new_item(&first, WorkItemKind::Milestone),
-            ],
-            vec![dependency(&first, &second)],
-        ))
-        .await
-        .expect("record graph proposal");
+    let recorded = proposal(
+        &owner_id,
+        &work_id,
+        &branch_id,
+        vec![
+            new_item(&second, WorkItemKind::Task),
+            new_item(&first, WorkItemKind::Milestone),
+        ],
+        vec![dependency(&first, &second)],
+    );
     let accepted = repository
-        .accept_plan_proposal(common::plan_acceptance(&recorded, &common::id("accept")))
+        .apply_plan_patch(recorded.clone())
         .await
         .expect("accept graph proposal");
-    let resolution = accepted.resolution.expect("accepted resolution");
-    assert_eq!(resolution.result_branch_revision.expect("branch").get(), 2);
-    assert_eq!(resolution.result_graph_revision.expect("graph").get(), 2);
+    let resolution = accepted;
+    assert_eq!(resolution.branch_revision.expect("branch").get(), 2);
+    assert_eq!(resolution.graph_revision.expect("graph").get(), 2);
 
     let loaded = repository
         .load(
@@ -271,7 +267,7 @@ async fn missing_item_reference_rolls_back_branch_and_revision_allocation() {
             astra_services::work::WorkItemDeclarationState::Active,
         ));
     assert!(matches!(
-        repository.propose_plan(invalid).await,
+        repository.apply_plan_patch(invalid).await,
         Err(WorkRepositoryError::InvalidWorkProposalBasis {
             resource: astra_services::work::WorkProposalBasisResource::WorkItemRevision
         })
@@ -338,33 +334,23 @@ async fn concurrent_same_branch_graph_changes_have_one_cas_winner_without_residu
         scalar_count(&pool, "work_item_revisions", &owner_id, &work_id).await;
     let first_id = common::id("winner-a");
     let second_id = common::id("winner-b");
-    let first = repository
-        .propose_plan(proposal(
-            &owner_id,
-            &work_id,
-            &branch_id,
-            vec![new_item(&first_id, WorkItemKind::Task)],
-            Vec::new(),
-        ))
-        .await
-        .expect("first proposal");
-    let second = repository
-        .propose_plan(proposal(
-            &owner_id,
-            &work_id,
-            &branch_id,
-            vec![new_item(&second_id, WorkItemKind::Task)],
-            Vec::new(),
-        ))
-        .await
-        .expect("second proposal");
+    let first = proposal(
+        &owner_id,
+        &work_id,
+        &branch_id,
+        vec![new_item(&first_id, WorkItemKind::Task)],
+        Vec::new(),
+    );
+    let second = proposal(
+        &owner_id,
+        &work_id,
+        &branch_id,
+        vec![new_item(&second_id, WorkItemKind::Task)],
+        Vec::new(),
+    );
     let (first_result, second_result) = tokio::join!(
-        repository
-            .accept_plan_proposal(common::plan_acceptance(&first, &common::id("accept-first"))),
-        repository.accept_plan_proposal(common::plan_acceptance(
-            &second,
-            &common::id("accept-second")
-        )),
+        repository.apply_plan_patch(first.clone()),
+        repository.apply_plan_patch(second.clone()),
     );
     let first_won = first_result.is_ok();
     let results = [first_result, second_result];
@@ -423,23 +409,15 @@ async fn concurrent_same_branch_graph_changes_have_one_cas_winner_without_residu
 
     for (proposal, won) in [(&first, first_won), (&second, !first_won)] {
         let stored = repository
-            .load_plan_proposal(
-                &proposal.proposal.owner_id,
-                &proposal.proposal.work_id,
-                &proposal.proposal.proposal_id,
+            .load_applied_plan_patch(
+                &proposal.owner_id,
+                &proposal.work_id,
+                &proposal.proposal_id,
+                &proposal.source_ref,
             )
             .await
-            .expect("load raced proposal")
-            .expect("recorded proposal");
-        assert_eq!(
-            stored.status,
-            if won {
-                astra_services::work::WorkProposalStatus::Accepted
-            } else {
-                astra_services::work::WorkProposalStatus::Pending
-            }
-        );
-        assert_eq!(stored.resolution.is_some(), won);
+            .expect("read patch receipt");
+        assert_eq!(stored.is_some(), won);
     }
     let accepted_events: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM work_events WHERE owner_id = ? AND work_id = ? AND event_kind = 'graph_replaced'",
@@ -467,41 +445,26 @@ async fn different_users_allocate_graph_revisions_independently() {
     genesis_a.expect("owner A genesis");
     genesis_b.expect("owner B genesis");
 
-    let proposed_a = repository
-        .propose_plan(proposal(
-            &owner_a,
-            &work_a,
-            &branch_a,
-            vec![new_item(&common::id("item-a"), WorkItemKind::Task)],
-            Vec::new(),
-        ))
-        .await
-        .expect("owner A proposal");
-    let proposed_b = repository
-        .propose_plan(proposal(
-            &owner_b,
-            &work_b,
-            &branch_b,
-            vec![new_item(&common::id("item-b"), WorkItemKind::Task)],
-            Vec::new(),
-        ))
-        .await
-        .expect("owner B proposal");
+    let proposed_a = proposal(
+        &owner_a,
+        &work_a,
+        &branch_a,
+        vec![new_item(&common::id("item-a"), WorkItemKind::Task)],
+        Vec::new(),
+    );
+    let proposed_b = proposal(
+        &owner_b,
+        &work_b,
+        &branch_b,
+        vec![new_item(&common::id("item-b"), WorkItemKind::Task)],
+        Vec::new(),
+    );
     let (result_a, result_b) = tokio::join!(
-        repository.accept_plan_proposal(common::plan_acceptance(
-            &proposed_a,
-            &common::id("accept-a")
-        )),
-        repository.accept_plan_proposal(common::plan_acceptance(
-            &proposed_b,
-            &common::id("accept-b")
-        )),
+        repository.apply_plan_patch(proposed_a.clone()),
+        repository.apply_plan_patch(proposed_b.clone()),
     );
     for result in [result_a, result_b] {
-        let resolution = result
-            .expect("independent owner acceptance")
-            .resolution
-            .expect("resolution");
+        let resolution = result.expect("independent owner acceptance");
         assert_eq!(
             resolution
                 .result_graph_revision

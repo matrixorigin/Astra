@@ -60,7 +60,6 @@ fn plan_proposal(
         proposal_id: WorkProposalId::parse(common::id("plan-proposal")).expect("proposal"),
         expected_work_revision: WorkRevision::INITIAL,
         expected_goal_revision: GoalRevision::INITIAL,
-        expected_criteria_set_revision: CriterionSetRevision::INITIAL,
         expected_branch_revision: branch_revision,
         expected_graph_revision: graph_revision,
         additions,
@@ -183,23 +182,17 @@ async fn session_item_runtime_binding_accepts_only_the_active_item_in_the_bound_
         .create_genesis(genesis(&owner_id, &work_id, &branch_id, &session_id))
         .await
         .expect("genesis");
-    let proposed = repository
-        .propose_plan(plan_proposal(
-            &owner_id,
-            &work_id,
-            &branch_id,
-            WorkBranchRevision::INITIAL,
-            GraphRevision::INITIAL,
-            vec![item(&task_id)],
-            Vec::new(),
-        ))
-        .await
-        .expect("context proposal");
+    let proposed = plan_proposal(
+        &owner_id,
+        &work_id,
+        &branch_id,
+        WorkBranchRevision::INITIAL,
+        GraphRevision::INITIAL,
+        vec![item(&task_id)],
+        Vec::new(),
+    );
     repository
-        .accept_plan_proposal(common::plan_acceptance(
-            &proposed,
-            &common::id("accept-context"),
-        ))
+        .apply_plan_patch(proposed.clone())
         .await
         .expect("graph");
     let owner = WorkOwnerId::parse(&owner_id).expect("owner");
@@ -269,23 +262,17 @@ async fn session_plan_context_is_bounded_canonical_and_owner_scoped() {
         .create_genesis(genesis(&owner_id, &work_id, &branch_id, &session_id))
         .await
         .expect("genesis");
-    let proposed = repository
-        .propose_plan(plan_proposal(
-            &owner_id,
-            &work_id,
-            &branch_id,
-            WorkBranchRevision::INITIAL,
-            GraphRevision::INITIAL,
-            vec![item(&task_b), item(&task_a)],
-            vec![dependency(&task_a, &task_b)],
-        ))
-        .await
-        .expect("context proposal");
+    let proposed = plan_proposal(
+        &owner_id,
+        &work_id,
+        &branch_id,
+        WorkBranchRevision::INITIAL,
+        GraphRevision::INITIAL,
+        vec![item(&task_b), item(&task_a)],
+        vec![dependency(&task_a, &task_b)],
+    );
     repository
-        .accept_plan_proposal(common::plan_acceptance(
-            &proposed,
-            &common::id("accept-context"),
-        ))
+        .apply_plan_patch(proposed.clone())
         .await
         .expect("graph");
 
@@ -395,23 +382,17 @@ async fn plan_context_rejects_corrupt_hash_and_missing_item_revision() {
         .create_genesis(genesis(&owner_id, &work_id, &branch_id, &session_id))
         .await
         .expect("genesis");
-    let proposed = repository
-        .propose_plan(plan_proposal(
-            &owner_id,
-            &work_id,
-            &branch_id,
-            WorkBranchRevision::INITIAL,
-            GraphRevision::INITIAL,
-            vec![item(&task_id)],
-            Vec::new(),
-        ))
-        .await
-        .expect("context proposal");
+    let proposed = plan_proposal(
+        &owner_id,
+        &work_id,
+        &branch_id,
+        WorkBranchRevision::INITIAL,
+        GraphRevision::INITIAL,
+        vec![item(&task_id)],
+        Vec::new(),
+    );
     repository
-        .accept_plan_proposal(common::plan_acceptance(
-            &proposed,
-            &common::id("accept-context"),
-        ))
+        .apply_plan_patch(proposed.clone())
         .await
         .expect("graph");
     let original_hash: String = sqlx::query_scalar(
@@ -510,18 +491,15 @@ async fn plan_context_racing_graph_advance_is_never_torn() {
         .await
         .expect("genesis");
 
-    let proposed = repository
-        .propose_plan(plan_proposal(
-            &owner_id,
-            &work_id,
-            &branch_id,
-            WorkBranchRevision::INITIAL,
-            GraphRevision::INITIAL,
-            vec![item(&task_id)],
-            Vec::new(),
-        ))
-        .await
-        .expect("context proposal");
+    let proposed = plan_proposal(
+        &owner_id,
+        &work_id,
+        &branch_id,
+        WorkBranchRevision::INITIAL,
+        GraphRevision::INITIAL,
+        vec![item(&task_id)],
+        Vec::new(),
+    );
     const READERS: usize = 16;
     let barrier = Arc::new(Barrier::new(READERS + 1));
     let mut readers = tokio::task::JoinSet::new();
@@ -542,16 +520,11 @@ async fn plan_context_racing_graph_advance_is_never_torn() {
     }
     barrier.wait().await;
     let advanced = repository
-        .accept_plan_proposal(common::plan_acceptance(
-            &proposed,
-            &common::id("accept-context"),
-        ))
+        .apply_plan_patch(proposed.clone())
         .await
-        .expect("advance graph")
-        .resolution
-        .expect("graph resolution");
+        .expect("advance graph");
     assert_eq!(
-        advanced.result_graph_revision.expect("graph revision"),
+        advanced.graph_revision,
         GraphRevision::new(2).expect("revision")
     );
     while let Some(result) = readers.join_next().await {
@@ -599,41 +572,32 @@ async fn maximum_active_frontier_uses_one_bounded_item_fetch() {
             )
             .await
             .expect("current batch basis");
-        let proposed = repository
-            .propose_plan(astra_services::work::NewWorkPlanProposal {
-                owner_id: basis.work.parts().owner_id.clone(),
-                work_id: basis.work.parts().work_id.clone(),
-                branch_id: basis.delivery_branch.parts().branch_id.clone(),
-                proposal_id: astra_services::work::WorkProposalId::parse(common::id(
-                    "maximum-proposal",
-                ))
-                .expect("proposal"),
-                expected_work_revision: basis.work.parts().work_revision,
-                expected_goal_revision: basis.work.parts().current_goal_revision,
-                expected_criteria_set_revision: basis.work.parts().current_criteria_set_revision,
-                expected_branch_revision: basis.delivery_branch.parts().branch_revision,
-                expected_graph_revision: basis.delivery_branch.parts().current_graph_revision,
-                additions: batch
-                    .iter()
-                    .map(|index| item(&format!("task-{index:03}")))
-                    .collect(),
-                revisions: Vec::new(),
-                dependencies: Vec::new(),
-                dependency_removals: Vec::new(),
-                source_kind: astra_services::work::WorkProposalSourceKind::Model,
-                source_ref: WorkChangeRef::parse(common::id("maximum-frontier")).expect("source"),
-                reason: astra_services::work::WorkChangeReason::parse(
-                    "Populate the bounded context",
-                )
-                .expect("reason"),
-            })
-            .await
-            .expect("maximum context batch");
-        repository
-            .accept_plan_proposal(common::plan_acceptance(
-                &proposed,
-                &common::id("accept-batch"),
+        let proposed = astra_services::work::NewWorkPlanProposal {
+            owner_id: basis.work.parts().owner_id.clone(),
+            work_id: basis.work.parts().work_id.clone(),
+            branch_id: basis.delivery_branch.parts().branch_id.clone(),
+            proposal_id: astra_services::work::WorkProposalId::parse(common::id(
+                "maximum-proposal",
             ))
+            .expect("proposal"),
+            expected_work_revision: basis.work.parts().work_revision,
+            expected_goal_revision: basis.work.parts().current_goal_revision,
+            expected_branch_revision: basis.delivery_branch.parts().branch_revision,
+            expected_graph_revision: basis.delivery_branch.parts().current_graph_revision,
+            additions: batch
+                .iter()
+                .map(|index| item(&format!("task-{index:03}")))
+                .collect(),
+            revisions: Vec::new(),
+            dependencies: Vec::new(),
+            dependency_removals: Vec::new(),
+            source_kind: astra_services::work::WorkProposalSourceKind::Model,
+            source_ref: WorkChangeRef::parse(common::id("maximum-frontier")).expect("source"),
+            reason: astra_services::work::WorkChangeReason::parse("Populate the bounded context")
+                .expect("reason"),
+        };
+        repository
+            .apply_plan_patch(proposed.clone())
             .await
             .expect("accept bounded batch");
     }
@@ -671,27 +635,19 @@ async fn public_task_graph_pages_are_owner_scoped_and_fail_closed_across_replan(
         .create_genesis(genesis(&owner_id, &work_id, &branch_id, &session_id))
         .await
         .expect("genesis");
-    let proposed = repository
-        .propose_plan(plan_proposal(
-            &owner_id,
-            &work_id,
-            &branch_id,
-            WorkBranchRevision::INITIAL,
-            GraphRevision::INITIAL,
-            vec![item(&task_b), item(&task_a)],
-            vec![dependency(&task_a, &task_b)],
-        ))
-        .await
-        .expect("context proposal");
+    let proposed = plan_proposal(
+        &owner_id,
+        &work_id,
+        &branch_id,
+        WorkBranchRevision::INITIAL,
+        GraphRevision::INITIAL,
+        vec![item(&task_b), item(&task_a)],
+        vec![dependency(&task_a, &task_b)],
+    );
     let graph = repository
-        .accept_plan_proposal(common::plan_acceptance(
-            &proposed,
-            &common::id("accept-context"),
-        ))
+        .apply_plan_patch(proposed.clone())
         .await
-        .expect("graph")
-        .resolution
-        .expect("graph resolution");
+        .expect("graph");
     let owner = WorkOwnerId::parse(&owner_id).expect("owner");
     let work = WorkId::parse(&work_id).expect("work");
     let branch = WorkBranchId::parse(&branch_id).expect("branch");
@@ -718,10 +674,7 @@ async fn public_task_graph_pages_are_owner_scoped_and_fail_closed_across_replan(
     assert_eq!(first.dependencies().entries, [dependency(&task_a, &task_b)]);
     let next = first.next_cursor().cloned().expect("next cursor");
     assert_eq!((next.item_offset, next.dependency_offset), (1, 1));
-    assert_eq!(
-        next.graph_revision,
-        graph.result_graph_revision.expect("graph revision")
-    );
+    assert_eq!(next.graph_revision, graph.graph_revision);
     let second = repository
         .load_task_graph_page(
             WorkTaskGraphQuery::new(
@@ -762,27 +715,19 @@ async fn public_task_graph_pages_are_owner_scoped_and_fail_closed_across_replan(
     assert!(terminal.next_cursor().is_none());
     assert!(terminal.dependencies().entries.is_empty());
 
-    let proposed = repository
-        .propose_plan(plan_proposal(
-            &owner_id,
-            &work_id,
-            &branch_id,
-            graph.result_branch_revision.expect("branch revision"),
-            graph.result_graph_revision.expect("graph revision"),
-            vec![item(&task_c)],
-            vec![dependency(&task_b, &task_c)],
-        ))
-        .await
-        .expect("context proposal");
+    let proposed = plan_proposal(
+        &owner_id,
+        &work_id,
+        &branch_id,
+        graph.branch_revision,
+        graph.graph_revision,
+        vec![item(&task_c)],
+        vec![dependency(&task_b, &task_c)],
+    );
     let advanced = repository
-        .accept_plan_proposal(common::plan_acceptance(
-            &proposed,
-            &common::id("accept-context"),
-        ))
+        .apply_plan_patch(proposed.clone())
         .await
-        .expect("replan")
-        .resolution
-        .expect("graph resolution");
+        .expect("replan");
     let fresh = repository
         .load_task_graph_page(
             WorkTaskGraphQuery::new(
@@ -832,7 +777,7 @@ async fn public_task_graph_pages_are_owner_scoped_and_fail_closed_across_replan(
         Err(WorkRepositoryError::StaleTaskGraphRevision {
             actual_graph_revision,
             ..
-        }) if actual_graph_revision == advanced.result_graph_revision.expect("graph revision")
+        }) if actual_graph_revision == advanced.graph_revision
     ));
     assert!(matches!(
         repository
