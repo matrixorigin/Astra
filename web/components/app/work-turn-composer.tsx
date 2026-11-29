@@ -95,9 +95,10 @@ function takeoverPhaseLabel(operation: WorkBranchControlOperationV2) {
 }
 
 async function decodeHttpError(response: Response): Promise<StreamEvent> {
+  const raw = await response.text();
   let body: Partial<WorkApiErrorV1> = {};
   try {
-    body = (await response.json()) as Partial<WorkApiErrorV1>;
+    body = JSON.parse(raw) as Partial<WorkApiErrorV1>;
   } catch {
     // Status remains sufficient for deterministic recovery UI.
   }
@@ -500,8 +501,11 @@ export function WorkTurnComposer({
           }
           controlBlocked.current = true;
           setControlConflict(true);
-        } else if (!recovering && !rootRunId.current && event.http_status !== undefined
-          && event.http_status >= 400 && event.http_status < 500 && event.http_status !== 408) {
+        } else if (
+          !recovering && !rootRunId.current && event.code !== "stream_observation_interrupted"
+          && event.http_status !== undefined && event.http_status >= 400
+          && event.http_status < 500 && event.http_status !== 408
+        ) {
           // Only a definite pre-admission rejection releases this request.
           if (event.code === "attachment_fenced" &&
               event.action_hints?.includes("retry_attach") && pending.current) {

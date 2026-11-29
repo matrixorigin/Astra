@@ -51,7 +51,7 @@ import { StrictMode } from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { WorkTurnComposer } from "@/components/app/work-turn-composer";
 import { ToastProvider } from "@/components/ui/toast";
-import type { WorkBranchInteractionPageV1 } from "@astra/sdk";
+import { ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, type WorkBranchInteractionPageV1 } from "@astra/sdk";
 
 async function pollInteractions(interactions: WorkBranchInteractionPageV1["interactions"]) {
   refreshInteractions.mockResolvedValueOnce({ ok: true, page: {
@@ -1195,6 +1195,44 @@ test.each(["missing receipt", "completed receipt", "diagnostic", "5xx", "408", "
   expect(screen.getByText("Durably saved answer")).toBeInTheDocument();
   expect(screen.getByRole("textbox", { name: "Guide this Work" })).toBeEnabled();
   expect(refresh).toHaveBeenCalledOnce();
+});
+
+test.each(["timeout", "reset"])("preserves the request when reading a 409 body fails (%s)", async (failure) => {
+  streamHarness.real = true;
+  vi.useFakeTimers();
+  let resetBody: () => void;
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async (_input, init) => {
+    const body = new ReadableStream({
+      start(controller) {
+        const signal = init?.signal;
+        signal?.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+        controller.enqueue(new TextEncoder().encode('{"code":"attachment_fenced"'));
+        resetBody = () => controller.error(new TypeError("Response body reset"));
+      },
+    });
+    return new Response(body, { status: 409 });
+  }).mockResolvedValueOnce(new Response("Temporarily unavailable", { status: 503 }));
+  const rendered = render(<WorkTurnComposer workId="work-1" branchId="branch-1" attachmentId="attachment-1" />);
+  try {
+    const input = screen.getByRole("textbox", { name: "Guide this Work" });
+    fireEvent.change(input, { target: { value: "Keep this guidance" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
+    await act(async () => {
+      if (failure === "reset") resetBody();
+      else await vi.advanceTimersByTimeAsync(ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS);
+    });
+    expect(input).toBeDisabled();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Reconnect" })));
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(fetch.mock.calls[1][1]?.body)).request_id).toBe(
+      JSON.parse(String(fetch.mock.calls[0][1]?.body)).request_id,
+    );
+  } finally {
+    rendered.unmount();
+    fetch.mockRestore();
+    vi.useRealTimers();
+  }
 });
 
 test("fails closed when a Work stream exposes internal session identity", () => {
