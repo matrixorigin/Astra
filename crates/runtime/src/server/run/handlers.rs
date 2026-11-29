@@ -1718,7 +1718,6 @@ mod tests {
             "kind": "snapshot",
             "goal": "Inspect two files",
             "graph_revision": 2,
-            "criteria_member_count": 0,
             "tasks": []
         });
 

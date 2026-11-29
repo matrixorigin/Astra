@@ -112,10 +112,6 @@ export function workActionsPath(workId: string): string {
   return `${workPath(workId)}/actions`;
 }
 
-export function workCriteriaPath(workId: string): string {
-  return `${workPath(workId)}/criteria`;
-}
-
 function workBranchPath(
   workId: string,
   branchId: string,
@@ -291,38 +287,6 @@ export function workBranchActivityPath(
   branchId: string,
 ): string {
   return `${workBranchPath(workId, branchId)}/activity`;
-}
-
-export function workBranchCriteriaProposalsPath(
-  workId: string,
-  branchId: string,
-): string {
-  return `${workBranchPath(workId, branchId)}/criteria-proposals`;
-}
-
-export function workBranchCriteriaProposalPath(
-  workId: string,
-  branchId: string,
-  proposalId: string,
-): string {
-  if (
-    proposalId === "." ||
-    proposalId === ".." ||
-    proposalId.length === 0 ||
-    Array.from(proposalId).length > 64 ||
-    !/^[A-Za-z0-9._-]+$/u.test(proposalId)
-  ) {
-    throw new TypeError("proposalId is not a canonical Work resource identity");
-  }
-  return `${workBranchCriteriaProposalsPath(workId, branchId)}/${encodeURIComponent(proposalId)}`;
-}
-
-export function workBranchCriteriaProposalDecisionPath(
-  workId: string,
-  branchId: string,
-  proposalId: string,
-): string {
-  return `${workBranchCriteriaProposalPath(workId, branchId, proposalId)}/decision`;
 }
 
 export function sessionAuditSummaryPath(sessionId: string): string {

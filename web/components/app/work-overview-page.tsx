@@ -1,9 +1,6 @@
 "use client";
 
 import type {
-  WorkCriteriaProposalDetailV1,
-  WorkCriteriaProposalMemberV1,
-  WorkCriteriaProposalSummaryV1,
   WorkBranchAttachmentV1,
   WorkBranchActivityResponseV1,
   WorkArchivedBranchEntryV1,
@@ -11,9 +8,9 @@ import type {
   WorkBranchCatalogEntryV1,
   WorkBranchCatalogV1,
   WorkBranchCreationOperationV1,
+  WorkBranchControlOperationV2,
   WorkBranchDeletionOperationV1,
   WorkBranchComparisonReportV2,
-  WorkCriterionV1,
   WorkObservationFactCodeV1,
   WorkTranscriptPageV1,
   WorkExecutionViewV1,
@@ -27,7 +24,6 @@ import {
   ChevronDown,
   ChevronRight,
   CircleDot,
-  ClipboardCheck,
   GitBranch,
   GitFork,
   ListChecks,
@@ -38,15 +34,14 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   abortWorkBranchCreationAction,
+  attachWorkBranchAction,
   changeWorkBranchRetentionAction,
   compareWorkBranchesAction,
   createWorkBranchAction,
   deleteWorkBranchAction,
   loadArchivedWorkBranchesAction,
-  loadCriteriaProposalAction,
   observeWorkBranchCreationAction,
   observeWorkBranchDeletionAction,
-  resolveCriteriaProposalAction,
   selectWorkDeliveryAction,
   refreshWorkBranchActivityAction,
 } from "@/app/(workspace)/works/[workId]/actions";
@@ -67,14 +62,9 @@ const deliveryLabels: Record<
   WorkObservationFactCodeV1,
   { label: string; detail: string; tone: string }
 > = {
-  criteria_not_accepted: {
-    label: "Criteria open",
-    detail: "Done-when criteria still need to be accepted.",
-    tone: "bg-warning",
-  },
   branch_basis_out_of_date: {
     label: "Needs review",
-    detail: "This branch is behind the current goal or Done-when criteria.",
+    detail: "This branch is behind the current goal.",
     tone: "bg-warning",
   },
   subject_unavailable: {
@@ -82,14 +72,9 @@ const deliveryLabels: Record<
     detail: "There is no current result revision to verify yet.",
     tone: "bg-warning",
   },
-  verification_required: {
-    label: "Checks needed",
-    detail: "Current results still need fresh checks.",
-    tone: "bg-accent",
-  },
   ready_for_review: {
     label: "Ready for review",
-    detail: "Accepted criteria have current supporting evidence.",
+    detail: "The current result is available for review.",
     tone: "bg-success",
   },
 };
@@ -139,8 +124,7 @@ function branchActivityLabel(activity: WorkBranchActivityResponseV1["activity"])
 
 export function WorkOverviewPage({
   initial,
-  attachment,
-  attachmentNotice,
+  attachment: initialAttachment,
   initialActivity,
   initialExecution,
   transcript,
@@ -151,7 +135,6 @@ export function WorkOverviewPage({
 }: {
   initial: WorkOverviewSnapshot;
   attachment?: WorkBranchAttachmentV1 | null;
-  attachmentNotice?: string;
   initialActivity?: WorkBranchActivityResponseV1 | null;
   initialExecution?: WorkExecutionViewV1 | null;
   transcript?: WorkTranscriptPageV1 | null;
@@ -161,24 +144,17 @@ export function WorkOverviewPage({
   initialInteractions?: WorkBranchInteractionPageV1 | null;
 }) {
   const [snapshot, setSnapshot] = useState(initial);
+  const [attachment, setAttachment] = useState(initialAttachment);
+  const [connecting, setConnecting] = useState(false);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
   const [turnActive, setTurnActive] = useState(false);
   const [branchActivity, setBranchActivity] = useState(initialActivity ?? null);
   const [workEventsHealth, setWorkEventsHealth] = useState<
     "live" | "delayed" | "refreshing" | "unavailable"
   >("live");
-  const [expandedProposalId, setExpandedProposalId] = useState<string | null>(
-    null,
-  );
-  const [proposalDetails, setProposalDetails] = useState<
-    Record<string, WorkCriteriaProposalDetailV1>
-  >({});
-  const [loadingProposalId, setLoadingProposalId] = useState<string | null>(null);
-  const [resolvingProposalId, setResolvingProposalId] = useState<string | null>(
-    null,
-  );
-  const [reviewError, setReviewError] = useState<string | null>(null);
   const actionIds = useRef(new Map<string, string>());
-  const forkRequestId = useRef<string | null>(null);
+  const [forkRequest, setForkRequest] =
+    useState<Parameters<typeof createWorkBranchAction>[0] | null>(null);
   const forkPollAttempt = useRef(0);
   const [forkOperation, setForkOperation] =
     useState<WorkBranchCreationOperationV1 | null>(null);
@@ -266,6 +242,14 @@ export function WorkOverviewPage({
 
   const overview = snapshot.report.overview;
   const branchId = selectedBranch.branch_id;
+  const currentTranscript =
+    transcript?.work_id === workId &&
+    transcript.branch_id === branchId &&
+    transcript.sync === "current"
+      ? transcript
+      : null;
+  const committedHead = currentTranscript?.canonical_head;
+  const canFork = forkRequest !== null || (committedHead?.completed_turn ?? 0) > 0;
   const currentObservation =
     branchActivity?.work_id === overview.work_id && branchActivity.branch_id === branchId
       ? branchActivity
@@ -328,7 +312,6 @@ export function WorkOverviewPage({
   const isDeliveryBranch = selectedBranch.is_delivery;
   const deliveryBranch = branchCatalog.branches.find((branch) => branch.is_delivery)!;
   const delivery = deliveryLabels[snapshot.report.finding.fact_code];
-  const pending = snapshot.proposals.proposals;
 
   useEffect(() => {
     setArchivePage(archivedBranches ?? null);
@@ -420,7 +403,7 @@ export function WorkOverviewPage({
         return;
       }
       setForkOperation(null);
-      forkRequestId.current = null;
+      setForkRequest(null);
       if (operation.state === "succeeded" && operation.outcome === "created") {
         router.push(
           `/works/${encodeURIComponent(overview.work_id)}?branch=${encodeURIComponent(operation.child_branch_id)}`,
@@ -492,7 +475,7 @@ export function WorkOverviewPage({
   }, [acceptForkOperation, branchId, forkOperation, overview.work_id]);
 
   useEffect(() => {
-    forkRequestId.current = null;
+    setForkRequest(null);
     forkPollAttempt.current = 0;
     setForkOperation(null);
     setForkError(null);
@@ -759,23 +742,26 @@ export function WorkOverviewPage({
   }
 
   async function createAlternative() {
-    if (!attachment?.head || forkStarting || forkOperation?.state === "pending") return;
+    if (forkStarting || forkOperation?.state === "pending") return;
+    let request = forkRequest;
+    if (!request) {
+      if (!committedHead || committedHead.completed_turn === 0) return;
+      request = {
+        workId,
+        originBranchId: branchId,
+        requestId: `work-alternative:${crypto.randomUUID()}`,
+        expectedBranchRevision: selectedBranch.branch_revision,
+        committedCursor: committedHead,
+      };
+      setForkRequest(request);
+    }
     setForkError(null);
     setForkStarting(true);
     forkPollAttempt.current = 0;
-    const requestId =
-      forkRequestId.current ?? `work-alternative:${crypto.randomUUID()}`;
-    forkRequestId.current = requestId;
     try {
-      const result = await createWorkBranchAction({
-        workId: overview.work_id,
-        originBranchId: branchId,
-        requestId,
-        expectedBranchRevision: attachment.branch_revision,
-        committedCursor: attachment.head,
-      });
+      const result = await createWorkBranchAction(request);
       if (!result.ok) {
-        if (!result.retryable) forkRequestId.current = null;
+        if (!result.retryable) setForkRequest(null);
         setForkError(
           result.retryable
             ? "Alternative creation did not finish. It is safe to try again."
@@ -808,7 +794,7 @@ export function WorkOverviewPage({
         );
         return;
       }
-      forkRequestId.current = null;
+      setForkRequest(null);
       forkPollAttempt.current = 0;
       setForkOperation(null);
       setForkError("Alternative creation stopped before it became visible.");
@@ -819,111 +805,42 @@ export function WorkOverviewPage({
     }
   }
 
-  async function toggleProposal(proposal: WorkCriteriaProposalSummaryV1) {
-    setReviewError(null);
-    if (expandedProposalId === proposal.proposal_id) {
-      setExpandedProposalId(null);
+  function observeControlResult(operation: WorkBranchControlOperationV2) {
+    const basis = operation.control_basis;
+    if (!attachment || !basis ||
+        operation.work_id !== workId || operation.branch_id !== branchId ||
+        operation.attachment_id !== attachment.attachment_id) {
       return;
     }
-    setExpandedProposalId(proposal.proposal_id);
-    if (proposalDetails[proposal.proposal_id]) return;
-
-    await loadProposalDetail(proposal);
-  }
-
-  async function loadProposalDetail(proposal: WorkCriteriaProposalSummaryV1) {
-    setReviewError(null);
-    setLoadingProposalId(proposal.proposal_id);
-    try {
-      const result = await loadCriteriaProposalAction({
-        workId: overview.work_id,
-        branchId,
-        proposalId: proposal.proposal_id,
-      });
-      if (!result.ok) {
-        handleActionError(result);
-        return;
+    setAttachment(current => {
+      // A reconnect or another observation may have replaced the snapshot.
+      if (current !== attachment ||
+          operation.branch_revision < current.branch_revision ||
+          basis.writer_epoch < current.control_basis.writer_epoch) {
+        return current;
       }
-      setProposalDetails((current) => ({
+      return {
         ...current,
-        [proposal.proposal_id]: result.detail,
-      }));
-    } catch {
-      setReviewError("The suggestion could not be loaded. You can safely try again.");
-    } finally {
-      setLoadingProposalId(null);
-    }
+        branch_revision: operation.branch_revision,
+        control_basis: basis,
+      };
+    });
   }
 
-  function handleActionError(error: WorkActionError) {
-    if (error.status === 401) {
-      setReviewError("Your sign-in expired. Sign in again before reviewing this suggestion.");
-      return;
-    }
-    if (error.status === 403) {
-      setReviewError("You do not have permission to review this Work.");
-      return;
-    }
-    if (error.status === 404) {
-      setReviewError("This suggestion is no longer available. Loading the latest Work state.");
-      router.refresh();
-      return;
-    }
-    if (error.status === 409 || error.status === 412) {
-      setReviewError("The Work changed before this decision was applied. Loading the latest state.");
-      router.refresh();
-      return;
-    }
-    setReviewError(
-      error.retryable
-        ? "The decision did not complete. You can safely try it again."
-        : "The decision could not be applied to the current Work state.",
-    );
-  }
-
-  async function resolveProposal(
-    proposal: WorkCriteriaProposalSummaryV1,
-    decision: "accept" | "reject",
-  ) {
-    setReviewError(null);
-    setResolvingProposalId(proposal.proposal_id);
-    const actionKey = `${proposal.proposal_id}:${decision}`;
-    let requestId = actionIds.current.get(actionKey);
-    if (!requestId) {
-      requestId = `work-criteria:${decision}:${crypto.randomUUID()}`;
-      actionIds.current.set(actionKey, requestId);
-    }
-
+  async function connect() {
+    setConnecting(true);
+    setConnectionError(null);
     try {
-      const result = await resolveCriteriaProposalAction({
-        workId: overview.work_id,
-        branchId,
-        proposal,
-        decision,
-        requestId,
-      });
+      const result = await attachWorkBranchAction({ workId, branchId });
       if (!result.ok) {
-        handleActionError(result);
+        setConnectionError("Could not connect to this branch. Try again.");
         return;
       }
-      actionIds.current.delete(actionKey);
-      setSnapshot(result.snapshot);
-      setExpandedProposalId(null);
-      setProposalDetails((current) => {
-        const next = { ...current };
-        delete next[proposal.proposal_id];
-        return next;
-      });
-      toast.addToast(
-        decision === "accept"
-          ? "Done-when criteria accepted."
-          : "Done-when suggestion rejected.",
-        "info",
-      );
+      setAttachment(result.attachment);
     } catch {
-      setReviewError("The decision did not complete. You can safely try it again.");
+      setConnectionError("Could not connect to this branch. Try again.");
     } finally {
-      setResolvingProposalId(null);
+      setConnecting(false);
     }
   }
 
@@ -939,11 +856,11 @@ export function WorkOverviewPage({
               {overview.goal.goal}
             </h1>
             <p className="mt-3 text-xs tabular-nums text-text-muted">
-              {attachment
-                ? attachment.head
-                  ? `Synced · ${attachment.head.completed_turn} committed ${attachment.head.completed_turn === 1 ? "turn" : "turns"}`
+              {currentTranscript
+                ? committedHead?.completed_turn
+                  ? `Synced · ${committedHead.completed_turn} committed ${committedHead.completed_turn === 1 ? "turn" : "turns"}`
                   : "Synced · no committed turns yet"
-                  : "Live continuity unavailable · durable Work facts remain readable"}
+                : "Viewing this branch"}
             </p>
             <p
               className="mt-2 text-xs font-medium text-text-secondary"
@@ -990,22 +907,25 @@ export function WorkOverviewPage({
           </div>
         </header>
 
-        {attachmentNotice ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="secondary"
+          className="mt-5"
+          disabled={connecting}
+          onClick={() => void connect()}
+        >
+          {connecting ? "Connecting…" : attachment ? "Reconnect to Work" : "Connect to continue"}
+        </Button>
+
+        {connectionError ? (
           <div
             role="alert"
             className="mt-5 rounded-control border border-warning/40 bg-warning/10 px-4 py-3 text-sm leading-6 text-text-secondary"
           >
-            {attachmentNotice}
+            {connectionError}
           </div>
         ) : null}
-
-        <WorkJourneyGuide
-          activity={currentActivity}
-          factCode={snapshot.report.finding.fact_code}
-          pendingCount={pending.length}
-          acceptedCriteriaCount={snapshot.criteria.criteria.total}
-          isDeliveryBranch={isDeliveryBranch}
-        />
 
         <div className="mt-8 grid gap-8 lg:grid-cols-[minmax(0,1fr)_320px]">
           <div className="min-w-0 space-y-6">
@@ -1031,9 +951,11 @@ export function WorkOverviewPage({
                     {isDeliveryBranch ? "Main result" : `Alternative · ${branchLabel}`}
                   </p>
                   <p className="mt-1 text-xs leading-5 text-text-muted">
-                    {attachment?.head
-                      ? "Start a separate approach from this saved turn. The current turn keeps running here; the new approach gets its own checks."
-                      : "Save the first turn before starting a separate approach."}
+                    {canFork
+                      ? "Start a separate approach from a saved turn. The current approach can keep running."
+                      : currentTranscript
+                        ? "Save the first turn before starting a separate approach."
+                        : "The saved turn is unavailable. Refresh to try again."}
                   </p>
                   {selectedBranch.materialization ? (
                     <ForkMaterializationSummary
@@ -1089,7 +1011,7 @@ export function WorkOverviewPage({
                       size="sm"
                       variant="secondary"
                       leadingIcon={GitFork}
-                      disabled={!attachment?.head || forkStarting}
+                      disabled={!canFork || forkStarting}
                       onClick={() => void createAlternative()}
                     >
                       {forkStarting ? "Creating…" : "Start a separate approach"}
@@ -1250,119 +1172,13 @@ export function WorkOverviewPage({
               attachmentId={attachment?.attachment_id}
               branchRevision={attachment?.branch_revision}
               controlBasis={attachment?.control_basis}
+              onControlResult={observeControlResult}
               initialDraft={overview.goal.goal}
               initialInteractions={initialInteractions}
               pollInteractions={activityNeedsGraphRefresh}
               onActivityChange={setTurnActive}
             />
 
-            {pending.length > 0 ? (
-              <Card id="work-done-when" className="overflow-hidden p-0">
-                <div className="flex items-start gap-3 px-5 py-4">
-                  <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-control bg-accent/10 text-accent">
-                    <ClipboardCheck className="size-4" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <h2 className="text-sm font-semibold text-text">
-                      Suggested Done when
-                    </h2>
-                    <p className="mt-1 text-sm leading-6 text-text-secondary">
-                      Astra proposed completion criteria. Work can continue while you
-                      review them when convenient.
-                    </p>
-                  </div>
-                  <span className="rounded-full bg-surface-muted px-2 py-0.5 text-xs tabular-nums text-text-muted">
-                    {pending.length}
-                  </span>
-                </div>
-
-                {reviewError ? (
-                  <div role="alert" className="border-t border-danger/20 bg-danger/5 px-5 py-3 text-sm text-danger">
-                    {reviewError}
-                  </div>
-                ) : null}
-
-                <div className="divide-y divide-border/70 border-t border-border/70">
-                  {pending.map((proposal) => {
-                    const expanded = expandedProposalId === proposal.proposal_id;
-                    const detail = proposalDetails[proposal.proposal_id];
-                    const loading = loadingProposalId === proposal.proposal_id;
-                    const resolving = resolvingProposalId === proposal.proposal_id;
-                    return (
-                      <section key={proposal.proposal_id}>
-                        <button
-                          type="button"
-                          className="flex w-full items-center gap-3 px-5 py-3 text-left hover:bg-surface-muted/60"
-                          onClick={() => void toggleProposal(proposal)}
-                          aria-expanded={expanded}
-                        >
-                          {expanded ? (
-                            <ChevronDown className="size-4 shrink-0 text-text-muted" />
-                          ) : (
-                            <ChevronRight className="size-4 shrink-0 text-text-muted" />
-                          )}
-                          <span className="min-w-0 flex-1 text-sm font-medium text-text">
-                            Review {proposal.member_count} completion {proposal.member_count === 1 ? "criterion" : "criteria"}
-                          </span>
-                          <span className="text-xs text-text-muted">
-                            {proposal.source_kind === "reflection" ? "Review" : "Astra"}
-                          </span>
-                        </button>
-                        {expanded ? (
-                          <div className="border-t border-border/60 bg-bg/50 px-5 py-4">
-                            {loading ? (
-                              <p className="text-sm text-text-muted">Loading criteria…</p>
-                            ) : detail ? (
-                              <ProposalDetail
-                                detail={detail}
-                                accepted={snapshot.criteria.criteria.entries}
-                                busy={resolving}
-                                onAccept={() => void resolveProposal(proposal, "accept")}
-                                onReject={() => void resolveProposal(proposal, "reject")}
-                              />
-                            ) : (
-                              <button
-                                type="button"
-                                className="text-sm font-medium text-accent hover:underline"
-                                onClick={() => void loadProposalDetail(proposal)}
-                              >
-                                Try loading again
-                              </button>
-                            )}
-                          </div>
-                        ) : null}
-                      </section>
-                    );
-                  })}
-                </div>
-              </Card>
-            ) : null}
-
-              <Card id={pending.length === 0 ? "work-done-when" : undefined}>
-              <div className="flex items-center justify-between gap-3">
-                <h2 className="text-sm font-semibold text-text">Accepted Done when</h2>
-                <span className="text-xs tabular-nums text-text-muted">
-                  {snapshot.criteria.criteria.total}
-                </span>
-              </div>
-              {snapshot.criteria.criteria.entries.length > 0 ? (
-                <ul className="mt-4 space-y-3">
-                  {snapshot.criteria.criteria.entries.map((criterion) => (
-                    <CriterionRow key={criterion.criterion_id} criterion={criterion} />
-                  ))}
-                </ul>
-              ) : (
-                <p className="mt-3 text-sm leading-6 text-text-secondary">
-                  No criteria are accepted yet. Astra cannot mark this Work done
-                  until completion criteria are explicitly accepted.
-                </p>
-              )}
-              {snapshot.criteria.criteria.total > snapshot.criteria.criteria.entries.length ? (
-                <p className="mt-4 text-xs text-text-muted">
-                  Showing {snapshot.criteria.criteria.entries.length} of {snapshot.criteria.criteria.total} criteria.
-                </p>
-              ) : null}
-            </Card>
           </div>
 
           <aside className="space-y-5">
@@ -1372,8 +1188,7 @@ export function WorkOverviewPage({
               branchId={branchId}
               initialExecution={initialExecution}
               attachment={attachment}
-              branchRevision={attachment?.branch_revision}
-              controlBasis={attachment?.control_basis}
+              onControlResult={observeControlResult}
             />
 
             <Card>
@@ -1391,11 +1206,6 @@ export function WorkOverviewPage({
                   value={overview.graph.item_count}
                 />
                 <SummaryRow
-                  icon={<Check className="size-4" />}
-                  label="Criteria satisfied"
-                  value={`${overview.delivery.satisfied_criterion_count}/${overview.delivery.required_criterion_count}`}
-                />
-                <SummaryRow
                   icon={<GitBranch className="size-4" />}
                   label="Branch"
                   value={branchLabel}
@@ -1407,160 +1217,6 @@ export function WorkOverviewPage({
       </main>
     </div>
   );
-}
-
-function WorkJourneyGuide({
-  activity,
-  factCode,
-  pendingCount,
-  acceptedCriteriaCount,
-  isDeliveryBranch,
-}: {
-  activity: WorkBranchActivityResponseV1["activity"] | null;
-  factCode: WorkObservationFactCodeV1;
-  pendingCount: number;
-  acceptedCriteriaCount: number;
-  isDeliveryBranch: boolean;
-}) {
-  const next = nextWorkAction(
-    activity,
-    factCode,
-    pendingCount,
-    acceptedCriteriaCount,
-    isDeliveryBranch,
-  );
-  return (
-    <Card
-      role="region"
-      aria-label="Next step"
-      className="mt-6 border-accent/20 bg-accent/[0.025] p-0"
-    >
-      <div className="flex flex-col gap-3 px-4 py-4 sm:flex-row sm:items-center sm:px-5">
-        <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-accent/10 text-accent">
-          {next.icon}
-        </span>
-        <div className="min-w-0 flex-1">
-          <p className="text-xs font-semibold uppercase tracking-[0.1em] text-text-muted">
-            Next step
-          </p>
-          <p className="mt-1 text-sm font-semibold text-text">{next.title}</p>
-          <p className="mt-1 text-sm leading-6 text-text-secondary">{next.detail}</p>
-        </div>
-        <a
-          href={next.href}
-          className="inline-flex shrink-0 items-center gap-1.5 text-sm font-semibold text-accent hover:underline"
-        >
-          {next.action}
-          <ArrowRight className="size-4" aria-hidden="true" />
-        </a>
-      </div>
-    </Card>
-  );
-}
-
-function nextWorkAction(
-  activity: WorkBranchActivityResponseV1["activity"] | null,
-  factCode: WorkObservationFactCodeV1,
-  pendingCount: number,
-  acceptedCriteriaCount: number,
-  isDeliveryBranch: boolean,
-) {
-  if (activity === "working") {
-    return {
-      title: "Astra is working",
-      detail:
-        pendingCount > 0
-          ? "Follow the current tasks in the plan. A completion suggestion is also ready for review."
-          : "Follow the current tasks and their latest changes in the plan.",
-      action: "View live plan",
-      href: "#work-plan",
-      icon: <ListChecks className="size-4" aria-hidden="true" />,
-    };
-  }
-  if (activity === "waiting") {
-    return {
-      title: "Astra is waiting",
-      detail:
-        pendingCount > 0
-          ? "Check the plan for what it needs. A completion suggestion is ready for review too."
-          : "Check the plan and conversation for the input or capability it needs.",
-      action: "See what is waiting",
-      href: "#work-plan",
-      icon: <CircleDot className="size-4" aria-hidden="true" />,
-    };
-  }
-  if (pendingCount > 0) {
-    return {
-      title: `Review ${pendingCount} Done-when suggestion${pendingCount === 1 ? "" : "s"}`,
-      detail: "Astra suggested a completion check. The Work can keep moving while you review it.",
-      action: "Review suggestions",
-      href: "#work-done-when",
-      icon: <CircleDot className="size-4" aria-hidden="true" />,
-    };
-  }
-  if (!isDeliveryBranch) {
-    return {
-      title: "Compare this approach",
-      detail:
-        "This alternative has its own conversation and plan. Compare it with Main before choosing which result to deliver.",
-      action: "Compare with Main result",
-      href: "#work-approach",
-      icon: <GitBranch className="size-4" aria-hidden="true" />,
-    };
-  }
-  switch (factCode) {
-    case "ready_for_review":
-      return {
-        title: "Review the result",
-        detail: "The accepted Done-when checks have current supporting evidence.",
-        action: "Read the result",
-        href: "#work-conversation",
-        icon: <Check className="size-4" aria-hidden="true" />,
-      };
-    case "verification_required":
-      return {
-        title: "Check the evidence",
-        detail: "The Work has a result, but one or more Done-when checks still need proof.",
-        action: "View Done when",
-        href: "#work-done-when",
-        icon: <ListChecks className="size-4" aria-hidden="true" />,
-      };
-    case "branch_basis_out_of_date":
-      return {
-        title: "Review this approach",
-        detail: "This approach is based on an older goal or completion contract.",
-        action: "View approach",
-        href: "#work-approach",
-        icon: <CircleDot className="size-4" aria-hidden="true" />,
-      };
-    case "subject_unavailable":
-      return {
-        title: "Continue the Work",
-        detail: "There is no result revision to check yet. Guide Astra from the conversation below.",
-        action: "Continue below",
-        href: "#work-conversation",
-        icon: <ArrowRight className="size-4" aria-hidden="true" />,
-      };
-    case "criteria_not_accepted":
-      if (acceptedCriteriaCount === 0) {
-        return {
-          title: "Ask Astra to define Done when",
-          detail:
-            "This Work has no completion checks yet. Ask Astra in the conversation to propose the checks that will make the outcome reviewable.",
-          action: "Continue in conversation",
-          href: "#work-conversation",
-          icon: <Check className="size-4" aria-hidden="true" />,
-        };
-      }
-    default:
-      return {
-        title: "Define Done when",
-        detail: "Accept a completion check so Astra can tell you when this Work is finished.",
-        action: "View Done when",
-        href: "#work-done-when",
-        icon: <Check className="size-4" aria-hidden="true" />,
-      };
-  }
 }
 
 function BranchComparisonSummary({
@@ -1631,28 +1287,12 @@ function BranchComparisonSummary({
           }
         />
         <ComparisonFact
-          label="Done when"
-          value={
-            comparison.blockers.includes("criteria_revision_differs")
-              ? "Different revision"
-              : `Same revision · ${comparison.left.criteria.member_count} criteria`
-          }
-        />
-        <ComparisonFact
           label="Plan"
           value={`${relationLabel[comparison.graph_relation]} · ${comparison.left.graph.item_count} vs ${comparison.right.graph.item_count} items`}
         />
         <ComparisonFact
           label="Current result"
           value={relationLabel[comparison.subject_relation]}
-        />
-        <ComparisonFact
-          label="Fresh checks"
-          value={`${comparison.left_evidence.fresh_check_count}/${comparison.left_evidence.required_count} vs ${comparison.right_evidence.fresh_check_count}/${comparison.right_evidence.required_count}`}
-        />
-        <ComparisonFact
-          label="Accepted gaps"
-          value={`${comparison.left_evidence.accepted_gap_count} vs ${comparison.right_evidence.accepted_gap_count}`}
         />
       </dl>
       {comparison.coverage_gaps.length > 0 ? (
@@ -1695,7 +1335,6 @@ function ForkMaterializationSummary({
   > = {
     conversation: "conversation",
     goal: "goal",
-    criteria: "Done when",
     task_graph: "plan",
     checkpoint: "checkpoint",
     workspace: "workspace",
@@ -1726,108 +1365,6 @@ function ForkMaterializationSummary({
         </div>
       ))}
     </dl>
-  );
-}
-
-function ProposalDetail({
-  detail,
-  accepted,
-  busy,
-  onAccept,
-  onReject,
-}: {
-  detail: WorkCriteriaProposalDetailV1;
-  accepted: WorkCriterionV1[];
-  busy: boolean;
-  onAccept: () => void;
-  onReject: () => void;
-}) {
-  const acceptedById = new Map(accepted.map((criterion) => [criterion.criterion_id, criterion]));
-  return (
-    <div>
-      <ul className="space-y-3">
-        {detail.members.map((member) => (
-          <ProposalMember
-            key={member.criterion_id}
-            member={member}
-            accepted={acceptedById.get(member.criterion_id)}
-          />
-        ))}
-      </ul>
-      <div className="mt-5 flex flex-wrap items-center gap-2 border-t border-border/70 pt-4">
-        <Button size="sm" variant="primary" leadingIcon={Check} disabled={busy} onClick={onAccept}>
-          {busy ? "Applying…" : "Accept criteria"}
-        </Button>
-        <Button size="sm" variant="ghost" leadingIcon={X} disabled={busy} onClick={onReject}>
-          Reject suggestion
-        </Button>
-      </div>
-    </div>
-  );
-}
-
-function ProposalMember({
-  member,
-  accepted,
-}: {
-  member: WorkCriteriaProposalMemberV1;
-  accepted?: WorkCriterionV1;
-}) {
-  if (member.member_kind === "existing") {
-    return accepted ? (
-      <CriterionRow criterion={accepted} prefix="Keep" />
-    ) : (
-      <li className="flex items-start gap-3 text-sm">
-        <CircleDot className="mt-1 size-3.5 shrink-0 text-text-muted" />
-        <div>
-          <p className="text-text-secondary">Keep an accepted criterion</p>
-          <p className="mt-0.5 font-mono text-xs text-text-muted">
-            {member.criterion_id} · revision {member.revision}
-          </p>
-        </div>
-      </li>
-    );
-  }
-
-  return (
-    <li className="flex items-start gap-3 text-sm">
-      <CircleDot className="mt-1 size-3.5 shrink-0 text-accent" />
-      <div className="min-w-0">
-        <p className="leading-6 text-text">{member.definition.statement}</p>
-        {member.definition.kind !== "human_review" ? (
-          <code className="mt-1 block overflow-x-auto rounded-control bg-surface-muted px-2 py-1 font-mono text-xs text-text-secondary">
-            {member.definition.command}
-          </code>
-        ) : (
-          <p className="mt-0.5 text-xs text-text-muted">Human review</p>
-        )}
-      </div>
-    </li>
-  );
-}
-
-function CriterionRow({
-  criterion,
-  prefix,
-}: {
-  criterion: WorkCriterionV1;
-  prefix?: string;
-}) {
-  return (
-    <li className="flex items-start gap-3 text-sm">
-      <CircleDot className="mt-1 size-3.5 shrink-0 text-success" />
-      <div className="min-w-0">
-        <p className="leading-6 text-text">
-          {prefix ? <span className="mr-1 text-text-muted">{prefix}:</span> : null}
-          {criterion.statement}
-        </p>
-        {criterion.kind !== "human_review" ? (
-          <code className="mt-1 block overflow-x-auto rounded-control bg-surface-muted px-2 py-1 font-mono text-xs text-text-secondary">
-            {criterion.command}
-          </code>
-        ) : null}
-      </div>
-    </li>
   );
 }
 

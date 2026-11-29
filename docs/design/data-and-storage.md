@@ -37,14 +37,13 @@ and target materializations; it does not convert a Server binding into Edge.
 
 Work graph dependencies are stored only in the immutable graph revision's edge
 manifest. Graph validation and revision-pinned readers share that authority;
-there is no relational edge projection. Criterion identity is owned by its
-initial immutable revision. Revision 1 remains retained for the Work lifetime,
-including after removal from an accepted set, so the existing owner/Work-scoped
-primary key prevents identity reuse without a separate identity table.
+there is no relational edge projection. An admitted planning-tool call applies
+its patch in one transaction. The immutable graph revision carries the request
+identity, payload digest and resulting branch revision for exact replay.
 
 ## Canonical storage for Work and server coordination
 
-The fresh schema contains 81 table declarations, including 17 Work tables.
+The v134 fresh schema contains 71 table declarations, including 10 Work tables.
 The Work root stores the initial goal. A terminal attempt stores the graph
 revision and control epoch it finalized, with one winner per branch graph.
 The establishment operation retains the exact trigger attempts for its
@@ -58,10 +57,17 @@ The schema component row owns its bootstrap lease and publishes the complete
 table manifest with the readiness version in one fenced update. The account
 row owns the two built-in role grants, `astra_admin` and `astra_user`. The
 runtime sweeper row retains its tool-compaction cursor across lease takeovers.
-Work replay reads the high-water mark and retained floor from its own ordering
-row. Branch rows own their proposal high-water mark. Provider admission
-stores fixed-window counts and one pacing clock per bucket in the same
-optional table.
+Work replay reads the high-water mark and retained floor from the Work root
+together with the bounded activity page. Each Session handoff transition
+commits its exact retry receipt in the existing session operation receipt table
+in the same transaction as the current handoff update. Trusted model endpoints
+keep their exact host and port rules in a reserved admin configuration namespace.
+
+Work goals can include completion requirements in ordinary language. Execution
+results, approvals, tool errors and artifacts keep their canonical Run and
+Session channels. Opening the Web Work view reads the branch and task graph
+without renewing an attachment. Connecting to continue uses the existing
+attachment and control authority.
 
 Fresh schema contract v133 retires Work saved-progress capture and the
 workspace snapshot upload protocol. Web Work pages read the current branch and
@@ -89,7 +95,7 @@ are already part of the baseline. Earlier waves retired duplicate diagnostics an
 | MCP and skills | Preserve installed capabilities, credentials and version/evaluation journeys. MCP discovery remains a projection. |
 | Plan, session state and semantic reads | Preserve actual authoring gates, owner state and read observations; Work is not an automatic replacement for these callers. |
 | Quotas, bootstrap and maintenance | Preserve admission limits, schema ownership and bounded maintenance progress. |
-| Work roots, revisions, decisions and operations | Preserve branches, evidence, ordering, recovery and cross-Session operations; do not replace sequence high-water marks with retained-row MAX. |
+| Work roots, revisions, decisions and operations | Preserve branches, ordering, recovery and cross-Session operations. Sequence high-water marks use the Work root. |
 | Run terminal delivery | Persist outcomes in the Run journal and use the existing Run replay and status APIs. |
 
 The earlier wave removed prompt hash-diff diagnostics (two tables),

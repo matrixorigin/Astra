@@ -44713,7 +44713,6 @@ mod tests {
             "kind": "snapshot",
             "goal": "Verify the change",
             "graph_revision": 3,
-            "criteria_member_count": 1,
             "tasks": []
         });
         let expected = json!({

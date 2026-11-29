@@ -72,7 +72,6 @@ pub struct WorkCatalogEntry {
     pub delivery_branch_revision: WorkBranchRevision,
     pub graph_revision: GraphRevision,
     pub graph_item_count: u16,
-    pub pending_decision_count: u16,
     pub event_head: WorkEventSeq,
     pub delivery_branch_activity: WorkBranchActivity,
     pub created_at: DateTime<Utc>,

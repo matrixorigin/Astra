@@ -1785,7 +1785,6 @@ fn is_internal_orchestration_control(tool_name: &str, args: &Value) -> bool {
         // This action only persists a bounded non-authoritative proposal.
         // Accepted Done-when criteria require a separate explicit decision,
         // so model-authored statement/command text is not a policy signal.
-        "propose_work_criteria" => true,
         _ => false,
     }
 }
@@ -3859,36 +3858,6 @@ mod tests {
         );
         let denied = evaluate_permission("propose_work_plan", &reorders_accepted_work, &deny_ctx);
         assert!(matches!(denied.decision, HardDecision::Deny { .. }));
-    }
-
-    #[test]
-    fn provisional_criteria_proposal_never_uses_authored_text_as_policy_input() {
-        let ctx = crate::permission::types::PermissionSyncContext::root(
-            crate::permission::types::PermissionMode::Prompt,
-        );
-        for statement in [
-            "Relevant tests pass.",
-            "Words such as delete, network, or production are not policy signals.",
-        ] {
-            let proposal = serde_json::json!({
-                "context_id": "work-plan-context:basis",
-                "members": [{
-                    "member_kind": "new",
-                    "criterion_id": "tests-pass",
-                    "definition": {
-                        "kind": "test_check",
-                        "statement": statement,
-                        "command": "cargo test"
-                    }
-                }]
-            });
-            let decision = evaluate_permission("propose_work_criteria", &proposal, &ctx);
-            assert!(matches!(decision.decision, HardDecision::Allow));
-            assert!(matches!(
-                decision.source,
-                DecisionSource::InternalOrchestration
-            ));
-        }
     }
 
     #[test]

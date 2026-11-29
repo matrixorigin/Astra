@@ -996,7 +996,7 @@ impl DatabaseWorkBranchDeletionService {
     }
 
     /// Removes branch-owned Work projections and terminalizes the tombstone
-    /// in one transaction. Immutable Work-level graph/criteria revisions and
+    /// in one transaction. Immutable Work-level graph revisions and
     /// the bounded Work event audit are deliberately retained because sibling
     /// branches can still reference them.
     pub async fn complete_branch_cleanup(
@@ -1075,28 +1075,8 @@ impl DatabaseWorkBranchDeletionService {
         }
         for (operation, statement) in [
             (
-                "delete branch gap acceptances",
-                "DELETE FROM work_current_gap_acceptances
-                 WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
-            ),
-            (
-                "delete branch acceptance decisions",
-                "DELETE FROM work_acceptance_decisions
-                 WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
-            ),
-            (
                 "delete branch item attempts",
                 "DELETE FROM work_item_attempts
-                 WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
-            ),
-            (
-                "delete branch check runs",
-                "DELETE FROM work_check_runs
-                 WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
-            ),
-            (
-                "delete branch proposals",
-                "DELETE FROM work_proposals
                  WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
             ),
             (

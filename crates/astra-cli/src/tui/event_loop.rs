@@ -1463,7 +1463,6 @@ fn dispatch_work_start(
                                 &astra_thin_client::WorkCreateRequestV1 {
                                     request_id: work_start_request_id(session_id, &goal),
                                     goal,
-                                    criteria: Vec::new(),
                                 },
                             )
                             .await
@@ -2733,25 +2732,11 @@ fn format_work_catalog_entry(entry: &astra_thin_client::WorkCatalogEntryV1) -> S
         astra_thin_client::WorkBranchActivityV1::Paused => "paused",
         astra_thin_client::WorkBranchActivityV1::Idle => "ready to continue",
     };
-    if entry.pending_decision_count > 0 {
-        format!(
-            "{activity} · {} decision{} · {} task{}",
-            entry.pending_decision_count,
-            if entry.pending_decision_count == 1 {
-                ""
-            } else {
-                "s"
-            },
-            entry.graph_item_count,
-            if entry.graph_item_count == 1 { "" } else { "s" },
-        )
-    } else {
-        format!(
-            "{activity} · {} task{}",
-            entry.graph_item_count,
-            if entry.graph_item_count == 1 { "" } else { "s" },
-        )
-    }
+    format!(
+        "{activity} · {} task{}",
+        entry.graph_item_count,
+        if entry.graph_item_count == 1 { "" } else { "s" },
+    )
 }
 
 fn work_execution_view(
@@ -18505,7 +18490,6 @@ mod tests {
             "kind": "snapshot",
             "goal": "Fetch two sources",
             "graph_revision": 1,
-            "criteria_member_count": 0,
             "tasks": [{
                 "item_id": "source-a",
                 "item_revision": 1,
@@ -18769,7 +18753,6 @@ mod tests {
                 "kind": "snapshot",
                 "goal": "Ship a reliable migration",
                 "graph_revision": 7,
-                "criteria_member_count": 0,
                 "tasks": [{
                     "item_id": "apply",
                     "item_revision": 1,

@@ -668,20 +668,11 @@ class FreshDatabaseContractTests(unittest.TestCase):
                 canonical, canonical | {"unknown_runtime_table"}, counts
             )
 
-    def test_default_server_schema_allows_only_source_classified_conditional_tables(
-        self,
-    ):
+    def test_default_server_schema_requires_every_source_owned_table(self):
         repo = MODULE_PATH.parents[2]
         manifest = contract._canonical_schema_manifest(repo)
         canonical = set(manifest["tables"])
-        conditional = set(manifest["conditional_tables"])
-        self.assertEqual(
-            conditional,
-            {
-                "llm_provider_admission_windows",
-            },
-        )
-        actual = canonical - conditional
+        actual = canonical.copy()
         counts = {table: 0 for table in actual}
         counts.update(
             {
@@ -695,8 +686,6 @@ class FreshDatabaseContractTests(unittest.TestCase):
             if "FROM information_schema.tables" in sql:
                 return [[table] for table in sorted(actual)]
             if "COUNT(*)" in sql:
-                for table in conditional:
-                    self.assertNotIn(f"FROM `{table}`", sql)
                 return [[table, str(counts[table])] for table in sorted(actual)]
             raise AssertionError(sql)
 
@@ -721,12 +710,7 @@ class FreshDatabaseContractTests(unittest.TestCase):
                 canonical,
                 missing_required,
                 missing_counts,
-                optional_absent=conditional,
             )
-        enabled_counts = {**counts, "llm_provider_admission_windows": 0}
-        contract._validate_closed_schema_counts(
-            canonical, canonical, enabled_counts, optional_absent=conditional
-        )
 
     def test_runtime_system_baseline_is_source_owned_and_exact(self):
         repo = MODULE_PATH.parents[2]

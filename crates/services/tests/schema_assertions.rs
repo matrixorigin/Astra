@@ -167,7 +167,7 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
         .await
         .expect("load generated core schema table authority");
     assert!(
-        contracts.len() >= 75,
+        contracts.len() == 66,
         "bootstrap must publish the complete generated authority, got {} claims",
         contracts.len()
     );
@@ -181,13 +181,13 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
     for expected in [
         "work_branches",
         "work_events",
-        "work_event_sequences",
-        "work_proposals",
+        "work_graph_revisions",
+        "session_handoffs",
         "auth_refresh_tokens",
     ] {
         assert!(
             contracts.iter().any(|table| table.name == expected),
-            "canonical proposal owner is missing from schema authority: {expected}"
+            "canonical storage owner is missing from schema authority: {expected}"
         );
         assert!(
             existing.contains(expected),
@@ -195,6 +195,16 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
         );
     }
     for retired in [
+        "work_criterion_revisions",
+        "work_criterion_sets",
+        "work_check_runs",
+        "work_acceptance_decisions",
+        "work_current_gap_acceptances",
+        "work_proposals",
+        "work_event_sequences",
+        "session_handoff_events",
+        "runtime_llm_trusted_domains",
+        "llm_provider_admission_windows",
         "session_device_lease_events",
         "skill_settings",
         "skill_resource_bindings",
@@ -273,41 +283,25 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
     for retired in ["thinking_capability", "thinking_probe_error"] {
         assert!(!model_columns.iter().any(|column| column == retired));
     }
-    let proposal_columns = column_names(&pool, &schema, "work_proposals").await;
-    for expected in [
-        "proposal_kind",
-        "criterion_count",
-        "item_change_count",
-        "dependency_change_count",
-        "resolution_ref",
-        "result_work_revision",
-        "result_criteria_set_revision",
-        "result_branch_revision",
-        "result_graph_revision",
-    ] {
-        assert!(
-            proposal_columns.iter().any(|column| column == expected),
-            "work_proposals is missing acceptance fact {expected}"
-        );
+    let graph = column_names(&pool, &schema, "work_graph_revisions").await;
+    for expected in ["patch_ref", "patch_hash", "result_branch_revision"] {
+        assert!(graph.iter().any(|column| column == expected));
     }
-    for retired in ["addition_count", "dependency_count"] {
-        assert!(
-            !proposal_columns.iter().any(|column| column == retired),
-            "retired additive-only proposal column must not survive the clean schema cut: {retired}"
-        );
+    let work = column_names(&pool, &schema, "works").await;
+    for expected in ["last_event_seq", "retained_from_event_seq", "last_event_at"] {
+        assert!(work.iter().any(|column| column == expected));
     }
     let branch_columns = column_names(&pool, &schema, "work_branches").await;
-    assert!(
-        branch_columns
-            .iter()
-            .any(|column| column == "last_proposal_seq")
-    );
-    assert!(
-        !branch_columns
-            .iter()
-            .any(|column| column == "pending_count"),
-        "pending rows are the sole bounded queue truth; do not restore a mutable counter"
-    );
+    for retired in [
+        "last_proposal_seq",
+        "pending_count",
+        "criteria_set_revision_ref",
+    ] {
+        assert!(
+            !branch_columns.iter().any(|column| column == retired),
+            "fresh Work branches must omit the retired column {retired}"
+        );
+    }
     assert_eq!(
         index_columns(&pool, &schema, "work_branches", "uq_work_branches_session").await,
         ["owner_id", "session_id"],
@@ -924,14 +918,6 @@ async fn work_foundation_schema_has_single_owner_and_session_binding() {
     for (table, primary_key) in [
         ("works", &["owner_id", "work_id"][..]),
         (
-            "work_criterion_revisions",
-            &["owner_id", "work_id", "criterion_id", "revision"][..],
-        ),
-        (
-            "work_criterion_sets",
-            &["owner_id", "work_id", "revision"][..],
-        ),
-        (
             "work_graph_revisions",
             &["owner_id", "work_id", "revision"][..],
         ),
@@ -1008,13 +994,6 @@ async fn work_foundation_schema_has_single_owner_and_session_binding() {
         "work_id must be a globally stable public identity"
     );
 
-    assert!(
-        column_names(&pool, &schema, "work_criterion_sets")
-            .await
-            .iter()
-            .any(|column| column == "member_count"),
-        "criterion-set summaries must not deserialize full manifests"
-    );
     let graph_columns = column_names(&pool, &schema, "work_graph_revisions").await;
     for expected in ["item_count", "edge_count"] {
         assert!(
@@ -1098,8 +1077,6 @@ async fn work_foundation_schema_has_single_owner_and_session_binding() {
     for table in [
         "works",
         "work_establishment_operations",
-        "work_criterion_revisions",
-        "work_criterion_sets",
         "work_graph_revisions",
         "work_item_revisions",
         "work_branches",
@@ -1823,17 +1800,12 @@ async fn phase1_run_durability_schema_contract() {
         ],
         "handoff records must carry the complete SessionKey"
     );
-    assert_eq!(
-        primary_key_columns(&pool, &schema, "session_handoff_events").await,
-        [
-            "isolation_domain",
-            "owner_user_id",
-            "session_id",
-            "branch_id",
-            "handoff_id",
-            "transition_seq"
-        ],
-        "handoff transitions require an owner-scoped monotonic identity"
+    assert!(
+        !column_names(&pool, &schema, "session_handoffs")
+            .await
+            .iter()
+            .any(|column| column == "transition_receipts_json"),
+        "handoff rows must not accumulate transition receipt history",
     );
     assert_eq!(
         index_columns(

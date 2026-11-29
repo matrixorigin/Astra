@@ -3219,7 +3219,6 @@ mod tests {
             "kind": "snapshot",
             "goal": "Deliver the change",
             "graph_revision": 1,
-            "criteria_member_count": 0,
             "tasks": []
         });
         let record = ToolCallRecord {
@@ -3282,7 +3281,6 @@ mod tests {
             "kind": "snapshot",
             "goal": "Deliver the change",
             "graph_revision": 2,
-            "criteria_member_count": 0,
             "tasks": [{
                 "item_id": "task-1",
                 "item_revision": 1,
@@ -3303,7 +3301,6 @@ mod tests {
             "kind": "snapshot",
             "goal": "Deliver the change",
             "graph_revision": 2,
-            "criteria_member_count": 0,
             "tasks": [{
                 "item_id": "task-1",
                 "item_revision": 1,

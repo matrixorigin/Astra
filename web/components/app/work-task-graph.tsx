@@ -310,7 +310,7 @@ export function WorkTaskGraph({
         <div>
           <h2 className="text-sm font-semibold text-text">Plan</h2>
           <p className="mt-1 text-xs leading-5 text-text-muted">
-            Execution and verification are tracked independently.
+            Execution and delivery are tracked independently.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5 text-xs tabular-nums text-text-muted">
@@ -442,8 +442,7 @@ function TaskRow({
     blockers.length > 0 ||
     unblocks.length > 0 ||
     Boolean(item.execution.run) ||
-    item.delivery.status !== "unreported" ||
-    Boolean(item.verification.latest_check);
+    item.delivery.status !== "unreported";
   return (
     <li
       className={cn(
@@ -501,7 +500,6 @@ function TaskDetails({
   unblocks: string[];
   labels: Map<string, string>;
 }) {
-  const check = item.verification.latest_check;
   return (
     <dl className="mt-3 grid gap-2 rounded-control bg-surface-muted/60 px-3 py-2.5 text-xs leading-5 sm:grid-cols-[7rem_1fr]">
       {blockers.length > 0 ? (
@@ -530,14 +528,6 @@ function TaskDetails({
             {item.delivery.unavailable_capabilities.length > 0
               ? ` · unavailable: ${item.delivery.unavailable_capabilities.join(", ")}`
               : null}
-          </dd>
-        </>
-      ) : null}
-      {check ? (
-        <>
-          <dt className="font-medium text-text-muted">Latest check</dt>
-          <dd className="text-text-secondary">
-            {check.outcome} · {check.coverage} coverage · {check.freshness.replaceAll("_", " ")}
           </dd>
         </>
       ) : null}
@@ -621,7 +611,6 @@ function changedTaskKeys(
 
 function taskRuntimeSignature(item: WorkTaskGraphItemV2): string {
   const run = item.execution.run;
-  const check = item.verification.latest_check;
   return JSON.stringify([
     item.declaration_state,
     item.execution.status,
@@ -633,12 +622,6 @@ function taskRuntimeSignature(item: WorkTaskGraphItemV2): string {
     item.delivery.summary,
     item.delivery.blocker_kind,
     item.delivery.unavailable_capabilities,
-    item.verification.status,
-    check?.check_run_id ?? null,
-    check?.outcome ?? null,
-    check?.coverage ?? null,
-    check?.freshness ?? null,
-    check?.evidence_ref_count ?? null,
   ]);
 }
 

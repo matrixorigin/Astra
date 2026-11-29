@@ -105,7 +105,6 @@ pub enum WorkTaskBoardChangeV1 {
     Snapshot {
         goal: String,
         graph_revision: i64,
-        criteria_member_count: u16,
         tasks: Vec<WorkTaskBoardTaskV1>,
     },
     /// One or more durable task-state transitions. Upserts preserve rows not
@@ -425,10 +424,8 @@ pub enum WorkActionV1 {
         branch_id: String,
         expected_branch_revision: i64,
         expected_goal_revision: i64,
-        expected_criteria_set_revision: i64,
         expected_graph_revision: i64,
         expected_subject: Option<WorkDeliverySelectionSubjectV1>,
-        expected_evidence_manifest_hash: String,
     },
 }
 
@@ -554,34 +551,12 @@ pub struct WorkTranscriptPageResponseV1 {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum WorkCreateCriterionV1 {
-    CommandCheck {
-        criterion_id: String,
-        statement: String,
-        command: String,
-    },
-    TestCheck {
-        criterion_id: String,
-        statement: String,
-        command: String,
-    },
-    HumanReview {
-        criterion_id: String,
-        statement: String,
-    },
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WorkCreateRequestV1 {
     /// Caller-generated logical request identity. Exact retries create at
-    /// most one Work; reusing it with a different goal or criterion set fails closed.
+    /// most one Work; reusing it with a different goal fails closed.
     pub request_id: String,
     pub goal: String,
-    /// Explicit user-authored Done-when criteria. The server never infers
-    /// criterion definitions from goal text.
-    pub criteria: Vec<WorkCreateCriterionV1>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -846,97 +821,6 @@ pub struct WorkTaskGraphQueryV1 {
 #[derive(Serialize)]
 #[serde(transparent)]
 pub struct WorkTaskGraphResponseV1(pub astra_services::work::WorkTaskGraphPage);
-
-#[cfg(feature = "server")]
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkCriteriaQueryV1 {
-    /// Required on continuation pages so a concurrent criterion-set change
-    /// cannot splice two immutable sets into one user view.
-    pub criteria_set_revision: Option<i64>,
-    pub offset: Option<u16>,
-    pub limit: Option<u16>,
-}
-
-#[cfg(feature = "server")]
-#[derive(Serialize)]
-#[serde(transparent)]
-pub struct WorkCriteriaResponseV1(pub astra_services::work::WorkCriteriaPage);
-
-#[cfg(feature = "server")]
-#[derive(Serialize)]
-pub struct WorkCriteriaProposalBasisV1 {
-    pub work_revision: astra_services::work::WorkRevision,
-    pub goal_revision: astra_services::work::GoalRevision,
-    pub criteria_set_revision: astra_services::work::CriterionSetRevision,
-    pub branch_revision: astra_services::work::WorkBranchRevision,
-    pub graph_revision: astra_services::work::GraphRevision,
-}
-
-#[cfg(feature = "server")]
-#[derive(Serialize)]
-pub struct WorkCriteriaProposalSummaryV1 {
-    pub work_id: astra_services::work::WorkId,
-    pub branch_id: astra_services::work::WorkBranchId,
-    pub proposal_id: astra_services::work::WorkProposalId,
-    pub proposal_seq: i64,
-    pub payload_hash: astra_services::work::WorkContentHash,
-    pub status: astra_services::work::WorkProposalStatus,
-    pub basis: WorkCriteriaProposalBasisV1,
-    pub member_count: u16,
-    pub source_kind: astra_services::work::WorkProposalSourceKind,
-    pub proposed_at: chrono::DateTime<chrono::Utc>,
-    pub expires_at: chrono::DateTime<chrono::Utc>,
-}
-
-#[cfg(feature = "server")]
-#[derive(Serialize)]
-pub struct WorkCriteriaProposalResolutionV1 {
-    pub resolution_ref: astra_services::work::WorkChangeRef,
-    pub resolved_at: chrono::DateTime<chrono::Utc>,
-    pub result_work_revision: Option<astra_services::work::WorkRevision>,
-    pub result_criteria_set_revision: Option<astra_services::work::CriterionSetRevision>,
-}
-
-#[cfg(feature = "server")]
-#[derive(Serialize)]
-pub struct WorkCriteriaProposalDetailResponseV1 {
-    pub schema_version: u16,
-    pub proposal: WorkCriteriaProposalSummaryV1,
-    pub members: Vec<astra_services::work::WorkCriteriaProposalMember>,
-    pub resolution: Option<WorkCriteriaProposalResolutionV1>,
-}
-
-#[cfg(feature = "server")]
-#[derive(Serialize)]
-pub struct WorkCriteriaProposalListResponseV1 {
-    pub schema_version: u16,
-    pub work_id: astra_services::work::WorkId,
-    pub branch_id: astra_services::work::WorkBranchId,
-    pub proposals: Vec<WorkCriteriaProposalSummaryV1>,
-}
-
-#[cfg(feature = "server")]
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkCriteriaProposalDecisionV1 {
-    Accept,
-    Reject,
-}
-
-#[cfg(feature = "server")]
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkCriteriaProposalDecisionRequestV1 {
-    pub request_id: String,
-    pub decision: WorkCriteriaProposalDecisionV1,
-    pub payload_hash: String,
-    pub expected_work_revision: i64,
-    pub expected_goal_revision: i64,
-    pub expected_criteria_set_revision: i64,
-    pub expected_branch_revision: i64,
-    pub expected_graph_revision: i64,
-}
 
 #[cfg(feature = "server")]
 #[derive(Serialize)]

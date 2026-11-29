@@ -262,7 +262,7 @@ pub use session_handoff::{
     AttachSessionOutcomeV1, AttachSessionRequestV1, ClaimSessionControllerOutcomeV1,
     DatabaseSessionHandoffService, FenceSessionWriterOutcomeV1, HandoffTransitionPatchV1,
     ReleaseSessionControllerOutcomeV1, RequestSessionHandoffV1, SessionControllerBasisV1,
-    SessionHandoffError, SessionHandoffEventV1, TransitionSessionHandoffV1,
+    SessionHandoffError, TransitionSessionHandoffV1,
 };
 pub use session_identity::{MAX_PERSISTED_SESSION_ID_BYTES, validate_persisted_session_id};
 pub use skill_auto_route_judge::{

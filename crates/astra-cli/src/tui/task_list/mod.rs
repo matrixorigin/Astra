@@ -119,9 +119,6 @@ pub(crate) enum WorkTaskPresentation {
     Executed,
     OutcomeUnreported,
     Blocked,
-    Verified,
-    NeedsRecheck,
-    CheckFailed,
     Failed,
     Cancelled,
     Replaced,
@@ -134,15 +131,9 @@ impl WorkTaskPresentation {
             Self::Working => "Working",
             Self::Waiting => "Waiting",
             Self::Paused => "Paused",
-            // A delivered result is complete from the user's perspective.
-            // Verification evidence is useful provenance, but its absence is
-            // not a request to resume or repair this task.
             Self::Executed => "Completed",
             Self::OutcomeUnreported => "Result not reported",
             Self::Blocked => "Blocked",
-            Self::Verified => "Verified",
-            Self::NeedsRecheck => "Needs recheck",
-            Self::CheckFailed => "Check failed",
             Self::Failed => "Failed",
             Self::Cancelled => "Cancelled",
             Self::Replaced => "Replaced",
@@ -153,13 +144,11 @@ impl WorkTaskPresentation {
         match self {
             Self::Planned => SessionTaskStatusKind::Pending,
             Self::Working => SessionTaskStatusKind::InProgress,
-            Self::Waiting
-            | Self::Paused
-            | Self::OutcomeUnreported
-            | Self::Blocked
-            | Self::NeedsRecheck => SessionTaskStatusKind::Paused,
-            Self::Executed | Self::Verified => SessionTaskStatusKind::Completed,
-            Self::CheckFailed | Self::Failed => SessionTaskStatusKind::Failed,
+            Self::Waiting | Self::Paused | Self::OutcomeUnreported | Self::Blocked => {
+                SessionTaskStatusKind::Paused
+            }
+            Self::Executed => SessionTaskStatusKind::Completed,
+            Self::Failed => SessionTaskStatusKind::Failed,
             Self::Cancelled | Self::Replaced => SessionTaskStatusKind::Cancelled,
         }
     }
@@ -195,41 +184,10 @@ pub(crate) fn work_task_presentation(task: &SessionTask) -> Option<WorkTaskPrese
         };
     }
     match metadata.get("delivery_status")?.as_str()? {
-        "unreported" => return Some(WorkTaskPresentation::OutcomeUnreported),
-        "blocked" => return Some(WorkTaskPresentation::Blocked),
-        "failed" => return Some(WorkTaskPresentation::Failed),
-        "delivered" => {}
-        _ => return None,
-    }
-    match metadata.get("verification_status")?.as_str()? {
-        "unknown" => Some(WorkTaskPresentation::Executed),
-        "stale_evidence" => Some(WorkTaskPresentation::NeedsRecheck),
-        "evidence_available" => {
-            let freshness = metadata
-                .get("check_freshness")
-                .and_then(|value| value.as_str());
-            let outcome = metadata
-                .get("check_outcome")
-                .and_then(|value| value.as_str());
-            let coverage = metadata
-                .get("check_coverage")
-                .and_then(|value| value.as_str());
-            let evidence_count = metadata
-                .get("check_evidence_ref_count")
-                .and_then(|value| value.as_u64());
-            match (freshness, outcome, coverage, evidence_count) {
-                (Some("current"), Some("passed"), Some("complete"), Some(count)) if count > 0 => {
-                    Some(WorkTaskPresentation::Verified)
-                }
-                (Some("current"), Some("failed" | "error" | "cancelled"), _, _) => {
-                    Some(WorkTaskPresentation::CheckFailed)
-                }
-                // Once delivery is known, incomplete or malformed evidence can
-                // only prove that verification is still required. It must not
-                // fall through to the raw completed execution status.
-                _ => Some(WorkTaskPresentation::Executed),
-            }
-        }
+        "delivered" => Some(WorkTaskPresentation::Executed),
+        "unreported" => Some(WorkTaskPresentation::OutcomeUnreported),
+        "blocked" => Some(WorkTaskPresentation::Blocked),
+        "failed" => Some(WorkTaskPresentation::Failed),
         _ => None,
     }
 }
@@ -307,7 +265,6 @@ struct TaskStatusCounts {
     failed: usize,
     cancelled: usize,
     other: usize,
-    needs_check: usize,
     outcome_unreported: usize,
 }
 
@@ -318,7 +275,6 @@ impl TaskStatusCounts {
             + self.waiting
             + self.blocked
             + self.paused
-            + self.needs_check
             + self.outcome_unreported
     }
 
@@ -338,9 +294,6 @@ impl TaskStatusCounts {
         }
         if self.paused > 0 {
             parts.push(format!("{} paused", self.paused));
-        }
-        if self.needs_check > 0 {
-            parts.push(format!("{} to verify", self.needs_check));
         }
         if self.outcome_unreported > 0 {
             parts.push(format!("{} result not reported", self.outcome_unreported));
@@ -376,14 +329,9 @@ fn count_task(counts: &mut TaskStatusCounts, task: &SessionTask) {
         Some(WorkTaskPresentation::Waiting) => counts.waiting += 1,
         Some(WorkTaskPresentation::Blocked) => counts.blocked += 1,
         Some(WorkTaskPresentation::Paused) => counts.paused += 1,
-        Some(WorkTaskPresentation::NeedsRecheck) => counts.needs_check += 1,
         Some(WorkTaskPresentation::OutcomeUnreported) => counts.outcome_unreported += 1,
-        Some(WorkTaskPresentation::Executed | WorkTaskPresentation::Verified) => {
-            counts.completed += 1
-        }
-        Some(WorkTaskPresentation::CheckFailed | WorkTaskPresentation::Failed) => {
-            counts.failed += 1
-        }
+        Some(WorkTaskPresentation::Executed) => counts.completed += 1,
+        Some(WorkTaskPresentation::Failed) => counts.failed += 1,
         Some(WorkTaskPresentation::Cancelled | WorkTaskPresentation::Replaced) => {
             counts.cancelled += 1
         }
@@ -1139,12 +1087,6 @@ pub fn render_collapsed_summary(tasks: &[SessionTask], columns: u16) -> Option<L
             Style::default().add_modifier(Modifier::DIM),
         ));
     }
-    if counts.needs_check > 0 {
-        spans.push(Span::styled(
-            format!(" · {} to verify", counts.needs_check),
-            Style::default().add_modifier(Modifier::DIM),
-        ));
-    }
     if counts.outcome_unreported > 0 {
         spans.push(Span::styled(
             format!(" · {} result not reported", counts.outcome_unreported),
@@ -1338,24 +1280,20 @@ mod tests {
         }
     }
 
-    fn mk_work_task(execution: &str, verification: &str) -> SessionTask {
+    fn mk_work_task(execution: &str) -> SessionTask {
         let mut task = mk_task("work:work-7:main:item-1", "migrate state", "completed");
         task.metadata = Some(serde_json::Map::from_iter([
             ("source".into(), serde_json::json!("work_task_graph")),
             ("declaration_state".into(), serde_json::json!("active")),
             ("execution_status".into(), serde_json::json!(execution)),
             ("delivery_status".into(), serde_json::json!("delivered")),
-            (
-                "verification_status".into(),
-                serde_json::json!(verification),
-            ),
         ]));
         task
     }
 
     #[test]
     fn completed_run_without_typed_settlement_is_not_presented_as_delivery() {
-        let mut task = mk_work_task("completed", "unknown");
+        let mut task = mk_work_task("completed");
         task.metadata
             .as_mut()
             .expect("Work metadata")
@@ -1387,7 +1325,7 @@ mod tests {
 
     #[test]
     fn canonical_blocker_is_never_summarized_as_paused_or_done() {
-        let mut blocked = mk_work_task("completed", "unknown");
+        let mut blocked = mk_work_task("completed");
         blocked.title = "provider capability unavailable".into();
         blocked
             .metadata
@@ -1487,8 +1425,8 @@ mod tests {
     }
 
     #[test]
-    fn delivered_work_is_completed_without_verification_evidence() {
-        let task = mk_work_task("completed", "unknown");
+    fn delivered_work_is_completed() {
+        let task = mk_work_task("completed");
 
         let line = render_task_line(&task, &[], 80, TaskBoardColors::from_theme());
         let text = spans_text(&line);
@@ -1498,55 +1436,13 @@ mod tests {
         assert!(!task_needs_attention(&task));
 
         let task_counts = counts(&[task]);
-        assert_eq!(task_counts.needs_check, 0);
         assert_eq!(task_counts.completed, 1);
-    }
-
-    #[test]
-    fn current_complete_pass_is_the_only_verified_presentation() {
-        let mut task = mk_work_task("completed", "evidence_available");
-        let metadata = task.metadata.as_mut().expect("fixture metadata");
-        metadata.insert("check_freshness".into(), serde_json::json!("current"));
-        metadata.insert("check_outcome".into(), serde_json::json!("passed"));
-        metadata.insert("check_coverage".into(), serde_json::json!("complete"));
-        metadata.insert("check_evidence_ref_count".into(), serde_json::json!(1));
-
-        let line = render_task_line(&task, &[], 80, TaskBoardColors::from_theme());
-        assert!(spans_text(&line).contains("Verified"));
-        assert_eq!(counts(&[task]).completed, 1);
-    }
-
-    #[test]
-    fn verification_requires_durable_evidence_not_only_a_pass_claim() {
-        let mut task = mk_work_task("completed", "evidence_available");
-        let metadata = task.metadata.as_mut().expect("fixture metadata");
-        metadata.insert("check_freshness".into(), serde_json::json!("current"));
-        metadata.insert("check_outcome".into(), serde_json::json!("passed"));
-        metadata.insert("check_coverage".into(), serde_json::json!("complete"));
-        metadata.insert("check_evidence_ref_count".into(), serde_json::json!(0));
-
-        assert_eq!(
-            work_task_presentation(&task),
-            Some(WorkTaskPresentation::Executed)
-        );
-        let task_counts = counts(std::slice::from_ref(&task));
-        assert_eq!(task_counts.needs_check, 0);
-        assert_eq!(task_counts.completed, 1);
-
-        task.metadata
-            .as_mut()
-            .expect("fixture metadata")
-            .remove("check_evidence_ref_count");
-        assert_eq!(
-            work_task_presentation(&task),
-            Some(WorkTaskPresentation::Executed)
-        );
     }
 
     #[test]
     fn arbitrary_metadata_cannot_spoof_canonical_work_state() {
         let mut task = mk_task("task-1", "ordinary checklist", "completed");
-        task.metadata = mk_work_task("completed", "unknown").metadata;
+        task.metadata = mk_work_task("completed").metadata;
 
         assert_eq!(work_task_presentation(&task), None);
         let line = render_task_line(&task, &[], 80, TaskBoardColors::from_theme());

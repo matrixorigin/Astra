@@ -433,7 +433,7 @@ pub(super) async fn load_branch_by_identity(
 ) -> Result<WorkBranchRecord, WorkRepositoryError> {
     let row = query(
         "SELECT work_id, branch_id, branch_revision, session_id, origin_branch_id, fork_cursor,
-                goal_revision_ref, criteria_set_revision_ref, basis_graph_revision,
+                goal_revision_ref, basis_graph_revision,
                 current_graph_revision,
                 DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS created_at,
                 DATE_FORMAT(archived_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS archived_at
@@ -478,10 +478,6 @@ pub(super) async fn load_branch_by_identity(
             .map_err(|source| WorkRepositoryError::corrupt("Work branch", source))?,
         goal_revision_ref: super::GoalRevision::new(integer("goal_revision_ref")?)
             .map_err(|source| WorkRepositoryError::corrupt("Work branch", source))?,
-        criteria_set_revision_ref: super::CriterionSetRevision::new(integer(
-            "criteria_set_revision_ref",
-        )?)
-        .map_err(|source| WorkRepositoryError::corrupt("Work branch", source))?,
         basis_graph_revision: GraphRevision::new(integer("basis_graph_revision")?)
             .map_err(|source| WorkRepositoryError::corrupt("Work branch", source))?,
         current_graph_revision: GraphRevision::new(integer("current_graph_revision")?)
@@ -681,9 +677,9 @@ pub(super) async fn apply_prepared_graph_change(
     query(
         "INSERT INTO work_graph_revisions
          (owner_id, work_id, revision, parent_revision, item_revision_manifest_json,
-          edge_manifest_json, manifest_hash, item_count, edge_count, patch_ref, patch_hash,
+          edge_manifest_json, manifest_hash, item_count, edge_count, patch_ref, patch_hash, result_branch_revision,
           actor_kind, actor_id, reason)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(change.owner_id.as_str())
     .bind(change.work_id.as_str())
@@ -696,6 +692,7 @@ pub(super) async fn apply_prepared_graph_change(
     .bind(edge_count)
     .bind(change.source_ref.as_str())
     .bind(patch_hash.unwrap_or(&encoded.replacement_hash))
+    .bind(next_branch_revision.get())
     .bind(actor_kind)
     .bind(actor_id)
     .bind(change.reason.as_ref().map(super::WorkChangeReason::as_str))
@@ -718,7 +715,7 @@ pub(super) async fn apply_prepared_graph_change(
             kind: super::WorkEventKind::GraphReplaced,
             work_revision: None,
             goal_revision: None,
-            criterion_set_revision: None,
+
             branch_revision: Some(next_branch_revision),
             graph_revision: Some(graph_revision),
             source_ref: change.source_ref.clone(),

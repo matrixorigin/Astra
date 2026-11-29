@@ -20,11 +20,6 @@ import { useVisiblePoll } from "@/lib/use-visible-poll";
 
 const NOW_REFRESH_INTERVAL_MS = 10_000;
 
-const GROUPS = [
-  { id: "review", title: "Needs your review", needsReview: true },
-  { id: "recent", title: "Recent work", needsReview: false },
-];
-
 export function WorkNowPage({
   page,
   isLatest,
@@ -137,45 +132,19 @@ export function WorkNowPage({
             </h2>
             <p className="mt-2 max-w-md text-sm leading-6 text-text-secondary">
               {isLatest
-                ? "Start with an outcome. Astra keeps the plan, progress, decisions, and evidence together across TUI and Web."
+                ? "Start with an outcome. Astra keeps the plan and progress together across TUI and Web."
                 : "You have reached the end of this bounded Work history."}
             </p>
           </Card>
         ) : (
-          <div className="mt-8 space-y-10">
-            {GROUPS.map((group) => {
-              const entries = currentPage.entries.filter(
-                (entry) => (entry.pending_decision_count > 0) === group.needsReview,
-              );
-              if (entries.length === 0) return null;
-              return (
-                <section key={group.id} aria-labelledby={`now-${group.id}`}>
-                  <div className="flex items-end justify-between gap-4">
-                    <div>
-                      <h2
-                        id={`now-${group.id}`}
-                        className="text-sm font-semibold text-text"
-                      >
-                        {group.title}
-                      </h2>
-                    </div>
-                    <span className="text-xs tabular-nums text-text-muted">
-                      {entries.length}
-                    </span>
-                  </div>
-                  <div className="mt-3 overflow-hidden rounded-card border border-border/80 bg-surface">
-                    {entries.map((entry, index) => (
-                      <WorkRow
-                        key={entry.work_id}
-                        entry={entry}
-                        separated={index > 0}
-                      />
-                    ))}
-                  </div>
-                </section>
-              );
-            })}
-          </div>
+          <section aria-labelledby="recent-work" className="mt-8">
+            <h2 id="recent-work" className="text-sm font-semibold text-text">Recent work</h2>
+            <div className="mt-3 overflow-hidden rounded-card border border-border/80 bg-surface">
+              {currentPage.entries.map((entry, index) => (
+                <WorkRow key={entry.work_id} entry={entry} separated={index > 0} />
+              ))}
+            </div>
+          </section>
         )}
 
         <footer className="mt-8 flex items-center justify-between gap-3 border-t border-border/70 pt-5">
@@ -224,20 +193,12 @@ function WorkRow({
         separated && "border-t border-border/60",
       )}
     >
-      <span
-        className={cn(
-          "size-2 shrink-0 rounded-full",
-          entry.pending_decision_count > 0 ? "bg-warning" : "bg-border-strong",
-        )}
-      />
+      <span className="size-2 shrink-0 rounded-full bg-border-strong" />
       <div className="min-w-0 flex-1">
         <p className="truncate text-sm font-medium text-text">{entry.goal}</p>
         <p className="mt-1 text-xs tabular-nums text-text-muted">
           {activityLabel(entry.delivery_branch_activity)} · {entry.graph_item_count}{" "}
           {entry.graph_item_count === 1 ? "item" : "items"}
-          {entry.pending_decision_count > 0
-            ? ` · ${entry.pending_decision_count} to review`
-            : null}
         </p>
         <p className="mt-1 text-xs font-medium text-accent opacity-0 transition group-hover:opacity-100 group-focus-visible:opacity-100">
           Open Work

@@ -61,9 +61,6 @@ BOOT_METADATA_TABLES = frozenset(
     }
 )
 
-CONDITIONAL_SCHEMA_STARTUP_OWNERS = frozenset(
-    {"ensure_llm_provider_admission_schema_if_configured"}
-)
 # MatrixOne follows MySQL's 64-byte identifier ABI.  Keep benchmark database
 # identities within that limit so a fresh-run proof cannot trigger a partial
 # CREATE DATABASE side effect followed by an opaque server error.
@@ -238,15 +235,9 @@ def _canonical_schema_manifest(repo: Path) -> dict:
     source_rows = inventory.get("schema_sources")
     if not isinstance(source_rows, list) or not source_rows:
         raise ContractError("canonical schema source manifest is empty")
-    conditional_tables = sorted(
-        row["table"]
-        for row in tables
-        if row.get("startup_owner") in CONDITIONAL_SCHEMA_STARTUP_OWNERS
-    )
     manifest = {
-        "schema": "astra.harness.canonical_schema_inventory.v2",
+        "schema": "astra.harness.canonical_schema_inventory.v3",
         "tables": sorted(names),
-        "conditional_tables": conditional_tables,
         "sources": sorted(
             {
                 str(row.get("path"))
@@ -270,10 +261,9 @@ def _validate_closed_schema_counts(
     actual: set[str],
     counts: dict[str, int],
     *,
-    optional_absent: set[str] | frozenset[str] = frozenset(),
     repo: Path | None = None,
 ) -> None:
-    _validate_closed_schema_presence(canonical, actual, optional_absent)
+    _validate_closed_schema_presence(canonical, actual)
     if set(counts) != actual:
         raise ContractError("database count inventory does not match the live schema")
     invalid = {
@@ -318,24 +308,9 @@ def _validate_closed_schema_counts(
             )
 
 
-def _validate_closed_schema_presence(
-    canonical: set[str],
-    actual: set[str],
-    optional_absent: set[str] | frozenset[str],
-) -> None:
-    invalid_optional = sorted(set(optional_absent) - canonical)
-    if invalid_optional:
-        raise ContractError(
-            f"conditional schema inventory is not canonical: {invalid_optional}"
-        )
-    optional_present = actual & set(optional_absent)
-    if optional_present and optional_present != set(optional_absent):
-        missing_optional = sorted(set(optional_absent) - optional_present)
-        raise ContractError(
-            f"conditional database schema is incomplete; missing tables: {missing_optional}"
-        )
+def _validate_closed_schema_presence(canonical: set[str], actual: set[str]) -> None:
     unknown = sorted(actual - canonical)
-    missing = sorted(canonical - actual - set(optional_absent))
+    missing = sorted(canonical - actual)
     if unknown:
         raise ContractError(f"database contains unknown canonical tables: {unknown}")
     if missing:
@@ -499,7 +474,6 @@ def _validate_boot_metadata(database: str, repo: Path, counts: dict[str, int]) -
             raise ContractError("seeded auth_users row must have both fixed bootstrap roles")
     manifest = _canonical_schema_manifest(repo)
     canonical = set(manifest["tables"])
-    conditional_tables = set(manifest["conditional_tables"])
     seen: set[str] = set()
     for row in table_contracts:
         if not isinstance(row, dict) or set(row) != {"name", "owner", "ddl_sha256"}:
@@ -516,17 +490,13 @@ def _validate_boot_metadata(database: str, repo: Path, counts: dict[str, int]) -
         ):
             raise ContractError(f"schema table contract is not canonical: {table!r}")
         seen.add(table)
-    required_contracts = (
-        canonical
-        - conditional_tables
-        - {
-            "agent_mailbox_directory",
-            "agent_message_broadcast_delivery",
-            "agent_message_queue",
-            "resource_limits",
-            "resource_usage",
-        }
-    )
+    required_contracts = canonical - {
+        "agent_mailbox_directory",
+        "agent_message_broadcast_delivery",
+        "agent_message_queue",
+        "resource_limits",
+        "resource_usage",
+    }
     if seen != required_contracts:
         raise ContractError(
             "schema table contracts differ from the exact startup-owned inventory"
@@ -547,13 +517,12 @@ def _runtime_state(database: str, repo: Path | None = None) -> dict[str, object]
     repo = Path(__file__).resolve().parents[2] if repo is None else repo
     manifest = _canonical_schema_manifest(repo)
     canonical = set(manifest["tables"])
-    conditional_tables = set(manifest["conditional_tables"])
     present_rows = _mysql_rows(
         "SELECT table_name FROM information_schema.tables "
         f"WHERE table_schema='{database}' AND table_type='BASE TABLE' ORDER BY table_name"
     )
     actual = {row[0] for row in present_rows if len(row) == 1}
-    _validate_closed_schema_presence(canonical, actual, conditional_tables)
+    _validate_closed_schema_presence(canonical, actual)
     union = " UNION ALL ".join(
         f"SELECT '{table}', COUNT(*) FROM `{table}`" for table in sorted(actual)
     )
@@ -564,9 +533,7 @@ def _runtime_state(database: str, repo: Path | None = None) -> dict[str, object]
         raise ContractError(
             "database count inventory returned a non-integer"
         ) from error
-    _validate_closed_schema_counts(
-        canonical, actual, counts, optional_absent=conditional_tables, repo=repo
-    )
+    _validate_closed_schema_counts(canonical, actual, counts, repo=repo)
     boot_metadata = _validate_boot_metadata(database, repo, counts)
     return {
         "counts": counts,

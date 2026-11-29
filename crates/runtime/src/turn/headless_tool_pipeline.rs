@@ -4051,7 +4051,6 @@ mod tests {
                 "branch_id": "branch-1",
                 "kind": "snapshot",
                 "graph_revision": 1,
-                "criteria_member_count": 0,
                 "tasks": []
             },
             "padding": "x".repeat(

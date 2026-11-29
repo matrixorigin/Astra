@@ -76,16 +76,6 @@ pub(super) fn runtime_tool_engine() -> ToolEngine<RuntimeToolExecutor> {
     register_handler_or_log!(engine, "settle_work_item", SettleWorkItemToolHandler);
     register_handler_or_log!(engine, "inspect_work_plan", InspectWorkPlanToolHandler);
     register_handler_or_log!(engine, "propose_work_plan", ProposeWorkPlanToolHandler);
-    register_handler_or_log!(
-        engine,
-        "inspect_work_criteria",
-        InspectWorkCriteriaToolHandler
-    );
-    register_handler_or_log!(
-        engine,
-        "propose_work_criteria",
-        ProposeWorkCriteriaToolHandler
-    );
     register_handler_or_log!(engine, "agent_fanout", AgentFanoutToolHandler);
     register_handler_or_log!(engine, "ask_user", AskUserToolHandler);
     register_handler_or_log!(engine, "enter_plan_mode", EnterPlanModeToolHandler);
@@ -458,52 +448,6 @@ impl ToolHandler<RuntimeToolExecutor> for ProposeWorkPlanToolHandler {
         cancel_token: Option<&CancellationToken>,
     ) -> astra_tools::ToolResult {
         crate::server::tool_work_plan::propose(context, args, invocation, cancel_token).await
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct InspectWorkCriteriaToolHandler;
-
-#[async_trait]
-impl ToolHandler<RuntimeToolExecutor> for InspectWorkCriteriaToolHandler {
-    async fn execute(
-        &self,
-        context: &RuntimeToolExecutor,
-        args: &Value,
-        cancel_token: Option<&CancellationToken>,
-    ) -> astra_tools::ToolResult {
-        crate::server::tool_work_criteria::inspect(context, args, cancel_token).await
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct ProposeWorkCriteriaToolHandler;
-
-#[async_trait]
-impl ToolHandler<RuntimeToolExecutor> for ProposeWorkCriteriaToolHandler {
-    async fn execute(
-        &self,
-        context: &RuntimeToolExecutor,
-        args: &Value,
-        cancel_token: Option<&CancellationToken>,
-    ) -> astra_tools::ToolResult {
-        self.execute_invocation(
-            context,
-            args,
-            ToolInvocationMetadata::default(),
-            cancel_token,
-        )
-        .await
-    }
-
-    async fn execute_invocation(
-        &self,
-        context: &RuntimeToolExecutor,
-        args: &Value,
-        invocation: ToolInvocationMetadata<'_>,
-        cancel_token: Option<&CancellationToken>,
-    ) -> astra_tools::ToolResult {
-        crate::server::tool_work_criteria::propose(context, args, invocation, cancel_token).await
     }
 }
 

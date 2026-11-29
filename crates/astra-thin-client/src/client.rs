@@ -3331,13 +3331,7 @@ mod tests {
             .and(header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR))
             .and(body_json(serde_json::json!({
                 "request_id": "start-1",
-                "goal": "Ship the Work client boundary.",
-                "criteria": [{
-                    "kind": "test_check",
-                    "criterion_id": "tests",
-                    "statement": "The boundary tests pass.",
-                    "command": "cargo test -p astra-thin-client"
-                }]
+                "goal": "Ship the Work client boundary. The boundary tests pass."
             })))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
                 "overview": {"work_id": "work-1"}
@@ -3351,12 +3345,7 @@ mod tests {
                 "work-token",
                 &WorkCreateRequestV1 {
                     request_id: "start-1".into(),
-                    goal: "Ship the Work client boundary.".into(),
-                    criteria: vec![astra_server_types::WorkCreateCriterionV1::TestCheck {
-                        criterion_id: "tests".into(),
-                        statement: "The boundary tests pass.".into(),
-                        command: "cargo test -p astra-thin-client".into(),
-                    }],
+                    goal: "Ship the Work client boundary. The boundary tests pass.".into(),
                 },
             )
             .await
@@ -3385,7 +3374,6 @@ mod tests {
                     "delivery_branch_revision": 3,
                     "graph_revision": 4,
                     "graph_item_count": 2,
-                    "pending_decision_count": 0,
                     "event_head": 5,
                     "delivery_branch_activity": "working",
                     "created_at": "2026-08-02T00:00:00Z",
@@ -3399,7 +3387,6 @@ mod tests {
                     "delivery_branch_revision": 1,
                     "graph_revision": 1,
                     "graph_item_count": 1,
-                    "pending_decision_count": 1,
                     "event_head": 1,
                     "delivery_branch_activity": "idle",
                     "created_at": "2026-08-01T00:00:00Z",
@@ -3417,7 +3404,7 @@ mod tests {
         let page = client.list_works("work-token", None, 2).await.unwrap();
         assert_eq!(page.entries.len(), 2);
         assert_eq!(page.entries[0].work_id, "work-2");
-        assert_eq!(page.entries[1].pending_decision_count, 1);
+        assert_eq!(page.entries[1].event_head, 1);
         assert_eq!(page.next_cursor.as_ref().unwrap().work_id, "work-1");
     }
 
@@ -3529,8 +3516,7 @@ mod tests {
             "expected_result": "Verify task-b",
             "declaration_state": "active",
             "execution": {"status": "not_started", "terminal": false, "run": null},
-            "delivery": {"status": "unreported", "summary": null, "blocker_kind": null, "unavailable_capabilities": []},
-            "verification": {"status": "unknown", "latest_check": null}
+            "delivery": {"status": "unreported", "summary": null, "blocker_kind": null, "unavailable_capabilities": []}
         }]);
         continuation["dependencies"]["offset"] = serde_json::json!(1);
         continuation["dependencies"]["entries"] = serde_json::json!([]);
@@ -3691,8 +3677,7 @@ mod tests {
             .and(header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR))
             .and(body_json(serde_json::json!({
                 "request_id": "promote-1",
-                "goal": "Track this conversation as Work.",
-                "criteria": []
+                "goal": "Track this conversation as Work."
             })))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
                 "overview": {"work_id": "work-1"}
@@ -3715,7 +3700,6 @@ mod tests {
                 &WorkCreateRequestV1 {
                     request_id: "promote-1".into(),
                     goal: "Track this conversation as Work.".into(),
-                    criteria: Vec::new(),
                 },
             )
             .await
@@ -3737,7 +3721,6 @@ mod tests {
                 &WorkCreateRequestV1 {
                     request_id: "promote-unsafe".into(),
                     goal: "Never send this request.".into(),
-                    criteria: Vec::new(),
                 },
             )
             .await

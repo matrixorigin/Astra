@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use crate::cancellation_safe_db::CancellationSafePoolConnection;
+use crate::cancellation_safe_db::{CancellationSafePoolConnection, TransactionConnection};
 use astra_core::{SharedPool, matrixone_statement_with_null_shape};
 use astra_turn_types::{
     ActorContextV1, AuthorityEpochsV1, CANONICAL_TURN_DELTA_SCHEMA_VERSION, CanonicalDeltaModeV1,
@@ -6360,8 +6360,8 @@ async fn record_database_authority_events(
     Ok(())
 }
 
-async fn load_database_receipt<T: DeserializeOwned>(
-    tx: &mut Transaction<'_, MySql>,
+pub(crate) async fn load_database_receipt<T: DeserializeOwned>(
+    tx: &mut impl TransactionConnection,
     key: &SessionKeyV1,
     operation: &'static str,
     idempotency_key: &str,
@@ -7412,7 +7412,7 @@ fn hash_optional_cursor(digest: &mut Sha256, cursor: Option<&SessionCursorV1>) {
     );
 }
 
-fn hash_receipt(operation: &str, idempotency_key: &str) -> String {
+pub(crate) fn hash_receipt(operation: &str, idempotency_key: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(RECEIPT_HASH_DOMAIN);
     hash_field(&mut digest, operation);

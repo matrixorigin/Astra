@@ -5,8 +5,8 @@ use super::delivery_selection::{
 use super::events::NewWorkEvent;
 use super::repository::{DatabaseWorkRepository, WorkRepositoryError};
 use super::{
-    CriterionSetRevision, GoalRevision, GraphRevision, WorkBranchId, WorkBranchRevision,
-    WorkContentHash, WorkEventKind, WorkRevision,
+    GoalRevision, GraphRevision, WorkBranchId, WorkBranchRevision, WorkContentHash, WorkEventKind,
+    WorkRevision,
 };
 use sqlx::{MySql, Row, Transaction, query};
 
@@ -87,7 +87,6 @@ async fn replay(
             })?,
         )
         .map_err(|source| WorkRepositoryError::corrupt("delivery selection event", source))?,
-        evidence_manifest_hash: selection.expected_evidence_manifest_hash.clone(),
         outcome,
     }))
 }
@@ -121,23 +120,17 @@ pub(super) async fn select_delivery_branch(
         return Ok(receipt);
     }
     let row = query(
-        "SELECT w.work_revision, w.current_goal_revision, w.current_criteria_set_revision,
+        "SELECT w.work_revision, w.current_goal_revision,
                 w.delivery_branch_id, CASE WHEN w.archived_at IS NULL THEN 0 ELSE 1 END AS archived,
-                es.last_event_seq, b.branch_revision, b.goal_revision_ref,
-                b.criteria_set_revision_ref, b.current_graph_revision,
+                b.branch_revision, b.goal_revision_ref,
+                b.current_graph_revision,
                 CASE WHEN b.archived_at IS NULL THEN 0 ELSE 1 END AS branch_archived,
                 CASE WHEN b.deletion_operation_id IS NULL THEN 0 ELSE 1 END AS branch_deleting,
-                cs.member_count, cs.member_manifest_json,
                 gr.revision AS materialized_graph_revision,
                 b.subject_graph_revision, b.subject_ref, b.subject_revision
          FROM works w
          JOIN work_branches b
            ON b.owner_id = w.owner_id AND b.work_id = w.work_id AND b.branch_id = ?
-         LEFT JOIN work_event_sequences es
-           ON es.owner_id = w.owner_id AND es.work_id = w.work_id
-         LEFT JOIN work_criterion_sets cs
-           ON cs.owner_id = b.owner_id AND cs.work_id = b.work_id
-          AND cs.revision = b.criteria_set_revision_ref
          LEFT JOIN work_graph_revisions gr
            ON gr.owner_id = b.owner_id AND gr.work_id = b.work_id
           AND gr.revision = b.current_graph_revision
@@ -176,13 +169,9 @@ pub(super) async fn select_delivery_branch(
         .map_err(|source| WorkRepositoryError::corrupt("delivery selection basis", source))?;
     let work_goal = GoalRevision::new(integer("current_goal_revision")?)
         .map_err(|source| WorkRepositoryError::corrupt("delivery selection basis", source))?;
-    let work_criteria = CriterionSetRevision::new(integer("current_criteria_set_revision")?)
-        .map_err(|source| WorkRepositoryError::corrupt("delivery selection basis", source))?;
     let branch_revision = WorkBranchRevision::new(integer("branch_revision")?)
         .map_err(|source| WorkRepositoryError::corrupt("delivery selection basis", source))?;
     let branch_goal = GoalRevision::new(integer("goal_revision_ref")?)
-        .map_err(|source| WorkRepositoryError::corrupt("delivery selection basis", source))?;
-    let branch_criteria = CriterionSetRevision::new(integer("criteria_set_revision_ref")?)
         .map_err(|source| WorkRepositoryError::corrupt("delivery selection basis", source))?;
     let graph_revision = GraphRevision::new(integer("current_graph_revision")?)
         .map_err(|source| WorkRepositoryError::corrupt("delivery selection basis", source))?;
@@ -206,10 +195,6 @@ pub(super) async fn select_delivery_branch(
             WorkDeliverySelectionBasisResource::GoalRevision,
         ),
         (
-            branch_criteria == selection.expected_criteria_set_revision,
-            WorkDeliverySelectionBasisResource::CriterionSetRevision,
-        ),
-        (
             graph_revision == selection.expected_graph_revision,
             WorkDeliverySelectionBasisResource::GraphRevision,
         ),
@@ -218,7 +203,7 @@ pub(super) async fn select_delivery_branch(
             return Err(conflict(resource));
         }
     }
-    if branch_goal != work_goal || branch_criteria != work_criteria {
+    if branch_goal != work_goal {
         return Err(conflict(WorkDeliverySelectionBasisResource::WorkDefinition));
     }
     let current_subject = match (
@@ -253,39 +238,6 @@ pub(super) async fn select_delivery_branch(
     if current_subject != selection.expected_subject {
         return Err(conflict(WorkDeliverySelectionBasisResource::Subject));
     }
-    let member_count = integer("member_count")?;
-    let criteria = super::repository::decode_criterion_set_manifest(
-        &text("member_manifest_json")?,
-        member_count,
-    )?;
-    let event_head = super::WorkEventSeq::new(integer("last_event_seq")?)
-        .map_err(|source| WorkRepositoryError::corrupt("delivery selection basis", source))?;
-    let evidence_basis = current_subject.as_ref().and_then(|subject| {
-        (subject.graph_revision == graph_revision).then_some(
-            super::observation_repository::DeliveryEvidenceBasis {
-                owner_id: &selection.owner_id,
-                work_id: &selection.work_id,
-                branch_id: &selection.branch_id,
-                work_revision,
-                goal_revision: branch_goal,
-                branch_revision,
-                graph_revision,
-                criterion_set_revision: branch_criteria,
-                event_head,
-                subject_ref: &subject.subject_ref,
-                subject_revision: &subject.subject_revision,
-            },
-        )
-    });
-    let evidence = super::observation_repository::load_delivery_evidence_projection(
-        &mut transaction,
-        evidence_basis.as_ref(),
-        &criteria,
-    )
-    .await?;
-    if evidence.manifest_hash != selection.expected_evidence_manifest_hash {
-        return Err(conflict(WorkDeliverySelectionBasisResource::Evidence));
-    }
     let current_delivery = WorkBranchId::parse(text("delivery_branch_id")?)
         .map_err(|source| WorkRepositoryError::corrupt("delivery selection basis", source))?;
     let (result_work_revision, outcome) = if current_delivery == selection.branch_id {
@@ -297,7 +249,7 @@ pub(super) async fn select_delivery_branch(
         let updated = query(
             "UPDATE works SET work_revision = ?, delivery_branch_id = ?, updated_at = NOW(6)
              WHERE owner_id = ? AND work_id = ? AND work_revision = ? AND delivery_branch_id = ?
-               AND current_goal_revision = ? AND current_criteria_set_revision = ?
+               AND current_goal_revision = ?
                AND archived_at IS NULL",
         )
         .bind(next.get())
@@ -307,7 +259,6 @@ pub(super) async fn select_delivery_branch(
         .bind(work_revision.get())
         .bind(current_delivery.as_str())
         .bind(work_goal.get())
-        .bind(work_criteria.get())
         .execute(&mut *transaction)
         .await
         .map_err(|source| WorkRepositoryError::persistence("select delivery branch CAS", source))?;
@@ -325,7 +276,6 @@ pub(super) async fn select_delivery_branch(
             kind: WorkEventKind::DeliveryBranchSelected,
             work_revision: Some(result_work_revision),
             goal_revision: Some(branch_goal),
-            criterion_set_revision: Some(branch_criteria),
             branch_revision: Some(branch_revision),
             graph_revision: Some(graph_revision),
             source_ref: selection.request_id.clone(),
@@ -345,7 +295,6 @@ pub(super) async fn select_delivery_branch(
         work_revision: result_work_revision,
         branch_revision,
         graph_revision,
-        evidence_manifest_hash: selection.expected_evidence_manifest_hash,
         outcome,
     })
 }

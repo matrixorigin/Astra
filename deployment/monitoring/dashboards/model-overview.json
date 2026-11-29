@@ -24,17 +24,6 @@
           "legendFormat": "{{outcome}}"
         }
       ]
-    },
-    {
-      "title": "Provider-Reported Tokens (Admission Calibration)",
-      "type": "graph",
-      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 8 },
-      "targets": [
-        {
-          "expr": "sum(rate(astra_llm_provider_admission_calibration_actual_tokens_total{outcome!=\"missing_usage\"}[5m]))",
-          "legendFormat": "observed tokens/s"
-        }
-      ]
     }
   ],
   "refresh": "10s",

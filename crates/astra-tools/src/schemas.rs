@@ -1498,7 +1498,7 @@ fn propose_work_plan_schema() -> Value {
         "type": "function",
         "function": {
             "name": "propose_work_plan",
-            "description": "Persist a non-authoritative, revision-pinned Task Graph patch against an exact inspected Work context. Keep the canonical graph current when evidence or user guidance changes scope, sequencing, or what should stop. Item identity is semantic: revise the same durable unit of work under its existing item_id, including a completed task whose deliverable needs updating. An accepted active task revision requires a new execution attempt; earlier revisions, attempts and delivery evidence remain in history. Do not add a duplicate task just to preserve that history. Additions are genuinely new units; for a replacement, retire the old item with a cancelled or superseded revision and add a fresh item_id. Preserve unaffected items and dependencies. A patch may add or remove dependencies. Small purely additive patches may proceed without interruption; revisions and removals use the normal typed approval path. Preserve prior text when only changing declaration_state, explain the change, trust the returned status, and never claim a pending proposal changed the accepted plan.",
+            "description": "Apply a revision-pinned Task Graph patch against an exact inspected Work context. Keep the canonical graph current when evidence or user guidance changes scope, sequencing, or what should stop. Item identity is semantic: revise the same durable unit of work under its existing item_id, including a completed task whose deliverable needs updating. An applied active task revision requires a new execution attempt; earlier revisions, attempts and delivery evidence remain in history. Do not add a duplicate task just to preserve that history. Additions are genuinely new units; for a replacement, retire the old item with a cancelled or superseded revision and add a fresh item_id. Preserve unaffected items and dependencies. A patch may add or remove dependencies. Small purely additive patches may proceed without interruption; revisions and removals use the normal typed approval path. Preserve prior text when only changing declaration_state, explain the change, and use the returned graph revision to confirm the patch was applied.",
             "parameters": {
                 "type": "object",
                 "additionalProperties": false,
@@ -1575,119 +1575,6 @@ fn propose_work_plan_schema() -> Value {
                     }
                 },
                 "required": ["context_id", "reason", "additions", "revisions", "dependencies", "dependency_removals"]
-            }
-        }
-    })
-}
-
-fn inspect_work_criteria_schema() -> Value {
-    json!({
-        "type": "function",
-        "function": {
-            "name": "inspect_work_criteria",
-            "description": "Read one bounded page of the accepted Done-when criteria for the canonical Work branch bound to this session. The returned context_id pins Work, Goal, criterion-set, branch, and graph revisions. Follow next_offset with that exact context_id; inspect every page before proposing a complete replacement set.",
-            "parameters": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "context_id": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 96,
-                        "description": "Omit on the first page; use the exact returned context_id on continuation pages."
-                    },
-                    "offset": {"type": "integer", "minimum": 0, "maximum": 128}
-                },
-                "required": []
-            }
-        }
-    })
-}
-
-fn proposed_criterion_definition_schema() -> Value {
-    json!({
-        "anyOf": [
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "kind": {"type": "string", "enum": ["command_check"]},
-                    "statement": {"type": "string", "minLength": 1, "maxLength": 16384},
-                    "command": {"type": "string", "minLength": 1, "maxLength": 65536}
-                },
-                "required": ["kind", "statement", "command"]
-            },
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "kind": {"type": "string", "enum": ["test_check"]},
-                    "statement": {"type": "string", "minLength": 1, "maxLength": 16384},
-                    "command": {"type": "string", "minLength": 1, "maxLength": 65536}
-                },
-                "required": ["kind", "statement", "command"]
-            },
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "kind": {"type": "string", "enum": ["human_review"]},
-                    "statement": {"type": "string", "minLength": 1, "maxLength": 16384}
-                },
-                "required": ["kind", "statement"]
-            }
-        ]
-    })
-}
-
-fn propose_work_criteria_schema() -> Value {
-    let definition = proposed_criterion_definition_schema();
-    json!({
-        "type": "function",
-        "function": {
-            "name": "propose_work_criteria",
-            "description": "Persist a non-authoritative complete Done-when criterion-set proposal against one exact inspected Work context. Include every accepted existing member that should remain plus explicit new definitions. This tool never accepts its own proposal: trust the returned pending status and continue useful work without repeatedly asking; the user reviews it through the Work surface.",
-            "parameters": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "context_id": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 96,
-                        "description": "Exact context_id returned by inspect_work_criteria."
-                    },
-                    "members": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 128,
-                        "items": {
-                            "anyOf": [
-                                {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "properties": {
-                                        "member_kind": {"type": "string", "enum": ["existing"]},
-                                        "criterion_id": {"type": "string", "minLength": 1, "maxLength": 64},
-                                        "revision": {"type": "integer", "minimum": 1}
-                                    },
-                                    "required": ["member_kind", "criterion_id", "revision"]
-                                },
-                                {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "properties": {
-                                        "member_kind": {"type": "string", "enum": ["new"]},
-                                        "criterion_id": {"type": "string", "minLength": 1, "maxLength": 64},
-                                        "definition": definition
-                                    },
-                                    "required": ["member_kind", "criterion_id", "definition"]
-                                }
-                            ]
-                        }
-                    }
-                },
-                "required": ["context_id", "members"]
             }
         }
     })
@@ -2299,8 +2186,6 @@ fn all_tool_schemas_core() -> Vec<Value> {
         settle_work_item_schema(),
         inspect_work_plan_schema(),
         propose_work_plan_schema(),
-        inspect_work_criteria_schema(),
-        propose_work_criteria_schema(),
         json!({
             "type": "function",
             "function": {
@@ -5286,54 +5171,6 @@ mod tests {
             validate_tool_arguments("propose_work_plan", &empty).is_ok(),
             "cross-array non-empty admission is enforced by the typed runtime boundary"
         );
-
-        let inspect_criteria =
-            find_schema(&schemas, "inspect_work_criteria").expect("criteria inspect schema");
-        assert!(required_fields(inspect_criteria).is_empty());
-        assert!(validate_tool_arguments("inspect_work_criteria", &json!({})).is_ok());
-        assert!(
-            validate_tool_arguments(
-                "inspect_work_criteria",
-                &json!({"context_id": format!("work-plan-context:{}", "b".repeat(64)), "offset": 4})
-            )
-            .is_ok()
-        );
-        assert!(validate_tool_arguments("inspect_work_criteria", &json!({"offset": 129})).is_err());
-
-        let propose_criteria =
-            find_schema(&schemas, "propose_work_criteria").expect("criteria proposal schema");
-        assert_eq!(
-            required_fields(propose_criteria),
-            vec!["context_id", "members"]
-        );
-        assert_eq!(
-            propose_criteria["function"]["parameters"]["properties"]["members"]["maxItems"],
-            128
-        );
-        let criteria = json!({
-            "context_id": format!("work-plan-context:{}", "b".repeat(64)),
-            "members": [
-                {"member_kind": "existing", "criterion_id": "existing-check", "revision": 1},
-                {
-                    "member_kind": "new",
-                    "criterion_id": "tests-pass",
-                    "definition": {
-                        "kind": "test_check",
-                        "statement": "Relevant tests pass.",
-                        "command": "cargo test -p astra-runtime"
-                    }
-                }
-            ]
-        });
-        validate_tool_arguments("propose_work_criteria", &criteria)
-            .unwrap_or_else(|error| panic!("valid criteria proposal rejected: {error}"));
-        let mut wrong_variant = criteria.clone();
-        wrong_variant["members"][0]["definition"] =
-            json!({"kind": "human_review", "statement": "Review it."});
-        assert!(validate_tool_arguments("propose_work_criteria", &wrong_variant).is_err());
-        let mut unknown = criteria;
-        unknown["members"][1]["guess"] = json!(true);
-        assert!(validate_tool_arguments("propose_work_criteria", &unknown).is_err());
     }
 
     #[test]

@@ -985,12 +985,22 @@ async fn compatible_byok_admission_rechecks_trust_and_owner() {
     let strict = std::env::var("ASTRA_BYOK_ENDPOINT_POLICY").as_deref() == Ok("trusted-domains");
     let pool = shared_pool.get().clone();
     let encryptor = FernetTokenEncryptor::new("compatible-db-it-key").unwrap();
+    use astra_services::{
+        DatabaseLlmTrustedDomainService, LlmTrustedDomainService, LlmTrustedDomainUpsertRequestData,
+    };
+    let domains =
+        DatabaseLlmTrustedDomainService::new(settings.clone()).with_pool(shared_pool.clone());
+    let set_domain = |host: &str, enabled| LlmTrustedDomainUpsertRequestData {
+        domain_host: host.to_owned(),
+        domain_port: Some(443),
+        is_enabled: enabled,
+        description: None,
+    };
     let service =
         DatabaseModelService::new(settings, Arc::new(encryptor.clone())).with_pool(shared_pool);
     let owner = format!("compatible_{}", Uuid::new_v4().simple());
     let model_id = Uuid::new_v4().to_string();
     let host = format!("{}.example.com", Uuid::new_v4().simple());
-    let domain_id = Uuid::new_v4().to_string();
     sqlx::query(
         "INSERT INTO user_llm_models (model_id, user_id, model_alias, model_name, provider, \
         api_key_encrypted, base_url, context_window, is_default, is_active) \
@@ -1011,8 +1021,11 @@ async fn compatible_byok_admission_rechecks_trust_and_owner() {
         strict,
         "default public policy must not require registry setup"
     );
-    sqlx::query("INSERT INTO runtime_llm_trusted_domains (domain_id, domain_host, domain_port, is_enabled) VALUES (?, ?, 443, 1)")
-        .bind(&domain_id).bind(&host).execute(&pool).await.unwrap();
+    let domain_id = domains
+        .upsert_trusted_domain(None, set_domain(&host, true))
+        .await
+        .unwrap()
+        .domain_id;
     let admitted = service
         .admit_model_offering(owner.clone(), model_id.clone())
         .await
@@ -1021,7 +1034,6 @@ async fn compatible_byok_admission_rechecks_trust_and_owner() {
     assert_eq!(admitted.provider, "openai-compatible");
     let second_model_id = Uuid::new_v4().to_string();
     let second_host = format!("{}.example.com", Uuid::new_v4().simple());
-    let second_domain_id = Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO user_llm_models (model_id, user_id, model_alias, model_name, provider, api_key_encrypted, base_url, context_window, is_default, is_active) VALUES (?, ?, 'gateway-two', 'upstream-model', 'openai-compatible', ?, ?, 128000, 0, 1)")
         .bind(&second_model_id)
         .bind(&owner)
@@ -1030,12 +1042,11 @@ async fn compatible_byok_admission_rechecks_trust_and_owner() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO runtime_llm_trusted_domains (domain_id, domain_host, domain_port, is_enabled) VALUES (?, ?, 443, 1)")
-        .bind(&second_domain_id)
-        .bind(&second_host)
-        .execute(&pool)
+    let second_domain_id = domains
+        .upsert_trusted_domain(None, set_domain(&second_host, true))
         .await
-        .unwrap();
+        .unwrap()
+        .domain_id;
     let batch = service
         .admit_model_offerings(
             owner.clone(),
@@ -1044,9 +1055,8 @@ async fn compatible_byok_admission_rechecks_trust_and_owner() {
         .await
         .expect("distinct trusted endpoints pass one batch");
     assert_eq!(batch.len(), 2);
-    sqlx::query("UPDATE runtime_llm_trusted_domains SET is_enabled = 0 WHERE domain_id = ?")
-        .bind(&second_domain_id)
-        .execute(&pool)
+    domains
+        .upsert_trusted_domain(None, set_domain(&second_host, false))
         .await
         .unwrap();
     assert_eq!(
@@ -1086,9 +1096,8 @@ async fn compatible_byok_admission_rechecks_trust_and_owner() {
             .await
             .is_err()
     );
-    sqlx::query("UPDATE runtime_llm_trusted_domains SET is_enabled = 0 WHERE domain_id = ?")
-        .bind(&domain_id)
-        .execute(&pool)
+    domains
+        .upsert_trusted_domain(None, set_domain(&host, false))
         .await
         .unwrap();
     let revoked = service
@@ -1134,14 +1143,9 @@ async fn compatible_byok_admission_rechecks_trust_and_owner() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM runtime_llm_trusted_domains WHERE domain_id = ?")
-        .bind(&domain_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM runtime_llm_trusted_domains WHERE domain_id = ?")
-        .bind(&second_domain_id)
-        .execute(&pool)
+    domains.delete_trusted_domain(&domain_id).await.unwrap();
+    domains
+        .delete_trusted_domain(&second_domain_id)
         .await
         .unwrap();
 }

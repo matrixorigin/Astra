@@ -497,7 +497,7 @@ fn builtin_tool_specs() -> Vec<ToolSpec> {
         // and explicitly delegated execution without trusting model arguments.
         work_attempt_control_plane("settle_work_item", ToolLoadPolicy::AlwaysLoad),
         // Work declaration, dispatch, and settlement are the hot lifecycle
-        // path. Graph and criterion maintenance are typed but comparatively
+        // path. Task graph edits are typed but comparatively
         // rare workflows, so their schemas are discovered when needed. The
         // execution-role contract below still prevents delegated attempts from
         // acquiring graph-authoring authority after activation.
@@ -507,14 +507,6 @@ fn builtin_tool_specs() -> Vec<ToolSpec> {
         ),
         work_coordinator_or_primary_attempt_control_plane(
             "propose_work_plan",
-            ToolLoadPolicy::Deferred,
-        ),
-        work_coordinator_or_primary_attempt_control_plane(
-            "inspect_work_criteria",
-            ToolLoadPolicy::Deferred,
-        ),
-        work_coordinator_or_primary_attempt_control_plane(
-            "propose_work_criteria",
             ToolLoadPolicy::Deferred,
         ),
         background_control("task_output", ToolLoadPolicy::Deferred),
@@ -1798,12 +1790,7 @@ mod tests {
             "run_next_work_item",
             WorkExecutionContext::PrimaryAttempt
         ));
-        for tool in [
-            "inspect_work_plan",
-            "propose_work_plan",
-            "inspect_work_criteria",
-            "propose_work_criteria",
-        ] {
+        for tool in ["inspect_work_plan", "propose_work_plan"] {
             assert!(
                 registry.permits_work_execution_context(tool, WorkExecutionContext::Coordinator)
             );

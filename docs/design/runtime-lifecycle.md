@@ -1139,10 +1139,9 @@ Manifest owner and request-identity validation remain unchanged.
 The Server semantic task owns both Work classification and optional observations
 of the latest canonical human message. Full admission observes both in one
 request; an already-bound or ordinary continuation uses three observational
-questions without manufacturing a Work decision. Observation-only requests obey
-the existing optional auxiliary capacity policy: disabled, boundary-only, and
-capacity-aware mode with provider admission enabled suppress them. Necessary
-Work admission retains its own boundary policy. Judgment effects settle before
+questions without manufacturing a Work decision. The `always` auxiliary
+policy enables observation-only requests. Work admission retains its own
+boundary policy. Judgment effects settle before
 provider context construction. Only the first successful canonical source marker
 applies feedback or changes WorkingMemory, using the frozen message text; hard
 capability restrictions survive re-anchoring. The same task owner handles deadline,

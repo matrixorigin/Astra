@@ -1,6 +1,5 @@
 use super::{
-    CheckCoverage, CheckOutcome, CheckRunId, CheckVerifierKind, CriterionRevisionRef,
-    CriterionSetRevision, GoalRevision, GraphRevision, InternalSessionId, WorkAttemptExecutionMode,
+    GoalRevision, GraphRevision, InternalSessionId, WorkAttemptExecutionMode,
     WorkAttemptTerminalCut, WorkBranchId, WorkBranchRevision, WorkContentHash, WorkGoal,
     WorkGraphItemChange, WorkId, WorkItemDeclarationState, WorkItemEdge, WorkItemId, WorkItemKind,
     WorkItemRevision, WorkItemRevisionRef, WorkItemText, WorkRevision,
@@ -48,13 +47,9 @@ pub struct WorkPlanBasis {
     pub work_revision: WorkRevision,
     pub goal_revision: GoalRevision,
     pub goal: WorkGoal,
-    pub criteria_set_revision: CriterionSetRevision,
-    pub criteria_member_count: u16,
-    pub criteria_manifest_hash: WorkContentHash,
     pub branch_id: WorkBranchId,
     pub branch_revision: WorkBranchRevision,
     pub branch_goal_revision: GoalRevision,
-    pub branch_criteria_set_revision: CriterionSetRevision,
     pub branch_basis_graph_revision: GraphRevision,
     pub graph_revision: GraphRevision,
     pub graph_item_count: u16,
@@ -223,68 +218,6 @@ impl WorkItemDelivery {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkCheckFreshness {
-    Current,
-    CriteriaChanged,
-    GraphChanged,
-    SubjectUnavailable,
-    SubjectChanged,
-    Expired,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkItemVerificationStatus {
-    Unknown,
-    EvidenceAvailable,
-    StaleEvidence,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct WorkItemCheckFact {
-    pub check_run_id: CheckRunId,
-    pub criterion: CriterionRevisionRef,
-    pub criterion_set_revision: CriterionSetRevision,
-    pub graph_revision: GraphRevision,
-    pub verifier_kind: CheckVerifierKind,
-    pub outcome: CheckOutcome,
-    pub coverage: CheckCoverage,
-    pub subject_revision: WorkContentHash,
-    pub evidence_ref_count: u16,
-    pub produced_at: DateTime<Utc>,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub freshness: WorkCheckFreshness,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct WorkItemVerification {
-    pub status: WorkItemVerificationStatus,
-    pub latest_check: Option<WorkItemCheckFact>,
-}
-
-impl WorkItemVerification {
-    pub(crate) fn unknown() -> Self {
-        Self {
-            status: WorkItemVerificationStatus::Unknown,
-            latest_check: None,
-        }
-    }
-
-    pub(crate) fn from_check(check: WorkItemCheckFact) -> Self {
-        let status = if check.freshness == WorkCheckFreshness::Current {
-            WorkItemVerificationStatus::EvidenceAvailable
-        } else {
-            WorkItemVerificationStatus::StaleEvidence
-        };
-        Self {
-            status,
-            latest_check: Some(check),
-        }
-    }
-}
-
 impl WorkItemExecution {
     pub(crate) fn not_started() -> Self {
         Self {
@@ -314,7 +247,6 @@ pub struct WorkTaskGraphItem {
     pub declaration_state: WorkItemDeclarationState,
     pub execution: WorkItemExecution,
     pub delivery: WorkItemDelivery,
-    pub verification: WorkItemVerification,
 }
 
 /// The server-internal execution projection used by the Work coordinator.
@@ -688,8 +620,7 @@ pub struct WorkTaskGraphDependencyPage {
 
 /// Public Task Graph slice over independent owners: immutable WorkItems,
 /// durable root-Run facts, and exact Check facts. It never infers state from
-/// transcript text. A terminal Run is not verification, and even a fresh
-/// passed Check is only available evidence until required criteria aggregate.
+/// transcript text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WorkTaskGraphPage {
     schema_version: u16,
@@ -708,7 +639,6 @@ impl WorkTaskGraphPage {
         items: Vec<WorkPlanItem>,
         mut executions: BTreeMap<WorkItemRevisionRef, WorkItemExecution>,
         mut deliveries: BTreeMap<WorkItemRevisionRef, WorkItemDelivery>,
-        mut verifications: BTreeMap<WorkItemRevisionRef, WorkItemVerification>,
         dependencies: Vec<WorkItemEdge>,
     ) -> Result<Self, super::WorkRepositoryError> {
         let item_end = usize::from(query.item_offset) + items.len();
@@ -739,9 +669,6 @@ impl WorkTaskGraphPage {
                 let execution = executions
                     .remove(&item.revision_ref())
                     .unwrap_or_else(WorkItemExecution::not_started);
-                let verification = verifications
-                    .remove(&item.revision_ref())
-                    .unwrap_or_else(WorkItemVerification::unknown);
                 let delivery = deliveries
                     .remove(&item.revision_ref())
                     .unwrap_or_else(WorkItemDelivery::unreported);
@@ -754,15 +681,14 @@ impl WorkTaskGraphPage {
                     declaration_state: item.declaration_state,
                     execution,
                     delivery,
-                    verification,
                 }
             })
             .collect();
-        if !executions.is_empty() || !deliveries.is_empty() || !verifications.is_empty() {
+        if !executions.is_empty() || !deliveries.is_empty() {
             return Err(super::WorkRepositoryError::corrupt(
                 "Work Task Graph fact projection",
                 std::io::Error::other(
-                    "execution, delivery, or verification facts do not belong to this bounded item page",
+                    "execution or delivery facts do not belong to this bounded item page",
                 ),
             ));
         }
@@ -942,13 +868,9 @@ mod tests {
             work_revision: WorkRevision::INITIAL,
             goal_revision: GoalRevision::INITIAL,
             goal: WorkGoal::parse("Ship a bounded planning context.").expect("goal"),
-            criteria_set_revision: CriterionSetRevision::INITIAL,
-            criteria_member_count: 0,
-            criteria_manifest_hash: hash('a'),
             branch_id: WorkBranchId::parse("branch-1").expect("branch"),
             branch_revision: WorkBranchRevision::INITIAL,
             branch_goal_revision: GoalRevision::INITIAL,
-            branch_criteria_set_revision: CriterionSetRevision::INITIAL,
             branch_basis_graph_revision: GraphRevision::INITIAL,
             graph_revision: GraphRevision::INITIAL,
             graph_item_count: item_count,
@@ -1544,33 +1466,6 @@ mod tests {
                     unavailable_capabilities: Vec::new(),
                 },
             )]),
-            BTreeMap::from([(
-                WorkItemRevisionRef {
-                    item_id: WorkItemId::parse("task-a").expect("item"),
-                    revision: WorkItemRevision::INITIAL,
-                },
-                WorkItemVerification::from_check(WorkItemCheckFact {
-                    check_run_id: CheckRunId::parse("check-1").expect("check"),
-                    criterion: CriterionRevisionRef {
-                        criterion_id: super::super::CriterionId::parse("criterion-1")
-                            .expect("criterion"),
-                        revision: super::super::CriterionRevision::INITIAL,
-                    },
-                    criterion_set_revision: CriterionSetRevision::INITIAL,
-                    graph_revision: GraphRevision::INITIAL,
-                    verifier_kind: CheckVerifierKind::Test,
-                    outcome: CheckOutcome::Passed,
-                    coverage: CheckCoverage::Complete,
-                    subject_revision: hash('c'),
-                    evidence_ref_count: 1,
-                    produced_at: Utc
-                        .with_ymd_and_hms(2026, 8, 1, 12, 0, 0)
-                        .single()
-                        .expect("timestamp"),
-                    expires_at: None,
-                    freshness: WorkCheckFreshness::Current,
-                }),
-            )]),
             vec![dependency("task-a", "task-b")],
         )
         .expect("page");
@@ -1592,19 +1487,6 @@ mod tests {
         assert_eq!(
             page.items().entries[0].delivery.status,
             WorkItemDeliveryStatus::Delivered
-        );
-        assert_eq!(
-            page.items().entries[0].verification.status,
-            WorkItemVerificationStatus::EvidenceAvailable
-        );
-        assert_eq!(
-            page.items().entries[0]
-                .verification
-                .latest_check
-                .as_ref()
-                .expect("check")
-                .outcome,
-            CheckOutcome::Passed
         );
         assert_eq!(page.dependencies().entries.len(), 1);
         assert_eq!(
@@ -1633,7 +1515,6 @@ mod tests {
             vec![item("task-b")],
             BTreeMap::new(),
             BTreeMap::new(),
-            BTreeMap::new(),
             Vec::new(),
         )
         .expect("terminal page");
@@ -1641,10 +1522,6 @@ mod tests {
         assert_eq!(
             terminal.items().entries[0].execution,
             WorkItemExecution::not_started()
-        );
-        assert_eq!(
-            terminal.items().entries[0].verification,
-            WorkItemVerification::unknown()
         );
     }
 

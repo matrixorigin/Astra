@@ -125,7 +125,6 @@ pub mod tool_transport;
 pub(crate) mod tool_transport_errors;
 pub(crate) mod tool_transport_metadata;
 pub(crate) mod tool_transport_plan;
-pub(crate) mod tool_work_criteria;
 pub(crate) mod tool_work_lifecycle;
 pub(crate) mod tool_work_plan;
 pub(crate) mod tool_work_proposal;

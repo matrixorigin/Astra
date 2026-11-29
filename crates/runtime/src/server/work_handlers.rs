@@ -6,17 +6,15 @@ use astra_services::runs::{
     RunStartIdempotencyKind, WorkItemRuntimeBindingRequest, WorkRuntimeBindingRequest,
 };
 use astra_services::work::{
-    CriterionCommand, CriterionDefinition, CriterionId, CriterionSetRevision, CriterionStatement,
     DatabaseWorkBranchCatalogService, DatabaseWorkBranchComparisonService,
     DatabaseWorkBranchCreationService, DatabaseWorkBranchDeletionService, DatabaseWorkRepository,
-    ForkCursorRef, GoalRevision, GraphRevision, InternalSessionId, NewWorkCriterion,
-    OriginalIntentRef, WorkArchivedBranchCursor, WorkBranchId, WorkBranchRetentionChange,
-    WorkBranchRetentionKind, WorkBranchRevision, WorkCatalogCursor, WorkCatalogPageLimit,
-    WorkCatalogQuery, WorkChangeRef, WorkConflictResource, WorkContentHash,
-    WorkCriteriaProposalAcceptance, WorkCriteriaProposalRejection, WorkCriteriaQuery,
-    WorkEventPageLimit, WorkEventQuery, WorkEventSeq, WorkGenesis, WorkGenesisParts, WorkGoal,
-    WorkId, WorkItemId, WorkItemRevision, WorkObservationQuery, WorkOwnerId, WorkProposalId,
-    WorkRepository, WorkRepositoryError, WorkRevision, WorkSubjectRef, WorkTaskGraphQuery,
+    ForkCursorRef, GoalRevision, GraphRevision, InternalSessionId, OriginalIntentRef,
+    WorkArchivedBranchCursor, WorkBranchId, WorkBranchRetentionChange, WorkBranchRetentionKind,
+    WorkBranchRevision, WorkCatalogCursor, WorkCatalogPageLimit, WorkCatalogQuery, WorkChangeRef,
+    WorkConflictResource, WorkContentHash, WorkEventPageLimit, WorkEventQuery, WorkEventSeq,
+    WorkGenesis, WorkGenesisParts, WorkGoal, WorkId, WorkItemId, WorkItemRevision,
+    WorkObservationQuery, WorkOwnerId, WorkRepository, WorkRepositoryError, WorkRevision,
+    WorkSubjectRef, WorkTaskGraphQuery,
 };
 use astra_tools::{AskUserAnswers, AskUserPrompt, normalize_ask_user_answers};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -41,18 +39,14 @@ use astra_server_types::{
     WorkBranchInteractionPageV1, WorkBranchInteractionReceiptV1,
     WorkBranchInteractionResponseRequestV1, WorkBranchInteractionResponseV1,
     WorkBranchInteractionV1, WorkBranchSyncStateV1, WorkCatalogQueryV1, WorkCatalogResponseV1,
-    WorkConversationHeadV1, WorkCreateCriterionV1, WorkCreateRequestV1,
-    WorkCriteriaProposalBasisV1, WorkCriteriaProposalDecisionRequestV1,
-    WorkCriteriaProposalDecisionV1, WorkCriteriaProposalDetailResponseV1,
-    WorkCriteriaProposalListResponseV1, WorkCriteriaProposalResolutionV1,
-    WorkCriteriaProposalSummaryV1, WorkCriteriaQueryV1, WorkCriteriaResponseV1,
-    WorkEventPageResponseV1, WorkEventsQueryV1, WorkExecutionPlacementV1, WorkExecutionStateV1,
-    WorkExecutionSwitchOperationV1, WorkExecutionSwitchRequestV1,
-    WorkExecutionSwitchRetryRequestV1, WorkExecutionSwitchStateV1, WorkExecutionTargetPageV1,
-    WorkExecutionTargetRequestV1, WorkExecutionTargetV1, WorkExecutionViewV1,
-    WorkInteractionKindV1, WorkInteractionResolutionOutcomeV1, WorkObservationResponseV1,
-    WorkSessionBindingResponseV1, WorkTaskGraphQueryV1, WorkTaskGraphResponseV1,
-    WorkTranscriptItemV1, WorkTranscriptPageResponseV1, WorkTranscriptQueryV1, WorkTurnRequestV1,
+    WorkConversationHeadV1, WorkCreateRequestV1, WorkEventPageResponseV1, WorkEventsQueryV1,
+    WorkExecutionPlacementV1, WorkExecutionStateV1, WorkExecutionSwitchOperationV1,
+    WorkExecutionSwitchRequestV1, WorkExecutionSwitchRetryRequestV1, WorkExecutionSwitchStateV1,
+    WorkExecutionTargetPageV1, WorkExecutionTargetRequestV1, WorkExecutionTargetV1,
+    WorkExecutionViewV1, WorkInteractionKindV1, WorkInteractionResolutionOutcomeV1,
+    WorkObservationResponseV1, WorkSessionBindingResponseV1, WorkTaskGraphQueryV1,
+    WorkTaskGraphResponseV1, WorkTranscriptItemV1, WorkTranscriptPageResponseV1,
+    WorkTranscriptQueryV1, WorkTurnRequestV1,
 };
 
 const WORK_REQUEST_ID_MAX_BYTES: usize = 256;
@@ -60,7 +54,6 @@ const WORK_CLIENT_ID_MAX_BYTES: usize = 128;
 const WORK_TURN_MESSAGE_MAX_BYTES: usize = 256 * 1024;
 const WORK_TASK_GRAPH_DEFAULT_ITEM_LIMIT: u16 = 8;
 const WORK_TASK_GRAPH_DEFAULT_DEPENDENCY_LIMIT: u16 = 128;
-const WORK_CRITERIA_DEFAULT_LIMIT: u16 = 8;
 const WORK_CATALOG_DEFAULT_LIMIT: u16 = 20;
 const WORK_ARCHIVED_BRANCH_DEFAULT_LIMIT: u16 = 20;
 const WORK_TRANSCRIPT_DEFAULT_LIMIT: u16 = 30;
@@ -238,104 +231,6 @@ fn map_task_graph_repository_error(
     }
 }
 
-fn map_criteria_page_repository_error(
-    work_id: &str,
-    error: WorkRepositoryError,
-) -> (StatusCode, Json<WorkApiErrorV1>) {
-    match error {
-        WorkRepositoryError::StaleCriteriaPageRevision { .. } => work_error(
-            StatusCode::CONFLICT,
-            "work_criteria_revision_conflict",
-            WorkApiErrorCategory::Conflict,
-            false,
-            vec![WorkApiActionHint::RefreshWork],
-        ),
-        WorkRepositoryError::CriteriaPageCursorAhead { .. } => work_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_work_criteria_cursor",
-            WorkApiErrorCategory::InvalidRequest,
-            false,
-            Vec::new(),
-        ),
-        error => map_repository_error(work_id, error),
-    }
-}
-
-fn map_criteria_proposal_read_error(
-    work_id: &str,
-    error: WorkRepositoryError,
-) -> (StatusCode, Json<WorkApiErrorV1>) {
-    match error {
-        WorkRepositoryError::NotFound => work_error(
-            StatusCode::NOT_FOUND,
-            "work_criteria_proposal_not_found",
-            WorkApiErrorCategory::NotFound,
-            false,
-            Vec::new(),
-        ),
-        error => map_repository_error(work_id, error),
-    }
-}
-
-fn map_criteria_proposal_decision_error(
-    work_id: &str,
-    error: WorkRepositoryError,
-) -> (StatusCode, Json<WorkApiErrorV1>) {
-    match error {
-        WorkRepositoryError::NotFound => work_error(
-            StatusCode::NOT_FOUND,
-            "work_criteria_proposal_not_found",
-            WorkApiErrorCategory::NotFound,
-            false,
-            Vec::new(),
-        ),
-        WorkRepositoryError::InvalidWorkProposalBasis { .. }
-        | WorkRepositoryError::StaleCriteriaRevision { .. } => work_error(
-            StatusCode::CONFLICT,
-            "work_proposal_basis_conflict",
-            WorkApiErrorCategory::Conflict,
-            false,
-            vec![WorkApiActionHint::RefreshWork],
-        ),
-        WorkRepositoryError::WorkProposalAlreadyResolved { .. } => work_error(
-            StatusCode::CONFLICT,
-            "work_proposal_already_resolved",
-            WorkApiErrorCategory::Conflict,
-            false,
-            vec![WorkApiActionHint::RefreshWork],
-        ),
-        WorkRepositoryError::Conflict {
-            resource: WorkConflictResource::WorkProposalIdentity,
-        } => work_error(
-            StatusCode::CONFLICT,
-            "work_proposal_identity_conflict",
-            WorkApiErrorCategory::Conflict,
-            false,
-            vec![WorkApiActionHint::RefreshWork],
-        ),
-        error @ WorkRepositoryError::Persistence { .. } => {
-            tracing::warn!(work_id, error = %error, "Work criteria proposal decision failed");
-            work_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "work_write_unavailable",
-                WorkApiErrorCategory::Availability,
-                true,
-                vec![WorkApiActionHint::RetryWrite],
-            )
-        }
-        error => {
-            tracing::error!(work_id, error = %error, "Work criteria proposal decision degraded");
-            work_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "causal_projection_degraded",
-                WorkApiErrorCategory::Degraded,
-                true,
-                vec![WorkApiActionHint::RetryRead],
-            )
-        }
-    }
-}
-
 async fn authenticated_work_owner(
     state: &AppState,
     headers: &HeaderMap,
@@ -407,170 +302,6 @@ fn valid_work_client_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
-}
-
-fn criteria_proposal_summary(
-    recorded: &astra_services::work::RecordedWorkCriteriaProposal,
-) -> WorkCriteriaProposalSummaryV1 {
-    WorkCriteriaProposalSummaryV1 {
-        work_id: recorded.proposal.work_id.clone(),
-        branch_id: recorded.proposal.branch_id.clone(),
-        proposal_id: recorded.proposal.proposal_id.clone(),
-        proposal_seq: recorded.proposal_seq,
-        payload_hash: recorded.payload_hash.clone(),
-        status: recorded.status,
-        basis: WorkCriteriaProposalBasisV1 {
-            work_revision: recorded.proposal.expected_work_revision,
-            goal_revision: recorded.proposal.expected_goal_revision,
-            criteria_set_revision: recorded.proposal.expected_criteria_set_revision,
-            branch_revision: recorded.proposal.expected_branch_revision,
-            graph_revision: recorded.proposal.expected_graph_revision,
-        },
-        member_count: u16::try_from(recorded.proposal.members.len())
-            .expect("criteria proposal member count is domain bounded"),
-        source_kind: recorded.proposal.source_kind,
-        proposed_at: recorded.proposed_at,
-        expires_at: recorded.expires_at,
-    }
-}
-
-fn criteria_proposal_detail(
-    recorded: astra_services::work::RecordedWorkCriteriaProposal,
-) -> WorkCriteriaProposalDetailResponseV1 {
-    let summary = criteria_proposal_summary(&recorded);
-    WorkCriteriaProposalDetailResponseV1 {
-        schema_version: 1,
-        proposal: summary,
-        members: recorded.proposal.members,
-        resolution: recorded
-            .resolution
-            .map(|resolution| WorkCriteriaProposalResolutionV1 {
-                resolution_ref: resolution.resolution_ref,
-                resolved_at: resolution.resolved_at,
-                result_work_revision: resolution.result_work_revision,
-                result_criteria_set_revision: resolution.result_criteria_set_revision,
-            }),
-    }
-}
-
-enum DerivedCriteriaProposalDecision {
-    Accept(WorkCriteriaProposalAcceptance),
-    Reject(WorkCriteriaProposalRejection),
-}
-
-fn derive_criteria_proposal_decision(
-    owner_id: &WorkOwnerId,
-    work_id: WorkId,
-    branch_id: WorkBranchId,
-    proposal_id: WorkProposalId,
-    request: WorkCriteriaProposalDecisionRequestV1,
-) -> Result<DerivedCriteriaProposalDecision, (StatusCode, Json<WorkApiErrorV1>)> {
-    if !valid_work_request_id(&request.request_id) {
-        return Err(work_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_work_proposal_decision",
-            WorkApiErrorCategory::InvalidRequest,
-            false,
-            Vec::new(),
-        ));
-    }
-    let payload_hash = WorkContentHash::parse(request.payload_hash).map_err(|_| {
-        work_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_work_proposal_decision",
-            WorkApiErrorCategory::InvalidRequest,
-            false,
-            Vec::new(),
-        )
-    })?;
-    let expected_work_revision = WorkRevision::new(request.expected_work_revision);
-    let expected_goal_revision = GoalRevision::new(request.expected_goal_revision);
-    let expected_criteria_set_revision =
-        CriterionSetRevision::new(request.expected_criteria_set_revision);
-    let expected_branch_revision = WorkBranchRevision::new(request.expected_branch_revision);
-    let expected_graph_revision = GraphRevision::new(request.expected_graph_revision);
-    let (
-        Ok(expected_work_revision),
-        Ok(expected_goal_revision),
-        Ok(expected_criteria_set_revision),
-        Ok(expected_branch_revision),
-        Ok(expected_graph_revision),
-    ) = (
-        expected_work_revision,
-        expected_goal_revision,
-        expected_criteria_set_revision,
-        expected_branch_revision,
-        expected_graph_revision,
-    )
-    else {
-        return Err(work_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_work_proposal_decision",
-            WorkApiErrorCategory::InvalidRequest,
-            false,
-            Vec::new(),
-        ));
-    };
-    let decision_name = match request.decision {
-        WorkCriteriaProposalDecisionV1::Accept => "accept",
-        WorkCriteriaProposalDecisionV1::Reject => "reject",
-    };
-    let digest = work_digest(
-        "work-criteria-proposal-decision-v1",
-        &[
-            owner_id.as_str(),
-            work_id.as_str(),
-            branch_id.as_str(),
-            proposal_id.as_str(),
-            &request.request_id,
-            decision_name,
-        ],
-    );
-    let resolution_ref = WorkChangeRef::parse(format!("criteria-decision-{}", &digest[..48]))
-        .expect("digest decision ref");
-    let common = || {
-        (
-            owner_id.clone(),
-            work_id.clone(),
-            branch_id.clone(),
-            proposal_id.clone(),
-            payload_hash.clone(),
-        )
-    };
-    Ok(match request.decision {
-        WorkCriteriaProposalDecisionV1::Accept => {
-            let (owner_id, work_id, branch_id, proposal_id, payload_hash) = common();
-            DerivedCriteriaProposalDecision::Accept(WorkCriteriaProposalAcceptance {
-                owner_id,
-                work_id,
-                branch_id,
-                proposal_id,
-                payload_hash,
-                expected_work_revision,
-                expected_goal_revision,
-                expected_criteria_set_revision,
-                expected_branch_revision,
-                expected_graph_revision,
-                resolution_ref,
-            })
-        }
-        WorkCriteriaProposalDecisionV1::Reject => {
-            let (owner_id, work_id, branch_id, proposal_id, payload_hash) = common();
-            DerivedCriteriaProposalDecision::Reject(WorkCriteriaProposalRejection {
-                owner_id,
-                work_id,
-                branch_id,
-                proposal_id,
-                payload_hash,
-                expected_work_revision,
-                expected_goal_revision,
-                expected_criteria_set_revision,
-                expected_branch_revision,
-                expected_graph_revision,
-                resolution_ref,
-            })
-        }
-    })
 }
 
 #[derive(Debug)]
@@ -914,81 +645,13 @@ pub(super) fn derive_work_creation(
             Vec::new(),
         )
     })?;
-    let criteria = request
-        .criteria
-        .into_iter()
-        .map(|criterion| {
-            let (criterion_id, definition) = match criterion {
-                WorkCreateCriterionV1::CommandCheck {
-                    criterion_id,
-                    statement,
-                    command,
-                } => (
-                    CriterionId::parse(criterion_id)?,
-                    CriterionDefinition::CommandCheck {
-                        statement: CriterionStatement::parse(statement)?,
-                        command: CriterionCommand::parse(command)?,
-                    },
-                ),
-                WorkCreateCriterionV1::TestCheck {
-                    criterion_id,
-                    statement,
-                    command,
-                } => (
-                    CriterionId::parse(criterion_id)?,
-                    CriterionDefinition::TestCheck {
-                        statement: CriterionStatement::parse(statement)?,
-                        command: CriterionCommand::parse(command)?,
-                    },
-                ),
-                WorkCreateCriterionV1::HumanReview {
-                    criterion_id,
-                    statement,
-                } => (
-                    CriterionId::parse(criterion_id)?,
-                    CriterionDefinition::HumanReview {
-                        statement: CriterionStatement::parse(statement)?,
-                    },
-                ),
-            };
-            Ok(NewWorkCriterion {
-                criterion_id,
-                definition,
-            })
-        })
-        .collect::<Result<Vec<_>, astra_services::work::WorkDomainError>>()
-        .map_err(|_| {
-            work_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_work_criteria",
-                WorkApiErrorCategory::InvalidRequest,
-                false,
-                Vec::new(),
-            )
-        })?;
-    let criteria = NewWorkCriterion::canonicalize_set(criteria).map_err(|_| {
-        work_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_work_criteria",
-            WorkApiErrorCategory::InvalidRequest,
-            false,
-            Vec::new(),
-        )
-    })?;
-    let canonical_criteria = serde_json::to_string(&criteria)
-        .expect("typed Work criteria have an infallible canonical representation");
     let identity = work_digest(
         "work-create-identity-v1",
         &[owner_id.as_str(), &request.request_id],
     );
     let intent = work_digest(
         "work-create-payload-v1",
-        &[
-            owner_id.as_str(),
-            &request.request_id,
-            goal.as_str(),
-            &canonical_criteria,
-        ],
+        &[owner_id.as_str(), &request.request_id, goal.as_str()],
     );
     let work_id = WorkId::parse(format!("work-{}", &identity[..48])).expect("digest Work id");
     let branch_digest = work_digest("work-create-branch-v1", &[&identity]);
@@ -1007,20 +670,11 @@ pub(super) fn derive_work_creation(
         project_id: None,
         original_intent_ref: original_intent_ref.clone(),
         goal,
-        criteria,
     })
-    .map_err(|error| {
-        let code = if matches!(
-            error,
-            astra_services::work::WorkDomainError::InvalidWorkItemText { .. }
-        ) {
-            "invalid_work_goal"
-        } else {
-            "invalid_work_criteria"
-        };
+    .map_err(|_| {
         work_error(
             StatusCode::BAD_REQUEST,
-            code,
+            "invalid_work_goal",
             WorkApiErrorCategory::InvalidRequest,
             false,
             Vec::new(),
@@ -6108,18 +5762,14 @@ pub(super) async fn post_work_action_handler(
         branch_id,
         expected_branch_revision,
         expected_goal_revision,
-        expected_criteria_set_revision,
         expected_graph_revision,
         expected_subject,
-        expected_evidence_manifest_hash,
     } = payload.action;
     let branch_id = WorkBranchId::parse(branch_id).map_err(|_| invalid_work_action_request())?;
     let expected_branch_revision = WorkBranchRevision::new(expected_branch_revision)
         .map_err(|_| invalid_work_action_request())?;
     let expected_goal_revision =
         GoalRevision::new(expected_goal_revision).map_err(|_| invalid_work_action_request())?;
-    let expected_criteria_set_revision = CriterionSetRevision::new(expected_criteria_set_revision)
-        .map_err(|_| invalid_work_action_request())?;
     let expected_graph_revision =
         GraphRevision::new(expected_graph_revision).map_err(|_| invalid_work_action_request())?;
     let expected_subject = expected_subject
@@ -6134,8 +5784,6 @@ pub(super) async fn post_work_action_handler(
             })
         })
         .transpose()?;
-    let expected_evidence_manifest_hash = WorkContentHash::parse(expected_evidence_manifest_hash)
-        .map_err(|_| invalid_work_action_request())?;
     let pool = state.shared_pool.ok_or_else(|| {
         work_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -6154,10 +5802,8 @@ pub(super) async fn post_work_action_handler(
             expected_work_revision,
             expected_branch_revision,
             expected_goal_revision,
-            expected_criteria_set_revision,
             expected_graph_revision,
             expected_subject,
-            expected_evidence_manifest_hash,
         })
         .await
         .map_err(|error| map_delivery_selection_error(work_id.as_str(), error))?;
@@ -6573,272 +6219,8 @@ fn map_delivery_selection_error(
     }
 }
 
-/// Bounded, revision-pinned accepted Done-when page. Criterion definitions are
-/// intentionally separate from the constant-size Work overview and loaded by
-/// exact immutable member references rather than by scanning criterion history.
-pub(super) async fn get_work_criteria_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(work_id): Path<String>,
-    query: Result<Query<WorkCriteriaQueryV1>, QueryRejection>,
-) -> WorkApiResult<WorkCriteriaResponseV1> {
-    require_work_api_major(&headers)?;
-    let Query(query) = query.map_err(|_| {
-        work_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_work_criteria_query",
-            WorkApiErrorCategory::InvalidRequest,
-            false,
-            Vec::new(),
-        )
-    })?;
-    let expected_revision = query
-        .criteria_set_revision
-        .map(astra_services::work::CriterionSetRevision::new)
-        .transpose()
-        .map_err(|_| {
-            work_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_work_criteria_cursor",
-                WorkApiErrorCategory::InvalidRequest,
-                false,
-                Vec::new(),
-            )
-        })?;
-    let owner_id = authenticated_work_owner(&state, &headers).await?;
-    let work_id = WorkId::parse(work_id).map_err(|_| {
-        work_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_work_id",
-            WorkApiErrorCategory::InvalidRequest,
-            false,
-            Vec::new(),
-        )
-    })?;
-    let criteria_query = WorkCriteriaQuery::new(
-        owner_id,
-        work_id.clone(),
-        expected_revision,
-        query.offset.unwrap_or_default(),
-        query.limit.unwrap_or(WORK_CRITERIA_DEFAULT_LIMIT),
-    )
-    .map_err(|_| {
-        work_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_work_criteria_query",
-            WorkApiErrorCategory::InvalidRequest,
-            false,
-            Vec::new(),
-        )
-    })?;
-    let pool = state.shared_pool.ok_or_else(|| {
-        work_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "work_read_unavailable",
-            WorkApiErrorCategory::Availability,
-            true,
-            vec![WorkApiActionHint::RetryRead],
-        )
-    })?;
-    let page = DatabaseWorkRepository::new(pool)
-        .load_criteria_page(criteria_query)
-        .await
-        .map_err(|error| map_criteria_page_repository_error(work_id.as_str(), error))?;
-    Ok(Json(WorkCriteriaResponseV1(page)))
-}
-
-/// Constant-cardinality discovery for provisional Done-when proposals. The
-/// list carries only summaries; full definitions are loaded one proposal at a
-/// time so eight near-limit payloads cannot amplify one refresh.
-pub(super) async fn list_work_criteria_proposals_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((work_id, branch_id)): Path<(String, String)>,
-) -> WorkApiResult<WorkCriteriaProposalListResponseV1> {
-    require_work_api_major(&headers)?;
-    let owner_id = authenticated_work_owner(&state, &headers).await?;
-    let work_id = WorkId::parse(work_id).map_err(|_| {
-        work_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_work_id",
-            WorkApiErrorCategory::InvalidRequest,
-            false,
-            Vec::new(),
-        )
-    })?;
-    let branch_id = WorkBranchId::parse(branch_id).map_err(|_| {
-        work_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_work_branch_id",
-            WorkApiErrorCategory::InvalidRequest,
-            false,
-            Vec::new(),
-        )
-    })?;
-    let pool = state.shared_pool.ok_or_else(|| {
-        work_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "work_read_unavailable",
-            WorkApiErrorCategory::Availability,
-            true,
-            vec![WorkApiActionHint::RetryRead],
-        )
-    })?;
-    let proposals = DatabaseWorkRepository::new(pool)
-        .list_pending_criteria_proposals(&owner_id, &work_id, &branch_id)
-        .await
-        .map_err(|error| map_criteria_proposal_read_error(work_id.as_str(), error))?
-        .iter()
-        .map(criteria_proposal_summary)
-        .collect();
-    Ok(Json(WorkCriteriaProposalListResponseV1 {
-        schema_version: 1,
-        work_id,
-        branch_id,
-        proposals,
-    }))
-}
-
-/// Load one exact provisional payload for review. Owner and branch checks are
-/// structural; a proposal on another branch is indistinguishable from absent.
-pub(super) async fn get_work_criteria_proposal_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((work_id, branch_id, proposal_id)): Path<(String, String, String)>,
-) -> WorkApiResult<WorkCriteriaProposalDetailResponseV1> {
-    require_work_api_major(&headers)?;
-    let owner_id = authenticated_work_owner(&state, &headers).await?;
-    let work_id = WorkId::parse(work_id).map_err(|_| {
-        work_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_work_id",
-            WorkApiErrorCategory::InvalidRequest,
-            false,
-            Vec::new(),
-        )
-    })?;
-    let branch_id = WorkBranchId::parse(branch_id).map_err(|_| {
-        work_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_work_branch_id",
-            WorkApiErrorCategory::InvalidRequest,
-            false,
-            Vec::new(),
-        )
-    })?;
-    let proposal_id = WorkProposalId::parse(proposal_id).map_err(|_| {
-        work_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_work_proposal_id",
-            WorkApiErrorCategory::InvalidRequest,
-            false,
-            Vec::new(),
-        )
-    })?;
-    let pool = state.shared_pool.ok_or_else(|| {
-        work_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "work_read_unavailable",
-            WorkApiErrorCategory::Availability,
-            true,
-            vec![WorkApiActionHint::RetryRead],
-        )
-    })?;
-    let proposal = DatabaseWorkRepository::new(pool)
-        .load_criteria_proposal(&owner_id, &work_id, &proposal_id)
-        .await
-        .map_err(|error| map_criteria_proposal_read_error(work_id.as_str(), error))?
-        .filter(|proposal| proposal.proposal.branch_id == branch_id)
-        .ok_or_else(|| {
-            work_error(
-                StatusCode::NOT_FOUND,
-                "work_criteria_proposal_not_found",
-                WorkApiErrorCategory::NotFound,
-                false,
-                Vec::new(),
-            )
-        })?;
-    Ok(Json(criteria_proposal_detail(proposal)))
-}
-
-/// Resolve one immutable proposal using its full revision/hash precondition.
-/// Accept and reject share one public mutation endpoint and remain distinct
-/// typed domain commands below the transport boundary.
-pub(super) async fn put_work_criteria_proposal_decision_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((work_id, branch_id, proposal_id)): Path<(String, String, String)>,
-    payload: Result<Json<WorkCriteriaProposalDecisionRequestV1>, JsonRejection>,
-) -> WorkApiResult<WorkCriteriaProposalDetailResponseV1> {
-    require_work_api_major(&headers)?;
-    let owner_id = authenticated_work_owner(&state, &headers).await?;
-    let work_id = WorkId::parse(work_id).map_err(|_| {
-        work_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_work_id",
-            WorkApiErrorCategory::InvalidRequest,
-            false,
-            Vec::new(),
-        )
-    })?;
-    let branch_id = WorkBranchId::parse(branch_id).map_err(|_| {
-        work_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_work_branch_id",
-            WorkApiErrorCategory::InvalidRequest,
-            false,
-            Vec::new(),
-        )
-    })?;
-    let proposal_id = WorkProposalId::parse(proposal_id).map_err(|_| {
-        work_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_work_proposal_id",
-            WorkApiErrorCategory::InvalidRequest,
-            false,
-            Vec::new(),
-        )
-    })?;
-    let Json(request) = payload.map_err(|_| {
-        work_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_work_proposal_decision",
-            WorkApiErrorCategory::InvalidRequest,
-            false,
-            Vec::new(),
-        )
-    })?;
-    let decision = derive_criteria_proposal_decision(
-        &owner_id,
-        work_id.clone(),
-        branch_id,
-        proposal_id,
-        request,
-    )?;
-    let pool = state.shared_pool.ok_or_else(|| {
-        work_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "work_write_unavailable",
-            WorkApiErrorCategory::Availability,
-            true,
-            vec![WorkApiActionHint::RetryWrite],
-        )
-    })?;
-    let repository = DatabaseWorkRepository::new(pool);
-    let resolved = match decision {
-        DerivedCriteriaProposalDecision::Accept(acceptance) => {
-            repository.accept_criteria_proposal(acceptance).await
-        }
-        DerivedCriteriaProposalDecision::Reject(rejection) => {
-            repository.reject_criteria_proposal(rejection).await
-        }
-    }
-    .map_err(|error| map_criteria_proposal_decision_error(work_id.as_str(), error))?;
-    Ok(Json(criteria_proposal_detail(resolved)))
-}
-
 /// Bounded Task Graph page for one public Work branch. Declared-work
-/// pagination is revision-pinned; execution and evidence freshness reconcile
+/// pagination is revision-pinned; execution and delivery reconcile
 /// only exact durable Run/Check bindings, never transcript, legacy task, or
 /// plan stores.
 pub(super) async fn get_work_task_graph_handler(
@@ -7420,24 +6802,14 @@ mod tests {
     }
 
     fn creation(owner: &str, request_id: &str, goal: &str) -> DerivedWorkCreation {
-        creation_with_criteria(owner, request_id, goal, Vec::new())
-    }
-
-    fn creation_with_criteria(
-        owner: &str,
-        request_id: &str,
-        goal: &str,
-        criteria: Vec<WorkCreateCriterionV1>,
-    ) -> DerivedWorkCreation {
         derive_work_creation(
             &WorkOwnerId::parse(owner).expect("owner"),
             WorkCreateRequestV1 {
-                request_id: request_id.to_string(),
-                goal: goal.to_string(),
-                criteria,
+                request_id: request_id.into(),
+                goal: goal.into(),
             },
         )
-        .expect("derived Work creation")
+        .expect("creation")
     }
 
     #[test]
@@ -7469,89 +6841,6 @@ mod tests {
         assert_eq!(error.code, "work_not_found");
         assert!(!error.retryable);
         assert!(error.action_hints.is_empty());
-    }
-
-    fn criteria_proposal_decision_request(
-        decision: WorkCriteriaProposalDecisionV1,
-    ) -> WorkCriteriaProposalDecisionRequestV1 {
-        WorkCriteriaProposalDecisionRequestV1 {
-            request_id: "decision-request".to_string(),
-            decision,
-            payload_hash: format!("sha256:{}", "a".repeat(64)),
-            expected_work_revision: 1,
-            expected_goal_revision: 1,
-            expected_criteria_set_revision: 1,
-            expected_branch_revision: 1,
-            expected_graph_revision: 1,
-        }
-    }
-
-    fn derive_test_criteria_proposal_decision(
-        request: WorkCriteriaProposalDecisionRequestV1,
-    ) -> DerivedCriteriaProposalDecision {
-        derive_criteria_proposal_decision(
-            &WorkOwnerId::parse("owner").expect("owner"),
-            WorkId::parse("work").expect("work"),
-            WorkBranchId::parse("branch").expect("branch"),
-            WorkProposalId::parse("proposal").expect("proposal"),
-            request,
-        )
-        .expect("valid decision")
-    }
-
-    #[test]
-    fn criteria_proposal_decision_identity_is_exact_and_action_specific() {
-        let first = derive_test_criteria_proposal_decision(criteria_proposal_decision_request(
-            WorkCriteriaProposalDecisionV1::Accept,
-        ));
-        let retry = derive_test_criteria_proposal_decision(criteria_proposal_decision_request(
-            WorkCriteriaProposalDecisionV1::Accept,
-        ));
-        let reject = derive_test_criteria_proposal_decision(criteria_proposal_decision_request(
-            WorkCriteriaProposalDecisionV1::Reject,
-        ));
-
-        let DerivedCriteriaProposalDecision::Accept(first) = first else {
-            panic!("accept request must derive an acceptance");
-        };
-        let DerivedCriteriaProposalDecision::Accept(retry) = retry else {
-            panic!("accept retry must derive an acceptance");
-        };
-        let DerivedCriteriaProposalDecision::Reject(reject) = reject else {
-            panic!("reject request must derive a rejection");
-        };
-        assert_eq!(first, retry);
-        assert_ne!(first.resolution_ref, reject.resolution_ref);
-    }
-
-    #[test]
-    fn criteria_proposal_decision_rejects_invalid_exact_preconditions() {
-        let mut invalid_request_id =
-            criteria_proposal_decision_request(WorkCriteriaProposalDecisionV1::Accept);
-        invalid_request_id.request_id = "bad\nrequest".to_string();
-
-        let mut invalid_hash =
-            criteria_proposal_decision_request(WorkCriteriaProposalDecisionV1::Accept);
-        invalid_hash.payload_hash = "not-a-content-hash".to_string();
-
-        let mut invalid_revision =
-            criteria_proposal_decision_request(WorkCriteriaProposalDecisionV1::Accept);
-        invalid_revision.expected_graph_revision = 0;
-
-        for request in [invalid_request_id, invalid_hash, invalid_revision] {
-            let result = derive_criteria_proposal_decision(
-                &WorkOwnerId::parse("owner").expect("owner"),
-                WorkId::parse("work").expect("work"),
-                WorkBranchId::parse("branch").expect("branch"),
-                WorkProposalId::parse("proposal").expect("proposal"),
-                request,
-            );
-            let Err(error) = result else {
-                panic!("invalid decision precondition must be rejected");
-            };
-            assert_eq!(error.0, StatusCode::BAD_REQUEST);
-            assert_eq!(error.1.code, "invalid_work_proposal_decision");
-        }
     }
 
     #[test]
@@ -7589,7 +6878,7 @@ mod tests {
         );
         assert_eq!(
             first.original_intent_ref.as_str(),
-            "work-create-19444fb277185e01c0df571dfd32a37d04fe0dc3bcd66fe4978234fd2d008030"
+            "work-create-cc687610e61b9bcb6d09c1855c17d6d0cb8d246a5a320c933f19493a8f9b0906"
         );
 
         let changed = creation("owner-1", "request-1", "Ship a different result.");
@@ -7603,61 +6892,6 @@ mod tests {
     }
 
     #[test]
-    fn start_work_criteria_are_structural_order_independent_and_payload_exact() {
-        let criteria = || {
-            vec![
-                WorkCreateCriterionV1::HumanReview {
-                    criterion_id: "review".to_string(),
-                    statement: "The result is reviewable.".to_string(),
-                },
-                WorkCreateCriterionV1::TestCheck {
-                    criterion_id: "tests".to_string(),
-                    statement: "Relevant tests pass.".to_string(),
-                    command: "cargo test -p astra-runtime work_handlers".to_string(),
-                },
-            ]
-        };
-        let first = creation_with_criteria("owner", "request", "Ship it.", criteria());
-        let mut reversed = criteria();
-        reversed.reverse();
-        let retry = creation_with_criteria("owner", "request", "Ship it.", reversed);
-        assert_eq!(first.work_id, retry.work_id);
-        assert_eq!(first.original_intent_ref, retry.original_intent_ref);
-
-        let changed = creation_with_criteria(
-            "owner",
-            "request",
-            "Ship it.",
-            vec![WorkCreateCriterionV1::HumanReview {
-                criterion_id: "review".to_string(),
-                statement: "A materially different review contract.".to_string(),
-            }],
-        );
-        assert_eq!(first.work_id, changed.work_id);
-        assert_ne!(first.original_intent_ref, changed.original_intent_ref);
-
-        let duplicate = derive_work_creation(
-            &WorkOwnerId::parse("owner").expect("owner"),
-            WorkCreateRequestV1 {
-                request_id: "other-request".to_string(),
-                goal: "Ship it.".to_string(),
-                criteria: vec![
-                    WorkCreateCriterionV1::HumanReview {
-                        criterion_id: "same".to_string(),
-                        statement: "First.".to_string(),
-                    },
-                    WorkCreateCriterionV1::HumanReview {
-                        criterion_id: "same".to_string(),
-                        statement: "Second.".to_string(),
-                    },
-                ],
-            },
-        )
-        .expect_err("duplicate criterion identity");
-        assert_eq!(duplicate.1.code, "invalid_work_criteria");
-    }
-
-    #[test]
     fn start_work_rejects_invalid_request_identity_and_unrepresentable_goal() {
         for request_id in ["", "bad\nrequest", "bad\u{85}request"] {
             let error = derive_work_creation(
@@ -7665,7 +6899,6 @@ mod tests {
                 WorkCreateRequestV1 {
                     request_id: request_id.to_string(),
                     goal: "Valid goal".to_string(),
-                    criteria: Vec::new(),
                 },
             )
             .expect_err("invalid request identity");
@@ -7676,7 +6909,6 @@ mod tests {
             WorkCreateRequestV1 {
                 request_id: "x".repeat(WORK_REQUEST_ID_MAX_BYTES + 1),
                 goal: "Valid goal".to_string(),
-                criteria: Vec::new(),
             },
         )
         .expect_err("oversized request identity");
@@ -7686,7 +6918,6 @@ mod tests {
             WorkCreateRequestV1 {
                 request_id: "request".to_string(),
                 goal: "x".repeat(8 * 1024 + 1),
-                criteria: Vec::new(),
             },
         )
         .expect_err("goal must fit the canonical root item");

@@ -22,7 +22,7 @@ const loadPresentation = vi.mocked(getWorkBranchPresentation);
 
 beforeEach(() => vi.clearAllMocks());
 
-test("opens a durable read attachment after resolving the public delivery branch", async () => {
+test("reads the Work detail without opening or renewing an attachment", async () => {
   const snapshot = {
     report: {
       overview: { work_id: "work-1", delivery_branch: { branch_id: "branch-1" } },
@@ -81,14 +81,7 @@ test("opens a durable read attachment after resolving the public delivery branch
   const element = await WorkPage({ params: Promise.resolve({ workId: "work-1" }) });
 
   expect(loadPresentation).toHaveBeenCalledWith(sdk, "work-1", undefined);
-  const attachInput = attachWorkBranch.mock.calls[0]?.[2] as {
-    requestId: string;
-    clientId: string;
-  };
-  expect(attachInput.clientId).toMatch(/^[0-9a-f-]{36}$/u);
-  expect(attachInput.requestId).toBe(
-    `web-open:${attachInput.clientId}:work-1:branch-1`,
-  );
+  expect(attachWorkBranch).not.toHaveBeenCalled();
   expect(getWorkBranchTranscript).toHaveBeenCalledWith("work-1", "branch-1", {
     limit: 50,
   });
@@ -98,7 +91,6 @@ test("opens a durable read attachment after resolving the public delivery branch
   expect(getWorkBranchInteractions).toHaveBeenCalledWith("work-1", "branch-1");
   expect(element.props).toMatchObject({
     initial: snapshot,
-    attachment,
     initialActivity: activity,
     initialExecution: execution,
     transcript,
@@ -128,87 +120,4 @@ test("opens the selected alternative branch through supported Work APIs", async 
     searchParams: Promise.resolve({ branch: "branch-alt" }),
   });
   expect(element.props.selectedBranch).toBe(selectedBranch);
-});
-
-test("keeps the Work view usable when attachment rejects due to a stale Server", async () => {
-  const snapshot = { report: { overview: { work_id: "work-1" } } } as never;
-  const selectedBranch = { branch_id: "branch-1", is_delivery: true } as never;
-  const catalog = { branches: [selectedBranch] } as never;
-  const attachmentError = new AstraApiError(
-    400,
-    "invalid_work_attachment_request",
-    "/v1/works/work-1/branches/branch-1/attachments",
-    "invalid_work_attachment_request",
-  );
-  const sdk = {
-    attachWorkBranch: vi.fn().mockRejectedValue(attachmentError),
-    getWorkBranchActivity: vi.fn().mockResolvedValue(null),
-    getWorkBranchExecution: vi.fn().mockResolvedValue(null),
-    getWorkBranchTranscript: vi.fn().mockResolvedValue(null),
-    listArchivedWorkBranches: vi.fn().mockResolvedValue(null),
-    getWorkBranchInteractions: vi.fn().mockResolvedValue(null),
-  } as never;
-  requireClient.mockResolvedValue({ sdk } as never);
-  loadPresentation.mockResolvedValue({ snapshot, catalog, selectedBranch });
-
-  const element = await WorkPage({ params: Promise.resolve({ workId: "work-1" }) });
-
-  expect(element.props.attachment).toBeNull();
-  expect(element.props.attachmentNotice).toMatch(/Server rejected the read attachment request/u);
-});
-
-test("keeps a saved Work readable while a read attachment is temporarily unavailable", async () => {
-  const snapshot = { report: { overview: { work_id: "work-1" } } } as never;
-  const selectedBranch = { branch_id: "branch-1", is_delivery: true } as never;
-  const catalog = { branches: [selectedBranch] } as never;
-  const attachmentError = new AstraApiError(
-    503,
-    "work_attach_unavailable",
-    "/v1/works/work-1/branches/branch-1/attachments",
-    "work_attach_unavailable",
-    "availability",
-    true,
-  );
-  const sdk = {
-    attachWorkBranch: vi.fn().mockRejectedValue(attachmentError),
-    getWorkBranchActivity: vi.fn().mockResolvedValue(null),
-    getWorkBranchExecution: vi.fn().mockResolvedValue(null),
-    getWorkBranchTranscript: vi.fn().mockResolvedValue(null),
-    listArchivedWorkBranches: vi.fn().mockResolvedValue(null),
-    getWorkBranchInteractions: vi.fn().mockResolvedValue(null),
-  } as never;
-  requireClient.mockResolvedValue({ sdk } as never);
-  loadPresentation.mockResolvedValue({ snapshot, catalog, selectedBranch });
-
-  const element = await WorkPage({ params: Promise.resolve({ workId: "work-1" }) });
-
-  expect(element.props.attachment).toBeNull();
-  expect(element.props.attachmentNotice).toBeUndefined();
-});
-
-test("does not turn an attachment authentication error into a partial page", async () => {
-  const snapshot = { report: { overview: { work_id: "work-1" } } } as never;
-  const selectedBranch = { branch_id: "branch-1", is_delivery: true } as never;
-  const catalog = { branches: [selectedBranch] } as never;
-  const attachmentError = new AstraApiError(
-    401,
-    "authentication_required",
-    "/v1/works/work-1/branches/branch-1/attachments",
-    "authentication_required",
-    "authentication",
-  );
-  const sdk = {
-    attachWorkBranch: vi.fn().mockRejectedValue(attachmentError),
-    getWorkBranchActivity: vi.fn().mockResolvedValue(null),
-    getWorkBranchExecution: vi.fn().mockResolvedValue(null),
-    getWorkBranchTranscript: vi.fn().mockResolvedValue(null),
-    listArchivedWorkBranches: vi.fn().mockResolvedValue(null),
-    getWorkBranchInteractions: vi.fn().mockResolvedValue(null),
-  } as never;
-  requireClient.mockResolvedValue({ sdk } as never);
-  loadPresentation.mockResolvedValue({ snapshot, catalog, selectedBranch });
-
-  await expect(
-    WorkPage({ params: Promise.resolve({ workId: "work-1" }) }),
-  ).rejects.toBe(attachmentError);
 });

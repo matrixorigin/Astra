@@ -64,7 +64,7 @@ export function WorkStartPage() {
           </h1>
           <p className="mt-3 max-w-xl text-sm leading-6 text-text-secondary">
             State the result and important constraints. Astra will begin with one
-            durable item, then propose Done-when criteria and tasks as the work
+            durable item, then refine the tasks as the work
             becomes concrete.
           </p>
         </div>

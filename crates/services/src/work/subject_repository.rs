@@ -84,12 +84,13 @@ fn decode_subject(
 }
 
 async fn load_context(
-    repository: &DatabaseWorkRepository,
+    executor: impl sqlx::Executor<'_, Database = sqlx::MySql>,
+    lock: bool,
     owner_id: &WorkOwnerId,
     work_id: &WorkId,
     branch_id: &WorkBranchId,
 ) -> Result<SubjectContext, WorkRepositoryError> {
-    let row = query(
+    let statement =
         "SELECT b.branch_revision, b.current_graph_revision,
                 CASE WHEN w.archived_at IS NULL AND b.archived_at IS NULL THEN 0 ELSE 1 END AS archived,
                 b.subject_record_revision, b.subject_branch_revision, b.subject_graph_revision,
@@ -100,12 +101,17 @@ async fn load_context(
          LEFT JOIN work_branches b
            ON b.owner_id = w.owner_id AND b.work_id = w.work_id AND b.branch_id = ?
          WHERE w.owner_id = ? AND w.work_id = ?
-         LIMIT 1"
-    )
+         LIMIT 1";
+    let sql = if lock {
+        std::borrow::Cow::Owned(format!("{statement} FOR UPDATE"))
+    } else {
+        std::borrow::Cow::Borrowed(statement)
+    };
+    let row = query(sqlx::AssertSqlSafe(sql))
         .bind(branch_id.as_str())
         .bind(owner_id.as_str())
         .bind(work_id.as_str())
-        .fetch_optional(repository.pool.get())
+        .fetch_optional(executor)
         .await
         .map_err(|source| WorkRepositoryError::persistence("load Work branch subject", source))?
         .ok_or(WorkRepositoryError::NotFound)?;
@@ -183,7 +189,7 @@ pub(super) async fn load_branch_subject(
     work_id: &WorkId,
     branch_id: &WorkBranchId,
 ) -> Result<Option<WorkBranchSubject>, WorkRepositoryError> {
-    let context = load_context(repository, owner_id, work_id, branch_id).await?;
+    let context = load_context(repository.pool.get(), false, owner_id, work_id, branch_id).await?;
     if context.archived {
         return Err(WorkRepositoryError::Archived);
     }
@@ -194,14 +200,21 @@ pub(super) async fn set_branch_subject(
     repository: &DatabaseWorkRepository,
     change: WorkBranchSubjectChange,
 ) -> Result<WorkBranchSubject, WorkRepositoryError> {
+    let mut transaction = repository.pool.get().begin().await.map_err(|source| {
+        WorkRepositoryError::persistence("begin branch subject transaction", source)
+    })?;
     let context = load_context(
-        repository,
+        &mut *transaction,
+        true,
         &change.owner_id,
         &change.work_id,
         &change.branch_id,
     )
     .await?;
     if let Some(existing) = classify_context(&context, &change)? {
+        transaction.commit().await.map_err(|source| {
+            WorkRepositoryError::persistence("release branch subject lock", source)
+        })?;
         return Ok(existing);
     }
     let next_branch_revision = change
@@ -220,9 +233,6 @@ pub(super) async fn set_branch_subject(
     let created_at = context
         .subject
         .map_or(updated_at, |subject| subject.created_at);
-    let mut transaction = repository.pool.get().begin().await.map_err(|source| {
-        WorkRepositoryError::persistence("begin branch subject transaction", source)
-    })?;
     let update = query(
         "UPDATE work_branches
          SET branch_revision = ?, updated_at = ?,
@@ -255,7 +265,8 @@ pub(super) async fn set_branch_subject(
             WorkRepositoryError::persistence("rollback stale branch subject transaction", source)
         })?;
         let current = load_context(
-            repository,
+            repository.pool.get(),
+            false,
             &change.owner_id,
             &change.work_id,
             &change.branch_id,
@@ -279,7 +290,7 @@ pub(super) async fn set_branch_subject(
             kind: WorkEventKind::SubjectChanged,
             work_revision: None,
             goal_revision: None,
-            criterion_set_revision: None,
+
             branch_revision: Some(next_branch_revision),
             graph_revision: Some(change.graph_revision),
             source_ref: change.source_ref.clone(),
@@ -412,7 +423,7 @@ pub(super) async fn invalidate_branch_subject(
             kind: WorkEventKind::SubjectChanged,
             work_revision: None,
             goal_revision: None,
-            criterion_set_revision: None,
+
             branch_revision: Some(next_branch_revision),
             graph_revision: Some(graph_revision),
             source_ref: invalidation.source_ref,

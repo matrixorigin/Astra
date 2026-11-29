@@ -16,7 +16,7 @@ const METRIC_STANDALONE_COMPLETIONS_TOTAL: &str = "astra_llm_standalone_completi
 pub(super) fn register_metrics(registry: &astra_turn_core::pipeline_metrics::MetricsRegistry) {
     registry.register_counter(
         METRIC_STANDALONE_COMPLETIONS_TOTAL,
-        "Standalone completion requests after provider admission by outcome.",
+        "Standalone completion requests by outcome.",
     );
 }
 
@@ -35,40 +35,6 @@ fn completion_timeout(timeout_ms: u64) -> Result<Duration, (StatusCode, Json<Err
         ));
     }
     Ok(Duration::from_millis(timeout_ms))
-}
-
-fn completion_admission_estimated_tokens(
-    messages: &[serde_json::Value],
-    max_output_tokens: u32,
-) -> u64 {
-    crate::prompts::estimate_wire_input_tokens(messages, 0)
-        .saturating_add(max_output_tokens as usize)
-        .try_into()
-        .unwrap_or(u64::MAX)
-}
-
-fn provider_admission_http_error(
-    error: astra_core::ClassifiedError,
-) -> (StatusCode, Json<ErrorResponse>) {
-    let (status, error_code) = match error.kind {
-        astra_core::ErrorKind::RateLimit => {
-            (StatusCode::TOO_MANY_REQUESTS, "model_provider_limited")
-        }
-        astra_core::ErrorKind::DatabaseError => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "model_provider_admission_unavailable",
-        ),
-        _ => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "model_provider_admission_rejected",
-        ),
-    };
-    crate::error_response_coded_with_metadata(
-        status,
-        "LLM provider admission rejected this request",
-        error_code,
-        serde_json::json!({"error_kind": error.kind}),
-    )
 }
 
 /// `POST /v1/chat/completions` — lightweight LLM proxy.
@@ -224,24 +190,10 @@ pub(super) async fn completions_handler(
     let invocation_scope = request.invocation_scope();
     let purpose = request.purpose();
 
-    // Use the same provider capacity policy as agent turns. This gate runs
-    // before durable admission and provider I/O, so a rejected request cannot
-    // reserve lifecycle state or consume provider capacity.
     let requested_temperature = request.temperature;
     let default_temperature = request.temperature_or_default();
     let mut messages = request.messages;
     crate::turn::llm::client::strip_empty_assistant_tool_calls(&mut messages);
-    let admission_estimated_tokens = completion_admission_estimated_tokens(&messages, max_tokens);
-    crate::llm_provider_admission::admit_llm_provider_request(
-        Some(shared_pool),
-        &admitted.provider,
-        &admitted.model_name,
-        admission_estimated_tokens,
-        crate::turn::llm::client::LlmCancel::None,
-    )
-    .await
-    .map_err(provider_admission_http_error)?;
-
     let durable_ledger = crate::turn::llm::durable::DurableInferenceLedger::new(
         shared_pool.clone(),
         user.user_id,
@@ -308,11 +260,6 @@ pub(super) async fn completions_handler(
     let content = parsed.full_text;
     let finish_reason = parsed.finish_reason.unwrap_or_else(|| "stop".to_string());
     let usage = completion_usage(&parsed.usage, parsed.usage_presence);
-    crate::llm_provider_admission::record_llm_provider_admission_calibration(
-        admission_estimated_tokens,
-        &parsed.usage,
-    );
-
     Ok(Json(CompletionResponse {
         judgment_provenance: parsed.judgment_provenance,
         id: response_id,
@@ -450,11 +397,7 @@ mod tests {
             ErrorKind::DatabaseError,
             ErrorKind::ContractViolation,
         ] {
-            for map in [
-                provider_request_http_error,
-                provider_admission_http_error,
-                inference_ledger_http_error,
-            ] {
+            for map in [provider_request_http_error, inference_ledger_http_error] {
                 let (_, body) = map(ClassifiedError::new(kind, "private-provider-sentinel"));
                 assert_eq!(body.metadata, Some(json!({"error_kind":kind})));
             }
@@ -814,32 +757,6 @@ mod tests {
                 Some("invalid_completion_deadline")
             );
         }
-    }
-
-    #[test]
-    fn completion_admission_estimate_covers_prompt_and_server_bounded_output() {
-        let messages = vec![json!({"role": "user", "content": "classify this request"})];
-        let estimate = completion_admission_estimated_tokens(&messages, 64);
-        let expected = (crate::prompts::estimate_wire_input_tokens(&messages, 0) + 64) as u64;
-        assert_eq!(estimate, expected);
-        assert!(estimate >= 64);
-        assert!(
-            estimate < 14_000,
-            "opaque completion requests must not inherit the agent system-prompt estimate"
-        );
-    }
-
-    #[test]
-    fn provider_admission_rate_limit_is_visible_to_completion_clients() {
-        let error = provider_admission_http_error(astra_core::ClassifiedError::new(
-            astra_core::ErrorKind::RateLimit,
-            "provider capacity exhausted",
-        ));
-        assert_eq!(error.0, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(
-            error.1.error_code.as_deref(),
-            Some("model_provider_limited")
-        );
     }
 
     #[tokio::test]

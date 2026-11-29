@@ -24,10 +24,6 @@ function item(
     terminal: false,
     run: null,
   },
-  verification: WorkTaskGraphItemV2["verification"] = {
-    status: "unknown",
-    latest_check: null,
-  },
   delivery: WorkTaskGraphItemV2["delivery"] = {
     status: "unreported",
     summary: null,
@@ -44,7 +40,6 @@ function item(
     declaration_state: "active",
     execution,
     delivery,
-    verification,
   };
 }
 
@@ -57,13 +52,9 @@ function page(overrides: Partial<WorkTaskGraphPageV2> = {}): WorkTaskGraphPageV2
       work_revision: 2,
       goal_revision: 1,
       goal: "Ship the change",
-      criteria_set_revision: 1,
-      criteria_member_count: 1,
-      criteria_manifest_hash: `sha256:${"a".repeat(64)}`,
       branch_id: "branch-1",
       branch_revision: 2,
       branch_goal_revision: 1,
-      branch_criteria_set_revision: 1,
       branch_basis_graph_revision: 1,
       graph_revision: 2,
       graph_item_count: 2,
@@ -100,7 +91,7 @@ beforeEach(() => {
   refreshHead.mockReset();
 });
 
-test("keeps execution completion distinct from current verification evidence", () => {
+test("shows a delivered terminal attempt as completed", () => {
   const completed = item("root", "Implement change", {
     status: "completed",
     terminal: true,
@@ -112,7 +103,7 @@ test("keeps execution completion distinct from current verification evidence", (
       last_event_idx: 9,
       updated_at: "2026-08-03T00:00:00Z",
     },
-  }, undefined, {
+  }, {
     status: "delivered",
     summary: "Implementation delivered.",
     blocker_kind: null,
@@ -126,11 +117,12 @@ test("keeps execution completion distinct from current verification evidence", (
 
   render(<WorkTaskGraph initial={initial} />);
 
-  expect(screen.getByText("Needs verification")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: /history/i }));
+  expect(screen.getByText("Completed")).toBeInTheDocument();
   expect(screen.queryByText("Verified")).not.toBeInTheDocument();
   expect(
-    screen.getByRole("button", { name: "Needs attention 1" }),
-  ).toBeInTheDocument();
+    screen.queryByRole("button", { name: "Needs attention 1" }),
+  ).not.toBeInTheDocument();
   expect(refreshHead).not.toHaveBeenCalled();
 });
 
@@ -178,7 +170,6 @@ test("renders a typed blocked delivery and its actionable capability fact", () =
         updated_at: "2026-08-03T00:00:04Z",
       },
     },
-    undefined,
     {
       status: "blocked",
       summary: "The remote fetch capability is unavailable.",

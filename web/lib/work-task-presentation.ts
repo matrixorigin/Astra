@@ -5,16 +5,14 @@ export type WorkTaskTone = "neutral" | "running" | "warning" | "danger" | "succe
 export type WorkTaskPresentation = {
   label: string;
   tone: WorkTaskTone;
-  verified: boolean;
   needsAttention: boolean;
 };
 
 /**
- * Project the three independent Task facts into one user-facing state.
+ * Project the declared, execution, and delivery facts into one user-facing state.
  *
  * Declared state owns whether the item still exists, execution owns whether an
- * attempt is active/terminal, delivery owns what that attempt produced, and
- * verification owns whether current evidence supports the result. A terminal
+ * attempt is active or terminal, and delivery owns what that attempt produced. A terminal
  * Run alone is deliberately never presented as completed work.
  */
 export function workTaskPresentation(item: WorkTaskGraphItemV2): WorkTaskPresentation {
@@ -22,32 +20,31 @@ export function workTaskPresentation(item: WorkTaskGraphItemV2): WorkTaskPresent
     return {
       label: item.declaration_state === "cancelled" ? "Cancelled" : "Replaced",
       tone: "neutral",
-      verified: false,
       needsAttention: false,
     };
   }
 
   if (item.delivery.status === "blocked") {
-    return { label: "Blocked", tone: "warning", verified: false, needsAttention: true };
+    return { label: "Blocked", tone: "warning", needsAttention: true };
   }
   if (item.delivery.status === "failed") {
-    return { label: "Failed", tone: "danger", verified: false, needsAttention: true };
+    return { label: "Failed", tone: "danger", needsAttention: true };
   }
 
   switch (item.execution.status) {
     case "running":
     case "delegated":
-      return { label: "Working", tone: "running", verified: false, needsAttention: false };
+      return { label: "Working", tone: "running", needsAttention: false };
     case "waiting":
-      return { label: "Waiting", tone: "warning", verified: false, needsAttention: true };
+      return { label: "Waiting", tone: "warning", needsAttention: true };
     case "paused":
-      return { label: "Paused", tone: "warning", verified: false, needsAttention: true };
+      return { label: "Paused", tone: "warning", needsAttention: true };
     case "failed":
-      return { label: "Failed", tone: "danger", verified: false, needsAttention: true };
+      return { label: "Failed", tone: "danger", needsAttention: true };
     case "cancelled":
-      return { label: "Cancelled", tone: "warning", verified: false, needsAttention: true };
+      return { label: "Cancelled", tone: "warning", needsAttention: true };
     case "not_started":
-      return { label: "Planned", tone: "neutral", verified: false, needsAttention: false };
+      return { label: "Planned", tone: "neutral", needsAttention: false };
     case "completed":
       break;
   }
@@ -56,34 +53,11 @@ export function workTaskPresentation(item: WorkTaskGraphItemV2): WorkTaskPresent
     return {
       label: "Result not reported",
       tone: "warning",
-      verified: false,
       needsAttention: true,
     };
   }
 
-  const check = item.verification.latest_check;
-  if (
-    item.verification.status === "evidence_available" &&
-    check?.freshness === "current" &&
-    check.outcome === "passed" &&
-    check.coverage === "complete" &&
-    check.evidence_ref_count > 0
-  ) {
-    return { label: "Verified", tone: "success", verified: true, needsAttention: false };
-  }
-  if (
-    item.verification.status === "evidence_available" &&
-    check?.freshness === "current" &&
-    check.outcome !== "passed"
-  ) {
-    return { label: "Check failed", tone: "danger", verified: false, needsAttention: true };
-  }
-  return {
-    label: item.verification.status === "stale_evidence" ? "Needs recheck" : "Needs verification",
-    tone: "warning",
-    verified: false,
-    needsAttention: true,
-  };
+  return { label: "Completed", tone: "success", needsAttention: false };
 }
 
 export function workTaskNeedsAttention(item: WorkTaskGraphItemV2): boolean {
@@ -91,24 +65,23 @@ export function workTaskNeedsAttention(item: WorkTaskGraphItemV2): boolean {
 }
 
 export function isWorkTaskOpen(item: WorkTaskGraphItemV2): boolean {
-  const state = workTaskPresentation(item);
-  return item.declaration_state === "active" && !state.verified;
+  return item.declaration_state === "active" &&
+    (item.execution.status !== "completed" || item.delivery.status !== "delivered");
 }
 
 export function workTaskCounts(items: WorkTaskGraphItemV2[]) {
   let working = 0;
   let planned = 0;
   let attention = 0;
-  let verified = 0;
+  let completed = 0;
   let open = 0;
   for (const item of items) {
-    const state = workTaskPresentation(item);
     if (item.declaration_state !== "active") continue;
-    if (state.verified) verified += 1;
-    else open += 1;
-    if (["running", "delegated"].includes(item.execution.status)) working += 1;
+    if (isWorkTaskOpen(item)) open += 1;
+    else completed += 1;
+    if (item.execution.status === "running" || item.execution.status === "delegated") working += 1;
     if (item.execution.status === "not_started") planned += 1;
-    if (state.needsAttention) attention += 1;
+    if (workTaskNeedsAttention(item)) attention += 1;
   }
-  return { working, planned, attention, verified, open };
+  return { working, planned, attention, completed, open };
 }

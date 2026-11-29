@@ -308,7 +308,7 @@ pub(super) async fn change_branch_retention(
             kind: change.kind.event_kind(),
             work_revision: Some(result_work_revision),
             goal_revision: None,
-            criterion_set_revision: None,
+
             branch_revision: Some(result_branch_revision),
             graph_revision: None,
             source_ref: change.request_id.clone(),

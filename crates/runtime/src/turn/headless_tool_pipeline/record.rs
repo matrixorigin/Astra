@@ -568,7 +568,6 @@ fn work_receipt_for_model(tool_name: &str, content: &str) -> Option<String> {
             "branch_id",
             "graph_revision",
             "kind",
-            "criteria_member_count",
         ] {
             if let Some(value) = board.get(name) {
                 projected.insert(name.to_string(), value.clone());
@@ -2089,7 +2088,6 @@ mod tests {
             "kind": "snapshot",
             "goal": "Deliver the change",
             "graph_revision": 2,
-            "criteria_member_count": 0,
             "tasks": [{
                 "item_id": "task-1",
                 "item_revision": 1,
@@ -2151,7 +2149,6 @@ mod tests {
                 "kind": "snapshot",
                 "goal": "Deliver the change",
                 "graph_revision": 2,
-                "criteria_member_count": 0,
                 "tasks": [{"item_id": "task-1"}]
             }
         })

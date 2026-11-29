@@ -1,6 +1,7 @@
 "use server";
 
 import {
+  type WorkBranchAttachmentV1,
   type WorkBranchControlBasisV1,
   type WorkArchivedBranchCursorV1,
   type WorkArchivedBranchPageV1,
@@ -18,37 +19,20 @@ import {
   type WorkBranchComparisonReportV2,
   type WorkDeliverySelectionReceiptV1,
   type WorkConversationHeadV1,
-  type WorkCriteriaProposalDecisionInput,
-  type WorkCriteriaProposalDetailV1,
-  type WorkCriteriaProposalSummaryV1,
   type WorkTranscriptPageV1,
   type WorkTaskGraphCursorV1,
   type WorkTaskGraphPageV2,
   decodeWorkBranchComparisonReportV2,
   decodeWorkConversationHeadV1,
 } from "@astra/sdk";
+import { cookies, headers } from "next/headers";
+import { WEB_CLIENT_ID_COOKIE, WEB_CLIENT_ID_HEADER } from "@/lib/runtime-config";
 import { requireRuntimeClient } from "@/lib/runtime-client";
 import {
   classifyWorkActionError,
   WORK_OBSERVATION_TIMEOUT_MS,
   type WorkActionError,
 } from "@/lib/work-action-error";
-import {
-  getWorkBranchPresentation,
-  type WorkOverviewSnapshot,
-} from "@/lib/work-overview";
-
-export type LoadCriteriaProposalResult =
-  | { ok: true; detail: WorkCriteriaProposalDetailV1 }
-  | WorkActionError;
-
-export type ResolveCriteriaProposalResult =
-  | {
-      ok: true;
-      detail: WorkCriteriaProposalDetailV1;
-      snapshot: WorkOverviewSnapshot;
-    }
-  | WorkActionError;
 
 export type LoadWorkTranscriptResult =
   | { ok: true; page: WorkTranscriptPageV1 }
@@ -242,6 +226,42 @@ export async function refreshWorkBranchInteractionsAction(
       ok: true,
       page: await runtime.sdk.getWorkBranchInteractions(input.workId, input.branchId, {
         signal: AbortSignal.timeout(WORK_OBSERVATION_TIMEOUT_MS),
+      }),
+    };
+  } catch (error) {
+    const known = classifyWorkActionError(error);
+    if (known) return known;
+    throw error;
+  }
+}
+
+/** Attach only when the operator chooses to interact with the branch. */
+export async function attachWorkBranchAction(
+  input: WorkBranchIdentityInput,
+): Promise<{ ok: true; attachment: WorkBranchAttachmentV1 } | WorkActionError> {
+  if (!validWorkBranchIdentity(input)) {
+    return { ok: false, status: 400, code: "invalid_work_branch", retryable: false };
+  }
+  const [requestHeaders, cookieStore] = await Promise.all([headers(), cookies()]);
+  const clientId = [
+    requestHeaders.get(WEB_CLIENT_ID_HEADER),
+    cookieStore.get(WEB_CLIENT_ID_COOKIE)?.value,
+  ].find((value): value is string =>
+    typeof value === "string" && /^[A-Za-z0-9._:-]{1,128}$/u.test(value),
+  ) ?? crypto.randomUUID();
+
+  try {
+    const runtime = await requireRuntimeClient({
+      auth: "required",
+      operation: "connect to Work branch",
+    });
+    const { workId, branchId } = input;
+    return {
+      ok: true,
+      attachment: await runtime.sdk.attachWorkBranch(workId, branchId, {
+        requestId: `web-open:${clientId}:${workId}:${branchId}`,
+        clientId,
+        surface: "web",
       }),
     };
   } catch (error) {
@@ -597,20 +617,6 @@ type WorkBranchDeletionOperationInput = {
   workId: string;
   branchId: string;
   operationId: string;
-};
-
-type LoadCriteriaProposalInput = {
-  workId: string;
-  branchId: string;
-  proposalId: string;
-};
-
-type ResolveCriteriaProposalInput = {
-  workId: string;
-  branchId: string;
-  proposal: WorkCriteriaProposalSummaryV1;
-  decision: WorkCriteriaProposalDecisionInput["decision"];
-  requestId: string;
 };
 
 type LoadWorkTranscriptInput = {
@@ -1143,7 +1149,6 @@ export async function selectWorkDeliveryAction(
         expectedWorkRevision: parsed.comparison.work_revision,
         expectedBranchRevision: candidate.branch_revision,
         expectedGoalRevision: candidate.goal_revision_ref,
-        expectedCriteriaSetRevision: candidate.criteria.revision,
         expectedGraphRevision: candidate.graph.current_revision,
         expectedSubject:
           candidate.subject === null
@@ -1153,8 +1158,6 @@ export async function selectWorkDeliveryAction(
                 subjectRef: candidate.subject.subject_ref,
                 subjectRevision: candidate.subject.subject_revision,
               },
-        expectedEvidenceManifestHash:
-          parsed.comparison.left_evidence.manifest_hash,
       }),
     };
   } catch (error) {
@@ -1400,56 +1403,6 @@ export async function loadWorkTranscriptPageAction(
         limit: 50,
       }),
     };
-  } catch (error) {
-    const known = classifyWorkActionError(error);
-    if (known) return known;
-    throw error;
-  }
-}
-
-export async function loadCriteriaProposalAction(
-  input: LoadCriteriaProposalInput,
-): Promise<LoadCriteriaProposalResult> {
-  try {
-    const runtime = await requireRuntimeClient({
-      auth: "required",
-      operation: "review suggested Done-when criteria",
-    });
-    return {
-      ok: true,
-      detail: await runtime.sdk.getWorkCriteriaProposal(
-        input.workId,
-        input.branchId,
-        input.proposalId,
-      ),
-    };
-  } catch (error) {
-    const known = classifyWorkActionError(error);
-    if (known) return known;
-    throw error;
-  }
-}
-
-export async function resolveCriteriaProposalAction(
-  input: ResolveCriteriaProposalInput,
-): Promise<ResolveCriteriaProposalResult> {
-  try {
-    const runtime = await requireRuntimeClient({
-      auth: "required",
-      operation: `${input.decision} suggested Done-when criteria`,
-    });
-    const detail = await runtime.sdk.resolveWorkCriteriaProposal(
-      input.workId,
-      input.branchId,
-      input.proposal,
-      { requestId: input.requestId, decision: input.decision },
-    );
-    const { snapshot } = await getWorkBranchPresentation(
-      runtime.sdk,
-      input.workId,
-      input.branchId,
-    );
-    return { ok: true, detail, snapshot };
   } catch (error) {
     const known = classifyWorkActionError(error);
     if (known) return known;
