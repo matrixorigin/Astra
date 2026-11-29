@@ -715,6 +715,8 @@ export class AstraClient {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ refresh_token: revision.refreshToken }),
+        // A shared refresh has its own budget. Caller cancellation only removes that waiter.
+        signal: AbortSignal.timeout(30_000),
         cache: "no-store",
         redirect: "error", // Never forward refresh credentials to a redirect target.
       });

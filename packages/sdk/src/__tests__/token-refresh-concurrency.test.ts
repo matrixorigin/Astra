@@ -287,6 +287,48 @@ test.each(['http', 'network'] as const)('failed %s refresh is shared but a later
   expect(refreshCount).toBe(2);
 });
 
+test('a stalled refresh body releases joined callers at the shared deadline', async () => {
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
+  let refreshes = 0;
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/auth/refresh')) {
+      if (++refreshes > 1) return Response.json(rotated);
+      const signal = init?.signal;
+      return new Response(new ReadableStream({
+        start(controller) {
+          signal?.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+          controller.enqueue(new TextEncoder().encode('{"access_token":'));
+        },
+      }));
+    }
+    return authorization(init) === 'Bearer old-access' ? unauthorized() : new Response('ok');
+  });
+  vi.stubGlobal('fetch', fetch);
+  const client = new AstraClient({
+    baseUrl: 'https://example.test', accessToken: 'old-access', refreshToken: 'old-refresh',
+  });
+  const caller = new AbortController();
+  try {
+    const cancelled = client.fetchResponse('/first', { signal: caller.signal }).catch(error => error);
+    const waiting = client.fetchResponse('/second');
+    await vi.waitFor(() => expect(timeout).toHaveBeenCalledWith(30_000));
+    expect(fetch).toHaveBeenCalledTimes(3);
+    caller.abort();
+    expect(await cancelled).toBe(caller.signal.reason);
+    expect(deadline.signal.aborted).toBe(false);
+
+    deadline.abort(new DOMException('Refresh timed out', 'TimeoutError'));
+    const rejected = await waiting;
+    expect(rejected.status).toBe(401);
+    expect(await rejected.json()).toEqual({ detail: 'expired' });
+    expect((await client.fetchResponse('/later')).status).toBe(200);
+    expect(refreshes).toBe(2);
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
 test.each(['setTokens', 'login', 'register', 'logout'] as const)(
   'a refresh started before %s cannot restore the previous credentials', async (action) => {
     const refresh = deferred<Response>();
