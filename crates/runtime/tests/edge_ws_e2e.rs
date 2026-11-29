@@ -2591,6 +2591,12 @@ async fn progressing_relays_yield_shared_capacity_at_their_request_deadlines() {
     let mut buffer = vec![0; 128 * 1024];
     for step in 0..12 {
         for (socket, _) in &mut slow {
+            // The Runner still sends heartbeats while it receives a partial
+            // tool frame. Only the downstream transfer is slow in this case.
+            socket
+                .send(Message::Text(r#"{"type":"edge_ping"}"#.into()))
+                .await
+                .unwrap();
             tokio::time::timeout(
                 Duration::from_secs(5),
                 socket.get_mut().read_exact(&mut buffer),
