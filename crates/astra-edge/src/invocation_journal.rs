@@ -557,12 +557,33 @@ impl EdgeInvocationJournal {
             .flatten()
     }
 
-    pub(crate) fn pending_results(&self) -> Result<Vec<PendingResult>, JournalError> {
+    pub(crate) fn pending_receipts(&self) -> impl Iterator<Item = (&str, u64)> {
         self.state
             .records
             .iter()
             .filter(|(_, record)| record.is_awaiting_ack())
-            .map(|(request_id, record)| self.pending_result(request_id, record))
+            .map(|(request_id, record)| (request_id.as_str(), record.delivery_generation))
+    }
+
+    pub(crate) fn replay_result(
+        &self,
+        request_id: &str,
+        delivery_generation: u64,
+    ) -> Result<Option<PendingResult>, JournalError> {
+        self.state
+            .records
+            .get(request_id)
+            .filter(|record| {
+                record.is_awaiting_ack() && record.delivery_generation == delivery_generation
+            })
+            .map(|record| self.pending_result(request_id, record))
+            .transpose()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_results(&self) -> Result<Vec<PendingResult>, JournalError> {
+        self.pending_receipts()
+            .map(|(request_id, _)| self.pending_result(request_id, &self.state.records[request_id]))
             .collect()
     }
 
@@ -1350,9 +1371,31 @@ mod tests {
         drop(journal);
 
         let mut restored = EdgeInvocationJournal::open(path).await.unwrap();
-        assert_eq!(restored.pending_results().unwrap().len(), 1);
+        let queued = restored
+            .pending_receipts()
+            .map(|(id, generation)| (id.to_owned(), generation))
+            .collect::<Vec<_>>();
+        assert_eq!(queued, vec![(request_id.clone(), 7)]);
         assert!(!restored.acknowledge(&request_id, 6).await.unwrap());
-        assert!(restored.acknowledge(&request_id, 7).await.unwrap());
+        assert!(matches!(
+            restored
+                .prepare(
+                    &request_id, &identity, 8, "read_file", &json!({"path":"a"}),
+                    None, None, None,
+                )
+                .await
+                .unwrap(),
+            PrepareOutcome::Replay(result) if result.output == "body"
+        ));
+        assert!(
+            restored
+                .replay_result(&queued[0].0, queued[0].1)
+                .unwrap()
+                .is_none()
+        );
+        assert!(restored.replay_result(&request_id, 8).unwrap().is_some());
+        assert!(restored.acknowledge(&request_id, 8).await.unwrap());
+        assert!(restored.replay_result(&request_id, 8).unwrap().is_none());
         assert!(restored.pending_results().unwrap().is_empty());
     }
 

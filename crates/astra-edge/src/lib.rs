@@ -8,7 +8,7 @@ mod transport;
 pub use transport::{EdgeSocket, connect_edge_socket, upgrade_edge_socket};
 
 use astra_server_types::edge_ws_protocol::{
-    EDGE_HEARTBEAT_INTERVAL_SECS, EdgeClientMessage, EdgeServerMessage,
+    EDGE_HEARTBEAT_INTERVAL_SECS, EDGE_RECEIVE_IDLE_SECS, EdgeClientMessage, EdgeServerMessage,
 };
 use astra_turn_types::{ProviderStageInput, ProviderStageInputAck};
 use futures_util::{SinkExt, StreamExt, future::BoxFuture};
@@ -45,9 +45,7 @@ pub async fn has_pending_invocation_results(path: PathBuf) -> bool {
         return false;
     }
     match EdgeInvocationJournal::open(path).await {
-        Ok(journal) => journal
-            .pending_results()
-            .map_or(true, |results| !results.is_empty()),
+        Ok(journal) => journal.status().awaiting_ack > 0,
         Err(_) => true,
     }
 }
@@ -173,14 +171,27 @@ pub async fn authenticate_connection(
             ))
             .await
             .map_err(EdgeAuthenticationError::Transport)?;
-        let response = match socket.websocket.next().await {
-            Some(Ok(Message::Text(text))) => serde_json::from_str::<EdgeServerMessage>(&text)
-                .map_err(|_| EdgeAuthenticationError::Protocol)?,
-            Some(Err(error)) => return Err(EdgeAuthenticationError::Transport(error)),
-            None | Some(Ok(Message::Close(_))) => {
-                return Err(EdgeAuthenticationError::ClosedBeforeAuthentication);
+        let response = loop {
+            match socket.websocket.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    break serde_json::from_str::<EdgeServerMessage>(&text)
+                        .map_err(|_| EdgeAuthenticationError::Protocol)?;
+                }
+                Some(Ok(Message::Ping(_))) => {
+                    // Tungstenite queued its automatic protocol Pong.
+                    socket
+                        .websocket
+                        .flush()
+                        .await
+                        .map_err(EdgeAuthenticationError::Transport)?;
+                }
+                Some(Ok(Message::Pong(_))) => {}
+                Some(Err(error)) => return Err(EdgeAuthenticationError::Transport(error)),
+                None | Some(Ok(Message::Close(_))) => {
+                    return Err(EdgeAuthenticationError::ClosedBeforeAuthentication);
+                }
+                _ => return Err(EdgeAuthenticationError::Protocol),
             }
-            _ => return Err(EdgeAuthenticationError::Protocol),
         };
         match response {
             EdgeServerMessage::AuthOk {
@@ -217,15 +228,15 @@ pub async fn authenticate_connection(
 }
 
 /// Account is the actual AuthOk identity, not a caller-local fallback.
-pub struct EdgeConnectionContext {
+pub struct EdgeConnectionContext<'a> {
     pub account_id: String,
     pub edge_agent_id: String,
     pub workspace_dir: PathBuf,
     pub journal_path: PathBuf,
     /// Signals installed consumer readiness after journal recovery/replay.
     pub ready: Option<oneshot::Sender<()>>,
-    /// Withdraws host readiness when the attachment ends, before settlement.
-    pub on_detach: Option<fn()>,
+    /// Runs when the socket stops serving, with its serving duration, before settlement.
+    pub on_detach: Option<&'a mut (dyn FnMut(Duration) + Send + Sync)>,
 }
 
 /// Exact transport envelope; a host must not reinterpret IDs or renew budget.
@@ -524,7 +535,7 @@ pub struct EdgeInvocationOwner {
 
 impl EdgeInvocationOwner {
     pub async fn open(
-        context: &EdgeConnectionContext,
+        context: &EdgeConnectionContext<'_>,
         executor: Arc<dyn EdgeInvocationExecutor>,
     ) -> Result<Self, EdgeConnectionError> {
         let (completed_tx, completed_rx) = mpsc::channel::<CompletedEdgeInvocation>(1_024);
@@ -588,7 +599,7 @@ impl EdgeInvocationOwner {
     pub async fn serve_connection(
         &mut self,
         socket: EdgeSocket,
-        context: EdgeConnectionContext,
+        context: EdgeConnectionContext<'_>,
         shutdown: CancellationToken,
         drain: Option<CancellationToken>,
     ) -> Result<(), EdgeConnectionError> {
@@ -602,11 +613,7 @@ impl EdgeInvocationOwner {
         if !self.journal_writable {
             return Err("Edge invocation journal requires recovery before reconnect".into());
         }
-        let on_detach = context.on_detach;
         let result = serve_connection_on_owner(self, socket, context, shutdown, drain).await;
-        if let Some(on_detach) = on_detach {
-            on_detach();
-        }
         // An incomplete WAL append must not be followed by another append,
         // including on a replacement transport or during final settlement.
         if matches!(
@@ -656,7 +663,7 @@ impl EdgeInvocationOwner {
 /// active invocations, persists their actual results and joins owned work.
 pub async fn serve_connection(
     socket: EdgeSocket,
-    context: EdgeConnectionContext,
+    context: EdgeConnectionContext<'_>,
     executor: Arc<dyn EdgeInvocationExecutor>,
     shutdown: CancellationToken,
 ) -> Result<(), EdgeConnectionError> {
@@ -670,7 +677,7 @@ pub async fn serve_connection(
 /// owner for user/session teardown and still cancels active work.
 pub async fn serve_connection_with_drain(
     socket: EdgeSocket,
-    context: EdgeConnectionContext,
+    context: EdgeConnectionContext<'_>,
     executor: Arc<dyn EdgeInvocationExecutor>,
     shutdown: CancellationToken,
     drain: Option<CancellationToken>,
@@ -725,7 +732,7 @@ where
 async fn serve_connection_on_owner(
     owner: &mut EdgeInvocationOwner,
     socket: EdgeSocket,
-    mut context: EdgeConnectionContext,
+    mut context: EdgeConnectionContext<'_>,
     shutdown: CancellationToken,
     drain: Option<CancellationToken>,
 ) -> Result<(), EdgeConnectionError> {
@@ -757,15 +764,20 @@ async fn serve_connection_on_owner(
 
     // Replay through the normal loop so the Edge keeps reading journal
     // releases even when reconnect starts with a full outbox.
-    let mut replay = std::collections::VecDeque::from(journal.pending_results()?);
+    let mut replay = journal
+        .pending_receipts()
+        .map(|(id, generation)| (id.to_owned(), generation))
+        .collect::<std::collections::VecDeque<_>>();
 
     // Heartbeat ticker
     let mut heartbeat = tokio::time::interval(Duration::from_secs(EDGE_HEARTBEAT_INTERVAL_SECS));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let heartbeat_started = tokio::time::Instant::now();
+    let serving_started_at = tokio::time::Instant::now();
 
     tracing::info!(
+        edge_agent_id = %context.edge_agent_id,
         workspace = %context.workspace_dir.display(),
+        awaiting_ack = replay.len(),
         "Edge agent ready — waiting for tool calls"
     );
 
@@ -1136,8 +1148,13 @@ async fn serve_connection_on_owner(
                     Some(Ok(Message::Ping(data))) => {
                         send_connection_frame(&mut write, Message::Pong(data), &shutdown).await?;
                     }
-                    Some(Ok(Message::Close(_))) | None => {
-                        tracing::info!("Connection closed");
+                    Some(Ok(Message::Close(frame))) => {
+                        tracing::info!(reason = "peer_closed", code = ?frame.map(|frame| frame.code),
+                            "Edge connection ended; settling owned work");
+                        break;
+                    }
+                    None => {
+                        tracing::info!(reason = "receive_eof", "Edge connection ended; settling owned work");
                         break;
                     }
                     Some(Err(error)) => return Err(error.into()),
@@ -1164,27 +1181,31 @@ async fn serve_connection_on_owner(
                 send_connection_frame(&mut write, Message::Text(serde_json::to_string(&message)?.into()), &shutdown).await?;
             }
             _ = heartbeat.tick() => {
-                if heartbeat_started.max(received.last_read()).elapsed()
-                    >= Duration::from_secs(EDGE_HEARTBEAT_INTERVAL_SECS * 3)
-                {
-                    tracing::warn!("Edge stopped receiving server bytes; settling owned work");
+                let idle = serving_started_at.max(received.last_read()).elapsed();
+                if idle >= Duration::from_secs(EDGE_RECEIVE_IDLE_SECS) {
+                    tracing::warn!(reason = "receive_idle", receive_idle_ms = idle.as_millis() as u64,
+                        awaiting_ack = journal.status().awaiting_ack,
+                        "Edge stopped receiving server bytes; settling owned work");
                     break;
                 }
                 let ping = EdgeClientMessage::Ping {};
-                if send_connection_frame(&mut write, Message::Text(serde_json::to_string(&ping)?.into()), &shutdown).await.is_err() {
-                    tracing::warn!("Failed to send heartbeat");
-                    break;
-                }
+                send_connection_frame(&mut write, Message::Text(serde_json::to_string(&ping)?.into()), &shutdown).await?;
             }
             _ = std::future::ready(()), if !replay.is_empty() => {
-                let message = replay.pop_front().expect("pending result is present").into_message();
-                send_connection_frame(&mut write, Message::Text(serde_json::to_string(&message)?.into()), &shutdown).await?;
+                let (request_id, generation) = replay.pop_front().expect("pending result is present");
+                if let Some(pending) = journal.replay_result(&request_id, generation)? {
+                    let message = pending.into_message();
+                    send_connection_frame(&mut write, Message::Text(serde_json::to_string(&message)?.into()), &shutdown).await?;
+                }
             }
         }
         }
 
         Ok(())
     }.await;
+    if let Some(on_detach) = context.on_detach {
+        on_detach(serving_started_at.elapsed());
+    }
     capacity_cancel.cancel();
     while let Some(joined) = capacity_tasks.join_next().await {
         if let Err(error) = joined {
@@ -1571,9 +1592,7 @@ mod tests {
                 workspace_dir: server_workspace.clone(),
                 journal_path: server_journal.clone(),
                 ready: None,
-                on_detach: Some(|| {
-                    DETACHED.store(true, std::sync::atomic::Ordering::SeqCst);
-                }),
+                on_detach: None,
             };
             let mut owner = EdgeInvocationOwner::open(&context(), server_executor)
                 .await
@@ -1586,8 +1605,15 @@ mod tests {
                 }
                 let (stream, _) = listener.accept().await.unwrap();
                 let socket = transport::accept_edge_socket(stream).await;
+                let mut on_detach = |_| {
+                    DETACHED.store(true, std::sync::atomic::Ordering::SeqCst);
+                };
+                let attachment = EdgeConnectionContext {
+                    on_detach: Some(&mut on_detach),
+                    ..context()
+                };
                 owner
-                    .serve_connection(socket, context(), server_shutdown.clone(), None)
+                    .serve_connection(socket, attachment, server_shutdown.clone(), None)
                     .await
                     .unwrap();
             }
@@ -1994,6 +2020,16 @@ mod tests {
                     serde_json::from_str::<EdgeClientMessage>(&text).unwrap(),
                     EdgeClientMessage::Auth { .. }
                 ));
+                if failure.is_none() {
+                    socket.send(Message::Pong(vec![1].into())).await.unwrap();
+                    socket.send(Message::Ping(vec![2].into())).await.unwrap();
+                    let reply = tokio::time::timeout(Duration::from_secs(3), socket.next())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    assert!(matches!(reply, Message::Pong(data) if data.as_ref() == [2]));
+                }
                 if response.is_null() {
                     socket.send(Message::Close(None)).await.unwrap();
                 } else {

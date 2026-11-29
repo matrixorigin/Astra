@@ -96,7 +96,7 @@ async fn batched_edge_heartbeat_preserves_generation_and_status_boundaries() {
 
     let mut leases = Vec::new();
     for id in ["alpha", "beta", "gamma", "delta", "epsilon"] {
-        leases.push(publish(&registry, &owner, id, "initial").await);
+        leases.push(publish(&registry, &owner, &format!("{owner}-{id}"), "initial").await);
     }
     async fn renew(
         registry: &DatabaseEdgeRegistryService,
@@ -163,6 +163,30 @@ async fn batched_edge_heartbeat_preserves_generation_and_status_boundaries() {
             .iter()
             .all(|row| row.edge_agent_id != *retired_agent)
     );
+    assert!(
+        registry
+            .find_by_user_and_agent(&owner, retired_agent)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        registry
+            .find_by_agent_id_and_workspace(retired_agent, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        registry.list_by_user(&owner).await.unwrap().len(),
+        leases.len()
+    );
+    let published = registry
+        .find_by_user_agent_and_workspace(&owner, retired_agent, None)
+        .await
+        .unwrap()
+        .expect("binding lookup retains the published identity for HTTP");
+    assert_eq!(published.edge_id, new.current.edge_id);
     assert!(
         connected
             .iter()

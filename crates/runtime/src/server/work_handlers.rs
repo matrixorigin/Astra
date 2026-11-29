@@ -4541,7 +4541,16 @@ async fn attest_edge_workspace(
     let dispatch = &state.execution.edge_dispatch_service;
     let admission = tokio::time::timeout_at(
         cutoff,
-        dispatch.admit_dispatch(&dispatch_identity, &record.edge_agent_id, &payload),
+        dispatch.admit_dispatch_with_wake_target(
+            &dispatch_identity,
+            &record.edge_agent_id,
+            &payload,
+            state
+                .execution
+                .edge_registry_service
+                .has_durable_routing()
+                .then_some(record.edge_id.as_str()),
+        ),
     )
     .await;
     let decode_result = |json: &str| {
@@ -4657,7 +4666,7 @@ async fn load_owned_execution_edge(
     let registry = &state.execution.edge_registry_service;
     let record = if registry.has_durable_routing() {
         registry
-            .find_by_user_agent_and_workspace(owner_id.as_str(), executor_id, None)
+            .find_by_user_and_agent(owner_id.as_str(), executor_id)
             .await
             .map_err(|error| {
                 tracing::warn!(%error, executor_id, "execution target registry unavailable");
@@ -4669,6 +4678,7 @@ async fn load_owned_execution_edge(
                     vec![WorkApiActionHint::RetryRead],
                 )
             })?
+            .filter(|record| record.workspace_id.is_none())
     } else {
         state
             .edge_connection_pool
