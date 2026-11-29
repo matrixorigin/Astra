@@ -6713,6 +6713,10 @@ async fn call_prepared_llm_attempts(
             // A provider's request header identifies this HTTP request, not
             // the model response or Astra's own incoming request.
             let provider_request_id = llm_provider_request_id(response.headers());
+            let request_id = provider_request_id.as_deref();
+            if let Some(request_id) = request_id {
+                llm_attempt.span.record("provider.request.id", request_id);
+            }
             let stream_result = if is_responses {
                 responses::collect(
                     response,
@@ -6775,6 +6779,7 @@ async fn call_prepared_llm_attempts(
                     )
                     .await
                     {
+                        let error = attach_provider_request_details(error, status, request_id);
                         return Err(attach_llm_result_details(error, &result));
                     }
                     if subscription.is_none() && is_responses {
@@ -6862,10 +6867,6 @@ async fn call_prepared_llm_attempts(
                     (error, partial, false)
                 }
             };
-            let request_id = provider_request_id.as_deref();
-            if let Some(request_id) = request_id {
-                llm_attempt.span.record("provider.request.id", request_id);
-            }
             let error = if error.kind == astra_core::ErrorKind::StreamTransport {
                 attach_stream_diagnostics(error, status, request_id)
             } else {
@@ -13877,6 +13878,7 @@ mod tests {
     async fn llm_trace_fields_follow_real_streaming_and_nonstream_responses() {
         use tracing::instrument::WithSubscriber;
 
+        const REQUEST_ID: &str = "req_0123456789abcdef";
         for (streaming, status, malformed, settlement_failure, expected_phase, expected_reason) in [
             (false, 200u16, false, false, None, None),
             (true, 200, false, false, None, None),
@@ -13923,6 +13925,7 @@ mod tests {
                     };
                     Response::builder()
                         .status(status)
+                        .header("x-request-id", REQUEST_ID)
                         .header(
                             "content-type",
                             if streaming {
@@ -13952,7 +13955,15 @@ mod tests {
             .await;
             assert_eq!(result.is_err(), expected_phase.is_some());
             if settlement_failure {
-                assert_eq!(result.unwrap_err().kind, astra_core::ErrorKind::Network);
+                let error = result.unwrap_err();
+                assert_eq!(error.kind, astra_core::ErrorKind::Network);
+                if streaming && status == 200 {
+                    let details: Value =
+                        serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+                    assert_eq!(details["request_id"], REQUEST_ID);
+                    assert_eq!(details["http_status"], 200);
+                    assert_eq!(details["provider_terminal"]["status"], "succeeded");
+                }
             }
             let spans = capture.0.lock().unwrap();
             assert_eq!(spans.len(), 1);
@@ -13961,6 +13972,9 @@ mod tests {
                 fields.get("http.response.status_code").unwrap(),
                 &status.to_string()
             );
+            if streaming && status == 200 {
+                assert_eq!(fields["provider.request.id"], REQUEST_ID);
+            }
             assert_eq!(fields.get("retry.attempt").unwrap(), "0");
             assert_eq!(
                 fields.get("error.phase").map(String::as_str),
