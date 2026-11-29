@@ -161,8 +161,11 @@ reasoning or tool arguments.
 | Chat or Work response headers, HTTP error body, or live SSE stops progressing | The SDK and Web Work composer use a five-minute idle budget. Only valid event envelopes renew the live SSE budget. A timeout or reset while reading an HTTP error body uses the existing stream transport error and preserves the received status. Work retains its request identity for recovery. |
 | A shared SDK token refresh stalls after HTTP 401 | The refresh request and body share a 30-second budget. Expiry releases the waiting requests with their original HTTP response. Cancellation of an individual request only stops that request from waiting. |
 | MCP delivers a matching JSON-RPC reply before the SSE response closes | The content type selects the decoder. A correlated rejection settles within the existing byte and time budgets even on a non-2xx response. A successful reply requires HTTP 2xx. A reset before matching evidence leaves a dispatched call's outcome unknown. |
-| A provider response is interrupted, rejected, undecodable, or fails during attempt settlement | The failed model round keeps the observed HTTP status and available validated upstream request ID. The `llm.call` span records the received status and validated header request ID, including Bedrock's `x-amzn-requestid`. Settlement failures retain the observed provider outcome and available partial-delivery evidence. |
+| A provider response is interrupted, rejected, undecodable, or fails during attempt settlement | The returned model error keeps the observed HTTP status and available validated upstream request ID. The `llm.call` span records the received status and validated header request ID, including Bedrock's `x-amzn-requestid`. Settlement failures retain the observed provider outcome and available partial-delivery evidence. |
 | A model call exhausts its existing retries | The final error carries the last attempt's classification and available response evidence. |
+
+The existing round event includes the available provider HTTP status and request ID.
+The errors view also shows recorded settlement failures when the provider completed.
 
 For later analysis, use owner-scoped Session facts and structured service logs.
 For example, query `agent_events` with the authenticated owner and Session,
