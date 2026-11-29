@@ -304,10 +304,6 @@ fn id(prefix: &str) -> String {
     format!("{prefix}-{}", Uuid::new_v4())
 }
 
-fn hash(byte: char) -> WorkContentHash {
-    WorkContentHash::parse(format!("sha256:{}", byte.to_string().repeat(64))).expect("hash")
-}
-
 fn assert_field_absent(value: &Value, forbidden: &str) {
     match value {
         Value::Object(object) => {
