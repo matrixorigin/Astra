@@ -298,17 +298,12 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
             .any(|column| column == "transition_receipts_json")
     );
     let branch_columns = column_names(&pool, &schema, "work_branches").await;
-    assert!(
-        branch_columns
-            .iter()
-            .any(|column| column == "last_proposal_seq")
-    );
-    assert!(
-        !branch_columns
-            .iter()
-            .any(|column| column == "pending_count"),
-        "pending rows are the sole bounded queue truth; do not restore a mutable counter"
-    );
+    for retired in ["last_proposal_seq", "pending_count", "criteria_set_revision_ref"] {
+        assert!(
+            !branch_columns.iter().any(|column| column == retired),
+            "fresh Work branches must omit the retired column {retired}"
+        );
+    }
     assert_eq!(
         index_columns(&pool, &schema, "work_branches", "uq_work_branches_session").await,
         ["owner_id", "session_id"],
