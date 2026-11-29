@@ -6653,10 +6653,9 @@ async fn silent_edge_stops_renewing_while_a_healthy_runner_stays_online() {
         spawn_test_server_with_services(None, Some(registry.clone()), None).await;
     let mut silent = ws_auth(addr, "silent", "host").await;
     let mut healthy = ws_auth(addr, "healthy", "host").await;
-    ping_edge(&mut silent).await;
     ping_edge(&mut healthy).await;
 
-    // Keep the socket open without sending another byte or a Close frame.
+    // Keep the silent socket open without sending anything after authentication.
     // Only advance virtual time between real I/O barriers.
     for _ in 0..4 {
         tokio::time::pause();
@@ -6681,12 +6680,9 @@ async fn silent_edge_stops_renewing_while_a_healthy_runner_stays_online() {
     .expect("the silent socket must be unpublished");
     {
         let beats = registry.heartbeats.lock().unwrap();
-        assert_eq!(
-            beats
-                .iter()
-                .filter(|(_, agent, _)| agent == "silent")
-                .count(),
-            1
+        assert!(
+            !beats.iter().any(|(_, agent, _)| agent == "silent"),
+            "authentication bytes must not trigger a second lease write"
         );
         assert!(
             beats

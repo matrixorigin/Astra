@@ -57,17 +57,16 @@ pub(super) async fn open_socket(
 ) -> Result<(EdgeWebSocket, Arc<SocketProgress>), hyper::Error> {
     let progress = Arc::new(SocketProgress {
         origin: Instant::now(),
-        last_read_ms: AtomicU64::new(0),
+        last_read_ns: AtomicU64::new(0),
         last_write_ms: AtomicU64::new(0),
     });
     let upstream = TokioIo::new(upgrade.await?);
     let reader = Arc::clone(&progress);
     let observe_read: ByteObserver = Box::new(move |bytes| {
         if !bytes.is_empty() {
-            reader.last_read_ms.store(
-                reader.origin.elapsed().as_millis() as u64,
-                Ordering::Relaxed,
-            );
+            reader
+                .last_read_ns
+                .store(reader.origin.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
     });
     let observed = Arc::clone(&progress);
@@ -87,13 +86,13 @@ pub(super) async fn open_socket(
 
 pub(super) struct SocketProgress {
     origin: Instant,
-    last_read_ms: AtomicU64,
+    last_read_ns: AtomicU64,
     last_write_ms: AtomicU64,
 }
 
 impl SocketProgress {
     pub(super) fn last_read(&self) -> Instant {
-        self.origin + Duration::from_millis(self.last_read_ms.load(Ordering::Relaxed))
+        self.origin + Duration::from_nanos(self.last_read_ns.load(Ordering::Relaxed))
     }
 
     pub(super) async fn wait_until_idle(&self, idle_limit: Duration) {

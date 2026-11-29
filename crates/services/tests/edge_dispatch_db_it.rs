@@ -926,6 +926,79 @@ async fn edge_dispatch_claims_follow_registry_generation_through_handoff() {
             .unwrap(),
         Some(EdgeDirectDispatchAdmission::Claimed)
     );
+
+    let queued = dispatch_identity(&user, "queued-at-expiry");
+    let new_direct = dispatch_identity(&user, "direct-at-expiry");
+    dispatch
+        .admit_dispatch(&queued, edge, &payload)
+        .await
+        .unwrap();
+    let prepared = dispatch
+        .prepare_poll_pending(&user, edge, Some(new))
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query(
+        "UPDATE edge_agent_registry SET last_heartbeat_at = DATE_SUB(NOW(6), INTERVAL 91 SECOND) \
+         WHERE user_id = ? AND edge_agent_id = ? AND edge_id = ?",
+    )
+    .bind(&user)
+    .bind(edge)
+    .bind(new)
+    .execute(pool.get())
+    .await
+    .unwrap();
+
+    assert_eq!(
+        dispatch
+            .admit_and_claim_socket_dispatch(&new_direct, edge, &payload, new)
+            .await,
+        Ok(None),
+        "an expired socket cannot create a new direct claim"
+    );
+    assert_eq!(
+        dispatch
+            .admit_and_claim_socket_dispatch(&queued, edge, &payload, new)
+            .await,
+        Ok(Some(EdgeDirectDispatchAdmission::Observing)),
+        "the expired socket cannot take over a pending relay row"
+    );
+    let (rows, _) = prepared
+        .claim(limits.reserve_relay_request().await.unwrap())
+        .await
+        .unwrap();
+    assert!(
+        rows.is_empty(),
+        "the relay rechecks freshness at claim time"
+    );
+    assert!(
+        dispatch
+            .deliver_result(&pending_direct, edge, result)
+            .await
+            .unwrap(),
+        "a prior claim can settle after its lease expires"
+    );
+    assert_eq!(
+        dispatch
+            .admit_and_claim_socket_dispatch(&pending_direct, edge, &payload, new)
+            .await,
+        Ok(Some(EdgeDirectDispatchAdmission::Terminal(result.into())))
+    );
+
+    registry.heartbeat(&user, edge, new, None).await.unwrap();
+    let prepared = dispatch
+        .prepare_poll_pending(&user, edge, Some(new))
+        .await
+        .unwrap()
+        .unwrap();
+    let (rows, _) = prepared
+        .claim(limits.reserve_relay_request().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].identity(), queued);
+    assert_eq!(parse_dispatch_payload(&rows[0].payload_json), payload);
+
     sqlx::query("DELETE FROM edge_pending_dispatch WHERE user_id = ?")
         .bind(&user)
         .execute(pool.get())

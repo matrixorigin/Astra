@@ -439,7 +439,7 @@ async fn try_edge_websocket(
                 edge_agent_id = %edge.edge_agent_id,
                 ?connection_id,
                 request_id = %dispatch_identity.request_id,
-                "Edge direct admission skipped for a superseded socket"
+                "Edge direct admission skipped without a fresh current lease"
             );
             return EdgeTransportAttempt::Unavailable("stale_socket_registration");
         }

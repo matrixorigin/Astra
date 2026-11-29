@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{MySql, Row};
 use tokio::sync::{Notify, watch};
 
+use super::edge_registry::AND_FRESH_EDGE_LEASE_SQL;
 use super::metrics::{SharedMultiAgentMetrics, saturating_decrement};
 use crate::cancellation_safe_db::{CancellationSafePoolConnection, CancellationSafeTransaction};
 use crate::db_row::RowExt as EdgeDispatchDbRow;
@@ -696,7 +697,9 @@ fn push_current_socket(
         .push_bind(edge_agent_id)
         .push(" AND edge_id = ")
         .push_bind(connection_id)
-        .push(" AND registration_state IN (1, 2))");
+        .push(" AND registration_state IN (1, 2)")
+        .push(AND_FRESH_EDGE_LEASE_SQL)
+        .push(")");
 }
 
 pub struct DatabaseEdgeDispatchService {

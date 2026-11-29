@@ -228,15 +228,15 @@ pub async fn authenticate_connection(
 }
 
 /// Account is the actual AuthOk identity, not a caller-local fallback.
-pub struct EdgeConnectionContext {
+pub struct EdgeConnectionContext<'a> {
     pub account_id: String,
     pub edge_agent_id: String,
     pub workspace_dir: PathBuf,
     pub journal_path: PathBuf,
     /// Signals installed consumer readiness after journal recovery/replay.
     pub ready: Option<oneshot::Sender<()>>,
-    /// Withdraws host readiness when the attachment ends, before settlement.
-    pub on_detach: Option<fn()>,
+    /// Runs when the socket stops serving, with its serving duration, before settlement.
+    pub on_detach: Option<&'a mut (dyn FnMut(Duration) + Send + Sync)>,
 }
 
 /// Exact transport envelope; a host must not reinterpret IDs or renew budget.
@@ -535,7 +535,7 @@ pub struct EdgeInvocationOwner {
 
 impl EdgeInvocationOwner {
     pub async fn open(
-        context: &EdgeConnectionContext,
+        context: &EdgeConnectionContext<'_>,
         executor: Arc<dyn EdgeInvocationExecutor>,
     ) -> Result<Self, EdgeConnectionError> {
         let (completed_tx, completed_rx) = mpsc::channel::<CompletedEdgeInvocation>(1_024);
@@ -599,7 +599,7 @@ impl EdgeInvocationOwner {
     pub async fn serve_connection(
         &mut self,
         socket: EdgeSocket,
-        context: EdgeConnectionContext,
+        context: EdgeConnectionContext<'_>,
         shutdown: CancellationToken,
         drain: Option<CancellationToken>,
     ) -> Result<(), EdgeConnectionError> {
@@ -613,11 +613,7 @@ impl EdgeInvocationOwner {
         if !self.journal_writable {
             return Err("Edge invocation journal requires recovery before reconnect".into());
         }
-        let on_detach = context.on_detach;
         let result = serve_connection_on_owner(self, socket, context, shutdown, drain).await;
-        if let Some(on_detach) = on_detach {
-            on_detach();
-        }
         // An incomplete WAL append must not be followed by another append,
         // including on a replacement transport or during final settlement.
         if matches!(
@@ -667,7 +663,7 @@ impl EdgeInvocationOwner {
 /// active invocations, persists their actual results and joins owned work.
 pub async fn serve_connection(
     socket: EdgeSocket,
-    context: EdgeConnectionContext,
+    context: EdgeConnectionContext<'_>,
     executor: Arc<dyn EdgeInvocationExecutor>,
     shutdown: CancellationToken,
 ) -> Result<(), EdgeConnectionError> {
@@ -681,7 +677,7 @@ pub async fn serve_connection(
 /// owner for user/session teardown and still cancels active work.
 pub async fn serve_connection_with_drain(
     socket: EdgeSocket,
-    context: EdgeConnectionContext,
+    context: EdgeConnectionContext<'_>,
     executor: Arc<dyn EdgeInvocationExecutor>,
     shutdown: CancellationToken,
     drain: Option<CancellationToken>,
@@ -736,7 +732,7 @@ where
 async fn serve_connection_on_owner(
     owner: &mut EdgeInvocationOwner,
     socket: EdgeSocket,
-    mut context: EdgeConnectionContext,
+    mut context: EdgeConnectionContext<'_>,
     shutdown: CancellationToken,
     drain: Option<CancellationToken>,
 ) -> Result<(), EdgeConnectionError> {
@@ -776,7 +772,7 @@ async fn serve_connection_on_owner(
     // Heartbeat ticker
     let mut heartbeat = tokio::time::interval(Duration::from_secs(EDGE_HEARTBEAT_INTERVAL_SECS));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let heartbeat_started = tokio::time::Instant::now();
+    let serving_started_at = tokio::time::Instant::now();
 
     tracing::info!(
         edge_agent_id = %context.edge_agent_id,
@@ -1185,7 +1181,7 @@ async fn serve_connection_on_owner(
                 send_connection_frame(&mut write, Message::Text(serde_json::to_string(&message)?.into()), &shutdown).await?;
             }
             _ = heartbeat.tick() => {
-                let idle = heartbeat_started.max(received.last_read()).elapsed();
+                let idle = serving_started_at.max(received.last_read()).elapsed();
                 if idle >= Duration::from_secs(EDGE_RECEIVE_IDLE_SECS) {
                     tracing::warn!(reason = "receive_idle", receive_idle_ms = idle.as_millis() as u64,
                         awaiting_ack = journal.status().awaiting_ack,
@@ -1207,6 +1203,9 @@ async fn serve_connection_on_owner(
 
         Ok(())
     }.await;
+    if let Some(on_detach) = context.on_detach {
+        on_detach(serving_started_at.elapsed());
+    }
     capacity_cancel.cancel();
     while let Some(joined) = capacity_tasks.join_next().await {
         if let Err(error) = joined {
@@ -1593,9 +1592,7 @@ mod tests {
                 workspace_dir: server_workspace.clone(),
                 journal_path: server_journal.clone(),
                 ready: None,
-                on_detach: Some(|| {
-                    DETACHED.store(true, std::sync::atomic::Ordering::SeqCst);
-                }),
+                on_detach: None,
             };
             let mut owner = EdgeInvocationOwner::open(&context(), server_executor)
                 .await
@@ -1608,8 +1605,15 @@ mod tests {
                 }
                 let (stream, _) = listener.accept().await.unwrap();
                 let socket = transport::accept_edge_socket(stream).await;
+                let mut on_detach = |_| {
+                    DETACHED.store(true, std::sync::atomic::Ordering::SeqCst);
+                };
+                let attachment = EdgeConnectionContext {
+                    on_detach: Some(&mut on_detach),
+                    ..context()
+                };
                 owner
-                    .serve_connection(socket, context(), server_shutdown.clone(), None)
+                    .serve_connection(socket, attachment, server_shutdown.clone(), None)
                     .await
                     .unwrap();
             }

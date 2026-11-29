@@ -16,8 +16,8 @@ mod heartbeats;
 
 const CURRENT_READ_MAX_ATTEMPTS: u32 = 6;
 const CURRENT_READ_BASE_BACKOFF_MS: u64 = 25;
-const EDGE_LEASE_MAX_AGE_SECS: u16 = 90;
-const FRESH_EDGE_LEASE_SQL: &str = "last_heartbeat_at >= DATE_SUB(NOW(6), INTERVAL ? SECOND)";
+pub(super) const AND_FRESH_EDGE_LEASE_SQL: &str =
+    " AND last_heartbeat_at >= DATE_SUB(NOW(6), INTERVAL 90 SECOND)";
 pub const EDGE_HEARTBEAT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const WORK_ATTESTATION_TOOL: &str = "bash";
 /// Server-validated support for Work attestation through the WebSocket relay.
@@ -714,18 +714,20 @@ impl DatabaseEdgeRegistryService {
         &self,
         user_id: &str,
         edge_agent_id: &str,
-        max_age_secs: Option<u16>,
+        require_fresh_lease: bool,
     ) -> Result<Option<EdgeAgentRecord>, String> {
+        let freshness = if require_fresh_lease {
+            AND_FRESH_EDGE_LEASE_SQL
+        } else {
+            ""
+        };
         let lookup_sql = format!(
             "SELECT {EDGE_AGENT_RECORD_COLUMNS} FROM edge_agent_registry \
-             WHERE user_id = ? AND edge_agent_id = ? AND registration_state = 1 \
-               AND (? IS NULL OR {FRESH_EDGE_LEASE_SQL})"
+             WHERE user_id = ? AND edge_agent_id = ? AND registration_state = 1{freshness}"
         );
         let row = sqlx::query(sqlx::AssertSqlSafe(lookup_sql))
             .bind(user_id)
             .bind(edge_agent_id)
-            .bind(max_age_secs)
-            .bind(max_age_secs)
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| format!("edge_registry find_by_user_and_agent: {e}"))?;
@@ -1948,8 +1950,8 @@ impl EdgeRegistryService for DatabaseEdgeRegistryService {
             "SELECT {EDGE_AGENT_RECORD_COLUMNS} FROM edge_agent_registry \
              WHERE edge_agent_id = ? \
                AND registration_state = 1 \
-               AND ((? IS NOT NULL AND workspace_id = ?) OR (? IS NULL AND workspace_id IS NULL)) \
-               AND {FRESH_EDGE_LEASE_SQL} \
+               AND ((? IS NOT NULL AND workspace_id = ?) OR (? IS NULL AND workspace_id IS NULL))\
+               {AND_FRESH_EDGE_LEASE_SQL} \
              ORDER BY last_heartbeat_at DESC LIMIT 1"
         );
         let row = sqlx::query(sqlx::AssertSqlSafe(lookup_sql))
@@ -1957,7 +1959,6 @@ impl EdgeRegistryService for DatabaseEdgeRegistryService {
             .bind(workspace_id)
             .bind(workspace_id)
             .bind(workspace_id)
-            .bind(EDGE_LEASE_MAX_AGE_SECS)
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| format!("edge_registry find_by_agent_id_and_workspace: {e}"))?;
@@ -1971,7 +1972,7 @@ impl EdgeRegistryService for DatabaseEdgeRegistryService {
         user_id: &str,
         edge_agent_id: &str,
     ) -> Result<Option<EdgeAgentRecord>, String> {
-        self.find_owned_published_edge(user_id, edge_agent_id, Some(EDGE_LEASE_MAX_AGE_SECS))
+        self.find_owned_published_edge(user_id, edge_agent_id, true)
             .await
     }
 
@@ -1982,7 +1983,7 @@ impl EdgeRegistryService for DatabaseEdgeRegistryService {
         workspace_id: Option<&str>,
     ) -> Result<Option<EdgeAgentRecord>, String> {
         Ok(self
-            .find_owned_published_edge(user_id, edge_agent_id, None)
+            .find_owned_published_edge(user_id, edge_agent_id, false)
             .await?
             .filter(|edge| edge.workspace_id.as_deref() == workspace_id))
     }
@@ -1991,12 +1992,11 @@ impl EdgeRegistryService for DatabaseEdgeRegistryService {
     async fn list_by_user(&self, user_id: &str) -> Result<Vec<EdgeAgentRecord>, String> {
         let list_sql = format!(
             "SELECT {EDGE_AGENT_RECORD_COLUMNS} FROM edge_agent_registry
-             WHERE registration_state = 1 AND user_id = ? AND {FRESH_EDGE_LEASE_SQL}
+             WHERE registration_state = 1 AND user_id = ?{AND_FRESH_EDGE_LEASE_SQL}
              ORDER BY last_heartbeat_at DESC"
         );
         let rows = sqlx::query(sqlx::AssertSqlSafe(list_sql))
             .bind(user_id)
-            .bind(EDGE_LEASE_MAX_AGE_SECS)
             .fetch_all(&self.pool)
             .await
             .map_err(|e| format!("edge_registry list published edges: {e}"))?;
@@ -2018,8 +2018,7 @@ impl EdgeRegistryService for DatabaseEdgeRegistryService {
     ) -> Result<Vec<EdgeAgentRecord>, String> {
         let list_sql = format!(
             "SELECT {EDGE_AGENT_RECORD_COLUMNS} FROM edge_agent_registry \
-             WHERE user_id = ? AND registration_state = 1 \
-               AND {FRESH_EDGE_LEASE_SQL} \
+             WHERE user_id = ? AND registration_state = 1{AND_FRESH_EDGE_LEASE_SQL} \
                AND workspace_id IS NULL \
                AND materialization_id IS NOT NULL \
                AND CHAR_LENGTH(TRIM(materialization_id)) > 0 \
@@ -2030,7 +2029,6 @@ impl EdgeRegistryService for DatabaseEdgeRegistryService {
         );
         let rows = sqlx::query(sqlx::AssertSqlSafe(list_sql))
             .bind(user_id)
-            .bind(EDGE_LEASE_MAX_AGE_SECS)
             .bind(i64::from(limit.clamp(1, 100)))
             .fetch_all(&self.pool)
             .await

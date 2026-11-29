@@ -375,6 +375,8 @@ async fn handle_edge_connection(
             }
         };
 
+    // Registration already uses the peer evidence observed during authentication.
+    let auth_read = ws_sink.progress.last_read();
     if !astra_runtime_env::is_valid_provider_id(&edge_agent_id)
         || materialization_id.len() > 128
         || !astra_runtime_env::is_valid_provider_id(&materialization_id)
@@ -1520,7 +1522,7 @@ async fn handle_edge_connection(
             let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + phase, cadence);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut failures = 0;
-            let mut last_attempt_read = None;
+            let mut last_attempt_read = auth_read;
             loop {
                 let last_read = ws_sink.progress.last_read();
                 if connected_at.max(last_read).elapsed()
@@ -1530,11 +1532,11 @@ async fn handle_edge_connection(
                 }
                 // Renew at most once for the same peer evidence. A partitioned
                 // socket must not extend its lease by continuing to write.
-                if last_attempt_read == Some(last_read) {
+                if last_attempt_read == last_read {
                     ticks.tick().await;
                     continue;
                 }
-                last_attempt_read = Some(last_read);
+                last_attempt_read = last_read;
                 let result = tokio::time::timeout(
                     EDGE_HEARTBEAT_ATTEMPT_TIMEOUT,
                     edge_registry.heartbeat_connected(&registration_lease),

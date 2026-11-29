@@ -151,8 +151,8 @@ degraded call recovery remains on the Server before dispatch.
 | --- | --- |
 | TCP, proxy CONNECT, TLS or WebSocket upgrade stalls | The standalone Runner gives the whole connection attempt 30 seconds. Shutdown can end setup immediately. |
 | WebSocket Ping or Pong during authentication | Answer or consume the control frame within the original authentication deadline. The application acknowledgement still establishes the authenticated identity. |
-| Peer stops sending without closing TCP | Both ends observe inbound bytes. The Server skips renewal when it has no new peer bytes and retires an idle connection on the heartbeat cadence after 90 seconds. |
-| Server accepts then repeatedly closes | Short-lived attachments share the Runner's increasing, jittered reconnect delay, capped at 60 seconds. |
+| Peer stops sending without closing TCP | Both ends observe inbound bytes. Registration counts the authentication read. The Server renews only for new peer bytes and retires an idle connection on the heartbeat cadence after 90 seconds. |
+| Server accepts then repeatedly closes | Short-lived attachments share the Runner's increasing, jittered reconnect delay, capped at 60 seconds. The delay resets after two heartbeat intervals of serving the authenticated connection. |
 | Registry lookup fails or the published lease expires | Return the existing route-unavailable tool result when there is no live matching route. Diagnostics distinguish lookup failure from an absent fresh lease. |
 | Result or acknowledgement is lost across reconnect | Replay the existing journal's pending request and generation keys. Send only a result that is still awaiting that generation's acknowledgement. |
 
@@ -221,8 +221,9 @@ already cancelled or expired at that check is skipped. Cancellation racing with
 the check may arrive after sending starts. On one Server, the current connection
 generation is checked before starting a relay claim and through the first send
 poll. The existing durable relay claim and direct socket admission also check
-the exact registry connection ID, including across Servers. A claim already in
-progress can race with replacement. Results still settle by invocation identity.
+the exact registry connection ID and the 90-second lease using the database
+clock, including across Servers. A claim already in progress can race with
+replacement. Results still settle by invocation identity.
 Direct request writes
 retain their existing five-second timeout; after an uncertain partial write,
 cancellation across reconnect remains best effort.

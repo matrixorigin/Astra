@@ -821,6 +821,7 @@ fn bridge_shutdown(
 async fn run_edge_connection(
     config: &EdgeConfig,
     shutdown: CancellationToken,
+    mut observe_attachment: impl FnMut(Duration) + Send + Sync,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let url = config.server_url.clone();
 
@@ -917,6 +918,12 @@ async fn run_edge_connection(
     config.token_manager.mark_proven(&token_snapshot).await;
 
     let session_id = format!("edge-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    let mut on_detach = |connected_for| {
+        if managed_background::is_managed_child() {
+            managed_background::withdraw_connection_readiness();
+        }
+        observe_attachment(connected_for);
+    };
     astra_edge::serve_connection(
         socket,
         astra_edge::EdgeConnectionContext {
@@ -930,8 +937,7 @@ async fn run_edge_connection(
                 config.invocation_journal_root.clone(),
             ),
             ready: managed_ready_sender(),
-            on_detach: managed_background::is_managed_child()
-                .then_some(managed_background::withdraw_connection_readiness as fn()),
+            on_detach: Some(&mut on_detach),
         },
         Arc::new(DefaultInvocationExecutor::new(
             &workspace,
@@ -1253,6 +1259,8 @@ async fn connection_loop(
     let connection_shutdown = bridge_shutdown(shutdown.clone(), managed.clone());
     let mut attempts = 0usize;
     let max_reconnect_delay_secs: u64 = 60;
+    let stable_attachment =
+        Duration::from_secs(astra_server_types::EDGE_HEARTBEAT_INTERVAL_SECS * 2);
     loop {
         attempts += 1;
         if max_attempts.is_some_and(|limit| attempts > limit) {
@@ -1268,21 +1276,27 @@ async fn connection_loop(
             attempt = attempts,
             connection_id = tracing::field::Empty,
         );
-        let attempt_started = tokio::time::Instant::now();
-        let connection =
-            run_edge_connection(config, connection_shutdown.clone()).instrument(edge_span);
-        tokio::pin!(connection);
         let mut startup_lost = false;
-        let connect_result = loop {
-            tokio::select! {
-                biased;
-                // Keep polling the connection after this fires. Dropping it
-                // abandons admitted work instead of letting its owner settle.
-                _ = managed_background::until_starting_command_lost(), if !startup_lost => {
-                    startup_lost = true;
-                    managed_background::shutdown_token().cancel();
+        let connect_result = {
+            let connection =
+                run_edge_connection(config, connection_shutdown.clone(), |connected_for| {
+                    if connected_for >= stable_attachment {
+                        reconnect_delay_secs = 1;
+                    }
+                })
+                .instrument(edge_span);
+            tokio::pin!(connection);
+            loop {
+                tokio::select! {
+                    biased;
+                    // Keep polling the connection after this fires. Dropping it
+                    // abandons admitted work instead of letting its owner settle.
+                    _ = managed_background::until_starting_command_lost(), if !startup_lost => {
+                        startup_lost = true;
+                        managed_background::shutdown_token().cancel();
+                    }
+                    result = await_connection_result(&mut connection, &shutdown) => break result,
                 }
-                result = await_connection_result(&mut connection, &shutdown) => break result,
             }
         };
         if startup_lost {
@@ -1292,13 +1306,6 @@ async fn connection_loop(
         let Some(connect_result) = connect_result else {
             return false;
         };
-        // A server that accepts and immediately closes is still flapping.
-        // Reset after an attempt has lasted for two heartbeat intervals.
-        if attempt_started.elapsed()
-            >= Duration::from_secs(astra_server_types::EDGE_HEARTBEAT_INTERVAL_SECS * 2)
-        {
-            reconnect_delay_secs = 1;
-        }
         match connect_result {
             Ok(()) => {
                 if shutdown.is_cancelled()
@@ -1600,7 +1607,7 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let config = handoff_config(&listener, state.path(), workspace.path(), false);
             let shutdown = CancellationToken::new();
-            let connection = run_edge_connection(&config, shutdown.clone());
+            let connection = run_edge_connection(&config, shutdown.clone(), |_| {});
             tokio::pin!(connection);
             // Hold the accepted TCP stream without completing the upgrade.
             let (_held, _) = tokio::select! {
@@ -1643,15 +1650,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn immediate_server_close_preserves_reconnect_backoff() {
+    async fn slow_setup_does_not_reset_backoff_after_a_short_attachment() {
         let workspace = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = handoff_config(&listener, state.path(), workspace.path(), true);
         let shutdown = CancellationToken::new();
         let peer = async {
-            let (mut socket, _) = accept_edge(&listener).await;
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(28)).await;
+            tokio::time::resume();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            assert!(socket.next().await.unwrap().unwrap().is_text());
+
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(28)).await;
+            tokio::time::resume();
             send_server(&mut socket, &auth_ok()).await;
+            let first = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            assert!(matches!(
+                serde_json::from_str::<EdgeClientMessage>(&first).unwrap(),
+                EdgeClientMessage::Ping {}
+            ));
+
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::time::resume();
             send_server(
                 &mut socket,
                 &EdgeServerMessage::Closing {
@@ -1664,7 +1689,7 @@ mod tests {
             assert!(closed.elapsed() >= Duration::from_millis(1_900));
             shutdown.cancel();
         };
-        let ((), failed) = tokio::time::timeout(Duration::from_secs(10), async {
+        let ((), failed) = tokio::time::timeout(Duration::from_secs(71), async {
             tokio::join!(
                 peer,
                 connection_loop(&config, None, shutdown.clone(), None, 4, None)
@@ -2581,7 +2606,7 @@ mod tests {
         let (_, result) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(
                 server,
-                run_edge_connection(&config, CancellationToken::new())
+                run_edge_connection(&config, CancellationToken::new(), |_| {})
             )
         })
         .await
@@ -2708,7 +2733,7 @@ mod tests {
         let (_, result) = tokio::time::timeout(Duration::from_secs(15), async {
             tokio::join!(
                 server,
-                run_edge_connection(&config, CancellationToken::new())
+                run_edge_connection(&config, CancellationToken::new(), |_| {})
             )
         })
         .await
@@ -2801,7 +2826,7 @@ mod tests {
         let (_, recovered) = tokio::time::timeout(Duration::from_secs(15), async {
             tokio::join!(
                 recovery_server,
-                run_edge_connection(&config, CancellationToken::new())
+                run_edge_connection(&config, CancellationToken::new(), |_| {})
             )
         })
         .await
@@ -2945,8 +2970,8 @@ mod tests {
             tokio::join!(
                 hold(listener_a),
                 hold(listener_b),
-                run_edge_connection(&config_a, CancellationToken::new()),
-                run_edge_connection(&config_b, CancellationToken::new()),
+                run_edge_connection(&config_a, CancellationToken::new(), |_| {}),
+                run_edge_connection(&config_b, CancellationToken::new(), |_| {}),
             )
         })
         .await
@@ -3108,7 +3133,7 @@ mod tests {
             &state,
             "replay.token",
         );
-        let replay = run_edge_connection(&replay_config, CancellationToken::new());
+        let replay = run_edge_connection(&replay_config, CancellationToken::new(), |_| {});
         let replay_server = async {
             let mut socket = accept_plain_socket(&listener).await;
             assert!(socket.next().await.unwrap().unwrap().is_text());
