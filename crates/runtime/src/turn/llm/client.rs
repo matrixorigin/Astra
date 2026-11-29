@@ -22557,7 +22557,8 @@ mod tests {
 
         assert_eq!(error.kind, astra_core::ErrorKind::Unknown);
         assert_eq!(error.message, "LLM request rejected: 402");
-        assert_eq!(error.details_json, None);
+        let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(details, json!({"http_status": 402}));
         assert!(!error.message.contains("insufficient_credit"));
         assert!(!error.message.contains("provider secret"));
     }
@@ -22572,7 +22573,8 @@ mod tests {
 
         assert_eq!(error.kind, astra_core::ErrorKind::Unknown);
         assert_eq!(error.message, "LLM request rejected: 402");
-        assert_eq!(error.details_json, None);
+        let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(details, json!({"http_status": 402}));
         assert!(!error.message.contains("insufficient_credit"));
         assert!(!error.message.contains("provider secret"));
     }
