@@ -4225,6 +4225,14 @@ mod tests {
         settings.db_pool_min_connections = 0;
         let pool = astra_core::SharedPool::new(&settings).await.unwrap();
         sqlx::query(
+            "CREATE VIEW edge_agent_registry AS \
+             SELECT 'slow-user' AS user_id, 'slow-edge' AS edge_agent_id, \
+             'slow-connection' AS edge_id, 1 AS registration_state, NOW(6) AS last_heartbeat_at",
+        )
+        .execute(pool.get())
+        .await
+        .expect("create the current lease for the slow observer fixture");
+        sqlx::query(
             "CREATE VIEW edge_pending_dispatch AS \
              SELECT 'slow-user' AS user_id, 'slow-edge' AS edge_agent_id, \
              IF(SLEEP(8) = 0, 'pending', 'error') AS status",
@@ -4267,7 +4275,10 @@ mod tests {
             .unwrap();
         let hub = Arc::new(EdgeDispatchWakeHub::new(observed_pool.clone()));
         let started = tokio::time::Instant::now();
-        let mut wakes = vec![hub.subscribe("slow-user", "slow-edge", None).await];
+        let mut wakes = vec![
+            hub.subscribe("slow-user", "slow-edge", Some("slow-connection"))
+                .await,
+        ];
         for index in 0..512 {
             wakes.push(
                 hub.subscribe("other-user", &format!("edge-{index}"), None)
