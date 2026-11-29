@@ -3382,6 +3382,12 @@ async fn edge_registry_native_targets_filter_before_limit_and_exclude_scoped_row
             )
         })
         .chain([
+            (
+                "agent-a-stale".into(),
+                &builtin_tools,
+                None,
+                Some("/workspace/project"),
+            ),
             ("agent-missing-root".into(), &builtin_tools, None, None),
             (
                 "agent-rest".into(),
@@ -3422,8 +3428,16 @@ async fn edge_registry_native_targets_filter_before_limit_and_exclude_scoped_row
         .expect("seed Work target candidate");
     }
 
+    sqlx::query(
+        "UPDATE edge_agent_registry SET last_heartbeat_at = '2000-01-01 00:00:00'
+         WHERE user_id = ? AND edge_agent_id = 'agent-a-stale'",
+    )
+    .bind(&user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
     let targets = svc
-        .list_native_execution_targets(&user_id, 25)
+        .list_native_execution_targets(&user_id, 1)
         .await
         .expect("list native execution targets");
     assert_eq!(targets.len(), 1);

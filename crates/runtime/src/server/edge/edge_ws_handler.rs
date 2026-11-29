@@ -21,7 +21,7 @@ use astra_services::multi_agent::{
 };
 use astra_thin_client::ToolResultRequest;
 
-use super::edge_ws_transport::{self, EdgeWebSocket, WriteProgress};
+use super::edge_ws_transport::{self, EdgeWebSocket, SocketProgress};
 use axum::extract::Request;
 use axum::response::IntoResponse;
 use edge_websocket::tungstenite::Message;
@@ -52,7 +52,7 @@ const EDGE_REGISTRY_RELEASE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 struct EdgeSocketWriter {
     sink: tokio::sync::Mutex<Option<SplitSink<EdgeWebSocket, Message>>>,
     closed: AtomicBool,
-    write_progress: Arc<WriteProgress>,
+    progress: Arc<SocketProgress>,
 }
 
 type SharedEdgeSocketWriter = Arc<EdgeSocketWriter>;
@@ -274,9 +274,8 @@ pub(crate) async fn edge_ws_handler(
     };
     tokio::spawn(async move {
         match edge_ws_transport::open_socket(upgrade).await {
-            Ok((socket, write_progress)) => {
-                handle_edge_connection(socket, write_progress, state, permit, principal, token)
-                    .await;
+            Ok((socket, progress)) => {
+                handle_edge_connection(socket, progress, state, permit, principal, token).await;
             }
             Err(error) => {
                 tracing::warn!(target: "astra::edge_ws", %error, "edge WebSocket upgrade failed");
@@ -289,7 +288,7 @@ pub(crate) async fn edge_ws_handler(
 /// Main edge WebSocket connection loop.
 async fn handle_edge_connection(
     socket: EdgeWebSocket,
-    write_progress: Arc<WriteProgress>,
+    progress: Arc<SocketProgress>,
     state: AppState,
     permit: EdgeWsConnectionPermit,
     principal: astra_services::AuthPrincipal,
@@ -299,7 +298,7 @@ async fn handle_edge_connection(
     let ws_sink = Arc::new(EdgeSocketWriter {
         sink: tokio::sync::Mutex::new(Some(ws_sink)),
         closed: AtomicBool::new(false),
-        write_progress,
+        progress,
     });
 
     // ── Phase 1: Authenticate ────────────────────────────────────────
@@ -586,13 +585,6 @@ async fn handle_edge_connection(
         close_unavailable_edge(&ws_sink, "edge dispatch notifications unavailable").await;
         return;
     }
-
-    tracing::info!(
-        user_id = %user_id,
-        edge_agent_id = %edge_agent_id,
-        hostname = ?hostname,
-        "Edge agent connected"
-    );
 
     // ── Phase 2: Begin a transactional reconnect ─────────────────────
     // Serialize the whole reconnect (begin → DB → commit/abort) for this key so
@@ -1010,6 +1002,15 @@ async fn handle_edge_connection(
     state
         .edge_connection_pool
         .gc_reconnect_lock(&user_id, &edge_agent_id);
+    let connected_at = tokio::time::Instant::now();
+    tracing::info!(
+        target: "astra_runtime::edge_ws",
+        user_id = %user_id,
+        edge_agent_id = %edge_agent_id,
+        connection_id = %edge_id_for_registry,
+        pool_generation,
+        "Edge connection installed"
+    );
 
     let pool_size = state
         .shared_pool
@@ -1448,8 +1449,6 @@ async fn handle_edge_connection(
     }));
 
     // ── Phase 3: Bidirectional message loop ──────────────────────────
-    let user_id_cleanup = user_id.clone();
-    let edge_agent_id_cleanup = edge_agent_id.clone();
     let read_inflight = inflight_dispatches.clone();
 
     let dispatch_svc = state.execution.edge_dispatch_service.as_ref();
@@ -1514,9 +1513,21 @@ async fn handle_edge_connection(
             let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + phase, cadence);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut failures = 0;
+            let mut last_attempt_read = None;
             loop {
-                // Coalesce hints while the writer owns a frame.
-                pong_wake.notify_one();
+                let last_read = ws_sink.progress.last_read();
+                if connected_at.max(last_read).elapsed()
+                    >= Duration::from_secs(EDGE_RECEIVE_IDLE_SECS)
+                {
+                    return ("receive_idle", Some("edge receive idle timeout"));
+                }
+                // Renew at most once for the same peer evidence. A partitioned
+                // socket must not extend its lease by continuing to write.
+                if last_attempt_read == Some(last_read) {
+                    ticks.tick().await;
+                    continue;
+                }
+                last_attempt_read = Some(last_read);
                 let result = tokio::time::timeout(
                     EDGE_HEARTBEAT_ATTEMPT_TIMEOUT,
                     edge_registry.heartbeat_connected(&registration_lease),
@@ -1527,24 +1538,21 @@ async fn handle_edge_connection(
                 });
                 match result {
                     Ok(()) => failures = 0,
-                    Err(HeartbeatError::Superseded) => {
-                        tracing::info!(
-                            target: "astra_runtime::edge_ws",
-                            %user_id, %edge_agent_id,
-                            "edge WebSocket: connection superseded by newer registration; closing"
-                        );
-                        return None;
-                    }
+                    Err(HeartbeatError::Superseded) => return ("superseded", None),
                     Err(HeartbeatError::StorageFailure(error)) => {
                         failures += 1;
                         tracing::warn!(
                             target: "astra_runtime::edge_ws",
-                            %user_id, %edge_agent_id, %error, failures,
+                            %user_id, %edge_agent_id, connection_id = %edge_id_for_registry,
+                            %error, failures,
                             budget = EDGE_HEARTBEAT_STORAGE_FAILURE_BUDGET,
                             "edge WebSocket: heartbeat DB failure"
                         );
                         if failures >= EDGE_HEARTBEAT_STORAGE_FAILURE_BUDGET {
-                            return Some("edge registry heartbeat unavailable");
+                            return (
+                                "registry_heartbeat_unavailable",
+                                Some("edge registry heartbeat unavailable"),
+                            );
                         }
                     }
                 }
@@ -1559,9 +1567,7 @@ async fn handle_edge_connection(
                 if last_receipt.is_some()
                     && tokio::time::Instant::now() >= receipt_admission_deadline
                 {
-                    tracing::warn!(target: "astra_runtime::edge_ws", %user_id, %edge_agent_id,
-                        "Edge WS: retiring socket at receipt capacity");
-                    break;
+                    break "receipt_capacity";
                 }
             }
             tokio::select! {
@@ -1570,28 +1576,28 @@ async fn handle_edge_connection(
                     let result = match task {
                         Ok(result) => result,
                         Err(error) => {
-                            tracing::warn!(target: "astra_runtime::edge_ws", %user_id, %edge_agent_id,
-                                %error, "Edge WS: receipt task failed");
-                            break;
+                            tracing::warn!(target: "astra_runtime::edge_ws", connection_id = %edge_id_for_registry,
+                                %error, "Edge receipt task failed");
+                            break "receipt_task_failed";
                         }
                     };
                     match result {
                         Ok((delivery, generation, request_id)) => {
                             if acknowledge_result(delivery, generation, request_id).await.is_err() {
-                                break;
+                                break "receipt_ack_queue_closed";
                             }
                         }
                         // On exhaustion a reconnect replays any journaled results.
-                        Err(error) if error.is_retryable() => break,
+                        Err(error) if error.is_retryable() => break "receipt_persistence_unavailable",
                         Err(_) => {}
                     }
                 }
-                _ = retire_results.cancelled() => break,
-                reason = &mut heartbeat => {
-                    if let Some(reason) = reason {
-                        send_edge_closing(&ws_sink, reason).await;
+                _ = retire_results.cancelled() => break "receipt_owner_retired",
+                (reason, closing_message) = &mut heartbeat => {
+                    if let Some(message) = closing_message {
+                        send_edge_closing(&ws_sink, message).await;
                     }
-                    break;
+                    break reason;
                 }
                 released = async {
                     match registration_release.as_mut() {
@@ -1605,13 +1611,12 @@ async fn handle_edge_connection(
                         Err(error) => {
                             tracing::error!(
                                 target: "astra_runtime::edge_ws",
-                                user_id = %user_id,
-                                edge_agent_id = %edge_agent_id,
+                                connection_id = %edge_id_for_registry,
                                 %error,
                                 "edge WebSocket: registration publication task failed"
                             );
                             send_edge_closing(&ws_sink, "edge registry publication unavailable").await;
-                            break;
+                            break "registry_publication_unavailable";
                         }
                     };
                     if released {
@@ -1622,20 +1627,14 @@ async fn handle_edge_connection(
                             "edge WebSocket: reconciled durable registration publication"
                         );
                     } else {
-                        tracing::info!(
-                            target: "astra_runtime::edge_ws",
-                            user_id = %user_id,
-                            edge_agent_id = %edge_agent_id,
-                            "edge WebSocket: durable registration was superseded during publication reconciliation"
-                        );
                         send_edge_closing(&ws_sink, "edge registry registration claim lost").await;
-                        break;
+                        break "registry_claim_lost";
                     }
                 }
                 result = &mut forward_task => {
-                    tracing::warn!(user_id = %user_id, edge_agent_id = %edge_agent_id, ?result,
+                    tracing::warn!(connection_id = %edge_id_for_registry, ?result,
                         "edge socket writer stopped; closing the connection");
-                    break;
+                    break "writer_stopped";
                 }
                 result = async {
                     match dispatch_task.as_mut() {
@@ -1646,22 +1645,13 @@ async fn handle_edge_connection(
                     dispatch_task = None;
                     tracing::error!(
                         target: "astra_runtime::edge_ws",
-                        user_id = %user_id,
-                        edge_agent_id = %edge_agent_id,
+                        connection_id = %edge_id_for_registry,
                         ?result,
                         "edge dispatch relay stopped; closing the connection"
                     );
-                    break;
+                    break "relay_stopped";
                 }
-                _ = &mut relay_failed_rx => {
-                    tracing::warn!(
-                        target: "astra_runtime::edge_ws",
-                        user_id = %user_id,
-                        edge_agent_id = %edge_agent_id,
-                        "edge dispatch relay is closing while its batch settles"
-                    );
-                    break;
-                }
+                _ = &mut relay_failed_rx => break "relay_settlement_unavailable",
                 _ = async { tokio::time::sleep_until(receipt_admission_deadline).await },
                     if last_receipt.is_some() => {}
                 msg = ws_stream.next(), if last_receipt.is_none() => {
@@ -1815,7 +1805,13 @@ async fn handle_edge_connection(
                                 }
                             }
                         }
-                        Some(Ok(Message::Close(_))) | None => break,
+                        Some(Ok(Message::Close(_))) => break "peer_closed",
+                        None => break "receive_eof",
+                        Some(Err(error)) => {
+                            tracing::debug!(target: "astra_runtime::edge_ws",
+                                connection_id = %edge_id_for_registry, %error, "Edge receive failed");
+                            break "receive_failed";
+                        }
                         // Tungstenite queues the protocol Pong when it reads Ping.
                         Some(Ok(Message::Ping(_))) => {}
                         _ => {} // ignore binary, pong
@@ -1825,8 +1821,12 @@ async fn handle_edge_connection(
         }
     };
 
-    read_loop.await;
+    let reason = read_loop.await;
     let last_receipt = last_receipt.map(|receipt| (receipt, cleanup.live_permit.clone()));
+    let receive_idle_ms = connected_at
+        .max(ws_sink.progress.last_read())
+        .elapsed()
+        .as_millis() as u64;
 
     // ── Cleanup ──────────────────────────────────────────────────────
     // Signal the relay before any cleanup can yield, so it cannot start a
@@ -1845,15 +1845,19 @@ async fn handle_edge_connection(
         // The relay keeps its ownership slot until it hands off any receipts.
         drop(dispatch_task);
     }
-    let disconnected_dispatches = inflight_dispatches.drain().await;
-    if !disconnected_dispatches.is_empty() {
-        tracing::warn!(
-            user_id = %user_id_cleanup,
-            edge_agent_id = %edge_agent_id_cleanup,
-            count = disconnected_dispatches.len(),
-            "Edge disconnected with durable dispatches in flight; preserving them for result replay"
-        );
-    }
+    let in_flight_dispatches = inflight_dispatches.drain().await.len();
+    tracing::info!(
+        target: "astra_runtime::edge_ws",
+        user_id = %user_id,
+        edge_agent_id = %edge_agent_id,
+        connection_id = %edge_id_for_registry,
+        pool_generation,
+        reason,
+        receive_idle_ms,
+        in_flight_dispatches,
+        pending_receipts = result_tasks.len() + usize::from(last_receipt.is_some()),
+        "Edge connection detached"
+    );
     // Receipt tasks keep ownership of submitted writes after socket cleanup.
     if let Some((receipt, _connection_slot)) = last_receipt {
         let _ = receipt
@@ -1861,12 +1865,6 @@ async fn handle_edge_connection(
             .await;
     }
     while result_tasks.join_next().await.is_some() {}
-    tracing::info!(
-        user_id = %user_id_cleanup,
-        edge_agent_id = %edge_agent_id_cleanup,
-        pool_generation,
-        "Edge agent disconnected"
-    );
 }
 
 /// Deliver the accepted receipt or release the caller to observe durable storage.
@@ -2398,7 +2396,7 @@ async fn send_relay_frame(
     // The same request deadline governs queueing, the writer lock and flush.
     let stop = async {
         tokio::select! {
-            _ = sink.write_progress.wait_until_idle(RELAY_WRITE_IDLE_LIMIT) => {}
+            _ = sink.progress.wait_until_idle(RELAY_WRITE_IDLE_LIMIT) => {}
             _ = tokio::time::sleep_until(deadline) => {}
         }
     };

@@ -6499,7 +6499,6 @@ async fn stalled_heartbeat_does_not_block_receipts_or_disconnect() {
         .await
         .expect("heartbeat started");
     tokio::time::resume();
-    assert_eq!(next_edge_message(&mut socket).await["type"], "edge_pong");
 
     ping_edge(&mut socket).await;
     send_admission_rejection(&mut socket, &request).await;
@@ -6526,77 +6525,57 @@ async fn stalled_heartbeat_does_not_block_receipts_or_disconnect() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn edge_ws_heartbeat_tick_updates_db_registry() {
+async fn silent_edge_stops_renewing_while_a_healthy_runner_stays_online() {
     let registry = Arc::new(RecordingEdgeRegistry::default());
-    let registry_clone = Arc::clone(&registry);
+    let (addr, state, server) =
+        spawn_test_server_with_services(None, Some(registry.clone()), None).await;
+    let mut silent = ws_auth(addr, "silent", "host").await;
+    let mut healthy = ws_auth(addr, "healthy", "host").await;
+    ping_edge(&mut silent).await;
+    ping_edge(&mut healthy).await;
 
-    let state = AppState::new(
-        ServiceInfo::new("edge-b3-test", "0.0.0-test", ""),
-        Arc::new(StubHealthChecker),
-    )
-    .with_auth_service(Arc::new(StubAuthService))
-    .with_edge_registry_service(registry_clone);
-    let app = astra_runtime::build_app(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    // Yield to let axum's accept loop start before we attempt to connect.
-    for _ in 0..20 {
+    // Keep the socket open without sending another byte or a Close frame.
+    // Only advance virtual time between real I/O barriers.
+    for _ in 0..4 {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
         tokio::task::yield_now().await;
+        tokio::time::resume();
+        ping_edge(&mut healthy).await;
     }
-
-    // Complete the real socket handshake before pausing Tokio time. Starting
-    // the runtime paused makes timeout() eligible for automatic time advance
-    // while real TCP I/O is still pending, which can spuriously expire auth
-    // when the full workspace suite is under load.
-    let mut ws = ws_auth(addr, "edge-b3", "host-b3").await;
-
-    // AuthOk is deliberately sent before the connection is published and the
-    // read loop starts. Use an application ping/pong as a readiness barrier so
-    // the heartbeat interval is guaranteed to exist before advancing time.
-    ws.send(Message::Text(
-        json!({ "type": "edge_ping" }).to_string().into(),
-    ))
+    let closing = next_edge_message(&mut silent).await;
+    assert_eq!(closing["type"], "edge_closing");
+    assert_eq!(closing["reason"], "edge receive idle timeout");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while state
+            .edge_connection_pool
+            .find_user_edge_by_agent_and_workspace("test-user-1", "silent", None)
+            .is_some()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
     .await
-    .expect("send readiness ping");
-    let pong = ws
-        .next()
-        .await
-        .expect("readiness pong frame")
-        .expect("readiness pong message");
-    let pong: serde_json::Value =
-        serde_json::from_str(&pong.into_text().expect("readiness pong text"))
-            .expect("readiness pong JSON");
-    assert_eq!(
-        pong["type"], "edge_pong",
-        "unexpected readiness reply: {pong}"
-    );
-
-    // Real networking and a globally paused Tokio clock do not compose: when
-    // the runtime is otherwise idle, virtual time may jump to the auth timeout
-    // before the socket is scheduled. Freeze time only after the real TCP/WS
-    // handshake has completed.
-    tokio::time::pause();
-
-    // Advance mock clock past one heartbeat interval (30 s) so the ticker fires.
-    // Wait for the registry call itself instead of guessing how many executor
-    // yields the WebSocket task needs under full-suite load.
-    tokio::time::advance(std::time::Duration::from_secs(31)).await;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        registry.notify.notified(),
-    )
-    .await
-    .expect("heartbeat registry call after advancing the mock clock");
-
-    let beats = registry.heartbeats.lock().unwrap().clone();
-    assert!(
-        beats
-            .iter()
-            .any(|(uid, eid, _)| uid == "test-user-1" && eid == "edge-b3"),
-        "heartbeat must be called after advancing mock clock 31s: {beats:?}"
-    );
-
+    .expect("the silent socket must be unpublished");
+    {
+        let beats = registry.heartbeats.lock().unwrap();
+        assert_eq!(
+            beats
+                .iter()
+                .filter(|(_, agent, _)| agent == "silent")
+                .count(),
+            1
+        );
+        assert!(
+            beats
+                .iter()
+                .filter(|(_, agent, _)| agent == "healthy")
+                .count()
+                >= 3
+        );
+    }
+    let mut replacement = ws_auth(addr, "silent", "replacement").await;
+    ping_edge(&mut replacement).await;
     server.abort();
 }
 
@@ -6625,12 +6604,17 @@ async fn persistent_heartbeat_storage_failure_opens_circuit_and_closes_connectio
     .unwrap();
     let _ = ws.next().await.expect("readiness frame").expect("pong");
 
-    tokio::time::pause();
-    for _ in 0..3 {
+    for attempt in 0..3 {
+        tokio::time::pause();
         tokio::time::advance(std::time::Duration::from_secs(31)).await;
-        tokio::task::yield_now().await;
+        tokio::time::timeout(Duration::from_secs(1), registry.notify.notified())
+            .await
+            .expect("live peer still attempts the heartbeat");
+        tokio::time::resume();
+        if attempt < 2 {
+            ping_edge(&mut ws).await;
+        }
     }
-    tokio::time::resume();
 
     let closing = tokio::time::timeout(std::time::Duration::from_secs(1), async {
         loop {

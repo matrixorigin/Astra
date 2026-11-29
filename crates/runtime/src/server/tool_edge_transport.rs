@@ -75,10 +75,12 @@ pub(crate) async fn execute_edge_bound(
         );
     }
 
-    tracing::info!(
+    tracing::debug!(
         target: "astra_runtime::edge_dispatch_diag",
         tool = %request.tool_name,
         user_id = %request.user_id,
+        run_id = %request.run_id,
+        request_id = %plan.dispatch_request_id(),
         selected_executor_id = ?plan.selected_executor_id(),
         executor_transport = ?request.executor.transport,
         executor_status = ?request.executor.status,
@@ -131,9 +133,8 @@ pub(crate) async fn execute_edge_bound(
                 );
                 return edge_transport_failure_result(&request, binding, diagnostics, true, None);
             }
-            EdgeTransportAttempt::Unavailable => {
-                diagnostics
-                    .push("edge-dispatch: durable relay unavailable before dispatch".to_string());
+            EdgeTransportAttempt::Unavailable(reason) => {
+                diagnostics.push(format!("edge-dispatch: {reason}"));
             }
         }
     } else if plan.requires_live_provider_interaction() {
@@ -182,8 +183,8 @@ pub(crate) async fn execute_edge_bound(
                 .push("edge-websocket: outcome may be unknown after socket dispatch".to_string());
             outcome_may_be_unknown = true;
         }
-        EdgeTransportAttempt::Unavailable => {
-            diagnostics.push("edge-websocket: no connected edge agent available".to_string());
+        EdgeTransportAttempt::Unavailable(reason) => {
+            diagnostics.push(format!("edge-websocket: {reason}"));
         }
     }
 
@@ -208,13 +209,13 @@ async fn try_edge_websocket(
         ));
     }
     let Some(pool) = pool else {
-        return EdgeTransportAttempt::Unavailable;
+        return EdgeTransportAttempt::Unavailable("socket_pool_unavailable");
     };
     let Some(dispatch) = dispatch else {
         // A socket-only result cannot be acknowledged durably and would replay
         // forever after reconnect. Direct delivery is therefore unavailable
         // unless the same invocation first has a durable dispatch row.
-        return EdgeTransportAttempt::Unavailable;
+        return EdgeTransportAttempt::Unavailable("dispatch_store_unavailable");
     };
     // Workspace isolation: both same-user and cross-user lookups use the same
     // requesting workspace_id so that workspace-B requests cannot select an
@@ -238,14 +239,14 @@ async fn try_edge_websocket(
     let unpinned;
     let (candidates, edge_owner_user_id) = if let Some((provider, owner)) = provider_scope {
         let Some(agent_id) = selected_executor else {
-            return EdgeTransportAttempt::Unavailable;
+            return EdgeTransportAttempt::Unavailable("executor_binding_missing");
         };
         let Some(edge) = pool.find_user_edge_by_agent_and_workspace(
             owner,
             agent_id,
             Some(&provider.provider_scope_id),
         ) else {
-            return EdgeTransportAttempt::Unavailable;
+            return EdgeTransportAttempt::Unavailable("no_connected_edge");
         };
         if edge.provider_id.as_deref() != Some(provider.provider_id.as_str()) {
             return EdgeTransportAttempt::AdmissionRejected(
@@ -270,7 +271,7 @@ async fn try_edge_websocket(
             cross_owner = owner;
             (std::slice::from_ref(&pinned), cross_owner.as_str())
         } else {
-            return EdgeTransportAttempt::Unavailable;
+            return EdgeTransportAttempt::Unavailable("no_connected_edge");
         }
     } else {
         unpinned = pool.get_user_edges(&request.user_id, requesting_workspace_id);
@@ -283,7 +284,7 @@ async fn try_edge_websocket(
         tool_registry,
     ) {
         Ok(Some(edge)) => edge,
-        Ok(None) => return EdgeTransportAttempt::Unavailable,
+        Ok(None) => return EdgeTransportAttempt::Unavailable("no_connected_edge"),
         Err(denial) => {
             return EdgeTransportAttempt::Delivered(capability_denied_result(
                 request, &denial.0, denial.1,
@@ -585,7 +586,7 @@ async fn try_edge_dispatch(
     cancel_token: Option<Arc<CancellationToken>>,
 ) -> EdgeTransportAttempt {
     let (Some(dispatch), Some(registry)) = (dispatch, registry) else {
-        return EdgeTransportAttempt::Unavailable;
+        return EdgeTransportAttempt::Unavailable("durable_relay_unconfigured");
     };
     if cancel_token
         .as_ref()
@@ -646,7 +647,7 @@ async fn try_edge_dispatch(
                     tool_registry,
                 ) {
                     Ok(Some(_)) => agent,
-                    Ok(None) => return EdgeTransportAttempt::Unavailable,
+                    Ok(None) => return EdgeTransportAttempt::Unavailable("no_fresh_edge_lease"),
                     Err(ref err) => {
                         return EdgeTransportAttempt::Delivered(capability_denied_result(
                             request,
@@ -656,8 +657,8 @@ async fn try_edge_dispatch(
                     }
                 }
             }
-            Ok(None) => return EdgeTransportAttempt::Unavailable,
-            Err(_) => return EdgeTransportAttempt::Unavailable,
+            Ok(None) => return EdgeTransportAttempt::Unavailable("no_fresh_edge_lease"),
+            Err(error) => return edge_registry_lookup_failed(request, plan, &error),
         }
     } else {
         let list_agents = registry.list_by_user(&request.user_id);
@@ -676,12 +677,13 @@ async fn try_edge_dispatch(
         } else {
             list_agents.await
         };
-        let Ok(agents) = agents_result else {
-            return EdgeTransportAttempt::Unavailable;
+        let agents = match agents_result {
+            Ok(agents) => agents,
+            Err(error) => return edge_registry_lookup_failed(request, plan, &error),
         };
         match select_capable_edge_agent(&agents, None, request, tool_registry) {
             Ok(Some(agent)) => agent.clone(),
-            Ok(None) => return EdgeTransportAttempt::Unavailable,
+            Ok(None) => return EdgeTransportAttempt::Unavailable("no_fresh_edge_lease"),
             Err(ref err) => {
                 return EdgeTransportAttempt::Delivered(capability_denied_result(
                     request,
@@ -871,6 +873,23 @@ async fn try_edge_dispatch(
         return EdgeTransportAttempt::TransportDisconnected;
     };
     deliver(&result_json)
+}
+
+fn edge_registry_lookup_failed(
+    request: &ToolExecutionRequest,
+    plan: &EdgeBoundExecutionPlan,
+    error: &str,
+) -> EdgeTransportAttempt {
+    tracing::warn!(
+        target: "astra_runtime::edge_dispatch_diag",
+        run_id = %request.run_id,
+        request_id = %plan.dispatch_request_id(),
+        executor_id = ?plan.selected_executor_id(),
+        reason = "registry_lookup_failed",
+        %error,
+        "Edge route lookup failed before dispatch"
+    );
+    EdgeTransportAttempt::Unavailable("registry_lookup_failed")
 }
 
 fn unclaimed_relay_result(
@@ -1098,19 +1117,22 @@ fn edge_transport_failure_result(
             RUN_BLOCKED_REASON_TRANSPORT_UNAVAILABLE
         },
     );
-    if !diagnostics.is_empty() {
-        metadata.insert(
-            "diagnostics".to_string(),
-            Value::Array(diagnostics.iter().cloned().map(Value::String).collect()),
-        );
-    }
-    if !outcome_may_be_unknown {
-        let diagnostic = diagnostics
-            .first()
-            .map(String::as_str)
-            .unwrap_or("transport unavailable before dispatch");
-        attach_route_unavailable_metadata(&mut metadata, request, "edge", diagnostic);
-    }
+    let diagnostic = diagnostics
+        .first()
+        .map(String::as_str)
+        .unwrap_or("transport unavailable before dispatch");
+    tracing::info!(
+        target: "astra_runtime::edge_dispatch_diag",
+        session_id = %request.session_id,
+        run_id = %request.run_id,
+        tool_call_id = %request.tool_call_id,
+        executor_id = %request.executor.executor_id,
+        error_kind = %error.kind,
+        outcome_certainty = if outcome_may_be_unknown { "unknown" } else { "not_dispatched" },
+        // Unknown admission diagnostics may carry raw storage errors.
+        diagnostic = if outcome_may_be_unknown { "" } else { diagnostic },
+        "Edge tool route failed"
+    );
     if outcome_may_be_unknown {
         // Delivery was attempted, but neither a relay claim nor a dropped
         // acknowledgement proves that the target began executing.
@@ -1120,6 +1142,14 @@ fn edge_transport_failure_result(
         metadata.insert(
             "outcome_certainty".to_string(),
             Value::String("unknown".to_string()),
+        );
+    } else {
+        attach_route_unavailable_metadata(&mut metadata, request, "edge", diagnostic);
+    }
+    if !diagnostics.is_empty() {
+        metadata.insert(
+            "diagnostics".to_string(),
+            Value::Array(diagnostics.into_iter().map(Value::String).collect()),
         );
     }
     astra_tools::ToolResult {

@@ -684,8 +684,7 @@ fn parse_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> 
     }
 }
 
-/// Timeout for the HTTP CONNECT handshake and TLS setup inside the tunnel.
-const PROXY_CONNECT_TIMEOUT_SECS: u64 = 30;
+const EDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Open the same monitored WebSocket through an HTTP CONNECT tunnel.
 async fn connect_via_proxy(
@@ -699,14 +698,7 @@ async fn connect_via_proxy(
 
     tracing::info!(proxy_host = %proxy_host, proxy_port, target = %format!("{ws_host}:{ws_port}"), "CONNECT via proxy");
 
-    let connect_timeout = Duration::from_secs(PROXY_CONNECT_TIMEOUT_SECS);
-
-    let mut tcp = tokio::time::timeout(
-        connect_timeout,
-        tokio::net::TcpStream::connect(format!("{proxy_host}:{proxy_port}")),
-    )
-    .await
-    .map_err(|_| format!("Proxy TCP connect timed out after {PROXY_CONNECT_TIMEOUT_SECS}s"))??;
+    let mut tcp = tokio::net::TcpStream::connect(format!("{proxy_host}:{proxy_port}")).await?;
 
     // HTTP CONNECT handshake — include Proxy-Authorization if userinfo present.
     let auth_header = userinfo
@@ -716,45 +708,50 @@ async fn connect_via_proxy(
     let req = format!(
         "CONNECT {ws_host}:{ws_port} HTTP/1.1\r\nHost: {ws_host}:{ws_port}\r\n{auth_header}\r\n"
     );
-    tokio::time::timeout(connect_timeout, tcp.write_all(req.as_bytes()))
-        .await
-        .map_err(|_| "Proxy CONNECT write timed out")??;
+    tcp.write_all(req.as_bytes()).await?;
 
     // Read proxy response headers (200 Connection Established). Read until
     // end-of-headers (\r\n\r\n) so we don't mis-parse when the status line is
     // split across TCP packets.
-    let mut buf: Vec<u8> = Vec::new();
+    const MAX_CONNECT_HEADERS: usize = 16 * 1024;
+    let mut buf = Vec::new();
     let mut tmp = [0u8; 1024];
-    let read_response = async {
-        while buf.len() < 16 * 1024 {
-            let n = tcp.read(&mut tmp).await?;
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&tmp[..n]);
-            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                break;
-            }
+    loop {
+        let remaining = (MAX_CONNECT_HEADERS - buf.len()).min(tmp.len());
+        if remaining == 0 {
+            return Err("Proxy CONNECT response headers exceed limit".into());
         }
-        Ok::<(), std::io::Error>(())
-    };
-    tokio::time::timeout(connect_timeout, read_response)
-        .await
-        .map_err(|_| "Proxy CONNECT response timed out")??;
+        let n = tcp.read(&mut tmp[..remaining]).await?;
+        if n == 0 {
+            return Err("Proxy closed before completing the CONNECT response".into());
+        }
+        let last = buf.len().saturating_sub(3);
+        buf.extend_from_slice(&tmp[..n]);
+        if buf[last..].windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
 
     let resp = String::from_utf8_lossy(&buf);
-    if !resp.starts_with("HTTP/1.1 200") && !resp.starts_with("HTTP/1.0 200") {
-        let first_line = resp.lines().next().unwrap_or("(empty)").to_string();
-        return Err(format!("Proxy CONNECT rejected: {first_line}").into());
+    let mut status_line = resp
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_ascii_whitespace();
+    let version = status_line.next();
+    let Some(status) = status_line
+        .next()
+        .filter(|_| matches!(version, Some("HTTP/1.1" | "HTTP/1.0")))
+        .and_then(|status| status.parse::<u16>().ok())
+    else {
+        return Err("Invalid proxy CONNECT response".into());
+    };
+    if status != 200 {
+        return Err(format!("Proxy CONNECT returned HTTP {status}").into());
     }
 
     let request = edge_ws_request(ws_url, token)?;
-    Ok(tokio::time::timeout(
-        connect_timeout,
-        astra_edge::upgrade_edge_socket(request, tcp),
-    )
-    .await
-    .map_err(|_| "WebSocket upgrade timed out")??)
+    Ok(astra_edge::upgrade_edge_socket(request, tcp).await?)
 }
 
 fn edge_ws_request(
@@ -827,8 +824,6 @@ async fn run_edge_connection(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let url = config.server_url.clone();
 
-    tracing::info!(url = %url, edge_id = %config.edge_id, "Connecting to server...");
-
     // Prefer the scheme-appropriate proxy and select the first non-empty value;
     // an explicitly present but empty lowercase variable must not shadow a
     // populated uppercase fallback.
@@ -859,47 +854,31 @@ async fn run_edge_connection(
     // Snapshot the live token per connection attempt: the renewal task may
     // have replaced it since the previous (re)connect.
     let token_snapshot = config.token_manager.snapshot().await;
+    tracing::debug!(via_proxy = proxy.is_some(), "Opening Edge WebSocket");
     let establish = async {
-        let ws_stream = if let Some(ref proxy_url) = proxy {
-            connect_via_proxy(&url, proxy_url, &token_snapshot)
-                .await
-                .map_err(|e| {
-                    tracing::error!(
-                        target: "astra.edge",
-                        edge_id = %config.edge_id,
-                        url = %url,
-                        proxy = %proxy_url.rsplit('@').next().unwrap_or(proxy_url),
-                        error = %e,
-                        "WebSocket connect via proxy failed"
-                    );
-                    e
-                })?
+        if let Some(ref proxy_url) = proxy {
+            connect_via_proxy(&url, proxy_url, &token_snapshot).await
         } else {
             let request = edge_ws_request(&url, &token_snapshot)?;
-            astra_edge::connect_edge_socket(request)
-                .await
-                .map_err(|e| {
-                    tracing::error!(
-                        target: "astra.edge",
-                        edge_id = %config.edge_id,
-                        url = %url,
-                        error = %e,
-                        "WebSocket connect failed"
-                    );
-                    e
-                })?
-        };
-        Ok::<_, Box<dyn std::error::Error>>(ws_stream)
+            Ok(astra_edge::connect_edge_socket(request).await?)
+        }
     };
-    // No EdgeInvocationOwner exists yet, so nothing needs settling: a stalled
-    // proxy/TLS/WebSocket handshake must yield to the first Ctrl+C.
-    let Some(ws_stream) = establish_unless_shutdown(establish, &shutdown).await else {
-        tracing::info!("Shutdown requested before the Edge connection was established");
+    // One deadline for TCP, optional CONNECT, TLS and WebSocket upgrade. Only
+    // pre-owner work can be dropped on timeout or shutdown.
+    let Some(ws_stream) = establish_unless_shutdown(
+        tokio::time::timeout(EDGE_CONNECT_TIMEOUT, establish),
+        &shutdown,
+    )
+    .await
+    else {
         return Ok(());
     };
-    let socket = ws_stream?;
-
-    tracing::info!("WebSocket connected, authenticating...");
+    let socket = ws_stream.map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "Edge connection establishment timed out",
+        )
+    })??;
 
     // Send auth
     let hostname = hostname::get().ok().and_then(|h| h.into_string().ok());
@@ -926,8 +905,9 @@ async fn run_edge_connection(
             value
         }),
     };
-    let (socket, authenticated_account, _authenticated_edge_id) =
+    let (socket, authenticated_account, authenticated_edge_id) =
         astra_edge::authenticate_connection(socket, auth_msg, None, &shutdown).await?;
+    tracing::Span::current().record("connection_id", authenticated_edge_id.as_str());
     // Only the token snapshot proven by this connection may advance persistence.
     config.token_manager.mark_proven(&token_snapshot).await;
 
@@ -1280,8 +1260,10 @@ async fn connection_loop(
         let edge_span = tracing::info_span!(
             "edge.agent",
             edge_id = %config.edge_id,
-            server_url = %config.server_url,
+            attempt = attempts,
+            connection_id = tracing::field::Empty,
         );
+        let attempt_started = tokio::time::Instant::now();
         let connection =
             run_edge_connection(config, connection_shutdown.clone()).instrument(edge_span);
         tokio::pin!(connection);
@@ -1305,9 +1287,15 @@ async fn connection_loop(
         let Some(connect_result) = connect_result else {
             return false;
         };
+        // A server that accepts and immediately closes is still flapping.
+        // Reset after an attempt has lasted for two heartbeat intervals.
+        if attempt_started.elapsed()
+            >= Duration::from_secs(astra_server_types::EDGE_HEARTBEAT_INTERVAL_SECS * 2)
+        {
+            reconnect_delay_secs = 1;
+        }
         match connect_result {
             Ok(()) => {
-                reconnect_delay_secs = 1; // reset on clean disconnect
                 if shutdown.is_cancelled()
                     || !config.reconnect
                     || managed_background::shutdown_requested()
@@ -1317,10 +1305,6 @@ async fn connection_loop(
                 if abandon_unaccepted("reconnecting") {
                     return true;
                 }
-                tracing::info!(
-                    delay = reconnect_delay_secs,
-                    "Disconnected, reconnecting..."
-                );
             }
             Err(e) => {
                 if shutdown.is_cancelled() || managed_background::shutdown_requested() {
@@ -1378,20 +1362,23 @@ async fn connection_loop(
                         }
                     }
                 } else {
-                    tracing::error!(error = %e, "Connection error");
+                    tracing::warn!(edge_id = %config.edge_id, attempt = attempts, error = %e, "Edge connection failed");
                     if !config.reconnect {
                         return true;
                     }
                     if abandon_unaccepted("reconnecting") {
                         return true;
                     }
-                    tracing::info!(delay = reconnect_delay_secs, "Reconnecting...");
                 }
             }
         }
-        // Exponential backoff with jitter
-        // jitter in [0.5*delay, 1.5*delay) — spreads out thundering herd
-        let jitter = reconnect_delay_secs as f64 * (0.5 + fastrand::f64());
+        // Equal jitter keeps the fleet spread out within the backoff cap.
+        let delay =
+            Duration::from_secs_f64(reconnect_delay_secs as f64 * (0.5 + fastrand::f64() / 2.0));
+        tracing::debug!(
+            edge_id = %config.edge_id, attempt = attempts, retry_in_ms = delay.as_millis() as u64,
+            "Edge reconnect scheduled"
+        );
         let managed_shutdown = managed
             .clone()
             .unwrap_or_else(managed_background::connection_shutdown);
@@ -1408,7 +1395,7 @@ async fn connection_loop(
                 return true;
             }
             _ = managed_shutdown.cancelled() => return false,
-            ready = wait_for_reconnect(Duration::from_secs_f64(jitter), &shutdown) => {
+            ready = wait_for_reconnect(delay, &shutdown) => {
                 if !ready {
                     return false;
                 }
@@ -1601,49 +1588,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn first_shutdown_cancels_a_stalled_websocket_handshake() {
+    async fn stalled_websocket_handshake_yields_to_the_deadline_or_shutdown() {
         let workspace = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
-        // The peer accepts TCP but never answers the WebSocket upgrade.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config = EdgeConfig {
-            capacity_providers: Vec::new(),
-            server_url: format!("ws://{}/edge/ws", listener.local_addr().unwrap()),
-            token_manager: token_manager::TokenManager::new(
-                "test-token".into(),
-                None,
-                state.path().join("token"),
-            ),
-            workspace_dir: workspace.path().to_owned(),
-            edge_id: "handshake-test".into(),
-            materialization_id: "handshake-materialization".into(),
-            reconnect: false,
-            invocation_journal_root: Some(state.path().to_owned()),
-        };
-        let held = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            drop(stream);
-        });
-        let shutdown = CancellationToken::new();
-        let connection = run_edge_connection(&config, shutdown.clone());
-        tokio::pin!(connection);
-        // Let the attempt reach the pending upgrade before signalling.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), &mut connection)
+        for cancel in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = handoff_config(&listener, state.path(), workspace.path(), false);
+            let shutdown = CancellationToken::new();
+            let connection = run_edge_connection(&config, shutdown.clone());
+            tokio::pin!(connection);
+            // Hold the accepted TCP stream without completing the upgrade.
+            let (_held, _) = tokio::select! {
+                accepted = listener.accept() => accepted.unwrap(),
+                _ = &mut connection => panic!("upgrade must stay pending"),
+            };
+            if cancel {
+                shutdown.cancel();
+                let result = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    await_connection_result(&mut connection, &shutdown),
+                )
                 .await
-                .is_err(),
-            "handshake should still be pending"
-        );
-        shutdown.cancel();
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            await_connection_result(&mut connection, &shutdown),
-        )
-        .await
-        .expect("first shutdown must end a stalled handshake");
-        assert!(result.is_none());
-        held.abort();
+                .expect("shutdown must promptly end the handshake");
+                assert!(result.is_none());
+            } else {
+                tokio::time::pause();
+                tokio::time::advance(EDGE_CONNECT_TIMEOUT).await;
+                let error = tokio::time::timeout(Duration::from_secs(1), &mut connection)
+                    .await
+                    .expect("the upgrade deadline must release the attempt")
+                    .unwrap_err();
+                tokio::time::resume();
+                assert_eq!(
+                    error
+                        .downcast_ref::<std::io::Error>()
+                        .map(std::io::Error::kind),
+                    Some(std::io::ErrorKind::TimedOut)
+                );
+                assert!(!is_permanent_connection_error(error.as_ref()));
+            }
+        }
     }
 
     #[tokio::test]
@@ -1651,6 +1635,39 @@ mod tests {
         let shutdown = CancellationToken::new();
         shutdown.cancel();
         assert!(!wait_for_reconnect(Duration::from_secs(60), &shutdown).await);
+    }
+
+    #[tokio::test]
+    async fn immediate_server_close_preserves_reconnect_backoff() {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = handoff_config(&listener, state.path(), workspace.path(), true);
+        let shutdown = CancellationToken::new();
+        let peer = async {
+            let (mut socket, _) = accept_edge(&listener).await;
+            send_server(&mut socket, &auth_ok()).await;
+            send_server(
+                &mut socket,
+                &EdgeServerMessage::Closing {
+                    reason: "restart".into(),
+                },
+            )
+            .await;
+            let closed = tokio::time::Instant::now();
+            let (_second, _) = accept_edge(&listener).await;
+            assert!(closed.elapsed() >= Duration::from_millis(1_900));
+            shutdown.cancel();
+        };
+        let ((), failed) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                peer,
+                connection_loop(&config, None, shutdown.clone(), None, 4, None)
+            )
+        })
+        .await
+        .expect("the runner must reconnect after backoff");
+        assert!(!failed);
     }
 
     #[tokio::test]

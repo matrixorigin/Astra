@@ -3994,12 +3994,14 @@ async fn unscoped_edge_dispatch_does_not_route_to_another_users_registry_record(
         .await;
 
     assert!(result.is_error, "{result:?}");
+    let fields = result.metadata.expect("offline route diagnostics");
+    assert_eq!(fields["execution_started"], false);
+    assert_eq!(
+        fields["route_failure"]["diagnostic"],
+        "edge-dispatch: no_fresh_edge_lease"
+    );
     assert!(
-        dispatch
-            .inserted_edge_agent_ids
-            .lock()
-            .expect("inserted edge agent ids lock")
-            .is_empty(),
+        dispatch.inserted_edge_agent_ids.lock().unwrap().is_empty(),
         "an unscoped durable lookup must remain within the requesting user"
     );
 }

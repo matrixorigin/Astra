@@ -124,11 +124,12 @@ async fn owner(
         }
         return Ok(CapacityOwner::Local(info));
     }
-    let record = state.execution.edge_registry_service.find_by_user_agent_and_workspace(
-        &route.user_id, &route.edge_id, Some(&route.workspace_id)).await.map_err(|error| {
+    let record = state.execution.edge_registry_service.find_by_user_and_agent(
+        &route.user_id, &route.edge_id).await.map_err(|error| {
             tracing::warn!(target:"astra_runtime::edge_capacity", operation="resolve_owner", reason="CAPACITY_RPC_OFFLINE", %error, "capacity registry lookup failed");
             CapacityRpcFailure::Offline
-        })?.ok_or(CapacityRpcFailure::Offline)?;
+        })?.filter(|record| record.workspace_id.as_deref() == Some(route.workspace_id.as_str()))
+        .ok_or(CapacityRpcFailure::Offline)?;
     if expected.is_some_and(|id| id != record.edge_id) {
         return Err(CapacityRpcFailure::BindingChanged);
     }
