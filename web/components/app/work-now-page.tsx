@@ -18,7 +18,8 @@ import { Card } from "@/components/ui/card";
 import { cn } from "@/lib/utils/cn";
 import { useVisiblePoll } from "@/lib/use-visible-poll";
 
-const NOW_REFRESH_INTERVAL_MS = 10_000;
+const ACTIVE_NOW_REFRESH_INTERVAL_MS = 10_000;
+const IDLE_NOW_REFRESH_INTERVAL_MS = 30_000;
 
 export function WorkNowPage({
   page,
@@ -79,9 +80,12 @@ export function WorkNowPage({
     }
   }, []);
 
+  const hasActiveWork = currentPage.entries.some((entry) =>
+    entry.delivery_branch_activity === "working" || entry.delivery_branch_activity === "waiting"
+  );
   useVisiblePoll({
     enabled: isLatest,
-    intervalMs: NOW_REFRESH_INTERVAL_MS,
+    intervalMs: hasActiveWork ? ACTIVE_NOW_REFRESH_INTERVAL_MS : IDLE_NOW_REFRESH_INTERVAL_MS,
     maximumIntervalMs: 60_000,
     refresh: refreshPage,
   });
@@ -108,7 +112,7 @@ export function WorkNowPage({
                 aria-live="polite"
               >
                 {connectionHealthy
-                  ? "Auto-refreshing · about every 10 seconds"
+                  ? "Auto-refreshing"
                   : "Update delayed · showing the last confirmed Work"}
               </p>
             ) : null}

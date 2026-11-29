@@ -23,10 +23,8 @@ pub(super) async fn platform_snapshot_handler(
         super::meta_handlers::current_health(&state),
         state.session_service.list_sessions(SessionListFilter {
             user_id: user.user_id.clone(),
-            agent_id: None,
-            status: None,
             limit: 50,
-            cursor: None,
+            ..Default::default()
         }),
         state.event_service.list_events(EventListFilter {
             user_id: user.user_id,

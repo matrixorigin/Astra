@@ -41,7 +41,6 @@ export type RecentProjectGroup = {
 };
 
 export type SidebarData = {
-  recents: RecentItem[];
   recentProjectGroups: RecentProjectGroup[];
   recentOtherChats: RecentItem[];
   untitled: RecentItem[];

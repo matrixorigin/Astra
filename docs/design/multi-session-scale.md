@@ -24,6 +24,11 @@ and active provider calls exercise different limits.
 Stored sessions and previously opened chats do not create run-stream polling;
 observer read load follows concurrently attached live runs and their subscribers.
 
+The Web sidebar loads bounded recent and archived Session pages on open,
+visibility return, and local chat changes. An idle sidebar has no timer and
+does not hydrate chat history or Runs. The conversation reader resolves a
+cold Web chat by its exact owner-scoped identity before loading its snapshot.
+
 ## Capacity layers
 
 Each deployment declares one capacity snapshot:

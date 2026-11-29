@@ -31,7 +31,7 @@ import {
   X,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useTransition } from "react";
 import {
   abortWorkBranchCreationAction,
   attachWorkBranchAction,
@@ -86,7 +86,8 @@ const ARCHIVE_DATE_FORMATTER = new Intl.DateTimeFormat("en", {
   timeZone: "UTC",
 });
 const ACTIVE_WORK_OBSERVATION_INTERVAL_MS = 2_000;
-const IDLE_WORK_OBSERVATION_INTERVAL_MS = 10_000;
+const WORK_RECONCILIATION_INTERVAL_MS = 10_000;
+const IDLE_WORK_OBSERVATION_INTERVAL_MS = 30_000;
 
 function deletionProgressLabel(
   phase: WorkBranchDeletionOperationV1["phase"],
@@ -181,6 +182,7 @@ export function WorkOverviewPage({
   const initialEventHeadRef = useRef(initial.report.overview.event_head);
   const pendingProjectionHead = useRef<number | null>(null);
   const observationGeneration = useRef(0);
+  const [projectionRefreshing, startProjectionRefresh] = useTransition();
   const router = useRouter();
   const toast = useToast();
 
@@ -188,6 +190,7 @@ export function WorkOverviewPage({
   const selectedBranchId = selectedBranch.branch_id;
 
   useEffect(() => {
+    observationGeneration.current += 1;
     setBranchActivity(initialActivity ?? null);
   }, [initialActivity, workId, selectedBranchId]);
 
@@ -288,9 +291,10 @@ export function WorkOverviewPage({
         pendingProjectionHead.current = eventHead;
       }
       if (pendingProjectionHead.current !== null) {
-        // A newer head needs the canonical snapshot. Retry until it applies.
+        // Reconcile until the snapshot covers the observed head. One route
+        // refresh already fetching the projections is enough.
         setWorkEventsHealth("refreshing");
-        router.refresh();
+        if (!projectionRefreshing) startProjectionRefresh(() => router.refresh());
       } else {
         setWorkEventsHealth("live");
       }
@@ -298,14 +302,16 @@ export function WorkOverviewPage({
     } catch {
       return generation !== observationGeneration.current || markDelayed();
     }
-  }, [router, selectedBranchId, workId]);
+  }, [projectionRefreshing, router, selectedBranchId, workId]);
 
   useVisiblePoll({
     enabled: workEventsHealth !== "unavailable",
     intervalMs: turnActive || activityNeedsGraphRefresh
       ? ACTIVE_WORK_OBSERVATION_INTERVAL_MS
-      : IDLE_WORK_OBSERVATION_INTERVAL_MS,
-    maximumIntervalMs: 30_000,
+      : currentActivity === null || workEventsHealth === "refreshing"
+        ? WORK_RECONCILIATION_INTERVAL_MS
+        : IDLE_WORK_OBSERVATION_INTERVAL_MS,
+    maximumIntervalMs: 60_000,
     refresh: refreshWorkObservation,
   });
   const branchLabel = workBranchLabel(branchCatalog, selectedBranch);

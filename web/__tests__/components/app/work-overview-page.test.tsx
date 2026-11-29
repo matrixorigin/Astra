@@ -386,7 +386,7 @@ test("discovers activity started on another surface and refreshes this branch's 
     expect(screen.queryByText("Live", { exact: true })).not.toBeInTheDocument();
 
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(9_999);
+      await vi.advanceTimersByTimeAsync(29_999);
     });
     expect(refreshActivity).not.toHaveBeenCalled();
 
@@ -571,10 +571,10 @@ test("refreshes the route once when the selected alternative disappears", async 
       }} />,
     );
 
-    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
     expect(screen.getByRole("status")).toHaveTextContent("Connection delayed");
     expect(refresh).not.toHaveBeenCalled();
-    await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
     expect(screen.getByRole("status")).toHaveTextContent("Branch unavailable");
     expect(refresh).toHaveBeenCalledTimes(1);
     await act(async () => {
@@ -586,7 +586,7 @@ test("refreshes the route once when the selected alternative disappears", async 
 
     const remaining = snapshot();
     rerender(<WorkOverviewPage initial={remaining} {...mainBranchProps(remaining)} initialActivity={idleActivity} />);
-    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
     expect(refreshActivity).toHaveBeenLastCalledWith({ workId: "work-1", branchId: "branch-1" });
   } finally {
     vi.useRealTimers();
@@ -602,7 +602,7 @@ test("uses only the combined Work observation while the detail page is idle", as
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30_000);
     });
-    expect(refreshActivity).toHaveBeenCalledTimes(3);
+    expect(refreshActivity).toHaveBeenCalledTimes(1);
     expect(refreshTaskGraph).not.toHaveBeenCalled();
     expect(refresh).not.toHaveBeenCalled();
   } finally {
@@ -630,12 +630,13 @@ test("keeps the latest Work observation when the polling cadence changes", async
     expect(refreshActivity).toHaveBeenCalledTimes(1);
 
     rendered.rerender(<TestWorkOverviewPage initial={initial} initialActivity={idleActivity} />);
-    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
-    expect(refreshActivity).toHaveBeenCalledTimes(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(refreshActivity).toHaveBeenCalledTimes(1);
     await act(async () => {
       finishOld({ ok: true, activity: { ...idleActivity, activity: "working", event_head: 4 } });
     });
 
+    expect(refreshActivity).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("status")).toHaveTextContent("Ready to continue");
     expect(refresh).not.toHaveBeenCalled();
   } finally {
@@ -644,10 +645,14 @@ test("keeps the latest Work observation when the polling cadence changes", async
   }
 });
 
-test("keeps retrying the server projection while an observed event is unapplied", async () => {
+test("coalesces slow route refreshes and retries an unapplied event head", async () => {
   vi.useFakeTimers();
   vi.spyOn(Math, "random").mockReturnValue(0.5);
   try {
+    let finishRefresh!: () => void;
+    refresh.mockImplementationOnce(() =>
+      new Promise<void>((resolve) => { finishRefresh = resolve; }),
+    );
     refreshActivity.mockResolvedValue({
       ok: true,
       activity: { ...idleActivity, event_head: 4 },
@@ -655,7 +660,7 @@ test("keeps retrying the server projection while an observed event is unapplied"
     render(<TestWorkOverviewPage initial={snapshot()} initialActivity={idleActivity} />);
 
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(30_000);
     });
     expect(refresh).toHaveBeenCalledTimes(1);
 
@@ -663,6 +668,12 @@ test("keeps retrying the server projection while an observed event is unapplied"
       await vi.advanceTimersByTimeAsync(10_000);
     });
     expect(refreshActivity).toHaveBeenCalledTimes(2);
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    await act(async () => { finishRefresh(); });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
     expect(refresh).toHaveBeenCalledTimes(2);
   } finally {
     vi.useRealTimers();
@@ -689,7 +700,7 @@ test("ignores an old Work observation after navigating to another Work", async (
       <TestWorkOverviewPage initial={first} initialActivity={idleActivity} />,
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(30_000);
     });
 
     const second = snapshot();

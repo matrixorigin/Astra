@@ -399,6 +399,9 @@ pub struct SessionListFilter {
     pub user_id: String,
     pub agent_id: Option<String>,
     pub status: Option<String>,
+    pub exclude_status: Option<String>,
+    pub source: Option<String>,
+    pub web_chat_id: Option<String>,
     pub limit: u32,
     pub cursor: Option<SessionListCursor>,
 }
@@ -1071,6 +1074,22 @@ impl SessionService for DatabaseSessionService {
         if let Some(status) = &filter.status {
             list_query.push(" AND status = ");
             list_query.push_bind(status);
+        }
+        if let Some(status) = &filter.exclude_status {
+            list_query.push(" AND status <> ").push_bind(status);
+        }
+        if let Some(source) = &filter.source {
+            list_query
+                .push(" AND JSON_UNQUOTE(JSON_EXTRACT(`metadata`, '$.source')) = ")
+                .push_bind(source);
+        }
+        if let Some(chat_id) = &filter.web_chat_id {
+            list_query
+                .push(" AND (session_id = ")
+                .push_bind(chat_id)
+                .push(" OR JSON_UNQUOTE(JSON_EXTRACT(`metadata`, '$.web_chat_id')) = ")
+                .push_bind(chat_id)
+                .push(")");
         }
         if let Some(cursor) = &filter.cursor {
             let updated_at = session_list_cursor_db_updated_at(cursor)?;

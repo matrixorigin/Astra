@@ -125,7 +125,7 @@ test("latest Now discovers a Work created on another surface", async () => {
   }
 });
 
-test("resumes latest refresh while an obsolete request is still pending", async () => {
+test("resumes the latest refresh after an obsolete request settles", async () => {
   vi.useFakeTimers();
   vi.spyOn(Math, "random").mockReturnValue(0.5);
   let finishLatest!: (result: { ok: true; page: WorkCatalogPageV1 }) => void;
@@ -168,14 +168,14 @@ test("resumes latest refresh while an obsolete request is still pending", async 
     expect(screen.getByText("Selected historical page")).toBeVisible();
     rendered.rerender(<WorkNowPage page={page} isLatest />);
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
-    expect(refreshNow).toHaveBeenCalledTimes(2);
-    expect(screen.getByText("Fresh latest response")).toBeVisible();
+    expect(refreshNow).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       finishLatest({ ok: true, page: latestUpdate });
       await Promise.resolve();
     });
 
+    expect(refreshNow).toHaveBeenCalledTimes(2);
     expect(screen.getByText("Fresh latest response")).toBeVisible();
     expect(screen.queryByText("Stale latest response")).not.toBeInTheDocument();
   } finally {
@@ -194,6 +194,27 @@ test("keeps historical Now pages quiet", async () => {
     expect(refreshNow).not.toHaveBeenCalled();
   } finally {
     vi.useRealTimers();
+  }
+});
+
+test("switches to quiet catalog reads after the last active Work settles", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  refreshNow.mockResolvedValue({
+    ok: true,
+    page: { ...page, entries: [page.entries[2]!] },
+  });
+  try {
+    render(<WorkNowPage page={page} isLatest />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(refreshNow).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(29_999); });
+    expect(refreshNow).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(refreshNow).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
   }
 });
 

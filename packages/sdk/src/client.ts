@@ -1816,9 +1816,14 @@ export class AstraClient {
   /** Raw runtime session list for clients that need pagination and metadata. */
   async listRuntimeSessions(
     params: RuntimeSessionListParams = {},
+    init: Pick<RequestInit, "signal"> = {},
   ): Promise<RuntimeSessionListResponse> {
     const q = buildQueryString({
-      ...(params.limit !== undefined ? { limit: params.limit } : {}),
+      limit: params.limit,
+      session_status: params.sessionStatus,
+      exclude_session_status: params.excludeSessionStatus,
+      source: params.source,
+      web_chat_id: params.webChatId,
       ...(params.cursor
         ? {
             after_updated_at: params.cursor.updated_at,
@@ -1826,7 +1831,7 @@ export class AstraClient {
           }
         : {}),
     });
-    return this.fetch<RuntimeSessionListResponse>(`${PATH_SESSIONS}${q}`);
+    return this.fetch<RuntimeSessionListResponse>(`${PATH_SESSIONS}${q}`, init);
   }
 
   async deleteSession(sessionId: string): Promise<void> {

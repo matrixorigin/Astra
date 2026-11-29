@@ -1583,6 +1583,11 @@ export type RuntimeSessionUpdateBody = {
 export type RuntimeSessionListParams = {
   limit?: number;
   cursor?: RuntimeSessionListCursor;
+  sessionStatus?: string;
+  excludeSessionStatus?: string;
+  source?: string;
+  /** Match a Session ID or its Web chat alias. */
+  webChatId?: string;
 };
 
 export type RuntimeTranscriptItemResponse = {

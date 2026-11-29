@@ -6,6 +6,7 @@ import {
   createChatWithMessage,
   getChatHydrated,
   getChat,
+  getSidebar,
   getStore,
   listChats,
   setChatActiveRun,
@@ -109,6 +110,26 @@ describe("web store user scoping", () => {
         201,
       ),
     );
+  });
+
+  it("bounds sidebar reads to Web Session pages and has no Run or hydration side effects", async () => {
+    const current = runtimeSession("runtime-1", "user-a", "Recent Chat");
+    const cli = { ...runtimeSession("cli-1", "user-a", "CLI"), metadata: { source: "cli" } };
+    const archived = { ...runtimeSession("runtime-2", "user-a", "Old Chat"), status: "archived" };
+    const next_cursor = { updated_at: current.created_at, session_id: current.session_id };
+    const listRuntimeSessions = vi.fn()
+      .mockResolvedValueOnce({ sessions: [current, cli], next_cursor })
+      .mockResolvedValueOnce({ sessions: [archived], next_cursor });
+    const listRuns = vi.fn();
+    const sidebar = await getSidebar("user-a", { sdk: { listRuntimeSessions, listRuns } } as never);
+    expect(listRuntimeSessions.mock.calls.map(([params]) => params)).toEqual([
+      { source: "web_v1", excludeSessionStatus: "archived", limit: 80 },
+      { source: "web_v1", sessionStatus: "archived", limit: 50 },
+    ]);
+    expect(listRuns).not.toHaveBeenCalled();
+    expect(sidebar.recentOtherChats.map(item => item.id)).toEqual(["runtime-1"]);
+    expect(sidebar.archivedChats.map(item => item.id)).toEqual(["runtime-2"]);
+    expect(getStore("user-a").chats).toHaveLength(0);
   });
 
   it("keeps transcript and chat ordering unchanged when replay repairs graph facts", () => {

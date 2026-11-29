@@ -8,7 +8,7 @@ vi.mock("@/lib/runtime-client/server", () => ({
 import { requireRuntimeUser } from "@/lib/api/auth-guard";
 import { WebRuntimeClient, getRuntimeClient, requireRuntimeClient } from "@/lib/runtime-client/server";
 import { createProject, ensureChatBackendSession, updateChatModel, updateChatWorkspaceSelection, archiveChat, moveChat, deleteChat, getChat, getChatHydrated, getStore, listChats, queueDeferredRunInput, stopActiveRun, updateStreamingAssistantMessage } from "@/lib/api/web-store";
-import { GET as GETDetail } from "@/app/api/chats/[chatId]/route";
+import { GET as GETDetail, PATCH as PATCHDetail } from "@/app/api/chats/[chatId]/route";
 import { DELETE as DELETEArchived } from "@/app/api/chats/route";
 import { POST as POSTMessage } from "@/app/api/chats/[chatId]/messages/route";
 import { GET, POST as POSTStream } from "@/app/api/chats/[chatId]/stream/route";
@@ -54,6 +54,23 @@ function setup() {
   vi.mocked(requireRuntimeClient).mockResolvedValue(runtime as never);
   return runtime;
 }
+
+it("archives a sidebar chat on a cold Web process with one exact identity lookup", async () => {
+  const runtime = setup();
+  const aliased = { ...session, metadata: { source: "web_v1", web_chat_id: "web-chat" } };
+  runtime.sdk.listRuntimeSessions.mockResolvedValue({ sessions: [aliased] });
+  runtime.sdk.getSessionConversation.mockResolvedValue({ ...conversation("run", "completed"), session: aliased });
+  const update = metadataWriter(runtime);
+  const result = await PATCHDetail({ json: async () => ({ archived: true }) } as never,
+    { params: Promise.resolve({ chatId: "web-chat" }) });
+  expect(result.status).toBe(200);
+  expect(runtime.sdk.listRuntimeSessions).toHaveBeenCalledExactlyOnceWith(
+    { source: "web_v1", webChatId: "web-chat", limit: 2 },
+    { signal: expect.any(AbortSignal) },
+  );
+  expect(runtime.sdk.listRuns).not.toHaveBeenCalled();
+  expect(update).toHaveBeenCalledExactlyOnceWith("session", { status: "archived" });
+});
 
 it.each([true, false, null])('retains cancelled Context evidence across a cold read and successor (%s)', async observation => {
   const runtime = setup();
