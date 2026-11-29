@@ -4674,15 +4674,18 @@ async fn get_work_is_exact_version_owner_scoped_and_never_exposes_session_identi
     assert_eq!(
         body["finding"],
         serde_json::json!({
-            "fact_code": "criteria_not_accepted",
-            "cause_code": "accepted_criteria_empty",
+            "fact_code": "subject_unavailable",
+            "cause_code": "current_subject_missing",
         })
     );
-    assert_eq!(body["satisfaction_evidence_refs"], serde_json::json!([]));
+    assert!(body.get("satisfaction_evidence_refs").is_none());
     assert_eq!(body["overview"]["work_id"], work_id);
     assert_eq!(
-        body["overview"]["delivery"]["status"],
-        "criteria_not_accepted"
+        body["overview"]["delivery"],
+        serde_json::json!({
+            "status": "subject_unavailable",
+            "subject_revision": null,
+        })
     );
     assert_eq!(body["as_of"]["event_head"], body["overview"]["event_head"]);
     assert!(
