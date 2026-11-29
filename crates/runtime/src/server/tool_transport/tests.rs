@@ -443,6 +443,26 @@ impl astra_services::multi_agent::EdgeDispatchService for StaticEdgeDispatch {
             .map_err(|error| error.to_string())
     }
 
+    async fn inspect_run_dispatches(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        run_id: &str,
+        _after: Option<(&str, &str)>,
+        exact: Option<(&str, &str)>,
+    ) -> Result<Vec<astra_services::multi_agent::EdgeDispatchObservation>, String> {
+        self.inspection_reads.fetch_add(1, Ordering::SeqCst);
+        if self.inserted_identities.lock().unwrap().iter().any(|id| {
+            id.user_id == user_id
+                && id.session_id == session_id
+                && id.run_id == run_id
+                && exact == Some((id.turn_chain_id.as_str(), id.request_id.as_str()))
+        }) {
+            return Err("fixture does not retain an admitted result".into());
+        }
+        Ok(Vec::new())
+    }
+
     async fn cleanup_stale(&self, _older_than: std::time::Duration) -> Result<u64, String> {
         Ok(0)
     }
@@ -4072,6 +4092,7 @@ async fn unscoped_edge_dispatch_does_not_route_to_another_users_registry_record(
         dispatch.inserted_edge_agent_ids.lock().unwrap().is_empty(),
         "an unscoped durable lookup must remain within the requesting user"
     );
+    assert_eq!(dispatch.inspection_reads.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -5623,6 +5644,7 @@ async fn online_executor_without_durable_authority_is_unavailable_before_dispatc
     assert_eq!(metadata["execution_started"], false);
     assert_eq!(metadata["side_effects_maybe"], false);
     assert_eq!(local.calls(), 0);
+    assert_eq!(dispatch.inspection_reads.load(Ordering::SeqCst), 1);
 }
 
 /// Verify edge_executor_id never returns Some("") — the pattern

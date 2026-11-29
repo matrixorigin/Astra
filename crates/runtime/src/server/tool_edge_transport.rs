@@ -198,7 +198,13 @@ pub(crate) async fn execute_edge_bound(
             Ok(None) => {}
             Err(reason) => {
                 diagnostics.push(format!("edge-dispatch: {reason}"));
-                return edge_transport_failure_result(&request, binding, diagnostics, true, None);
+                return edge_transport_failure_result(
+                    &request,
+                    binding,
+                    diagnostics,
+                    true,
+                    Some(reason),
+                );
             }
         }
     }
@@ -1159,16 +1165,16 @@ fn edge_unavailable_result(
 fn edge_transport_failure_message(
     request: &ToolExecutionRequest,
     outcome_may_be_unknown: bool,
-    admission_detail: Option<&str>,
+    outcome_detail: Option<&str>,
 ) -> String {
-    if let Some(detail) = admission_detail {
+    if let Some(detail) = outcome_detail {
         format!(
-            "Error: durable edge admission for tool '{}' on executor '{}' could not be confirmed ({detail}). The request may have reached the edge; reconcile its durable invocation before any retry.",
+            "Error: the durable edge outcome for tool '{}' on executor '{}' could not be confirmed ({detail}). The request may have reached the edge; reconcile its durable invocation before any retry.",
             request.tool_name, request.executor.display_name
         )
     } else if outcome_may_be_unknown {
         format!(
-            "Error: transport '{}' could not confirm the outcome of tool '{}' on executor '{}'. The request may have reached the edge; reconcile its durable invocation before any retry. No alternate execution provider is available for this file environment.",
+            "Error: transport '{}' disconnected or timed out after dispatching tool '{}' to executor '{}'. The request may have reached the edge; reconcile its durable invocation before any retry. No alternate execution provider is available for this file environment.",
             serde_json::to_value(request.executor.transport)
                 .ok()
                 .and_then(|value| value.as_str().map(ToString::to_string))
@@ -1227,13 +1233,13 @@ fn edge_transport_failure_result(
     binding: &astra_runtime_env::RunBinding,
     diagnostics: Vec<String>,
     outcome_may_be_unknown: bool,
-    admission_detail: Option<&str>,
+    outcome_detail: Option<&str>,
 ) -> astra_tools::ToolResult {
     let mut degraded_executor = request.executor.clone();
     degraded_executor.status = ExecutorStatus::Degraded;
     let mut metadata = binding_event_fields(&request.workspace, &degraded_executor);
     attach_runtime_policy_metadata(&mut metadata, binding);
-    let message = edge_transport_failure_message(request, outcome_may_be_unknown, admission_detail);
+    let message = edge_transport_failure_message(request, outcome_may_be_unknown, outcome_detail);
     let error = if outcome_may_be_unknown {
         astra_runtime_env::RuntimeError::transport_disconnected(&message)
     } else {
@@ -1265,8 +1271,7 @@ fn edge_transport_failure_result(
         "Edge tool route failed"
     );
     if outcome_may_be_unknown {
-        // Delivery was attempted, but neither a relay claim nor a dropped
-        // acknowledgement proves that the target began executing.
+        // An unconfirmed durable outcome does not prove that execution began.
         metadata.remove("execution_started");
         metadata.remove("runtime_error");
         astra_tools::execution_outcome::insert_unknown_execution_fact(&mut metadata);
