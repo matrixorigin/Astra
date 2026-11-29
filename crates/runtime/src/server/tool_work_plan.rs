@@ -707,16 +707,15 @@ pub(super) async fn propose(
             }
         };
 
-    let existing = match binding
-        .repository
-        .load_applied_plan_patch(
+    let read_receipt = || {
+        binding.repository.load_applied_plan_patch(
             &binding.owner_id,
             &binding.work_id,
             &proposal_id,
             &source_ref,
         )
-        .await
-    {
+    };
+    let existing = match read_receipt().await {
         Ok(existing) => existing,
         Err(error) => return map_repository_error(error),
     };
@@ -739,9 +738,19 @@ pub(super) async fn propose(
     if args.context_id != context.context_id()
         || context.basis().branch_goal_revision != context.basis().goal_revision
     {
-        return work_plan_context_stale_error(
-            "The Work plan changed; inspect the current context before proposing again",
-        );
+        // A concurrent identical invocation can commit between the first
+        // receipt read and the context read. Its receipt takes precedence.
+        return match read_receipt().await {
+            Ok(Some(receipt)) => reconcile_retired_active_attempt(
+                executor,
+                &revised_bases,
+                accepted_result(&proposal_id, &receipt, mutations),
+            ),
+            Ok(None) => work_plan_context_stale_error(
+                "The Work plan changed; inspect the current context before proposing again",
+            ),
+            Err(error) => map_repository_error(error),
+        };
     }
     let additions = match parse_additions(args.additions) {
         Ok(additions) => additions,
@@ -1318,7 +1327,10 @@ mod tests {
         let missing_identity = propose(
             &executor,
             &first_args,
-            ToolInvocationMetadata::default(),
+            ToolInvocationMetadata {
+                admission_source: Some(ToolInvocationAdmissionSource::Policy),
+                ..ToolInvocationMetadata::default()
+            },
             None,
         )
         .await;
@@ -1380,7 +1392,7 @@ mod tests {
         .await;
         assert_eq!(
             replay_after_commit.output, first.output,
-            "a durable proposal is the WAL even after its context advances"
+            "the graph revision receipt outlives the original context"
         );
 
         let changed_retry = propose(
@@ -1496,20 +1508,20 @@ mod tests {
                 "successor_item_id": "task-first"
             }]
         });
-        let pending_replan = propose(
+        let unadmitted_replan = propose(
             &executor,
             &replan_args,
             invocation_with_admission("call-replan", None),
             None,
         )
         .await;
-        assert!(!pending_replan.is_error, "pending replan is valid");
-        let pending_replan: Value =
-            serde_json::from_str(&pending_replan.output).expect("pending replan");
-        assert_eq!(pending_replan["status"], "pending");
+        assert!(unadmitted_replan.is_error);
+        let rejection: Value =
+            serde_json::from_str(&unadmitted_replan.output).expect("admission error");
+        assert_eq!(rejection["error"]["code"], "work_plan_admission_required");
         let unchanged_after_replan = inspect(&executor, &json!({}), None).await;
         let unchanged_after_replan: Value = serde_json::from_str(&unchanged_after_replan.output)
-            .expect("unchanged pending replan context");
+            .expect("unchanged context after unadmitted replan");
         assert_eq!(unchanged_after_replan["context_id"], replan_context_id);
 
         let accepted_replan = propose(
@@ -1581,7 +1593,7 @@ mod tests {
         .expect("proposal count after concurrent retry");
         assert_eq!(
             proposal_count, 4,
-            "each logical invocation creates exactly one durable proposal"
+            "each admitted logical invocation commits one graph revision"
         );
 
         let stale_page = inspect(
