@@ -49,13 +49,6 @@ test("opens a durable read attachment after resolving the public delivery branch
   } as never;
   const transcript = { schema_version: 1, items: [] } as never;
   const archivedBranches = { schema_version: 1, branches: [] } as never;
-  const recoveryPoints = {
-    schema_version: 1,
-    work_id: "work-1",
-    branch_id: "branch-1",
-    points: [],
-    next_cursor: null,
-  } as never;
   const selectedBranch = { branch_id: "branch-1", is_delivery: true } as never;
   const catalog = { branches: [selectedBranch] } as never;
   const attachWorkBranch = vi.fn().mockResolvedValue(attachment);
@@ -63,7 +56,6 @@ test("opens a durable read attachment after resolving the public delivery branch
   const getWorkBranchActivity = vi.fn().mockResolvedValue(activity);
   const getWorkBranchExecution = vi.fn().mockResolvedValue(execution);
   const listArchivedWorkBranches = vi.fn().mockResolvedValue(archivedBranches);
-  const listWorkBranchRecoveryPoints = vi.fn().mockResolvedValue(recoveryPoints);
   const getWorkBranchInteractions = vi.fn().mockResolvedValue({
     schema_version: 1,
     work_id: "work-1",
@@ -77,7 +69,6 @@ test("opens a durable read attachment after resolving the public delivery branch
     getWorkBranchExecution,
     getWorkBranchTranscript,
     listArchivedWorkBranches,
-    listWorkBranchRecoveryPoints,
     getWorkBranchInteractions,
   } as never;
   requireClient.mockResolvedValue({ sdk } as never);
@@ -104,9 +95,6 @@ test("opens a durable read attachment after resolving the public delivery branch
   expect(getWorkBranchActivity).toHaveBeenCalledWith("work-1", "branch-1");
   expect(getWorkBranchExecution).toHaveBeenCalledWith("work-1", "branch-1");
   expect(listArchivedWorkBranches).toHaveBeenCalledWith("work-1", { limit: 20 });
-  expect(listWorkBranchRecoveryPoints).toHaveBeenCalledWith("work-1", "branch-1", {
-    limit: 10,
-  });
   expect(getWorkBranchInteractions).toHaveBeenCalledWith("work-1", "branch-1");
   expect(element.props).toMatchObject({
     initial: snapshot,
@@ -115,7 +103,6 @@ test("opens a durable read attachment after resolving the public delivery branch
     initialExecution: execution,
     transcript,
     archivedBranches,
-    recoveryPoints,
     branchCatalog: catalog,
     selectedBranch,
   });
@@ -126,14 +113,12 @@ test("opens the selected alternative branch through supported Work APIs", async 
   const selectedBranch = { branch_id: "branch-alt", is_delivery: false } as never;
   const deliveryBranch = { branch_id: "branch-main", is_delivery: true } as never;
   const catalog = { branches: [deliveryBranch, selectedBranch] } as never;
-  const recoveryPoints = { schema_version: 1, recovery_points: [] } as never;
   const sdk = {
     attachWorkBranch: vi.fn().mockResolvedValue(null),
     getWorkBranchActivity: vi.fn().mockResolvedValue({}),
     getWorkBranchExecution: vi.fn().mockResolvedValue({}),
     getWorkBranchTranscript: vi.fn().mockResolvedValue({}),
     listArchivedWorkBranches: vi.fn().mockResolvedValue({}),
-    listWorkBranchRecoveryPoints: vi.fn().mockResolvedValue(recoveryPoints),
     getWorkBranchInteractions: vi.fn().mockResolvedValue({}),
   };
   requireClient.mockResolvedValue({ sdk } as never);
@@ -143,8 +128,6 @@ test("opens the selected alternative branch through supported Work APIs", async 
     searchParams: Promise.resolve({ branch: "branch-alt" }),
   });
   expect(element.props.selectedBranch).toBe(selectedBranch);
-  expect(element.props.recoveryPoints).toBe(recoveryPoints);
-  expect(sdk.listWorkBranchRecoveryPoints).toHaveBeenCalledWith("work-1", "branch-alt", { limit: 10 });
 });
 
 test("keeps the Work view usable when attachment rejects due to a stale Server", async () => {
@@ -163,7 +146,6 @@ test("keeps the Work view usable when attachment rejects due to a stale Server",
     getWorkBranchExecution: vi.fn().mockResolvedValue(null),
     getWorkBranchTranscript: vi.fn().mockResolvedValue(null),
     listArchivedWorkBranches: vi.fn().mockResolvedValue(null),
-    listWorkBranchRecoveryPoints: vi.fn().mockResolvedValue(null),
     getWorkBranchInteractions: vi.fn().mockResolvedValue(null),
   } as never;
   requireClient.mockResolvedValue({ sdk } as never);
@@ -193,7 +175,6 @@ test("keeps a saved Work readable while a read attachment is temporarily unavail
     getWorkBranchExecution: vi.fn().mockResolvedValue(null),
     getWorkBranchTranscript: vi.fn().mockResolvedValue(null),
     listArchivedWorkBranches: vi.fn().mockResolvedValue(null),
-    listWorkBranchRecoveryPoints: vi.fn().mockResolvedValue(null),
     getWorkBranchInteractions: vi.fn().mockResolvedValue(null),
   } as never;
   requireClient.mockResolvedValue({ sdk } as never);
@@ -222,7 +203,6 @@ test("does not turn an attachment authentication error into a partial page", asy
     getWorkBranchExecution: vi.fn().mockResolvedValue(null),
     getWorkBranchTranscript: vi.fn().mockResolvedValue(null),
     listArchivedWorkBranches: vi.fn().mockResolvedValue(null),
-    listWorkBranchRecoveryPoints: vi.fn().mockResolvedValue(null),
     getWorkBranchInteractions: vi.fn().mockResolvedValue(null),
   } as never;
   requireClient.mockResolvedValue({ sdk } as never);

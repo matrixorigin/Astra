@@ -9,11 +9,9 @@ pub enum SandboxPathError {
     /// Path escapes the allowed boundary after canonicalization.
     BoundaryEscape {
         requested: String,
-        resolved: String,
+        resolved: PathBuf,
         project_root: String,
     },
-    /// Path contains a symlink that escapes the boundary.
-    SymlinkEscape { requested: String, target: String },
     /// Path could not be resolved (doesn't exist, permission denied, etc.).
     ResolutionFailed { requested: String, reason: String },
     /// Path matches a credential-bearing location that is blocked at every isolation level.
@@ -31,12 +29,6 @@ impl std::fmt::Display for SandboxPathError {
                 write!(
                     f,
                     "Path '{requested}' escapes project boundary '{project_root}'"
-                )
-            }
-            Self::SymlinkEscape { requested, target } => {
-                write!(
-                    f,
-                    "Symlink '{requested}' points to '{target}' outside boundary"
                 )
             }
             Self::ResolutionFailed { requested, reason } => {
@@ -60,10 +52,20 @@ impl SandboxPathError {
     /// Callers can use this to distinguish "needs user authorization" from
     /// "path is broken" and "path is never readable".
     pub fn is_boundary_violation(&self) -> bool {
-        matches!(
-            self,
-            Self::BoundaryEscape { .. } | Self::SymlinkEscape { .. }
-        )
+        matches!(self, Self::BoundaryEscape { .. })
+    }
+
+    /// Select the directory from the validator's canonical target. A leaf
+    /// selects its exact parent, which must exist when the approval is bound.
+    pub fn approval_directory(&self) -> Option<&Path> {
+        let Self::BoundaryEscape { resolved, .. } = self else {
+            return None;
+        };
+        if resolved.is_dir() {
+            Some(resolved)
+        } else {
+            resolved.parent()
+        }
     }
 }
 
@@ -118,7 +120,7 @@ pub fn validate_path(policy: &SandboxPolicy, path: &str) -> Result<PathBuf, Sand
     } else {
         Err(SandboxPathError::BoundaryEscape {
             requested: path.to_string(),
-            resolved: canonical.display().to_string(),
+            resolved: canonical,
             project_root: policy.project_root.display().to_string(),
         })
     }
@@ -490,12 +492,6 @@ mod tests {
         assert!(msg.contains("escapes project boundary"));
         assert!(msg.contains("../secret"));
 
-        let symlink = SandboxPathError::SymlinkEscape {
-            requested: "link".into(),
-            target: "/etc/passwd".into(),
-        };
-        assert!(symlink.to_string().contains("outside boundary"));
-
         let resolution = SandboxPathError::ResolutionFailed {
             requested: "x".into(),
             reason: "not found".into(),
@@ -504,7 +500,6 @@ mod tests {
 
         // Classification
         assert!(boundary.is_boundary_violation());
-        assert!(symlink.is_boundary_violation());
         let sensitive = SandboxPathError::SensitivePath {
             requested: "~/.ssh/id_rsa".into(),
         };

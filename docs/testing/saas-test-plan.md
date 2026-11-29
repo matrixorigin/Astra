@@ -234,7 +234,6 @@ SaaS 按用户计量与限流，表：`resource_limits`、`resource_usage`。
 | Session | 用户 A 的 `GET /sessions/{id}` 对用户 B → 404/403 |
 | Memory | Memoria 代理以 JWT user 为准；body 伪造无效 |
 | Audit / Events | 无法读取他人 causal chain |
-| Skills 配置 | user scope 互不可见 |
 | Resource usage | 计量按 user_id 独立 |
 
 **租户级隔离（Multi-Account 部署时额外必测）：**
@@ -243,7 +242,6 @@ SaaS 按用户计量与限流，表：`resource_limits`、`resource_usage`。
 |--------|----------|
 | Account A / Account B 独立连接串 | 数据完全不可见 |
 | 同版本 API 连不同 Account | 行为一致，数据隔离 |
-| Skill 配置 tenant scope（P2） | tenant 级 settings 不泄漏到其他 tenant |
 
 ### 5.5 用户会话保留与运行时存储维护
 

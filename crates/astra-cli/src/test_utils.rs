@@ -141,6 +141,23 @@ where
 
 // ── HomeGuard ──────────────────────────────────────────────────────────
 
+#[cfg(unix)]
+pub(crate) fn run_home_fixture(test: &str, workspace_env: &str, workspace: &Path, home: &Path) {
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env(workspace_env, workspace)
+        .env("HOME", home)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("1 passed"),
+        "{test} with HOME={}:\n{stdout}\n{}",
+        home.display(),
+        String::from_utf8_lossy(&child.stderr),
+    );
+}
+
 #[derive(Debug)]
 pub(crate) struct HomeGuard {
     prev: Option<OsString>,

@@ -133,7 +133,7 @@
             {"kind": "source", "path": "crates/services/src/work/catalog_repository.rs", "claim": "bounded Now catalog and attention projection exist"},
             {"kind": "source", "path": "crates/services/src/work/control_operation.rs", "claim": "branch control is a durable operation"},
             {"kind": "source", "path": "crates/services/src/work/branch_deletion_operation.rs", "claim": "branch deletion fences Session writers and reconciles lineage"},
-            {"kind": "source", "path": "crates/services/src/work/recovery_point.rs", "claim": "saved-progress capture retains canonical Context and artifact references"}
+            {"kind": "source", "path": "crates/services/src/work/event_read_repository.rs", "claim": "bounded Work event replay reports the retention floor and rejects gaps"}
           ],
           "gaps": ["single remote/embedded domain suite is absent", "GitHub PR delivery lacks an end-to-end capability and permission journey gate", "archive/delete/fence/GC destructive matrix is not one release proof"]
         },

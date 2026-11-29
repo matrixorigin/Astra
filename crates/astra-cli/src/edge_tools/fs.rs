@@ -11,20 +11,62 @@ use astra_turn_core::file_edit_journal::EditType;
 use astra_turn_core::tool_result_sanitize::READ_FILE_MODEL_RESULT_CHARS;
 use serde_json::{Value, json};
 
+/// CLI handlers that interpret their typed `path` through the native
+/// filesystem resolver. Both dispatch and permission use this selection.
+pub(super) enum NativePathTool {
+    ReadFile,
+    WriteFile,
+    StrReplace,
+    ListDir,
+    Grep,
+    DisplaySixel,
+    Symbols,
+    FindDefinition,
+    FindReferences,
+    CallGraph,
+    RenameSymbol,
+    DeadCode,
+}
+
+impl NativePathTool {
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "read_file" => Self::ReadFile,
+            "write_file" => Self::WriteFile,
+            "str_replace" => Self::StrReplace,
+            "list_dir" => Self::ListDir,
+            "grep" => Self::Grep,
+            "display_sixel" => Self::DisplaySixel,
+            "symbols" => Self::Symbols,
+            "find_definition" => Self::FindDefinition,
+            "find_references" => Self::FindReferences,
+            "call_graph" => Self::CallGraph,
+            "rename_symbol" => Self::RenameSymbol,
+            "dead_code" => Self::DeadCode,
+            _ => return None,
+        })
+    }
+}
+
+pub(crate) fn resolve_native_tool_path(tool: &str, path: &str) -> Option<PathBuf> {
+    NativePathTool::from_name(tool)?;
+    expand_home_path_arg(path)
+}
+
 /// Check if a path is a UNC path (Windows network path that could leak NTLM credentials).
 fn is_unc_path(path: &str) -> bool {
     path.starts_with("\\\\") || path.starts_with("//")
 }
 
 fn expand_home_path_arg(path: &str) -> Option<PathBuf> {
-    let home = dirs::home_dir()?;
-    if matches!(path, "~" | "$HOME" | "${HOME}") {
-        return Some(home);
-    }
-    path.strip_prefix("~/")
-        .or_else(|| path.strip_prefix("$HOME/"))
-        .or_else(|| path.strip_prefix("${HOME}/"))
-        .map(|suffix| home.join(suffix))
+    let suffix = match path {
+        "~" | "$HOME" | "${HOME}" => "",
+        _ => path
+            .strip_prefix("~/")
+            .or_else(|| path.strip_prefix("$HOME/"))
+            .or_else(|| path.strip_prefix("${HOME}/"))?,
+    };
+    Some(dirs::home_dir()?.join(suffix))
 }
 
 fn is_blocked_device_read_path(path_str_lower: &str) -> bool {

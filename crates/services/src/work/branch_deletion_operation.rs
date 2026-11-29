@@ -754,25 +754,28 @@ impl DatabaseWorkBranchDeletionService {
         if renewed.rows_affected() != 1 {
             return Err(WorkBranchDeletionError::ExecutorConflict);
         }
-        self.release_branch_recovery_points_for_session_cleanup(
-            owner_id,
-            work_id,
-            branch_id,
-            operation_id,
-            executor_token,
-            admission.session_id.as_str(),
-        )
-        .await?;
         let session_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(
-                 SELECT 1 FROM agent_sessions WHERE user_id = ? AND session_id = ?
-             )",
+                 SELECT 1 FROM agent_sessions
+                 WHERE user_id = b.owner_id AND session_id = b.session_id
+             )
+             FROM work_branches b
+             WHERE b.owner_id = ? AND b.work_id = ? AND b.branch_id = ?
+               AND b.session_id = ? AND b.deletion_operation_id = ?",
         )
         .bind(owner_id.as_str())
+        .bind(work_id.as_str())
+        .bind(branch_id.as_str())
         .bind(admission.session_id.as_str())
-        .fetch_one(self.pool.get())
+        .bind(operation_id)
+        .fetch_optional(self.pool.get())
         .await
-        .map_err(|source| database_error("check branch deletion session", source))?;
+        .map_err(|source| database_error("check branch deletion session", source))?
+        .ok_or_else(|| {
+            WorkBranchDeletionError::NeedsRepair(
+                "the deletion operation no longer owns the branch Session".into(),
+            )
+        })?;
         if session_exists {
             let outcome = crate::session_lifecycle::hard_delete_session(
                 self.pool.get(),
@@ -849,114 +852,6 @@ impl DatabaseWorkBranchDeletionService {
             .await
             .map_err(|source| database_error("commit branch session cleanup", source))?;
         Ok(operation)
-    }
-
-    /// A branch deletion is the one authorized Work-management operation that
-    /// may release saved progress before removing its provenance Session. The
-    /// release is durable and idempotent: if the executor crashes after this
-    /// commit, the session delete can retry without leaving the guard stuck.
-    /// Ordinary Session deletion never calls this path and remains protected
-    /// while a recovery point is retained.
-    async fn release_branch_recovery_points_for_session_cleanup(
-        &self,
-        owner_id: &WorkOwnerId,
-        work_id: &WorkId,
-        branch_id: &WorkBranchId,
-        operation_id: &str,
-        executor_token: &str,
-        session_id: &str,
-    ) -> Result<(), WorkBranchDeletionError> {
-        let mut tx = self.begin("begin branch recovery-point release").await?;
-        // Keep deletion-operation ownership as the first lock, matching every
-        // other recovery phase. The branch row is locked only after the
-        // operation proves this executor still owns the phase lease.
-        let operation = sqlx::query(
-            "SELECT * FROM work_branch_deletion_operations
-             WHERE owner_id = ? AND work_id = ? AND branch_id = ? AND operation_id = ?
-             FOR UPDATE",
-        )
-        .bind(owner_id.as_str())
-        .bind(work_id.as_str())
-        .bind(branch_id.as_str())
-        .bind(operation_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|source| database_error("lock branch recovery-point release", source))?
-        .ok_or(WorkBranchDeletionError::OperationNotFound)?;
-        let admission = decode_admission(&operation)?;
-        if admission.operation.state != WorkBranchDeletionState::Pending
-            || admission.operation.phase != WorkBranchDeletionPhase::SessionCleanup
-        {
-            tx.commit().await.map_err(|source| {
-                database_error("commit replayed recovery-point release", source)
-            })?;
-            return Ok(());
-        }
-        verify_executor(&operation, executor_token)?;
-
-        let branch_session = sqlx::query_scalar::<_, String>(
-            "SELECT session_id FROM work_branches
-             WHERE owner_id = ? AND work_id = ? AND branch_id = ?
-             FOR UPDATE",
-        )
-        .bind(owner_id.as_str())
-        .bind(work_id.as_str())
-        .bind(branch_id.as_str())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|source| database_error("lock branch recovery-point owner", source))?
-        .ok_or_else(|| {
-            WorkBranchDeletionError::NeedsRepair(
-                "branch disappeared before saved progress could be released".into(),
-            )
-        })?;
-        if branch_session != session_id {
-            return Err(WorkBranchDeletionError::NeedsRepair(
-                "branch recovery-point Session identity changed during deletion".into(),
-            ));
-        }
-
-        let recovery_point_ids = sqlx::query_scalar::<_, String>(
-            "SELECT recovery_point_id FROM work_recovery_points
-             WHERE owner_id = ? AND work_id = ? AND branch_id = ?
-             ORDER BY created_at ASC, recovery_point_id ASC
-             FOR UPDATE",
-        )
-        .bind(owner_id.as_str())
-        .bind(work_id.as_str())
-        .bind(branch_id.as_str())
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|source| database_error("lock branch recovery points", source))?;
-        for recovery_point_id in recovery_point_ids {
-            sqlx::query(
-                "DELETE FROM session_artifact_references
-                 WHERE user_id = ? AND session_id = ?
-                   AND reference_kind = 'recovery_point' AND reference_id = ?",
-            )
-            .bind(owner_id.as_str())
-            .bind(session_id)
-            .bind(&recovery_point_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|source| {
-                database_error("release recovery-point artifact reference", source)
-            })?;
-        }
-        sqlx::query(
-            "DELETE FROM work_recovery_points
-             WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
-        )
-        .bind(owner_id.as_str())
-        .bind(work_id.as_str())
-        .bind(branch_id.as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(|source| database_error("release branch recovery points", source))?;
-        tx.commit()
-            .await
-            .map_err(|source| database_error("commit branch recovery-point release", source))?;
-        Ok(())
     }
 
     /// Proves that every retained lineage object is still owned by a valid
@@ -1190,11 +1085,6 @@ impl DatabaseWorkBranchDeletionService {
                  WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
             ),
             (
-                "delete branch terminal cuts",
-                "DELETE FROM work_terminal_cuts
-                 WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
-            ),
-            (
                 "delete branch item attempts",
                 "DELETE FROM work_item_attempts
                  WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
@@ -1210,23 +1100,8 @@ impl DatabaseWorkBranchDeletionService {
                  WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
             ),
             (
-                "delete branch proposal trigger attempts",
-                "DELETE FROM work_proposal_trigger_attempts
-                 WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
-            ),
-            (
-                "delete branch proposal sequence",
-                "DELETE FROM work_proposal_sequences
-                 WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
-            ),
-            (
                 "delete branch control operations",
                 "DELETE FROM work_branch_control_operations
-                 WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
-            ),
-            (
-                "delete branch recovery points",
-                "DELETE FROM work_recovery_points
                  WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
             ),
         ] {

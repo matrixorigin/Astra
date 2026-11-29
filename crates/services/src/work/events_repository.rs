@@ -118,7 +118,7 @@ async fn prune_expired_event_fact(
     expired_event_seq: i64,
 ) -> Result<(), WorkRepositoryError> {
     let row = query(
-        "SELECT event_kind, source_ref FROM work_events
+        "SELECT event_kind, source_ref, branch_id FROM work_events
          WHERE owner_id = ? AND work_id = ? AND event_seq = ? LIMIT 1",
     )
     .bind(event.owner_id.as_str())
@@ -166,13 +166,7 @@ async fn prune_expired_event_fact(
         | WorkEventKind::SubjectChanged
         | WorkEventKind::PlanProposed
         | WorkEventKind::CriteriaProposed
-        | WorkEventKind::ProposalRejected
-        | WorkEventKind::RunCompleted
-        | WorkEventKind::RunDelegated
-        | WorkEventKind::RunFailed
-        | WorkEventKind::RunCancelled
-        | WorkEventKind::RecoveryPointCaptured
-        | WorkEventKind::RuntimeEventsExpired => None,
+        | WorkEventKind::ProposalRejected => None,
     };
     if let Some((statement, entity)) = deletion {
         let deleted = query(statement)
@@ -182,11 +176,32 @@ async fn prune_expired_event_fact(
             .execute(&mut **transaction)
             .await
             .map_err(|source| WorkRepositoryError::persistence(entity, source))?;
-        if deleted.rows_affected() != 1 {
-            return Err(WorkRepositoryError::corrupt(
-                entity,
-                std::io::Error::other("semantic event has no matching retained detail"),
-            ));
+        if deleted.rows_affected() == 0 {
+            let branch_id = row
+                .try_get::<String, _>("branch_id")
+                .map_err(|source| WorkRepositoryError::corrupt(entity, source))?;
+            // Branch deletion clears its detail immediately. The ordered
+            // activity record can still outlive the branch until this trim.
+            let branch_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                     SELECT 1 FROM work_branches
+                     WHERE owner_id = ? AND work_id = ? AND branch_id = ?
+                 )",
+            )
+            .bind(event.owner_id.as_str())
+            .bind(event.work_id.as_str())
+            .bind(branch_id)
+            .fetch_one(&mut **transaction)
+            .await
+            .map_err(|source| {
+                WorkRepositoryError::persistence("verify expired evidence owner", source)
+            })?;
+            if branch_exists {
+                return Err(WorkRepositoryError::corrupt(
+                    entity,
+                    std::io::Error::other("semantic event has no matching retained detail"),
+                ));
+            }
         }
     }
     Ok(())

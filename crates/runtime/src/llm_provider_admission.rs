@@ -49,20 +49,13 @@ CREATE TABLE IF NOT EXISTS llm_provider_admission_windows (
     window_start_ms BIGINT NOT NULL,
     request_count BIGINT NOT NULL DEFAULT 0,
     token_count BIGINT NOT NULL DEFAULT 0,
-    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    PRIMARY KEY (bucket_key, window_start_ms),
-    INDEX idx_llm_provider_admission_windows_updated (updated_at)
-)
-"#;
-
-const CREATE_PACING_TABLE_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS llm_provider_admission_pacing (
-    bucket_key VARCHAR(255) NOT NULL,
     tat_ms BIGINT NOT NULL DEFAULT 0,
-    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    PRIMARY KEY (bucket_key)
+    PRIMARY KEY (bucket_key, window_start_ms),
+    INDEX idx_llm_provider_admission_windows_expiry (window_start_ms),
+    CONSTRAINT chk_llm_provider_admission_window_kind CHECK (
+        (window_start_ms = -1 AND request_count = 0 AND token_count = 0)
+        OR (window_start_ms >= 0 AND tat_ms = 0)
+    )
 )
 "#;
 
@@ -72,31 +65,31 @@ INSERT IGNORE INTO llm_provider_admission_windows
 VALUES (?, ?, 0, 0)
 "#;
 
+// A negative window key is reserved for the bucket's continuous pacing clock.
 const INSERT_PACING_SQL: &str = r#"
-INSERT IGNORE INTO llm_provider_admission_pacing
-    (bucket_key, tat_ms)
-VALUES (?, 0)
+INSERT IGNORE INTO llm_provider_admission_windows
+    (bucket_key, window_start_ms)
+VALUES (?, -1)
 "#;
 
 const CLAIM_PACING_SQL: &str = r#"
-UPDATE llm_provider_admission_pacing
-SET tat_ms = (CASE WHEN tat_ms > ? THEN tat_ms ELSE ? END) + ?,
-    updated_at = CURRENT_TIMESTAMP(6)
+UPDATE llm_provider_admission_windows
+SET tat_ms = (CASE WHEN tat_ms > ? THEN tat_ms ELSE ? END) + ?
 WHERE bucket_key = ?
+  AND window_start_ms = -1
   AND tat_ms <= ?
 "#;
 
 const SELECT_PACING_SQL: &str = r#"
 SELECT tat_ms
-FROM llm_provider_admission_pacing
-WHERE bucket_key = ?
+FROM llm_provider_admission_windows
+WHERE bucket_key = ? AND window_start_ms = -1
 "#;
 
 const CLAIM_WINDOW_SLOT_RPM_SQL: &str = r#"
 UPDATE llm_provider_admission_windows
 SET request_count = request_count + 1,
-    token_count = token_count + ?,
-    updated_at = CURRENT_TIMESTAMP(6)
+    token_count = token_count + ?
 WHERE bucket_key = ?
   AND window_start_ms = ?
   AND request_count < ?
@@ -105,8 +98,7 @@ WHERE bucket_key = ?
 const CLAIM_WINDOW_SLOT_TPM_SQL: &str = r#"
 UPDATE llm_provider_admission_windows
 SET request_count = request_count + 1,
-    token_count = token_count + ?,
-    updated_at = CURRENT_TIMESTAMP(6)
+    token_count = token_count + ?
 WHERE bucket_key = ?
   AND window_start_ms = ?
   AND token_count + ? <= ?
@@ -115,8 +107,7 @@ WHERE bucket_key = ?
 const CLAIM_WINDOW_SLOT_RPM_TPM_SQL: &str = r#"
 UPDATE llm_provider_admission_windows
 SET request_count = request_count + 1,
-    token_count = token_count + ?,
-    updated_at = CURRENT_TIMESTAMP(6)
+    token_count = token_count + ?
 WHERE bucket_key = ?
   AND window_start_ms = ?
   AND request_count < ?
@@ -126,8 +117,7 @@ WHERE bucket_key = ?
 const RELEASE_WINDOW_SLOT_SQL: &str = r#"
 UPDATE llm_provider_admission_windows
 SET request_count = CASE WHEN request_count > 0 THEN request_count - 1 ELSE 0 END,
-    token_count = CASE WHEN token_count > ? THEN token_count - ? ELSE 0 END,
-    updated_at = CURRENT_TIMESTAMP(6)
+    token_count = CASE WHEN token_count > ? THEN token_count - ? ELSE 0 END
 WHERE bucket_key = ?
   AND window_start_ms = ?
 "#;
@@ -141,7 +131,7 @@ WHERE bucket_key = ?
 
 const CLEANUP_WINDOWS_SQL: &str = r#"
 DELETE FROM llm_provider_admission_windows
-WHERE window_start_ms < ?
+WHERE window_start_ms >= 0 AND window_start_ms < ?
 LIMIT ?
 "#;
 
@@ -521,15 +511,6 @@ pub(crate) async fn ensure_llm_provider_admission_schema_if_configured(
             ClassifiedError::new(
                 ErrorKind::DatabaseError,
                 format!("LLM provider admission schema init failed: {error}"),
-            )
-        })?;
-    sqlx::query(CREATE_PACING_TABLE_SQL)
-        .execute(shared_pool.get())
-        .await
-        .map_err(|error| {
-            ClassifiedError::new(
-                ErrorKind::DatabaseError,
-                format!("LLM provider admission pacing schema init failed: {error}"),
             )
         })?;
     Ok(())
@@ -1389,8 +1370,7 @@ mod tests {
     fn db_fixed_window_sql_uses_atomic_conditional_claim() {
         assert!(CREATE_WINDOWS_TABLE_SQL.contains("PRIMARY KEY (bucket_key, window_start_ms)"));
         assert!(CREATE_WINDOWS_TABLE_SQL.contains("token_count BIGINT NOT NULL DEFAULT 0"));
-        assert!(CREATE_PACING_TABLE_SQL.contains("PRIMARY KEY (bucket_key)"));
-        assert!(CREATE_PACING_TABLE_SQL.contains("tat_ms BIGINT NOT NULL DEFAULT 0"));
+        assert!(CREATE_WINDOWS_TABLE_SQL.contains("tat_ms BIGINT NOT NULL DEFAULT 0"));
         assert!(INSERT_WINDOW_SQL.contains("INSERT IGNORE"));
         assert!(INSERT_WINDOW_SQL.contains("request_count, token_count"));
         assert!(INSERT_PACING_SQL.contains("INSERT IGNORE"));
@@ -1406,7 +1386,7 @@ mod tests {
         assert!(RELEASE_WINDOW_SLOT_SQL.contains("request_count - 1"));
         assert!(RELEASE_WINDOW_SLOT_SQL.contains("token_count - ?"));
         assert!(CLEANUP_WINDOWS_SQL.contains("DELETE FROM llm_provider_admission_windows"));
-        assert!(CLEANUP_WINDOWS_SQL.contains("window_start_ms < ?"));
+        assert!(CLEANUP_WINDOWS_SQL.contains("window_start_ms >= 0 AND window_start_ms < ?"));
     }
 
     #[test]
@@ -1711,9 +1691,10 @@ mod tests {
         sqlx::query("SELECT 1").execute(pool.get()).await.unwrap();
 
         // Control: the same one-connection pool can perform a real claim.
-        for ddl in [CREATE_WINDOWS_TABLE_SQL, CREATE_PACING_TABLE_SQL] {
-            sqlx::query(ddl).execute(pool.get()).await.unwrap();
-        }
+        sqlx::query(CREATE_WINDOWS_TABLE_SQL)
+            .execute(pool.get())
+            .await
+            .unwrap();
         let provider = format!("pr1251-{}", uuid::Uuid::new_v4());
         let result = admit_llm_provider_request_with_config(
             Some(&pool),
@@ -1726,7 +1707,7 @@ mod tests {
         .await;
         assert!(result.is_ok(), "real quota claim: {result:?}");
         let count: i64 = sqlx::query_scalar(
-            "SELECT request_count FROM llm_provider_admission_windows WHERE bucket_key = ? LIMIT 1",
+            "SELECT request_count FROM llm_provider_admission_windows WHERE bucket_key = ? AND window_start_ms >= 0 LIMIT 1",
         )
         .bind(bucket_key(&provider))
         .fetch_one(pool.get())
@@ -1741,9 +1722,10 @@ mod tests {
         assert_eq!(std::env::var("ASTRA_TEST_DB_IT").as_deref(), Ok("1"));
         let settings = astra_core::MatrixOneSettings::from_env();
         let direct = SharedPool::new(&settings).await.unwrap();
-        for ddl in [CREATE_WINDOWS_TABLE_SQL, CREATE_PACING_TABLE_SQL] {
-            sqlx::query(ddl).execute(direct.get()).await.unwrap();
-        }
+        sqlx::query(CREATE_WINDOWS_TABLE_SQL)
+            .execute(direct.get())
+            .await
+            .unwrap();
         let proxy = mysql_response_proxy::ResponseProxy::start(
             settings.host.clone(),
             settings.port,
@@ -1783,7 +1765,7 @@ mod tests {
         assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
         let key = bucket_key(&provider);
         let count: i64 = sqlx::query_scalar(
-            "SELECT request_count FROM llm_provider_admission_windows WHERE bucket_key = ? LIMIT 1",
+            "SELECT request_count FROM llm_provider_admission_windows WHERE bucket_key = ? AND window_start_ms >= 0 LIMIT 1",
         )
         .bind(&key)
         .fetch_one(direct.get())
@@ -1791,7 +1773,7 @@ mod tests {
         .unwrap();
         assert_eq!(count, 1, "a committed claim is retained conservatively");
         let pacing: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM llm_provider_admission_pacing WHERE bucket_key = ?",
+            "SELECT COUNT(*) FROM llm_provider_admission_windows WHERE bucket_key = ? AND window_start_ms = -1",
         )
         .bind(&key)
         .fetch_one(direct.get())

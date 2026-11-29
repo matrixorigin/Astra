@@ -28,7 +28,6 @@ pub enum WorkConflictResource {
     WorkIdentity,
     InternalSessionIdentity,
     BranchSessionBinding,
-    GoalRevision,
     CriterionSetRevision,
     GraphRevision,
     CriterionIdentity,
@@ -39,47 +38,6 @@ pub enum WorkConflictResource {
     WorkEventSequence,
     WorkEventIdentity,
     WorkProposalIdentity,
-    RecoveryPointIdentity,
-    RecoveryPointRequest,
-}
-
-/// Typed lifecycle blockers for a recovery-point capture. HTTP adapters use
-/// these variants to choose an actionable status without parsing explanatory
-/// prose, while the Display text remains useful in local logs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-pub enum WorkRecoveryPointBlocker {
-    #[error("the Work Session is unavailable for a stable capture")]
-    SessionUnavailable,
-    #[error("the Work branch Session changed during capture admission")]
-    SessionChanged,
-    #[error("the Work or branch revision changed; refresh before saving progress")]
-    BasisChanged,
-    #[error(
-        "the branch plan basis is behind the current Work plan; refresh before saving progress"
-    )]
-    BranchBasisChanged,
-    #[error("the Work Run is still active; finish or pause it before saving progress")]
-    ActiveRun,
-    #[error("the Work Session still has an active turn reservation")]
-    ActiveReservation,
-    #[error("the Work Session has an unresolved tool invocation")]
-    UnresolvedInvocation,
-    #[error("the Work execution environment is changing or needs attention")]
-    ExecutionChanging,
-    #[error("the Session context head changed since capture began")]
-    ContextChanged,
-    #[error("the Session execution binding changed since capture began")]
-    ExecutionChanged,
-    #[error("the current Edge executor has no canonical identity")]
-    EdgeIdentityMissing,
-    #[error("the current executor kind is not recoverable")]
-    UnsupportedExecutor,
-    #[error("the canonical Session context is missing or requires repair")]
-    ContextUnavailable,
-    #[error("the workspace recovery package is missing or not sealed")]
-    WorkspaceArtifactUnavailable,
-    #[error("the sealed workspace recovery package failed integrity verification")]
-    WorkspaceArtifactInvalid,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,8 +124,6 @@ pub enum WorkRepositoryError {
     BranchActive,
     #[error("the Work branch has a durable deletion in progress")]
     BranchDeleting,
-    #[error("Work recovery point cannot be captured: {reason}")]
-    RecoveryPointNotCapturable { reason: WorkRecoveryPointBlocker },
     #[error("branch retention has a stale or incoherent {resource:?} basis")]
     StaleBranchRetention {
         resource: super::WorkBranchRetentionBasisResource,
@@ -907,14 +863,15 @@ async fn insert_genesis_rows(
 
     query(
         "INSERT INTO works
-         (owner_id, work_id, work_revision, project_id, original_intent_ref,
+         (owner_id, work_id, work_revision, project_id, original_intent_ref, goal_text,
           current_goal_revision, current_criteria_set_revision, delivery_branch_id)
-         VALUES (?, ?, 1, ?, ?, 1, 1, ?)",
+         VALUES (?, ?, 1, ?, ?, ?, 1, 1, ?)",
     )
     .bind(owner_id)
     .bind(work_id)
     .bind(project_id)
     .bind(genesis.original_intent_ref.as_str())
+    .bind(genesis.goal.as_str())
     .bind(branch_id)
     .execute(&mut **transaction)
     .await
@@ -952,27 +909,6 @@ async fn insert_genesis_rows(
             )
         })?;
     }
-
-    query(
-        "INSERT INTO work_goal_revisions
-         (owner_id, work_id, revision, goal_text, source_kind, source_ref,
-          accepted_by_kind, accepted_by_id, reason)
-         VALUES (?, ?, 1, ?, 'user_intent', ?, 'user', ?, NULL)",
-    )
-    .bind(owner_id)
-    .bind(work_id)
-    .bind(genesis.goal.as_str())
-    .bind(genesis.original_intent_ref.as_str())
-    .bind(owner_id)
-    .execute(&mut **transaction)
-    .await
-    .map_err(|source| {
-        WorkRepositoryError::insert(
-            "insert initial Goal revision",
-            WorkConflictResource::GoalRevision,
-            source,
-        )
-    })?;
 
     query(
         "INSERT INTO work_criterion_sets
@@ -1062,24 +998,6 @@ async fn insert_genesis_rows(
         )
     })?;
 
-    query(
-        "INSERT INTO work_proposal_sequences
-         (owner_id, work_id, branch_id, last_proposal_seq)
-         VALUES (?, ?, ?, 0)",
-    )
-    .bind(owner_id)
-    .bind(work_id)
-    .bind(branch_id)
-    .execute(&mut **transaction)
-    .await
-    .map_err(|source| {
-        WorkRepositoryError::insert(
-            "insert plan proposal sequence",
-            WorkConflictResource::WorkProposalIdentity,
-            source,
-        )
-    })?;
-
     super::events_repository::insert_genesis_event(
         transaction,
         &super::events::NewWorkEvent {
@@ -1094,12 +1012,6 @@ async fn insert_genesis_rows(
             graph_revision: Some(GraphRevision::INITIAL),
             source_ref: genesis_source,
         },
-    )
-    .await?;
-    super::runtime_event_outbox::insert_genesis_slot(
-        transaction,
-        &genesis.owner_id,
-        &genesis.work_id,
     )
     .await?;
 

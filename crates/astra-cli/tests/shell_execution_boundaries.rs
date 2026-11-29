@@ -24,6 +24,109 @@ fn git(root: &Path, args: &[&str]) {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn quoted_shell_paths_resolve_the_same_way_with_and_without_the_workspace_overlay() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    // The literal tilde is a directory in the selected workdir. Expanding
+    // it as HOME before normalizing would select the system's etc directory.
+    let levels = dirs::home_dir().unwrap().components().count().max(2);
+    let workdir = (1..levels).fold(root.to_path_buf(), |dir, _| dir.join("nested"));
+    std::fs::create_dir_all(workdir.join("~")).unwrap();
+    std::fs::create_dir_all(workdir.join("$HOME")).unwrap();
+    std::fs::create_dir_all(workdir.join("'/etc")).unwrap();
+    std::fs::create_dir(root.join("etc")).unwrap();
+    for path in [
+        root.join("etc/fixture"),
+        workdir.join("literal}.txt"),
+        workdir.join("$HOME/fixture"),
+        workdir.join("'/etc/fixture"),
+    ] {
+        std::fs::write(path, "workspace fixture").unwrap();
+    }
+    std::fs::write(workdir.join(".env"), "synthetic fixture").unwrap();
+
+    let executor = executor(root);
+    let parents = "../".repeat(levels);
+    let tilde = format!("cat '~/{parents}etc/fixture'");
+    let quoted_slash = format!(r#"cat ~"/{parents}etc/fixture""#);
+    let escaped_slash = format!(r#"cat ~\/{parents}etc/fixture"#);
+    let joined = format!(r#"cat "$"'HOME/{parents}etc/fixture'"#);
+    for policy in [Some(SandboxPolicy::for_project(root)), None] {
+        *executor.sandbox_policy.write().unwrap() = policy;
+        for command in [
+            tilde.as_str(),
+            quoted_slash.as_str(),
+            escaped_slash.as_str(),
+            joined.as_str(),
+            r#"cat "'/etc/fixture""#,
+            r#"cat "$PWD"'/literal}.txt'"#,
+            r#"cat "literal}.txt""#,
+            r#"cat "${PWD}/literal}.txt""#,
+            concat!(r#"cat "${P"#, "\\", "\n", r#"WD}/literal}.txt""#),
+            r#"cat "$PWD"//literal\}.txt"#,
+            r#"cat ~+//"literal}.txt""#,
+            r#"bash -c 'cat "\$HOME/fixture"'"#,
+        ] {
+            let result = executor
+                .execute_with_metadata("bash", &json!({"command": command, "workdir": &workdir}))
+                .await;
+            assert!(!result.is_error, "{command}: {result:?}");
+            assert_eq!(result.output.trim(), "workspace fixture", "{command}");
+        }
+        let denied = executor
+            .execute_with_metadata(
+                "bash",
+                &json!({"command": "stat '.env'", "workdir": &workdir}),
+            )
+            .await;
+        assert!(denied.is_error, "{denied:?}");
+        let facts = denied.tool_result_fields.expect("pre-start denial facts");
+        assert_eq!(facts["execution_started"], false);
+        assert_eq!(facts["recovery_evidence"]["cause"], "permission_boundary");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn known_directory_anchors_with_literal_characters_use_the_workspace_policy() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    let executor = executor(root);
+    let mut policy = SandboxPolicy::for_project(root);
+    policy.clear_allowed_paths();
+    *executor.sandbox_policy.write().unwrap() = Some(policy);
+
+    for (name, command) in [
+        ("review[archive", "IFS=; cat $PWD/report.txt"),
+        ("review[archive]", "IFS=; set -f; cat $PWD/report.txt"),
+        ("monthly reports", "IFS=; cat $PWD/report.txt"),
+    ] {
+        let workdir = root.join(name);
+        std::fs::create_dir(&workdir).unwrap();
+        std::fs::write(workdir.join("report.txt"), name).unwrap();
+        let result = executor
+            .execute_with_metadata("bash", &json!({"command": command, "workdir": &workdir}))
+            .await;
+        assert!(!result.is_error, "{name}: {result:?}");
+        assert_eq!(result.output.trim(), name);
+    }
+
+    let unresolved = executor
+        .execute_with_metadata(
+            "bash",
+            &json!({"command": r#"cat "$FIXTURE_DIRECTORY"/report.txt"#}),
+        )
+        .await;
+    assert!(unresolved.is_error, "{unresolved:?}");
+    let facts = unresolved
+        .tool_result_fields
+        .expect("pre-start denial facts");
+    assert_eq!(facts["execution_started"], false);
+    assert_eq!(facts["recovery_evidence"]["cause"], "permission_boundary");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn find_expression_operands_use_the_shell_path_boundary() {
     let workspace = tempfile::tempdir().unwrap();
     let secret = workspace.path().join(".env");
@@ -97,11 +200,8 @@ async fn repeated_failed_builds_preserve_diagnostics_without_inventing_progress(
             result.tool_result_fields.as_ref().unwrap()["exit_code"],
             code
         );
-        assert!(
-            result.output.contains(diagnostic)
-                && result.output.contains(&format!("exit code {code}")),
-            "{result:?}"
-        );
+        assert!(result.is_error, "{result:?}");
+        assert!(result.output.contains(diagnostic), "{result:?}");
         assert!(
             !result.output.contains("build succeeded") && !result.output.contains("0 failed"),
             "{result:?}"

@@ -85,6 +85,21 @@ pub async fn setup_pool_and_settings() -> (SharedPool, MatrixOneSettings) {
     (pool, settings)
 }
 
+pub async fn lock_work_root(
+    pool: &SharedPool,
+    owner_id: &str,
+    work_id: &str,
+) -> sqlx::Transaction<'static, sqlx::MySql> {
+    let mut transaction = pool.get().begin().await.expect("begin Work root lock");
+    sqlx::query("SELECT work_id FROM works WHERE owner_id = ? AND work_id = ? FOR UPDATE")
+        .bind(owner_id)
+        .bind(work_id)
+        .fetch_one(&mut *transaction)
+        .await
+        .expect("lock Work root");
+    transaction
+}
+
 /// Canonical one-root Work fixture. Keeping genesis construction here means
 /// integration tests exercise the production invariant without duplicating
 /// its internal shape or silently recreating the old empty-graph fixture.
@@ -137,24 +152,17 @@ pub async fn cleanup_work_owner(pool: &SharedPool, owner_id: &str) {
         ("work_branch_creation_operations", "owner_id"),
         ("work_branch_control_operations", "owner_id"),
         ("work_branch_deletion_operations", "owner_id"),
-        ("work_proposal_trigger_attempts", "owner_id"),
-        ("work_runtime_event_outbox_slots", "owner_id"),
-        ("work_runtime_event_outbox", "owner_id"),
-        ("work_terminal_cuts", "owner_id"),
         ("work_item_attempts", "owner_id"),
         ("work_current_gap_acceptances", "owner_id"),
         ("work_acceptance_decisions", "owner_id"),
         ("work_check_runs", "owner_id"),
-        ("work_recovery_points", "owner_id"),
         ("work_event_sequences", "owner_id"),
         ("work_events", "owner_id"),
         ("work_proposals", "owner_id"),
-        ("work_proposal_sequences", "owner_id"),
         ("work_item_revisions", "owner_id"),
         ("work_graph_revisions", "owner_id"),
         ("work_criterion_sets", "owner_id"),
         ("work_criterion_revisions", "owner_id"),
-        ("work_goal_revisions", "owner_id"),
         ("work_branches", "owner_id"),
         ("works", "owner_id"),
         ("agent_run_events", "user_id"),
