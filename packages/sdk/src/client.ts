@@ -191,6 +191,7 @@ import {
 } from "./paths";
 import { ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, SSEClient, readSseReplay } from "./sse-client";
 import {
+  decodeAstraError,
   headersInitToRecord,
   readAstraError,
 } from "./http";
@@ -1758,7 +1759,7 @@ export class AstraClient {
       onStateChange: callbacks.onStateChange,
       onRawLine: callbacks.onRawLine,
       decodeHttpError: async (response) => {
-        const error = await readAstraError(response);
+        const error = decodeAstraError(response, await response.text());
         return {
           type: "error",
           ...(error.code ? { code: error.code, error_code: error.code } : {}),

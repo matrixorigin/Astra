@@ -9039,9 +9039,10 @@ async fn call_llm_nonstream_attempts(
             return Err(error);
         }
     };
+    let status = resp.status();
     let request_id = llm_attempt.received_response(&resp);
-    if !resp.status().is_success() {
-        let status = resp.status().as_u16();
+    if !status.is_success() {
+        let status = status.as_u16();
         let html_response = provider_error_response_is_html(resp.headers());
         let response_contract_version = resp
             .headers()
@@ -9163,6 +9164,8 @@ async fn call_llm_nonstream_attempts(
         finish_observed_provider_error(attempt_observer, observed_attempt, &error).await?;
         return Err(error);
     }
+    let with_response_evidence =
+        |error| attach_provider_response_details(error, status.as_u16(), request_id.as_deref());
     let transport_response_id = provider_uses_bedrock_converse(provider)
         .then(|| {
             resp.headers()
@@ -9172,9 +9175,10 @@ async fn call_llm_nonstream_attempts(
                 .map(ToString::to_string)
         })
         .flatten();
-    let response_bytes = match resp.bytes().await {
-        Ok(bytes) => bytes,
-        Err(error) => {
+    let response = resp
+        .bytes()
+        .await
+        .map_err(|error| {
             llm_attempt.transport_error(&error);
             let kind = if error.is_timeout() && total_budget_owns_deadline {
                 astra_core::ErrorKind::ProviderDeadline
@@ -9183,7 +9187,7 @@ async fn call_llm_nonstream_attempts(
             } else {
                 astra_core::ErrorKind::StreamTransport
             };
-            let error = if kind == astra_core::ErrorKind::ProviderDeadline {
+            if kind == astra_core::ErrorKind::ProviderDeadline {
                 provider_deadline_from_transport(
                     "reading the non-stream provider response",
                     &error.to_string(),
@@ -9192,46 +9196,40 @@ async fn call_llm_nonstream_attempts(
                 )
             } else {
                 astra_core::ClassifiedError::new(kind, error.to_string())
+            }
+        })
+        .and_then(|bytes| {
+            llm_attempt.phase = "response_decode";
+            let value = if provider == "typesafe" {
+                None
+            } else {
+                Some(serde_json::from_slice::<Value>(&bytes).map_err(|error| {
+                    llm_attempt.reason = Some("decode_error");
+                    astra_core::ClassifiedError::new(
+                        astra_core::ErrorKind::StreamTransport,
+                        error.to_string(),
+                    )
+                })?)
             };
+            Ok((bytes, value))
+        });
+    let (response_bytes, value) = match response {
+        Ok(response) => response,
+        Err(error) => {
             let partial = LlmCallResult {
-                response_id: transport_response_id.clone(),
+                response_id: transport_response_id,
                 ..LlmCallResult::default()
             };
-            finish_observed_provider_delivery_unknown_with_partial(
+            let error = finish_observed_provider_delivery_unknown_with_partial(
                 attempt_observer,
                 observed_attempt,
                 &error,
                 &partial,
             )
-            .await?;
-            return Err(error);
-        }
-    };
-    llm_attempt.phase = "response_decode";
-    let v = if provider == "typesafe" {
-        None
-    } else {
-        match serde_json::from_slice::<Value>(&response_bytes) {
-            Ok(value) => Some(value),
-            Err(error) => {
-                llm_attempt.reason = Some("decode_error");
-                let error = astra_core::ClassifiedError::new(
-                    astra_core::ErrorKind::StreamTransport,
-                    error.to_string(),
-                );
-                let partial = LlmCallResult {
-                    response_id: transport_response_id.clone(),
-                    ..LlmCallResult::default()
-                };
-                finish_observed_provider_delivery_unknown_with_partial(
-                    attempt_observer,
-                    observed_attempt,
-                    &error,
-                    &partial,
-                )
-                .await?;
-                return Err(error);
-            }
+            .await
+            .err()
+            .unwrap_or(error);
+            return Err(with_response_evidence(error));
         }
     };
     let mut result = if provider == "typesafe" {
@@ -9243,13 +9241,15 @@ async fn call_llm_nonstream_attempts(
         ) {
             Ok(result) => result,
             Err(error) => {
-                finish_observed_provider_error(attempt_observer, observed_attempt, &error).await?;
-                return Err(error);
+                finish_observed_provider_error(attempt_observer, observed_attempt, &error)
+                    .await
+                    .map_err(with_response_evidence)?;
+                return Err(with_response_evidence(error));
             }
         }
     } else {
         parse_nonstream_response_for_provider(
-            v.as_ref().expect("non-TypeSafe response was decoded"),
+            value.as_ref().expect("non-TypeSafe response was decoded"),
             provider,
             model_name,
         )
@@ -9280,15 +9280,13 @@ async fn call_llm_nonstream_attempts(
         result.usage_presence,
     );
     llm_attempt.phase = "settlement";
-    if let Err(error) = finish_observed_provider_attempt(
+    finish_observed_provider_attempt(
         attempt_observer,
         observed_attempt,
         &provider_attempt_terminal_from_result(&result),
     )
     .await
-    {
-        return Err(attach_llm_result_details(error, &result));
-    }
+    .map_err(|error| attach_llm_result_details(with_response_evidence(error), &result))?;
     llm_attempt.succeed();
     Ok(result)
 }
@@ -11512,39 +11510,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interrupted_provider_error_body_retains_http_evidence() {
+    async fn interrupted_provider_body_retains_http_evidence() {
         use tracing::instrument::WithSubscriber;
 
         const REQUEST_ID: &str = "req_0123456789abcdef";
-        let app = Router::new().route(
-            "/chat/completions",
-            post(|| async {
-                let body = async_stream::stream! {
-                    yield Ok::<_, std::convert::Infallible>(
-                        axum::body::Bytes::from_static(b"{\"error\":"),
-                    );
-                    std::future::pending::<()>().await;
-                };
-                Response::builder()
-                    .status(429)
-                    .header("x-request-id", REQUEST_ID)
-                    .header("content-type", "application/json")
-                    .body(Body::from_stream(body))
-                    .unwrap()
-            }),
-        );
-        let base = spawn_local_http_server(app).await;
         let messages = [json!({"role":"user","content":"x"})];
         let settlement_failed = FailingFinishAttemptObserver(astra_core::ErrorKind::DatabaseError);
-        for (streaming, observer, expected_kind) in [
-            (true, None, astra_core::ErrorKind::ProviderDeadline),
-            (
-                true,
-                Some(&settlement_failed as &dyn ProviderAttemptObserver),
-                astra_core::ErrorKind::DatabaseError,
-            ),
-            (false, None, astra_core::ErrorKind::ProviderDeadline),
+        let failing = Some(&settlement_failed as &dyn ProviderAttemptObserver);
+        for (streaming, status, observer, expected_kind) in [
+            (true, 429u16, None, astra_core::ErrorKind::ProviderDeadline),
+            (true, 429, failing, astra_core::ErrorKind::DatabaseError),
+            (false, 429, None, astra_core::ErrorKind::ProviderDeadline),
+            (false, 200, None, astra_core::ErrorKind::ProviderDeadline),
+            (false, 200, failing, astra_core::ErrorKind::DatabaseError),
         ] {
+            let app = Router::new().route(
+                "/chat/completions",
+                post(move || async move {
+                    let body = async_stream::stream! {
+                        yield Ok::<_, std::convert::Infallible>(
+                            axum::body::Bytes::from_static(b"{"),
+                        );
+                        std::future::pending::<()>().await;
+                    };
+                    Response::builder()
+                        .status(status)
+                        .header("x-request-id", REQUEST_ID)
+                        .header("content-type", "application/json")
+                        .body(Body::from_stream(body))
+                        .unwrap()
+                }),
+            );
+            let base = spawn_local_http_server(app).await;
             let capture = LlmTraceCapture::default();
             let subscriber = tracing_subscriber::registry().with(capture.clone());
             let carrier = astra_logging::trace_context::Carrier::default();
@@ -11569,17 +11566,20 @@ mod tests {
             })
             .with_subscriber(subscriber)
             .await;
-            let error = outcome.expect_err("the error body is intentionally incomplete");
+            let error = outcome.expect_err("the provider body is intentionally incomplete");
             assert_eq!(error.kind, expected_kind);
             let details: Value =
                 serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
-            assert_eq!(details["http_status"], 429);
+            assert_eq!(details["http_status"], status);
             assert_eq!(details["request_id"], REQUEST_ID);
+            if status == 200 && observer.is_some() {
+                assert_eq!(details["provider_terminal"]["status"], "delivery_unknown");
+            }
             let spans = capture.0.lock().unwrap();
             assert_eq!(spans.len(), 1);
             let fields = spans.values().next().unwrap();
             assert_eq!(fields["provider.request.id"], REQUEST_ID);
-            assert_eq!(fields["http.response.status_code"], "429");
+            assert_eq!(fields["http.response.status_code"], status.to_string());
         }
     }
 
@@ -14016,15 +14016,25 @@ mod tests {
             .with_subscriber(subscriber)
             .await;
             assert_eq!(result.is_err(), expected_phase.is_some());
-            if settlement_failure {
-                let error = result.unwrap_err();
-                assert_eq!(error.kind, astra_core::ErrorKind::Network);
-                if streaming && status == 200 {
+            if let Err(error) = result {
+                if settlement_failure {
+                    assert_eq!(error.kind, astra_core::ErrorKind::Network);
+                }
+                if status == 200 {
                     let details: Value =
                         serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
                     assert_eq!(details["request_id"], REQUEST_ID);
                     assert_eq!(details["http_status"], 200);
-                    assert_eq!(details["provider_terminal"]["status"], "succeeded");
+                    if settlement_failure {
+                        assert_eq!(
+                            details["provider_terminal"]["status"],
+                            if malformed {
+                                "delivery_unknown"
+                            } else {
+                                "succeeded"
+                            }
+                        );
+                    }
                 }
             }
             let spans = capture.0.lock().unwrap();
@@ -14034,7 +14044,7 @@ mod tests {
                 fields.get("http.response.status_code").unwrap(),
                 &status.to_string()
             );
-            if streaming && status == 200 {
+            if status == 200 {
                 assert_eq!(fields["provider.request.id"], REQUEST_ID);
             }
             assert_eq!(fields.get("retry.attempt").unwrap(), "0");

@@ -10,25 +10,27 @@ function allowsObservationRetry(status: number): boolean {
 
 /** Read Axum-style `{ detail }` or common `{ message, error }` from a failed fetch body. */
 export async function readHttpErrorMessage(response: Response): Promise<string> {
-  const statusLine = `${response.status} ${response.statusText}`.trim();
   try {
-    const text = await response.text();
-    if (!text?.trim()) return statusLine;
-    try {
-      const j = JSON.parse(text) as { detail?: string; message?: string; error?: string | { message?: string } };
-      if (typeof j.detail === 'string' && j.detail) return j.detail;
-      if (typeof j.message === 'string' && j.message) return j.message;
-      if (typeof j.error === 'string' && j.error) return j.error;
-      if (j.error && typeof j.error === 'object' && typeof j.error.message === 'string') {
-        return j.error.message;
-      }
-    } catch {
-      return text;
-    }
-    return text;
+    return decodeHttpErrorMessage(response, await response.text());
   } catch {
-    return statusLine;
+    return decodeHttpErrorMessage(response, '');
   }
+}
+
+function decodeHttpErrorMessage(response: Response, text: string): string {
+  if (!text?.trim()) return `${response.status} ${response.statusText}`.trim();
+  try {
+    const json = JSON.parse(text) as { detail?: string; message?: string; error?: string | { message?: string } };
+    if (typeof json.detail === 'string' && json.detail) return json.detail;
+    if (typeof json.message === 'string' && json.message) return json.message;
+    if (typeof json.error === 'string' && json.error) return json.error;
+    if (json.error && typeof json.error === 'object' && typeof json.error.message === 'string') {
+      return json.error.message;
+    }
+  } catch {
+    // A completed response can have a plain text or malformed JSON body.
+  }
+  return text;
 }
 
 /** Parse buffered SSE using the same framing as the HTTP stream. */
@@ -288,7 +290,7 @@ export class SSEClient {
           this.options.onEvent(event);
           return;
         }
-        const detail = await readHttpErrorMessage(response);
+        const detail = decodeHttpErrorMessage(response, await response.text());
         if (this.closed || linkedSignal.aborted) return;
         if (heartbeatController.signal.aborted) throw heartbeatController.signal.reason;
         if (!allowsObservationRetry(response.status)

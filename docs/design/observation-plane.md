@@ -158,11 +158,11 @@ reasoning or tool arguments.
 
 | Failure case | Evidence and recovery |
 | --- | --- |
-| Chat or Work response headers, HTTP error body, or live SSE stops progressing | The SDK and Web Work composer use a five-minute idle budget. Only valid event envelopes renew the live SSE budget. A timeout reports the stalled part of observation and preserves any received HTTP status. Work retains its request identity when reading the body times out or the connection resets. |
+| Chat or Work response headers, HTTP error body, or live SSE stops progressing | The SDK and Web Work composer use a five-minute idle budget. Only valid event envelopes renew the live SSE budget. A timeout or reset while reading an HTTP error body uses the existing stream transport error and preserves the received status. Work retains its request identity for recovery. |
 | A shared SDK token refresh stalls after HTTP 401 | The refresh request and body share a 30-second budget. Expiry releases the waiting requests with their original HTTP response. Cancellation of an individual request only stops that request from waiting. |
 | MCP delivers a matching JSON-RPC reply before the SSE response closes | The content type selects the decoder. A correlated rejection settles within the existing byte and time budgets even on a non-2xx response. A successful reply requires HTTP 2xx. A reset before matching evidence leaves a dispatched call's outcome unknown. |
 | A streamed provider call returns successful headers, then the stream or outcome recording fails | An available validated upstream request ID stays on the failed model round and the `llm.call` span as `provider.request.id`. The failure retains the available provider outcome, deadline phase, and partial-delivery evidence. |
-| A provider returns an HTTP error before its body stops progressing | The failure and `llm.call` span retain the observed HTTP status and available validated upstream request ID. The existing deadline, cancellation, or transport classification owns the interrupted read. |
+| A provider error body stops progressing, or a non-streaming success fails during body processing or attempt settlement | The failure and `llm.call` span retain the observed HTTP status and available validated upstream request ID. The existing body or attempt-settlement error keeps its classification and outcome. |
 
 For later analysis, use owner-scoped Session facts and structured service logs.
 For example, query `agent_events` with the authenticated owner and Session,

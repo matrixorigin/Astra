@@ -933,13 +933,26 @@ async fn all_ingestion_slots_timeout_without_starving_a_healthy_session_or_leaki
         "healthy session must progress after both blocked attempts time out",
     )
     .await;
-    {
+    // MatrixOne can expose the row before the worker receives COMMIT's reply.
+    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            {
+                let snapshot = astra_core::sync_poison::recover_mutex_lock(&stats);
+                if snapshot.events_flushed > 0 && snapshot.db_attempts_current == 0 {
+                    break snapshot.clone();
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
         let snapshot = astra_core::sync_poison::recover_mutex_lock(&stats);
-        assert_eq!(snapshot.db_attempts_current, 0, "{snapshot:?}");
-        assert_eq!(snapshot.db_attempts_peak, 2, "{snapshot:?}");
-        assert_eq!(snapshot.events_flushed, 1, "{snapshot:?}");
-        assert_eq!(snapshot.resident_events_current, 2, "{snapshot:?}");
-    }
+        panic!("worker did not settle the healthy flush and release its attempts: {snapshot:?}");
+    });
+    assert_eq!(snapshot.db_attempts_peak, 2, "{snapshot:?}");
+    assert_eq!(snapshot.events_flushed, 1, "{snapshot:?}");
+    assert_eq!(snapshot.resident_events_current, 2, "{snapshot:?}");
 
     // The two fence holders consume two of the eight test-pool connections.
     // Acquiring all six remaining permits simultaneously proves timed-out
