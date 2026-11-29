@@ -187,7 +187,7 @@ The user-visible states are:
 
 | Object | Stable identity | Authority |
 | --- | --- | --- |
-| Work | `work_id` | Server owns goal, criteria, branches, task graph, and Work events |
+| Work | `work_id` | Server owns the goal, branches, task graph, and Work events |
 | Branch | `work_id + branch_id` | Server owns branch revisions and delivery selection |
 | Session | opaque `session_id` | Server lifecycle owns transcript/context continuity; CLI may retain a local journal/cache |
 | Run | `run_id + owner_generation` | Run lifecycle owns status, lease, checkpoint, pending obligations, and outcome |
@@ -316,11 +316,10 @@ lookup even if ordinary entry skipped it or planning already cached the binding.
 This adds one recovery read on that explicit control, with no new ordinary-chat
 read or polling mechanism. Same-chain recovery selects the exact stored carrier;
 a different-chain pending operation retains its typed fence. Missing Work still returns the typed start-Work action; this does
-not authorize sibling operations, adopt untracked external effects, or turn
-task delivery into acceptance of Work criteria. Plan context identifiers come
-from inspection, not Work or branch IDs. Malformed identifiers are argument
-errors, while valid outdated contexts retain revision checks; recorded proposal
-receipts keep exact replay precedence.
+not authorize sibling operations or adopt untracked external effects.
+Plan context identifiers come from inspection. Malformed identifiers are
+argument errors, while valid outdated contexts retain revision checks. Graph
+revisions retain exact patch receipts so a replay can return the original result.
 
 The initial scale acceptance profile is 25 independent owner identities, four
 Sessions per owner, 100 concurrent Work readers, and 25 actively changing Work
@@ -435,11 +434,10 @@ even when no Controller writer lease exists.
 
 ## Current implementation audit
 
-- Work criteria and task graphs change only through owner-scoped proposal
-  acceptance with the recorded payload hash and revision basis. Direct criteria
-  and graph writer APIs and the unexposed Goal editing prototype are retired.
-  The genesis Goal and its revision remain part of proposal, branch and delivery
-  fencing; this does not introduce a new Goal editing surface.
+- An admitted Work planning tool applies an owner-scoped task graph patch in
+  one revision-checked transaction. The resulting graph revision records the
+  retry receipt. The Work goal includes the user's completion requirements.
+  Explicit task attempt outcomes drive the task board and activity history.
 
 - TUI `/work start` promotes its current durable Session through the Server Work
   binding API, creating and binding a Session when the TUI is pristine. It
@@ -458,20 +456,17 @@ even when no Controller writer lease exists.
   session is rebound, and keeps target-directory failure separate from the
   current placement so the user can still diagnose the next write.
 - Web `/now` lists the first 20 Server Works and refreshes that bounded page
-  while visible. Opening a Work loads bounded, revision-pinned Server
-  projections, attaches a read-only branch view, and reads the selected
-  branch's authoritative activity. Visible Work pages discover remote Run
+  while visible. Opening a Work reads bounded, revision-pinned Server
+  projections and the selected branch's authoritative activity. Visible Work pages discover remote Run
   activity with an owner-scoped single-branch read about every 2 seconds while
   active and every 10 seconds while idle. Active task graphs refresh their
   first bounded page about every 2 seconds even for TUI-originated Runs. Both
   loops pause in hidden tabs, add jitter, back off after errors, and avoid
-  overlapping requests. The Web page uses one stable read-attachment identity
-  per browser instance and Work/branch, and renews it on projection refresh, so
-  live updates do not consume a new attachment slot or inherit another
-  browser's controller. An expired attachment is replaced by a fresh
-  read-only generation without waiting for the janitor. Switching Work or
-  branch remounts the composer and closes only that browser stream; the durable
-  Server Run keeps its own lifecycle. Load targets remain unmeasured.
+  overlapping requests. Connecting to continue opens a branch attachment
+  through the existing control service. Browsing and projection refresh use
+  read endpoints without reserving or renewing an attachment. Switching Work
+  or branch remounts the composer and closes only that browser stream. The
+  durable Server Run keeps its own lifecycle. Load targets remain unmeasured.
 - Web chat history imports Server sessions tagged `source=web_v1`; a TUI Session
   is not automatically inserted into the Web chat list. The Work page is the
   current cross-surface entry point.

@@ -1,19 +1,12 @@
 mod common;
 
 use astra_services::work::{
-    AcceptanceDecisionId, AcceptanceGapReason, AcceptedCriterionGap, DatabaseWorkRepository,
-    GoalRevision, GraphRevision, NewWorkAcceptanceDecision, NewWorkItem, ObservationScope,
-    RevisionAlignment, WorkBranchId, WorkBranchRevision, WorkBranchSubjectChange, WorkChangeReason,
-    WorkChangeRef, WorkContentHash, WorkDeliveryStatus, WorkGenesis, WorkId, WorkItemAttemptId,
-    WorkItemEdge, WorkItemEdgeKind, WorkItemId, WorkItemKind, WorkItemRevision,
-    WorkItemRevisionRef, WorkItemText, WorkObservationQuery,
-    WorkObservationSatisfactionEvidenceRef, WorkOwnerId, WorkRepository, WorkRepositoryError,
-    WorkRetentionState, WorkRevision, WorkSubjectRef,
+    DatabaseWorkRepository, GoalRevision, GraphRevision, NewWorkItem, NewWorkPlanProposal,
+    ObservationScope, RevisionAlignment, WorkBranchId, WorkBranchRevision, WorkChangeReason,
+    WorkChangeRef, WorkDeliveryStatus, WorkGenesis, WorkId, WorkItemEdge, WorkItemEdgeKind,
+    WorkItemId, WorkItemKind, WorkItemText, WorkObservationQuery, WorkOwnerId, WorkProposalId,
+    WorkProposalSourceKind, WorkRepository, WorkRepositoryError, WorkRetentionState, WorkRevision,
 };
-
-fn hash(byte: char) -> WorkContentHash {
-    WorkContentHash::parse(format!("sha256:{}", byte.to_string().repeat(64))).expect("hash")
-}
 
 fn genesis(owner_id: &str, work_id: &str, branch_id: &str) -> WorkGenesis {
     common::work_genesis(
@@ -59,7 +52,7 @@ async fn declared_work_observation_is_bounded_content_addressed_and_owner_scoped
         .await
         .expect("genesis");
 
-    let plan = astra_services::work::NewWorkPlanProposal {
+    let plan = NewWorkPlanProposal {
         owner_id: WorkOwnerId::parse(&owner_id).expect("owner"),
         work_id: WorkId::parse(&work_id).expect("work"),
         branch_id: WorkBranchId::parse(&branch_id).expect("branch"),
@@ -76,9 +69,8 @@ async fn declared_work_observation_is_bounded_content_addressed_and_owner_scoped
         }],
         expected_work_revision: WorkRevision::INITIAL,
         expected_goal_revision: GoalRevision::INITIAL,
-        proposal_id: astra_services::work::WorkProposalId::parse(common::id("graph-proposal"))
-            .expect("proposal"),
-        source_kind: astra_services::work::WorkProposalSourceKind::Model,
+        proposal_id: WorkProposalId::parse(common::id("graph-proposal")).expect("proposal"),
+        source_kind: WorkProposalSourceKind::Model,
         revisions: Vec::new(),
         dependency_removals: Vec::new(),
         source_ref: WorkChangeRef::parse(common::id("graph-event")).expect("source"),
@@ -86,9 +78,9 @@ async fn declared_work_observation_is_bounded_content_addressed_and_owner_scoped
     };
 
     repository
-        .apply_plan_patch(plan.clone())
+        .apply_plan_patch(plan)
         .await
-        .expect("accept graph proposal");
+        .expect("apply graph patch");
     let first = repository
         .observe_declared_work(observation(&owner_id, &work_id))
         .await

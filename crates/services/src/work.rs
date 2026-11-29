@@ -132,7 +132,7 @@ pub use plan_context::{
 };
 pub use proposal::{
     AppliedWorkPlanPatch, NewWorkPlanProposal, WorkPlanProposalViolation, WorkProposalId,
-    WorkProposalKind, WorkProposalSourceKind,
+    WorkProposalSourceKind,
 };
 pub use proposal_identity::WorkProposalInvocationIdentity;
 pub use repository::{
@@ -563,8 +563,7 @@ pub(crate) const WORK_EVENTS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS work
     CONSTRAINT chk_work_event_kind CHECK (event_kind IN (
         'work_created',
         'graph_replaced', 'delivery_branch_selected', 'branch_archived', 'branch_restored',
-        'subject_changed',
-        'plan_proposed', 'proposal_rejected'
+        'subject_changed'
     )),
     CONSTRAINT chk_work_event_work_revision CHECK (
         work_revision IS NULL OR work_revision > 0

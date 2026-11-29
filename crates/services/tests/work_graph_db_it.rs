@@ -111,8 +111,8 @@ async fn accepted_graph_is_canonical_immutable_and_branch_local() {
         .await
         .expect("accept graph proposal");
     let resolution = accepted;
-    assert_eq!(resolution.branch_revision.expect("branch").get(), 2);
-    assert_eq!(resolution.graph_revision.expect("graph").get(), 2);
+    assert_eq!(resolution.branch_revision.get(), 2);
+    assert_eq!(resolution.graph_revision.get(), 2);
 
     let loaded = repository
         .load(
@@ -465,20 +465,8 @@ async fn different_users_allocate_graph_revisions_independently() {
     );
     for result in [result_a, result_b] {
         let resolution = result.expect("independent owner acceptance");
-        assert_eq!(
-            resolution
-                .result_graph_revision
-                .expect("graph revision")
-                .get(),
-            2
-        );
-        assert_eq!(
-            resolution
-                .result_branch_revision
-                .expect("branch revision")
-                .get(),
-            2
-        );
+        assert_eq!(resolution.graph_revision.get(), 2);
+        assert_eq!(resolution.branch_revision.get(), 2);
     }
     assert_eq!(
         scalar_count(&pool, "work_graph_revisions", &owner_a, &work_a).await,

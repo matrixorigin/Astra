@@ -197,9 +197,6 @@ fn m0_baseline_has_independent_complete_ledgers_and_fixed_decisions() {
     assert_eq!(
         work_resources,
         BTreeSet::from([
-            "AcceptanceDecision",
-            "CheckRun",
-            "CriterionSetRevision",
             "Edge",
             "GoalRevision",
             "GraphRevision",

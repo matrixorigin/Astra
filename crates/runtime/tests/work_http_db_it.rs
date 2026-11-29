@@ -3272,13 +3272,1013 @@ async fn work_fork_is_exact_durable_owner_scoped_and_preserves_a_retained_prefix
     assert_eq!(comparison["blockers"], serde_json::json!([]));
     assert_eq!(comparison["graph_relation"], "same");
     assert_eq!(comparison["subject_relation"], "unavailable");
-    assert_eq!(comparison["evidence_relation"], "same");
+
     assert_eq!(comparison["left"]["branch_id"], origin_branch_id);
     assert_eq!(comparison["left"]["is_delivery"], true);
     assert_eq!(comparison["right"]["branch_id"], child_branch_id);
     assert_eq!(comparison["right"]["is_delivery"], false);
-    assert_eq!(comparison["graph_relation"], "same");
-    assert_eq!(comparison["subject_relation"], "unavailable");
+
+
+
+
+    assert_eq!(
+        comparison["coverage_gaps"],
+        serde_json::json!(["change_details", "risks", "time_cost"])
+    );
+    assert_field_absent(&comparison, "session_id");
+    let (same_status, same_error, _) = post_work_branch_comparison(
+        app.clone(),
+        &owner_id,
+        work_id,
+        serde_json::json!({
+            "left_branch_id": origin_branch_id,
+            "right_branch_id": origin_branch_id,
+        }),
+    )
+    .await;
+    assert_eq!(same_status, StatusCode::BAD_REQUEST);
+    assert_eq!(same_error["code"], "invalid_work_branch_comparison_request");
+    let (foreign_comparison_status, foreign_comparison, _) =
+        post_work_branch_comparison(app.clone(), &other_owner_id, work_id, comparison_request)
+            .await;
+    assert_eq!(foreign_comparison_status, StatusCode::NOT_FOUND);
+    assert_eq!(foreign_comparison["code"], "work_branch_not_found");
+
+    let selection_request = serde_json::json!({
+        "request_id": "select-fork-result",
+        "expected_work_revision": comparison["work_revision"],
+        "action": {
+            "kind": "select_delivery_branch",
+            "branch_id": child_branch_id,
+            "expected_branch_revision": comparison["right"]["branch_revision"],
+            "expected_goal_revision": comparison["right"]["goal_revision_ref"],
+
+            "expected_graph_revision": comparison["right"]["graph"]["current_revision"],
+            "expected_subject": comparison["right"]["subject"],
+
+        }
+    });
+    let (selection_left, selection_right) = tokio::join!(
+        post_work_action(app.clone(), &owner_id, work_id, selection_request.clone(),),
+        post_work_action(app.clone(), &owner_id, work_id, selection_request.clone(),),
+    );
+    assert_eq!(
+        selection_left.0,
+        StatusCode::OK,
+        "selection: {}",
+        selection_left.1
+    );
+    assert_eq!(
+        selection_right.0,
+        StatusCode::OK,
+        "selection: {}",
+        selection_right.1
+    );
+    assert_eq!(
+        selection_left.1, selection_right.1,
+        "identical concurrent requests replay exactly"
+    );
+    assert_eq!(selection_left.1["schema_version"], 1);
+    assert_eq!(selection_left.1["outcome"], "selected");
+    assert_eq!(selection_left.1["delivery_branch_id"], child_branch_id);
+    assert_eq!(selection_left.1["work_revision"], 2);
+    assert_field_absent(&selection_left.1, "session_id");
+    let selection_event_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM work_events
+         WHERE owner_id = ? AND work_id = ? AND event_kind = 'delivery_branch_selected'",
+    )
+    .bind(&owner_id)
+    .bind(work_id)
+    .fetch_one(pool.get())
+    .await
+    .expect("selection event count");
+    assert_eq!(
+        selection_event_count, 1,
+        "concurrent replay emits one causal event"
+    );
+
+    let (replay_status, replay) =
+        post_work_action(app.clone(), &owner_id, work_id, selection_request.clone()).await;
+    assert_eq!(replay_status, StatusCode::OK);
+    assert_eq!(replay, selection_left.1);
+    let mut mismatched_selection = selection_request.clone();
+    mismatched_selection["action"]["branch_id"] = serde_json::json!(origin_branch_id);
+    let (mismatch_status, mismatch) =
+        post_work_action(app.clone(), &owner_id, work_id, mismatched_selection).await;
+    assert_eq!(mismatch_status, StatusCode::CONFLICT);
+    assert_eq!(mismatch["code"], "idempotency_mismatch");
+    let mut stale_selection = selection_request;
+    stale_selection["request_id"] = serde_json::json!("select-stale-basis");
+    let (stale_status, stale) =
+        post_work_action(app.clone(), &owner_id, work_id, stale_selection).await;
+    assert_eq!(stale_status, StatusCode::CONFLICT);
+    assert_eq!(stale["code"], "work_delivery_selection_conflict");
+
+    let (selected_catalog_status, selected_catalog, _) =
+        get_work_branches(app.clone(), &owner_id, work_id).await;
+    assert_eq!(selected_catalog_status, StatusCode::OK);
+    assert_eq!(selected_catalog["work_revision"], 2);
+    assert_eq!(selected_catalog["delivery_branch_id"], child_branch_id);
+    assert_eq!(selected_catalog["branches"][0]["is_delivery"], false);
+    assert_eq!(selected_catalog["branches"][1]["is_delivery"], true);
+    let (selected_work_status, selected_work, _) = get_work(app.clone(), &owner_id, work_id).await;
+    assert_eq!(selected_work_status, StatusCode::OK);
+    assert_eq!(
+        selected_work["overview"]["delivery_branch"]["branch_id"],
+        child_branch_id
+    );
+
+    let archive_request = serde_json::json!({
+        "request_id": "archive-origin-branch",
+        "expected_work_revision": 2,
+        "expected_branch_revision": 1,
+        "action": { "kind": "archive" }
+    });
+    let (archive_status, archived) = post_work_branch_action(
+        app.clone(),
+        &owner_id,
+        work_id,
+        origin_branch_id,
+        archive_request.clone(),
+    )
+    .await;
+    assert_eq!(archive_status, StatusCode::OK, "archive: {archived}");
+    assert_eq!(archived["kind"], "archive");
+    assert_eq!(archived["outcome"], "applied");
+    assert_eq!(archived["work_revision"], 3);
+    assert_eq!(archived["branch_revision"], 2);
+    let (archive_replay_status, archive_replay) = post_work_branch_action(
+        app.clone(),
+        &owner_id,
+        work_id,
+        origin_branch_id,
+        archive_request,
+    )
+    .await;
+    assert_eq!(archive_replay_status, StatusCode::OK);
+    assert_eq!(archive_replay, archived);
+    let (activity_status, activity, _) =
+        get_work_branch_activity(app.clone(), &owner_id, work_id, origin_branch_id).await;
+    assert_eq!(activity_status, StatusCode::NOT_FOUND);
+    assert_eq!(activity["code"], "work_not_found");
+    assert_eq!(activity["retryable"], false);
+    let (_, archived_catalog, _) = get_work_branches(app.clone(), &owner_id, work_id).await;
+    assert_eq!(archived_catalog["work_revision"], 3);
+    assert_eq!(archived_catalog["branches"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        archived_catalog["branches"][0]["branch_id"],
+        child_branch_id
+    );
+    let (archived_page_status, archived_page) =
+        get_archived_work_branches(app.clone(), &owner_id, work_id, "?limit=1").await;
+    assert_eq!(archived_page_status, StatusCode::OK);
+    assert_eq!(archived_page["work_revision"], 3);
+    assert_eq!(archived_page["branches"].as_array().unwrap().len(), 1);
+    assert_eq!(archived_page["branches"][0]["branch_id"], origin_branch_id);
+    assert_eq!(archived_page["next_cursor"], Value::Null);
+
+    let (protected_status, protected) = post_work_branch_action(
+        app.clone(),
+        &owner_id,
+        work_id,
+        child_branch_id,
+        serde_json::json!({
+            "request_id": "archive-delivery-branch",
+            "expected_work_revision": 3,
+            "expected_branch_revision": 1,
+            "action": { "kind": "archive" }
+        }),
+    )
+    .await;
+    assert_eq!(protected_status, StatusCode::CONFLICT);
+    assert_eq!(protected["code"], "work_delivery_branch_protected");
+
+    let (restore_status, restored) = post_work_branch_action(
+        app.clone(),
+        &owner_id,
+        work_id,
+        origin_branch_id,
+        serde_json::json!({
+            "request_id": "restore-origin-branch",
+            "expected_work_revision": 3,
+            "expected_branch_revision": 2,
+            "action": { "kind": "restore" }
+        }),
+    )
+    .await;
+    assert_eq!(restore_status, StatusCode::OK, "restore: {restored}");
+    assert_eq!(restored["kind"], "restore");
+    assert_eq!(restored["outcome"], "applied");
+    assert_eq!(restored["work_revision"], 4);
+    assert_eq!(restored["branch_revision"], 3);
+    let (_, restored_catalog, _) = get_work_branches(app.clone(), &owner_id, work_id).await;
+    assert_eq!(restored_catalog["work_revision"], 4);
+    assert_eq!(restored_catalog["branches"].as_array().unwrap().len(), 2);
+    let (_, empty_archive) = get_archived_work_branches(app.clone(), &owner_id, work_id, "").await;
+    assert_eq!(empty_archive["work_revision"], 4);
+    assert_eq!(empty_archive["branches"], serde_json::json!([]));
+
+    let (foreign_catalog_status, foreign_catalog, _) =
+        get_work_branches(app.clone(), &other_owner_id, work_id).await;
+    assert_eq!(foreign_catalog_status, StatusCode::NOT_FOUND);
+    assert_eq!(foreign_catalog["code"], "work_not_found");
+    for index in 0..30 {
+        sqlx::query(
+            "INSERT INTO work_branches
+             (owner_id, work_id, branch_id, branch_revision, session_id,
+              origin_branch_id, fork_cursor, goal_revision_ref,
+              basis_graph_revision, current_graph_revision)
+             SELECT owner_id, work_id, ?, 1, ?, branch_id, ?, goal_revision_ref,
+                    current_graph_revision, current_graph_revision
+             FROM work_branches
+             WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
+        )
+        .bind(format!("capacity-branch-{index}"))
+        .bind(id("capacity-session"))
+        .bind(format!("sha256:{index:064x}"))
+        .bind(&owner_id)
+        .bind(work_id)
+        .bind(origin_branch_id)
+        .execute(pool.get())
+        .await
+        .expect("fill bounded active branch capacity");
+    }
+    let (full_catalog_status, full_catalog, full_catalog_bytes) =
+        get_work_branches(app.clone(), &owner_id, work_id).await;
+    assert_eq!(
+        full_catalog_status,
+        StatusCode::OK,
+        "catalog: {full_catalog}"
+    );
+    assert_eq!(full_catalog["branches"].as_array().unwrap().len(), 32);
+    assert!(
+        full_catalog_bytes < 64 * 1024,
+        "the complete admitted catalog must remain a bounded response"
+    );
+    let (capacity_status, capacity_conflict) = post_work_fork(
+        app.clone(),
+        &owner_id,
+        work_id,
+        origin_branch_id,
+        serde_json::json!({
+            "request_id": "fork-over-capacity",
+            "expected_branch_revision": 3,
+            "committed_cursor": public_work_cursor(&current),
+        }),
+    )
+    .await;
+    assert_eq!(capacity_status, StatusCode::CREATED);
+    assert_eq!(capacity_conflict["state"], "conflict");
+    assert_eq!(capacity_conflict["outcome"], "capacity_exceeded");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM work_branch_creation_operations
+             WHERE owner_id = ? AND work_id = ? AND operation_state = 'pending'",
+        )
+        .bind(&owner_id)
+        .bind(work_id)
+        .fetch_one(pool.get())
+        .await
+        .expect("pending count at capacity"),
+        0
+    );
+
+    sqlx::query(
+        "DELETE FROM work_graph_revisions
+         WHERE owner_id = ? AND work_id = ? AND revision = 1",
+    )
+    .bind(&owner_id)
+    .bind(work_id)
+    .execute(pool.get())
+    .await
+    .expect("remove referenced graph to prove repair classification");
+    let (repair_status, repair_error, _) = post_work_branch_comparison(
+        app,
+        &owner_id,
+        work_id,
+        serde_json::json!({
+            "left_branch_id": origin_branch_id,
+            "right_branch_id": child_branch_id,
+        }),
+    )
+    .await;
+    assert_eq!(repair_status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(repair_error["code"], "work_branch_comparison_unavailable");
+
+    cleanup_owner(&pool, &owner_id).await;
+    cleanup_owner(&pool, &other_owner_id).await;
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn work_fork_abort_recovers_a_prepared_but_invisible_child() {
+    let Some((app, pool)) = setup().await else {
+        return;
+    };
+    let owner = WorkOwnerId::parse(id("fork-abort-owner")).expect("owner");
+    let owner_id = owner.as_str();
+    cleanup_owner(&pool, owner_id).await;
+    let (create_status, created) = post_work(
+        app.clone(),
+        owner_id,
+        serde_json::json!({
+            "request_id": "start-for-fork-abort",
+            "goal": "Abort an alternative before it becomes visible.",
+
+        }),
+    )
+    .await;
+    assert_eq!(create_status, StatusCode::CREATED, "created: {created}");
+    let work_id = WorkId::parse(created["overview"]["work_id"].as_str().unwrap()).unwrap();
+    let origin_branch_id = WorkBranchId::parse(
+        created["overview"]["delivery_branch"]["branch_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let binding = DatabaseWorkRepository::new(pool.clone())
+        .load_branch_runtime_binding(&owner, &work_id, &origin_branch_id)
+        .await
+        .expect("runtime binding");
+    let cursor =
+        commit_test_conversation_turn(&pool, owner_id, binding.session_id.as_str(), None, 1).await;
+    let request = WorkBranchCreationRequest {
+        request_id: "prepared-fork-abort".into(),
+        owner_id: owner.clone(),
+        work_id: work_id.clone(),
+        origin_branch_id: origin_branch_id.clone(),
+        expected_branch_revision: WorkBranchRevision::new(1).unwrap(),
+        fork_cursor: ForkCursorRef::parse(format!("sha256:{}", "e".repeat(64))).unwrap(),
+    };
+    let service = DatabaseWorkBranchCreationService::new(pool.clone());
+    let admission = service.admit(&request).await.expect("admit fork");
+    let executor_token = service
+        .claim_execution(
+            &owner,
+            &work_id,
+            &origin_branch_id,
+            &admission.operation.operation_id,
+        )
+        .await
+        .expect("claim fork executor")
+        .expect("executor token");
+    let parent_key = SessionKeyV1::owner_session(
+        "server",
+        owner_id,
+        admission.origin_session_id.as_str(),
+        astra_turn_types::DEFAULT_CONVERSATION_BRANCH_ID,
+    );
+    let child_key = SessionKeyV1::owner_session(
+        "server",
+        owner_id,
+        admission.child_session_id.as_str(),
+        astra_turn_types::DEFAULT_CONVERSATION_BRANCH_ID,
+    );
+    let dimensions = [
+        astra_turn_types::ForkBasisDimensionV1::Conversation,
+        astra_turn_types::ForkBasisDimensionV1::TaskBoard,
+        astra_turn_types::ForkBasisDimensionV1::Checkpoint,
+        astra_turn_types::ForkBasisDimensionV1::Workspace,
+        astra_turn_types::ForkBasisDimensionV1::Artifacts,
+    ]
+    .into_iter()
+    .map(|dimension| {
+        let conversation = dimension == astra_turn_types::ForkBasisDimensionV1::Conversation;
+        astra_turn_types::ForkDimensionEvidenceV1 {
+            dimension,
+            disposition: if conversation {
+                astra_turn_types::ForkDimensionDispositionV1::SharedPrefix
+            } else {
+                astra_turn_types::ForkDimensionDispositionV1::Gap
+            },
+            source_cursor: conversation.then(|| cursor.clone()),
+            evidence_digest: conversation.then(|| cursor.canonical_root_hash.clone()),
+            detail: (!conversation).then(|| "not materialized before abort".into()),
+        }
+    })
+    .collect();
+    let context: Arc<dyn SessionContextCoordinator> =
+        Arc::new(DatabaseSessionContextCoordinator::new(pool.clone()));
+    let fork_coordinator = DatabaseSessionForkCoordinator::new(pool.clone(), context);
+    let manifest = fork_coordinator
+        .prepare(&PrepareSessionForkV1 {
+            idempotency_key: format!("work-fork:{}", admission.operation.operation_id),
+            parent_key,
+            child_key,
+            expected_parent_cursor: cursor,
+            dimensions,
+            reason: "work_alternative_branch".into(),
+        })
+        .await
+        .expect("prepare session fork");
+    service
+        .record_session_fork(
+            &request,
+            &admission.operation.operation_id,
+            &executor_token,
+            &manifest.fork_id,
+        )
+        .await
+        .expect("bind prepared session fork");
+    sqlx::query(
+        "UPDATE work_branch_creation_operations
+         SET executor_lease_expires_at = DATE_SUB(NOW(6), INTERVAL 1 SECOND)
+         WHERE owner_id = ? AND work_id = ? AND origin_branch_id = ?
+           AND operation_id = ? AND executor_token = ?",
+    )
+    .bind(owner.as_str())
+    .bind(work_id.as_str())
+    .bind(origin_branch_id.as_str())
+    .bind(&admission.operation.operation_id)
+    .bind(&executor_token)
+    .execute(pool.get())
+    .await
+    .expect("simulate executor crash after prepare");
+    let visible_before_abort: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM work_branches
+         WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
+    )
+    .bind(owner_id)
+    .bind(work_id.as_str())
+    .bind(admission.operation.child_branch_id.as_str())
+    .fetch_one(pool.get())
+    .await
+    .expect("child visibility");
+    assert_eq!(visible_before_abort, 0);
+
+    let (abort_status, abort_body) = delete_work_fork(
+        app.clone(),
+        owner_id,
+        work_id.as_str(),
+        origin_branch_id.as_str(),
+        &admission.operation.operation_id,
+    )
+    .await;
+    assert_eq!(abort_status, StatusCode::NO_CONTENT, "abort: {abort_body}");
+    let (retry_status, _) = delete_work_fork(
+        app,
+        owner_id,
+        work_id.as_str(),
+        origin_branch_id.as_str(),
+        &admission.operation.operation_id,
+    )
+    .await;
+    assert_eq!(retry_status, StatusCode::NO_CONTENT);
+    let stored = service
+        .load(
+            &owner,
+            &work_id,
+            &origin_branch_id,
+            &admission.operation.operation_id,
+        )
+        .await
+        .expect("aborted Work fork");
+    assert_eq!(
+        stored.operation.state,
+        astra_services::work::WorkBranchCreationState::Aborted
+    );
+    let session_fork_state: String = sqlx::query_scalar(
+        "SELECT state FROM session_forks
+         WHERE isolation_domain = 'server' AND owner_user_id = ? AND fork_id = ?",
+    )
+    .bind(owner_id)
+    .bind(&manifest.fork_id)
+    .fetch_one(pool.get())
+    .await
+    .expect("aborted session fork");
+    assert_eq!(session_fork_state, "aborted");
+    let visible_after_abort: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM work_branches
+         WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
+    )
+    .bind(owner_id)
+    .bind(work_id.as_str())
+    .bind(admission.operation.child_branch_id.as_str())
+    .fetch_one(pool.get())
+    .await
+    .expect("child visibility after abort");
+    assert_eq!(visible_after_abort, 0);
+    cleanup_owner(&pool, owner_id).await;
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn work_turn_route_binds_server_runtime_without_exposing_internal_session() {
+    let lifecycle = Arc::new(WorkTurnRecordingLifecycle::default());
+    let Some((app, pool)) = setup_with_run_lifecycle(lifecycle.clone()).await else {
+        return;
+    };
+    let owner_id = id("owner");
+    let other_owner_id = id("other-owner");
+    cleanup_owner(&pool, &owner_id).await;
+    cleanup_owner(&pool, &other_owner_id).await;
+    let (create_status, created) = post_work(
+        app.clone(),
+        &owner_id,
+        serde_json::json!({
+            "request_id": "start-for-turn",
+            "goal": "Continue through the public Work branch boundary.",
+
+        }),
+    )
+    .await;
+    assert_eq!(create_status, StatusCode::CREATED, "created: {created}");
+    let work_id = created["overview"]["work_id"].as_str().expect("work id");
+    let branch_id = created["overview"]["delivery_branch"]["branch_id"]
+        .as_str()
+        .expect("branch id");
+    let (first_attach_status, first_attachment) = attach_work_branch(
+        app.clone(),
+        &owner_id,
+        work_id,
+        branch_id,
+        "turn-controller-1",
+    )
+    .await;
+    assert_eq!(first_attach_status, StatusCode::OK);
+    let first_attachment_id = first_attachment["attachment_id"]
+        .as_str()
+        .expect("first attachment id");
+    let (second_attach_status, second_attachment) = attach_work_branch(
+        app.clone(),
+        &owner_id,
+        work_id,
+        branch_id,
+        "turn-controller-2",
+    )
+    .await;
+    assert_eq!(second_attach_status, StatusCode::OK);
+    let second_attachment_id = second_attachment["attachment_id"]
+        .as_str()
+        .expect("second attachment id");
+
+    let first_turn = post_work_turn(
+        app.clone(),
+        &owner_id,
+        work_id,
+        branch_id,
+        serde_json::json!({
+            "request_id": "continue-1",
+            "attachment_id": first_attachment_id,
+            "message": "Continue from the current Work facts."
+        }),
+    );
+    let second_turn = post_work_turn(
+        app.clone(),
+        &owner_id,
+        work_id,
+        branch_id,
+        serde_json::json!({
+            "request_id": "continue-2",
+            "attachment_id": second_attachment_id,
+            "message": "Continue from the other current reader."
+        }),
+    );
+    let (first_result, second_result) = tokio::join!(first_turn, second_turn);
+    let first_won = first_result.0 == StatusCode::OK;
+    assert_eq!(
+        usize::from(first_result.0 == StatusCode::OK)
+            + usize::from(second_result.0 == StatusCode::OK),
+        1,
+        "exactly one concurrent attachment may enter the runtime: first={:?}; second={:?}",
+        first_result.0,
+        second_result.0
+    );
+    assert_eq!(
+        usize::from(first_result.0 == StatusCode::CONFLICT)
+            + usize::from(second_result.0 == StatusCode::CONFLICT),
+        1,
+        "the competing attachment must receive a typed conflict: first={:?}; second={:?}",
+        first_result.0,
+        second_result.0
+    );
+    let (turn_status, events, raw, winning_message, conflict_status, conflict_raw) = if first_won {
+        (
+            first_result.0,
+            first_result.1,
+            first_result.2,
+            "Continue from the current Work facts.",
+            second_result.0,
+            second_result.2,
+        )
+    } else {
+        (
+            second_result.0,
+            second_result.1,
+            second_result.2,
+            "Continue from the other current reader.",
+            first_result.0,
+            first_result.2,
+        )
+    };
+
+    assert_eq!(turn_status, StatusCode::OK, "turn response: {raw}");
+    assert_eq!(events[0]["type"], "work_turn_started");
+    assert_eq!(events[0]["schema_version"], 1);
+    assert_eq!(events[0]["work_id"], work_id);
+    assert_eq!(events[0]["branch_id"], branch_id);
+    assert_eq!(events[1]["type"], "run_started");
+    assert_eq!(events[2]["type"], "text_delta");
+    assert_eq!(events[3]["type"], "run_finished");
+    for event in &events {
+        assert_field_absent(event, "session_id");
+    }
+
+    {
+        let requests = lifecycle.requests.lock().expect("recorded request");
+        assert_eq!(
+            requests.len(),
+            1,
+            "the losing controller must be rejected before runtime admission"
+        );
+        let (recorded_owner, request) = &requests[0];
+        assert_eq!(recorded_owner, &owner_id);
+        assert_eq!(request.message, winning_message);
+        assert_eq!(
+            request.model_selection_mode,
+            ModelSelectionMode::ServerDefault
+        );
+        assert!(request.model_selection.is_none());
+        assert!(request.resolved_model_selection.is_none());
+        let work_binding = request.work_binding.as_ref().expect("runtime Work binding");
+        assert_eq!(work_binding.work_id, work_id);
+        assert_eq!(work_binding.branch_id, branch_id);
+        let start = request
+            .run_start_idempotency
+            .as_ref()
+            .expect("exact run start");
+        assert_eq!(start.kind(), RunStartIdempotencyKind::WorkTurn);
+        assert_eq!(events[0]["run_id"], start.run_id());
+        let item = work_binding.item.as_ref().expect("root WorkItem attempt");
+        assert_eq!(item.item_id, "root");
+        assert_eq!(item.item_revision, 1);
+        assert_eq!(item.attempt_id, start.run_id());
+        let internal_session_id = request.session_id.as_deref().expect("internal session");
+        assert!(!raw.contains(internal_session_id));
+    }
+
+    assert_eq!(conflict_status, StatusCode::CONFLICT);
+    let conflict: Value = serde_json::from_str(&conflict_raw).expect("typed conflict");
+    assert_eq!(conflict["code"], "writer_conflict");
+    assert_eq!(
+        lifecycle.requests.lock().expect("requests").len(),
+        1,
+        "controller conflict must stop before runtime admission"
+    );
+
+    let (other_status, other_events, other_raw) = post_work_turn(
+        app,
+        &other_owner_id,
+        work_id,
+        branch_id,
+        serde_json::json!({
+            "request_id": "continue-1",
+            "attachment_id": first_attachment_id,
+            "message": "Attempt another owner's Work."
+        }),
+    )
+    .await;
+    assert_eq!(other_status, StatusCode::NOT_FOUND);
+    assert!(other_events.is_empty());
+    let error: Value = serde_json::from_str(&other_raw).expect("typed Work error");
+    assert_eq!(error["code"], "branch_not_found");
+    assert_eq!(lifecycle.requests.lock().expect("requests").len(), 1);
+
+    cleanup_owner(&pool, &owner_id).await;
+    cleanup_owner(&pool, &other_owner_id).await;
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn work_turn_route_uses_durable_edge_selection_without_server_override() {
+    let lifecycle = Arc::new(WorkTurnRecordingLifecycle::default());
+    let Some((app, pool)) = setup_with_run_lifecycle(lifecycle.clone()).await else {
+        return;
+    };
+    let owner_id = id("edge-turn-owner");
+    cleanup_owner(&pool, &owner_id).await;
+
+    let (create_status, created) = post_work(
+        app.clone(),
+        &owner_id,
+        serde_json::json!({
+            "request_id": "start-for-edge-turn",
+            "goal": "Continue a TUI-created Work on its durable Edge selection.",
+
+        }),
+    )
+    .await;
+    assert_eq!(create_status, StatusCode::CREATED, "created: {created}");
+    let work_id = created["overview"]["work_id"].as_str().expect("work id");
+    let branch_id = created["overview"]["delivery_branch"]["branch_id"]
+        .as_str()
+        .expect("branch id");
+
+    let (attach_status, attachment) = attach_work_branch(
+        app.clone(),
+        &owner_id,
+        work_id,
+        branch_id,
+        "edge-turn-controller",
+    )
+    .await;
+    assert_eq!(attach_status, StatusCode::OK, "attachment: {attachment}");
+    let attachment_id = attachment["attachment_id"].as_str().expect("attachment id");
+    let (control_status, control) = post_work_control(
+        app.clone(),
+        &owner_id,
+        work_id,
+        branch_id,
+        serde_json::json!({
+            "request_id": "edge-turn-acquire-control",
+            "expected_branch_revision": 1,
+            "expected_writer_epoch": 0,
+            "expected_canonical_root_hash": null,
+            "command": {
+                "kind": "acquire_branch_control",
+                "attachment_id": attachment_id
+            }
+        }),
+    )
+    .await;
+    assert_eq!(control_status, StatusCode::CREATED, "control: {control}");
+    assert_eq!(control["state"], "succeeded");
+
+    let runtime_binding = DatabaseWorkRepository::new(pool.clone())
+        .load_branch_runtime_binding(
+            &WorkOwnerId::parse(&owner_id).expect("owner"),
+            &WorkId::parse(work_id).expect("work"),
+            &WorkBranchId::parse(branch_id).expect("branch"),
+        )
+        .await
+        .expect("Work runtime binding");
+    let session_id = runtime_binding.session_id.as_str();
+    let key = SessionKeyV1::owner_session("server", &owner_id, session_id, "main");
+    let coordinator = DatabaseSessionContextCoordinator::new(pool.clone());
+    let edge_root = "/workspace/web-edge";
+    let edge_binding = astra_services::SessionExecutionBindingV1 {
+        schema_version: astra_services::SESSION_EXECUTION_BINDING_SCHEMA_VERSION,
+        generation: 1,
+        state: astra_services::SessionExecutionBindingStateV1::Ready,
+        logical_workspace_id: format!("session:{session_id}:branch:main"),
+        physical_workspace_id: Some(
+            astra_services::SessionExecutionBindingV1::edge_materialization_physical_identity(
+                "materialization-web-edge",
+                edge_root,
+            ),
+        ),
+        workspace: astra_services::runs::WorkspaceBindingRequest {
+            kind: astra_services::runs::WorkspaceBindingRequestKind::EdgeWorkspace,
+            display_name: Some("Web Edge".into()),
+            root: Some(edge_root.into()),
+            source: Some(astra_services::runs::WorkspaceSourceRequest::EdgePath {
+                path: edge_root.into(),
+            }),
+            authority: Some(astra_services::runs::WorkspaceAuthorityRequest::ReadWrite),
+        },
+        executor: astra_services::runs::ExecutorBindingRequest {
+            kind: astra_services::runs::ExecutorBindingRequestKind::EdgeAgent,
+            executor_id: Some("edge-web-1".into()),
+            display_name: Some("Web Edge".into()),
+            transport: Some(astra_services::runs::ToolTransportKindRequest::EdgeLedger),
+            status: Some(astra_services::runs::ExecutorStatusRequest::Online),
+        },
+    };
+    let selected = coordinator
+        .load_or_initialize_execution_binding(&key, &edge_binding)
+        .await
+        .expect("select the durable Edge provider");
+    assert_eq!(selected.generation, 1);
+
+    let (execution_status, execution) =
+        get_work_execution(app.clone(), &owner_id, work_id, branch_id).await;
+    assert_eq!(execution_status, StatusCode::OK, "execution: {execution}");
+    assert_eq!(execution["placement"], "edge");
+    assert_eq!(execution["generation"], 1);
+    assert_eq!(execution["executor_id"], "edge-web-1");
+    assert_eq!(execution["state"], "ready");
+
+    let (turn_status, events, raw) = post_work_turn(
+        app,
+        &owner_id,
+        work_id,
+        branch_id,
+        serde_json::json!({
+            "request_id": "continue-on-durable-edge",
+            "attachment_id": attachment_id,
+            "message": "Continue on the selected Edge without changing Work identity."
+        }),
+    )
+    .await;
+    assert_eq!(turn_status, StatusCode::OK, "turn: {raw}");
+    assert_eq!(events[0]["type"], "work_turn_started");
+    assert_eq!(events[0]["work_id"], work_id);
+    assert_eq!(events[0]["branch_id"], branch_id);
+    for event in &events {
+        assert_field_absent(event, "session_id");
+    }
+
+    {
+        let requests = lifecycle.requests.lock().expect("recorded request");
+        assert_eq!(requests.len(), 1);
+        let (recorded_owner, request) = &requests[0];
+        assert_eq!(recorded_owner, &owner_id);
+        assert_eq!(request.session_id.as_deref(), Some(session_id));
+        assert_eq!(request.edge_executor_id.as_deref(), Some("edge-web-1"));
+        assert_eq!(request.execution_binding_generation, Some(1));
+        assert_eq!(
+            request
+                .workspace_binding
+                .as_ref()
+                .map(|binding| binding.kind),
+            Some(astra_services::runs::WorkspaceBindingRequestKind::EdgeWorkspace)
+        );
+        assert_eq!(
+            request
+                .executor_binding
+                .as_ref()
+                .and_then(|binding| binding.executor_id.as_deref()),
+            Some("edge-web-1")
+        );
+        assert!(!raw.contains(session_id));
+    }
+
+    cleanup_owner(&pool, &owner_id).await;
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn task_graph_route_is_bounded_owner_scoped_and_revision_pinned() {
+    let Some((app, pool)) = setup().await else {
+        return;
+    };
+    let owner_id = id("owner");
+    let other_owner_id = id("other-owner");
+    cleanup_owner(&pool, &owner_id).await;
+    cleanup_owner(&pool, &other_owner_id).await;
+    let (create_status, created) = post_work(
+        app.clone(),
+        &owner_id,
+        serde_json::json!({
+            "request_id": "start-for-task-graph",
+            "goal": "Expose one bounded canonical Task Graph page.",
+
+        }),
+    )
+    .await;
+    assert_eq!(create_status, StatusCode::CREATED, "created: {created}");
+    let work_id = created["overview"]["work_id"].as_str().expect("work id");
+    let branch_id = created["overview"]["delivery_branch"]["branch_id"]
+        .as_str()
+        .expect("branch id");
+
+    let (status, page, page_bytes) = get_work_task_graph(
+        app.clone(),
+        &owner_id,
+        work_id,
+        branch_id,
+        "?item_limit=1&dependency_limit=1",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "page: {page}");
+    assert!(page_bytes < 64 * 1024, "genesis page stays shell-sized");
+    assert_eq!(page["schema_version"], 2);
+    assert_eq!(page["scope"], "declared_work");
+    assert_eq!(page["basis"]["work_id"], work_id);
+    assert_eq!(page["basis"]["branch_id"], branch_id);
+    assert_eq!(page["basis"]["graph_item_count"], 1);
+    assert_eq!(page["items"]["entries"][0]["item_id"], "root");
+    assert_eq!(
+        page["items"]["entries"][0]["execution"],
+        serde_json::json!({
+            "status": "not_started",
+            "terminal": false,
+            "run": null
+        })
+    );
+    assert_eq!(
+        page["items"]["entries"][0]["delivery"],
+        serde_json::json!({
+            "status": "unreported",
+            "summary": null,
+            "blocker_kind": null,
+            "unavailable_capabilities": []
+        })
+    );
+    assert_eq!(page["items"]["entries"].as_array().map(Vec::len), Some(1));
+    assert_eq!(page["next_cursor"], Value::Null);
+    assert_field_absent(&page, "session_id");
+
+    let old_run_id = id("old-attempt");
+    let latest_run_id = id("latest-attempt");
+    for (run_id, parent_run_id, root_run_id, depth, status, created_at) in [
+        (
+            &old_run_id,
+            None,
+            old_run_id.as_str(),
+            0,
+            "completed",
+            "2026-08-01 00:00:00.000000",
+        ),
+        (
+            &latest_run_id,
+            Some("parent-run"),
+            "parent-run",
+            1,
+            "waiting",
+            "2026-08-01 00:00:01.000000",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO agent_runs
+             (run_id, user_id, session_id, parent_run_id, root_run_id, ancestor_path, depth, status,
+              work_id, work_branch_id, work_graph_revision,
+              work_item_id, work_item_revision, work_item_attempt_id,
+              run_generation, last_event_idx, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'root', 1, ?, 2, 4, ?, ?)",
+        )
+        .bind(run_id)
+        .bind(&owner_id)
+        .bind(id("internal-session"))
+        .bind(parent_run_id)
+        .bind(root_run_id)
+        .bind(if depth == 0 {
+            run_id.to_string()
+        } else {
+            format!("{root_run_id}/{run_id}")
+        })
+        .bind(depth)
+        .bind(status)
+        .bind(work_id)
+        .bind(branch_id)
+        .bind(run_id)
+        .bind(created_at)
+        .bind(created_at)
+        .execute(pool.get())
+        .await
+        .expect("insert exact root WorkItem attempt");
+        sqlx::query(
+            "INSERT INTO work_item_attempts
+             (owner_id, work_id, branch_id, work_item_id, work_item_revision,
+              attempt_id, executor_run_id, execution_mode, status, graph_revision,
+              run_generation, last_event_idx, unavailable_capabilities_json,
+              started_at, updated_at)
+             VALUES (?, ?, ?, 'root', 1, ?, ?, 'primary', ?, 1, 2, 4, '[]', ?, ?)",
+        )
+        .bind(&owner_id)
+        .bind(work_id)
+        .bind(branch_id)
+        .bind(run_id)
+        .bind(run_id)
+        .bind(status)
+        .bind(created_at)
+        .bind(created_at)
+        .execute(pool.get())
+        .await
+        .expect("insert canonical WorkItem attempt projection");
+    }
+    let (status, executing, _) =
+        get_work_task_graph(app.clone(), &owner_id, work_id, branch_id, "").await;
+    assert_eq!(status, StatusCode::OK, "executing page: {executing}");
+    let execution = &executing["items"]["entries"][0]["execution"];
+    assert_eq!(execution["status"], "waiting");
+    assert_eq!(execution["terminal"], false);
+    assert_eq!(execution["run"]["run_id"], latest_run_id);
+    assert_eq!(execution["run"]["attempt_id"], latest_run_id);
+    assert_eq!(execution["run"]["graph_revision"], 1);
+    assert_eq!(execution["run"]["run_generation"], 2);
+    assert_eq!(execution["run"]["last_event_idx"], 4);
+
+    sqlx::query(
+        "UPDATE agent_runs
+         SET status = 'completed', run_generation = 3, last_event_idx = 6,
+             updated_at = '2026-08-01 00:00:02.000000'
+         WHERE user_id = ? AND run_id = ?",
+    )
+    .bind(&owner_id)
+    .bind(&latest_run_id)
+    .execute(pool.get())
+    .await
+    .expect("advance durable Run fact");
+    sqlx::query(
+        "UPDATE work_item_attempts
+         SET status = 'completed', run_generation = 3, last_event_idx = 6,
+             updated_at = '2026-08-01 00:00:02.000000'
+         WHERE owner_id = ? AND attempt_id = ?",
+    )
+    .bind(&owner_id)
+    .bind(&latest_run_id)
+    .execute(pool.get())
+    .await
+    .expect("advance canonical WorkItem attempt projection");
+    let (status, terminal, _) =
+        get_work_task_graph(app.clone(), &owner_id, work_id, branch_id, "").await;
+    assert_eq!(status, StatusCode::OK, "terminal page: {terminal}");
+    let execution = &terminal["items"]["entries"][0]["execution"];
+    assert_eq!(execution["status"], "completed");
+    assert_eq!(execution["terminal"], true);
+    assert_eq!(execution["run"]["run_generation"], 3);
+    assert_eq!(execution["run"]["last_event_idx"], 6);
 
     let (stale_status, stale, _) = get_work_task_graph(
         app.clone(),

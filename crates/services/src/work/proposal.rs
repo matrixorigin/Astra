@@ -27,12 +27,6 @@ impl WorkProposalId {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum WorkProposalKind {
-    PlanPatch,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
 pub enum WorkProposalSourceKind {
     Model,
     Reflection,

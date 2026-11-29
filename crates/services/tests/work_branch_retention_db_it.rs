@@ -80,10 +80,10 @@ async fn add_non_delivery_branch(
     sqlx::query(
         "INSERT INTO work_branches
          (owner_id, work_id, branch_id, branch_revision, session_id, origin_branch_id,
-          fork_cursor, goal_revision_ref, criteria_set_revision_ref, basis_graph_revision,
+          fork_cursor, goal_revision_ref, basis_graph_revision,
           current_graph_revision, created_at, updated_at, archived_at)
          SELECT owner_id, work_id, ?, 1, ?, branch_id, ?, goal_revision_ref,
-                criteria_set_revision_ref, basis_graph_revision, current_graph_revision,
+                basis_graph_revision, current_graph_revision,
                 NOW(6), NOW(6), NULL
          FROM work_branches
          WHERE owner_id = ? AND work_id = ? AND branch_id = ?",

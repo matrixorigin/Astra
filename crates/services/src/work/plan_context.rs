@@ -1431,6 +1431,41 @@ mod tests {
             basis(2, 1),
             &query,
             vec![item("task-a")],
+            BTreeMap::from([(
+                WorkItemRevisionRef {
+                    item_id: WorkItemId::parse("task-a").expect("item"),
+                    revision: WorkItemRevision::INITIAL,
+                },
+                WorkItemExecution::from_run(
+                    WorkItemExecutionStatus::Completed,
+                    WorkItemExecutionRunRef {
+                        run_id: "run-1".to_string(),
+                        attempt_id: super::super::WorkItemAttemptId::parse("attempt-1")
+                            .expect("attempt"),
+                        graph_revision: GraphRevision::INITIAL,
+                        terminal_cut: WorkAttemptTerminalCut::new(GraphRevision::INITIAL, 5),
+                        execution_mode: WorkAttemptExecutionMode::Primary,
+                        run_generation: 2,
+                        last_event_idx: 5,
+                        updated_at: Utc
+                            .with_ymd_and_hms(2026, 8, 1, 12, 0, 0)
+                            .single()
+                            .expect("timestamp"),
+                    },
+                ),
+            )]),
+            BTreeMap::from([(
+                WorkItemRevisionRef {
+                    item_id: WorkItemId::parse("task-a").expect("item"),
+                    revision: WorkItemRevision::INITIAL,
+                },
+                WorkItemDelivery {
+                    status: WorkItemDeliveryStatus::Delivered,
+                    summary: Some("migration applied".into()),
+                    blocker_kind: None,
+                    unavailable_capabilities: Vec::new(),
+                },
+            )]),
             vec![dependency("task-a", "task-b")],
         )
         .expect("page");

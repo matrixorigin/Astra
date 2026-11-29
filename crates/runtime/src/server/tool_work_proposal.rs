@@ -1,6 +1,4 @@
-use astra_services::work::{
-    WorkChangeRef, WorkProposalId, WorkProposalInvocationIdentity, WorkProposalKind,
-};
+use astra_services::work::{WorkChangeRef, WorkProposalId, WorkProposalInvocationIdentity};
 use astra_tools::tool_engine::ToolInvocationMetadata;
 
 use super::runtime_tool_executor::WorkRuntimeBinding;
@@ -21,6 +19,6 @@ pub(super) fn invocation_identity(
         turn_chain_id: invocation.turn_chain_id.ok_or(())?,
         tool_call_id: invocation.tool_call_id.ok_or(())?,
     }
-    .derive(WorkProposalKind::PlanPatch, canonical_arguments)
+    .derive(canonical_arguments)
     .map_err(|_| ())
 }

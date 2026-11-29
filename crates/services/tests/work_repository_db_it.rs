@@ -38,7 +38,7 @@ fn event_proposal(
             item_id: WorkItemId::parse(common::id("task")).expect("task"),
             kind: WorkItemKind::Task,
             objective: WorkItemText::parse(objective).expect("objective"),
-            expected_result: WorkItemText::parse("A committed proposal event").expect("result"),
+            expected_result: WorkItemText::parse("A committed graph event").expect("result"),
         }],
         revisions: Vec::new(),
         dependencies: Vec::new(),
@@ -84,7 +84,6 @@ async fn genesis_is_atomic_owner_scoped_and_materializes_real_roots() {
         .expect("create Work genesis");
     assert_eq!(created.work.parts().work_revision.get(), 1);
     assert_eq!(created.work.parts().current_goal_revision.get(), 1);
-    assert_eq!(created.work.parts().current_criteria_set_revision.get(), 1);
     assert_eq!(created.delivery_branch.parts().branch_revision.get(), 1);
     assert_eq!(
         created.delivery_branch.parts().current_graph_revision.get(),
@@ -108,40 +107,6 @@ async fn genesis_is_atomic_owner_scoped_and_materializes_real_roots() {
             .await,
         Err(WorkRepositoryError::NotFound)
     ));
-
-    let criterion_row = sqlx::query(
-        "SELECT CAST(member_manifest_json AS CHAR) AS manifest_json,
-                member_manifest_hash, accepted_by_kind, accepted_by_id
-         FROM work_criterion_sets
-         WHERE owner_id = ? AND work_id = ? AND revision = 1",
-    )
-    .bind(&owner_id)
-    .bind(&work_id)
-    .fetch_one(pool.get())
-    .await
-    .expect("initial criterion set");
-    let criterion_manifest: serde_json::Value = serde_json::from_str(
-        &criterion_row
-            .try_get::<String, _>("manifest_json")
-            .expect("criterion manifest"),
-    )
-    .expect("criterion manifest JSON");
-    assert_eq!(criterion_manifest["schema_version"], 1);
-    assert_eq!(criterion_manifest["members"], serde_json::json!([]));
-    let criterion_hash: String = criterion_row.try_get("member_manifest_hash").expect("hash");
-    assert_eq!(criterion_hash.len(), 71);
-    assert_eq!(
-        criterion_row
-            .try_get::<String, _>("accepted_by_kind")
-            .expect("criterion set actor kind"),
-        "user"
-    );
-    assert_eq!(
-        criterion_row
-            .try_get::<String, _>("accepted_by_id")
-            .expect("criterion set actor id"),
-        owner_id
-    );
 
     let graph_row = sqlx::query(
         "SELECT CAST(item_revision_manifest_json AS CHAR) AS items_json,
@@ -300,7 +265,6 @@ async fn session_binding_is_owner_scoped_and_same_owner_conflict_rolls_back_ever
 
     for table in [
         "works",
-        "work_criterion_sets",
         "work_item_revisions",
         "work_graph_revisions",
         "work_branches",
@@ -418,7 +382,7 @@ async fn event_retention_advances_in_constant_work_at_the_window_boundary() {
         boundary_event
             .try_get::<String, _>("event_kind")
             .expect("event kind"),
-        "plan_proposed"
+        "graph_replaced"
     );
 
     common::cleanup_work_owner(&pool, &owner_id).await;
@@ -450,7 +414,7 @@ async fn event_pages_are_bounded_contiguous_owner_scoped_and_retention_explicit(
             "Create a second semantic event for cursor pagination.",
         ))
         .await
-        .expect("proposal event");
+        .expect("graph event");
 
     let event_query = |owner_id: &str, after_event_seq, limit| WorkEventQuery {
         owner_id: WorkOwnerId::parse(owner_id).expect("owner"),

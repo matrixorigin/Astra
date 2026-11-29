@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     GraphRevision, WorkItemAttemptId, WorkItemId, WorkItemRevision, WorkItemRevisionRef,
-    WorkProposalId, WorkProposalInvocationIdentity, WorkProposalKind,
+    WorkProposalId, WorkProposalInvocationIdentity,
 };
 use crate::{WorkAdmissionDecision, WorkAdmissionGraphMutation, WorkAdmissionTask};
 
@@ -89,7 +89,7 @@ impl WorkEstablishmentMutationGroup {
             turn_chain_id: &self.operation_id,
             tool_call_id: &self.tool_call_id,
         }
-        .proposal_id(WorkProposalKind::PlanPatch)
+        .proposal_id()
     }
 
     pub fn proposal_arguments(&self, context_id: &str) -> Value {

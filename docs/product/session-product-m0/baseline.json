@@ -98,7 +98,7 @@
           "evidence": [
             {"kind": "source", "path": "crates/services/src/work/repository.rs", "claim": "fresh canonical Work genesis and revisions exist"},
             {"kind": "source", "path": "crates/services/src/work/graph_repository.rs", "claim": "immutable graph/item/edge revisions exist"},
-            {"kind": "source", "path": "crates/services/src/work/evidence_repository.rs", "claim": "check evidence is separately authoritative"},
+            {"kind": "source", "path": "crates/services/src/work/attempt_settlement.rs", "claim": "task delivery records an explicit canonical Run attempt outcome"},
             {"kind": "test", "path": "crates/services/tests/work_repository_db_it.rs", "command": "ASTRA_TEST_DB_IT=1 cargo test -p astra-services --test work_repository_db_it -- --ignored", "claim": "Work repository has live database contract tests"}
           ],
           "gaps": ["astra-plan, task service, and task contract readers remain", "fresh-schema absence gate is not complete"]
@@ -119,8 +119,8 @@
           "status": "partial",
           "levels": {"implemented": true, "integrated": true, "user_usable": true, "proven": false},
           "evidence": [
-            {"kind": "source", "path": "crates/services/src/work/plan_context.rs", "claim": "declared tasks reconcile Run and Check facts"},
-            {"kind": "source", "path": "crates/runtime/src/server/tool_work_plan.rs", "claim": "typed plan proposal and exact-basis admission exist"},
+            {"kind": "source", "path": "crates/services/src/work/plan_context.rs", "claim": "declared tasks reconcile Run and attempt settlement facts"},
+            {"kind": "source", "path": "crates/runtime/src/server/tool_work_plan.rs", "claim": "admitted plan tools commit typed patches against an exact basis"},
             {"kind": "source", "path": "web/app/(workspace)/works/[workId]/page.tsx", "claim": "Work overview and review surface exists"}
           ],
           "gaps": ["versioned real-repo decomposition quality corpus has no captured baseline", "cross-file feature and failing-CI journeys are not release gates", "embedded runtime journey remains"]
@@ -201,20 +201,20 @@
       "sources": ["crates/services/src/work.rs", "crates/services/src/work/repository.rs"]
     },
     {
-      "domain": "Goal and accepted Done-when",
-      "identity": "work_id + goal_revision or criterion_set_revision",
+      "domain": "Goal",
+      "identity": "work_id + goal_revision",
       "canonical_owner": "WorkRepository",
-      "revision": "immutable goal and criterion-set revisions",
-      "mutation_owner": "typed user acceptance or admitted exact-basis command",
-      "sources": ["crates/services/src/work/criteria.rs", "crates/services/src/work/criteria_proposal.rs"]
+      "revision": "immutable goal revision",
+      "mutation_owner": "Work genesis",
+      "sources": ["crates/services/src/work/repository.rs"]
     },
     {
       "domain": "Declared task graph",
       "identity": "work_id + branch_id + graph_revision",
       "canonical_owner": "WorkBranch.current_graph_revision",
       "revision": "immutable item/edge/graph revisions",
-      "mutation_owner": "accepted WorkPlanProposal CAS",
-      "sources": ["crates/services/src/work/graph.rs", "crates/services/src/work/graph_repository.rs", "crates/services/src/work/proposal.rs"]
+      "mutation_owner": "admitted plan patch CAS",
+      "sources": ["crates/services/src/work/graph.rs", "crates/services/src/work/graph_repository.rs", "crates/services/src/work/plan_patch_repository.rs"]
     },
     {
       "domain": "Execution",
@@ -225,12 +225,12 @@
       "sources": ["crates/services/src/runs.rs", "crates/astra-turn-core/src/invocation_ledger.rs"]
     },
     {
-      "domain": "Verification and delivery",
-      "identity": "check_run_id or acceptance_decision_id",
-      "canonical_owner": "work_check_runs and work_acceptance_decisions",
-      "revision": "criterion/item/subject basis revisions",
-      "mutation_owner": "registered verifier and explicit acceptance command",
-      "sources": ["crates/services/src/work/evidence.rs", "crates/services/src/work/acceptance.rs"]
+      "domain": "Task delivery",
+      "identity": "work_id + branch_id + item_id + attempt_id",
+      "canonical_owner": "work_item_attempts",
+      "revision": "pinned item and graph revision plus terminal Run cursor",
+      "mutation_owner": "admitted Work attempt settlement",
+      "sources": ["crates/services/src/work/attempt_settlement.rs"]
     },
     {
       "domain": "Internal conversation",
@@ -267,12 +267,9 @@
       {"name": "Work", "identity": "work_id", "revision": "work_revision", "owner": "DatabaseWorkRepository", "path": "crates/services/src/work/repository.rs"},
       {"name": "WorkBranch", "identity": "work_id + branch_id", "revision": "branch_revision", "owner": "DatabaseWorkRepository", "path": "crates/services/src/work.rs"},
       {"name": "GoalRevision", "identity": "work_id + goal_revision", "revision": "immutable goal revision", "owner": "DatabaseWorkRepository", "path": "crates/services/src/work/repository.rs"},
-      {"name": "CriterionSetRevision", "identity": "work_id + criterion_set_revision", "revision": "immutable set and criterion revisions", "owner": "WorkCriteriaRepository", "path": "crates/services/src/work/criteria.rs"},
       {"name": "GraphRevision", "identity": "work_id + branch_id + graph_revision", "revision": "immutable graph revision", "owner": "WorkGraphRepository", "path": "crates/services/src/work/graph_repository.rs"},
       {"name": "ItemRevision", "identity": "work_id + branch_id + item_id + item_revision", "revision": "immutable item revision", "owner": "WorkGraphRepository", "path": "crates/services/src/work/graph.rs"},
       {"name": "Edge", "identity": "work_id + branch_id + graph_revision + from_item_id + to_item_id", "revision": "owned by immutable graph revision", "owner": "WorkGraphRepository", "path": "crates/services/src/work/graph.rs"},
-      {"name": "CheckRun", "identity": "check_run_id", "revision": "pinned criterion, item, subject, and graph basis", "owner": "WorkEvidenceRepository", "path": "crates/services/src/work/evidence_repository.rs"},
-      {"name": "AcceptanceDecision", "identity": "acceptance_decision_id", "revision": "pinned goal, criteria, graph, check, and subject basis", "owner": "WorkEvidenceRepository", "path": "crates/services/src/work/acceptance.rs"},
       {"name": "WorkEvent", "identity": "work_id + event_seq", "revision": "monotonic Work-scoped event_seq with source_ref/source_cursor", "owner": "Work event outbox/projector", "path": "crates/services/src/work/events.rs"}
     ]
   },
@@ -285,7 +282,7 @@
       "reusable_invariants": ["explicit Plan Mode approval binding", "dependency validation", "explicit acceptance-check declarations", "resume must validate source state"],
       "offline_archive": "render final plan/history as non-authoritative audit material",
       "drop": "task execution repository, progress_pct completion inference, task-progress resume projection, and execution product API",
-      "replacement": "Work goal/criteria/graph proposals and immutable revisions; retain only a minimal session-scoped Plan Mode draft and trusted approval binding",
+      "replacement": "Work goals and admitted, revision-pinned graph patches; retain only a minimal session-scoped Plan Mode draft and trusted approval binding",
       "sources": ["crates/astra-plan/src/repository.rs", "crates/astra-plan/src/state.rs", "crates/astra-plan/src/resume.rs"]
     },
     {
@@ -296,7 +293,7 @@
       "reusable_invariants": ["machine-executable criterion types", "subject-bound verification", "delivery gaps stay explicit"],
       "offline_archive": "export contract and verification records as audit evidence only",
       "drop": "contract/branch active-state schema and service APIs",
-      "replacement": "immutable Work criterion sets, CheckRun, and AcceptanceDecision",
+      "replacement": "Work goals, immutable graph revisions, and explicit task attempt settlement",
       "sources": ["crates/services/src/work.rs"]
     },
     {
@@ -312,14 +309,14 @@
     },
     {
       "store": "checks",
-      "current_identity": "legacy inline acceptance checks or canonical check_run_id",
-      "current_revision": "legacy checks inherit mutable plan/contract state; Work checks pin immutable basis revisions",
-      "current_mutation_owner": "legacy plan/task services or canonical registered verifier",
+      "current_identity": "legacy inline acceptance checks",
+      "current_revision": "legacy checks inherit mutable plan/contract state",
+      "current_mutation_owner": "legacy plan/task services",
       "reusable_invariants": ["verifier outcome is independent of assistant narration", "evidence is subject- and revision-bound", "fresh evidence is required for hard claims"],
       "offline_archive": "archive legacy verifier inputs/results without treating them as current acceptance",
       "drop": "inline mutable check lists as completion authority",
-      "replacement": "Work CheckRun and explicit AcceptanceDecision",
-      "sources": ["crates/services/src/work/evidence.rs", "crates/services/src/work/acceptance.rs"]
+      "replacement": "User requirements live in the Work goal; execution tools report evidence and Work attempts settle explicitly",
+      "sources": ["crates/services/src/work/repository.rs", "crates/services/src/work/attempt_settlement.rs"]
     }
   ],
   "topologies": [
@@ -537,8 +534,9 @@
     {"id": "client-owned-resume-selection", "status": "present", "disposition": "delete", "owner_milestone": "M2", "replacement": "one Server-produced ResumeBundle consumed by thin clients", "sources": ["crates/astra-cli/src/cli/session/session_restore_client.rs", "crates/astra-cli/src/tui/chat_widget/resume.rs"]},
     {"id": "local-publish-import", "status": "present", "disposition": "delete", "owner_milestone": "M2", "replacement": "explicit embedded runtime and canonical Work branch operations", "sources": ["crates/astra-cli/src/cli/cloud_sync.rs"]},
     {"id": "session-todos-authority", "status": "removed", "disposition": "delete", "owner_milestone": "M2", "replacement": "immutable Work graph revisions with a read-only CLI board projection", "sources": ["crates/astra-cli/src/tui/work_board_projection.rs"], "absence_assertion": "latest schema and runtime contain no session_todos tables, repository, writer, or reader"},
-    {"id": "astra-plan-completion-authority", "status": "present", "disposition": "archive-and-drop", "owner_milestone": "M2", "replacement": "Work proposal, graph, Check, and acceptance revisions; Plan Mode remains a separate explicit approval boundary", "sources": ["crates/astra-plan/src/state.rs", "crates/astra-plan/src/resume.rs"]},
-    {"id": "task-service-and-task-contract-authority", "status": "removed", "disposition": "delete", "owner_milestone": "M2", "replacement": "Work graph for declaration and Run/Check for execution/verification", "sources": ["crates/services/src/work.rs"], "absence_assertion": "services and CLI expose no TaskContract lifecycle, durable bridge, task_contracts table, or verification_results table"},
+    {"id": "astra-plan-completion-authority", "status": "present", "disposition": "archive-and-drop", "owner_milestone": "M2", "replacement": "Work goal and immutable task graph; Plan Mode remains a separate explicit approval boundary", "sources": ["crates/astra-plan/src/state.rs", "crates/astra-plan/src/resume.rs"]},
+    {"id": "work-formal-acceptance-and-plan-queue", "status": "removed", "disposition": "delete", "owner_milestone": "M2", "replacement": "Work goal and explicit Run attempt outcomes; authorized plan patches commit directly to the graph", "sources": ["crates/services/src/work/plan_patch_repository.rs", "crates/services/tests/schema_assertions.rs"], "absence_assertion": "fresh schema excludes criterion, check, waiver, acceptance, and proposal tables"},
+    {"id": "task-service-and-task-contract-authority", "status": "removed", "disposition": "delete", "owner_milestone": "M2", "replacement": "Work graph for declaration and Run/attempt for execution and delivery", "sources": ["crates/services/src/work.rs"], "absence_assertion": "services and CLI expose no TaskContract lifecycle, durable bridge, task_contracts table, or verification_results table"},
     {"id": "chat-session-product-routes", "status": "present", "disposition": "delete", "owner_milestone": "M9", "replacement": "/v1/works resources", "sources": ["crates/runtime/src/server/router_builder/realtime.rs", "web/app/(workspace)/chats/[chatId]/page.tsx"]},
     {"id": "surface-owned-status-inference", "status": "present", "disposition": "delete", "owner_milestone": "M9", "replacement": "bounded Server Work/Attention projections with typed reason and action codes", "sources": ["web/lib/work-surface.ts", "web/components/app/work-surface-panel.tsx", "crates/astra-cli/src/tui/task_board_observer.rs"]},
     {"id": "legacy-sdk-session-plan-surface", "status": "present", "disposition": "delete", "owner_milestone": "M9", "replacement": "Work-only public SDK", "sources": ["packages/sdk/src/index.ts", "packages/sdk/src/client.ts"]},

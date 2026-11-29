@@ -319,9 +319,9 @@ async fn session_plan_context_is_bounded_canonical_and_owner_scoped() {
     sqlx::query(
         "INSERT INTO work_branches
          (owner_id, work_id, branch_id, branch_revision, session_id,
-          origin_branch_id, fork_cursor, goal_revision_ref, criteria_set_revision_ref,
+          origin_branch_id, fork_cursor, goal_revision_ref,
           basis_graph_revision, current_graph_revision)
-         VALUES (?, ?, ?, 1, ?, ?, ?, 1, 1, 2, 2)",
+         VALUES (?, ?, ?, 1, ?, ?, ?, 1, 2, 2)",
     )
     .bind(&owner_id)
     .bind(&work_id)

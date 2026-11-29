@@ -1,7 +1,7 @@
 //! Shared invocation identity for runtime-authored Work proposals and their
 //! durable execution barriers. Argument identity is separate from proposal ID.
 
-use super::{WorkChangeRef, WorkProposalId, WorkProposalKind};
+use super::{WorkChangeRef, WorkProposalId};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy)]
@@ -16,13 +16,10 @@ pub struct WorkProposalInvocationIdentity<'a> {
 }
 
 impl WorkProposalInvocationIdentity<'_> {
-    fn digest(&self, kind: WorkProposalKind) -> Result<String, String> {
-        let domain = match kind {
-            WorkProposalKind::PlanPatch => "work-plan-invocation-v1",
-        };
+    fn digest(&self) -> Result<String, String> {
         let mut hasher = Sha256::new();
         for segment in [
-            domain,
+            "work-plan-invocation-v1",
             self.owner_id,
             self.session_id,
             self.work_id,
@@ -40,24 +37,20 @@ impl WorkProposalInvocationIdentity<'_> {
         Ok(format!("{:x}", hasher.finalize()))
     }
 
-    pub fn proposal_id(&self, kind: WorkProposalKind) -> Result<WorkProposalId, String> {
-        let digest = self.digest(kind)?;
+    pub fn proposal_id(&self) -> Result<WorkProposalId, String> {
+        let digest = self.digest()?;
         WorkProposalId::parse(format!("model-{}", &digest[..48])).map_err(|e| e.to_string())
     }
 
     pub fn derive(
         &self,
-        kind: WorkProposalKind,
         canonical_arguments: &[u8],
     ) -> Result<(WorkProposalId, WorkChangeRef), String> {
-        let invocation_digest = self.digest(kind)?;
+        let invocation_digest = self.digest()?;
         let proposal_id = WorkProposalId::parse(format!("model-{}", &invocation_digest[..48]))
             .map_err(|e| e.to_string())?;
-        let argument_domain: &[u8] = match kind {
-            WorkProposalKind::PlanPatch => b"work-plan-arguments-v1",
-        };
         let mut hasher = Sha256::new();
-        hasher.update(argument_domain);
+        hasher.update(b"work-plan-arguments-v1");
         hasher.update(invocation_digest.as_bytes());
         hasher.update((canonical_arguments.len() as u64).to_be_bytes());
         hasher.update(canonical_arguments);
@@ -82,21 +75,10 @@ mod tests {
             turn_chain_id: "turn",
             tool_call_id: "call",
         };
-        let first = identity
-            .derive(WorkProposalKind::PlanPatch, b"first")
-            .unwrap();
-        let revised = identity
-            .derive(WorkProposalKind::PlanPatch, b"revised")
-            .unwrap();
-        assert_eq!(
-            first.0,
-            identity.proposal_id(WorkProposalKind::PlanPatch).unwrap()
-        );
+        let first = identity.derive(b"first").unwrap();
+        let revised = identity.derive(b"revised").unwrap();
+        assert_eq!(first.0, identity.proposal_id().unwrap());
         assert_eq!(first.0, revised.0);
         assert_ne!(first.1, revised.1);
-        assert_ne!(
-            first.0,
-            identity.proposal_id(WorkProposalKind::CriteriaSet).unwrap()
-        );
     }
 }
