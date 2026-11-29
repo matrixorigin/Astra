@@ -879,6 +879,11 @@ async fn run_edge_connection(
             "Edge connection establishment timed out",
         )
     })??;
+    tracing::info!(
+        stage = "authenticate",
+        via_proxy = proxy.is_some(),
+        "Edge WebSocket connected, authenticating"
+    );
 
     // Send auth
     let hostname = hostname::get().ok().and_then(|h| h.into_string().ok());
