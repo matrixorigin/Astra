@@ -317,22 +317,20 @@ fn attach_provider_request_id(
     status: u16,
     request_id: Option<&str>,
 ) -> astra_core::ClassifiedError {
-    if let Some(request_id) = request_id
-        && !error.message.contains(request_id)
-    {
+    let Some(request_id) = request_id else {
+        return error;
+    };
+    if !error.message.contains(request_id) {
         error.message = append_envelope_cause(error.message, None, Some(request_id));
     }
-    attach_provider_request_details(error, status, request_id)
+    attach_provider_response_details(error, status, Some(request_id))
 }
 
-fn attach_provider_request_details(
+fn attach_provider_response_details(
     error: astra_core::ClassifiedError,
     status: u16,
     request_id: Option<&str>,
 ) -> astra_core::ClassifiedError {
-    let Some(request_id) = request_id else {
-        return error;
-    };
     let mut details = error
         .details_json
         .as_deref()
@@ -340,7 +338,9 @@ fn attach_provider_request_details(
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
     details["http_status"] = Value::from(status);
-    details["request_id"] = Value::String(request_id.to_owned());
+    if let Some(request_id) = request_id {
+        details["request_id"] = Value::String(request_id.to_owned());
+    }
     error.with_details_json(details.to_string())
 }
 
@@ -5950,10 +5950,15 @@ impl LlmAttemptSpan {
         }
     }
 
-    fn received_response(&mut self, response: &reqwest::Response) {
+    fn received_response(&mut self, response: &reqwest::Response) -> Option<String> {
         self.span
             .record("http.response.status_code", response.status().as_u16());
         self.phase = "response_body";
+        let request_id = llm_provider_request_id(response.headers());
+        if let Some(request_id) = request_id.as_deref() {
+            self.span.record("provider.request.id", request_id);
+        }
+        request_id
     }
 
     fn begin_request(&mut self) {
@@ -6466,7 +6471,8 @@ async fn call_prepared_llm_attempts(
             }
         };
 
-        llm_attempt.received_response(&response);
+        let provider_request_id = llm_attempt.received_response(&response);
+        let request_id = provider_request_id.as_deref();
         let status = response.status().as_u16();
         if response.status().is_success() {
             let is_responses = route
@@ -6710,13 +6716,6 @@ async fn call_prepared_llm_attempts(
                     }
                 }
             }
-            // A provider's request header identifies this HTTP request, not
-            // the model response or Astra's own incoming request.
-            let provider_request_id = llm_provider_request_id(response.headers());
-            let request_id = provider_request_id.as_deref();
-            if let Some(request_id) = request_id {
-                llm_attempt.span.record("provider.request.id", request_id);
-            }
             let stream_result = if is_responses {
                 responses::collect(
                     response,
@@ -6779,7 +6778,7 @@ async fn call_prepared_llm_attempts(
                     )
                     .await
                     {
-                        let error = attach_provider_request_details(error, status, request_id);
+                        let error = attach_provider_response_details(error, status, request_id);
                         return Err(attach_llm_result_details(error, &result));
                     }
                     if subscription.is_none() && is_responses {
@@ -6870,7 +6869,7 @@ async fn call_prepared_llm_attempts(
             let error = if error.kind == astra_core::ErrorKind::StreamTransport {
                 attach_stream_diagnostics(error, status, request_id)
             } else {
-                attach_provider_request_details(error, status, request_id)
+                attach_provider_response_details(error, status, request_id)
             };
             let error = attach_llm_result_details(error, &partial);
             let settlement = if rejected {
@@ -6891,7 +6890,7 @@ async fn call_prepared_llm_attempts(
                 .await
             };
             settlement.map_err(|settlement_error| {
-                attach_provider_request_details(settlement_error, status, request_id)
+                attach_provider_response_details(settlement_error, status, request_id)
             })?;
             return Err(error);
         }
@@ -6907,17 +6906,7 @@ async fn call_prepared_llm_attempts(
             .get(astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_HEADER)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let request_id = llm_provider_request_id(headers);
-
         let remaining = total_budget.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            let error = astra_core::ClassifiedError::new(
-                astra_core::ErrorKind::ProviderDeadline,
-                "LLM provider work deadline reached before reading provider error response",
-            );
-            finish_observed_provider_error(attempt_observer, observed_attempt, &error).await?;
-            return Err(error);
-        }
         let is_responses = route
             .inference_protocol
             .unwrap_or_else(|| llm_provider_protocol(provider))
@@ -6926,70 +6915,64 @@ async fn call_prepared_llm_attempts(
             && llm_provider_protocol(provider) == LlmProviderProtocol::OpenAiCompatible
             && !uses_moi_model_gateway_error_contract(header_overrides)
             && model_gateway_error_contract.is_none();
-        let body = read_provider_error_body(
-            response,
-            (is_responses || compatible_bad_request).then_some(1024 * 1024),
-        );
-        tokio::pin!(body);
-        let body_result = tokio::select! {
-            biased;
-            _ = wait_llm_cancel(cancel) => {
-                let error = astra_core::ClassifiedError::new(
+        let body_result = if remaining.is_zero() {
+            Err(astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::ProviderDeadline,
+                "LLM provider work deadline reached before reading provider error response",
+            ))
+        } else {
+            let body = read_provider_error_body(
+                response,
+                (is_responses || compatible_bad_request).then_some(1024 * 1024),
+            );
+            tokio::pin!(body);
+            tokio::select! {
+                biased;
+                _ = wait_llm_cancel(cancel) => Err(astra_core::ClassifiedError::new(
                     astra_core::ErrorKind::Cancelled,
                     "LLM call cancelled while reading provider error response",
-                );
-                finish_observed_provider_error(attempt_observer, observed_attempt, &error).await?;
-                return Err(error);
-            }
-            _ = wait_connection_cancel(lease.as_ref()) => {
-                let error = responses::error(astra_core::ErrorKind::Cancelled, "model_connection_unavailable");
-                finish_observed_provider_error(attempt_observer, observed_attempt, &error).await?;
-                return Err(error);
-            }
-            result = &mut body => result,
-            _ = tokio::time::sleep(remaining) => {
-                let error = astra_core::ClassifiedError::new(
+                )),
+                _ = wait_connection_cancel(lease.as_ref()) => Err(responses::error(
+                    astra_core::ErrorKind::Cancelled, "model_connection_unavailable",
+                )),
+                result = &mut body => result.map_err(|error| match error {
+                    ProviderErrorBody::TooLarge => astra_core::ClassifiedError::new(
+                        astra_core::ErrorKind::ResourceLimit,
+                        "provider error response exceeded its size limit",
+                    ),
+                    ProviderErrorBody::Transport(error) => {
+                        llm_attempt.transport_error(&error);
+                        if started.elapsed() >= total_budget {
+                            return provider_deadline_from_transport(
+                                "reading the provider error response body", &error.to_string(),
+                                started.elapsed(), None,
+                            );
+                        }
+                        let kind = if error.is_timeout() {
+                            astra_core::ErrorKind::StreamIdle
+                        } else {
+                            astra_core::ErrorKind::StreamTransport
+                        };
+                        astra_core::ClassifiedError::new(
+                            kind, format!("LLM error response body could not be read: {error}"),
+                        )
+                    }
+                }),
+                _ = tokio::time::sleep(remaining) => Err(astra_core::ClassifiedError::new(
                     astra_core::ErrorKind::ProviderDeadline,
                     "LLM provider work deadline reached while reading provider error response",
-                );
-                finish_observed_provider_error(attempt_observer, observed_attempt, &error).await?;
-                return Err(error);
+                )),
             }
         };
         let text = match body_result {
             Ok(text) => text,
-            Err(ProviderErrorBody::TooLarge) => {
-                let error = astra_core::ClassifiedError::new(
-                    astra_core::ErrorKind::ResourceLimit,
-                    "provider error response exceeded its size limit",
-                );
-                finish_observed_provider_error(attempt_observer, observed_attempt, &error).await?;
-                return Err(error);
-            }
-            Err(ProviderErrorBody::Transport(error)) => {
-                llm_attempt.transport_error(&error);
-                let kind = if started.elapsed() >= total_budget {
-                    astra_core::ErrorKind::ProviderDeadline
-                } else if error.is_timeout() {
-                    astra_core::ErrorKind::StreamIdle
-                } else {
-                    astra_core::ErrorKind::StreamTransport
-                };
-                let error = if kind == astra_core::ErrorKind::ProviderDeadline {
-                    provider_deadline_from_transport(
-                        "reading the provider error response body",
-                        &error.to_string(),
-                        started.elapsed(),
-                        None,
-                    )
-                } else {
-                    astra_core::ClassifiedError::new(
-                        kind,
-                        format!("LLM error response body could not be read: {error}"),
-                    )
-                };
-                finish_observed_provider_error(attempt_observer, observed_attempt, &error).await?;
-                return Err(error);
+            Err(error) => {
+                let error =
+                    finish_observed_provider_error(attempt_observer, observed_attempt, &error)
+                        .await
+                        .err()
+                        .unwrap_or(error);
+                return Err(attach_provider_response_details(error, status, request_id));
             }
         };
 
@@ -7017,7 +7000,7 @@ async fn call_prepared_llm_attempts(
         let body_facts = structured_body.as_ref();
         let body_request_id = body_facts.and_then(|error| error.request_id());
         let envelope_code = body_facts.and_then(|error| error.code());
-        let response_request_id = body_request_id.as_deref().or(request_id.as_deref());
+        let response_request_id = body_request_id.as_deref().or(request_id);
 
         let direct_access_error = (subscription.is_none() && ordinary_provider)
             .then(|| provider_access_error(status, body_facts))
@@ -7141,7 +7124,7 @@ async fn call_prepared_llm_attempts(
                 &text,
                 header_overrides,
                 model_gateway_error_contract.as_deref(),
-                request_id.as_deref(),
+                request_id,
             )
         };
         if let Some(rejection) = structured_error {
@@ -9056,10 +9039,9 @@ async fn call_llm_nonstream_attempts(
             return Err(error);
         }
     };
-    llm_attempt.received_response(&resp);
+    let request_id = llm_attempt.received_response(&resp);
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
-        let request_id = llm_provider_request_id(resp.headers());
         let html_response = provider_error_response_is_html(resp.headers());
         let response_contract_version = resp
             .headers()
@@ -9090,8 +9072,16 @@ async fn call_llm_nonstream_attempts(
                         format!("LLM non-stream error response body failed: {body_error}"),
                     )
                 };
-                finish_observed_provider_error(attempt_observer, observed_attempt, &error).await?;
-                return Err(error);
+                let error =
+                    finish_observed_provider_error(attempt_observer, observed_attempt, &error)
+                        .await
+                        .err()
+                        .unwrap_or(error);
+                return Err(attach_provider_response_details(
+                    error,
+                    status,
+                    request_id.as_deref(),
+                ));
             }
         };
         log_provider_http_error(
@@ -11519,6 +11509,78 @@ mod tests {
         let error = result.expect_err("cancellation must stop the error-body read");
         assert_eq!(error.kind, astra_core::ErrorKind::Cancelled);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn interrupted_provider_error_body_retains_http_evidence() {
+        use tracing::instrument::WithSubscriber;
+
+        const REQUEST_ID: &str = "req_0123456789abcdef";
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|| async {
+                let body = async_stream::stream! {
+                    yield Ok::<_, std::convert::Infallible>(
+                        axum::body::Bytes::from_static(b"{\"error\":"),
+                    );
+                    std::future::pending::<()>().await;
+                };
+                Response::builder()
+                    .status(429)
+                    .header("x-request-id", REQUEST_ID)
+                    .header("content-type", "application/json")
+                    .body(Body::from_stream(body))
+                    .unwrap()
+            }),
+        );
+        let base = spawn_local_http_server(app).await;
+        let messages = [json!({"role":"user","content":"x"})];
+        let settlement_failed = FailingFinishAttemptObserver(astra_core::ErrorKind::DatabaseError);
+        for (streaming, observer, expected_kind) in [
+            (true, None, astra_core::ErrorKind::ProviderDeadline),
+            (
+                true,
+                Some(&settlement_failed as &dyn ProviderAttemptObserver),
+                astra_core::ErrorKind::DatabaseError,
+            ),
+            (false, None, astra_core::ErrorKind::ProviderDeadline),
+        ] {
+            let capture = LlmTraceCapture::default();
+            let subscriber = tracing_subscriber::registry().with(capture.clone());
+            let carrier = astra_logging::trace_context::Carrier::default();
+            let outcome = astra_logging::trace_context::bind_run(&carrier, async {
+                let budget = Duration::from_millis(300);
+                let mut call = trace_fixture_call(&messages, &base, "openai");
+                call.purpose = astra_turn_types::InferencePurpose::SubAgent;
+                if streaming {
+                    call_llm_and_collect_with_total_budget(
+                        call,
+                        LlmCancel::None,
+                        None,
+                        observer,
+                        RuntimeToolChoice::Auto,
+                        budget,
+                    )
+                    .await
+                } else {
+                    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+                    call_llm_nonstream_with_attempt_observer(&client, call, budget, observer).await
+                }
+            })
+            .with_subscriber(subscriber)
+            .await;
+            let error = outcome.expect_err("the error body is intentionally incomplete");
+            assert_eq!(error.kind, expected_kind);
+            let details: Value =
+                serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+            assert_eq!(details["http_status"], 429);
+            assert_eq!(details["request_id"], REQUEST_ID);
+            let spans = capture.0.lock().unwrap();
+            assert_eq!(spans.len(), 1);
+            let fields = spans.values().next().unwrap();
+            assert_eq!(fields["provider.request.id"], REQUEST_ID);
+            assert_eq!(fields["http.response.status_code"], "429");
+        }
     }
 
     #[tokio::test]
