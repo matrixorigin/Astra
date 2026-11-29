@@ -4309,7 +4309,7 @@ mod tests {
             started.elapsed() >= EDGE_DISPATCH_WAKE_RECOVERY_INTERVAL,
             "the fixture must exercise the slow-cycle path, not an immediate error"
         );
-        let mut late_wake = hub.subscribe("late-user", "late-edge").await;
+        let mut late_wake = hub.subscribe("late-user", "late-edge", None).await;
         tokio::time::timeout(Duration::from_secs(3), late_wake.changed())
             .await
             .expect("a connection joining a stalled cycle must also receive recovery")
