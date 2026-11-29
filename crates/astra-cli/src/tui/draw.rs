@@ -1534,7 +1534,6 @@ mod task_board_draw_tests {
             ("declaration_state".into(), serde_json::json!("active")),
             ("execution_status".into(), serde_json::json!(execution)),
             ("delivery_status".into(), serde_json::json!("unreported")),
-            ("verification_status".into(), serde_json::json!("unknown")),
         ]));
         task
     }

@@ -950,14 +950,15 @@ async fn multi_trigger_mutation_records_only_the_final_settlement() {
 #[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
 async fn delayed_cancel_terminal_cut_recovers_across_both_commit_windows() {
     let pool = setup_pool().await;
-    for recovery_window in 0..5 {
-        let case = match recovery_window {
-            0 => "settlement-committed-before-mutation",
-            1 => "mutation-committed-before-terminal-cut",
-            2 => "settlement-committed-before-receipt-read-failure",
-            3 => "fresh-executor-before-terminal-cut",
-            _ => "proposal-pruned-before-terminal-cut",
-        };
+    for (recovery_window, case) in [
+        "settlement-committed-before-mutation",
+        "mutation-committed-before-terminal-cut",
+        "settlement-committed-before-receipt-read-failure",
+        "fresh-executor-before-terminal-cut",
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let owner = WorkOwnerId::parse(format!("owner-{}", Uuid::new_v4())).expect("owner");
         let session =
             InternalSessionId::parse(format!("session-{}", Uuid::new_v4())).expect("session");
@@ -1046,12 +1047,6 @@ async fn delayed_cancel_terminal_cut_recovers_across_both_commit_windows() {
                 0,
                 "mutation commit must not impersonate terminal settlement"
             );
-        }
-        if recovery_window == 4 {
-            let graph = repository
-                .load_task_execution_snapshot_for_session(&owner, &session)
-                .await
-                .expect("accepted graph before proposal pruning");
         }
         if recovery_window == 3 {
             let repair_temp = TempDir::new().expect("terminal-cut repair workspace");

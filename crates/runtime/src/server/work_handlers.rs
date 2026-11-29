@@ -6878,7 +6878,7 @@ mod tests {
         );
         assert_eq!(
             first.original_intent_ref.as_str(),
-            "work-create-19444fb277185e01c0df571dfd32a37d04fe0dc3bcd66fe4978234fd2d008030"
+            "work-create-cc687610e61b9bcb6d09c1855c17d6d0cb8d246a5a320c933f19493a8f9b0906"
         );
 
         let changed = creation("owner-1", "request-1", "Ship a different result.");

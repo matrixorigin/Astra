@@ -18490,7 +18490,6 @@ mod tests {
             "kind": "snapshot",
             "goal": "Fetch two sources",
             "graph_revision": 1,
-            "criteria_member_count": 0,
             "tasks": [{
                 "item_id": "source-a",
                 "item_revision": 1,
@@ -18754,7 +18753,6 @@ mod tests {
                 "kind": "snapshot",
                 "goal": "Ship a reliable migration",
                 "graph_revision": 7,
-                "criteria_member_count": 0,
                 "tasks": [{
                     "item_id": "apply",
                     "item_revision": 1,

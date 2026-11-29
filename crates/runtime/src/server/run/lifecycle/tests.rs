@@ -25452,7 +25452,6 @@ fn work_task_board_update_is_a_durable_live_lifecycle_edge() {
             "kind": "snapshot",
             "goal": "Deliver two independently verifiable results",
             "graph_revision": 1,
-            "criteria_member_count": 0,
             "tasks": [{
                 "item_id": "task-1",
                 "item_revision": 1,

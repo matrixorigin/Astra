@@ -623,10 +623,6 @@ fn project_live_task(
         "delivery_status".into(),
         Value::String(delivery_status.into()),
     );
-    metadata.insert(
-        "verification_status".into(),
-        Value::String("unknown".into()),
-    );
     if let Some(summary) = task.delivery_summary {
         metadata.insert("delivery_summary".into(), Value::String(summary));
     }
@@ -1581,9 +1577,9 @@ mod tests {
             projected.tasks[0]
                 .metadata
                 .as_ref()
-                .and_then(|metadata| metadata.get("verification_status")),
-            Some(&json!("unknown")),
-            "verification remains an independent fact"
+                .and_then(|metadata| metadata.get("delivery_status")),
+            Some(&json!("unreported")),
+            "a pending task has no reported delivery"
         );
         assert!(
             projected.tasks[0].blocked_by.is_empty(),

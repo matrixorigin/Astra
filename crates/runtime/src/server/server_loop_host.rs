@@ -33829,7 +33829,7 @@ mod tests {
             .collect();
         assert_eq!(
             after_names,
-            before_names[..5],
+            before_names[..before_names.len() - 1],
             "removing a coordinator-exclusive transition must preserve the complete root prefix"
         );
     }

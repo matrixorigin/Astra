@@ -1879,19 +1879,23 @@ mod tests {
     #[test]
     fn work_planning_classification_matches_deterministic_runtime_contract() {
         let registry = registry();
-        for name in ["inspect_work_plan"] {
-            assert_eq!(registry.category(name), ToolCategory::ReadOnly);
-            assert_eq!(registry.idempotency(name), ToolIdempotency::PureRead);
-        }
-        for name in ["propose_work_plan"] {
-            assert_eq!(registry.category(name), ToolCategory::Mutating);
-            assert_eq!(registry.idempotency(name), ToolIdempotency::IdempotentWrite);
-            assert!(registry.flags(name).contains(ToolFlags::TASK_MGMT));
-            assert!(
-                !registry.flags(name).contains(ToolFlags::APPROVAL_REQUIRED),
-                "non-authoritative Work proposals are internal orchestration, not external side effects"
-            );
-        }
+        let inspect = "inspect_work_plan";
+        assert_eq!(registry.category(inspect), ToolCategory::ReadOnly);
+        assert_eq!(registry.idempotency(inspect), ToolIdempotency::PureRead);
+
+        let propose = "propose_work_plan";
+        assert_eq!(registry.category(propose), ToolCategory::Mutating);
+        assert_eq!(
+            registry.idempotency(propose),
+            ToolIdempotency::IdempotentWrite
+        );
+        assert!(registry.flags(propose).contains(ToolFlags::TASK_MGMT));
+        assert!(
+            !registry
+                .flags(propose)
+                .contains(ToolFlags::APPROVAL_REQUIRED),
+            "Work planning uses the typed plan admission path"
+        );
     }
 
     #[test]

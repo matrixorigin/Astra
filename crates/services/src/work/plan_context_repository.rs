@@ -239,6 +239,7 @@ async fn load_basis_and_graph(
          FROM work_branches b
          JOIN works w
            ON w.owner_id = b.owner_id AND w.work_id = b.work_id
+         LEFT JOIN work_graph_revisions gr
            ON gr.owner_id = b.owner_id AND gr.work_id = b.work_id
           AND gr.revision = b.current_graph_revision
          WHERE b.owner_id = ",
