@@ -256,6 +256,35 @@ impl SyncNoticeChannel {
         });
     }
 
+    fn observe_delivery_status(&self, observed: &SyncNoticeSnapshot, status: &SyncOutboxStatus) {
+        if status.pending != 0 || status.in_flight != 0 {
+            return;
+        }
+        self.0.send_if_modified(|current| {
+            let Some(current) = current.as_mut().filter(|current| {
+                current.owner == observed.owner && current.generation == observed.generation
+            }) else {
+                return false;
+            };
+            let state = &mut current.state;
+            let before = state.clone();
+            let observed = &observed.state;
+            if observed.login_projected && state.active_login == observed.active_login {
+                state.active_login = None;
+            }
+            if observed.retrying && state.retry_notices == observed.retry_notices {
+                state.retrying = false;
+            }
+            if observed.blocker == Some(SyncOutboxDrainBlocker::LocalSettlementWrite)
+                && state.blocker == observed.blocker
+                && state.blocker_notices == observed.blocker_notices
+            {
+                state.blocker = None;
+            }
+            before != *state
+        });
+    }
+
     fn subscribe(&self) -> SyncOutboxNotices {
         let mut receiver = self.0.subscribe();
         self.0.send_if_modified(|current| {
@@ -1522,30 +1551,22 @@ async fn try_drain_sync_outbox_for_snapshot(
     report
 }
 
-/// Bind an empty status observation to the login that had already projected
-/// its journal at the start of this read. A drain may have started earlier
-/// and still be the one that delivers the newly projected records.
+/// A disk read can race another drainer, a new incident, or a login change.
 async fn delivery_status_for_snapshot(
     store: SyncOutboxStore,
     snapshot: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
 ) -> std::io::Result<SyncOutboxStatus> {
-    let login = SYNC_OUTBOX_NOTICES
+    let observed = SYNC_OUTBOX_NOTICES
         .0
         .borrow()
         .as_ref()
-        .filter(|s| s.owner == snapshot.owner_scope && s.state.login_projected)
-        .and_then(|s| s.state.active_login);
+        .filter(|s| s.owner == snapshot.owner_scope)
+        .cloned();
     let status = run_sync_outbox_io(store, |store| store.status()).await?;
-    if let Some(login) = login
-        && status.pending == 0
-        && status.in_flight == 0
+    if let Some(observed) = observed
         && snapshot.is_current()
     {
-        SYNC_OUTBOX_NOTICES.update(&snapshot.owner_scope, |state| {
-            if state.active_login == Some(login) {
-                state.active_login = None;
-            }
-        });
+        SYNC_OUTBOX_NOTICES.observe_delivery_status(&observed, &status);
     }
     Ok(status)
 }
@@ -5228,6 +5249,46 @@ mod notice_tests {
             [SyncOutboxNotice::Blocked(blocker)]
         );
         assert!(queued.message_in(&channel).is_none());
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn scheduling_read_expires_only_the_incident_observed_before_io() {
+        let owner = astra_services::local_owner_scope();
+        let channel = SyncNoticeChannel::new();
+        let mut early = channel.subscribe();
+        let mut late = channel.subscribe();
+        let blocker = SyncOutboxDrainBlocker::LocalSettlementWrite;
+        channel.update(&owner, |s| s.blocked(blocker));
+        let notice = early.recv().await.unwrap().1[0];
+        let queued = early.queued_warning(notice).unwrap();
+        let before = channel.0.borrow().clone().unwrap();
+        channel.observe_delivery_status(
+            &before,
+            &SyncOutboxStatus {
+                in_flight: 1,
+                ..Default::default()
+            },
+        );
+        assert!(queued.message_in(&channel).is_some());
+
+        // A second process ACKs between the drain and its final scheduling read.
+        let empty = SyncOutboxStatus::default();
+        channel.observe_delivery_status(&before, &empty);
+        assert_eq!(next_sync_outbox_drain_delay(&empty), None);
+        assert!(queued.message_in(&channel).is_none());
+        channel.update(&owner, |s| s.terminal += 1);
+        assert_eq!(
+            late.recv().await.unwrap().1,
+            [SyncOutboxNotice::NewlyTerminal(1)]
+        );
+
+        channel.update(&owner, |s| s.blocked(blocker));
+        channel.observe_delivery_status(&before, &empty);
+        assert_eq!(
+            late.recv().await.unwrap().1,
+            [SyncOutboxNotice::Blocked(blocker)]
+        );
     }
 
     #[serial_test::serial]

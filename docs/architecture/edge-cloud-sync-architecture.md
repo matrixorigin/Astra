@@ -139,6 +139,8 @@ and local I/O warnings are shown only if the same incident is still active
 when displayed. A confirmed recovery re-arms the next incident. If another process
 settles the last outstanding record, the next successful outbox status read
 retires the stale settlement warning, including one already queued for display.
+This includes the scheduling read that decides no further drain is due. Its
+result can clear only an incident already present when that read began.
 A new observer starts at the current count. Subsequent startup checks and
 drains leave those historical records in `astra doctor`. Retryable delivery
 failures warn once while pending, including after login. A successful delivery
