@@ -751,12 +751,17 @@ mod tests {
             assert!(uncertain.is_error);
             assert_eq!(metadata["error_kind"], "network");
             assert_eq!(metadata["execution_fact"], "unknown");
-            assert_ne!(metadata["disposition"], "rejected");
+            assert_ne!(
+                metadata.get("disposition").and_then(Value::as_str),
+                Some("rejected")
+            );
             assert_eq!(metadata["retryable"], false);
             assert_eq!(metadata["recovery_evidence"]["retryable"], false);
             assert_eq!(metadata["recovery_evidence"]["cause"], "outcome_unknown");
             assert_eq!(
-                metadata["pre_state_snapshot_id"].is_string(),
+                metadata
+                    .get("pre_state_snapshot_id")
+                    .is_some_and(Value::is_string),
                 needs_snapshot
             );
             let log = std::fs::read_to_string(fixture.path().join("sql.log")).unwrap();
