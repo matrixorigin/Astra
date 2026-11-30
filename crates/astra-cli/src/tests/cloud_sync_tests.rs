@@ -725,6 +725,79 @@ async fn post_login_retry_warning_rearms_only_after_confirmed_delivery() {
 
 #[serial_test::serial]
 #[tokio::test]
+async fn access_rejection_retires_queued_retry_until_a_new_failure_after_login() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = ProcessJournalDirGuard::new(temp.path());
+    let server = MockServer::start().await;
+    let _api = EnvVarGuard::set("ASTRA_API_URL", &server.uri());
+    let _auth = install_test_cloud_auth(Some("token"));
+    cloud_sync::clear_sync_cloud_access();
+    let mut warnings = crate::tui::SyncWarningProbe::subscribe();
+    let status = Arc::new(AtomicU16::new(503));
+    let response = status.clone();
+    Mock::given(method("POST"))
+        .and(path("/sync/outbox/events"))
+        .respond_with(move |_: &wiremock::Request| {
+            ResponseTemplate::new(response.load(Ordering::SeqCst)).insert_header("retry-after", "1")
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sync/outbox/events/reconcile"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1"))
+        .mount(&server)
+        .await;
+    SyncOutboxStore::local()
+        .enqueue_journal_event(session_journal::JournalEvent::config_change(
+            Some("retry-access"),
+            "model",
+            "first",
+        ))
+        .unwrap();
+    let drain_when_ready = || async {
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                let report = cloud_sync::try_drain_sync_outbox(10).await;
+                if report.attempted > 0 {
+                    return report;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(drain_when_ready().await.failed, 1);
+    let queued_retry = tokio::time::timeout(std::time::Duration::from_secs(3), warnings.queued())
+        .await
+        .unwrap()
+        .unwrap();
+    status.store(403, Ordering::SeqCst);
+    let rejected = drain_when_ready().await;
+    assert_eq!(
+        rejected.blocker,
+        Some(cloud_sync::SyncOutboxDrainBlocker::CloudAccessRequired)
+    );
+    assert_eq!(rejected.remaining_unconfirmed, 1);
+    assert!(queued_retry().is_none());
+    assert!(next_warning(&mut warnings).await.contains("rejected"));
+    assert_quiet(&mut warnings).await;
+    cloud_sync::clear_sync_cloud_access();
+    status.store(503, Ordering::SeqCst);
+    assert_eq!(drain_when_ready().await.failed, 1);
+    assert!(
+        next_warning(&mut warnings)
+            .await
+            .contains("background retry")
+    );
+}
+
+#[serial_test::serial]
+#[tokio::test]
 async fn rate_limit_pauses_newly_queued_sessions_until_the_server_deadline() {
     let temp = tempfile::tempdir().unwrap();
     let _guard = ProcessJournalDirGuard::new(temp.path());

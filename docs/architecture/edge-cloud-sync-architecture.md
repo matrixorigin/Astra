@@ -182,7 +182,10 @@ Delivery uses the same envelope and packs multiple records within the encoded
 batch limit.
 HTTP 401/403 pause background delivery for the current login;
 the TUI reports the access problem, and records remain pending and immediately
-claimable after a new login. This pause is process-local: restart probes once
+claimable after a new login. A delayed token lookup cannot undo a confirmed
+access rejection for the same login. Pausing delivery also retires any queued
+automatic-retry warning. A new retryable failure after sign-in can warn again.
+This pause is process-local: restart probes once
 again, while changes made by another process or silent permission changes do
 not wake an already-running client. A token rotation within the same login also
 needs an explicit sign-in to resume a blocked sync. Payment, request-timeout, locking, and

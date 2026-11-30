@@ -74,6 +74,10 @@ pub(crate) struct CloudAccessIncident {
 pub(crate) type CloudAccessBlock = Arc<CloudAccessIncident>;
 
 impl CloudAccessIncident {
+    fn pauses(&self, snapshot: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot) -> bool {
+        &self.snapshot == snapshot && self.reason == SyncOutboxDrainBlocker::CloudAccessRequired
+    }
+
     fn is_current(&self) -> bool {
         self.snapshot.is_current()
             && self.snapshot.legacy_binding.as_ref().is_none_or(|binding| {
@@ -158,11 +162,17 @@ impl SyncNoticeState {
 
     #[cfg(test)]
     fn settled(&mut self, report: &SyncOutboxDrainReport) {
-        self.apply_delivery(report, Some(&self.clone()));
+        self.apply_delivery(report, Some(&self.clone()), true);
     }
 
-    fn apply_delivery(&mut self, report: &SyncOutboxDrainReport, observed: Option<&Self>) {
-        if report.failed > 0
+    fn apply_delivery(
+        &mut self,
+        report: &SyncOutboxDrainReport,
+        observed: Option<&Self>,
+        can_retry: bool,
+    ) {
+        if can_retry
+            && report.failed > 0
             && !matches!(
                 report.blocker,
                 Some(
@@ -341,16 +351,20 @@ impl SyncNoticeChannel {
 
     fn publish_delivery(
         &self,
-        owner: &astra_services::OwnerScope,
+        auth: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
         observed: Option<&SyncNoticeSnapshot>,
         report: &SyncOutboxDrainReport,
-        current_login: bool,
     ) {
+        let owner = &auth.owner_scope;
+        // Lock access before notices, as in set_sync_cloud_access_blocker. A late
+        // failure may not re-arm a retry notice after another drain pauses delivery.
+        let access = SYNC_OUTBOX_CLOUD_ACCESS.borrow();
+        let can_retry = !access.as_ref().is_some_and(|block| block.pauses(auth));
         self.update_observed(owner, |state, generation| {
             state.terminal = state.terminal.saturating_add(u64::from(report.terminal));
-            if current_login {
+            if auth.is_current() {
                 let observed = observed.filter(|s| s.generation == generation && &s.owner == owner);
-                state.apply_delivery(report, observed.map(|s| &s.state));
+                state.apply_delivery(report, observed.map(|s| &s.state), can_retry);
             }
         });
     }
@@ -467,22 +481,20 @@ pub(crate) fn subscribe_sync_cloud_access() -> watch::Receiver<Option<CloudAcces
 pub(crate) fn sync_cloud_access_is_blocked(
     snapshot: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
 ) -> bool {
-    let blocked = SYNC_OUTBOX_CLOUD_ACCESS
-        .borrow()
-        .as_ref()
-        .filter(|block| &block.snapshot == snapshot)
-        .map(|block| block.reason);
-    if blocked.is_none() {
-        SYNC_OUTBOX_CLOUD_ACCESS.send_if_modified(|current| {
-            if current.as_ref().is_some_and(|block| !block.is_current()) {
-                *current = None;
-                true
-            } else {
-                false
-            }
-        });
+    if let Some(block) = SYNC_OUTBOX_CLOUD_ACCESS.borrow().as_ref()
+        && &block.snapshot == snapshot
+    {
+        return block.pauses(snapshot);
     }
-    blocked == Some(SyncOutboxDrainBlocker::CloudAccessRequired)
+    SYNC_OUTBOX_CLOUD_ACCESS.send_if_modified(|current| {
+        if current.as_ref().is_some_and(|block| !block.is_current()) {
+            *current = None;
+            true
+        } else {
+            false
+        }
+    });
+    false
 }
 
 pub(crate) fn block_sync_cloud_access(
@@ -501,11 +513,17 @@ fn set_sync_cloud_access_blocker(
     };
     SYNC_OUTBOX_CLOUD_ACCESS.send_if_modified(|blocked| {
         if !incident.is_current()
-            || blocked
-                .as_ref()
-                .is_some_and(|block| &block.snapshot == snapshot && block.reason == reason)
+            || blocked.as_ref().is_some_and(|block| {
+                &block.snapshot == snapshot
+                    && (block.reason == reason
+                        || block.reason == SyncOutboxDrainBlocker::CloudAccessRequired)
+            })
         {
             return false;
+        }
+        if reason == SyncOutboxDrainBlocker::CloudAccessRequired {
+            // Retiring the episode also invalidates notices already queued in the TUI.
+            SYNC_OUTBOX_NOTICES.update(&snapshot.owner_scope, |state| state.retrying = false);
         }
         *blocked = Some(Arc::new(incident));
         true
@@ -1461,10 +1479,9 @@ fn schedule_sync_outbox_drain_after(delay: Duration) {
                             let mut report = SyncOutboxDrainReport::default();
                             report.observe_status(&status);
                             SYNC_OUTBOX_NOTICES.publish_delivery(
-                                owner,
+                                &auth_snapshot,
                                 observed.as_ref(),
                                 &report,
-                                true,
                             );
                         }
                         next_sync_outbox_drain_delay(&status)
@@ -1711,12 +1728,11 @@ async fn try_drain_sync_outbox_for_snapshot(
     let owner = &auth_snapshot.owner_scope;
     let mut observed = SYNC_OUTBOX_NOTICES.observed(owner);
     let report = drain_sync_outbox_for_snapshot(limit, auth_snapshot, &mut observed).await;
-    let current_login = report.cloud_configured && auth_snapshot.is_current();
     if report.blocker == Some(SyncOutboxDrainBlocker::MissingAccessToken) {
         set_sync_cloud_access_blocker(auth_snapshot, SyncOutboxDrainBlocker::MissingAccessToken);
     }
-    if current_login || report.terminal > 0 {
-        SYNC_OUTBOX_NOTICES.publish_delivery(owner, observed.as_ref(), &report, current_login);
+    if report.cloud_configured || report.terminal > 0 {
+        SYNC_OUTBOX_NOTICES.publish_delivery(auth_snapshot, observed.as_ref(), &report);
     }
     report
 }
@@ -4970,6 +4986,29 @@ mod tests {
                 tokio::task::yield_now().await;
                 let snapshot = cli_owner_auth_snapshot();
                 super::block_sync_cloud_access(&snapshot);
+                let rejected = super::SYNC_OUTBOX_CLOUD_ACCESS.borrow().clone().unwrap();
+                super::set_sync_cloud_access_blocker(
+                    &snapshot,
+                    super::SyncOutboxDrainBlocker::MissingAccessToken,
+                );
+                assert!(rejected.current_message().is_some());
+                assert!(super::sync_cloud_access_is_blocked(&snapshot));
+                // An overlapping drain that already reached delivery may report a late 503.
+                super::SYNC_OUTBOX_NOTICES.publish_delivery(
+                    &snapshot,
+                    None,
+                    &SyncOutboxDrainReport {
+                        failed: 1,
+                        ..Default::default()
+                    },
+                );
+                assert!(
+                    !super::SYNC_OUTBOX_NOTICES
+                        .observed(&snapshot.owner_scope)
+                        .unwrap()
+                        .state
+                        .retrying
+                );
 
                 super::schedule_sync_outbox_drain();
                 drop(
@@ -4984,6 +5023,8 @@ mod tests {
                         .expect("old wake must not schedule a drain"),
                 );
                 super::clear_sync_cloud_access();
+                assert!(!super::sync_cloud_access_is_blocked(&snapshot));
+                assert!(rejected.current_message().is_none());
             });
         });
     }
@@ -5543,7 +5584,8 @@ mod notice_tests {
     #[serial_test::serial]
     #[tokio::test]
     async fn final_empty_status_recovers_own_failed_write_without_erasing_a_newer_incident() {
-        let owner = astra_services::local_owner_scope();
+        let auth = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+        let owner = auth.owner_scope.clone();
         let channel = SyncNoticeChannel::new();
         let mut notices = channel.subscribe();
         let blocker = SyncOutboxDrainBlocker::LocalSettlementWrite;
@@ -5559,12 +5601,12 @@ mod notice_tests {
         report.observe_status(&SyncOutboxStatus::default());
         assert!(!report.is_incomplete());
         assert_eq!(report.blocker, None);
-        channel.publish_delivery(&owner, observed.as_ref(), &report, true);
+        channel.publish_delivery(&auth, observed.as_ref(), &report);
         assert_eq!(channel.observed(&owner).unwrap().state.blocker, None);
 
         // The same older read finishes after a newer drainer reports a failure.
         channel.update(&owner, |s| s.blocked(blocker));
-        channel.publish_delivery(&owner, observed.as_ref(), &report, true);
+        channel.publish_delivery(&auth, observed.as_ref(), &report);
         assert_eq!(
             notices.recv().await.unwrap().1,
             [SyncOutboxNotice::Blocked(blocker)]
@@ -5574,7 +5616,8 @@ mod notice_tests {
     #[serial_test::serial]
     #[tokio::test]
     async fn scheduling_read_expires_only_the_incident_observed_before_io() {
-        let owner = astra_services::local_owner_scope();
+        let auth = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+        let owner = auth.owner_scope.clone();
         let channel = SyncNoticeChannel::new();
         let mut early = channel.subscribe();
         let mut late = channel.subscribe();
@@ -5586,7 +5629,7 @@ mod notice_tests {
         let publish = |status: &SyncOutboxStatus| {
             let mut report = SyncOutboxDrainReport::default();
             report.observe_status(status);
-            channel.publish_delivery(&owner, Some(&before), &report, true);
+            channel.publish_delivery(&auth, Some(&before), &report);
         };
         publish(&SyncOutboxStatus {
             in_flight: 1,
