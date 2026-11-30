@@ -568,26 +568,6 @@ pub static TOOL_CATALOG: &[ToolMeta] = &[
         schema_tokens: 260,
     },
     ToolMeta {
-        name: "inspect_work_criteria",
-        description: "Inspect accepted Done-when criteria for the canonical Work branch",
-        triggers: &[],
-        intents: &[IntentType::CodeRead, IntentType::Introspect],
-        scope: Scope::CrossSession,
-        requires: &[Capability::WorkPlanning],
-        binding_validation: RuntimeBindingValidation::None,
-        schema_tokens: 90,
-    },
-    ToolMeta {
-        name: "propose_work_criteria",
-        description: "Submit a typed provisional Done-when set against an exact Work context",
-        triggers: &[],
-        intents: &[IntentType::CodeEdit, IntentType::Introspect],
-        scope: Scope::CrossSession,
-        requires: &[Capability::WorkPlanning],
-        binding_validation: RuntimeBindingValidation::None,
-        schema_tokens: 360,
-    },
-    ToolMeta {
         name: "mo_query",
         description: "Run MatrixOne SQL with pre-state rollback snapshot support",
         triggers: &[
@@ -945,12 +925,7 @@ mod tests {
             assert_eq!(tool.requires, &[Capability::WorkLifecycle]);
         }
 
-        for name in [
-            "inspect_work_plan",
-            "propose_work_plan",
-            "inspect_work_criteria",
-            "propose_work_criteria",
-        ] {
+        for name in ["inspect_work_plan", "propose_work_plan"] {
             let tool = TOOL_CATALOG
                 .iter()
                 .find(|tool| tool.name == name)

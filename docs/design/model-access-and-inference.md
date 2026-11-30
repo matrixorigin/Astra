@@ -428,9 +428,12 @@ the socket owner checks the original UC session and MOI source policy again.
 It then rechecks the reservation, Run and binding under lock and issues a start
 window of at most 15 seconds, capped by the overall deadline. Replaying an
 issued grant cannot extend that window.
-Same-pod work wakes the owning socket immediately. Each Server scans its
-negotiated socket owners in batches of 256 and drains the batches without
-a timer between them. Full Runners and busy Sessions
+Same-pod work wakes the owning socket immediately. During hello the Server records its own socket-pool
+identifier on the current registry entry. Each Server with enrolled sockets
+checks for outstanding work on its pool every two seconds. Idle sockets consume
+no page slots: one discovery query covers an idle fleet of any size. Pending
+owners are read in pages of 256 without sleeping between pages. A new socket
+enrollment transfers recovery to its current Server. Full Runners and busy Sessions
 remain eligible for cancellation and reconciliation. Fresh requests wait for
 capacity before entering the claim transaction.
 
@@ -489,7 +492,7 @@ native binding records can be retired locally. Operations and their replay IDs
 are persisted before transmission, and the corresponding ACK state must fit
 within the same journal size limit.
 
-This adds fresh-schema contract `2026-11-27-v131`. An older deployment database
+This adds fresh-schema contract `2026-11-30-v135`. An older deployment database
 cannot be upgraded by replacing only its image. Deployment/schema migration
 and real-account QA verification require separate preparation; this feature
 change performs neither automatically.
@@ -1235,7 +1238,8 @@ The usage tree exposes the actual route and cost of background and delegated inf
 
 ## Resolved route
 
-For each inference, Server persists an immutable route before provider execution:
+Before provider execution, Server stores the immutable admitted route on the invocation row.
+The diagnostic route ID is derived from the invocation ID.
 
 ```rust
 struct ResolvedInferenceRoute {
@@ -2144,7 +2148,7 @@ Each inference boundary performs:
 3. Revalidate principal binding, definition/access revisions, policy, purpose, capabilities, data boundary, and reachability.
 4. Resolve the exact connection, credential owner, billing owner, and execution placement.
 5. Reserve budget and concurrency capacity.
-6. Persist the route, admitted invocation, and provider-attempt identity.
+6. Persist the invocation with its admitted route and the provider-attempt identity.
 7. Materialize short-lived credential data inside the selected executor.
 8. Execute and stream typed events with bounded backpressure.
 9. Persist provider request identity, usage, cost, and terminal state.

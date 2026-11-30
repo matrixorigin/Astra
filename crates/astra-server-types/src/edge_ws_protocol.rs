@@ -183,6 +183,9 @@ pub const EDGE_AUTH_TIMEOUT_SECS: u64 = 30;
 /// Heartbeat interval for edge keep-alive.
 pub const EDGE_HEARTBEAT_INTERVAL_SECS: u64 = 30;
 
+/// Stop trusting a socket after three keep-alive intervals without peer bytes.
+pub const EDGE_RECEIVE_IDLE_SECS: u64 = EDGE_HEARTBEAT_INTERVAL_SECS * 3;
+
 /// Messages sent from edge agent to server.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "type", deny_unknown_fields)]

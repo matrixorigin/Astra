@@ -103,6 +103,15 @@ usable. Duplicate admission requests reuse an idempotency identity; unresolved
 external effects are reconciled through the invocation ledger before any retry
 that could repeat them.
 
+Web uses the observed branch revision and control basis from the current
+attachment's control receipt on the next explicit attempt. A receipt for an
+expired attachment can settle its original request. Continuing a turn or
+switching devices requires control of the replacement attachment. Observing or
+refreshing the Work stays read-only. If the Server rejects a new turn before
+admission because its attachment expired, Web restores the draft for the user
+to resend after reconnecting. An unconfirmed turn retains its original request
+for recovery.
+
 On TUI, `/work` first opens the owner-scoped catalog and then presents two
 explicit actions for the selected item: **Observe Work** keeps the current
 Session read-only, while **Continue this Work** prepares an editable
@@ -187,7 +196,7 @@ The user-visible states are:
 
 | Object | Stable identity | Authority |
 | --- | --- | --- |
-| Work | `work_id` | Server owns goal, criteria, branches, task graph, and Work events |
+| Work | `work_id` | Server owns the goal, branches, task graph, and Work events |
 | Branch | `work_id + branch_id` | Server owns branch revisions and delivery selection |
 | Session | opaque `session_id` | Server lifecycle owns transcript/context continuity; CLI may retain a local journal/cache |
 | Run | `run_id + owner_generation` | Run lifecycle owns status, lease, checkpoint, pending obligations, and outcome |
@@ -274,19 +283,27 @@ primary navigation model.
 Initial reads remain bounded and revision-pinned: paginate the Work catalog,
 load only the first task-graph page for first paint, and fetch later pages on
 demand. Activity, transcript, branch control, provider health, and task graph
-may advance on separate durable cursors/revisions; the UI must label freshness
-per projection and recover retention gaps with a bounded snapshot. They must
-not scan all events or rebuild the entire Work view for every task update. The
-owner-scoped Server activity read discovers Runs started by other surfaces; a
-local Web composer flag is not evidence that a Run is active. Each visible Work
-detail page polls one exact branch about every 1.2 seconds and its Work event
-head about every 2 seconds while active (10 seconds while idle), so a quiet page
-can discover a Run started elsewhere and a Work started from TUI or another
-Edge can trigger a bounded server snapshot refresh. The latest `/now` page refreshes its first
-20-entry keyset page about every 10 seconds; older pages do not poll. Task graph
-refresh remains bounded to its first page while a Run can change it. Hidden tabs
-pause refresh. Reconnect resumes with bounded backoff and jitter, ignores
-obsolete branch results, and never overlaps polls within a page.
+may advance on separate durable cursors/revisions. The UI labels freshness per
+projection and recovers retention gaps with a bounded snapshot. The Work
+detail page reads the selected branch's root Run activity and its Work's event
+head in one request. It checks about every two seconds while active and every
+thirty seconds while idle. A Run started from another surface is visible through
+the same read, and a newer event head triggers a bounded snapshot refresh.
+Only one background route refresh loads the snapshot at a time. A snapshot
+that has not reached the observed head is reconciled on subsequent reads.
+The detail snapshot reads up to 12 recent semantic events in one bounded
+request. The latest `/now` page refreshes its first 20-entry keyset page about
+every 10 seconds while it shows active Work and every 30 seconds otherwise.
+It groups pending decisions using their count. Work detail
+refreshes its task graph while the Run is active. A newly observed Run pause
+position triggers one graph reconciliation, even when the Work event head
+stays the same. If another client archives the selected branch, the page
+refreshes the route and stops observing the old branch. When the Run becomes inactive, an observed running
+or waiting attempt still gets a quiet reconciliation read every 30 seconds
+until its state catches up. Quiescent detail views use the Work
+event head to invalidate the snapshot. Hidden tabs pause refresh. Each visible
+poll loop runs sequentially with jitter and bounded backoff. Work observation
+requests time out after 15 seconds, and obsolete branch results are discarded.
 
 The TUI uses its existing typed Work receipts for live projection and graph
 invalidation, with a 30-second reconciliation interval for a bound session or
@@ -311,11 +328,10 @@ lookup even if ordinary entry skipped it or planning already cached the binding.
 This adds one recovery read on that explicit control, with no new ordinary-chat
 read or polling mechanism. Same-chain recovery selects the exact stored carrier;
 a different-chain pending operation retains its typed fence. Missing Work still returns the typed start-Work action; this does
-not authorize sibling operations, adopt untracked external effects, or turn
-task delivery into acceptance of Work criteria. Plan context identifiers come
-from inspection, not Work or branch IDs. Malformed identifiers are argument
-errors, while valid outdated contexts retain revision checks; recorded proposal
-receipts keep exact replay precedence.
+not authorize sibling operations or adopt untracked external effects.
+Plan context identifiers come from inspection. Malformed identifiers are
+argument errors, while valid outdated contexts retain revision checks. Graph
+revisions retain exact patch receipts so a replay can return the original result.
 
 The initial scale acceptance profile is 25 independent owner identities, four
 Sessions per owner, 100 concurrent Work readers, and 25 actively changing Work
@@ -376,12 +392,10 @@ Run claims that operation stopped; repeating it requires inspecting current
 state. The same invocation identity is never automatically redelivered merely
 because its result was lost.
 
-Idle controller changes and recovery-point capture inspect actual Session
-execution occupancy under the same canonical Session/Run fences as Run admission. An
-active child, paused Run awaiting input, or terminal executor
-with a live owner lease blocks that boundary even when no Controller writer
-lease exists. Recovery capture reports active execution and publishes no point
-until that execution has settled.
+Idle controller changes inspect actual Session execution occupancy under the
+same canonical Session/Run fences as Run admission. An active child, paused Run
+awaiting input, or terminal executor with a live owner lease blocks the change
+even when no Controller writer lease exists.
 
 ## Unhappy paths
 
@@ -432,11 +446,10 @@ until that execution has settled.
 
 ## Current implementation audit
 
-- Work criteria and task graphs change only through owner-scoped proposal
-  acceptance with the recorded payload hash and revision basis. Direct criteria
-  and graph writer APIs and the unexposed Goal editing prototype are retired.
-  The genesis Goal and its revision remain part of proposal, branch and delivery
-  fencing; this does not introduce a new Goal editing surface.
+- An admitted Work planning tool applies an owner-scoped task graph patch in
+  one revision-checked transaction. The resulting graph revision records the
+  retry receipt. The Work goal includes the user's completion requirements.
+  Explicit task attempt outcomes drive the task board and activity history.
 
 - TUI `/work start` promotes its current durable Session through the Server Work
   binding API, creating and binding a Session when the TUI is pristine. It
@@ -455,20 +468,17 @@ until that execution has settled.
   session is rebound, and keeps target-directory failure separate from the
   current placement so the user can still diagnose the next write.
 - Web `/now` lists the first 20 Server Works and refreshes that bounded page
-  while visible. Opening a Work loads bounded, revision-pinned Server
-  projections, attaches a read-only branch view, and reads the selected
-  branch's authoritative activity. Visible Work pages discover remote Run
-  activity with an owner-scoped single-branch read about every 1.2 seconds;
-  active task graphs refresh their first bounded page every 2 seconds even for
-  TUI-originated Runs. Both
+  while visible. Opening a Work reads bounded, revision-pinned Server
+  projections and the selected branch's authoritative activity. Visible Work pages discover remote Run
+  activity with an owner-scoped single-branch read about every 2 seconds while
+  active and every 30 seconds while idle. Active task graphs refresh their
+  first bounded page about every 2 seconds even for TUI-originated Runs. Both
   loops pause in hidden tabs, add jitter, back off after errors, and avoid
-  overlapping requests. The Web page uses one stable read-attachment identity
-  per browser instance and Work/branch, and renews it on projection refresh, so
-  live updates do not consume a new attachment slot or inherit another
-  browser's controller. An expired attachment is replaced by a fresh
-  read-only generation without waiting for the janitor. Switching Work or
-  branch remounts the composer and closes only that browser stream; the durable
-  Server Run keeps its own lifecycle. Load targets remain unmeasured.
+  overlapping requests. Connecting to continue opens a branch attachment
+  through the existing control service. Browsing and projection refresh use
+  read endpoints without reserving or renewing an attachment. Switching Work
+  or branch remounts the composer and closes only that browser stream. The
+  durable Server Run keeps its own lifecycle. Load targets remain unmeasured.
 - Web chat history imports Server sessions tagged `source=web_v1`; a TUI Session
   is not automatically inserted into the Web chat list. The Work page is the
   current cross-surface entry point.
@@ -507,52 +517,9 @@ until that execution has settled.
   labels, and connection registry ids are never used as a checkout fallback.
   The identity file lives in Edge local state rather than the repository, so
   attestation does not manufacture a dirty workspace.
-- Recovery-point foundations now have one shared typed manifest for Work,
-  branch, Session cursor/context head, Run frontier, execution binding,
-  Workspace snapshot, Artifact references, and environment requirements. The
-  Workspace manifest validates the capture declaration shape, matching
-  fingerprints, canonical paths, content aggregates, file/blob digests,
-  symlink boundaries, and MatrixOne Git4Data source references. The Work
-  repository captures owner-scoped, idempotent boundaries in one transaction
-  after verifying Work/branch revisions, immutable graph basis, Session context
-  head, quiescent invocation state and execution binding. `captured` is logical
-  progress for observation; it does not promise file or unfinished Run restoration.
-  Sealed workspace publication reads only manifest/descriptor metadata at the
-  HTTP boundary, then verifies the full package and current Session/Work basis
-  and attaches its Artifact retention reference in the canonical transaction.
-  The HTTP read does not authorize content integrity; corruption after seal or
-  a changed basis rejects publication without leaving a recovery point. This
-  avoids loading the full package twice for one publication while retaining
-  the transaction's integrity boundary; the point remains `captured`. An exact
-  retry replays the original committed publication receipt; it does not certify
-  the current bytes again. The verified artifact GET remains the current-content
-  integrity boundary, including for corruption after a successful publication.
-  The retired two-commit preparing/mark-captured write API is removed. The logical capture
-  path is `POST /v1/works/{work}/branches/{branch}/recovery-points`; TUI exposes
-  it as `/work save` (with `/work checkpoint` as an alias), and Web lists the
-  resulting boundaries under **Saved progress**. The action is intentionally
-  explicit and non-restoring: it records the current conversation/Work point,
-  reports the missing workspace and effect coverage, and never silently
-  changes Session or execution authority. This is still not cross-Edge
-  migration or Server Run-owner recovery.
-- The shared Artifact catalog now has an owner-scoped, content-addressed byte
-  backend with resumable chunk puts, one artifact-level upload lease, temporary
-  reachability edges, and an atomic seal verifier. Work workspace capture reads
-  a canonical basis (including the opaque bound `logical_workspace_id`) before
-  local files are collected, echoes its five expectation fields at
-  upload admission, and rejects a changed Session/Work head instead of
-  relabelling an old filesystem snapshot. A verified Work artifact read returns
-  the typed manifest and deterministic blob layout, so a second Web/TUI/Edge
-  client can discover, download, and hash the package through the HTTP/SDK
-  boundary, without the uploader's in-memory state. Local capture and installation
-  are not wired into CLI, Web, or Rust Thin Client product flows; their unused Rust
-  implementations are retired. The shared package verifier remains responsible
-  for content integrity and symlink boundaries, hashing each unique blob once. Session
-  hard-delete refuses while a
-  preparing/captured/ready Work recovery point still depends on the Session
-  provenance; the canonical Work branch-deletion operation releases those
-  points before deleting the Session, so neither ordinary Session deletion nor
-  cleanup can silently discard a saved boundary.
+- Reopening a Work reads its current branch and committed Session transcript.
+  Work saved-progress capture, its Web panel, and its workspace snapshot
+  upload/download protocol are retired.
 - Work branch-control operations and Session handoff already implement
   authorized client-controller transfer with fencing and effect sealing. The
   Web force-takeover copy currently says `Moving this Work here`, which can be

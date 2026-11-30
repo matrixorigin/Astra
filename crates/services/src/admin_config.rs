@@ -139,11 +139,17 @@ impl AdminConfigService for DatabaseAdminConfigService {
 
     async fn list(&self) -> Result<Vec<(String, String)>, String> {
         let pool = self.get_pool().await?;
-        let rows =
-            query("SELECT config_key, config_value FROM admin_config ORDER BY config_key ASC")
-                .fetch_all(&pool)
-                .await
-                .map_err(|e| format!("DB query: {e}"))?;
+        let rows = query(
+            "SELECT config_key, config_value FROM admin_config
+                    WHERE config_key NOT LIKE ? ORDER BY config_key ASC",
+        )
+        .bind(format!(
+            "{}%",
+            crate::llm_trusted_domains::TRUSTED_DOMAIN_PREFIX
+        ))
+        .fetch_all(&pool)
+        .await
+        .map_err(|e| format!("DB query: {e}"))?;
         rows.iter()
             .map(|r| {
                 let k: String = r.try_get("config_key").map_err(|e| e.to_string())?;

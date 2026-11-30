@@ -51,7 +51,6 @@ export async function startWorkAction(
     const report = await runtime.sdk.createWork({
       requestId: input.requestId,
       goal: input.goal,
-      criteria: [],
     });
     return {
       ok: true,

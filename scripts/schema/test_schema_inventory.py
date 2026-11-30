@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -50,7 +51,6 @@ class SchemaInventoryTest(unittest.TestCase):
             "agent_message_broadcast_delivery": "messaging",
             "resource_limits": "resource_governor",
             "resource_usage": "resource_governor",
-            "llm_provider_admission_windows": "runtime_admission",
             "workspace_records": "workspace_records",
             "workspace_cleanup_debts": "workspace_records",
         }
@@ -74,37 +74,17 @@ class SchemaInventoryTest(unittest.TestCase):
             "duplicate manifest source paths must not be hidden by set comparison",
         )
 
-    def test_runtime_admission_ddl_after_test_helper_is_inventoried(self) -> None:
-        source = next(
-            source
-            for source in schema_inventory.SCHEMA_SOURCES
-            if source.domain == "runtime_admission"
+    def test_core_schema_create_registrations_are_inventoried(self) -> None:
+        storage = (schema_inventory.REPO_ROOT / "crates/services/src/storage.rs").read_text(
+            encoding="utf-8",
         )
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            path = root / source.path
-            path.parent.mkdir(parents=True)
-            path.write_text(
-                '#[cfg(test)]\nmod mysql_response_proxy;\n'
-                'const WINDOWS: &str = "CREATE TABLE IF NOT EXISTS '
-                'llm_provider_admission_windows (bucket_key VARCHAR(64) PRIMARY KEY)";\n'
-                'const PACING: &str = "CREATE TABLE IF NOT EXISTS '
-                'llm_provider_admission_pacing (bucket_key VARCHAR(64) PRIMARY KEY)";\n',
-                encoding="utf-8",
-            )
-            inventory = schema_inventory.build_inventory(root, sources=(source,))
-            self.assertEqual(
-                {row["table"] for row in inventory["tables"]},
-                {"llm_provider_admission_windows", "llm_provider_admission_pacing"},
-            )
-            self.assertEqual(
-                {row["startup_owner"] for row in inventory["tables"]},
-                {"ensure_llm_provider_admission_schema_if_configured"},
-            )
-            self.assertEqual(
-                schema_inventory.discover_production_ddl_source_paths(root),
-                [source.path],
-            )
+        registered = set(re.findall(r'core_schema_create!\(\s*pool,\s*"([a-z0-9_]+)"', storage))
+        self.assertTrue(registered)
+        self.assertEqual(
+            sorted(registered - self.tables.keys()),
+            [],
+            "core bootstrap tables must appear in the schema inventory",
+        )
 
     def test_work_schema_source_and_exact_table_set(self) -> None:
         work_source = next(
@@ -127,38 +107,20 @@ class SchemaInventoryTest(unittest.TestCase):
         expected = {
             "works",
             "work_establishment_operations",
-            "work_goal_revisions",
-            "work_criterion_revisions",
-            "work_criterion_sets",
             "work_graph_revisions",
-            "work_graph_sequences",
-            "work_items",
             "work_item_revisions",
             "work_branches",
             "work_branch_creation_operations",
             "work_branch_control_operations",
             "work_branch_deletion_operations",
-            "work_branch_subjects",
-            "work_proposal_sequences",
-            "work_proposals",
-            "work_proposal_trigger_attempts",
-            "work_check_runs",
-            "work_acceptance_decisions",
-            "work_current_gap_acceptances",
-            "work_event_sequences",
-            "work_attention_receipts",
             "work_item_attempts",
-            "work_terminal_cuts",
             "work_events",
-            "work_runtime_event_outbox",
-            "work_runtime_event_outbox_slots",
-            "work_recovery_points",
         }
         actual = {
             row["table"] for row in self.inventory["tables"] if row["domain"] == "work"
         }
         self.assertEqual(expected, actual)
-        self.assertEqual(28, len(actual))
+        self.assertEqual(10, len(actual))
 
     def test_storage_and_work_metadata_are_explicit_and_closed_world(self) -> None:
         inventory_names = {row["table"] for row in self.inventory["tables"]}
@@ -172,54 +134,28 @@ class SchemaInventoryTest(unittest.TestCase):
 
     def test_work_metadata_locks_authority_boundaries(self) -> None:
         self.assertIn("current pointers", self.tables["works"]["merge_guidance"])
-        self.assertIn("immutable", self.tables["work_goal_revisions"]["state_class"])
-        self.assertIn("ordering authority", self.tables["work_graph_sequences"]["rebuildability"])
+        self.assertIn("immutable initial goal", self.tables["works"]["merge_guidance"])
+        self.assertIn("ordering authority", self.tables["works"]["rebuildability"])
         self.assertIn("idempotency/recovery", self.tables["work_branch_control_operations"]["merge_guidance"])
-        self.assertIn("evidence", self.tables["work_check_runs"]["merge_guidance"])
         self.assertIn("canonical history", self.tables["work_events"]["state_class"])
-        self.assertIn("runtime event projection", self.tables["work_runtime_event_outbox"]["merge_guidance"])
-        self.assertIn("canonical verification", self.tables["work_recovery_points"]["merge_guidance"])
-        self.assertIn("terminal", self.tables["work_terminal_cuts"]["state_class"])
+        self.assertIn("Run journal", self.tables["work_events"]["merge_guidance"])
+        self.assertIn("terminal graph", self.tables["work_item_attempts"]["state_class"])
 
-    def test_work_retention_and_runtime_coverage_metadata_is_explicit(self) -> None:
+    def test_work_retention_and_coverage_metadata_is_explicit(self) -> None:
         events = self.tables["work_events"]
         self.assertIn("fixed retained window", events["state_class"])
         self.assertIn("10,000", events["retention_policy"])
         self.assertIn("fixed retention window", events["retention_policy"])
         self.assertIn("payload_hash", events["rebuildability"])
 
-        sequences = self.tables["work_event_sequences"]
+        work = self.tables["works"]
         for field in ["state_class", "primary_query", "retention_policy"]:
-            self.assertIn("retained_from_event_seq", sequences[field])
-        self.assertIn("coverage floor", sequences["primary_query"])
-
-        for table in ["work_check_runs", "work_acceptance_decisions"]:
-            with self.subTest(table=table):
-                self.assertIn("source", self.tables[table]["retention_policy"])
-                self.assertIn("detail", self.tables[table]["retention_policy"])
-                self.assertIn("leaves the retention window", self.tables[table]["retention_policy"])
-        current = self.tables["work_current_gap_acceptances"]
-        self.assertIn("bounded current fact", current["retention_policy"])
-        self.assertIn("current acceptance", current["retention_policy"])
-
-        proposals = self.tables["work_proposals"]
-        self.assertIn("WORK_PROPOSAL_RETAINED_TERMINAL_PER_BRANCH=64", proposals["retention_policy"])
-        self.assertIn("prune terminal proposals", proposals["retention_policy"])
+            self.assertIn("retained_from_event_seq", work[field])
+        self.assertIn("coverage floor", work["primary_query"])
 
         attempts = self.tables["work_item_attempts"]
         self.assertIn("mutable durable", attempts["state_class"])
         self.assertIn("settlement authority", attempts["state_class"])
-
-        outbox = self.tables["work_runtime_event_outbox"]
-        self.assertIn("Run transaction", outbox["state_class"])
-        self.assertIn("1024-row ring", outbox["retention_policy"])
-        self.assertIn("unprojected", outbox["retention_policy"])
-        self.assertIn("runtime_events_expired", outbox["retention_policy"])
-        self.assertIn("not rebuildable from work_events", outbox["rebuildability"])
-        slots = self.tables["work_runtime_event_outbox_slots"]
-        self.assertIn("enqueued/projected sequence", slots["state_class"])
-        self.assertIn("coverage", slots["state_class"])
-        self.assertIn("not generally rebuildable", slots["rebuildability"])
 
     def test_context_head_and_branch_subject_authority_metadata(self) -> None:
         heads = self.tables["session_context_heads"]
@@ -233,8 +169,8 @@ class SchemaInventoryTest(unittest.TestCase):
         self.assertIn("reservation", heads["merge_guidance"])
         self.assertIn("fencing", heads["merge_guidance"])
 
-        subjects = self.tables["work_branch_subjects"]
-        self.assertIn("branch-selected immutable subject authority", subjects["state_class"])
+        subjects = self.tables["work_branches"]
+        self.assertIn("branch-selected immutable subject authority", subjects["merge_guidance"])
         self.assertIn("workspace/materialization", subjects["rebuildability"])
         self.assertNotIn("rebuildable from the current branch/work declarations", subjects["rebuildability"])
 
@@ -395,7 +331,6 @@ fn char_literal() { let slash = '/'; }
             "run_checkpoints",
             "session_transcript_items",
             "tool_invocation_ledger",
-            "semantic_read_observations",
         }
         for table in first_batch:
             with self.subTest(table=table):
@@ -462,7 +397,6 @@ fn char_literal() { let slash = '/'; }
     def test_state_task_workspace_tables_have_semantic_metadata(self) -> None:
         second_batch = {
             "session_device_leases",
-            "session_device_lease_events",
             "sweeper_leases",
             "workspace_records",
             "workspace_cleanup_debts",
@@ -492,10 +426,6 @@ fn char_literal() { let slash = '/'; }
             self.tables["session_device_leases"]["merge_guidance"],
         )
         self.assertIn(
-            "append-only audit",
-            self.tables["session_device_lease_events"]["merge_guidance"],
-        )
-        self.assertIn(
             "cleanup debt can outlive the workspace record",
             self.tables["workspace_cleanup_debts"]["merge_guidance"],
         )
@@ -508,12 +438,10 @@ fn char_literal() { let slash = '/'; }
         config_security_tables = {
             "admin_config",
             "auth_users",
-            "auth_roles",
             "auth_refresh_tokens",
             "auth_tokens",
             "auth_audit_logs",
             "infra_llm_models",
-            "runtime_llm_trusted_domains",
         }
         for table in config_security_tables:
             with self.subTest(table=table):
@@ -548,12 +476,8 @@ fn char_literal() { let slash = '/'; }
             self.tables["auth_users"]["retention_policy"],
         )
         self.assertIn(
-            "identity, grants, and sessions",
+            "two fixed role grants",
             self.tables["auth_users"]["merge_guidance"],
-        )
-        self.assertIn(
-            "delete only after dependent auth_user_roles",
-            self.tables["auth_roles"]["retention_policy"],
         )
         self.assertIn(
             "bounded keyed batches",
@@ -585,15 +509,13 @@ fn char_literal() { let slash = '/'; }
         )
         self.assertIn(
             "host/port trust policy",
-            self.tables["runtime_llm_trusted_domains"]["merge_guidance"],
+            self.tables["admin_config"]["merge_guidance"],
         )
 
     def test_skill_and_agent_tables_have_semantic_metadata(self) -> None:
         skill_agent_tables = {
             "skills_registry",
             "skill_installations",
-            "skill_settings",
-            "skill_resource_bindings",
             "agent_bindings",
         }
         for table in skill_agent_tables:
@@ -625,14 +547,6 @@ fn char_literal() { let slash = '/'; }
             self.tables["skill_installations"]["merge_guidance"],
         )
         self.assertIn(
-            "different secrecy and lookup semantics",
-            self.tables["skill_settings"]["merge_guidance"],
-        )
-        self.assertIn(
-            "external resources",
-            self.tables["skill_resource_bindings"]["merge_guidance"],
-        )
-        self.assertIn(
             "idempotent creation semantics",
             self.tables["agent_bindings"]["merge_guidance"],
         )
@@ -640,10 +554,6 @@ fn char_literal() { let slash = '/'; }
         session_workflow_tables = {
             "agent_event_edges",
             "session_artifacts",
-            "session_artifact_content_chunks",
-            "session_artifact_content_refs",
-            "session_artifact_content_reservations",
-            "session_artifact_content_upload_leases",
             "user_preferences",
             "edge_agent_registry",
             "plans",
@@ -821,7 +731,7 @@ fn char_literal() { let slash = '/'; }
                 "user_preferences",
             ],
             "crates/services/src/storage.rs": [
-                "validate_core_schema_table_claim",
+                "publish_core_schema_contract",
                 "verify_core_schema_shape",
             ],
         }
@@ -845,6 +755,7 @@ fn char_literal() { let slash = '/'; }
         for table in (
             "conversation_log", "skill_selection_events", "infra_sandbox_metadata",
             "skill_metrics", "session_checkpoints", "mcp_tools", "skill_user_credentials",
+            "inference_routes", "observation_identity_collisions",
         ):
             self.assertNotIn(table, self.tables)
 
@@ -871,11 +782,27 @@ fn char_literal() { let slash = '/'; }
             "edge_pending_dispatch",
             "resource_limits",
             "resource_usage",
-            "llm_provider_admission_windows",
         ]:
             with self.subTest(table=table):
                 self.assertNotEqual(self.tables[table]["state_class"], "unclassified")
                 self.assertNotEqual(self.tables[table]["primary_query"], "unclassified")
+
+    def test_retired_work_and_coordination_tables_are_absent(self) -> None:
+        retired = {
+            "llm_provider_admission_windows",
+            "runtime_llm_trusted_domains",
+            "session_handoff_events",
+            "work_acceptance_decisions",
+            "work_check_runs",
+            "work_criterion_revisions",
+            "work_criterion_sets",
+            "work_current_gap_acceptances",
+            "work_event_sequences",
+            "work_proposals",
+        }
+        self.assertTrue(retired.isdisjoint(self.tables))
+        self.assertIn("runner_model_binding_publications", self.tables)
+        self.assertEqual(self.summary["unique_table_count"], 72)
 
     def test_global_inventory_has_no_duplicate_table_names(self) -> None:
         self.assertEqual({}, self.summary["duplicate_table_names"])
@@ -933,11 +860,11 @@ fn char_literal() { let slash = '/'; }
         self.assertIn("one row per Run", row["retention_policy"])
 
     def test_auth_grants_use_product_identity(self) -> None:
-        role_row = self.tables["auth_user_roles"]
-        self.assertEqual(role_row["primary_key"], ["user_id", "role_id"])
+        role_row = self.tables["auth_users"]
+        self.assertEqual(role_row["primary_key"], ["user_id"])
         self.assertEqual(role_row["auto_increment_columns"], [])
         self.assertEqual(role_row["auto_increment_hotspot_risk"], "not_applicable")
-        self.assertIn("many-to-many grant fact", role_row["merge_guidance"])
+        self.assertIn("two fixed role grants", role_row["merge_guidance"])
 
     def test_mcp_registry_uses_owner_bound_string_identity(self) -> None:
         server_row = self.tables["mcp_servers"]

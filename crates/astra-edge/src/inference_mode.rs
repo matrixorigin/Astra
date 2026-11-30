@@ -107,13 +107,9 @@ pub(super) async fn run(args: Args) -> Result<(), &'static str> {
                 return Err("native account or origin changed");
             }
             control.report_status(HostStatus::Connecting);
-            let socket = super::connect_edge_websocket(
-                &url,
-                &credential.access_token,
-                host.owner_runner_id(),
-            )
-            .await
-            .map_err(|_| "Server connection is unavailable")?;
+            let socket = super::connect_edge_websocket(&url, &credential.access_token)
+                .await
+                .map_err(|_| "Server connection is unavailable")?;
             let message = EdgeClientMessage::Auth {
                 edge_agent_id: host.owner_runner_id().into(),
                 materialization_id: host.journal_id().as_str().into(),

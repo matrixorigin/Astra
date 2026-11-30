@@ -75,7 +75,7 @@ per-attempt artifact-evidence list are also retired. Live assembly/SSE/CLI trace
 and actual provider evidence remain, without claiming to reproduce those lists.
 The diagnostic-only artifact reference counter is removed. An otherwise
 unreferenced artifact can expire at its existing deadline; canonical tool,
-transcript, recovery-point and other durable reference edges still protect it.
+transcript and other durable reference edges still protect it.
 
 The dedicated runtime-promotion reporting plane is retired. The built-in runtime
 has no producer of promotion verdicts; it no longer carries an empty verdict
@@ -142,6 +142,59 @@ Bad diagnostic examples:
 - sync poison hidden as generic failure.
 
 Good diagnostics include cause, scope, affected capability, resumability, and next action.
+
+### Investigating model failures and service activity
+
+The default `introspect` summary shows the recent model failure count and latest
+kind. The errors view and local `reflect` fallback expose at most ten failures
+from the current Run's last 512 recorded step events.
+These are observed attempts, not a complete Session history. A missing provider
+request ID or stream reason is unknown. The provider header request ID is
+distinct from Astra's incoming HTTP request ID, physical attempt ID and model
+response ID. Stream reasons distinguish an invalid delimited SSE event from an
+invalid tail after clean HTTP body EOF; neither attributes blame to a gateway,
+provider, proxy or network. Failed-round facts contain no response body,
+reasoning or tool arguments.
+
+| Failure case | Evidence and recovery |
+| --- | --- |
+| Chat or Work response headers, HTTP error body, or live SSE stops progressing | The SDK and Web Work composer use a five-minute idle budget. Only valid event envelopes renew the live SSE budget. A timeout or reset while reading an HTTP error body uses the existing stream transport error and preserves the received status. Work retains its request identity for recovery. |
+| A shared SDK token refresh stalls after HTTP 401 | The refresh request and body share a 30-second budget. Expiry releases the waiting requests with their original HTTP response. Cancellation of an individual request only stops that request from waiting. |
+| MCP delivers a matching JSON-RPC reply before the SSE response closes | The content type selects the decoder. A correlated rejection settles within the existing byte and time budgets even on a non-2xx response. A successful reply requires HTTP 2xx. A reset before matching evidence leaves a dispatched call's outcome unknown. |
+| A provider response is interrupted, rejected, undecodable, or fails during attempt settlement | The returned model error keeps the observed HTTP status and available validated upstream request ID. The `llm.call` span records the received status and validated header request ID, with Bedrock preferring its native `x-amzn-requestid`. Settlement failures retain the observed provider outcome and available partial-delivery evidence. |
+| A model call exhausts its existing retries | The final error carries the last attempt's classification and available response evidence. |
+| The provider work budget expires while waiting for a retry | The deadline error carries the preceding attempt's HTTP status and validated request ID when available. No new attempt is dispatched. |
+| A standalone completion receives an upstream rejection and logical settlement fails | The ledger error keeps its classification and carries the available upstream HTTP status and validated request ID in the existing error metadata. |
+
+The existing round event includes the available provider HTTP status and request ID.
+The errors view also shows recorded settlement failures when the provider completed.
+
+For later analysis, use owner-scoped Session facts and structured service logs.
+For example, query `agent_events` with the authenticated owner and Session,
+selecting `JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.error_kind'))` for failure
+events and a bounded time/order window. `reflect` prefers recognized reported
+error kinds across model and tool failures; an invalid reported kind remains
+unknown instead of being guessed from text. When a tool event lacks a kind,
+its bounded output may still support a heuristic classification. For a verified
+synced Journal event of at most 64 KiB with no reported kind, `reflect` can recover
+the typed prefix of its `error` field. The response omits error prose and never
+classifies ordinary `turn_error` content as an error. Existing retention, sync
+lag, redaction and source coverage still apply.
+
+Service access logs use matched route templates, not raw request paths. Fast
+successful health checks, Session Run polls and Edge heartbeats are DEBUG;
+failures, slower calls and other routes remain INFO. The latency measures time
+until response headers, not an SSE stream's lifetime. INFO access lines are
+therefore selected observations, not a complete request count. An external
+request ID that is not a UUID is logged as `sha256:<hex of the echoed ID>`;
+the response still echoes the original ID. A recovery
+warning is one scheduled recovery, not a count of all provider failures. It
+retains runtime-generated Session and Run identities for joining to that Run's
+step facts. Other IDs are logged as SHA-256 hashes for correlation; a
+shared Run ID does not by itself select one physical attempt. Missing records
+remain unknown. Full exchange capture is opt-in. Existing provider-failure
+request artifacts may still contain request content and must be handled according
+to their configured access and retention policies.
 
 ## Trace payload contracts
 
@@ -294,7 +347,13 @@ owner/session/run/attempt/invocation partner, even when the accepted row lies
 outside the requested page. Missing or inconsistent evidence is an error, not
 an omitted terminal or fabricated usage. Normal terminal writes do not read
 the accepted row; crash recovery retains its existing accepted-context lookup.
-Metrics and paired retention remain unchanged.
+Topology, provider, purpose and usage remain in the request and terminal
+payloads. The table carries the keys and outcome needed for pairing and
+retention. The model dashboard aggregates process-local main-attempt,
+standalone completion and provider admission calibration counters in Prometheus.
+Standalone outcomes count completed requests after provider admission and
+distinguish provider errors from ledger errors. Counters reset with the process.
+Exact historical usage remains in Run terminal receipts and the inference ledger.
 
 Capacity compaction and expiry share one retention owner. Diagnostics remain
 pinned while their invocation is admitted, a physical attempt is open, or any
@@ -302,6 +361,10 @@ settlement debt remains, including quarantined debt. Missing or contradictory
 canonical ownership also prevents deletion. The 2,048-record capacity and
 30-day age are soft limits for unresolved work: diagnostic reclamation must
 not destroy evidence still required for accounting or crash recovery.
+
+A terminal append checks the existing event count in the same SQL statement.
+When the scope is full, the request appends the fact and runs the bounded
+compaction batch. Smaller scopes save one SQL statement on each terminal fact.
 
 Eligible complete pairs are marked and deleted atomically under their physical
 attempt locks. Expiry walks old rows using the existing timestamp/event index,
@@ -606,25 +669,9 @@ and the complete item set ordered by `item_order`. Every item lookup, join, and
 delete must carry the owner. Unknown-reason diagnostics commit with the first
 manifest capture and are not repeated by replay or collision.
 
-Collision receipts retain identities and hashes, never observation payloads.
-They aggregate into one row per `(user_id, identity_kind, identity_id)`, with a
-count and latest conflicting hash. Their fixed seven-day expiry is not extended
-by repeated conflicts. The bounded runtime-maintenance sweep removes expired
-receipts, and explicit session deletion removes its owner-scoped receipts.
-Batch producers submit receipts in input order through one shared writer, in
-chunks of at most 128 receipts. Each multi-receipt chunk uses one database
-grouping query followed by one weighted upsert (at most 1,024 binds); a single
-receipt needs only the upsert. Grouping inherits the target columns' types and
-collation and returns first/last input ordinals and counts. This avoids passing
-duplicate fresh identities to MatrixOne's multi-row upsert. Callers do not
-normalize identities, and every receipt is checked against schema field bounds
-before reduction. Each input increments the count once. Duplicate updates preserve the
-first stored hash, session, source, first-seen time, and fixed expiry, while the
-last input supplies the attempted hash. Timestamps have statement granularity;
-expiry remains seven days after first observation. Empty batches issue no SQL,
-and all chunks share the caller's transaction and rollback boundary. This saves
-statement round trips and repeated row updates within a batch, not contention between
-independent transactions on the same identity.
+Identity collisions emit structured diagnostics with owner, event identity and
+hashes. The original event row supplies the persisted identity and payload
+hash used to distinguish replays from collisions.
 
 The v83 core schema requires capture hashes and attempt markers on event and
 manifest writes. Deployments using an earlier table shape require a fresh-schema

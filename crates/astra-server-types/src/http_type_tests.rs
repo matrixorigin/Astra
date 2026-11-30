@@ -1307,22 +1307,18 @@ fn chat_request_work_binding_is_explicit_and_strict() {
 fn work_create_request_is_a_strict_typed_command() {
     let request: WorkCreateRequestV1 = serde_json::from_value(json!({
         "request_id": "start-work-1",
-        "goal": "Ship the canonical Start Work boundary.",
-        "criteria": [{
-            "criterion_id": "tests-pass",
-            "kind": "test_check",
-            "statement": "Relevant tests pass.",
-            "command": "cargo test -p astra-runtime work_handlers"
-        }]
+        "goal": "Ship the canonical Start Work boundary. Relevant tests pass."
     }))
     .expect("typed Work create request");
     assert_eq!(request.request_id, "start-work-1");
-    assert_eq!(request.goal, "Ship the canonical Start Work boundary.");
+    assert_eq!(
+        request.goal,
+        "Ship the canonical Start Work boundary. Relevant tests pass."
+    );
     assert!(
         serde_json::from_value::<WorkCreateRequestV1>(json!({
             "request_id": "start-work-1",
             "goal": "Ship the canonical Start Work boundary.",
-            "criteria": [],
             "session_id": "client-controlled-session"
         }))
         .is_err(),
@@ -1330,23 +1326,19 @@ fn work_create_request_is_a_strict_typed_command() {
     );
     assert!(
         serde_json::from_value::<WorkCreateRequestV1>(json!({
-            "request_id": "start-work-1",
-            "goal": "Missing criteria is not an implicit inference request."
+            "request_id": "start-work-1"
         }))
-        .is_err()
+        .is_err(),
+        "Work creation requires a goal"
     );
     assert!(
         serde_json::from_value::<WorkCreateRequestV1>(json!({
             "request_id": "start-work-1",
-            "goal": "Do not accept an unverifiable model label.",
-            "criteria": [{
-                "criterion_id": "looks-good",
-                "kind": "model_assessment",
-                "statement": "The model thinks this is done."
-            }]
+            "goal": "Ship the canonical Start Work boundary.",
+            "criteria": []
         }))
         .is_err(),
-        "reserved criterion labels must not become constructible verification contracts"
+        "the retired criteria field must not be silently ignored"
     );
 }
 

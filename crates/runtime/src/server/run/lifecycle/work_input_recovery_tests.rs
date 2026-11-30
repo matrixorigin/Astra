@@ -26,6 +26,8 @@ async fn two_invalid_model_proposals_can_be_corrected() {
 }
 
 async fn exercise_work_graph_input_recovery(invalid_rounds: usize, steer: bool) {
+    const CLARIFICATION_ID: &str = "clarify-invalid-work";
+
     #[derive(Clone)]
     struct Probe {
         pool: SharedPool,
@@ -237,7 +239,7 @@ async fn exercise_work_graph_input_recovery(invalid_rounds: usize, steer: bool) 
             .expect("must receive actual validation rejection before clarification");
         let accepted = tokio::time::timeout(Duration::from_secs(10),
             service.submit_run_user_intent(run.run_id.clone(), owner.clone(), RunUserIntentData {
-                intent_id:"clarify-invalid-work".into(),
+                intent_id:CLARIFICATION_ID.into(),
                 delivery:astra_turn_types::UserIntentDelivery::GuideCurrentRun,
                 input:json!({"content":"Continue the dependency-free observation in Work and deliver the declared task."}),
             })).await.expect("user clarification admission must not wait for the model")
@@ -275,7 +277,7 @@ async fn exercise_work_graph_input_recovery(invalid_rounds: usize, steer: bool) 
                     owner.clone(),
                     session.clone(),
                     run.run_id.clone(),
-                    "clarify-invalid-work".into()
+                    CLARIFICATION_ID.into()
                 )
                 .await
                 .unwrap(),
@@ -301,9 +303,32 @@ async fn exercise_work_graph_input_recovery(invalid_rounds: usize, steer: bool) 
     let operations: Vec<(String, String)> = sqlx::query_as(
         "SELECT operation_state, payload_json FROM work_establishment_operations WHERE owner_id = ?")
         .bind(&owner).fetch_all(pool.get()).await.unwrap();
-    assert_eq!(operations.len(), 1);
-    assert_eq!(operations[0].0, "complete");
-    let payload: Value = serde_json::from_str(&operations[0].1).unwrap();
+    let (completed, superseded): (Vec<_>, Vec<_>) = operations
+        .iter()
+        .partition(|(state, _)| state == "complete");
+    assert_eq!(
+        completed.len(),
+        1,
+        "exactly one Work operation may complete"
+    );
+    assert!(
+        superseded.len() <= usize::from(steer),
+        "only an accepted clarification can supersede one admitted operation"
+    );
+    let payload: Value = serde_json::from_str(&completed[0].1).unwrap();
+    // The in-flight valid proposal can be admitted before the accepted
+    // guidance reaches the action boundary. Applying it cancels that old
+    // turn's operation before a new model proposal may establish Work.
+    if let Some((state, earlier)) = superseded.first() {
+        assert_eq!(
+            state, "cancelled",
+            "a superseded operation cannot remain live"
+        );
+        let earlier: Value = serde_json::from_str(earlier).unwrap();
+        assert_eq!(payload["turn_chain_id"], CLARIFICATION_ID);
+        assert_ne!(earlier["turn_chain_id"], payload["turn_chain_id"]);
+        assert_eq!(earlier["arguments"], payload["arguments"]);
+    }
     let tasks: Vec<astra_services::WorkAdmissionTask> =
         serde_json::from_value(payload["arguments"]["tasks"].clone()).unwrap();
     assert_eq!(tasks.len(), 1);

@@ -260,30 +260,36 @@ pub(super) fn validate_ingress(
     }
 }
 
-/// Query only local negotiated owners. Drain the snapshot without a timer
-/// between batches; each sweep has a finite upper bound even under new arrivals.
+/// Scan local durable demand immediately across pages; idle sockets do not consume page slots.
 pub(in crate::server) fn spawn_recovery(
     db: SharedPool,
     pool: EdgeConnectionPool,
     cancel: tokio_util::sync::CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
+    let pool_id = pool.inference_pool_id().to_string();
     tokio::spawn(async move {
         loop {
-            let owners = pool.local_inference_connection_ids();
-            for batch in owners.chunks(RECOVERY_OWNER_BATCH) {
-                let result = tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    result = pending_runner_owners(&db, batch) => result,
-                };
-                match result {
-                    Ok(pending) => {
-                        for (runner, user) in pending {
-                            pool.notify_runner_inference(&user, &runner);
+            if pool.has_local_inference_connection() {
+                let mut after = None;
+                loop {
+                    let result = tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        result = pending_runner_owners(&db, &pool_id, after.as_ref()) => result,
+                    };
+                    let page = match result {
+                        Ok(page) => page,
+                        Err(error) => {
+                            tracing::debug!(kind = ?error.kind, "Runner inference recovery scan failed");
+                            break;
                         }
+                    };
+                    for (runner, user) in &page {
+                        pool.notify_runner_inference(user, runner);
                     }
-                    Err(error) => {
-                        tracing::debug!(kind = ?error.kind, "Runner inference recovery scan failed")
+                    if page.len() < RECOVERY_OWNER_BATCH {
+                        break;
                     }
+                    after = page.into_iter().last();
                 }
             }
             tokio::select! {
@@ -418,6 +424,7 @@ async fn handle_message(
             let negotiation = match enroll_runner_inference(
                 db,
                 connection,
+                &pool.inference_pool_id().to_string(),
                 protocol_version,
                 &journal_id,
                 &process_boot_nonce,

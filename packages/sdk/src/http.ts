@@ -86,13 +86,20 @@ export function methodCanHaveJson(method: string): boolean {
 }
 
 export async function readAstraError(response: Response): Promise<DecodedAstraError> {
-  const statusLine = `${response.status} ${response.statusText}`.trim();
   try {
-    const text = await response.text();
-    if (!text.trim()) {
-      return { detail: statusLine };
-    }
+    return decodeAstraError(response, await response.text());
+  } catch {
+    return decodeAstraError(response, '');
+  }
+}
 
+export function decodeAstraError(response: Response, text: string): DecodedAstraError {
+  const statusLine = `${response.status} ${response.statusText}`.trim();
+  if (!text.trim()) {
+    return { detail: statusLine };
+  }
+
+  try {
     const contentType = response.headers.get('content-type') ?? '';
     if (!contentType.includes('application/json')) {
       return { detail: text.trim() };

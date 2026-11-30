@@ -25,7 +25,6 @@ test("starts one canonical Work with no model-authored accepted criteria", async
   expect(createWork).toHaveBeenCalledWith({
     requestId: "start-1",
     goal: "Ship a reliable change",
-    criteria: [],
   });
 });
 

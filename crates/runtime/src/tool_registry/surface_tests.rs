@@ -421,8 +421,6 @@ fn default_surface_keeps_small_primitives_and_defers_complex_workflows() {
         "worktree",
         "inspect_work_plan",
         "propose_work_plan",
-        "inspect_work_criteria",
-        "propose_work_criteria",
     ] {
         assert!(
             deferred.contains(name),
@@ -1370,12 +1368,7 @@ fn hot_work_lifecycle_is_resident_while_graph_maintenance_stays_deferred() {
             "hot Work lifecycle schema must be directly callable: {essential}"
         );
     }
-    for core in [
-        "inspect_work_plan",
-        "propose_work_plan",
-        "inspect_work_criteria",
-        "propose_work_criteria",
-    ] {
+    for core in ["inspect_work_plan", "propose_work_plan"] {
         assert!(
             !always_load.contains(core) && deferred.contains(core),
             "durable Work graph maintenance must remain discoverable without taxing every request: {core}"

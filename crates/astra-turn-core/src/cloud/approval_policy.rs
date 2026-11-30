@@ -749,6 +749,23 @@ pub(crate) fn shell_command_paths<'a>(
             None,
             &[("--files0-from", PathOption::Read)],
         )),
+        "du" => Some(text_input_paths(
+            args,
+            "BdIt",
+            &[
+                "block-size",
+                "exclude",
+                "max-depth",
+                "threshold",
+                "time-style",
+            ],
+            Some("time"),
+            &[
+                ("-X", PathOption::Read),
+                ("--exclude-from", PathOption::Read),
+                ("--files0-from", PathOption::Read),
+            ],
+        )),
         "file" => Some(text_input_paths(
             args,
             "eFP",
@@ -895,8 +912,9 @@ fn text_input_paths<'a>(
                 .split_once('=')
                 .map_or((&arg[2..], None), |(option, value)| (option, Some(value)));
             let path_option = path_options.iter().find(|(name, _)| {
-                name.strip_prefix("--")
-                    .is_some_and(|name| name.starts_with(option))
+                name.strip_prefix("--").is_some_and(|name| {
+                    name == option || (!long_values.contains(&option) && name.starts_with(option))
+                })
             });
             if let Some((_, role)) = path_option {
                 let value = if matches!(role, PathOption::ReadPositionals) {

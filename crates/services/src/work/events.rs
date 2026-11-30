@@ -1,6 +1,6 @@
 use super::{
-    CriterionSetRevision, GoalRevision, GraphRevision, WorkBranchId, WorkBranchRevision,
-    WorkChangeRef, WorkDomainError, WorkId, WorkOwnerId, WorkRevision,
+    GoalRevision, GraphRevision, WorkBranchId, WorkBranchRevision, WorkChangeRef, WorkDomainError,
+    WorkId, WorkOwnerId, WorkRevision,
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -34,72 +34,33 @@ impl WorkEventSeq {
 #[serde(rename_all = "snake_case")]
 pub enum WorkEventKind {
     WorkCreated,
-    CriteriaAccepted,
-    BranchBasisAdopted,
     GraphReplaced,
     DeliveryBranchSelected,
     BranchArchived,
     BranchRestored,
     SubjectChanged,
-    PlanProposed,
-    CriteriaProposed,
-    ProposalRejected,
-    CheckRecorded,
-    GapsAccepted,
-    RunCompleted,
-    RunDelegated,
-    RunFailed,
-    RunCancelled,
-    RecoveryPointCaptured,
-    RuntimeEventsExpired,
 }
 
 impl WorkEventKind {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::WorkCreated => "work_created",
-            Self::CriteriaAccepted => "criteria_accepted",
-            Self::BranchBasisAdopted => "branch_basis_adopted",
             Self::GraphReplaced => "graph_replaced",
             Self::DeliveryBranchSelected => "delivery_branch_selected",
             Self::BranchArchived => "branch_archived",
             Self::BranchRestored => "branch_restored",
             Self::SubjectChanged => "subject_changed",
-            Self::PlanProposed => "plan_proposed",
-            Self::CriteriaProposed => "criteria_proposed",
-            Self::ProposalRejected => "proposal_rejected",
-            Self::CheckRecorded => "check_recorded",
-            Self::GapsAccepted => "gaps_accepted",
-            Self::RunCompleted => "run_completed",
-            Self::RunDelegated => "run_delegated",
-            Self::RunFailed => "run_failed",
-            Self::RunCancelled => "run_cancelled",
-            Self::RecoveryPointCaptured => "recovery_point_captured",
-            Self::RuntimeEventsExpired => "runtime_events_expired",
         }
     }
 
     pub(crate) fn from_persisted(value: &str) -> Option<Self> {
         match value {
             "work_created" => Some(Self::WorkCreated),
-            "criteria_accepted" => Some(Self::CriteriaAccepted),
-            "branch_basis_adopted" => Some(Self::BranchBasisAdopted),
             "graph_replaced" => Some(Self::GraphReplaced),
             "delivery_branch_selected" => Some(Self::DeliveryBranchSelected),
             "branch_archived" => Some(Self::BranchArchived),
             "branch_restored" => Some(Self::BranchRestored),
             "subject_changed" => Some(Self::SubjectChanged),
-            "plan_proposed" => Some(Self::PlanProposed),
-            "criteria_proposed" => Some(Self::CriteriaProposed),
-            "proposal_rejected" => Some(Self::ProposalRejected),
-            "check_recorded" => Some(Self::CheckRecorded),
-            "gaps_accepted" => Some(Self::GapsAccepted),
-            "run_completed" => Some(Self::RunCompleted),
-            "run_delegated" => Some(Self::RunDelegated),
-            "run_failed" => Some(Self::RunFailed),
-            "run_cancelled" => Some(Self::RunCancelled),
-            "recovery_point_captured" => Some(Self::RecoveryPointCaptured),
-            "runtime_events_expired" => Some(Self::RuntimeEventsExpired),
             _ => None,
         }
     }
@@ -146,7 +107,6 @@ pub struct WorkEventRecord {
     pub kind: WorkEventKind,
     pub work_revision: Option<WorkRevision>,
     pub goal_revision: Option<GoalRevision>,
-    pub criterion_set_revision: Option<CriterionSetRevision>,
     pub branch_revision: Option<WorkBranchRevision>,
     pub graph_revision: Option<GraphRevision>,
     pub source_ref: WorkChangeRef,
@@ -160,7 +120,6 @@ pub struct WorkEventPage {
     pub next_after_event_seq: Option<WorkEventSeq>,
     pub event_head: WorkEventSeq,
     pub retained_from_event_seq: WorkEventSeq,
-    pub seen_through_event_seq: Option<WorkEventSeq>,
     pub coverage: WorkEventCoverage,
     pub has_more: bool,
     pub events: Vec<WorkEventRecord>,
@@ -173,7 +132,6 @@ pub(crate) struct NewWorkEvent {
     pub kind: WorkEventKind,
     pub work_revision: Option<WorkRevision>,
     pub goal_revision: Option<GoalRevision>,
-    pub criterion_set_revision: Option<CriterionSetRevision>,
     pub branch_revision: Option<WorkBranchRevision>,
     pub graph_revision: Option<GraphRevision>,
     pub source_ref: WorkChangeRef,

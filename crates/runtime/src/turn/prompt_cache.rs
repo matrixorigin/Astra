@@ -379,8 +379,6 @@ mod tests {
             "agent_fanout",
             "inspect_work_plan",
             "propose_work_plan",
-            "inspect_work_criteria",
-            "propose_work_criteria",
             "lsp",
             "web_search",
             "web_fetch",

@@ -1,24 +1,26 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 
 type UseVisiblePollOptions = {
   enabled: boolean;
-  intervalMs: number;
-  maximumIntervalMs: number;
+  intervalMs: number | null;
+  maximumIntervalMs?: number;
   immediate?: boolean;
   refresh: () => Promise<boolean>;
 };
 
-/** Run one sequential, jittered poll loop while the document is visible. */
+/** Refresh only while visible. A null interval leaves refresh event-driven. */
 export function useVisiblePoll({
   enabled,
   intervalMs,
-  maximumIntervalMs,
+  maximumIntervalMs = 60_000,
   immediate = false,
   refresh,
 }: UseVisiblePollOptions) {
   const refreshRef = useRef(refresh);
+  const inFlight = useRef<Promise<boolean> | null>(null);
+  const trigger = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     refreshRef.current = refresh;
@@ -28,7 +30,7 @@ export function useVisiblePoll({
     if (!enabled) return;
 
     let cancelled = false;
-    let inFlight = false;
+    let queued = false;
     let failures = 0;
     let timer: number | null = null;
 
@@ -52,23 +54,22 @@ export function useVisiblePoll({
     };
 
     async function run() {
-      if (
-        cancelled ||
-        inFlight ||
-        document.visibilityState !== "visible"
-      ) {
-        return;
+      if (cancelled || document.visibilityState !== "visible") return;
+      clearTimer();
+      if (inFlight.current !== null) {
+        // Keep one follow-up even across effect resets. A cadence change or
+        // visibility event cannot start a second request beside the first.
+        if (queued) return;
+        queued = true;
+        await inFlight.current;
+        queued = false;
+        if (cancelled || document.visibilityState !== "visible") return;
       }
-      inFlight = true;
-      let succeeded = false;
-      try {
-        succeeded = await refreshRef.current();
-      } catch {
-        succeeded = false;
-      } finally {
-        inFlight = false;
-      }
-      if (cancelled) return;
+      const request = Promise.resolve().then(() => refreshRef.current()).catch(() => false);
+      inFlight.current = request;
+      const succeeded = await request;
+      inFlight.current = null;
+      if (cancelled || queued || intervalMs === null) return;
       if (succeeded) {
         failures = 0;
         schedule(intervalMs);
@@ -83,17 +84,21 @@ export function useVisiblePoll({
       if (document.visibilityState === "visible") void run();
     };
 
+    trigger.current = () => void run();
     document.addEventListener("visibilitychange", onVisibilityChange);
     if (immediate) {
       void run();
-    } else {
+    } else if (intervalMs !== null) {
       schedule(intervalMs);
     }
 
     return () => {
       cancelled = true;
+      trigger.current = null;
       clearTimer();
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [enabled, immediate, intervalMs, maximumIntervalMs]);
+
+  return useCallback(() => trigger.current?.(), []);
 }

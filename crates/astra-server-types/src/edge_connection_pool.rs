@@ -178,7 +178,7 @@ pub struct DurablyAdmittedEdgeInvocation<'a> {
         Option<&'a tokio::sync::watch::Sender<Option<ProviderStageDispatchBinding>>>,
     pub execution_ceiling: Option<&'a crate::edge_ws_protocol::EdgeExecutionCeiling>,
     pub approved_bash_write: Option<&'a astra_turn_types::ApprovedBashWrite>,
-    /// Socket selected before a request-scoped provider authorization callback.
+    /// Socket selected for this invocation's admission and authorization.
     pub expected_connection: Option<&'a EdgeConnectionInfo>,
     pub connection_user_id: &'a str,
     pub identity: &'a ToolInvocationIdentity,
@@ -397,6 +397,7 @@ pub struct EdgeConnectionPool {
     pub runner_continuation_waiters:
         Arc<astra_services::inference_execution::runner_wait::RunnerContinuationWaiters>,
 
+    inference_pool_id: uuid::Uuid,
     connections: Arc<DashMap<String, EdgeConnection>>,
     /// Pending tool requests dispatched to edges, keyed by request_id.
     /// Used for reconnection dedup: when an edge reconnects, cloud can
@@ -503,6 +504,7 @@ impl EdgeConnectionPool {
             capacity_rpc: Default::default(),
             runner_continuation_waiters: Arc::default(),
 
+            inference_pool_id: uuid::Uuid::new_v4(),
             connections: Arc::new(DashMap::new()),
             pending_requests: Arc::new(DashMap::new()),
             pending_admission: Arc::new(Mutex::new(())),
@@ -1067,12 +1069,14 @@ impl EdgeConnectionPool {
         .then(|| connection.inference_disconnect.clone())
     }
 
-    pub fn local_inference_connection_ids(&self) -> Vec<String> {
+    pub fn has_local_inference_connection(&self) -> bool {
         self.connections
             .iter()
-            .filter(|entry| entry.inference_enrolled && !entry.sender.is_closed())
-            .map(|entry| entry.connection_id.clone())
-            .collect()
+            .any(|entry| entry.inference_enrolled && !entry.sender.is_closed())
+    }
+
+    pub fn inference_pool_id(&self) -> uuid::Uuid {
+        self.inference_pool_id
     }
 
     pub fn runner_inference_wakeup(
@@ -1332,20 +1336,7 @@ impl EdgeConnectionPool {
             })
             .map(|entry| {
                 let conn = entry.value();
-                let info = EdgeConnectionInfo {
-                    generation: conn.generation,
-                    connection_id: conn.connection_id.clone(),
-                    edge_agent_id: conn.edge_agent_id.clone(),
-                    hostname: conn.hostname.clone(),
-                    workspace_dir: conn.workspace_dir.clone(),
-                    capabilities: conn.capabilities.clone(),
-                    connected_at: conn.connected_at,
-                    workspace_id: conn.workspace_id.clone(),
-                    provider_id: conn.provider_id.clone(),
-                    registry_id: conn.registry_id.clone(),
-                    registry_edge_id: conn.registry_edge_id.clone(),
-                    materialization_id: conn.materialization_id.clone(),
-                };
+                let info = EdgeConnectionInfo::from(conn);
                 (conn.user_id.clone(), info)
             })
     }
@@ -1366,23 +1357,7 @@ impl EdgeConnectionPool {
         });
         let entry = matches.next()?;
         let conn = entry.value();
-        let result = (
-            conn.user_id.clone(),
-            EdgeConnectionInfo {
-                generation: conn.generation,
-                connection_id: conn.connection_id.clone(),
-                edge_agent_id: conn.edge_agent_id.clone(),
-                hostname: conn.hostname.clone(),
-                workspace_dir: conn.workspace_dir.clone(),
-                capabilities: conn.capabilities.clone(),
-                connected_at: conn.connected_at,
-                workspace_id: conn.workspace_id.clone(),
-                provider_id: conn.provider_id.clone(),
-                registry_id: conn.registry_id.clone(),
-                registry_edge_id: conn.registry_edge_id.clone(),
-                materialization_id: conn.materialization_id.clone(),
-            },
-        );
+        let result = (conn.user_id.clone(), EdgeConnectionInfo::from(conn));
         drop(entry);
         matches.next().is_none().then_some(result)
     }
@@ -1396,39 +1371,31 @@ impl EdgeConnectionPool {
         edge_agent_id: &str,
         workspace_id: Option<&str>,
     ) -> Option<EdgeConnectionInfo> {
+        let key = pool_key(user_id, edge_agent_id);
+        let connection = self.connections.get(&key)?;
+        let conn = connection.value();
+        (conn.user_id == user_id
+            && conn.edge_agent_id == edge_agent_id
+            && conn.workspace_id.as_deref() == workspace_id
+            && !conn.sender.is_closed())
+        .then(|| EdgeConnectionInfo::from(conn))
+    }
+
+    pub fn connected_at_for_registry_generation(
+        &self,
+        user_id: &str,
+        edge_agent_id: &str,
+        registry_edge_id: &str,
+    ) -> Option<Instant> {
         self.connections
-            .iter()
-            .find(|entry| {
-                let conn = entry.value();
-                if conn.user_id != user_id
-                    || conn.edge_agent_id != edge_agent_id
-                    || conn.sender.is_closed()
-                {
-                    return false;
-                }
-                match (workspace_id, conn.workspace_id.as_deref()) {
-                    (Some(requested), Some(registered)) => requested == registered,
-                    (None, None) => true,
-                    _ => false,
-                }
+            .get(&pool_key(user_id, edge_agent_id))
+            .filter(|conn| {
+                conn.user_id == user_id
+                    && conn.edge_agent_id == edge_agent_id
+                    && conn.registry_edge_id.as_deref() == Some(registry_edge_id)
+                    && !conn.sender.is_closed()
             })
-            .map(|entry| {
-                let conn = entry.value();
-                EdgeConnectionInfo {
-                    generation: conn.generation,
-                    connection_id: conn.connection_id.clone(),
-                    edge_agent_id: conn.edge_agent_id.clone(),
-                    hostname: conn.hostname.clone(),
-                    workspace_dir: conn.workspace_dir.clone(),
-                    capabilities: conn.capabilities.clone(),
-                    connected_at: conn.connected_at,
-                    workspace_id: conn.workspace_id.clone(),
-                    provider_id: conn.provider_id.clone(),
-                    registry_id: conn.registry_id.clone(),
-                    registry_edge_id: conn.registry_edge_id.clone(),
-                    materialization_id: conn.materialization_id.clone(),
-                }
-            })
+            .map(|conn| conn.connected_at)
     }
 
     /// Get all connected edge agents for a user, regardless of workspace.
@@ -1440,20 +1407,7 @@ impl EdgeConnectionPool {
             .filter(|entry| entry.value().user_id == user_id && !entry.value().sender.is_closed())
             .map(|entry| {
                 let conn = entry.value();
-                EdgeConnectionInfo {
-                    generation: conn.generation,
-                    connection_id: conn.connection_id.clone(),
-                    edge_agent_id: conn.edge_agent_id.clone(),
-                    hostname: conn.hostname.clone(),
-                    workspace_dir: conn.workspace_dir.clone(),
-                    capabilities: conn.capabilities.clone(),
-                    connected_at: conn.connected_at,
-                    workspace_id: conn.workspace_id.clone(),
-                    provider_id: conn.provider_id.clone(),
-                    registry_id: conn.registry_id.clone(),
-                    registry_edge_id: conn.registry_edge_id.clone(),
-                    materialization_id: conn.materialization_id.clone(),
-                }
+                EdgeConnectionInfo::from(conn)
             })
             .collect()
     }
@@ -1484,20 +1438,7 @@ impl EdgeConnectionPool {
             })
             .map(|entry| {
                 let conn = entry.value();
-                EdgeConnectionInfo {
-                    generation: conn.generation,
-                    connection_id: conn.connection_id.clone(),
-                    edge_agent_id: conn.edge_agent_id.clone(),
-                    hostname: conn.hostname.clone(),
-                    workspace_dir: conn.workspace_dir.clone(),
-                    capabilities: conn.capabilities.clone(),
-                    connected_at: conn.connected_at,
-                    workspace_id: conn.workspace_id.clone(),
-                    provider_id: conn.provider_id.clone(),
-                    registry_id: conn.registry_id.clone(),
-                    registry_edge_id: conn.registry_edge_id.clone(),
-                    materialization_id: conn.materialization_id.clone(),
-                }
+                EdgeConnectionInfo::from(conn)
             })
             .collect()
     }
@@ -1644,7 +1585,7 @@ impl EdgeConnectionPool {
                     || conn.registry_id != expected.registry_id
             }) {
                 return Err(EdgeInvocationDeliveryError::NotSent(
-                    "Runner connection changed during provider authorization",
+                    "Runner connection changed before tool delivery",
                 ));
             }
             if let Some(scope) = approved_bash_write {
@@ -2539,6 +2480,25 @@ pub struct EdgeConnectionInfo {
     pub materialization_id: Option<String>,
 }
 
+impl From<&EdgeConnection> for EdgeConnectionInfo {
+    fn from(conn: &EdgeConnection) -> Self {
+        Self {
+            generation: conn.generation,
+            connection_id: conn.connection_id.clone(),
+            edge_agent_id: conn.edge_agent_id.clone(),
+            hostname: conn.hostname.clone(),
+            workspace_dir: conn.workspace_dir.clone(),
+            capabilities: conn.capabilities.clone(),
+            connected_at: conn.connected_at,
+            workspace_id: conn.workspace_id.clone(),
+            provider_id: conn.provider_id.clone(),
+            registry_id: conn.registry_id.clone(),
+            registry_edge_id: conn.registry_edge_id.clone(),
+            materialization_id: conn.materialization_id.clone(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3332,9 +3292,9 @@ mod tests {
         let new = pool.register("alice", "runner", None, None, new_tx);
         assert_ne!(new, alice);
         pool.mark_inference_enrolled("alice", "runner", alice);
-        assert!(pool.local_inference_connection_ids().is_empty());
+        assert!(!pool.has_local_inference_connection());
         pool.mark_inference_enrolled("alice", "runner", new);
-        assert_eq!(pool.local_inference_connection_ids().len(), 1);
+        assert!(pool.has_local_inference_connection());
         assert!(!pool.is_current_inference_connection("alice", "runner", alice));
         assert!(pool.is_current_inference_connection("bob", "runner", bob));
         assert!(pool.get_pending_requests_for_user("alice").is_empty());
@@ -3343,7 +3303,25 @@ mod tests {
             "precheck cannot publish inference capacity"
         );
         drop(_new_rx);
-        assert!(pool.local_inference_connection_ids().is_empty());
+        assert!(!pool.has_local_inference_connection());
+    }
+
+    #[test]
+    fn recovery_ownership_is_shared_by_clones_and_replaced_on_restart() {
+        let pool = EdgeConnectionPool::new();
+        assert_eq!(pool.inference_pool_id(), pool.clone().inference_pool_id());
+        assert_ne!(
+            pool.inference_pool_id(),
+            EdgeConnectionPool::new().inference_pool_id()
+        );
+        assert!(!pool.has_local_inference_connection());
+        let (tx, rx) = mpsc::channel(1);
+        let generation = pool.register("local", "runner", None, None, tx);
+        assert!(!pool.has_local_inference_connection());
+        pool.mark_inference_enrolled("local", "runner", generation);
+        assert!(pool.has_local_inference_connection());
+        drop(rx);
+        assert!(!pool.has_local_inference_connection());
     }
 
     #[tokio::test]

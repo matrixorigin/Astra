@@ -1,7 +1,6 @@
 "use client";
 
 import type {
-  WorkCatalogAttentionV1,
   WorkCatalogEntryV1,
   WorkCatalogPageV1,
 } from "@astra/sdk";
@@ -19,29 +18,8 @@ import { Card } from "@/components/ui/card";
 import { cn } from "@/lib/utils/cn";
 import { useVisiblePoll } from "@/lib/use-visible-poll";
 
-const NOW_REFRESH_INTERVAL_MS = 10_000;
-
-const GROUPS: Array<{
-  attention: WorkCatalogAttentionV1;
-  title: string;
-  description: string;
-}> = [
-  {
-    attention: "needs_review",
-    title: "Needs your review",
-    description: "Astra suggested a completion check; the Work can keep moving while you review it.",
-  },
-  {
-    attention: "updated",
-    title: "New activity",
-    description: "This Work changed since you last opened it.",
-  },
-  {
-    attention: "none",
-    title: "No action needed",
-    description: "These Works are saved and ready to continue when you are.",
-  },
-];
+const ACTIVE_NOW_REFRESH_INTERVAL_MS = 10_000;
+const IDLE_NOW_REFRESH_INTERVAL_MS = 30_000;
 
 export function WorkNowPage({
   page,
@@ -102,9 +80,12 @@ export function WorkNowPage({
     }
   }, []);
 
+  const hasActiveWork = currentPage.entries.some((entry) =>
+    entry.delivery_branch_activity === "working" || entry.delivery_branch_activity === "waiting"
+  );
   useVisiblePoll({
     enabled: isLatest,
-    intervalMs: NOW_REFRESH_INTERVAL_MS,
+    intervalMs: hasActiveWork ? ACTIVE_NOW_REFRESH_INTERVAL_MS : IDLE_NOW_REFRESH_INTERVAL_MS,
     maximumIntervalMs: 60_000,
     refresh: refreshPage,
   });
@@ -131,7 +112,7 @@ export function WorkNowPage({
                 aria-live="polite"
               >
                 {connectionHealthy
-                  ? "Auto-refreshing · about every 10 seconds"
+                  ? "Auto-refreshing"
                   : "Update delayed · showing the last confirmed Work"}
               </p>
             ) : null}
@@ -155,48 +136,19 @@ export function WorkNowPage({
             </h2>
             <p className="mt-2 max-w-md text-sm leading-6 text-text-secondary">
               {isLatest
-                ? "Start with an outcome. Astra keeps the plan, progress, decisions, and evidence together across TUI and Web."
+                ? "Start with an outcome. Astra keeps the plan and progress together across TUI and Web."
                 : "You have reached the end of this bounded Work history."}
             </p>
           </Card>
         ) : (
-          <div className="mt-8 space-y-10">
-            {GROUPS.map((group) => {
-              const entries = currentPage.entries.filter(
-                (entry) => entry.attention === group.attention,
-              );
-              if (entries.length === 0) return null;
-              return (
-                <section key={group.attention} aria-labelledby={`now-${group.attention}`}>
-                  <div className="flex items-end justify-between gap-4">
-                    <div>
-                      <h2
-                        id={`now-${group.attention}`}
-                        className="text-sm font-semibold text-text"
-                      >
-                        {group.title}
-                      </h2>
-                      <p className="mt-1 text-xs leading-5 text-text-muted">
-                        {group.description}
-                      </p>
-                    </div>
-                    <span className="text-xs tabular-nums text-text-muted">
-                      {entries.length}
-                    </span>
-                  </div>
-                  <div className="mt-3 overflow-hidden rounded-card border border-border/80 bg-surface">
-                    {entries.map((entry, index) => (
-                      <WorkRow
-                        key={entry.work_id}
-                        entry={entry}
-                        separated={index > 0}
-                      />
-                    ))}
-                  </div>
-                </section>
-              );
-            })}
-          </div>
+          <section aria-labelledby="recent-work" className="mt-8">
+            <h2 id="recent-work" className="text-sm font-semibold text-text">Recent work</h2>
+            <div className="mt-3 overflow-hidden rounded-card border border-border/80 bg-surface">
+              {currentPage.entries.map((entry, index) => (
+                <WorkRow key={entry.work_id} entry={entry} separated={index > 0} />
+              ))}
+            </div>
+          </section>
         )}
 
         <footer className="mt-8 flex items-center justify-between gap-3 border-t border-border/70 pt-5">
@@ -245,26 +197,12 @@ function WorkRow({
         separated && "border-t border-border/60",
       )}
     >
-      <span
-        className={cn(
-          "size-2 shrink-0 rounded-full",
-          entry.attention === "needs_review"
-            ? "bg-warning"
-            : entry.attention === "updated"
-              ? "bg-accent"
-              : "bg-border-strong",
-        )}
-      />
+      <span className="size-2 shrink-0 rounded-full bg-border-strong" />
       <div className="min-w-0 flex-1">
         <p className="truncate text-sm font-medium text-text">{entry.goal}</p>
         <p className="mt-1 text-xs tabular-nums text-text-muted">
           {activityLabel(entry.delivery_branch_activity)} · {entry.graph_item_count}{" "}
           {entry.graph_item_count === 1 ? "item" : "items"}
-          {entry.pending_decision_count > 0
-            ? ` · ${entry.pending_decision_count} to review`
-            : entry.unseen_event_count > 0
-              ? ` · ${entry.unseen_event_count} new`
-              : " · up to date"}
         </p>
         <p className="mt-1 text-xs font-medium text-accent opacity-0 transition group-hover:opacity-100 group-focus-visible:opacity-100">
           Open Work

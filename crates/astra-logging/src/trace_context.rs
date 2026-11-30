@@ -318,6 +318,7 @@ pub fn llm_span(retry_attempt: u32) -> tracing::Span {
         "llm.call",
         retry.attempt = retry_attempt,
         http.response.status_code = tracing::field::Empty,
+        provider.request.id = tracing::field::Empty,
         error.phase = tracing::field::Empty,
         error.reason = tracing::field::Empty,
     )

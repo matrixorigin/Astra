@@ -168,6 +168,7 @@ pub(crate) async fn lock_connection(
 pub async fn enroll_runner_inference(
     pool: &SharedPool,
     connection: &AuthenticatedRunnerConnection,
+    socket_pool_id: &str,
     protocol_version: u16,
     journal_id: &RunnerInferenceId,
     process_boot_nonce: &RunnerInferenceId,
@@ -208,12 +209,13 @@ pub async fn enroll_runner_inference(
     };
     sqlx::query(
         "UPDATE edge_agent_registry SET inference_journal_id = ?, inference_boot_nonce = ?,
-             inference_edge_id = ?, inference_publication_revision = ?
+             inference_edge_id = ?, inference_pool_id = ?, inference_publication_revision = ?
          WHERE user_id = ? AND edge_agent_id = ? AND edge_id = ?",
     )
     .bind(journal_id.as_str())
     .bind(process_boot_nonce.as_str())
     .bind(&connection.edge_id)
+    .bind(socket_pool_id)
     .bind(revision)
     .bind(&connection.user_id)
     .bind(connection.runner_id.as_str())

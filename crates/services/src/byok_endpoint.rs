@@ -149,48 +149,25 @@ async fn require_endpoint_policies_with_mode(
     if policy == EndpointPolicy::PublicHttps {
         return Ok(());
     }
-    use sqlx::Row;
-    let hosts = urls
+    let endpoints = urls
         .iter()
-        .map(|url| url.host_str().expect("validated endpoint host"))
-        .collect::<std::collections::BTreeSet<_>>();
-    let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
-        "SELECT domain_host, domain_port FROM runtime_llm_trusted_domains WHERE is_enabled = 1 AND domain_host IN (",
-    );
-    {
-        let mut separated = query.separated(", ");
-        for host in hosts {
-            separated.push_bind(host);
-        }
-    }
-    query.push(')');
-    let rows = query
-        .build()
-        .fetch_all(pool)
-        .await
-        .map_err(|_| "Unable to check the model endpoint policy")?;
-    let allowed = rows
-        .iter()
-        .map(|row| {
-            let host: String = row
-                .try_get("domain_host")
-                .map_err(|_| "Unable to check the model endpoint policy")?;
-            let port: Option<i32> = row
-                .try_get("domain_port")
-                .map_err(|_| "Unable to check the model endpoint policy")?;
-            Ok((host, port))
+        .map(|url| {
+            let host = url
+                .host_str()
+                .expect("validated endpoint host")
+                .to_ascii_lowercase();
+            let port = url
+                .port_or_known_default()
+                .expect("validated endpoint port");
+            (host, port)
         })
-        .collect::<Result<Vec<_>, &str>>()?;
-    for url in urls {
-        let host = url.host_str().expect("validated endpoint host");
-        let port = i32::from(
-            url.port_or_known_default()
-                .expect("validated endpoint port"),
-        );
-        if !allowed.iter().any(|(allowed_host, allowed_port)| {
-            allowed_host.eq_ignore_ascii_case(host)
-                && (*allowed_port == Some(port) || (allowed_port.unwrap_or(0) == 0 && port == 443))
-        }) {
+        .collect::<Vec<_>>();
+    let allowed = crate::llm_trusted_domains::enabled_trusted_domains(pool, &endpoints).await?;
+    for (host, port) in endpoints {
+        if !allowed
+            .iter()
+            .any(|(allowed_host, allowed_port)| allowed_host == &host && *allowed_port == port)
+        {
             return Err(format!(
                 "This deployment requires an approved model endpoint; {host}:{port} is not enabled. Contact the administrator."
             ));

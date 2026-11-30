@@ -9,7 +9,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import { StrictMode, type ReactNode } from "react";
 import type { WorkTaskGraphPageV2 } from "@astra/sdk";
-import { emitChatLifecycleChange } from "@/lib/chat-lifecycle-events";
+import { emitChatLifecycleChange, subscribeChatLifecycleChange } from "@/lib/chat-lifecycle-events";
 import { ChatView } from "@/components/app/chat-view";
 import { ToastProvider } from "@/components/ui/toast";
 import { WebApiError } from "@/lib/api/errors";
@@ -41,10 +41,7 @@ function canonicalTaskGraph(): WorkTaskGraphPageV2 {
     scope: "declared_work",
     basis: {
       work_id: "work-1", work_revision: 1, goal_revision: 1, goal: "Review branch",
-      criteria_set_revision: 1, criteria_member_count: 0,
-      criteria_manifest_hash: `sha256:${"a".repeat(64)}`,
-      branch_id: "branch-1", branch_revision: 1, branch_goal_revision: 1,
-      branch_criteria_set_revision: 1, branch_basis_graph_revision: 1,
+      branch_id: "branch-1", branch_revision: 1, branch_goal_revision: 1, branch_basis_graph_revision: 1,
       graph_revision: 1, graph_item_count: 1, graph_edge_count: 0,
       graph_manifest_hash: `sha256:${"b".repeat(64)}`,
     },
@@ -58,7 +55,6 @@ function canonicalTaskGraph(): WorkTaskGraphPageV2 {
         declaration_state: "active",
         execution: { status: "not_started", terminal: false, run: null },
         delivery: { status: "unreported", summary: null, blocker_kind: null, unavailable_capabilities: [] },
-        verification: { status: "unknown", latest_check: null },
       }],
     },
     dependencies: { offset: 0, limit: 128, total: 0, entries: [] },
@@ -2534,14 +2530,25 @@ describe("ChatView deferred-input unhappy paths", () => {
     const stream = new ReadableStream<Uint8Array>({ start(value) { controller = value; } });
     const send = (events: object[]) => controller.enqueue(new TextEncoder().encode(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")));
     const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(stream));
+    const lifecycleChange = vi.fn();
+    const unsubscribe = subscribeChatLifecycleChange(lifecycleChange);
     try {
-      render(<ChatView initial={makeDetail(null)} />);
+      const initial = makeDetail(null);
+      render(<ChatView initial={{
+        ...initial,
+        session: { ...initial.session!, backendSessionId: null, persisted: false },
+      }} />);
       await user.click(screen.getByRole("button", { name: "Submit composer" }));
+      expect(lifecycleChange).not.toHaveBeenCalled();
       await act(async () => send([
+        { type: "session_bound", chat_id: "chat-123", session_id: "created-session" },
+        { type: "session_bound", chat_id: "chat-123", session_id: "created-session" },
         { type: "session_info", session_id: "created-session", run_id: "created-root" },
         { type: "text_delta", content: "Partial POST answer", index: 8 },
       ]));
       await waitFor(() => expect(screen.getByText("Partial POST answer")).toBeInTheDocument());
+      expect(lifecycleChange).toHaveBeenCalledExactlyOnceWith({ action: "create", chatId: "chat-123" });
+      expect(mockGetChat).not.toHaveBeenCalled();
       expect(mockStreamExistingChatRun).not.toHaveBeenCalled();
       expect(screen.getByRole("button", { name: "Stop run" })).toBeEnabled();
       await act(async () => send([{ owner_generation: 4, type: "run_finished", run_id: "created-root", status: "completed", index: 9 },
@@ -2552,7 +2559,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       await waitFor(() => expect(screen.getByText("Authoritative POST answer")).toBeInTheDocument());
       expect(mockStreamChatMessage).toHaveBeenCalledOnce();
       expect(mockStreamExistingChatRun).not.toHaveBeenCalled();
-    } finally { fetch.mockRestore(); }
+    } finally { unsubscribe(); fetch.mockRestore(); }
   });
 
   it.each([

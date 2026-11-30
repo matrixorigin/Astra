@@ -1153,7 +1153,6 @@ impl RuntimeToolExecutor {
             );
         }
         let store = crate::server::semantic_read_observation_runtime::RuntimeSemanticReadObservationStore::new(
-            self.service_pool.clone(),
             limits,
         )
         .map_err(|error| error.to_string())?;
@@ -1228,7 +1227,6 @@ impl RuntimeToolExecutor {
         }
         self.semantic_read_observation_store = Some(
             crate::server::semantic_read_observation_runtime::RuntimeSemanticReadObservationStore::new(
-                self.service_pool.clone(),
                 limits,
             )
             .map_err(|error| error.to_string())?,
@@ -4926,13 +4924,14 @@ impl RuntimeToolExecutor {
         let result = ledger.finish(&identity, &owner_id, result).await;
         lease_heartbeat.stop().await;
         if let (Some(fill), Some(outcome)) = (cache_fill, route_outcome) {
+            let durably_confirmed = result.confirms_dispatched_outcome(&outcome);
             tokio::spawn(async move {
                 crate::server::semantic_read_observation_runtime::settle_fill(
-                    &ledger,
                     &identity,
                     fill.claim,
                     outcome,
                     fill.provider_confirmed,
+                    durably_confirmed,
                 )
                 .await;
             });
@@ -11088,9 +11087,7 @@ pub(crate) mod tests {
         );
         assert!(
             !exec.supports_server_tool_name("inspect_work_plan")
-                && !exec.supports_server_tool_name("propose_work_plan")
-                && !exec.supports_server_tool_name("inspect_work_criteria")
-                && !exec.supports_server_tool_name("propose_work_criteria"),
+                && !exec.supports_server_tool_name("propose_work_plan"),
             "Work planning tools must stay hidden without an owner/session-validated binding"
         );
     }
@@ -11310,12 +11307,19 @@ pub(crate) mod tests {
         let outcome = crate::server::tool_invocation_runtime::terminal_outcome_from_result(&raw);
         let durable = ledger.finish(&first_identity, &dispatch_owner, raw).await;
         assert!(!durable.result.is_error);
+        let durably_confirmed = durable.confirms_dispatched_outcome(&outcome);
+        assert!(durably_confirmed);
+        let different_outcome =
+            crate::server::tool_invocation_runtime::terminal_outcome_from_result(
+                &astra_tools::ToolResult::text("a different provider result".to_string()),
+            );
+        assert!(!durable.confirms_dispatched_outcome(&different_outcome));
         crate::server::semantic_read_observation_runtime::settle_fill(
-            &ledger,
             &first_identity,
             fill,
             outcome,
             true,
+            durably_confirmed,
         )
         .await;
 
@@ -11393,8 +11397,13 @@ pub(crate) mod tests {
         let outcome = crate::server::tool_invocation_runtime::terminal_outcome_from_result(&raw);
         let durable = ledger.finish(&identity, &dispatch_owner, raw).await;
         assert!(!durable.result.is_error);
+        let durably_confirmed = durable.confirms_dispatched_outcome(&outcome);
         crate::server::semantic_read_observation_runtime::settle_fill(
-            &ledger, &identity, fill, outcome, false,
+            &identity,
+            fill,
+            outcome,
+            false,
+            durably_confirmed,
         )
         .await;
 
@@ -11473,12 +11482,14 @@ pub(crate) mod tests {
             durable.result.metadata.as_ref().unwrap()["durable_invocation_state"],
             "outcome_unknown"
         );
+        let durably_confirmed = durable.confirms_dispatched_outcome(&outcome);
+        assert!(!durably_confirmed);
         crate::server::semantic_read_observation_runtime::settle_fill(
-            &ledger,
             &first_identity,
             fill,
             outcome,
             true,
+            durably_confirmed,
         )
         .await;
 
@@ -16188,24 +16199,17 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn bash_nonzero_exit_includes_exit_code() {
-        let (exec, _dir) = test_executor();
-        let result = exec
-            .execute("bash", &json!({"command": "echo nope >&2; exit 42"}))
-            .await;
-        assert!(result.contains("exit code: 42"));
-        assert!(result.contains("stderr:"));
-        assert!(result.contains("nope"));
-    }
-
-    #[tokio::test]
-    async fn bash_nonzero_exit_sets_error_metadata() {
+    async fn bash_nonzero_exit_preserves_output_and_metadata() {
         let (exec, _dir) = test_executor();
         let result = exec
             .execute_with_metadata("bash", &json!({"command": "echo nope >&2; exit 42"}))
             .await;
         assert!(result.is_error, "got: {}", result.output);
-        assert!(result.output.contains("exit code: 42"));
+        assert!(result.output.contains("[exit code: 42]"));
+        assert!(result.output.contains("stderr:\nnope"));
+        let metadata = result.metadata.expect("observed exit metadata");
+        assert_eq!(metadata["exit_code"], 42);
+        assert_eq!(metadata["recovery_evidence"]["cause"], "command_failed");
     }
 
     #[tokio::test]

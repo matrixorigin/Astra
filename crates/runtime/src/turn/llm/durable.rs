@@ -3437,17 +3437,20 @@ impl DurableInferenceLedger {
                     } else {
                         NonstreamSettlementCommand::Terminal(terminal_from_error(&error))
                     };
-                    if matches!(&command, NonstreamSettlementCommand::DeliveryUnknown(_)) {
-                        settlement.handoff(command)?;
-                        return Err(error);
-                    }
-                    if let Err(e) = settlement.settle(command).await {
+                    let settled = if matches!(&command, NonstreamSettlementCommand::DeliveryUnknown(_)) {
+                        settlement.handoff(command)
+                    } else {
+                        settlement.settle(command).await
+                    };
+                    if let Err(e) = settled {
                         tracing::error!(
                             %error,
                             %e,
-                            "LLM call failed and its provider attempt terminal was recorded, but logical invocation settlement failed"
+                            "logical invocation settlement failed after a model error"
                         );
-                        return Err(e);
+                        return Err(super::client::preserve_provider_response_evidence(
+                            e, &error,
+                        ));
                     }
                     Err(error)
                 }
@@ -8672,40 +8675,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn logical_mirror_failure_cannot_drop_confirmed_settlement_debt() {
+    async fn nonstream_logical_mirror_failure_keeps_http_evidence_and_settlement_debt() {
+        const REQUEST_ID: &str = "req_0123456789abcdef";
+        let base = spawn_test_server(Router::new().route(
+            "/chat/completions",
+            post(|| async {
+                Response::builder()
+                    .status(403)
+                    .header("x-request-id", REQUEST_ID)
+                    .body(Body::from("private provider body"))
+                    .unwrap()
+            }),
+        ))
+        .await;
         let persistence = Arc::new(FailFirstLogicalTerminalPersistence::default());
-        let plan = test_invocation_plan();
-        persistence
-            .admit_invocation(&plan)
+        let ledger = test_ledger_with_persistence(&base, persistence.clone());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let messages = [serde_json::json!({"role":"user","content":"x"})];
+        let error = ledger
+            .execute_nonstream(
+                &client,
+                test_scope("nonstream-rejection"),
+                test_call(&base, &messages),
+                std::time::Duration::from_secs(2),
+            )
             .await
-            .expect("admit logical invocation");
-        let observer = Arc::new(DurableProviderAttemptObserver::new_with_persistence(
-            persistence.clone(),
-            plan.clone(),
-            astra_services::ModelRequestContextSeed::server_default(),
-        ));
-        let invocation = DurableInferenceInvocation {
-            persistence: persistence.clone(),
-            observer: observer.clone(),
-            plan,
-            settlement_coordinator: observer.settlement_coordinator.clone(),
-            owner_lease: observer.owner_lease.clone(),
-        };
-        let supervisor = NonstreamInvocationSupervisor::start(Arc::new(invocation));
-        let terminal = terminal_from_error(&astra_core::ClassifiedError::new(
-            astra_core::ErrorKind::ServerError,
-            "provider rejected the request",
-        ));
-
-        let error = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            supervisor.settle(NonstreamSettlementCommand::Terminal(terminal.clone())),
-        )
-        .await
-        .expect("foreground logical mirror remains bounded")
-        .expect_err("injected logical mirror failure remains visible");
+            .into_result()
+            .unwrap_err();
 
         assert_eq!(error.kind, astra_core::ErrorKind::DatabaseError);
+        assert!(is_ledger_error(&error));
+        let details: serde_json::Value =
+            serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(details["http_status"], 403);
+        assert_eq!(details["request_id"], REQUEST_ID);
         assert!(
             persistence.inner.has_explicit_settlement_debt(),
             "the exact logical settlement must be durable before its mirror begins"
@@ -8714,7 +8717,7 @@ mod tests {
         persistence.inner.assert_quiescent();
         assert_eq!(
             persistence.inner.logical_terminal_statuses(),
-            vec![terminal.status]
+            vec![astra_services::InferenceTerminalStatus::Failed],
         );
     }
 

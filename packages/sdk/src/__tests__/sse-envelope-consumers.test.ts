@@ -23,6 +23,29 @@ test('Work retains explicit validation of an invalid event envelope', async () =
   } finally { stream.close(); }
 });
 
+test.each(['Chat', 'Work'])('%s reports interrupted HTTP error bodies as transport failures', async (surface) => {
+  const body = new ReadableStream({
+    start(controller) { controller.error(new TypeError('Connection reset')); },
+  });
+  const fetch = vi.fn().mockResolvedValue(new Response(body, { status: 409 }));
+  vi.stubGlobal('fetch', fetch);
+  const client = new AstraClient({ baseUrl: 'https://example.test' });
+  const events: unknown[] = [];
+  const callbacks = { onEvent: (event: unknown) => events.push(event) };
+  const stream = surface === 'Chat'
+    ? client.streamChat({ message: 'continue', modelSelection: { offeringId: 'test-model' } }, callbacks)
+    : client.continueWorkBranch('work-1', 'branch-1', {
+      requestId: 'request-1', attachmentId: 'attachment-1', message: 'continue',
+    }, callbacks);
+  try {
+    await waitFor(() => expect(events).toEqual([expect.objectContaining({
+      type: 'error', code: 'stream_observation_interrupted', error_kind: 'stream_transport',
+      http_status: 409, retryable: false,
+    })]));
+    expect(fetch).toHaveBeenCalledTimes(1);
+  } finally { stream.close(); }
+});
+
 test.each([
   [{}, 'Invalid SSE event envelope'],
   [{ type: 'error', message: 'Run replay could not continue', code: 'UNAVAILABLE', error_kind: 'stream_transport', retryable: true }, 'Run replay could not continue'],

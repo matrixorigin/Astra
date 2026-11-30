@@ -1,12 +1,11 @@
 import type {
   WorkBranchOverviewV1,
+  WorkDeliverySummaryV1,
   WorkArchivedBranchPageV1,
   WorkContentHash,
-  WorkCriteriaSummaryV1,
   WorkGraphSummaryV1,
   WorkObservationCoverageGapV1,
   WorkObservationCursorV1,
-  WorkObservationSatisfactionEvidenceRefV1,
   WorkObservationFindingV1,
   WorkObservationReportV1,
   WorkObservationSourceKind,
@@ -22,15 +21,6 @@ import type {
   WorkExecutionTargetV1,
   WorkExecutionTargetPageV1,
   WorkExecutionSwitchOperationV1,
-  WorkRecoveryPointV1,
-  WorkRecoveryPointWorkspaceV1,
-  WorkRecoveryPointArtifactV1,
-  WorkRecoveryPointPageV1,
-  WorkWorkspaceRecoveryArtifactV1,
-  WorkWorkspaceRecoveryBlobV1,
-  WorkWorkspaceRecoveryBasisExpectationV1,
-  WorkWorkspaceRecoveryBasisV1,
-  WorkWorkspaceRecoveryChunkReceiptV1,
   WorkBranchControlBasisV1,
   WorkBranchControlOperationV2,
   WorkBranchCreationOperationV1,
@@ -46,17 +36,6 @@ import type {
   WorkEventKind,
   WorkEventPageV1,
   WorkEventRecordV1,
-  WorkReadCursorReceiptV1,
-  WorkCriteriaCursorV1,
-  WorkCriteriaPageV1,
-  WorkCriterionV1,
-  WorkCriteriaProposalBasisV1,
-  WorkCriteriaProposalDetailV1,
-  WorkCriteriaProposalListV1,
-  WorkCriteriaProposalMemberV1,
-  WorkCriteriaProposalResolutionV1,
-  WorkCriteriaProposalSummaryV1,
-  WorkProposalStatus,
   WorkTaskGraphBasisV1,
   WorkTaskGraphCursorV1,
   WorkTaskGraphDependencyV1,
@@ -104,7 +83,9 @@ export function decodeWorkBranchActivityResponseV1(
       "work_id",
       "branch_id",
       "branch_revision",
+      "event_head",
       "activity",
+      "pause_cursor",
       "observed_at",
     ],
     path,
@@ -112,16 +93,25 @@ export function decodeWorkBranchActivityResponseV1(
   if (object.schema_version !== 1) {
     throw new TypeError(`${path}.schema_version must be 1`);
   }
+  const activity = oneOf(
+    object.activity,
+    ["working", "waiting", "paused", "idle"] as const,
+    `${path}.activity`,
+  );
+  const pauseCursor = object.pause_cursor === null
+    ? null
+    : contentHash(object.pause_cursor, `${path}.pause_cursor`);
+  if ((activity === "paused") !== (pauseCursor !== null)) {
+    throw new TypeError(`${path}.pause_cursor disagrees with activity`);
+  }
   return {
     schema_version: 1,
     work_id: resourceIdentity(object.work_id, `${path}.work_id`),
     branch_id: resourceIdentity(object.branch_id, `${path}.branch_id`),
     branch_revision: positiveRevision(object.branch_revision, `${path}.branch_revision`),
-    activity: oneOf(
-      object.activity,
-      ["working", "waiting", "paused", "idle"] as const,
-      `${path}.activity`,
-    ),
+    event_head: positiveRevision(object.event_head, `${path}.event_head`),
+    activity,
+    pause_cursor: pauseCursor,
     observed_at: timestamp(object.observed_at, `${path}.observed_at`),
   };
 }
@@ -310,500 +300,6 @@ export function decodeWorkExecutionSwitchOperationV1(
     throw new TypeError(`${path} terminal state and completed_generation disagree`);
   }
   return operation;
-}
-
-function decodeWorkRecoveryPoint(value: unknown, path: string): WorkRecoveryPointV1 {
-  const object = exactObject(
-    value,
-    [
-      "schema_version",
-      "work_id",
-      "branch_id",
-      "recovery_point_id",
-      "request_id",
-      "status",
-      "reason",
-      "created_at",
-      "updated_at",
-      "manifest_hash",
-      "work_revision",
-      "branch_revision",
-      "graph_revision",
-      "goal_revision",
-      "criteria_set_revision",
-      "session_cursor",
-      "execution",
-      "workspace",
-      "artifacts",
-      "coverage",
-      "capabilities",
-    ],
-    path,
-  );
-  if (object.schema_version !== 1) {
-    throw new TypeError(`${path}.schema_version must be 1`);
-  }
-  const sessionCursor = exactObject(
-    object.session_cursor,
-    [
-      "completed_turn",
-      "journal_event_seq",
-      "conversation_seq",
-      "canonical_root_hash",
-      "compaction_generation",
-    ],
-    `${path}.session_cursor`,
-  );
-  const execution = exactObject(
-    object.execution,
-    ["placement", "executor_id", "binding_generation"],
-    `${path}.execution`,
-  );
-  const coverage = exactObject(
-    object.coverage,
-    ["session_state", "work_state", "workspace", "run_frontier", "artifacts"],
-    `${path}.coverage`,
-  );
-  const capabilities = exactObject(
-    object.capabilities,
-    [
-      "can_restore_conversation",
-      "can_continue_in_original_environment",
-      "has_portable_workspace",
-      "requires_target_environment_check",
-      "requires_effect_review",
-    ],
-    `${path}.capabilities`,
-  );
-  let workspace: WorkRecoveryPointWorkspaceV1 | null = null;
-  if (object.workspace !== null) {
-    const workspaceObject = exactObject(
-      object.workspace,
-      [
-        "snapshot_id",
-        "logical_workspace_id",
-        "manifest_hash",
-        "content_root",
-        "byte_size",
-        "complete",
-        "artifact_id",
-        "artifact_type",
-        "content_digest",
-      ],
-      `${path}.workspace`,
-    );
-    workspace = {
-      snapshot_id: opaqueIdentity(workspaceObject.snapshot_id, `${path}.workspace.snapshot_id`),
-      logical_workspace_id: opaqueIdentity(
-        workspaceObject.logical_workspace_id,
-        `${path}.workspace.logical_workspace_id`,
-      ),
-      manifest_hash: contentHash(
-        workspaceObject.manifest_hash,
-        `${path}.workspace.manifest_hash`,
-      ),
-      content_root: contentHash(workspaceObject.content_root, `${path}.workspace.content_root`),
-      byte_size: safeIntegerAtLeast(workspaceObject.byte_size, 0, `${path}.workspace.byte_size`),
-      complete: booleanValue(workspaceObject.complete, `${path}.workspace.complete`),
-      artifact_id: opaqueIdentity(workspaceObject.artifact_id, `${path}.workspace.artifact_id`),
-      artifact_type: opaqueIdentity(
-        workspaceObject.artifact_type,
-        `${path}.workspace.artifact_type`,
-      ),
-      content_digest: contentHash(
-        workspaceObject.content_digest,
-        `${path}.workspace.content_digest`,
-      ),
-    };
-  }
-  if (!Array.isArray(object.artifacts) || object.artifacts.length > 256) {
-    throw new TypeError(`${path}.artifacts must contain at most 256 entries`);
-  }
-  const artifacts: WorkRecoveryPointArtifactV1[] = object.artifacts.map((value, index) => {
-    const artifact = exactObject(
-      value,
-      ["artifact_id", "artifact_type", "digest", "location_ref"],
-      `${path}.artifacts[${index}]`,
-    );
-    return {
-      artifact_id: opaqueIdentity(artifact.artifact_id, `${path}.artifacts[${index}].artifact_id`),
-      artifact_type: opaqueIdentity(
-        artifact.artifact_type,
-        `${path}.artifacts[${index}].artifact_type`,
-      ),
-      digest: contentHash(artifact.digest, `${path}.artifacts[${index}].digest`),
-      location_ref: nullableExecutionIdentity(
-        artifact.location_ref,
-        `${path}.artifacts[${index}].location_ref`,
-      ),
-    };
-  });
-  const artifactIds = new Set<string>();
-  for (const artifact of artifacts) {
-    if (artifactIds.has(artifact.artifact_id)) {
-      throw new TypeError(`${path}.artifacts contain a duplicate artifact identity`);
-    }
-    artifactIds.add(artifact.artifact_id);
-  }
-  return {
-    schema_version: 1,
-    work_id: resourceIdentity(object.work_id, `${path}.work_id`),
-    branch_id: resourceIdentity(object.branch_id, `${path}.branch_id`),
-    recovery_point_id: opaqueIdentity(object.recovery_point_id, `${path}.recovery_point_id`),
-    request_id: opaqueIdentity(object.request_id, `${path}.request_id`),
-    status: oneOf(
-      object.status,
-      ["preparing", "captured", "ready", "failed", "aborted"] as const,
-      `${path}.status`,
-    ),
-    reason: oneOf(
-      object.reason,
-      ["user_requested", "before_environment_change", "run_settled", "safe_boundary"] as const,
-      `${path}.reason`,
-    ),
-    created_at: timestamp(object.created_at, `${path}.created_at`),
-    updated_at: timestamp(object.updated_at, `${path}.updated_at`),
-    manifest_hash: contentHash(object.manifest_hash, `${path}.manifest_hash`),
-    work_revision: positiveRevision(object.work_revision, `${path}.work_revision`),
-    branch_revision: positiveRevision(object.branch_revision, `${path}.branch_revision`),
-    graph_revision: positiveRevision(object.graph_revision, `${path}.graph_revision`),
-    goal_revision: positiveRevision(object.goal_revision, `${path}.goal_revision`),
-    criteria_set_revision: positiveRevision(
-      object.criteria_set_revision,
-      `${path}.criteria_set_revision`,
-    ),
-    session_cursor: {
-      completed_turn: boundedCount(
-        sessionCursor.completed_turn,
-        Number.MAX_SAFE_INTEGER,
-        `${path}.session_cursor.completed_turn`,
-      ),
-      journal_event_seq: safeIntegerAtLeast(
-        sessionCursor.journal_event_seq,
-        0,
-        `${path}.session_cursor.journal_event_seq`,
-      ),
-      conversation_seq: safeIntegerAtLeast(
-        sessionCursor.conversation_seq,
-        0,
-        `${path}.session_cursor.conversation_seq`,
-      ),
-      canonical_root_hash: conversationRootHash(
-        sessionCursor.canonical_root_hash,
-        `${path}.session_cursor.canonical_root_hash`,
-      ),
-      compaction_generation: safeIntegerAtLeast(
-        sessionCursor.compaction_generation,
-        0,
-        `${path}.session_cursor.compaction_generation`,
-      ),
-    },
-    execution: {
-      placement: oneOf(
-        execution.placement,
-        ["server", "edge"] as const,
-        `${path}.execution.placement`,
-      ),
-      executor_id: opaqueIdentity(execution.executor_id, `${path}.execution.executor_id`),
-      binding_generation: positiveRevision(
-        execution.binding_generation,
-        `${path}.execution.binding_generation`,
-      ),
-    },
-    workspace,
-    artifacts,
-    coverage: {
-      session_state: booleanValue(coverage.session_state, `${path}.coverage.session_state`),
-      work_state: booleanValue(coverage.work_state, `${path}.coverage.work_state`),
-      workspace: booleanValue(coverage.workspace, `${path}.coverage.workspace`),
-      run_frontier: booleanValue(coverage.run_frontier, `${path}.coverage.run_frontier`),
-      artifacts: booleanValue(coverage.artifacts, `${path}.coverage.artifacts`),
-    },
-    capabilities: {
-      can_restore_conversation: booleanValue(
-        capabilities.can_restore_conversation,
-        `${path}.capabilities.can_restore_conversation`,
-      ),
-      can_continue_in_original_environment: booleanValue(
-        capabilities.can_continue_in_original_environment,
-        `${path}.capabilities.can_continue_in_original_environment`,
-      ),
-      has_portable_workspace: booleanValue(
-        capabilities.has_portable_workspace,
-        `${path}.capabilities.has_portable_workspace`,
-      ),
-      requires_target_environment_check: booleanValue(
-        capabilities.requires_target_environment_check,
-        `${path}.capabilities.requires_target_environment_check`,
-      ),
-      requires_effect_review: booleanValue(
-        capabilities.requires_effect_review,
-        `${path}.capabilities.requires_effect_review`,
-      ),
-    },
-  };
-}
-
-export function decodeWorkRecoveryPointV1(value: unknown): WorkRecoveryPointV1 {
-  return decodeWorkRecoveryPoint(value, "work_recovery_point");
-}
-
-/** Strict decoder for the pre-capture Work/Session basis. */
-export function decodeWorkWorkspaceRecoveryBasisV1(
-  value: unknown,
-): WorkWorkspaceRecoveryBasisV1 {
-  const path = "work_workspace_recovery_basis";
-  const object = exactObject(
-    value,
-    [
-      "schema_version",
-      "work_id",
-      "branch_id",
-      "logical_workspace_id",
-      "work_revision",
-      "branch_revision",
-      "graph_revision",
-      "context_head_hash",
-      "execution_binding_hash",
-      "session_cursor",
-    ],
-    path,
-  );
-  if (object.schema_version !== 1) {
-    throw new TypeError(`${path}.schema_version must be 1`);
-  }
-  const sessionCursor = exactObject(
-    object.session_cursor,
-    [
-      "completed_turn",
-      "journal_event_seq",
-      "conversation_seq",
-      "canonical_root_hash",
-      "compaction_generation",
-    ],
-    `${path}.session_cursor`,
-  );
-  return {
-    schema_version: 1,
-    work_id: resourceIdentity(object.work_id, `${path}.work_id`),
-    branch_id: resourceIdentity(object.branch_id, `${path}.branch_id`),
-    logical_workspace_id: opaqueIdentity(
-      object.logical_workspace_id,
-      `${path}.logical_workspace_id`,
-    ),
-    work_revision: positiveRevision(object.work_revision, `${path}.work_revision`),
-    branch_revision: positiveRevision(object.branch_revision, `${path}.branch_revision`),
-    graph_revision: positiveRevision(object.graph_revision, `${path}.graph_revision`),
-    context_head_hash: contentHash(object.context_head_hash, `${path}.context_head_hash`),
-    execution_binding_hash: contentHash(
-      object.execution_binding_hash,
-      `${path}.execution_binding_hash`,
-    ),
-    session_cursor: {
-      completed_turn: boundedCount(
-        sessionCursor.completed_turn,
-        Number.MAX_SAFE_INTEGER,
-        `${path}.session_cursor.completed_turn`,
-      ),
-      journal_event_seq: safeIntegerAtLeast(
-        sessionCursor.journal_event_seq,
-        0,
-        `${path}.session_cursor.journal_event_seq`,
-      ),
-      conversation_seq: safeIntegerAtLeast(
-        sessionCursor.conversation_seq,
-        0,
-        `${path}.session_cursor.conversation_seq`,
-      ),
-      canonical_root_hash: conversationRootHash(
-        sessionCursor.canonical_root_hash,
-        `${path}.session_cursor.canonical_root_hash`,
-      ),
-      compaction_generation: safeIntegerAtLeast(
-        sessionCursor.compaction_generation,
-        0,
-        `${path}.session_cursor.compaction_generation`,
-      ),
-    },
-  };
-}
-
-/** Strict decoder for a Work-owned, content-addressed workspace package. */
-export function decodeWorkWorkspaceRecoveryArtifactV1(
-  value: unknown,
-): WorkWorkspaceRecoveryArtifactV1 {
-  const path = "work_workspace_recovery_artifact";
-  const object = exactObject(
-    value,
-    [
-      "schema_version",
-      "work_id",
-      "branch_id",
-      "artifact_id",
-      "sealed",
-      "verified",
-      "snapshot_id",
-      "manifest_hash",
-      "content_root",
-      "content_digest",
-      "byte_size",
-      "chunk_count",
-      "snapshot_manifest",
-      "blobs",
-    ],
-    path,
-  );
-  if (object.schema_version !== 1) {
-    throw new TypeError(`${path}.schema_version must be 1`);
-  }
-  const chunkCount = safeIntegerAtLeast(object.chunk_count, 0, `${path}.chunk_count`);
-  const byteSize = safeIntegerAtLeast(object.byte_size, 0, `${path}.byte_size`);
-  if (
-    object.snapshot_manifest === null ||
-    typeof object.snapshot_manifest !== "object" ||
-    Array.isArray(object.snapshot_manifest)
-  ) {
-    throw new TypeError(`${path}.snapshot_manifest must be a JSON object`);
-  }
-  if (!Array.isArray(object.blobs)) {
-    throw new TypeError(`${path}.blobs must be an array`);
-  }
-  const blobs = object.blobs.map((value, index): WorkWorkspaceRecoveryBlobV1 => {
-    const blobPath = `${path}.blobs[${index}]`;
-    const blob = exactObject(
-      value,
-      ["chunk_index", "blob_ref", "digest", "byte_size"],
-      blobPath,
-    );
-    const chunkIndex = safeIntegerAtLeast(blob.chunk_index, 0, `${blobPath}.chunk_index`);
-    const blobRef = opaqueIdentity(blob.blob_ref, `${blobPath}.blob_ref`);
-    if (blobRef.length > 512) {
-      throw new TypeError(`${blobPath}.blob_ref is too long`);
-    }
-    return {
-      chunk_index: chunkIndex,
-      blob_ref: blobRef,
-      digest: contentHash(blob.digest, `${blobPath}.digest`),
-      byte_size: safeIntegerAtLeast(blob.byte_size, 0, `${blobPath}.byte_size`),
-    };
-  });
-  for (let index = 0; index < blobs.length; index += 1) {
-    if (blobs[index]?.chunk_index !== index) {
-      throw new TypeError(`${path}.blobs must have contiguous chunk indexes`);
-    }
-    if (index > 0 && blobs[index - 1]?.blob_ref >= blobs[index]?.blob_ref) {
-      throw new TypeError(`${path}.blobs must be in canonical blob_ref order`);
-    }
-    if (index > 0 && blobs[index - 1]?.digest === blobs[index]?.digest) {
-      throw new TypeError(`${path}.blobs must not repeat a digest`);
-    }
-  }
-  if (blobs.length !== chunkCount) {
-    throw new TypeError(`${path}.blobs must match chunk_count`);
-  }
-  const totalSize = blobs.reduce((total, blob) => {
-    const next = total + blob.byte_size;
-    if (!Number.isSafeInteger(next)) {
-      throw new TypeError(`${path}.blobs total byte size is not a safe integer`);
-    }
-    return next;
-  }, 0);
-  if (totalSize !== byteSize) {
-    throw new TypeError(`${path}.blobs must match byte_size`);
-  }
-  return {
-    schema_version: 1,
-    work_id: resourceIdentity(object.work_id, `${path}.work_id`),
-    branch_id: resourceIdentity(object.branch_id, `${path}.branch_id`),
-    artifact_id: resourceIdentity(object.artifact_id, `${path}.artifact_id`),
-    sealed: booleanValue(object.sealed, `${path}.sealed`),
-    verified: booleanValue(object.verified, `${path}.verified`),
-    snapshot_id: opaqueIdentity(object.snapshot_id, `${path}.snapshot_id`),
-    manifest_hash: contentHash(object.manifest_hash, `${path}.manifest_hash`),
-    content_root: contentHash(object.content_root, `${path}.content_root`),
-    content_digest: contentHash(object.content_digest, `${path}.content_digest`),
-    byte_size: byteSize,
-    chunk_count: chunkCount,
-    snapshot_manifest: object.snapshot_manifest as Record<string, unknown>,
-    blobs,
-  };
-}
-
-/** Strict decoder for an idempotent workspace package chunk upload receipt. */
-export function decodeWorkWorkspaceRecoveryChunkReceiptV1(
-  value: unknown,
-): WorkWorkspaceRecoveryChunkReceiptV1 {
-  const path = "work_workspace_recovery_chunk_receipt";
-  const object = exactObject(
-    value,
-    ["schema_version", "artifact_id", "digest", "byte_size", "inserted"],
-    path,
-  );
-  if (object.schema_version !== 1) {
-    throw new TypeError(`${path}.schema_version must be 1`);
-  }
-  return {
-    schema_version: 1,
-    artifact_id: resourceIdentity(object.artifact_id, `${path}.artifact_id`),
-    digest: contentHash(object.digest, `${path}.digest`),
-    byte_size: safeIntegerAtLeast(object.byte_size, 0, `${path}.byte_size`),
-    inserted: booleanValue(object.inserted, `${path}.inserted`),
-  };
-}
-
-export function decodeWorkRecoveryPointPageV1(value: unknown): WorkRecoveryPointPageV1 {
-  const path = "work_recovery_point_page";
-  const object = exactObject(
-    value,
-    ["schema_version", "work_id", "branch_id", "points", "next_cursor"],
-    path,
-  );
-  if (object.schema_version !== 1) {
-    throw new TypeError(`${path}.schema_version must be 1`);
-  }
-  if (!Array.isArray(object.points) || object.points.length > 256) {
-    throw new TypeError(`${path}.points must contain at most 256 entries`);
-  }
-  const points = object.points.map((point, index) =>
-    decodeWorkRecoveryPoint(point, `${path}.points[${index}]`),
-  );
-  const pointIds = new Set<string>();
-  for (const point of points) {
-    if (point.work_id !== resourceIdentity(object.work_id, `${path}.work_id`)) {
-      throw new TypeError(`${path}.points contain a different Work identity`);
-    }
-    if (point.branch_id !== resourceIdentity(object.branch_id, `${path}.branch_id`)) {
-      throw new TypeError(`${path}.points contain a different branch identity`);
-    }
-    if (pointIds.has(point.recovery_point_id)) {
-      throw new TypeError(`${path}.points contain a duplicate recovery point`);
-    }
-    pointIds.add(point.recovery_point_id);
-  }
-  const workId = resourceIdentity(object.work_id, `${path}.work_id`);
-  const branchId = resourceIdentity(object.branch_id, `${path}.branch_id`);
-  let nextCursor: WorkRecoveryPointPageV1["next_cursor"] = null;
-  if (object.next_cursor !== null) {
-    const cursor = exactObject(
-      object.next_cursor,
-      ["created_at", "recovery_point_id"],
-      `${path}.next_cursor`,
-    );
-    nextCursor = {
-      created_at: timestamp(cursor.created_at, `${path}.next_cursor.created_at`),
-      recovery_point_id: opaqueIdentity(
-        cursor.recovery_point_id,
-        `${path}.next_cursor.recovery_point_id`,
-      ),
-    };
-  }
-  return {
-    schema_version: 1,
-    work_id: workId,
-    branch_id: branchId,
-    points,
-    next_cursor: nextCursor,
-  };
 }
 
 type WireObject = Record<string, unknown>;
@@ -1084,7 +580,6 @@ function decodeCursor(value: unknown): WorkObservationCursorV1 {
     [
       "work_revision",
       "goal_revision",
-      "criteria_set_revision",
       "delivery_branch_revision",
       "graph_revision",
       "event_head",
@@ -1094,10 +589,6 @@ function decodeCursor(value: unknown): WorkObservationCursorV1 {
   return {
     work_revision: positiveRevision(object.work_revision, "report.as_of.work_revision"),
     goal_revision: positiveRevision(object.goal_revision, "report.as_of.goal_revision"),
-    criteria_set_revision: positiveRevision(
-      object.criteria_set_revision,
-      "report.as_of.criteria_set_revision",
-    ),
     delivery_branch_revision: positiveRevision(
       object.delivery_branch_revision,
       "report.as_of.delivery_branch_revision",
@@ -1110,7 +601,6 @@ function decodeCursor(value: unknown): WorkObservationCursorV1 {
 const REVISION_SOURCE_KINDS = [
   "work",
   "goal",
-  "criterion_set",
   "delivery_branch",
   "graph",
 ] as const;
@@ -1133,7 +623,7 @@ function decodeSourceRevision(
     SOURCE_KINDS,
     `${path}.source`,
   );
-  if (source === "criterion_set" || source === "graph") {
+  if (source === "graph") {
     const object = exactObject(value, ["source", "revision", "content_hash"], path);
     return {
       source,
@@ -1171,26 +661,6 @@ function decodeCoverageGap(
   };
 }
 
-function decodeCriteria(value: unknown): WorkCriteriaSummaryV1 {
-  const object = exactObject(
-    value,
-    ["revision", "member_count", "manifest_hash"],
-    "report.overview.criteria",
-  );
-  return {
-    revision: positiveRevision(object.revision, "report.overview.criteria.revision"),
-    member_count: boundedCount(
-      object.member_count,
-      128,
-      "report.overview.criteria.member_count",
-    ),
-    manifest_hash: contentHash(
-      object.manifest_hash,
-      "report.overview.criteria.manifest_hash",
-    ),
-  };
-}
-
 function decodeBranch(value: unknown): WorkBranchOverviewV1 {
   const path = "report.overview.delivery_branch";
   const object = exactObject(
@@ -1203,8 +673,6 @@ function decodeBranch(value: unknown): WorkBranchOverviewV1 {
       "fork_cursor",
       "goal_revision_ref",
       "goal_alignment",
-      "criteria_set_revision_ref",
-      "criteria_alignment",
       "basis_graph_revision",
       "current_graph_revision",
       "retention_state",
@@ -1247,15 +715,6 @@ function decodeBranch(value: unknown): WorkBranchOverviewV1 {
       ["current", "behind"] as const,
       `${path}.goal_alignment`,
     ),
-    criteria_set_revision_ref: positiveRevision(
-      object.criteria_set_revision_ref,
-      `${path}.criteria_set_revision_ref`,
-    ),
-    criteria_alignment: oneOf(
-      object.criteria_alignment,
-      ["current", "behind"] as const,
-      `${path}.criteria_alignment`,
-    ),
     basis_graph_revision: basisGraphRevision,
     current_graph_revision: currentGraphRevision,
     retention_state: oneOf(
@@ -1297,105 +756,25 @@ function decodeGraph(value: unknown): WorkGraphSummaryV1 {
 
 function decodeDelivery(
   value: unknown,
-  criteria: WorkCriteriaSummaryV1,
   branch: WorkBranchOverviewV1,
-): WorkOverviewV1["delivery"] {
+): WorkDeliverySummaryV1 {
   const path = "report.overview.delivery";
-  const object = exactObject(
-    value,
-    [
-      "status",
-      "required_criterion_count",
-      "satisfied_criterion_count",
-      "fresh_check_count",
-      "accepted_gap_count",
-      "remaining_criterion_count",
-      "subject_revision",
-      "freshness_valid_until",
-    ],
-    path,
-  );
+  const object = exactObject(value, ["status", "subject_revision"], path);
   const status = oneOf(
     object.status,
-    [
-      "criteria_not_accepted",
-      "branch_basis_out_of_date",
-      "subject_unavailable",
-      "verification_required",
-      "ready_for_review",
-    ] as const,
+    ["branch_basis_out_of_date", "subject_unavailable", "ready_for_review"] as const,
     `${path}.status`,
   );
-  const required = boundedCount(
-    object.required_criterion_count,
-    128,
-    `${path}.required_criterion_count`,
-  );
-  const satisfied = boundedCount(
-    object.satisfied_criterion_count,
-    required,
-    `${path}.satisfied_criterion_count`,
-  );
-  const freshChecks = boundedCount(
-    object.fresh_check_count,
-    required,
-    `${path}.fresh_check_count`,
-  );
-  const acceptedGaps = boundedCount(
-    object.accepted_gap_count,
-    required,
-    `${path}.accepted_gap_count`,
-  );
-  const remaining = boundedCount(
-    object.remaining_criterion_count,
-    required,
-    `${path}.remaining_criterion_count`,
-  );
-  const subjectRevision =
-    object.subject_revision === null
-      ? null
-      : contentHash(object.subject_revision, `${path}.subject_revision`);
-  const freshnessValidUntil = nullableTimestamp(
-    object.freshness_valid_until,
-    `${path}.freshness_valid_until`,
-  );
-  if (
-    required !== criteria.member_count ||
-    satisfied !== freshChecks + acceptedGaps ||
-    remaining !== required - satisfied
-  ) {
-    throw new TypeError(`${path} criterion counts are incoherent`);
+  const subjectRevision = object.subject_revision === null
+    ? null
+    : contentHash(object.subject_revision, `${path}.subject_revision`);
+  const expected = branch.goal_alignment === "behind"
+    ? "branch_basis_out_of_date"
+    : subjectRevision === null ? "subject_unavailable" : "ready_for_review";
+  if (status !== expected || (status === "branch_basis_out_of_date" && subjectRevision !== null)) {
+    throw new TypeError(`${path} disagrees with the branch basis and result`);
   }
-  const basisCurrent =
-    branch.goal_alignment === "current" && branch.criteria_alignment === "current";
-  const preVerification =
-    status === "criteria_not_accepted" ||
-    status === "branch_basis_out_of_date" ||
-    status === "subject_unavailable";
-  if (
-    (status === "criteria_not_accepted") !== (required === 0) ||
-    (status === "branch_basis_out_of_date") !== (required > 0 && !basisCurrent) ||
-    (status === "subject_unavailable" && (required === 0 || !basisCurrent)) ||
-    ((status === "verification_required" || status === "ready_for_review") &&
-      (required === 0 || !basisCurrent || subjectRevision === null)) ||
-    (status === "verification_required" && remaining === 0) ||
-    (status === "ready_for_review" && remaining !== 0) ||
-    (freshnessValidUntil !== null && freshChecks === 0) ||
-    (preVerification &&
-      (subjectRevision !== null || satisfied !== 0 || freshChecks !== 0 || acceptedGaps !== 0))
-  ) {
-    throw new TypeError(`${path} status disagrees with its exact delivery basis`);
-  }
-  return {
-    status,
-    required_criterion_count: required,
-    satisfied_criterion_count: satisfied,
-    fresh_check_count: freshChecks,
-    accepted_gap_count: acceptedGaps,
-    remaining_criterion_count: remaining,
-    subject_revision: subjectRevision,
-    freshness_valid_until: freshnessValidUntil,
-  };
+  return { status, subject_revision: subjectRevision };
 }
 
 function decodeOverview(value: unknown): WorkOverviewV1 {
@@ -1408,7 +787,6 @@ function decodeOverview(value: unknown): WorkOverviewV1 {
       "project_id",
       "original_intent_ref",
       "goal",
-      "criteria",
       "delivery_branch",
       "graph",
       "delivery",
@@ -1420,7 +798,6 @@ function decodeOverview(value: unknown): WorkOverviewV1 {
     path,
   );
   const goal = exactObject(object.goal, ["revision", "goal"], `${path}.goal`);
-  const criteria = decodeCriteria(object.criteria);
   const deliveryBranch = decodeBranch(object.delivery_branch);
   const overview: WorkOverviewV1 = {
     work_id: resourceIdentity(object.work_id, `${path}.work_id`),
@@ -1437,10 +814,9 @@ function decodeOverview(value: unknown): WorkOverviewV1 {
       revision: positiveRevision(goal.revision, `${path}.goal.revision`),
       goal: nonEmptyString(goal.goal, `${path}.goal.goal`),
     },
-    criteria,
     delivery_branch: deliveryBranch,
     graph: decodeGraph(object.graph),
-    delivery: decodeDelivery(object.delivery, criteria, deliveryBranch),
+    delivery: decodeDelivery(object.delivery, deliveryBranch),
     event_head: positiveRevision(object.event_head, `${path}.event_head`),
     retention_state: oneOf(
       object.retention_state,
@@ -1463,16 +839,6 @@ function decodeOverview(value: unknown): WorkOverviewV1 {
   ) {
     throw new TypeError(`${path}.delivery_branch has incoherent Goal alignment`);
   }
-  const expectedCriteriaAlignment =
-    overview.delivery_branch.criteria_set_revision_ref === overview.criteria.revision
-      ? "current"
-      : "behind";
-  if (
-    overview.delivery_branch.criteria_set_revision_ref > overview.criteria.revision ||
-    overview.delivery_branch.criteria_alignment !== expectedCriteriaAlignment
-  ) {
-    throw new TypeError(`${path}.delivery_branch has incoherent criteria alignment`);
-  }
   if (overview.delivery_branch.current_graph_revision !== overview.graph.revision) {
     throw new TypeError(`${path}.graph does not match the delivery branch head`);
   }
@@ -1492,10 +858,8 @@ function decodeObservationFinding(value: unknown): WorkObservationFindingV1 {
     fact_code: oneOf(
       object.fact_code,
       [
-        "criteria_not_accepted",
         "branch_basis_out_of_date",
         "subject_unavailable",
-        "verification_required",
         "ready_for_review",
       ] as const,
       `${path}.fact_code`,
@@ -1503,61 +867,13 @@ function decodeObservationFinding(value: unknown): WorkObservationFindingV1 {
     cause_code: oneOf(
       object.cause_code,
       [
-        "accepted_criteria_empty",
         "branch_basis_stale",
         "current_subject_missing",
-        "current_evidence_incomplete",
-        "current_evidence_complete",
+        "current_subject_available",
       ] as const,
       `${path}.cause_code`,
     ),
   };
-}
-
-function decodeObservationSatisfactionEvidenceRef(
-  value: unknown,
-  index: number,
-): WorkObservationSatisfactionEvidenceRefV1 {
-  const path = `report.satisfaction_evidence_refs[${index}]`;
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new TypeError(`${path} must be an object`);
-  }
-  const kind = oneOf(
-    (value as Record<string, unknown>).kind,
-    ["check_run", "acceptance_decision"] as const,
-    `${path}.kind`,
-  );
-  const fields =
-    kind === "check_run"
-      ? ["kind", "criterion", "check_run_id", "payload_hash"]
-      : ["kind", "criterion", "decision_id", "payload_hash"];
-  const object = exactObject(value, fields, path);
-  const criterion = exactObject(
-    object.criterion,
-    ["criterion_id", "revision"],
-    `${path}.criterion`,
-  );
-  const basis = {
-    criterion: {
-      criterion_id: resourceIdentity(
-        criterion.criterion_id,
-        `${path}.criterion.criterion_id`,
-      ),
-      revision: positiveRevision(criterion.revision, `${path}.criterion.revision`),
-    },
-    payload_hash: contentHash(object.payload_hash, `${path}.payload_hash`),
-  };
-  return kind === "check_run"
-    ? {
-        kind,
-        ...basis,
-        check_run_id: resourceIdentity(object.check_run_id, `${path}.check_run_id`),
-      }
-    : {
-        kind,
-        ...basis,
-        decision_id: resourceIdentity(object.decision_id, `${path}.decision_id`),
-      };
 }
 
 /** Strict decoder for the exact Work read major. Unknown or incoherent fields fail closed. */
@@ -1574,7 +890,6 @@ export function decodeWorkObservationReportV1(value: unknown): WorkObservationRe
       "coherence",
       "coverage_gaps",
       "finding",
-      "satisfaction_evidence_refs",
       "overview",
     ],
     "report",
@@ -1615,11 +930,9 @@ export function decodeWorkObservationReportV1(value: unknown): WorkObservationRe
   }
   const finding = decodeObservationFinding(object.finding);
   const expectedFindingByStatus = {
-    criteria_not_accepted: ["criteria_not_accepted", "accepted_criteria_empty"],
     branch_basis_out_of_date: ["branch_basis_out_of_date", "branch_basis_stale"],
     subject_unavailable: ["subject_unavailable", "current_subject_missing"],
-    verification_required: ["verification_required", "current_evidence_incomplete"],
-    ready_for_review: ["ready_for_review", "current_evidence_complete"],
+    ready_for_review: ["ready_for_review", "current_subject_available"],
   } as const;
   const expectedFinding = expectedFindingByStatus[overview.delivery.status];
   if (
@@ -1628,40 +941,9 @@ export function decodeWorkObservationReportV1(value: unknown): WorkObservationRe
   ) {
     throw new TypeError("report finding disagrees with its deterministic delivery facts");
   }
-  if (
-    !Array.isArray(object.satisfaction_evidence_refs) ||
-    object.satisfaction_evidence_refs.length > 128
-  ) {
-    throw new TypeError("report.satisfaction_evidence_refs is not bounded");
-  }
-  const satisfactionEvidenceRefs = object.satisfaction_evidence_refs.map(
-    decodeObservationSatisfactionEvidenceRef,
-  );
-  const evidenceCriteria = new Set(
-    satisfactionEvidenceRefs.map(
-      (evidence) =>
-        `${evidence.criterion.criterion_id}@${evidence.criterion.revision}`,
-    ),
-  );
-  const checkCount = satisfactionEvidenceRefs.filter(
-    (evidence) => evidence.kind === "check_run",
-  ).length;
-  const acceptanceCount = satisfactionEvidenceRefs.length - checkCount;
-  if (
-    evidenceCriteria.size !== satisfactionEvidenceRefs.length ||
-    satisfactionEvidenceRefs.length !== overview.delivery.satisfied_criterion_count ||
-    checkCount !== overview.delivery.fresh_check_count ||
-    acceptanceCount !== overview.delivery.accepted_gap_count
-  ) {
-    throw new TypeError(
-      "report satisfaction evidence refs disagree with delivery coverage",
-    );
-  }
-
   const expectedRevisions = {
     work: asOf.work_revision,
     goal: asOf.goal_revision,
-    criterion_set: asOf.criteria_set_revision,
     delivery_branch: asOf.delivery_branch_revision,
     graph: asOf.graph_revision,
   };
@@ -1678,19 +960,14 @@ export function decodeWorkObservationReportV1(value: unknown): WorkObservationRe
   if (
     overview.work_revision !== asOf.work_revision ||
     overview.goal.revision !== asOf.goal_revision ||
-    overview.criteria.revision !== asOf.criteria_set_revision ||
     overview.delivery_branch.branch_revision !== asOf.delivery_branch_revision ||
     overview.graph.revision !== asOf.graph_revision ||
     overview.event_head !== asOf.event_head
   ) {
     throw new TypeError("report overview disagrees with the causal cursor");
   }
-  const criterionSource = sourceByKind.get("criterion_set");
   const graphSource = sourceByKind.get("graph");
   if (
-    !criterionSource ||
-    !("content_hash" in criterionSource) ||
-    criterionSource.content_hash !== overview.criteria.manifest_hash ||
     !graphSource ||
     !("content_hash" in graphSource) ||
     graphSource.content_hash !== overview.graph.manifest_hash
@@ -1708,67 +985,17 @@ export function decodeWorkObservationReportV1(value: unknown): WorkObservationRe
     coherence,
     coverage_gaps: coverageGaps,
     finding,
-    satisfaction_evidence_refs: satisfactionEvidenceRefs,
     overview,
-  };
-}
-
-/** Strict decoder for the monotonic Work read-cursor receipt. */
-export function decodeWorkReadCursorReceiptV1(
-  value: unknown,
-): WorkReadCursorReceiptV1 {
-  const path = "work_read_cursor_receipt";
-  const object = exactObject(
-    value,
-    [
-      "schema_version",
-      "work_id",
-      "through_event_seq",
-      "receipt_revision",
-      "receipt_hash",
-      "updated_at",
-    ],
-    path,
-  );
-  if (object.schema_version !== 1) {
-    throw new TypeError(`${path}.schema_version is unsupported`);
-  }
-  return {
-    schema_version: 1,
-    work_id: resourceIdentity(object.work_id, `${path}.work_id`),
-    through_event_seq: positiveRevision(
-      object.through_event_seq,
-      `${path}.through_event_seq`,
-    ),
-    receipt_revision: positiveRevision(
-      object.receipt_revision,
-      `${path}.receipt_revision`,
-    ),
-    receipt_hash: contentHash(object.receipt_hash, `${path}.receipt_hash`),
-    updated_at: timestamp(object.updated_at, `${path}.updated_at`),
   };
 }
 
 const EVENT_KINDS = [
   "work_created",
-  "criteria_accepted",
-  "branch_basis_adopted",
   "graph_replaced",
   "delivery_branch_selected",
   "branch_archived",
   "branch_restored",
   "subject_changed",
-  "plan_proposed",
-  "criteria_proposed",
-  "proposal_rejected",
-  "check_recorded",
-  "gaps_accepted",
-  "run_completed",
-  "run_delegated",
-  "run_failed",
-  "run_cancelled",
-  "recovery_point_captured",
-  "runtime_events_expired",
 ] as const satisfies readonly WorkEventKind[];
 
 function nullableRevision(value: unknown, path: string): number | null {
@@ -1785,7 +1012,6 @@ function decodeWorkEvent(value: unknown, index: number): WorkEventRecordV1 {
       "kind",
       "work_revision",
       "goal_revision",
-      "criterion_set_revision",
       "branch_revision",
       "graph_revision",
       "source_ref",
@@ -1802,10 +1028,6 @@ function decodeWorkEvent(value: unknown, index: number): WorkEventRecordV1 {
     kind: oneOf(object.kind, EVENT_KINDS, `${path}.kind`),
     work_revision: nullableRevision(object.work_revision, `${path}.work_revision`),
     goal_revision: nullableRevision(object.goal_revision, `${path}.goal_revision`),
-    criterion_set_revision: nullableRevision(
-      object.criterion_set_revision,
-      `${path}.criterion_set_revision`,
-    ),
     branch_revision: nullableRevision(
       object.branch_revision,
       `${path}.branch_revision`,
@@ -1828,7 +1050,6 @@ export function decodeWorkEventPageV1(value: unknown): WorkEventPageV1 {
       "next_after_event_seq",
       "event_head",
       "retained_from_event_seq",
-      "seen_through_event_seq",
       "coverage",
       "has_more",
       "events",
@@ -1851,10 +1072,6 @@ export function decodeWorkEventPageV1(value: unknown): WorkEventPageV1 {
     object.retained_from_event_seq,
     `${path}.retained_from_event_seq`,
   );
-  const seen = nullableRevision(
-    object.seen_through_event_seq,
-    `${path}.seen_through_event_seq`,
-  );
   if (!Array.isArray(object.events) || object.events.length > 100) {
     throw new TypeError(`${path}.events must be a bounded array`);
   }
@@ -1873,9 +1090,6 @@ export function decodeWorkEventPageV1(value: unknown): WorkEventPageV1 {
   if (next !== expectedNext || (!hasMore && (next ?? effectiveAfter) !== head)) {
     throw new TypeError(`${path} cursor and event tail disagree`);
   }
-  if (seen !== null && seen > head) {
-    throw new TypeError(`${path}.seen_through_event_seq is ahead of the event head`);
-  }
   const coverage = oneOf(
     object.coverage,
     ["complete", "expired"] as const,
@@ -1891,7 +1105,6 @@ export function decodeWorkEventPageV1(value: unknown): WorkEventPageV1 {
     next_after_event_seq: next,
     event_head: head,
     retained_from_event_seq: retained,
-    seen_through_event_seq: seen,
     coverage,
     has_more: hasMore,
     events,
@@ -1929,11 +1142,7 @@ function decodeWorkCatalogEntry(value: unknown, index: number): WorkCatalogEntry
       "delivery_branch_revision",
       "graph_revision",
       "graph_item_count",
-      "pending_decision_count",
       "event_head",
-      "seen_through_event_seq",
-      "unseen_event_count",
-      "attention",
       "delivery_branch_activity",
       "created_at",
       "last_activity_at",
@@ -1941,39 +1150,11 @@ function decodeWorkCatalogEntry(value: unknown, index: number): WorkCatalogEntry
     path,
   );
   const eventHead = positiveRevision(object.event_head, `${path}.event_head`);
-  const seen = nullableRevision(
-    object.seen_through_event_seq,
-    `${path}.seen_through_event_seq`,
-  );
-  const unseen = safeIntegerAtLeast(
-    object.unseen_event_count,
-    0,
-    `${path}.unseen_event_count`,
-  );
-  const pending = boundedCount(
-    object.pending_decision_count,
-    8,
-    `${path}.pending_decision_count`,
-  );
-  const attention = oneOf(
-    object.attention,
-    ["needs_review", "updated", "none"] as const,
-    `${path}.attention`,
-  );
   const deliveryBranchActivity = oneOf(
     object.delivery_branch_activity,
     ["working", "waiting", "paused", "idle"] as const,
     `${path}.delivery_branch_activity`,
   );
-  if (
-    (seen ?? 0) > eventHead ||
-    unseen !== eventHead - (seen ?? 0) ||
-    (attention === "needs_review") !== (pending > 0) ||
-    (attention === "updated") !== (pending === 0 && unseen > 0) ||
-    (attention === "none") !== (pending === 0 && unseen === 0)
-  ) {
-    throw new TypeError(`${path} attention and cursor facts disagree`);
-  }
   const createdAt = timestamp(object.created_at, `${path}.created_at`);
   const lastActivityAt = timestamp(
     object.last_activity_at,
@@ -2000,11 +1181,7 @@ function decodeWorkCatalogEntry(value: unknown, index: number): WorkCatalogEntry
       256,
       `${path}.graph_item_count`,
     ),
-    pending_decision_count: pending,
     event_head: eventHead,
-    seen_through_event_seq: seen,
-    unseen_event_count: unseen,
-    attention,
     delivery_branch_activity: deliveryBranchActivity,
     created_at: createdAt,
     last_activity_at: lastActivityAt,
@@ -2520,7 +1697,6 @@ function decodeWorkBranchCatalogEntryV1(
       "origin_branch_id",
       "fork_cursor",
       "goal_revision_ref",
-      "criteria_set_revision_ref",
       "basis_graph_revision",
       "current_graph_revision",
       "materialization",
@@ -2556,7 +1732,6 @@ function decodeWorkBranchCatalogEntryV1(
   const expectedDimensions = [
     "conversation",
     "goal",
-    "criteria",
     "task_graph",
     "checkpoint",
     "workspace",
@@ -2565,7 +1740,7 @@ function decodeWorkBranchCatalogEntryV1(
   ] as const;
   let materialization: WorkBranchCatalogEntryV1["materialization"] = null;
   if (object.materialization !== null) {
-    if (!Array.isArray(object.materialization) || object.materialization.length !== 8) {
+    if (!Array.isArray(object.materialization) || object.materialization.length !== 7) {
       throw new TypeError(`${path}.materialization must contain every fork dimension`);
     }
     materialization = object.materialization.map((entry, dimensionIndex) => {
@@ -2597,10 +1772,6 @@ function decodeWorkBranchCatalogEntryV1(
     goal_revision_ref: positiveRevision(
       object.goal_revision_ref,
       `${path}.goal_revision_ref`,
-    ),
-    criteria_set_revision_ref: positiveRevision(
-      object.criteria_set_revision_ref,
-      `${path}.criteria_set_revision_ref`,
     ),
     basis_graph_revision: basisGraphRevision,
     current_graph_revision: currentGraphRevision,
@@ -2747,17 +1918,12 @@ function decodeWorkBranchComparisonSide(
 ): WorkBranchComparisonReportV2["left"] {
   const object = exactObject(
     value,
-    ["branch_id", "branch_revision", "is_delivery", "goal_revision_ref", "criteria", "graph", "subject"],
+    ["branch_id", "branch_revision", "is_delivery", "goal_revision_ref", "graph", "subject"],
     path,
   );
   if (typeof object.is_delivery !== "boolean") {
     throw new TypeError(`${path}.is_delivery must be boolean`);
   }
-  const criteria = exactObject(
-    object.criteria,
-    ["revision", "manifest_hash", "member_count"],
-    `${path}.criteria`,
-  );
   const graph = exactObject(
     object.graph,
     ["basis_revision", "current_revision", "manifest_hash", "item_count", "edge_count"],
@@ -2799,11 +1965,6 @@ function decodeWorkBranchComparisonSide(
     branch_revision: positiveRevision(object.branch_revision, `${path}.branch_revision`),
     is_delivery: object.is_delivery,
     goal_revision_ref: positiveRevision(object.goal_revision_ref, `${path}.goal_revision_ref`),
-    criteria: {
-      revision: positiveRevision(criteria.revision, `${path}.criteria.revision`),
-      manifest_hash: contentHash(criteria.manifest_hash, `${path}.criteria.manifest_hash`),
-      member_count: boundedCount(criteria.member_count, 128, `${path}.criteria.member_count`),
-    },
     graph: {
       basis_revision: basisRevision,
       current_revision: currentRevision,
@@ -2830,11 +1991,8 @@ export function decodeWorkBranchComparisonReportV2(
       "blockers",
       "graph_relation",
       "subject_relation",
-      "evidence_relation",
       "left",
       "right",
-      "left_evidence",
-      "right_evidence",
       "coverage_gaps",
     ],
     path,
@@ -2857,7 +2015,7 @@ export function decodeWorkBranchComparisonReportV2(
   };
   const blockers = canonicalStrings(
     object.blockers,
-    ["goal_revision_differs", "criteria_revision_differs"] as const,
+    ["goal_revision_differs"] as const,
     `${path}.blockers`,
   );
   if (object.directly_comparable !== (blockers.length === 0)) {
@@ -2872,22 +2030,12 @@ export function decodeWorkBranchComparisonReportV2(
     ...(left.goal_revision_ref === right.goal_revision_ref
       ? []
       : (["goal_revision_differs"] as const)),
-    ...(left.criteria.revision === right.criteria.revision &&
-    left.criteria.manifest_hash === right.criteria.manifest_hash
-      ? []
-      : (["criteria_revision_differs"] as const)),
   ];
   if (
     blockers.length !== expectedBlockers.length ||
     blockers.some((blocker, index) => blocker !== expectedBlockers[index])
   ) {
     throw new TypeError(`${path}.blockers contradict branch bases`);
-  }
-  if (
-    left.criteria.manifest_hash === right.criteria.manifest_hash &&
-    left.criteria.member_count !== right.criteria.member_count
-  ) {
-    throw new TypeError(`${path} has contradictory criterion manifest counts`);
   }
   const graphRelation = oneOf(
     object.graph_relation,
@@ -2925,61 +2073,6 @@ export function decodeWorkBranchComparisonReportV2(
   if (subjectRelation !== expectedSubjectRelation) {
     throw new TypeError(`${path}.subject_relation contradicts subject facts`);
   }
-  const decodeEvidence = (value: unknown, field: string, requiredCount: number) => {
-    const evidence = exactObject(
-      value,
-      ["manifest_hash", "required_count", "fresh_check_count", "accepted_gap_count"],
-      field,
-    );
-    const decoded = {
-      manifest_hash: contentHash(evidence.manifest_hash, `${field}.manifest_hash`),
-      required_count: boundedCount(evidence.required_count, 128, `${field}.required_count`),
-      fresh_check_count: boundedCount(
-        evidence.fresh_check_count,
-        128,
-        `${field}.fresh_check_count`,
-      ),
-      accepted_gap_count: boundedCount(
-        evidence.accepted_gap_count,
-        128,
-        `${field}.accepted_gap_count`,
-      ),
-    };
-    if (
-      decoded.required_count !== requiredCount ||
-      decoded.fresh_check_count > decoded.required_count ||
-      decoded.accepted_gap_count > decoded.required_count
-    ) {
-      throw new TypeError(`${field} contradicts its criterion-set bounds`);
-    }
-    return decoded;
-  };
-  const leftEvidence = decodeEvidence(
-    object.left_evidence,
-    `${path}.left_evidence`,
-    left.criteria.member_count,
-  );
-  const rightEvidence = decodeEvidence(
-    object.right_evidence,
-    `${path}.right_evidence`,
-    right.criteria.member_count,
-  );
-  const evidenceRelation = oneOf(
-    object.evidence_relation,
-    ["same", "different", "unavailable"] as const,
-    `${path}.evidence_relation`,
-  );
-  const expectedEvidenceRelation =
-    leftEvidence.manifest_hash === rightEvidence.manifest_hash ? "same" : "different";
-  if (
-    evidenceRelation !== expectedEvidenceRelation ||
-    (expectedEvidenceRelation === "same" &&
-      (leftEvidence.required_count !== rightEvidence.required_count ||
-        leftEvidence.fresh_check_count !== rightEvidence.fresh_check_count ||
-        leftEvidence.accepted_gap_count !== rightEvidence.accepted_gap_count))
-  ) {
-    throw new TypeError(`${path}.evidence_relation contradicts evidence facts`);
-  }
   return {
     schema_version: 2,
     work_id: resourceIdentity(object.work_id, `${path}.work_id`),
@@ -2988,11 +2081,8 @@ export function decodeWorkBranchComparisonReportV2(
     blockers,
     graph_relation: graphRelation,
     subject_relation: subjectRelation,
-    evidence_relation: evidenceRelation,
     left,
     right,
-    left_evidence: leftEvidence,
-    right_evidence: rightEvidence,
     coverage_gaps: canonicalStrings(
       object.coverage_gaps,
       ["change_details", "risks", "time_cost"] as const,
@@ -3016,7 +2106,6 @@ export function decodeWorkDeliverySelectionReceiptV1(
       "work_revision",
       "branch_revision",
       "graph_revision",
-      "evidence_manifest_hash",
       "outcome",
     ],
     path,
@@ -3038,10 +2127,6 @@ export function decodeWorkDeliverySelectionReceiptV1(
       `${path}.branch_revision`,
     ),
     graph_revision: positiveRevision(object.graph_revision, `${path}.graph_revision`),
-    evidence_manifest_hash: contentHash(
-      object.evidence_manifest_hash,
-      `${path}.evidence_manifest_hash`,
-    ),
     outcome: oneOf(
       object.outcome,
       ["selected", "already_selected"] as const,
@@ -3236,13 +2321,9 @@ function decodeTaskGraphBasis(value: unknown): WorkTaskGraphBasisV1 {
       "work_revision",
       "goal_revision",
       "goal",
-      "criteria_set_revision",
-      "criteria_member_count",
-      "criteria_manifest_hash",
       "branch_id",
       "branch_revision",
       "branch_goal_revision",
-      "branch_criteria_set_revision",
       "branch_basis_graph_revision",
       "graph_revision",
       "graph_item_count",
@@ -3252,17 +2333,9 @@ function decodeTaskGraphBasis(value: unknown): WorkTaskGraphBasisV1 {
     path,
   );
   const goalRevision = positiveRevision(object.goal_revision, `${path}.goal_revision`);
-  const criteriaRevision = positiveRevision(
-    object.criteria_set_revision,
-    `${path}.criteria_set_revision`,
-  );
   const branchGoalRevision = positiveRevision(
     object.branch_goal_revision,
     `${path}.branch_goal_revision`,
-  );
-  const branchCriteriaRevision = positiveRevision(
-    object.branch_criteria_set_revision,
-    `${path}.branch_criteria_set_revision`,
   );
   const basisGraphRevision = positiveRevision(
     object.branch_basis_graph_revision,
@@ -3281,7 +2354,6 @@ function decodeTaskGraphBasis(value: unknown): WorkTaskGraphBasisV1 {
   );
   if (
     branchGoalRevision > goalRevision ||
-    branchCriteriaRevision > criteriaRevision ||
     graphRevision < basisGraphRevision ||
     graphEdgeCount > (graphItemCount * (graphItemCount - 1)) / 2
   ) {
@@ -3292,20 +2364,9 @@ function decodeTaskGraphBasis(value: unknown): WorkTaskGraphBasisV1 {
     work_revision: positiveRevision(object.work_revision, `${path}.work_revision`),
     goal_revision: goalRevision,
     goal: boundedText(object.goal, 16 * 1024, `${path}.goal`),
-    criteria_set_revision: criteriaRevision,
-    criteria_member_count: boundedCount(
-      object.criteria_member_count,
-      128,
-      `${path}.criteria_member_count`,
-    ),
-    criteria_manifest_hash: contentHash(
-      object.criteria_manifest_hash,
-      `${path}.criteria_manifest_hash`,
-    ),
     branch_id: resourceIdentity(object.branch_id, `${path}.branch_id`),
     branch_revision: positiveRevision(object.branch_revision, `${path}.branch_revision`),
     branch_goal_revision: branchGoalRevision,
-    branch_criteria_set_revision: branchCriteriaRevision,
     branch_basis_graph_revision: basisGraphRevision,
     graph_revision: graphRevision,
     graph_item_count: graphItemCount,
@@ -3351,7 +2412,6 @@ function decodeTaskGraphItem(
       "declaration_state",
       "execution",
       "delivery",
-      "verification",
     ],
     path,
   );
@@ -3497,138 +2557,6 @@ function decodeTaskGraphItem(
   ) {
     throw new TypeError(`${path}.delivery facts are incoherent`);
   }
-  const verificationObject = exactObject(
-    object.verification,
-    ["status", "latest_check"],
-    `${path}.verification`,
-  );
-  const verificationStatus = oneOf(
-    verificationObject.status,
-    ["unknown", "evidence_available", "stale_evidence"] as const,
-    `${path}.verification.status`,
-  );
-  let latestCheck: WorkTaskGraphItemV2["verification"]["latest_check"] = null;
-  if (verificationObject.latest_check !== null) {
-    const checkObject = exactObject(
-      verificationObject.latest_check,
-      [
-        "check_run_id",
-        "criterion",
-        "criterion_set_revision",
-        "graph_revision",
-        "verifier_kind",
-        "outcome",
-        "coverage",
-        "subject_revision",
-        "evidence_ref_count",
-        "produced_at",
-        "expires_at",
-        "freshness",
-      ],
-      `${path}.verification.latest_check`,
-    );
-    const criterionObject = exactObject(
-      checkObject.criterion,
-      ["criterion_id", "revision"],
-      `${path}.verification.latest_check.criterion`,
-    );
-    const checkGraphRevision = positiveRevision(
-      checkObject.graph_revision,
-      `${path}.verification.latest_check.graph_revision`,
-    );
-    if (checkGraphRevision > currentGraphRevision || run === null) {
-      throw new TypeError(`${path}.verification check is not on an admissible item attempt`);
-    }
-    const producedAt = timestamp(
-      checkObject.produced_at,
-      `${path}.verification.latest_check.produced_at`,
-    );
-    const expiresAt = nullableTimestamp(
-      checkObject.expires_at,
-      `${path}.verification.latest_check.expires_at`,
-    );
-    if (expiresAt !== null && Date.parse(expiresAt) <= Date.parse(producedAt)) {
-      throw new TypeError(`${path}.verification latest check expiry is incoherent`);
-    }
-    const checkOutcome = oneOf(
-      checkObject.outcome,
-      ["passed", "failed", "error", "cancelled"] as const,
-      `${path}.verification.latest_check.outcome`,
-    );
-    const checkCoverage = oneOf(
-      checkObject.coverage,
-      ["complete", "partial", "unavailable"] as const,
-      `${path}.verification.latest_check.coverage`,
-    );
-    const evidenceRefCount = boundedCount(
-      checkObject.evidence_ref_count,
-      32,
-      `${path}.verification.latest_check.evidence_ref_count`,
-    );
-    if (
-      (checkOutcome === "passed" &&
-        (checkCoverage !== "complete" || evidenceRefCount === 0)) ||
-      (checkOutcome === "failed" && evidenceRefCount === 0)
-    ) {
-      throw new TypeError(`${path}.verification latest check lacks coherent coverage evidence`);
-    }
-    latestCheck = {
-      check_run_id: resourceIdentity(
-        checkObject.check_run_id,
-        `${path}.verification.latest_check.check_run_id`,
-      ),
-      criterion: {
-        criterion_id: resourceIdentity(
-          criterionObject.criterion_id,
-          `${path}.verification.latest_check.criterion.criterion_id`,
-        ),
-        revision: positiveRevision(
-          criterionObject.revision,
-          `${path}.verification.latest_check.criterion.revision`,
-        ),
-      },
-      criterion_set_revision: positiveRevision(
-        checkObject.criterion_set_revision,
-        `${path}.verification.latest_check.criterion_set_revision`,
-      ),
-      graph_revision: checkGraphRevision,
-      verifier_kind: oneOf(
-        checkObject.verifier_kind,
-        ["command", "test"] as const,
-        `${path}.verification.latest_check.verifier_kind`,
-      ),
-      outcome: checkOutcome,
-      coverage: checkCoverage,
-      subject_revision: contentHash(
-        checkObject.subject_revision,
-        `${path}.verification.latest_check.subject_revision`,
-      ),
-      evidence_ref_count: evidenceRefCount,
-      produced_at: producedAt,
-      expires_at: expiresAt,
-      freshness: oneOf(
-        checkObject.freshness,
-        [
-          "current",
-          "criteria_changed",
-          "graph_changed",
-          "subject_unavailable",
-          "subject_changed",
-          "expired",
-        ] as const,
-        `${path}.verification.latest_check.freshness`,
-      ),
-    };
-  }
-  const freshness = latestCheck?.freshness;
-  if (
-    (verificationStatus === "unknown") !== (latestCheck === null) ||
-    (verificationStatus === "evidence_available") !== (freshness === "current") ||
-    (verificationStatus === "stale_evidence") !==
-      (latestCheck !== null && freshness !== "current")
-  ) {
-    throw new TypeError(`${path}.verification status disagrees with its latest check`);
-  }
   return {
     item_id: resourceIdentity(object.item_id, `${path}.item_id`),
     revision: positiveRevision(object.revision, `${path}.revision`),
@@ -3650,10 +2578,6 @@ function decodeTaskGraphItem(
       summary: deliverySummary,
       blocker_kind: blockerKind,
       unavailable_capabilities: unavailableCapabilities,
-    },
-    verification: {
-      status: verificationStatus,
-      latest_check: latestCheck,
     },
   };
 }
@@ -3684,425 +2608,6 @@ function decodeTaskGraphDependency(
     successor_item_id: successor,
     kind: oneOf(object.kind, ["dependency"] as const, `${path}.kind`),
   };
-}
-
-function decodeCriteriaCursor(
-  value: unknown,
-  path: string,
-): WorkCriteriaCursorV1 {
-  const object = exactObject(value, ["criteria_set_revision", "offset"], path);
-  return {
-    criteria_set_revision: positiveRevision(
-      object.criteria_set_revision,
-      `${path}.criteria_set_revision`,
-    ),
-    offset: boundedCount(object.offset, 128, `${path}.offset`),
-  };
-}
-
-function decodeWorkCriterion(value: unknown, index: number): WorkCriterionV1 {
-  const path = `work_criteria.criteria.entries[${index}]`;
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError(`${path} must be an object`);
-  }
-  const kind = oneOf(
-    (value as WireObject).kind,
-    ["command_check", "test_check", "human_review"] as const,
-    `${path}.kind`,
-  );
-  const expected =
-    kind === "human_review"
-      ? ["criterion_id", "revision", "kind", "statement", "definition_hash"]
-      : [
-          "criterion_id",
-          "revision",
-          "kind",
-          "statement",
-          "command",
-          "definition_hash",
-        ];
-  const object = exactObject(value, expected, path);
-  const common = {
-    criterion_id: resourceIdentity(object.criterion_id, `${path}.criterion_id`),
-    revision: positiveRevision(object.revision, `${path}.revision`),
-    statement: boundedText(object.statement, 16 * 1024, `${path}.statement`),
-    definition_hash: contentHash(object.definition_hash, `${path}.definition_hash`),
-  };
-  if (kind === "human_review") {
-    return { ...common, kind };
-  }
-  return {
-    ...common,
-    kind,
-    command: boundedText(object.command, 64 * 1024, `${path}.command`),
-  };
-}
-
-/** Strict decoder for one immutable accepted Done-when set slice. */
-export function decodeWorkCriteriaPageV1(value: unknown): WorkCriteriaPageV1 {
-  const path = "work_criteria";
-  const object = exactObject(
-    value,
-    ["schema_version", "basis", "cursor", "next_cursor", "criteria"],
-    path,
-  );
-  if (object.schema_version !== 1) {
-    throw new TypeError(`${path} has an unsupported schema`);
-  }
-  const basisObject = exactObject(
-    object.basis,
-    [
-      "work_id",
-      "work_revision",
-      "criteria_set_revision",
-      "manifest_hash",
-      "member_count",
-    ],
-    `${path}.basis`,
-  );
-  const basis = {
-    work_id: resourceIdentity(basisObject.work_id, `${path}.basis.work_id`),
-    work_revision: positiveRevision(
-      basisObject.work_revision,
-      `${path}.basis.work_revision`,
-    ),
-    criteria_set_revision: positiveRevision(
-      basisObject.criteria_set_revision,
-      `${path}.basis.criteria_set_revision`,
-    ),
-    manifest_hash: contentHash(
-      basisObject.manifest_hash,
-      `${path}.basis.manifest_hash`,
-    ),
-    member_count: boundedCount(
-      basisObject.member_count,
-      128,
-      `${path}.basis.member_count`,
-    ),
-  };
-  const cursor = decodeCriteriaCursor(object.cursor, `${path}.cursor`);
-  const criteriaObject = exactObject(
-    object.criteria,
-    ["offset", "limit", "total", "entries"],
-    `${path}.criteria`,
-  );
-  const offset = boundedCount(criteriaObject.offset, 128, `${path}.criteria.offset`);
-  const limit = boundedCount(criteriaObject.limit, 8, `${path}.criteria.limit`);
-  const total = boundedCount(criteriaObject.total, 128, `${path}.criteria.total`);
-  if (limit === 0 || !Array.isArray(criteriaObject.entries)) {
-    throw new TypeError(`${path}.criteria is not a bounded page`);
-  }
-  const entries = criteriaObject.entries.map(decodeWorkCriterion);
-  if (offset > total) {
-    throw new TypeError(`${path}.criteria offset exceeds its total`);
-  }
-  const expectedCount = Math.min(limit, total - offset);
-  if (
-    total !== basis.member_count ||
-    offset !== cursor.offset ||
-    cursor.criteria_set_revision !== basis.criteria_set_revision ||
-    entries.length !== expectedCount ||
-    entries.some(
-      (entry, index) =>
-        index > 0 && entries[index - 1].criterion_id >= entry.criterion_id,
-    )
-  ) {
-    throw new TypeError(`${path} basis, cursor, and entries are incoherent`);
-  }
-  const expectedNextOffset = offset + entries.length;
-  const nextCursor =
-    object.next_cursor === null
-      ? null
-      : decodeCriteriaCursor(object.next_cursor, `${path}.next_cursor`);
-  if (
-    (expectedNextOffset < total) !== (nextCursor !== null) ||
-    (nextCursor !== null &&
-      (nextCursor.criteria_set_revision !== basis.criteria_set_revision ||
-        nextCursor.offset !== expectedNextOffset))
-  ) {
-    throw new TypeError(`${path}.next_cursor is not the exact continuation`);
-  }
-  return {
-    schema_version: 1,
-    basis,
-    cursor,
-    next_cursor: nextCursor,
-    criteria: { offset, limit, total, entries },
-  };
-}
-
-const PROPOSAL_STATUSES = [
-  "pending",
-  "accepted",
-  "rejected",
-  "stale",
-  "superseded",
-  "expired",
-] as const satisfies readonly WorkProposalStatus[];
-
-function decodeCriteriaProposalBasis(
-  value: unknown,
-  path: string,
-): WorkCriteriaProposalBasisV1 {
-  const object = exactObject(
-    value,
-    [
-      "work_revision",
-      "goal_revision",
-      "criteria_set_revision",
-      "branch_revision",
-      "graph_revision",
-    ],
-    path,
-  );
-  return {
-    work_revision: positiveRevision(object.work_revision, `${path}.work_revision`),
-    goal_revision: positiveRevision(object.goal_revision, `${path}.goal_revision`),
-    criteria_set_revision: positiveRevision(
-      object.criteria_set_revision,
-      `${path}.criteria_set_revision`,
-    ),
-    branch_revision: positiveRevision(
-      object.branch_revision,
-      `${path}.branch_revision`,
-    ),
-    graph_revision: positiveRevision(object.graph_revision, `${path}.graph_revision`),
-  };
-}
-
-export function decodeWorkCriteriaProposalSummaryV1(
-  value: unknown,
-  path = "work_criteria_proposal.proposal",
-): WorkCriteriaProposalSummaryV1 {
-  const object = exactObject(
-    value,
-    [
-      "work_id",
-      "branch_id",
-      "proposal_id",
-      "proposal_seq",
-      "payload_hash",
-      "status",
-      "basis",
-      "member_count",
-      "source_kind",
-      "proposed_at",
-      "expires_at",
-    ],
-    path,
-  );
-  const proposedAt = timestamp(object.proposed_at, `${path}.proposed_at`);
-  const expiresAt = timestamp(object.expires_at, `${path}.expires_at`);
-  if (Date.parse(expiresAt) <= Date.parse(proposedAt)) {
-    throw new TypeError(`${path} expiry must follow proposal creation`);
-  }
-  return {
-    work_id: resourceIdentity(object.work_id, `${path}.work_id`),
-    branch_id: resourceIdentity(object.branch_id, `${path}.branch_id`),
-    proposal_id: resourceIdentity(object.proposal_id, `${path}.proposal_id`),
-    proposal_seq: positiveRevision(object.proposal_seq, `${path}.proposal_seq`),
-    payload_hash: contentHash(object.payload_hash, `${path}.payload_hash`),
-    status: oneOf(object.status, PROPOSAL_STATUSES, `${path}.status`),
-    basis: decodeCriteriaProposalBasis(object.basis, `${path}.basis`),
-    member_count: boundedCount(object.member_count, 128, `${path}.member_count`),
-    source_kind: oneOf(
-      object.source_kind,
-      ["model", "reflection"] as const,
-      `${path}.source_kind`,
-    ),
-    proposed_at: proposedAt,
-    expires_at: expiresAt,
-  };
-}
-
-function decodeCriteriaProposalMember(
-  value: unknown,
-  index: number,
-): WorkCriteriaProposalMemberV1 {
-  const path = `work_criteria_proposal.members[${index}]`;
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError(`${path} must be an object`);
-  }
-  const memberKind = oneOf(
-    (value as WireObject).member_kind,
-    ["existing", "new"] as const,
-    `${path}.member_kind`,
-  );
-  if (memberKind === "existing") {
-    const object = exactObject(value, ["member_kind", "criterion_id", "revision"], path);
-    return {
-      member_kind: memberKind,
-      criterion_id: resourceIdentity(object.criterion_id, `${path}.criterion_id`),
-      revision: positiveRevision(object.revision, `${path}.revision`),
-    };
-  }
-  const object = exactObject(value, ["member_kind", "criterion_id", "definition"], path);
-  const definitionPath = `${path}.definition`;
-  if (!object.definition || typeof object.definition !== "object" || Array.isArray(object.definition)) {
-    throw new TypeError(`${definitionPath} must be an object`);
-  }
-  const kind = oneOf(
-    (object.definition as WireObject).kind,
-    ["command_check", "test_check", "human_review"] as const,
-    `${definitionPath}.kind`,
-  );
-  const definitionObject = exactObject(
-    object.definition,
-    kind === "human_review"
-      ? ["kind", "statement"]
-      : ["kind", "statement", "command"],
-    definitionPath,
-  );
-  const statement = boundedText(
-    definitionObject.statement,
-    16 * 1024,
-    `${definitionPath}.statement`,
-  );
-  const definition =
-    kind === "human_review"
-      ? { kind, statement }
-      : {
-          kind,
-          statement,
-          command: boundedText(
-            definitionObject.command,
-            64 * 1024,
-            `${definitionPath}.command`,
-          ),
-        };
-  return {
-    member_kind: memberKind,
-    criterion_id: resourceIdentity(object.criterion_id, `${path}.criterion_id`),
-    definition,
-  };
-}
-
-function decodeCriteriaProposalResolution(
-  value: unknown,
-  path: string,
-): WorkCriteriaProposalResolutionV1 {
-  const object = exactObject(
-    value,
-    [
-      "resolution_ref",
-      "resolved_at",
-      "result_work_revision",
-      "result_criteria_set_revision",
-    ],
-    path,
-  );
-  return {
-    resolution_ref: opaqueIdentity(object.resolution_ref, `${path}.resolution_ref`),
-    resolved_at: timestamp(object.resolved_at, `${path}.resolved_at`),
-    result_work_revision:
-      object.result_work_revision === null
-        ? null
-        : positiveRevision(object.result_work_revision, `${path}.result_work_revision`),
-    result_criteria_set_revision:
-      object.result_criteria_set_revision === null
-        ? null
-        : positiveRevision(
-            object.result_criteria_set_revision,
-            `${path}.result_criteria_set_revision`,
-          ),
-  };
-}
-
-/** Strict decoder for one immutable provisional Done-when proposal. */
-export function decodeWorkCriteriaProposalDetailV1(
-  value: unknown,
-): WorkCriteriaProposalDetailV1 {
-  const path = "work_criteria_proposal";
-  const object = exactObject(
-    value,
-    ["schema_version", "proposal", "members", "resolution"],
-    path,
-  );
-  if (object.schema_version !== 1 || !Array.isArray(object.members)) {
-    throw new TypeError(`${path} has an unsupported or unbounded shape`);
-  }
-  const proposal = decodeWorkCriteriaProposalSummaryV1(object.proposal);
-  const members = object.members.map(decodeCriteriaProposalMember);
-  if (
-    members.length === 0 ||
-    members.length > 128 ||
-    members.length !== proposal.member_count ||
-    members.some(
-      (member, index) =>
-        index > 0 && members[index - 1].criterion_id >= member.criterion_id,
-    )
-  ) {
-    throw new TypeError(`${path}.members disagree with the canonical summary`);
-  }
-  const definitionBytes = members.reduce((total, member) => {
-    if (member.member_kind === "existing") return total;
-    return (
-      total +
-      new TextEncoder().encode(member.criterion_id).length +
-      new TextEncoder().encode(member.definition.statement).length +
-      ("command" in member.definition
-        ? new TextEncoder().encode(member.definition.command).length
-        : 0)
-    );
-  }, 0);
-  if (definitionBytes > 1024 * 1024) {
-    throw new TypeError(`${path}.members exceed the aggregate definition bound`);
-  }
-  const resolution =
-    object.resolution === null
-      ? null
-      : decodeCriteriaProposalResolution(object.resolution, `${path}.resolution`);
-  const accepted = proposal.status === "accepted";
-  const pending = proposal.status === "pending";
-  if (
-    pending !== (resolution === null) ||
-    (resolution !== null && Date.parse(resolution.resolved_at) < Date.parse(proposal.proposed_at)) ||
-    (accepted &&
-      (resolution?.result_work_revision !== proposal.basis.work_revision + 1 ||
-        resolution.result_criteria_set_revision !==
-          proposal.basis.criteria_set_revision + 1)) ||
-    (!accepted &&
-      !pending &&
-      (resolution?.result_work_revision !== null ||
-        resolution.result_criteria_set_revision !== null))
-  ) {
-    throw new TypeError(`${path} status and resolution are incoherent`);
-  }
-  return { schema_version: 1, proposal, members, resolution };
-}
-
-/** Strict decoder for the constant-cardinality pending proposal inbox. */
-export function decodeWorkCriteriaProposalListV1(
-  value: unknown,
-): WorkCriteriaProposalListV1 {
-  const path = "work_criteria_proposals";
-  const object = exactObject(
-    value,
-    ["schema_version", "work_id", "branch_id", "proposals"],
-    path,
-  );
-  if (object.schema_version !== 1 || !Array.isArray(object.proposals)) {
-    throw new TypeError(`${path} has an unsupported shape`);
-  }
-  const workId = resourceIdentity(object.work_id, `${path}.work_id`);
-  const branchId = resourceIdentity(object.branch_id, `${path}.branch_id`);
-  const proposals = object.proposals.map((proposal, index) =>
-    decodeWorkCriteriaProposalSummaryV1(proposal, `${path}.proposals[${index}]`),
-  );
-  if (
-    proposals.length > 8 ||
-    proposals.some(
-      (proposal, index) =>
-        proposal.status !== "pending" ||
-        proposal.work_id !== workId ||
-        proposal.branch_id !== branchId ||
-        (index > 0 && proposals[index - 1].proposal_seq >= proposal.proposal_seq),
-    ) ||
-    new Set(proposals.map((proposal) => proposal.proposal_id)).size !== proposals.length
-  ) {
-    throw new TypeError(`${path} is not one ordered bounded pending inbox`);
-  }
-  return { schema_version: 1, work_id: workId, branch_id: branchId, proposals };
 }
 
 /** Strict decoder for a bounded declared-Work, Run, delivery, and Check Task Graph slice. */

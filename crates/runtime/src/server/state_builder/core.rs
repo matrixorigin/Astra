@@ -138,10 +138,6 @@ pub(super) fn build_core_state(
         .with_skill_service(Arc::new(
             DatabaseSkillService::new(settings.matrixone.clone()).with_pool(shared_pool.clone()),
         ))
-        .with_skill_config_service(Arc::new(
-            DatabaseSkillConfigService::new(settings.matrixone.clone())
-                .with_pool(shared_pool.clone()),
-        ))
         .with_mcp_registry_service(Arc::new(
             DatabaseMcpRegistryService::new(
                 settings.matrixone.clone(),
@@ -231,7 +227,9 @@ pub(super) fn install_execution_services(
     }
     let metrics = state.multi_agent_metrics.clone();
     let edge_registry_service: Arc<dyn EdgeRegistryService> = Arc::new(
-        DatabaseEdgeRegistryService::from_shared(shared_pool).with_metrics(metrics.clone()),
+        DatabaseEdgeRegistryService::from_shared(shared_pool)
+            .with_metrics(metrics.clone())
+            .with_batched_heartbeats(),
     );
     let edge_dispatch_service: Arc<dyn EdgeDispatchService> = Arc::new(
         DatabaseEdgeDispatchService::from_shared(shared_pool).with_metrics(metrics.clone()),

@@ -5,7 +5,6 @@ async fn glm_captured_reasoning_is_exact_on_second_and_third_provider_requests()
     use astra_core::model_wire::thinking::ThinkingProtocol;
     use astra_services::models::ThinkingCapability;
     use astra_turn_core::edge_ledger::assistant_message_with_tool_calls_and_reasoning;
-    let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
     const FIRST: &str = " first original\n\t";
     const SECOND: &str = "second original ";
     let first_call = json!({"id":"read-one", "type":"function", "function":{"name":"read_file", "arguments":"{\"path\":\"one.txt\"}"}});

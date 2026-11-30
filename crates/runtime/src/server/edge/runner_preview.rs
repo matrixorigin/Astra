@@ -233,7 +233,11 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let gen_id = socket_pool.register("user", "runner", None, None, tx);
         socket_pool.mark_inference_enrolled("user", "runner", gen_id);
-        let connection_id = socket_pool.local_inference_connection_ids().pop().unwrap();
+        let connection_id = socket_pool
+            .get_all_user_edges("user")
+            .pop()
+            .unwrap()
+            .connection_id;
         let attempt: RunnerInferenceAttemptIdentity = serde_json::from_value(serde_json::json!({
             "user_id":"user","scope":{"kind":"run","session_id":"s","run_id":"r","turn":1,"round":1,"operation_id":"op","logical_attempt":0},
             "invocation_id":"inv","attempt_id":"att",

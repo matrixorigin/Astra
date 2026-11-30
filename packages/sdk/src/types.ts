@@ -63,8 +63,6 @@ export type StreamEventType =
   | "approval_required"
   | "user_prompt_required"
   | "ping"
-  | "device_revoked"
-  | "device_lease_expired"
   | "tool_execution_started"
   | "tool_output_delta"
   | "tool_execution_completed";
@@ -393,7 +391,7 @@ export type WorkTaskBoardUpdateEvent = {
     work_id: string;
     branch_id: string;
     tasks: WorkTaskBoardTaskV1[];
-  } & ({ kind: "snapshot"; goal: string; graph_revision: number; criteria_member_count: number }
+  } & ({ kind: "snapshot"; goal: string; graph_revision: number; }
     | { kind: "upsert"; graph_revision: number | null });
 };
 
@@ -1006,16 +1004,6 @@ export type PingEvent = {
   heartbeat_interval_ms?: number;
 };
 
-export type DeviceLeaseEndedEvent = {
-  type: "device_revoked" | "device_lease_expired";
-  lease_id: string;
-  session_id: string;
-  device_id: string;
-  device_fingerprint: string;
-  reason: string;
-  ended_at_server: string;
-};
-
 export type ToolExecutionStartedEvent = {
   type: "tool_execution_started";
   call_id: string;
@@ -1095,7 +1083,6 @@ export type StreamEvent = (
   | ApprovalRequiredEvent
   | UserPromptRequiredEvent
   | PingEvent
-  | DeviceLeaseEndedEvent
   | ToolExecutionStartedEvent
   | ToolOutputDeltaEvent
   | ToolExecutionCompletedEvent
@@ -1296,7 +1283,7 @@ export type SSEClientOptions = {
   decodeHttpError?: (response: Response) => Promise<StreamEvent>;
   maxRetries?: number;
   retryDelayMs?: number;
-  /** Abort the stream when no SSE event arrives within this window. Defaults to disabled. */
+  /** Bound idle waits for headers, a failed HTTP body, or SSE events. Defaults to disabled. */
   heartbeatTimeoutMs?: number;
   /** Require the SSE [DONE] observation marker before accepting EOF. */
   requireTerminalEvent?: boolean;
@@ -1596,6 +1583,11 @@ export type RuntimeSessionUpdateBody = {
 export type RuntimeSessionListParams = {
   limit?: number;
   cursor?: RuntimeSessionListCursor;
+  sessionStatus?: string;
+  excludeSessionStatus?: string;
+  source?: string;
+  /** Match a Session ID or its Web chat alias. */
+  webChatId?: string;
 };
 
 export type RuntimeTranscriptItemResponse = {
@@ -2156,33 +2148,10 @@ export type EdgeHeartbeatRequestBody = {
   edge_agent_id: string;
 };
 
-// ─── Work-first public contract ────────────────────────────────────
-
-export type WorkCreateCriterion =
-  | {
-      criterionId: string;
-      kind: "command_check";
-      statement: string;
-      command: string;
-    }
-  | {
-      criterionId: string;
-      kind: "test_check";
-      statement: string;
-      command: string;
-    }
-  | {
-      criterionId: string;
-      kind: "human_review";
-      statement: string;
-    };
-
 export type WorkCreateInput = {
   /** Stable identity for one logical Start Work action and its exact retries. */
   requestId: string;
   goal: string;
-  /** Explicit Done-when criteria; use [] when the user has not accepted any. */
-  criteria: readonly WorkCreateCriterion[];
 };
 
 export type WorkTurnInput = {
@@ -2259,7 +2228,6 @@ export type WorkObservationScope = "declared_work";
 export type WorkObservationSourceKind =
   | "work"
   | "goal"
-  | "criterion_set"
   | "delivery_branch"
   | "graph"
   | "work_events";
@@ -2267,7 +2235,6 @@ export type WorkObservationSourceKind =
 export type WorkObservationCursorV1 = {
   work_revision: number;
   goal_revision: number;
-  criteria_set_revision: number;
   delivery_branch_revision: number;
   graph_revision: number;
   event_head: number;
@@ -2276,11 +2243,6 @@ export type WorkObservationCursorV1 = {
 export type WorkObservationSourceRevisionV1 =
   | { source: "work"; revision: number }
   | { source: "goal"; revision: number }
-  | {
-      source: "criterion_set";
-      revision: number;
-      content_hash: WorkContentHash;
-    }
   | { source: "delivery_branch"; revision: number }
   | {
       source: "graph";
@@ -2297,47 +2259,23 @@ export type WorkObservationCoverageGapV1 = {
 export type WorkObservationCoherenceV1 = "coherent";
 
 export type WorkObservationFactCodeV1 =
-  | "criteria_not_accepted"
   | "branch_basis_out_of_date"
   | "subject_unavailable"
-  | "verification_required"
   | "ready_for_review";
 
 export type WorkObservationCauseCodeV1 =
-  | "accepted_criteria_empty"
   | "branch_basis_stale"
   | "current_subject_missing"
-  | "current_evidence_incomplete"
-  | "current_evidence_complete";
+  | "current_subject_available";
 
 export type WorkObservationFindingV1 = {
   fact_code: WorkObservationFactCodeV1;
   cause_code: WorkObservationCauseCodeV1;
 };
 
-export type WorkObservationSatisfactionEvidenceRefV1 =
-  | {
-      kind: "check_run";
-      criterion: { criterion_id: string; revision: number };
-      check_run_id: string;
-      payload_hash: WorkContentHash;
-    }
-  | {
-      kind: "acceptance_decision";
-      criterion: { criterion_id: string; revision: number };
-      decision_id: string;
-      payload_hash: WorkContentHash;
-    };
-
 export type WorkGoalOverviewV1 = {
   revision: number;
   goal: string;
-};
-
-export type WorkCriteriaSummaryV1 = {
-  revision: number;
-  member_count: number;
-  manifest_hash: WorkContentHash;
 };
 
 export type WorkBranchOverviewV1 = {
@@ -2348,8 +2286,6 @@ export type WorkBranchOverviewV1 = {
   fork_cursor: string | null;
   goal_revision_ref: number;
   goal_alignment: WorkRevisionAlignment;
-  criteria_set_revision_ref: number;
-  criteria_alignment: WorkRevisionAlignment;
   basis_graph_revision: number;
   current_graph_revision: number;
   retention_state: WorkRetentionState;
@@ -2365,21 +2301,13 @@ export type WorkGraphSummaryV1 = {
 };
 
 export type WorkDeliveryStatusV1 =
-  | "criteria_not_accepted"
   | "branch_basis_out_of_date"
   | "subject_unavailable"
-  | "verification_required"
   | "ready_for_review";
 
 export type WorkDeliverySummaryV1 = {
   status: WorkDeliveryStatusV1;
-  required_criterion_count: number;
-  satisfied_criterion_count: number;
-  fresh_check_count: number;
-  accepted_gap_count: number;
-  remaining_criterion_count: number;
   subject_revision: WorkContentHash | null;
-  freshness_valid_until: string | null;
 };
 
 export type WorkOverviewV1 = {
@@ -2388,7 +2316,6 @@ export type WorkOverviewV1 = {
   project_id: string | null;
   original_intent_ref: string;
   goal: WorkGoalOverviewV1;
-  criteria: WorkCriteriaSummaryV1;
   delivery_branch: WorkBranchOverviewV1;
   graph: WorkGraphSummaryV1;
   delivery: WorkDeliverySummaryV1;
@@ -2408,11 +2335,9 @@ export type WorkObservationReportV1 = {
   coherence: WorkObservationCoherenceV1;
   coverage_gaps: WorkObservationCoverageGapV1[];
   finding: WorkObservationFindingV1;
-  satisfaction_evidence_refs: WorkObservationSatisfactionEvidenceRefV1[];
   overview: WorkOverviewV1;
 };
 
-export type WorkCatalogAttentionV1 = "needs_review" | "updated" | "none";
 export type WorkBranchActivityV1 = "working" | "waiting" | "paused" | "idle";
 
 export type WorkBranchActivityResponseV1 = {
@@ -2420,7 +2345,9 @@ export type WorkBranchActivityResponseV1 = {
   work_id: string;
   branch_id: string;
   branch_revision: number;
+  event_head: number;
   activity: WorkBranchActivityV1;
+  pause_cursor: WorkContentHash | null;
   observed_at: string;
 };
 
@@ -2485,198 +2412,6 @@ export type WorkExecutionSwitchOperationV1 = {
   failure_code: string | null;
 };
 
-export type WorkRecoveryPointReasonV1 =
-  | "user_requested"
-  | "before_environment_change"
-  | "run_settled"
-  | "safe_boundary";
-
-export type WorkRecoveryPointStatusV1 =
-  | "preparing"
-  | "captured"
-  | "ready"
-  | "failed"
-  | "aborted";
-
-export type WorkRecoveryPointCoverageV1 = {
-  session_state: boolean;
-  work_state: boolean;
-  workspace: boolean;
-  run_frontier: boolean;
-  artifacts: boolean;
-};
-
-export type WorkRecoveryPointCapabilitiesV1 = {
-  can_restore_conversation: boolean;
-  can_continue_in_original_environment: boolean;
-  has_portable_workspace: boolean;
-  requires_target_environment_check: boolean;
-  requires_effect_review: boolean;
-};
-
-export type WorkRecoveryPointSessionCursorV1 = {
-  completed_turn: number;
-  journal_event_seq: number;
-  conversation_seq: number;
-  canonical_root_hash: string;
-  compaction_generation: number;
-};
-
-export type WorkRecoveryPointExecutionV1 = {
-  placement: WorkExecutionPlacementV1;
-  executor_id: string;
-  binding_generation: number;
-};
-
-export type WorkRecoveryPointWorkspaceV1 = {
-  snapshot_id: string;
-  logical_workspace_id: string;
-  manifest_hash: WorkContentHash;
-  content_root: WorkContentHash;
-  byte_size: number;
-  complete: boolean;
-  artifact_id: string;
-  artifact_type: string;
-  content_digest: WorkContentHash;
-};
-
-export type WorkRecoveryPointArtifactV1 = {
-  artifact_id: string;
-  artifact_type: string;
-  digest: WorkContentHash;
-  location_ref: string | null;
-};
-
-export type WorkRecoveryPointV1 = {
-  schema_version: 1;
-  work_id: string;
-  branch_id: string;
-  recovery_point_id: string;
-  request_id: string;
-  status: WorkRecoveryPointStatusV1;
-  reason: WorkRecoveryPointReasonV1;
-  created_at: string;
-  updated_at: string;
-  manifest_hash: WorkContentHash;
-  work_revision: number;
-  branch_revision: number;
-  graph_revision: number;
-  goal_revision: number;
-  criteria_set_revision: number;
-  session_cursor: WorkRecoveryPointSessionCursorV1;
-  execution: WorkRecoveryPointExecutionV1;
-  workspace: WorkRecoveryPointWorkspaceV1 | null;
-  artifacts: WorkRecoveryPointArtifactV1[];
-  coverage: WorkRecoveryPointCoverageV1;
-  capabilities: WorkRecoveryPointCapabilitiesV1;
-};
-
-export type WorkRecoveryPointCaptureInputV1 = {
-  requestId: string;
-  expectedWorkRevision: number;
-  expectedBranchRevision: number;
-  reason?: WorkRecoveryPointReasonV1;
-  workspaceArtifactId?: string;
-};
-
-export type WorkWorkspaceRecoveryBasisExpectationV1 = {
-  work_revision: number;
-  branch_revision: number;
-  graph_revision: number;
-  context_head_hash: WorkContentHash;
-  execution_binding_hash: WorkContentHash;
-};
-
-export type WorkWorkspaceRecoveryBasisV1 = {
-  schema_version: 1;
-  work_id: string;
-  branch_id: string;
-  logical_workspace_id: string;
-  work_revision: number;
-  branch_revision: number;
-  graph_revision: number;
-  context_head_hash: WorkContentHash;
-  execution_binding_hash: WorkContentHash;
-  session_cursor: WorkRecoveryPointSessionCursorV1;
-};
-
-export type WorkWorkspaceRecoveryArtifactBeginInputV1 = {
-  requestId: string;
-  basis: WorkWorkspaceRecoveryBasisExpectationV1;
-  snapshotManifest: Record<string, unknown>;
-  contentDigest: WorkContentHash;
-  byteSize: number;
-  chunkCount: number;
-};
-
-export type WorkWorkspaceRecoveryChunkV1 = {
-  chunk_index: number;
-  digest: WorkContentHash;
-  byte_size: number;
-};
-
-export type WorkWorkspaceRecoveryArtifactSealInputV1 = {
-  chunks: WorkWorkspaceRecoveryChunkV1[];
-};
-
-export type WorkWorkspaceRecoveryArtifactV1 = {
-  schema_version: 1;
-  work_id: string;
-  branch_id: string;
-  artifact_id: string;
-  sealed: boolean;
-  verified: boolean;
-  snapshot_id: string;
-  manifest_hash: WorkContentHash;
-  content_root: WorkContentHash;
-  content_digest: WorkContentHash;
-  byte_size: number;
-  chunk_count: number;
-  snapshot_manifest: Record<string, unknown>;
-  blobs: WorkWorkspaceRecoveryBlobV1[];
-};
-
-export type WorkWorkspaceRecoveryPackageV1 = {
-  artifact: WorkWorkspaceRecoveryArtifactV1;
-  blobs: Array<WorkWorkspaceRecoveryBlobV1 & { bytes: Uint8Array }>;
-};
-
-/** Controls cold workspace package downloads without flooding the runtime. */
-export type WorkWorkspaceRecoveryDownloadOptionsV1 = {
-  /** Maximum number of blob requests in flight. Defaults to four. */
-  concurrency?: number;
-  /** Abort queued and in-flight blob requests. */
-  signal?: AbortSignal;
-};
-
-export type WorkWorkspaceRecoveryChunkReceiptV1 = {
-  schema_version: 1;
-  artifact_id: string;
-  digest: WorkContentHash;
-  byte_size: number;
-  inserted: boolean;
-};
-
-export type WorkWorkspaceRecoveryBlobV1 = {
-  chunk_index: number;
-  blob_ref: string;
-  digest: WorkContentHash;
-  byte_size: number;
-};
-
-export type WorkRecoveryPointCursorV1 = {
-  created_at: string;
-  recovery_point_id: string;
-};
-
-export type WorkRecoveryPointPageV1 = {
-  schema_version: 1;
-  work_id: string;
-  branch_id: string;
-  points: WorkRecoveryPointV1[];
-  next_cursor: WorkRecoveryPointCursorV1 | null;
-};
-
 export type WorkCatalogCursorV1 = {
   created_at: string;
   work_id: string;
@@ -2690,11 +2425,7 @@ export type WorkCatalogEntryV1 = {
   delivery_branch_revision: number;
   graph_revision: number;
   graph_item_count: number;
-  pending_decision_count: number;
   event_head: number;
-  seen_through_event_seq: number | null;
-  unseen_event_count: number;
-  attention: WorkCatalogAttentionV1;
   delivery_branch_activity: WorkBranchActivityV1;
   created_at: string;
   last_activity_at: string;
@@ -2867,7 +2598,6 @@ export type WorkBranchCatalogEntryV1 = {
   origin_branch_id: string | null;
   fork_cursor: WorkContentHash | null;
   goal_revision_ref: number;
-  criteria_set_revision_ref: number;
   basis_graph_revision: number;
   current_graph_revision: number;
   materialization: WorkBranchDimensionSummaryV1[] | null;
@@ -2877,7 +2607,6 @@ export type WorkBranchCatalogEntryV1 = {
 export type WorkBranchDimensionV1 =
   | "conversation"
   | "goal"
-  | "criteria"
   | "task_graph"
   | "checkpoint"
   | "workspace"
@@ -2933,7 +2662,7 @@ export type WorkArchivedBranchListParamsV1 = {
 export type WorkBranchComparisonRelationV2 = "same" | "different" | "unavailable";
 export type WorkBranchComparisonBlockerV2 =
   | "goal_revision_differs"
-  | "criteria_revision_differs";
+ ;
 export type WorkBranchComparisonCoverageGapV2 =
   | "change_details"
   | "risks"
@@ -2944,7 +2673,6 @@ export type WorkBranchComparisonSideV2 = {
   branch_revision: number;
   is_delivery: boolean;
   goal_revision_ref: number;
-  criteria: { revision: number; manifest_hash: WorkContentHash; member_count: number };
   graph: {
     basis_revision: number;
     current_revision: number;
@@ -2959,13 +2687,6 @@ export type WorkBranchComparisonSideV2 = {
   } | null;
 };
 
-export type WorkBranchComparisonEvidenceV2 = {
-  manifest_hash: WorkContentHash;
-  required_count: number;
-  fresh_check_count: number;
-  accepted_gap_count: number;
-};
-
 export type WorkBranchComparisonReportV2 = {
   schema_version: 2;
   work_id: string;
@@ -2974,11 +2695,8 @@ export type WorkBranchComparisonReportV2 = {
   blockers: WorkBranchComparisonBlockerV2[];
   graph_relation: WorkBranchComparisonRelationV2;
   subject_relation: WorkBranchComparisonRelationV2;
-  evidence_relation: WorkBranchComparisonRelationV2;
   left: WorkBranchComparisonSideV2;
   right: WorkBranchComparisonSideV2;
-  left_evidence: WorkBranchComparisonEvidenceV2;
-  right_evidence: WorkBranchComparisonEvidenceV2;
   coverage_gaps: WorkBranchComparisonCoverageGapV2[];
 };
 
@@ -2994,10 +2712,8 @@ export type WorkDeliverySelectionInputV1 = {
   expectedWorkRevision: number;
   expectedBranchRevision: number;
   expectedGoalRevision: number;
-  expectedCriteriaSetRevision: number;
   expectedGraphRevision: number;
   expectedSubject: WorkDeliverySelectionSubjectV1 | null;
-  expectedEvidenceManifestHash: WorkContentHash;
 };
 
 export type WorkDeliverySelectionReceiptV1 = {
@@ -3008,7 +2724,6 @@ export type WorkDeliverySelectionReceiptV1 = {
   work_revision: number;
   branch_revision: number;
   graph_revision: number;
-  evidence_manifest_hash: WorkContentHash;
   outcome: "selected" | "already_selected";
 };
 
@@ -3029,35 +2744,14 @@ export type WorkBranchRetentionReceiptV1 = {
   outcome: "applied" | "already_in_state";
 };
 
-export type WorkReadCursorReceiptV1 = {
-  schema_version: 1;
-  work_id: string;
-  through_event_seq: number;
-  receipt_revision: number;
-  receipt_hash: WorkContentHash;
-  updated_at: string;
-};
-
 export type WorkEventKind =
   | "work_created"
-  | "criteria_accepted"
-  | "branch_basis_adopted"
   | "graph_replaced"
   | "delivery_branch_selected"
   | "branch_archived"
   | "branch_restored"
   | "subject_changed"
-  | "plan_proposed"
-  | "criteria_proposed"
-  | "proposal_rejected"
-  | "check_recorded"
-  | "gaps_accepted"
-  | "run_completed"
-  | "run_delegated"
-  | "run_failed"
-  | "run_cancelled"
-  | "recovery_point_captured"
-  | "runtime_events_expired";
+;
 
 export type WorkEventRecordV1 = {
   event_seq: number;
@@ -3065,7 +2759,6 @@ export type WorkEventRecordV1 = {
   kind: WorkEventKind;
   work_revision: number | null;
   goal_revision: number | null;
-  criterion_set_revision: number | null;
   branch_revision: number | null;
   graph_revision: number | null;
   source_ref: string;
@@ -3079,119 +2772,9 @@ export type WorkEventPageV1 = {
   next_after_event_seq: number | null;
   event_head: number;
   retained_from_event_seq: number;
-  seen_through_event_seq: number | null;
   coverage: "complete" | "expired";
   has_more: boolean;
   events: WorkEventRecordV1[];
-};
-
-export type WorkCriteriaBasisV1 = {
-  work_id: string;
-  work_revision: number;
-  criteria_set_revision: number;
-  manifest_hash: WorkContentHash;
-  member_count: number;
-};
-
-export type WorkCriterionV1 = {
-  criterion_id: string;
-  revision: number;
-  definition_hash: WorkContentHash;
-} & (
-  | { kind: "command_check"; statement: string; command: string }
-  | { kind: "test_check"; statement: string; command: string }
-  | { kind: "human_review"; statement: string }
-);
-
-export type WorkCriteriaCursorV1 = {
-  criteria_set_revision: number;
-  offset: number;
-};
-
-export type WorkCriteriaPageV1 = {
-  schema_version: 1;
-  basis: WorkCriteriaBasisV1;
-  cursor: WorkCriteriaCursorV1;
-  next_cursor: WorkCriteriaCursorV1 | null;
-  criteria: {
-    offset: number;
-    limit: number;
-    total: number;
-    entries: WorkCriterionV1[];
-  };
-};
-
-export type WorkProposalSourceKind = "model" | "reflection";
-export type WorkProposalStatus =
-  | "pending"
-  | "accepted"
-  | "rejected"
-  | "stale"
-  | "superseded"
-  | "expired";
-
-export type WorkCriteriaProposalBasisV1 = {
-  work_revision: number;
-  goal_revision: number;
-  criteria_set_revision: number;
-  branch_revision: number;
-  graph_revision: number;
-};
-
-export type WorkCriteriaProposalMemberV1 =
-  | {
-      member_kind: "existing";
-      criterion_id: string;
-      revision: number;
-    }
-  | {
-      member_kind: "new";
-      criterion_id: string;
-      definition:
-        | { kind: "command_check"; statement: string; command: string }
-        | { kind: "test_check"; statement: string; command: string }
-        | { kind: "human_review"; statement: string };
-    };
-
-export type WorkCriteriaProposalSummaryV1 = {
-  work_id: string;
-  branch_id: string;
-  proposal_id: string;
-  proposal_seq: number;
-  payload_hash: WorkContentHash;
-  status: WorkProposalStatus;
-  basis: WorkCriteriaProposalBasisV1;
-  member_count: number;
-  source_kind: WorkProposalSourceKind;
-  proposed_at: string;
-  expires_at: string;
-};
-
-export type WorkCriteriaProposalResolutionV1 = {
-  resolution_ref: string;
-  resolved_at: string;
-  result_work_revision: number | null;
-  result_criteria_set_revision: number | null;
-};
-
-export type WorkCriteriaProposalDetailV1 = {
-  schema_version: 1;
-  proposal: WorkCriteriaProposalSummaryV1;
-  members: WorkCriteriaProposalMemberV1[];
-  resolution: WorkCriteriaProposalResolutionV1 | null;
-};
-
-export type WorkCriteriaProposalListV1 = {
-  schema_version: 1;
-  work_id: string;
-  branch_id: string;
-  proposals: WorkCriteriaProposalSummaryV1[];
-};
-
-export type WorkCriteriaProposalDecisionInput = {
-  /** Stable identity for one exact accept or reject action and its retries. */
-  requestId: string;
-  decision: "accept" | "reject";
 };
 
 export type WorkTaskGraphBasisV1 = {
@@ -3199,13 +2782,9 @@ export type WorkTaskGraphBasisV1 = {
   work_revision: number;
   goal_revision: number;
   goal: string;
-  criteria_set_revision: number;
-  criteria_member_count: number;
-  criteria_manifest_hash: WorkContentHash;
   branch_id: string;
   branch_revision: number;
   branch_goal_revision: number;
-  branch_criteria_set_revision: number;
   branch_basis_graph_revision: number;
   graph_revision: number;
   graph_item_count: number;
@@ -3230,7 +2809,6 @@ export type WorkTaskGraphItemV2 = {
   declaration_state: "active" | "superseded" | "cancelled";
   execution: WorkItemExecutionV1;
   delivery: WorkItemDeliveryV1;
-  verification: WorkItemVerificationV1;
 };
 
 export type WorkItemDeliveryStatusV1 =
@@ -3290,39 +2868,6 @@ export type WorkItemExecutionV1 =
       run: WorkItemExecutionRunRefV1;
     };
 
-export type WorkCheckFreshnessV1 =
-  | "current"
-  | "criteria_changed"
-  | "graph_changed"
-  | "subject_unavailable"
-  | "subject_changed"
-  | "expired";
-
-export type WorkItemVerificationStatusV1 =
-  | "unknown"
-  | "evidence_available"
-  | "stale_evidence";
-
-export type WorkItemCheckFactV1 = {
-  check_run_id: string;
-  criterion: { criterion_id: string; revision: number };
-  criterion_set_revision: number;
-  graph_revision: number;
-  verifier_kind: "command" | "test";
-  outcome: "passed" | "failed" | "error" | "cancelled";
-  coverage: "complete" | "partial" | "unavailable";
-  subject_revision: WorkContentHash;
-  evidence_ref_count: number;
-  produced_at: string;
-  expires_at: string | null;
-  freshness: WorkCheckFreshnessV1;
-};
-
-export type WorkItemVerificationV1 = {
-  status: WorkItemVerificationStatusV1;
-  latest_check: WorkItemCheckFactV1 | null;
-};
-
 export type WorkTaskGraphDependencyV1 = {
   predecessor_item_id: string;
   successor_item_id: string;
@@ -3374,7 +2919,6 @@ export type WorkApiErrorV1 = {
     | "invalid_work_criteria_cursor"
     | "invalid_work_proposal_id"
     | "invalid_work_proposal_decision"
-    | "invalid_work_read_cursor_request"
     | "invalid_work_catalog_query"
     | "invalid_work_catalog_cursor"
     | "invalid_work_catalog_limit"
@@ -3405,36 +2949,6 @@ export type WorkApiErrorV1 = {
     | "work_attachment_capacity"
     | "attachment_fenced"
     | "attachment_in_use"
-    | "invalid_recovery_point_request"
-    | "invalid_recovery_point_query"
-    | "invalid_recovery_point_cursor"
-    | "invalid_recovery_point_id"
-    | "recovery_point_unavailable"
-    | "recovery_point_not_found"
-    | "recovery_point_request_conflict"
-    | "recovery_point_identity_conflict"
-    | "recovery_point_session_unavailable"
-    | "recovery_point_repair_required"
-    | "recovery_point_run_active"
-    | "recovery_point_turn_active"
-    | "recovery_point_effect_unresolved"
-    | "recovery_point_execution_changing"
-    | "recovery_point_basis_changed"
-    | "recovery_point_verification_unavailable"
-    | "invalid_workspace_recovery_artifact"
-    | "invalid_workspace_recovery_artifact_id"
-    | "invalid_workspace_recovery_artifact_request"
-    | "invalid_workspace_recovery_chunk"
-    | "invalid_workspace_recovery_seal_request"
-    | "invalid_workspace_snapshot_manifest"
-    | "workspace_recovery_artifact_conflict"
-    | "workspace_recovery_artifact_not_found"
-    | "workspace_recovery_artifact_not_sealed"
-    | "workspace_recovery_artifact_unavailable"
-    | "workspace_recovery_basis_mismatch"
-    | "workspace_recovery_basis_unavailable"
-    | "workspace_recovery_chunk_not_found"
-    | "workspace_recovery_package_invalid"
     | "control_operation_terminal"
     | "control_operation_not_found"
     | "control_operation_unavailable"
@@ -3454,7 +2968,6 @@ export type WorkApiErrorV1 = {
     | "retry_read"
     | "retry_write"
     | "retry_attach"
-    | "review_effects"
   )[];
   request_id?: string;
 };

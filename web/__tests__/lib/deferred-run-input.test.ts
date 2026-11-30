@@ -506,7 +506,10 @@ describe('queueDeferredRunInput', () => {
 
     const result = await getChatHydrated('user-a', 'chat-open');
 
-    expect(listRuntimeSessions).toHaveBeenCalledWith({ limit: 200 });
+    expect(listRuntimeSessions).toHaveBeenCalledExactlyOnceWith(
+      { source: 'web_v1', webChatId: 'chat-open', limit: 2 },
+      { signal: expect.any(AbortSignal) },
+    );
     expect(listRuns).not.toHaveBeenCalled();
     expect(getSessionConversation).toHaveBeenCalledWith('chat-open', 200, undefined);
     expect(result?.chat.id).toBe('chat-open');

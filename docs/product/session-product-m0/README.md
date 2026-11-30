@@ -54,8 +54,8 @@ Current strict status:
   graph. A display projection is never task authority.
 - `agent_runs`/invocations own execution facts; Work items do not copy their
   lifecycle state.
-- `work_check_runs` and acceptance decisions own verification and delivery
-  facts; model text cannot mark Work complete.
+- Work attempt settlement pins task delivery to an explicit outcome at a
+  terminal Run cursor. User completion requirements live in the Work goal.
 - `SessionContextCoordinator` owns the internal conversation head and fenced
   writer. Session identity is internal to a Work branch and is not the public
   Work identity.

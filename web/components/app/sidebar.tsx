@@ -17,6 +17,7 @@ import { subscribeChatLifecycleChange } from '@/lib/chat-lifecycle-events';
 import { getChat } from '@/lib/api/chats';
 import { getSidebarData } from '@/lib/api/sidebar';
 import type { ChatDetail, RecentItem, SidebarData } from '@/lib/api/types';
+import { useVisiblePoll } from '@/lib/use-visible-poll';
 import { cn } from '@/lib/utils/cn';
 
 type NavItem = {
@@ -35,15 +36,6 @@ const nav: NavItem[] = [
   { href: '/projects', label: 'Projects', mark: 'project' },
 ];
 
-const emptySidebar: SidebarData = {
-  recents: [],
-  recentProjectGroups: [],
-  recentOtherChats: [],
-  untitled: [],
-  archivedChats: [],
-  user: { id: 'offline', name: 'Astra user', plan: 'free' },
-};
-
 function activeFor(pathname: string, href: string) {
   return pathname === href || pathname.startsWith(`${href}/`);
 }
@@ -51,32 +43,28 @@ function activeFor(pathname: string, href: string) {
 export function Sidebar({ onSearch }: { onSearch: () => void }) {
   const pathname = usePathname();
   const { collapsed, toggle } = useSidebar();
-  const [data, setData] = useState<SidebarData | null>(null);
+  const [sidebar, setSidebar] = useState<SidebarData | "unavailable" | null>(null);
+  const data = sidebar === "unavailable" ? null : sidebar;
   const lifecycle = useChatLifecycleActions();
 
-  const reloadSidebar = useCallback(async () => {
+  const readSidebar = useCallback(async () => {
     try {
-      setData(await getSidebarData());
+      setSidebar(await getSidebarData({ signal: AbortSignal.timeout(15_000) }));
+      return true;
     } catch {
-      setData(emptySidebar);
+      setSidebar((current) => current ?? "unavailable");
+      return false;
     }
   }, []);
-
-  useEffect(() => {
-    void reloadSidebar();
-    const interval = window.setInterval(reloadSidebar, 60_000);
-    window.addEventListener('focus', reloadSidebar);
-    return () => {
-      window.clearInterval(interval);
-      window.removeEventListener('focus', reloadSidebar);
-    };
-  }, [reloadSidebar]);
+  const reloadSidebar = useVisiblePoll({
+    enabled: true,
+    intervalMs: null,
+    immediate: true,
+    refresh: readSidebar,
+  });
 
   useEffect(
-    () =>
-      subscribeChatLifecycleChange(() => {
-        void reloadSidebar();
-      }),
+    () => subscribeChatLifecycleChange(reloadSidebar),
     [reloadSidebar],
   );
 
@@ -172,8 +160,15 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
                     ) : null}
                   </div>
                 ) : (
-                  <p className="px-3 py-2 text-sm text-text-muted">No chats yet</p>
+                  <p className="px-3 py-2 text-sm text-text-muted">No recent chats</p>
                 )
+              ) : sidebar === "unavailable" ? (
+                <div className="px-3 py-2 text-sm text-text-muted">
+                  <p role="status">Recent chats unavailable</p>
+                  <button type="button" className="mt-1 text-accent" onClick={reloadSidebar}>
+                    Retry
+                  </button>
+                </div>
               ) : (
                 Array.from({ length: 5 }).map((_, index) => <div key={index} className="astra-sidebar-skeleton h-8 rounded-control" />)
               )}

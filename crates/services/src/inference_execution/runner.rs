@@ -1467,19 +1467,13 @@ pub async fn request_runner_cancellation(
 
 pub const RECOVERY_OWNER_BATCH: usize = 256;
 
-/// One read per batch of negotiated local owners, independent of queue depth.
+/// Page only sockets enrolled on this Server that have outstanding durable work.
+/// The opaque pool ID is written by the authenticated socket owner during hello.
 pub async fn pending_runner_owners(
     pool: &SharedPool,
-    connection_ids: &[String],
+    socket_pool_id: &str,
+    after: Option<&(String, String)>,
 ) -> ServiceResult<Vec<(String, String)>> {
-    if connection_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    if connection_ids.len() > RECOVERY_OWNER_BATCH {
-        return Err(ServiceError::invalid(
-            "Runner recovery batch exceeds capacity",
-        ));
-    }
     let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
         "SELECT DISTINCT attempt.runner_id, attempt.user_id
          FROM inference_provider_attempts attempt
@@ -1491,14 +1485,22 @@ pub async fn pending_runner_owners(
            AND attempt.runner_capacity_retired_at IS NULL AND registry.registration_state = 1
            AND registry.last_heartbeat_at > DATE_SUB(NOW(6), INTERVAL 60 SECOND)
            AND (attempt.runner_dispatch_claim_expires_at IS NULL OR attempt.runner_dispatch_claim_expires_at <= NOW(6))
-           AND registry.edge_id IN (",
+           AND registry.inference_pool_id = ",
     );
-    let mut ids = query.separated(", ");
-    for id in connection_ids {
-        ids.push_bind(id);
+    query.push_bind(socket_pool_id);
+    if let Some((runner, user)) = after {
+        query
+            .push(" AND (attempt.runner_id > ")
+            .push_bind(runner)
+            .push(" OR (attempt.runner_id = ")
+            .push_bind(runner)
+            .push(" AND attempt.user_id > ")
+            .push_bind(user)
+            .push("))");
     }
     query
-        .push(")")
+        .push(" ORDER BY attempt.runner_id, attempt.user_id LIMIT ")
+        .push_bind(RECOVERY_OWNER_BATCH as i64)
         .build_query_as()
         .fetch_all(pool.get())
         .await

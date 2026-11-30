@@ -24,6 +24,7 @@ async fn runner_fixture(
     enroll_runner_inference(
         shared,
         &connection,
+        &connection.user_id,
         RUNNER_INFERENCE_PROTOCOL_VERSION,
         &journal,
         &id(Uuid::new_v4().to_string()),
@@ -946,6 +947,7 @@ async fn reset_device_journal_retires_inventory_without_reenrolling_old_bindings
     enroll_runner_inference(
         &shared,
         &connection,
+        &connection.user_id,
         RUNNER_INFERENCE_PROTOCOL_VERSION,
         &id(Uuid::new_v4().to_string()),
         &id(Uuid::new_v4().to_string()),
@@ -963,6 +965,7 @@ async fn reset_device_journal_retires_inventory_without_reenrolling_old_bindings
         enroll_runner_inference(
             &shared,
             &connection,
+            &connection.user_id,
             RUNNER_INFERENCE_PROTOCOL_VERSION,
             &binding.definition.identity.journal_id,
             &id(Uuid::new_v4().to_string())
@@ -1001,6 +1004,7 @@ async fn replacement_journal_isolates_old_attempts_and_completes_new_work() {
     enroll_runner_inference(
         &shared,
         &connection,
+        &connection.user_id,
         RUNNER_INFERENCE_PROTOCOL_VERSION,
         &new_journal,
         &id(Uuid::new_v4().to_string()),
@@ -1222,16 +1226,41 @@ async fn queued_device_attempts_keep_their_deadline_until_capacity_is_available(
     }
     let owner = (connection.runner_id.as_str().to_owned(), user.clone());
     assert_eq!(
-        pending_runner_owners(&shared, std::slice::from_ref(&connection.edge_id))
+        pending_runner_owners(&shared, &connection.user_id, None)
             .await
             .unwrap(),
         vec![owner]
     );
     assert!(
-        pending_runner_owners(&shared, &["obsolete-connection".to_owned()])
+        pending_runner_owners(&shared, "another-socket-pool", None)
             .await
             .unwrap()
             .is_empty()
+    );
+    // A repeated hello on a replacement Server transfers recovery without
+    // granting new execution authority to the previous socket owner.
+    let replacement_pool = format!("replacement-{user}");
+    enroll_runner_inference(
+        &shared,
+        &connection,
+        &replacement_pool,
+        RUNNER_INFERENCE_PROTOCOL_VERSION,
+        &binding.definition.identity.journal_id,
+        &binding.process_boot_nonce,
+    )
+    .await
+    .unwrap();
+    assert!(
+        pending_runner_owners(&shared, &connection.user_id, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        pending_runner_owners(&shared, &replacement_pool, None)
+            .await
+            .unwrap(),
+        vec![(connection.runner_id.as_str().to_owned(), user.clone())]
     );
     assert!(
         list_runner_reconciliation(&shared, &connection, 8)
@@ -1328,16 +1357,28 @@ async fn recovery_batches_are_local_to_socket_owners_and_independent_of_admissio
     let user = format!("scan-{}", Uuid::new_v4());
     sqlx::query(
         "INSERT INTO edge_agent_registry
-        (user_id, registry_id, edge_agent_id, edge_id, inference_edge_id, inference_journal_id)
-        SELECT ?, CONCAT('reg',result), CONCAT('r',result), CONCAT(?,result), CONCAT(?,result), 'j'
+        (user_id, registry_id, edge_agent_id, edge_id, inference_edge_id, inference_journal_id, inference_pool_id)
+        SELECT ?, CONCAT('reg',result), CONCAT('r',result), CONCAT(?,result), CONCAT(?,result), 'j', IF(MOD(result,2)=0, ?, ?)
         FROM generate_series(0,4094) AS numbers",
     )
     .bind(&user)
     .bind(&user)
     .bind(&user)
+    .bind(&user)
+    .bind(&tail_user)
     .execute(shared.get())
     .await
     .unwrap();
+    // More than 2,000 enrolled sockets on each pool: each idle pool finishes
+    // on its first page, regardless of enrollment count.
+    for pool_id in [&user, &tail_user] {
+        assert!(
+            pending_runner_owners(&shared, pool_id, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     // This writer owns neither socket set. Both readers must recover its
     // inserts, including a cancellation, without a process-local notification.
     sqlx::query("INSERT INTO inference_provider_attempts
@@ -1365,19 +1406,26 @@ async fn recovery_batches_are_local_to_socket_owners_and_independent_of_admissio
                 .collect::<Vec<_>>();
             let mut reads = 0;
             let mut found = std::collections::HashSet::new();
-            let mut connection_ids = (start..4095)
-                .step_by(2)
-                .map(|i| format!("{user}{i}"))
-                .collect::<Vec<_>>();
-            if start == 1 {
+            let pool_id = if start == 1 {
                 owners.push((tail.runner_id.as_str().to_owned(), tail.user_id.clone()));
-                connection_ids.push(tail.edge_id.clone());
-            }
-            for batch in connection_ids.chunks(RECOVERY_OWNER_BATCH) {
-                found.extend(pending_runner_owners(&shared, batch).await.unwrap());
+                &tail.user_id
+            } else {
+                &user
+            };
+            let mut after = None;
+            loop {
+                let page = pending_runner_owners(&shared, pool_id, after.as_ref())
+                    .await
+                    .unwrap();
                 reads += 1;
+                let more = page.len() == RECOVERY_OWNER_BATCH;
+                after = page.last().cloned();
+                found.extend(page);
+                if !more {
+                    break;
+                }
             }
-            assert_eq!(reads, 8);
+            assert_eq!(reads, 9); // 8 full pages plus one empty read.
             assert_eq!(found, owners.into_iter().collect());
         }
     };
@@ -1405,7 +1453,7 @@ async fn recovery_batches_are_local_to_socket_owners_and_independent_of_admissio
             .is_ok()
     );
     eprintln!(
-        "4096 owners, 16 recovery reads in {discovery:?}; tail dispatch grant and request custody in {:?}",
+        "4096 owners, 18 recovery reads in {discovery:?}; tail dispatch grant and request custody in {:?}",
         started.elapsed()
     );
     sqlx::query("DELETE FROM inference_provider_attempts WHERE user_id=?")

@@ -723,12 +723,7 @@ fn provider_batch_needs_work_admission(provider_tool_calls: &[Value]) -> bool {
         // classification out of ordinary Work maintenance rounds.
         if matches!(
             name,
-            "inspect_work_plan"
-                | "propose_work_plan"
-                | "inspect_work_criteria"
-                | "propose_work_criteria"
-                | "run_next_work_item"
-                | "settle_work_item"
+            "inspect_work_plan" | "propose_work_plan" | "run_next_work_item" | "settle_work_item"
         ) {
             return true;
         }
@@ -1257,7 +1252,6 @@ fn insert_event_fields(event: &mut Map<String, Value>, fields: &Map<String, Valu
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AuxiliaryLlmPolicy {
-    CapacityAware,
     Always,
     Disabled,
     /// Default: only typed effect/topology boundaries
@@ -1276,7 +1270,6 @@ impl AuxiliaryLlmPolicy {
 
     fn as_label(self) -> &'static str {
         match self {
-            Self::CapacityAware => "capacity_aware",
             Self::Always => "always",
             Self::Disabled => "disabled",
             Self::BoundaryOnly => "boundary_only",
@@ -1288,7 +1281,6 @@ fn parse_auxiliary_llm_policy(raw: &str) -> AuxiliaryLlmPolicy {
     match raw.trim().to_ascii_lowercase().as_str() {
         "always" | "on" | "true" | "1" => AuxiliaryLlmPolicy::Always,
         "disabled" | "disable" | "off" | "false" | "0" => AuxiliaryLlmPolicy::Disabled,
-        "capacity_aware" | "capacity-aware" | "auto" => AuxiliaryLlmPolicy::CapacityAware,
         "boundary_only" | "boundary-only" => AuxiliaryLlmPolicy::BoundaryOnly,
         // Keep required Work classification at real boundaries without
         // enabling unrelated optional inference for an unset or mistyped value.
@@ -1296,7 +1288,7 @@ fn parse_auxiliary_llm_policy(raw: &str) -> AuxiliaryLlmPolicy {
     }
 }
 
-fn should_skip_auxiliary_llm_for_capacity() -> Option<&'static str> {
+fn auxiliary_llm_skip_reason() -> Option<&'static str> {
     let policy = AuxiliaryLlmPolicy::from_env();
     match policy {
         AuxiliaryLlmPolicy::Disabled => Some("disabled"),
@@ -1305,13 +1297,6 @@ fn should_skip_auxiliary_llm_for_capacity() -> Option<&'static str> {
         // helper continues to gate unrelated optional auxiliaries.
         AuxiliaryLlmPolicy::BoundaryOnly => Some("boundary_only"),
         AuxiliaryLlmPolicy::Always => None,
-        AuxiliaryLlmPolicy::CapacityAware => {
-            if crate::llm_provider_admission::ProviderAdmissionConfig::from_env().is_enabled() {
-                Some("provider_admission_enabled")
-            } else {
-                None
-            }
-        }
     }
 }
 
@@ -1324,7 +1309,6 @@ fn auxiliary_llm_policy_label() -> &'static str {
 /// boundary, where the result has an immediate admission consumer. It does
 /// not speculate beside an ordinary unbound primary turn. `always` is the
 /// explicit high-frequency mode for deployments that want that speculation.
-/// `capacity_aware` opts into unrelated optional auxiliaries when capacity permits.
 /// A provider `start_work` carrier is a typed payload; any available decision
 /// is settled before canonical admission. With no configured judge or no
 /// usable result, normal typed admission remains.
@@ -1337,8 +1321,6 @@ fn should_skip_work_admission_judge(
         AuxiliaryLlmPolicy::BoundaryOnly => Some("ordinary_primary_turn"),
         AuxiliaryLlmPolicy::Disabled => Some("disabled"),
         AuxiliaryLlmPolicy::Always => None,
-        AuxiliaryLlmPolicy::CapacityAware if admission_boundary || topology_boundary => None,
-        AuxiliaryLlmPolicy::CapacityAware => Some("ordinary_primary_turn"),
     }
 }
 
@@ -1409,20 +1391,7 @@ fn next_provider_request_round(state: &AgenticLoopState) -> u32 {
     state.llm_rounds_completed
 }
 
-fn is_llm_provider_admission_error(error: &astra_core::ClassifiedError) -> bool {
-    let Some(details_json) = error.details_json.as_deref() else {
-        return false;
-    };
-    let Ok(Value::Object(details)) = serde_json::from_str::<Value>(details_json) else {
-        return false;
-    };
-    details.get("source").and_then(Value::as_str) == Some("llm_provider_admission")
-}
-
 fn llm_main_error_outcome(error: &astra_core::ClassifiedError) -> &'static str {
-    if is_llm_provider_admission_error(error) {
-        return "admission_rejected";
-    }
     match error.kind {
         astra_core::ErrorKind::RateLimit => "error_rate_limit",
         astra_core::ErrorKind::PaymentRequired => "error_payment_required",
@@ -9288,7 +9257,7 @@ impl ServerAgenticLoopHost {
     }
 
     /// Start the built-in Work classifier for a typed executable boundary.
-    /// CapacityAware and BoundaryOnly both keep an ordinary unbound primary
+    /// BoundaryOnly keeps an ordinary unbound primary
     /// turn on the single-request path; Always is the explicit speculative
     /// mode. The boundary call is the fallback before a tool/control effect is
     /// admitted. All paths share the same bounded typed decision and never
@@ -9345,7 +9314,7 @@ impl ServerAgenticLoopHost {
                 status = "skipped",
                 policy = auxiliary_llm_policy_label(),
                 reason,
-                "Work admission preflight skipped by capacity policy"
+                "Work admission preflight skipped by auxiliary policy"
             );
             return false;
         }
@@ -9506,7 +9475,7 @@ impl ServerAgenticLoopHost {
             || self.semantic_judgment_attempted.is_some()
             || self.pending_work_admission_judge.is_some()
             || !state.owns_session_composite_snapshot()
-            || should_skip_auxiliary_llm_for_capacity().is_some()
+            || auxiliary_llm_skip_reason().is_some()
         {
             return;
         }
@@ -20393,12 +20362,12 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         }
         let service_ctx = skill_auto_route_service_context(ctx);
 
-        if let Some(reason) = should_skip_auxiliary_llm_for_capacity() {
+        if let Some(reason) = auxiliary_llm_skip_reason() {
             tracing::debug!(
                 target: "astra::skill_auto_route_judge",
                 policy = auxiliary_llm_policy_label(),
                 reason,
-                "skill auto-route judge skipped by capacity policy"
+                "skill auto-route judge skipped by auxiliary policy"
             );
             return None;
         }
@@ -21463,7 +21432,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                     request_attempt_started_at,
                 );
             }
-            let attempt_label = llm_main_attempt_label(attempt_in_round);
             // Retry transitions can add a partial response and control after
             // initial assembly. Budget the exact physical request again before
             // admission, without draining or rebuilding volatile context.
@@ -21537,39 +21505,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 explain_analyze_context_budget(attempt_wire_budget_status, final_tools.len());
             let admission_estimated_tokens = attempt_wire_budget_status
                 .estimated_input_tokens.saturating_add(effective_max_output);
-            match crate::llm_provider_admission::admit_llm_provider_request(
-                self.shared_pool.as_ref(),
-                &llm_cfg.provider,
-                &llm_cfg.model_name,
-                admission_estimated_tokens as u64,
-                request_llm_cancel(&state.cancellation),
-            )
-            .await
-            {
-                Ok(()) => record_llm_main_attempt_metrics(
-                    "admission",
-                    attempt_label,
-                    "allowed",
-                    admission_estimated_tokens as u64,
-                ),
-                Err(error) => {
-                    record_llm_main_attempt_metrics(
-                        "admission",
-                        attempt_label,
-                        llm_main_error_outcome(&error),
-                        admission_estimated_tokens as u64,
-                    );
-                    self.complete_request_preparation_phase_with_context(
-                        state,
-                        request_attempt_started_at,
-                        attempt_in_round,
-                        &mut request_preparation_recorded_attempts,
-                        TurnPhaseOutcome::Failed,
-                        attempt_context_metrics.clone(),
-                    );
-                    return Err(error);
-                }
-            }
             let prompt_round = next_provider_request_round(state);
             if let Some(trace) = state.last_llm_context_manifest_trace.as_mut() {
                 crate::turn::wire_assembly::set_manifest_wire_budget(
@@ -21732,7 +21667,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 .step_recorder
                 .begin_llm_round(&llm_cfg.model_name, state.inference_purpose, &logical_request_id, attempt_in_round);
             if attempt_in_round > 0 {
-                state.current_model_item_id = Some(uuid::Uuid::new_v4().to_string());
+                state.current_model_item_id = Some(astra_turn_core::agentic::model_item::new_id());
                 self.current_model_item_id = state.current_model_item_id.clone();
                 streamed_text.clear();
                 streamed_reasoning.clear();
@@ -22395,10 +22330,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                         "tool_calls": r.tool_calls.clone(),
                         "usage": r.usage.clone(),
                     }),
-                );
-                crate::llm_provider_admission::record_llm_provider_admission_calibration(
-                    admission_estimated_tokens as u64,
-                    &r.usage,
                 );
 
             }
@@ -25002,7 +24933,6 @@ mod tests {
                 astra_server_types::WorkCreateRequestV1 {
                     request_id: request.operation_id.clone(),
                     goal: "Finish the original admitted graph".into(),
-                    criteria: vec![],
                 },
             )
             .unwrap();
@@ -25202,7 +25132,6 @@ mod tests {
             (astra_services::WorkAdmissionActivation::Defer, true),
             (astra_services::WorkAdmissionActivation::Defer, false),
         ] {
-            let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
             let observations =
                 crate::server::provider_test_support::ProviderObservationsFixture::default();
             let response = json!({"choices":[{
@@ -25303,7 +25232,6 @@ mod tests {
             WorkEstablishmentPhase, WorkEstablishmentState, WorkOwnerId, WorkRepository,
         };
         use astra_tools::tool_engine::{ToolInvocationAdmissionSource, ToolInvocationMetadata};
-        let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
         assert_eq!(std::env::var("ASTRA_TEST_DB_IT").as_deref(), Ok("1"));
         let settings = MatrixOneSettings::from_env();
         astra_services::ensure_core_schema(&settings, "mysql")
@@ -25381,7 +25309,6 @@ mod tests {
                     astra_server_types::WorkCreateRequestV1 {
                         request_id: request.operation_id.clone(),
                         goal: "Observe the current runtime".into(),
-                        criteria: vec![],
                     },
                 )
                 .unwrap();
@@ -32578,16 +32505,6 @@ mod tests {
 
     #[test]
     fn llm_main_attempt_outcome_classifiers_are_stable() {
-        let admission_error = astra_core::ClassifiedError::new(
-            astra_core::ErrorKind::RateLimit,
-            "provider gate rejected request",
-        )
-        .with_details_json(json!({"source": "llm_provider_admission"}).to_string());
-        assert_eq!(
-            llm_main_error_outcome(&admission_error),
-            "admission_rejected"
-        );
-
         let provider_rate_limit =
             astra_core::ClassifiedError::new(astra_core::ErrorKind::RateLimit, "provider 429");
         assert_eq!(
@@ -33573,8 +33490,6 @@ mod tests {
                 "run_next_work_item",
                 "inspect_work_plan",
                 "propose_work_plan",
-                "inspect_work_criteria",
-                "propose_work_criteria"
             ]),
         )]);
         let resumed_edge_bound = test_host_builder("u-work", "s-resumed-edge")
@@ -33632,12 +33547,7 @@ mod tests {
             unbound_deferred.contains("start_work"),
             "the private catalog retains the canonical full schema for tool_search"
         );
-        for tool in [
-            "inspect_work_plan",
-            "propose_work_plan",
-            "inspect_work_criteria",
-            "propose_work_criteria",
-        ] {
+        for tool in ["inspect_work_plan", "propose_work_plan"] {
             assert!(
                 bound_deferred.contains(tool),
                 "bound Work authoring remains reachable through typed discovery: {tool}"
@@ -33647,8 +33557,6 @@ mod tests {
             "run_next_work_item",
             "inspect_work_plan",
             "propose_work_plan",
-            "inspect_work_criteria",
-            "propose_work_criteria",
         ] {
             assert!(
                 resumed_edge_deferred.contains(tool),
@@ -33873,13 +33781,7 @@ mod tests {
         }
         assert!(!assigned_visible.contains("agent_fanout"));
         assert!(assigned_visible.contains("agent"));
-        for coordinator_tool in [
-            "start_work",
-            "inspect_work_plan",
-            "propose_work_plan",
-            "inspect_work_criteria",
-            "propose_work_criteria",
-        ] {
+        for coordinator_tool in ["start_work", "inspect_work_plan", "propose_work_plan"] {
             assert!(
                 !assigned_visible.contains(coordinator_tool),
                 "an assigned WorkItem must not receive coordinator tool {coordinator_tool}"
@@ -33979,7 +33881,6 @@ mod tests {
             by_name("inspect_work_plan"),
             by_name("start_work"),
             by_name("read_file"),
-            by_name("propose_work_criteria"),
         ];
         stabilize_work_role_tool_order(&mut before);
         let before_names: Vec<String> = before
@@ -33994,7 +33895,6 @@ mod tests {
                 "bash",
                 "inspect_work_plan",
                 "read_file",
-                "propose_work_criteria",
                 "start_work"
             ]
         );
@@ -34006,7 +33906,7 @@ mod tests {
             .collect();
         assert_eq!(
             after_names,
-            before_names[..5],
+            before_names[..before_names.len() - 1],
             "removing a coordinator-exclusive transition must preserve the complete root prefix"
         );
     }
@@ -47767,8 +47667,6 @@ mod tests {
         for lifecycle_control in [
             "inspect_work_plan",
             "propose_work_plan",
-            "inspect_work_criteria",
-            "propose_work_criteria",
             "run_next_work_item",
             "settle_work_item",
         ] {
@@ -49080,7 +48978,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
     async fn required_unbound_work_retries_text_only_provider_once_without_named_tool_choice() {
-        let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
         let session_id = "session-work-establishment-retry";
         let inference_ledger =
             crate::server::provider_test_support::ProviderObservationsFixture::default();
@@ -49181,7 +49078,6 @@ mod tests {
             PromptCacheCapabilityData, PromptCacheProtocolData, PromptCacheReuseScopeData,
             PromptCacheVolatileDeliveryData, PromptCacheVolatilePlacementData,
         };
-        let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
         let session_id = "session-responses-work-retry";
         let scope = format!("sha256:{}", "a".repeat(64));
         let ciphertext = "opaque-ciphertext-".repeat(3_000);
@@ -53084,7 +52980,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
     async fn text_first_control_window_streams_before_provider_completion() {
-        let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
         let session_id = "session-stream-window";
         let inference_ledger =
             crate::server::provider_test_support::ProviderObservationsFixture::default();
@@ -53226,7 +53121,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
     async fn missing_judgment_offering_keeps_primary_text_streaming() {
-        let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
         let session_id = "session-no-judgment-stream";
         let inference_ledger =
             crate::server::provider_test_support::ProviderObservationsFixture::default();
@@ -53295,7 +53189,6 @@ mod tests {
             ProviderObservationsFixture, loop_state, server_host_builder,
         };
         let _policy = EnvVarGuard::remove(AUX_LLM_POLICY_ENV);
-        let _mode = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
         let correction = "Use the Server-owned executor.\nKeep the original durable project fact.";
         for (native, work_boundary, suppress_observer) in [
             (false, false, false),
@@ -53308,7 +53201,7 @@ mod tests {
                 if suppress_observer {
                     "boundary_only"
                 } else {
-                    "capacity_aware"
+                    "always"
                 },
             );
             let request = astra_services::work_admission_judgment::user_turn_observation_request(
@@ -53429,6 +53322,9 @@ mod tests {
             let hub = crate::turn::agentic_loop::host::tests::make_hub();
             state.telemetry.observability_hub = Some(Arc::clone(&hub));
             host.on_turn_started(&state);
+            // Start the observation through the request preflight before
+            // the optional speculative Work judge can claim the same slot.
+            host.start_user_observation_preflight(&state).await;
             crate::turn::agentic_loop::lifecycle::prepare_turn_iteration(&mut host, &mut state, 0)
                 .await
                 .expect("real preparation starts the source-bound task");
@@ -53567,19 +53463,12 @@ mod tests {
         use crate::server::provider_test_support::{
             ProviderObservationsFixture, loop_state, server_host_builder,
         };
-        for (policy, admission_mode) in [
-            ("", "disabled"),
-            ("boundary_only", "disabled"),
-            ("capacity_aware", "db_fixed_window"),
-            ("disabled", "disabled"),
-        ] {
+        for policy in ["", "boundary_only", "disabled"] {
             let _policy = EnvVarGuard::set(AUX_LLM_POLICY_ENV, policy);
-            let _mode = EnvVarGuard::set("ASTRA_LLM_PROVIDER_ADMISSION_MODE", admission_mode);
-            let _rpm = EnvVarGuard::set("ASTRA_LLM_PROVIDER_ADMISSION_RPM", "60");
             let provider = ProviderGateway::start(vec![ProviderScript::new(
                 "primary without optional observation",
                 |wire| wire.path == "/v1/chat/completions" && wire.body["model"] == "primary-model",
-                vec![ProviderResponse::OpenAi(json!({"model":"primary-model","choices":[{"index":0,"message":{"role":"assistant","content":"continued"},"finish_reason":"stop"}],"usage":{"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"prompt_tokens":11,"completion_tokens":2}}))].into_iter().filter(|_| admission_mode == "disabled").collect(),
+                vec![ProviderResponse::OpenAi(json!({"model":"primary-model","choices":[{"index":0,"message":{"role":"assistant","content":"continued"},"finish_reason":"stop"}],"usage":{"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"prompt_tokens":11,"completion_tokens":2}}))],
             )]).await;
             let ledger = ProviderObservationsFixture::default();
             let session = "capacity-gated-observation";
@@ -53610,25 +53499,6 @@ mod tests {
             state.owner_user_id = Some("provider-fixture-user".into());
             state.canonical_turn_chain_id = Some("capacity-turn-chain".into());
             crate::turn::agentic::turn_intent::capture_turn_intent_context(&mut state);
-            if admission_mode == "db_fixed_window" {
-                // A valid quota still requires a database. The actual
-                // execution boundary must reject primary admission, while
-                // suppressing the optional observation before any dispatch.
-                let error = host
-                    .execute_turn(&mut state)
-                    .await
-                    .err()
-                    .expect("database admission must fail closed");
-                assert_eq!(error.kind, astra_core::ErrorKind::DatabaseError);
-                assert!(error.message.contains("no shared database pool"));
-                assert!(host.semantic_judgment_attempted.is_none());
-                assert!(host.pending_work_admission_judge.is_none());
-                assert!(host.work_admission_explain_admission.is_none());
-                assert_eq!(ledger.attempt_count(), 0);
-                ledger.assert_quiescent();
-                provider.assert_complete();
-                continue;
-            }
             let result = host
                 .execute_turn(&mut state)
                 .await
@@ -53647,7 +53517,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
     async fn settled_work_admission_keeps_reasoning_preview_live() {
-        let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
         let session_id = "session-work-admission-reasoning";
         let inference_ledger =
             crate::server::provider_test_support::ProviderObservationsFixture::default();
@@ -53743,7 +53612,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
     async fn failed_explicit_work_does_not_stream_provisional_text_before_retry() {
-        let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
         let session_id = "session-explicit-work-stream-failure";
         let inference_ledger =
             crate::server::provider_test_support::ProviderObservationsFixture::default();
@@ -53840,7 +53708,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
     async fn guidance_supersession_does_not_publish_buffered_work_answer() {
-        let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
         for parent_cancelled in [false, true] {
             let session_id = format!("work-stream-cancel-{parent_cancelled}");
             let release = Arc::new(tokio::sync::Notify::new());
@@ -53938,7 +53805,6 @@ mod tests {
     #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
     async fn superseded_stream_preserves_visible_context_without_database_dumps() {
         assert_eq!(std::env::var("ASTRA_TEST_DB_IT").as_deref(), Ok("1"));
-        let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
         let mut settings = MatrixOneSettings::from_env();
         settings.db_pool_min_connections = 0;
         settings.db_pool_max_connections = 1;
@@ -54082,7 +53948,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
     async fn pending_completion_action_does_not_stream_provisional_success() {
-        let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
         let session_id = "session-pending-completion-stream";
         let inference_ledger =
             crate::server::provider_test_support::ProviderObservationsFixture::default();
@@ -54156,7 +54021,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
     async fn ordinary_tool_first_closes_control_window_before_provider_completion() {
-        let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
         let _aux_policy = EnvVarGuard::set(AUX_LLM_POLICY_ENV, "disabled");
         let session_id = "session-tool-window";
         let inference_ledger =
@@ -54421,7 +54285,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
     async fn streamed_terminal_handoff_never_projects_buffered_reasoning() {
-        let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
         let _aux_policy = EnvVarGuard::set(AUX_LLM_POLICY_ENV, "disabled");
         let session_id = "session-terminal-stream";
         let inference_ledger =
@@ -54549,7 +54412,6 @@ mod tests {
     #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
     async fn execute_turn_persists_full_journal_request_and_response_when_session_capture_enabled()
     {
-        let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
         let inference_ledger =
             crate::server::provider_test_support::ProviderObservationsFixture::default();
         let temp = tempfile::tempdir().unwrap();
@@ -54784,7 +54646,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
     async fn execute_turn_persists_full_journal_error_response_when_session_capture_enabled() {
-        let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
         let inference_ledger =
             crate::server::provider_test_support::ProviderObservationsFixture::default();
         // Collapse llm_client's 1s/2s/4s exponential backoff so the retry
@@ -55032,7 +54893,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
     async fn execute_turn_does_not_persist_full_journal_events_when_session_capture_disabled() {
-        let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
         let inference_ledger =
             crate::server::provider_test_support::ProviderObservationsFixture::default();
         let temp = tempfile::tempdir().unwrap();
@@ -57141,8 +57001,6 @@ mod tests {
             "run_next_work_item",
             "inspect_work_plan",
             "propose_work_plan",
-            "inspect_work_criteria",
-            "propose_work_criteria",
             "settle_work_item",
         ] {
             assert!(
@@ -57545,10 +57403,6 @@ mod tests {
                 AuxiliaryLlmPolicy::Disabled
             );
             assert_eq!(
-                parse_auxiliary_llm_policy("capacity-aware"),
-                AuxiliaryLlmPolicy::CapacityAware
-            );
-            assert_eq!(
                 parse_auxiliary_llm_policy("boundary_only"),
                 AuxiliaryLlmPolicy::BoundaryOnly
             );
@@ -57564,16 +57418,12 @@ mod tests {
         #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
         fn auxiliary_llm_policy_defaults_to_boundary_work_admission() {
             let _aux_policy = EnvVarGuard::remove(AUX_LLM_POLICY_ENV);
-            let _provider_admission = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
 
             assert_eq!(
                 AuxiliaryLlmPolicy::from_env(),
                 AuxiliaryLlmPolicy::BoundaryOnly
             );
-            assert_eq!(
-                should_skip_auxiliary_llm_for_capacity(),
-                Some("boundary_only")
-            );
+            assert_eq!(auxiliary_llm_skip_reason(), Some("boundary_only"));
             assert_eq!(
                 should_skip_work_admission_judge(false, false),
                 Some("ordinary_primary_turn"),
@@ -57602,33 +57452,6 @@ mod tests {
             );
             assert_eq!(should_skip_work_admission_judge(true, false), None);
             assert_eq!(should_skip_work_admission_judge(false, true), None);
-        }
-
-        #[test]
-        #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
-        fn capacity_aware_waits_for_a_work_boundary_even_with_provider_quota() {
-            let _aux_policy = EnvVarGuard::set(AUX_LLM_POLICY_ENV, "capacity_aware");
-            let _mode = EnvVarGuard::set("ASTRA_LLM_PROVIDER_ADMISSION_MODE", "db_fixed_window");
-            let _rpm = EnvVarGuard::set("ASTRA_LLM_PROVIDER_ADMISSION_RPM", "20");
-
-            assert_eq!(
-                should_skip_work_admission_judge(false, false),
-                Some("ordinary_primary_turn"),
-                "capacity-aware Work admission must wait for an existing boundary"
-            );
-            assert_eq!(should_skip_work_admission_judge(true, false), None);
-            assert_eq!(
-                should_skip_work_admission_judge(true, true),
-                None,
-                "fanout remains one of the structural ambiguities the Work judge resolves"
-            );
-            assert_eq!(should_skip_work_admission_judge(false, true), None);
-
-            let _disabled = EnvVarGuard::set(AUX_LLM_POLICY_ENV, "disabled");
-            assert_eq!(
-                should_skip_work_admission_judge(true, true),
-                Some("disabled")
-            );
         }
 
         #[tokio::test]
@@ -58160,8 +57983,6 @@ mod tests {
             use tokio::net::TcpListener;
 
             let _aux_policy = EnvVarGuard::set(AUX_LLM_POLICY_ENV, "always");
-            let _mode = EnvVarGuard::set("ASTRA_LLM_PROVIDER_ADMISSION_MODE", "db_fixed_window");
-            let _rpm = EnvVarGuard::set("ASTRA_LLM_PROVIDER_ADMISSION_RPM", "20");
             let inference_ledger =
                 crate::server::provider_test_support::ProviderObservationsFixture::default();
             let request_count = Arc::new(AtomicUsize::new(0));
@@ -58234,7 +58055,6 @@ mod tests {
         #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
         async fn read_only_admission_keeps_a_typed_plan_proposal_text_only() {
             let _aux_policy = EnvVarGuard::set(AUX_LLM_POLICY_ENV, "always");
-            let _mode = EnvVarGuard::remove("ASTRA_LLM_PROVIDER_ADMISSION_MODE");
             let proposal = serde_json::json!({
                 "context_id": "work-plan-context-v1:7f2a",
                 "proposal_status": "pending_admission",

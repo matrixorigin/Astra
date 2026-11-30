@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use crate::cancellation_safe_db::CancellationSafePoolConnection;
+use crate::cancellation_safe_db::{CancellationSafePoolConnection, TransactionConnection};
 use astra_core::{SharedPool, matrixone_statement_with_null_shape};
 use astra_turn_types::{
     ActorContextV1, AuthorityEpochsV1, CANONICAL_TURN_DELTA_SCHEMA_VERSION, CanonicalDeltaModeV1,
@@ -5581,48 +5581,6 @@ async fn lock_database_state_at_now(
     Ok((state, now))
 }
 
-/// Facts needed by a Work recovery capture while the canonical Session row is
-/// locked.  Recovery publication must use this seam instead of calling the
-/// ordinary read-only `load_head`: the latter opens its own pool connection
-/// and would leave a race between verification and the recovery-row update.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RecoveryContextFactsV1 {
-    pub(crate) head: SessionContextHeadV1,
-    pub(crate) execution_binding: Option<SessionExecutionBindingV1>,
-    pub(crate) execution_blocker: Option<SessionExecutionBlocker>,
-    pub(crate) has_active_reservation: bool,
-    pub(crate) has_unresolved_invocations: bool,
-}
-
-pub(crate) async fn lock_recovery_context_in_transaction(
-    tx: &mut Transaction<'_, MySql>,
-    key: &SessionKeyV1,
-    admission: &crate::storage::SessionExecutionAdmissionFacts,
-) -> Result<RecoveryContextFactsV1, SessionContextCoordinatorError> {
-    key.validate()
-        .map_err(|error| SessionContextCoordinatorError::Invalid(error.to_string()))?;
-    let execution_blocker = lock_session_run_execution_blocker(tx, key, admission).await?;
-    let (state, now) = lock_database_state_at_now(tx, key).await?;
-    let head = state.head.ok_or_else(|| {
-        SessionContextCoordinatorError::NeedsRepair(
-            "context head is missing for recovery capture".into(),
-        )
-    })?;
-    let has_active_reservation = state
-        .active_reservation
-        .as_ref()
-        .is_some_and(|reservation| reservation.expires_at_unix_ms > now);
-    let has_unresolved_invocations = unresolved_session_invocation_exists(tx, key).await?;
-    let execution_binding = load_execution_binding_in_tx(tx, key, true).await?;
-    Ok(RecoveryContextFactsV1 {
-        head,
-        execution_blocker,
-        execution_binding,
-        has_active_reservation,
-        has_unresolved_invocations,
-    })
-}
-
 async fn load_execution_binding_in_tx(
     tx: &mut Transaction<'_, MySql>,
     key: &SessionKeyV1,
@@ -6164,24 +6122,6 @@ async fn validate_no_execution_binding_in_tx(
     Ok(())
 }
 
-async fn unresolved_session_invocation_exists(
-    tx: &mut Transaction<'_, MySql>,
-    key: &SessionKeyV1,
-) -> Result<bool, SessionContextCoordinatorError> {
-    let row = sqlx::query(
-        "SELECT 1 FROM tool_invocation_ledger \
-         WHERE user_id = ? AND session_id = ? \
-           AND state IN ('prepared', 'dispatched', 'outcome_unknown') \
-         LIMIT 1",
-    )
-    .bind(&key.owner_user_id)
-    .bind(&key.session_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|source| database_error("check_unresolved_session_invocations", source))?;
-    Ok(row.is_some())
-}
-
 async fn update_database_state(
     tx: &mut Transaction<'_, MySql>,
     state: &CoordinatorStateV1,
@@ -6420,8 +6360,8 @@ async fn record_database_authority_events(
     Ok(())
 }
 
-async fn load_database_receipt<T: DeserializeOwned>(
-    tx: &mut Transaction<'_, MySql>,
+pub(crate) async fn load_database_receipt<T: DeserializeOwned>(
+    tx: &mut impl TransactionConnection,
     key: &SessionKeyV1,
     operation: &'static str,
     idempotency_key: &str,
@@ -7472,7 +7412,7 @@ fn hash_optional_cursor(digest: &mut Sha256, cursor: Option<&SessionCursorV1>) {
     );
 }
 
-fn hash_receipt(operation: &str, idempotency_key: &str) -> String {
+pub(crate) fn hash_receipt(operation: &str, idempotency_key: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(RECEIPT_HASH_DOMAIN);
     hash_field(&mut digest, operation);

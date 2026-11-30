@@ -9,13 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use thiserror::Error;
 
-mod acceptance;
-mod acceptance_repository;
 mod attempt_settlement;
-mod attention;
-mod attention_repository;
-mod basis;
-mod basis_repository;
 mod branch_catalog;
 mod branch_comparison;
 mod branch_creation_operation;
@@ -25,11 +19,6 @@ mod branch_retention_repository;
 mod catalog;
 mod catalog_repository;
 mod control_operation;
-mod criteria;
-mod criteria_proposal;
-mod criteria_proposal_acceptance_repository;
-mod criteria_proposal_repository;
-mod criteria_read_repository;
 mod delivery_selection;
 mod delivery_selection_repository;
 mod establishment_operation;
@@ -38,40 +27,25 @@ mod establishment_plan_repository;
 mod event_read_repository;
 mod events;
 mod events_repository;
-mod evidence;
-mod evidence_repository;
 mod graph;
 mod graph_repository;
 mod observation;
 mod observation_repository;
 mod plan_context;
 mod plan_context_repository;
+mod plan_patch_repository;
 mod proposal;
-mod proposal_acceptance_repository;
 mod proposal_identity;
-mod proposal_queue;
-mod proposal_repository;
-mod recovery_point;
 mod repository;
-mod runtime_event_outbox;
 mod subject;
 mod subject_repository;
 
-pub use acceptance::{
-    AcceptanceDecisionId, AcceptanceDecisionViolation, AcceptanceGapReason, AcceptedCriterionGap,
-    NewWorkAcceptanceDecision, RecordedWorkAcceptanceDecision,
-};
 pub use attempt_settlement::{
     DatabaseWorkAttemptSettlementService, NewWorkAttemptSettlement, NewWorkItemAttempt,
     PrimaryWorkAttemptAdvance, PrimaryWorkAttemptCarrierState, RecordedPrimaryWorkAttemptAdvance,
     RecordedWorkAttemptSettlement, WorkAttemptBlockerKind, WorkAttemptExecutionMode,
     WorkAttemptOutcome, WorkAttemptSettlementError,
 };
-pub use attention::{
-    WorkAttentionCursorAdvance, WorkAttentionCursorKind, WorkAttentionReceipt,
-    WorkAttentionReceiptRevision,
-};
-pub use basis::WorkBranchBasisChange;
 pub use branch_catalog::{
     DatabaseWorkBranchCatalogService, WORK_ARCHIVED_BRANCH_PAGE_MAX_ITEMS,
     WORK_BRANCH_CATALOG_SCHEMA_VERSION, WorkArchivedBranchCursor, WorkArchivedBranchEntry,
@@ -81,10 +55,9 @@ pub use branch_catalog::{
 };
 pub use branch_comparison::{
     DatabaseWorkBranchComparisonService, WORK_BRANCH_COMPARISON_SCHEMA_VERSION,
-    WorkBranchComparisonBlocker, WorkBranchComparisonCoverageGap, WorkBranchComparisonCriteria,
-    WorkBranchComparisonError, WorkBranchComparisonEvidence, WorkBranchComparisonGraph,
-    WorkBranchComparisonRelation, WorkBranchComparisonReport, WorkBranchComparisonSide,
-    WorkBranchComparisonSubject,
+    WorkBranchComparisonBlocker, WorkBranchComparisonCoverageGap, WorkBranchComparisonError,
+    WorkBranchComparisonGraph, WorkBranchComparisonRelation, WorkBranchComparisonReport,
+    WorkBranchComparisonSide, WorkBranchComparisonSubject,
 };
 pub use branch_creation_operation::{
     DatabaseWorkBranchCreationService, WORK_ACTIVE_BRANCH_MAX,
@@ -104,8 +77,8 @@ pub use branch_retention::{
     WorkBranchRetentionReceipt,
 };
 pub use catalog::{
-    WORK_CATALOG_PAGE_MAX_ITEMS, WorkBranchActivity, WorkCatalogAttention, WorkCatalogCursor,
-    WorkCatalogEntry, WorkCatalogPage, WorkCatalogPageLimit, WorkCatalogQuery,
+    WORK_CATALOG_PAGE_MAX_ITEMS, WorkBranchActivity, WorkCatalogCursor, WorkCatalogEntry,
+    WorkCatalogPage, WorkCatalogPageLimit, WorkCatalogQuery,
 };
 pub use control_operation::{
     DatabaseWorkBranchControlService, WORK_BRANCH_CONTROL_OPERATION_SCHEMA_VERSION,
@@ -113,17 +86,6 @@ pub use control_operation::{
     WorkBranchControlOutcome, WorkBranchControlPhase, WorkBranchControlProgress,
     WorkBranchControlRequest, WorkBranchControlState, WorkBranchForceAdmission,
     WorkBranchForceContext, force_handoff_is_abortable,
-};
-pub use criteria::{
-    CriterionCommand, CriterionDefinition, CriterionId, CriterionKind, CriterionRevision,
-    CriterionRevisionRef, CriterionSetMemberChange, CriterionStatement, NewWorkCriterion,
-    WORK_CRITERIA_PAGE_MAX_ITEMS, WorkCriteriaBasis, WorkCriteriaChange, WorkCriteriaCursor,
-    WorkCriteriaPage, WorkCriteriaQuery, WorkCriterionView,
-};
-pub use criteria_proposal::{
-    NewWorkCriteriaProposal, RecordedWorkCriteriaProposal, WorkCriteriaProposalAcceptance,
-    WorkCriteriaProposalMember, WorkCriteriaProposalRejection, WorkCriteriaProposalResolution,
-    WorkCriteriaProposalViolation,
 };
 pub use delivery_selection::{
     WORK_DELIVERY_SELECTION_SCHEMA_VERSION, WorkDeliverySelection,
@@ -147,10 +109,6 @@ pub use events::{
     WORK_EVENT_PAGE_MAX_ITEMS, WorkEventCoverage, WorkEventKind, WorkEventPage, WorkEventPageLimit,
     WorkEventQuery, WorkEventRecord, WorkEventSeq,
 };
-pub use evidence::{
-    CheckCoverage, CheckCoverageGap, CheckErrorKind, CheckEvidenceRef, CheckOutcome, CheckRunId,
-    CheckRunViolation, CheckVerifierKind, NewWorkCheckRun, RecordedWorkCheckRun,
-};
 pub use graph::{
     NewWorkItem, WorkGraphChange, WorkGraphItemChange, WorkItemAttemptId, WorkItemDeclarationState,
     WorkItemEdge, WorkItemEdgeKind, WorkItemId, WorkItemKind, WorkItemRevision,
@@ -159,40 +117,27 @@ pub use graph::{
 pub use observation::{
     ObservationCoherence, ObservationCoverageGap, ObservationGapReason, ObservationScope,
     ObservationSourceKind, ObservationSourceRevision, RevisionAlignment, WorkBranchOverview,
-    WorkContentHash, WorkCriteriaSummary, WorkDeliveryStatus, WorkDeliverySummary,
-    WorkGoalOverview, WorkGraphSummary, WorkObservationCauseCode, WorkObservationCursor,
-    WorkObservationFactCode, WorkObservationFinding, WorkObservationQuery, WorkObservationReport,
-    WorkObservationSatisfactionEvidenceRef, WorkOverview, WorkRetentionState,
+    WorkContentHash, WorkDeliveryStatus, WorkDeliverySummary, WorkGoalOverview, WorkGraphSummary,
+    WorkObservationCauseCode, WorkObservationCursor, WorkObservationFactCode,
+    WorkObservationFinding, WorkObservationQuery, WorkObservationReport, WorkOverview,
+    WorkRetentionState,
 };
 pub use plan_context::{
     WORK_TASK_GRAPH_DEPENDENCY_PAGE_MAX_ITEMS, WORK_TASK_GRAPH_ITEM_PAGE_MAX_ITEMS,
-    WorkBranchRuntimeBinding, WorkCheckFreshness, WorkItemCheckFact, WorkItemDelivery,
-    WorkItemDeliveryStatus, WorkItemExecution, WorkItemExecutionRunRef, WorkItemExecutionStatus,
-    WorkItemVerification, WorkItemVerificationStatus, WorkPlanBasis, WorkPlanContext, WorkPlanItem,
+    WorkBranchRuntimeBinding, WorkItemDelivery, WorkItemDeliveryStatus, WorkItemExecution,
+    WorkItemExecutionRunRef, WorkItemExecutionStatus, WorkPlanBasis, WorkPlanContext, WorkPlanItem,
     WorkSessionPlanBinding, WorkTaskExecutionItem, WorkTaskExecutionNext,
     WorkTaskExecutionSnapshot, WorkTaskGraphCursor, WorkTaskGraphDependencyPage, WorkTaskGraphItem,
     WorkTaskGraphItemPage, WorkTaskGraphPage, WorkTaskGraphQuery,
 };
 pub use proposal::{
-    NewWorkPlanProposal, RecordedWorkPlanProposal, WorkPlanProposalAcceptance,
-    WorkPlanProposalResolution, WorkPlanProposalViolation, WorkProposalId, WorkProposalKind,
-    WorkProposalSourceKind, WorkProposalStatus,
+    AppliedWorkPlanPatch, NewWorkPlanProposal, WorkPlanProposalViolation, WorkProposalId,
+    WorkProposalSourceKind,
 };
 pub use proposal_identity::WorkProposalInvocationIdentity;
-pub use recovery_point::{
-    DatabaseWorkRecoveryPointRepository, WORK_RECOVERY_POINT_SCHEMA_VERSION,
-    WorkRecoveryPointCaptureRequest, WorkRecoveryPointCursor, WorkRecoveryPointPage,
-    WorkRecoveryPointQuery, WorkRecoveryPointRecord, WorkRecoveryPointStatus,
-    WorkWorkspaceRecoveryPointCaptureRequest,
-};
 pub use repository::{
-    CreatedWork, DatabaseWorkRepository, WorkAcceptanceBasisResource, WorkCheckBasisResource,
-    WorkConflictResource, WorkGenesis, WorkGenesisParts, WorkProposalBasisResource,
-    WorkRecoveryPointBlocker, WorkRepository, WorkRepositoryError,
-};
-pub use runtime_event_outbox::{
-    WorkRuntimeEventProjectionResult, project_pending_runtime_events,
-    spawn_work_runtime_event_projector,
+    CreatedWork, DatabaseWorkRepository, WorkConflictResource, WorkGenesis, WorkGenesisParts,
+    WorkProposalBasisResource, WorkRepository, WorkRepositoryError,
 };
 pub use subject::{
     WorkBranchSubject, WorkBranchSubjectChange, WorkBranchSubjectInvalidation,
@@ -205,9 +150,13 @@ pub(crate) const WORKS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS works (
     work_revision BIGINT NOT NULL,
     project_id VARCHAR(128) NULL,
     original_intent_ref VARCHAR(256) NOT NULL,
+    goal_text LONGTEXT NOT NULL,
     current_goal_revision BIGINT NOT NULL,
-    current_criteria_set_revision BIGINT NOT NULL,
     delivery_branch_id VARCHAR(64) NOT NULL,
+    last_graph_revision BIGINT NOT NULL DEFAULT 1,
+    last_event_seq BIGINT NOT NULL DEFAULT 1,
+    last_event_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    retained_from_event_seq BIGINT NOT NULL DEFAULT 1,
     created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     archived_at DATETIME(6) NULL,
@@ -216,64 +165,10 @@ pub(crate) const WORKS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS works (
     INDEX idx_works_owner_project_updated (owner_id, project_id, updated_at, work_id),
     INDEX idx_works_owner_created (owner_id, created_at, work_id),
     CONSTRAINT chk_works_revision CHECK (work_revision > 0),
+    CONSTRAINT chk_works_graph_revision CHECK (last_graph_revision > 0),
+    CONSTRAINT chk_works_event_range CHECK (retained_from_event_seq > 0 AND retained_from_event_seq <= last_event_seq),
     CONSTRAINT chk_works_goal_revision CHECK (current_goal_revision > 0),
-    CONSTRAINT chk_works_criteria_revision CHECK (current_criteria_set_revision > 0),
     CONSTRAINT chk_works_archive_order CHECK (archived_at IS NULL OR archived_at >= created_at)
-)";
-
-pub(crate) const WORK_GOAL_REVISIONS_CREATE_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS work_goal_revisions (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    revision BIGINT NOT NULL,
-    goal_text LONGTEXT NOT NULL,
-    source_kind VARCHAR(32) NOT NULL,
-    source_ref VARCHAR(256) NOT NULL,
-    accepted_by_kind VARCHAR(32) NOT NULL,
-    accepted_by_id VARCHAR(128) NOT NULL,
-    reason VARCHAR(512) NULL,
-    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    PRIMARY KEY (owner_id, work_id, revision),
-    CONSTRAINT chk_work_goal_revision CHECK (revision > 0)
-)";
-
-pub(crate) const WORK_CRITERION_REVISIONS_CREATE_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS work_criterion_revisions (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    criterion_id VARCHAR(64) NOT NULL,
-    revision BIGINT NOT NULL,
-    criterion_kind VARCHAR(32) NOT NULL,
-    definition_json LONGTEXT NOT NULL,
-    definition_hash CHAR(71) NOT NULL,
-    source_kind VARCHAR(32) NOT NULL,
-    source_ref VARCHAR(256) NOT NULL,
-    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    PRIMARY KEY (owner_id, work_id, criterion_id, revision),
-    CONSTRAINT chk_work_criterion_revision CHECK (revision > 0),
-    CONSTRAINT chk_work_criterion_kind CHECK (criterion_kind IN (
-        'command_check', 'test_check', 'artifact_check', 'state_check',
-        'human_review', 'model_assessment'
-    ))
-)";
-
-pub(crate) const WORK_CRITERION_SETS_CREATE_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS work_criterion_sets (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    revision BIGINT NOT NULL,
-    parent_revision BIGINT NULL,
-    member_manifest_json LONGTEXT NOT NULL,
-    member_manifest_hash CHAR(71) NOT NULL,
-    member_count INT NOT NULL,
-    accepted_by_kind VARCHAR(32) NOT NULL,
-    accepted_by_id VARCHAR(128) NOT NULL,
-    reason VARCHAR(512) NULL,
-    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    PRIMARY KEY (owner_id, work_id, revision),
-    CONSTRAINT chk_work_criterion_set_revision CHECK (revision > 0),
-    CONSTRAINT chk_work_criterion_set_parent CHECK (parent_revision IS NULL OR parent_revision > 0),
-    CONSTRAINT chk_work_criterion_set_count CHECK (member_count >= 0 AND member_count <= 128)
 )";
 
 pub(crate) const WORK_GRAPH_REVISIONS_CREATE_SQL: &str =
@@ -288,6 +183,7 @@ pub(crate) const WORK_GRAPH_REVISIONS_CREATE_SQL: &str =
     item_count INT NOT NULL,
     edge_count INT NOT NULL,
     patch_ref VARCHAR(256) NULL,
+    result_branch_revision BIGINT NULL,
     patch_hash CHAR(71) NULL,
     actor_kind VARCHAR(32) NOT NULL,
     actor_id VARCHAR(128) NOT NULL,
@@ -299,26 +195,10 @@ pub(crate) const WORK_GRAPH_REVISIONS_CREATE_SQL: &str =
     CONSTRAINT chk_work_graph_parent CHECK (parent_revision IS NULL OR parent_revision > 0),
     CONSTRAINT chk_work_graph_item_count CHECK (item_count >= 0 AND item_count <= 256),
     CONSTRAINT chk_work_graph_edge_count CHECK (edge_count >= 0 AND edge_count <= 1024),
-    CONSTRAINT chk_work_graph_patch CHECK ((patch_ref IS NULL) = (patch_hash IS NULL))
-)";
-
-pub(crate) const WORK_GRAPH_SEQUENCES_CREATE_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS work_graph_sequences (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    last_revision BIGINT NOT NULL,
-    PRIMARY KEY (owner_id, work_id),
-    CONSTRAINT chk_work_graph_sequence CHECK (last_revision > 0)
-)";
-
-pub(crate) const WORK_ITEMS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS work_items (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    item_id VARCHAR(64) NOT NULL,
-    last_revision BIGINT NOT NULL,
-    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    PRIMARY KEY (owner_id, work_id, item_id),
-    CONSTRAINT chk_work_item_last_revision CHECK (last_revision > 0)
+    CONSTRAINT chk_work_graph_patch CHECK (
+        (patch_ref IS NULL AND patch_hash IS NULL AND result_branch_revision IS NULL)
+        OR (patch_ref IS NOT NULL AND patch_hash IS NOT NULL AND result_branch_revision > 0)
+    )
 )";
 
 pub(crate) const WORK_ITEM_REVISIONS_CREATE_SQL: &str =
@@ -356,7 +236,6 @@ pub(crate) const WORK_BRANCHES_CREATE_SQL: &str =
     origin_branch_id VARCHAR(64) NULL,
     fork_cursor VARCHAR(512) NULL,
     goal_revision_ref BIGINT NOT NULL,
-    criteria_set_revision_ref BIGINT NOT NULL,
     basis_graph_revision BIGINT NOT NULL,
     current_graph_revision BIGINT NOT NULL,
     created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
@@ -364,6 +243,14 @@ pub(crate) const WORK_BRANCHES_CREATE_SQL: &str =
     archived_at DATETIME(6) NULL,
     deletion_operation_id VARCHAR(64) NULL,
     deletion_requested_at DATETIME(6) NULL,
+    subject_record_revision BIGINT NULL,
+    subject_branch_revision BIGINT NULL,
+    subject_graph_revision BIGINT NULL,
+    subject_ref VARCHAR(256) NULL,
+    subject_revision CHAR(71) NULL,
+    subject_source_ref VARCHAR(256) NULL,
+    subject_created_at DATETIME(6) NULL,
+    subject_updated_at DATETIME(6) NULL,
     PRIMARY KEY (owner_id, work_id, branch_id),
     UNIQUE KEY uq_work_branches_session (owner_id, session_id),
     INDEX idx_work_branches_owner_work_updated (owner_id, work_id, updated_at, branch_id),
@@ -371,13 +258,24 @@ pub(crate) const WORK_BRANCHES_CREATE_SQL: &str =
     INDEX idx_work_branches_deletion (owner_id, deletion_operation_id, deletion_requested_at),
     CONSTRAINT chk_work_branch_revision CHECK (branch_revision > 0),
     CONSTRAINT chk_work_branch_goal_revision CHECK (goal_revision_ref > 0),
-    CONSTRAINT chk_work_branch_criteria_revision CHECK (criteria_set_revision_ref > 0),
     CONSTRAINT chk_work_branch_basis_graph_revision CHECK (basis_graph_revision > 0),
     CONSTRAINT chk_work_branch_current_graph_revision CHECK (current_graph_revision >= basis_graph_revision),
     CONSTRAINT chk_work_branch_fork_lineage CHECK ((origin_branch_id IS NULL) = (fork_cursor IS NULL)),
     CONSTRAINT chk_work_branch_archive_order CHECK (archived_at IS NULL OR archived_at >= created_at),
     CONSTRAINT chk_work_branch_deletion_marker CHECK (
         (deletion_operation_id IS NULL) = (deletion_requested_at IS NULL)
+    ),
+    CONSTRAINT chk_work_branch_subject CHECK (
+        (subject_ref IS NULL) = (subject_record_revision IS NULL)
+        AND (subject_ref IS NULL) = (subject_branch_revision IS NULL)
+        AND (subject_ref IS NULL) = (subject_graph_revision IS NULL)
+        AND (subject_ref IS NULL) = (subject_revision IS NULL)
+        AND (subject_ref IS NULL) = (subject_source_ref IS NULL)
+        AND (subject_ref IS NULL) = (subject_created_at IS NULL)
+        AND (subject_ref IS NULL) = (subject_updated_at IS NULL)
+        AND (subject_ref IS NULL OR (
+            subject_record_revision > 0 AND subject_branch_revision > 0 AND subject_graph_revision > 0
+        ))
     )
 )";
 
@@ -528,7 +426,6 @@ pub(crate) const WORK_BRANCH_CREATION_OPERATIONS_CREATE_SQL: &str =
     expected_branch_revision BIGINT NOT NULL,
     observed_branch_revision BIGINT NOT NULL,
     goal_revision_ref BIGINT NOT NULL,
-    criteria_set_revision_ref BIGINT NOT NULL,
     graph_revision_ref BIGINT NOT NULL,
     created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     completed_at DATETIME(6) NULL,
@@ -556,7 +453,6 @@ pub(crate) const WORK_BRANCH_CREATION_OPERATIONS_CREATE_SQL: &str =
     CONSTRAINT chk_work_branch_creation_expected_revision CHECK (expected_branch_revision > 0),
     CONSTRAINT chk_work_branch_creation_observed_revision CHECK (observed_branch_revision > 0),
     CONSTRAINT chk_work_branch_creation_goal_revision CHECK (goal_revision_ref > 0),
-    CONSTRAINT chk_work_branch_creation_criteria_revision CHECK (criteria_set_revision_ref > 0),
     CONSTRAINT chk_work_branch_creation_graph_revision CHECK (graph_revision_ref > 0),
     CONSTRAINT chk_work_branch_creation_completion CHECK (
         (operation_state = 'pending' AND operation_outcome = 'pending' AND completed_at IS NULL)
@@ -581,339 +477,6 @@ pub(crate) const WORK_BRANCH_CREATION_OPERATIONS_CREATE_SQL: &str =
     )
 )";
 
-/// The single materialized target currently represented by a Work branch.
-///
-/// Workspace/materialization services continue to own the referenced content;
-/// this row only owns Work's selection of that immutable subject. Keeping one
-/// row per branch makes freshness checks constant-time and prevents long runs
-/// from accumulating mutable "current head" history.
-pub(crate) const WORK_BRANCH_SUBJECTS_CREATE_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS work_branch_subjects (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    branch_id VARCHAR(64) NOT NULL,
-    subject_record_revision BIGINT NOT NULL,
-    branch_revision BIGINT NOT NULL,
-    graph_revision BIGINT NOT NULL,
-    subject_ref VARCHAR(256) NOT NULL,
-    subject_revision CHAR(71) NOT NULL,
-    source_ref VARCHAR(256) NOT NULL,
-    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    PRIMARY KEY (owner_id, work_id, branch_id),
-    CONSTRAINT chk_work_branch_subject_record_revision CHECK (subject_record_revision > 0),
-    CONSTRAINT chk_work_branch_subject_branch_revision CHECK (branch_revision > 0),
-    CONSTRAINT chk_work_branch_subject_graph_revision CHECK (graph_revision > 0)
-)";
-
-pub(crate) const WORK_PROPOSAL_SEQUENCES_CREATE_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS work_proposal_sequences (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    branch_id VARCHAR(64) NOT NULL,
-    last_proposal_seq BIGINT NOT NULL,
-    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    PRIMARY KEY (owner_id, work_id, branch_id),
-    CONSTRAINT chk_work_proposal_sequence CHECK (last_proposal_seq >= 0)
-)";
-
-pub(crate) const WORK_PROPOSALS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS work_proposals (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    proposal_id VARCHAR(64) NOT NULL,
-    branch_id VARCHAR(64) NOT NULL,
-    proposal_seq BIGINT NOT NULL,
-    proposal_kind VARCHAR(32) NOT NULL,
-    expected_work_revision BIGINT NOT NULL,
-    expected_goal_revision BIGINT NOT NULL,
-    expected_criteria_set_revision BIGINT NOT NULL,
-    expected_branch_revision BIGINT NOT NULL,
-    expected_graph_revision BIGINT NOT NULL,
-    payload_json LONGTEXT NOT NULL,
-    payload_hash CHAR(71) NOT NULL,
-    item_change_count INT NULL,
-    dependency_change_count INT NULL,
-    criterion_count INT NULL,
-    source_kind VARCHAR(32) NOT NULL,
-    source_ref VARCHAR(256) NOT NULL,
-    status VARCHAR(32) NOT NULL,
-    resolution_ref VARCHAR(256) NULL,
-    result_work_revision BIGINT NULL,
-    result_criteria_set_revision BIGINT NULL,
-    result_branch_revision BIGINT NULL,
-    result_graph_revision BIGINT NULL,
-    proposed_at DATETIME(6) NOT NULL,
-    expires_at DATETIME(6) NOT NULL,
-    resolved_at DATETIME(6) NULL,
-    PRIMARY KEY (owner_id, work_id, proposal_id),
-    UNIQUE KEY uq_work_proposal_branch_seq (
-        owner_id, work_id, branch_id, proposal_seq
-    ),
-    INDEX idx_work_proposal_pending (
-        owner_id, work_id, branch_id, status, expires_at, proposal_seq
-    ),
-    CONSTRAINT chk_work_proposal_seq CHECK (proposal_seq > 0),
-    CONSTRAINT chk_work_proposal_kind CHECK (
-        proposal_kind IN ('plan_patch', 'criteria_set')
-    ),
-    CONSTRAINT chk_work_proposal_work_revision CHECK (expected_work_revision > 0),
-    CONSTRAINT chk_work_proposal_goal_revision CHECK (expected_goal_revision > 0),
-    CONSTRAINT chk_work_proposal_criteria_revision CHECK (
-        expected_criteria_set_revision > 0
-    ),
-    CONSTRAINT chk_work_proposal_branch_revision CHECK (expected_branch_revision > 0),
-    CONSTRAINT chk_work_proposal_graph_revision CHECK (expected_graph_revision > 0),
-    CONSTRAINT chk_work_proposal_payload_shape CHECK (
-        (proposal_kind = 'plan_patch'
-         AND item_change_count IS NOT NULL
-         AND item_change_count >= 0 AND item_change_count <= 64
-         AND dependency_change_count IS NOT NULL
-         AND dependency_change_count >= 0 AND dependency_change_count <= 256
-         AND (item_change_count > 0 OR dependency_change_count > 0)
-         AND criterion_count IS NULL)
-        OR (proposal_kind = 'criteria_set'
-            AND item_change_count IS NULL AND dependency_change_count IS NULL
-            AND criterion_count IS NOT NULL
-            AND criterion_count > 0 AND criterion_count <= 128)
-    ),
-    CONSTRAINT chk_work_proposal_source CHECK (source_kind IN ('model', 'reflection')),
-    CONSTRAINT chk_work_proposal_status CHECK (status IN (
-        'pending', 'accepted', 'rejected', 'stale', 'superseded', 'expired'
-    )),
-    CONSTRAINT chk_work_proposal_expiry CHECK (expires_at > proposed_at),
-    CONSTRAINT chk_work_proposal_resolution CHECK (
-        (status = 'pending' AND resolution_ref IS NULL AND resolved_at IS NULL
-         AND result_work_revision IS NULL AND result_criteria_set_revision IS NULL
-         AND result_branch_revision IS NULL AND result_graph_revision IS NULL)
-        OR (status = 'accepted' AND resolution_ref IS NOT NULL AND resolved_at IS NOT NULL
-            AND ((proposal_kind = 'plan_patch'
-                  AND result_work_revision IS NULL
-                  AND result_criteria_set_revision IS NULL
-                  AND result_branch_revision > 0 AND result_graph_revision > 0)
-                 OR (proposal_kind = 'criteria_set'
-                     AND result_work_revision > 0
-                     AND result_criteria_set_revision > 0
-                     AND result_branch_revision IS NULL
-                     AND result_graph_revision IS NULL)))
-        OR (status NOT IN ('pending', 'accepted')
-            AND resolution_ref IS NOT NULL AND resolved_at IS NOT NULL
-            AND result_work_revision IS NULL AND result_criteria_set_revision IS NULL
-            AND result_branch_revision IS NULL AND result_graph_revision IS NULL)
-    )
-)";
-
-/// Durable association between an accepted deferred admission mutation and
-/// the exact primary settlement that made its trigger set complete.  The
-/// proposal itself remains the graph mutation authority; this narrow relation
-/// only makes its user-visible receipt replay-stable.
-pub(crate) const WORK_PROPOSAL_TRIGGER_ATTEMPTS_CREATE_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS work_proposal_trigger_attempts (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    branch_id VARCHAR(64) NOT NULL,
-    proposal_id VARCHAR(64) NOT NULL,
-    trigger_attempt_id VARCHAR(64) NOT NULL,
-    trigger_item_id VARCHAR(64) NOT NULL,
-    trigger_item_revision BIGINT NOT NULL,
-    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    PRIMARY KEY (owner_id, work_id, branch_id, proposal_id),
-    INDEX idx_work_proposal_trigger_attempt (
-        owner_id, work_id, branch_id, trigger_attempt_id, proposal_id
-    ),
-    CONSTRAINT chk_work_proposal_trigger_attempt_revision CHECK (
-        trigger_item_revision > 0
-    )
-)";
-
-pub(crate) const WORK_CHECK_RUNS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS work_check_runs (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    check_run_id VARCHAR(64) NOT NULL,
-    branch_id VARCHAR(64) NOT NULL,
-    graph_revision BIGINT NOT NULL,
-    work_item_id VARCHAR(64) NOT NULL,
-    work_item_revision BIGINT NOT NULL,
-    work_item_attempt_id VARCHAR(64) NOT NULL,
-    criterion_set_revision BIGINT NOT NULL,
-    criterion_id VARCHAR(64) NOT NULL,
-    criterion_revision BIGINT NOT NULL,
-    criterion_definition_hash CHAR(71) NOT NULL,
-    subject_ref VARCHAR(256) NOT NULL,
-    subject_revision CHAR(71) NOT NULL,
-    artifact_digest CHAR(71) NULL,
-    run_ref VARCHAR(256) NOT NULL,
-    invocation_ref VARCHAR(256) NOT NULL,
-    verifier_kind VARCHAR(32) NOT NULL,
-    verifier_fingerprint CHAR(71) NOT NULL,
-    environment_fingerprint CHAR(71) NOT NULL,
-    outcome VARCHAR(32) NOT NULL,
-    error_kind VARCHAR(32) NULL,
-    coverage_state VARCHAR(32) NOT NULL,
-    coverage_gaps_json LONGTEXT NOT NULL,
-    coverage_gap_count INT NOT NULL,
-    evidence_refs_json LONGTEXT NOT NULL,
-    evidence_ref_count INT NOT NULL,
-    source_cursor VARCHAR(256) NOT NULL,
-    produced_at DATETIME(6) NOT NULL,
-    expires_at DATETIME(6) NULL,
-    payload_hash CHAR(71) NOT NULL,
-    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    PRIMARY KEY (owner_id, work_id, check_run_id),
-    INDEX idx_work_check_runs_branch_time (
-        owner_id, work_id, branch_id, produced_at, check_run_id
-    ),
-    INDEX idx_work_check_runs_item_attempt_time (
-        owner_id, work_id, branch_id, work_item_id, work_item_revision,
-        work_item_attempt_id, produced_at, check_run_id
-    ),
-    INDEX idx_work_check_runs_criterion_time (
-        owner_id, work_id, criterion_id, criterion_revision, produced_at, check_run_id
-    ),
-    INDEX idx_work_check_runs_branch_criterion_time (
-        owner_id, work_id, branch_id, criterion_id, criterion_revision,
-        produced_at, check_run_id
-    ),
-    CONSTRAINT chk_work_check_graph_revision CHECK (graph_revision > 0),
-    CONSTRAINT chk_work_check_item_revision CHECK (work_item_revision > 0),
-    CONSTRAINT chk_work_check_criterion_set_revision CHECK (criterion_set_revision > 0),
-    CONSTRAINT chk_work_check_criterion_revision CHECK (criterion_revision > 0),
-    CONSTRAINT chk_work_check_verifier_kind CHECK (verifier_kind IN ('command', 'test')),
-    CONSTRAINT chk_work_check_outcome CHECK (outcome IN ('passed', 'failed', 'error', 'cancelled')),
-    CONSTRAINT chk_work_check_coverage CHECK (
-        coverage_state IN ('complete', 'partial', 'unavailable')
-    ),
-    CONSTRAINT chk_work_check_gap_count CHECK (
-        coverage_gap_count >= 0 AND coverage_gap_count <= 16
-    ),
-    CONSTRAINT chk_work_check_evidence_count CHECK (
-        evidence_ref_count >= 0 AND evidence_ref_count <= 32
-    ),
-    CONSTRAINT chk_work_check_error_kind CHECK ((outcome = 'error') = (error_kind IS NOT NULL)),
-    CONSTRAINT chk_work_check_expiry CHECK (expires_at IS NULL OR expires_at > produced_at)
-)";
-
-pub(crate) const WORK_ACCEPTANCE_DECISIONS_CREATE_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS work_acceptance_decisions (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    decision_id VARCHAR(64) NOT NULL,
-    branch_id VARCHAR(64) NOT NULL,
-    work_revision BIGINT NOT NULL,
-    goal_revision BIGINT NOT NULL,
-    branch_revision BIGINT NOT NULL,
-    graph_revision BIGINT NOT NULL,
-    criterion_set_revision BIGINT NOT NULL,
-    subject_ref VARCHAR(256) NOT NULL,
-    subject_revision CHAR(71) NOT NULL,
-    accepted_gaps_json LONGTEXT NOT NULL,
-    accepted_gap_count INT NOT NULL,
-    check_ref_count INT NOT NULL,
-    source_cursor VARCHAR(256) NOT NULL,
-    decided_by_id VARCHAR(128) NOT NULL,
-    decided_at DATETIME(6) NOT NULL,
-    payload_hash CHAR(71) NOT NULL,
-    PRIMARY KEY (owner_id, work_id, decision_id),
-    INDEX idx_work_acceptance_branch_time (
-        owner_id, work_id, branch_id, decided_at, decision_id
-    ),
-    CONSTRAINT chk_work_acceptance_work_revision CHECK (work_revision > 0),
-    CONSTRAINT chk_work_acceptance_goal_revision CHECK (goal_revision > 0),
-    CONSTRAINT chk_work_acceptance_branch_revision CHECK (branch_revision > 0),
-    CONSTRAINT chk_work_acceptance_graph_revision CHECK (graph_revision > 0),
-    CONSTRAINT chk_work_acceptance_criteria_revision CHECK (criterion_set_revision > 0),
-    CONSTRAINT chk_work_acceptance_gap_count CHECK (
-        accepted_gap_count > 0 AND accepted_gap_count <= 32
-    ),
-    CONSTRAINT chk_work_acceptance_check_count CHECK (
-        check_ref_count >= 0 AND check_ref_count <= 64
-    )
-)";
-
-/// Bounded canonical projection of the exact gaps currently accepted for each
-/// criterion on a branch. Immutable decision history may follow Work event
-/// retention; this projection preserves the user-owned acceptance fact and
-/// the hashes of verifier records it relied on without retaining every check.
-pub(crate) const WORK_CURRENT_GAP_ACCEPTANCES_CREATE_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS work_current_gap_acceptances (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    branch_id VARCHAR(64) NOT NULL,
-    criterion_id VARCHAR(64) NOT NULL,
-    criterion_revision BIGINT NOT NULL,
-    decision_id VARCHAR(64) NOT NULL,
-    decision_event_seq BIGINT NOT NULL,
-    work_revision BIGINT NOT NULL,
-    goal_revision BIGINT NOT NULL,
-    branch_revision BIGINT NOT NULL,
-    graph_revision BIGINT NOT NULL,
-    criterion_set_revision BIGINT NOT NULL,
-    subject_ref VARCHAR(256) NOT NULL,
-    subject_revision CHAR(71) NOT NULL,
-    gap_reason VARCHAR(32) NOT NULL,
-    resolved_check_refs_json LONGTEXT NOT NULL,
-    resolved_check_ref_count INT NOT NULL,
-    decision_payload_hash CHAR(71) NOT NULL,
-    source_cursor VARCHAR(256) NOT NULL,
-    decided_by_id VARCHAR(128) NOT NULL,
-    decided_at DATETIME(6) NOT NULL,
-    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    PRIMARY KEY (owner_id, work_id, branch_id, criterion_id),
-    INDEX idx_work_current_gap_decision (
-        owner_id, work_id, decision_event_seq, decision_id
-    ),
-    CONSTRAINT chk_work_current_gap_criterion_revision CHECK (criterion_revision > 0),
-    CONSTRAINT chk_work_current_gap_event_seq CHECK (decision_event_seq > 0),
-    CONSTRAINT chk_work_current_gap_work_revision CHECK (work_revision > 0),
-    CONSTRAINT chk_work_current_gap_goal_revision CHECK (goal_revision > 0),
-    CONSTRAINT chk_work_current_gap_branch_revision CHECK (branch_revision > 0),
-    CONSTRAINT chk_work_current_gap_graph_revision CHECK (graph_revision > 0),
-    CONSTRAINT chk_work_current_gap_criteria_revision CHECK (criterion_set_revision > 0),
-    CONSTRAINT chk_work_current_gap_reason CHECK (gap_reason IN (
-        'missing_evidence', 'partial_coverage', 'stale_evidence',
-        'unsupported_verifier', 'human_judgment'
-    )),
-    CONSTRAINT chk_work_current_gap_check_count CHECK (
-        resolved_check_ref_count >= 0 AND resolved_check_ref_count <= 8
-    )
-)";
-
-pub(crate) const WORK_EVENT_SEQUENCES_CREATE_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS work_event_sequences (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    last_event_seq BIGINT NOT NULL,
-    retained_from_event_seq BIGINT NOT NULL,
-    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    PRIMARY KEY (owner_id, work_id),
-    CONSTRAINT chk_work_event_sequence CHECK (last_event_seq > 0),
-    CONSTRAINT chk_work_event_retention CHECK (
-        retained_from_event_seq > 0 AND retained_from_event_seq <= last_event_seq
-    )
-)";
-
-pub(crate) const WORK_ATTENTION_RECEIPTS_CREATE_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS work_attention_receipts (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    receipt_revision BIGINT NOT NULL,
-    delivered_through_event_seq BIGINT NOT NULL,
-    seen_through_event_seq BIGINT NOT NULL,
-    delivered_receipt_hash CHAR(71) NULL,
-    seen_receipt_hash CHAR(71) NULL,
-    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    PRIMARY KEY (owner_id, work_id),
-    CONSTRAINT chk_work_attention_revision CHECK (receipt_revision > 0),
-    CONSTRAINT chk_work_attention_delivered_cursor CHECK (delivered_through_event_seq >= 0),
-    CONSTRAINT chk_work_attention_seen_cursor CHECK (seen_through_event_seq >= 0),
-    CONSTRAINT chk_work_attention_delivered_hash CHECK (
-        (delivered_through_event_seq = 0) = (delivered_receipt_hash IS NULL)
-    ),
-    CONSTRAINT chk_work_attention_seen_hash CHECK (
-        (seen_through_event_seq = 0) = (seen_receipt_hash IS NULL)
-    )
-)";
-
 pub(crate) const WORK_ITEM_ATTEMPTS_CREATE_SQL: &str =
     "CREATE TABLE IF NOT EXISTS work_item_attempts (
     owner_id VARCHAR(128) NOT NULL,
@@ -935,10 +498,13 @@ pub(crate) const WORK_ITEM_ATTEMPTS_CREATE_SQL: &str =
     started_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     settled_at DATETIME(6) NULL,
+    terminal_graph_revision BIGINT NULL,
+    terminal_control_epoch BIGINT NULL,
     PRIMARY KEY (
         owner_id, work_id, branch_id, work_item_id, work_item_revision, attempt_id
     ),
     UNIQUE KEY uq_work_item_attempt_identity (owner_id, attempt_id),
+    UNIQUE KEY uq_work_attempt_terminal_graph (owner_id, work_id, branch_id, terminal_graph_revision),
     INDEX idx_work_item_attempt_latest (
         owner_id, work_id, branch_id, work_item_id, work_item_revision,
         started_at, attempt_id
@@ -977,18 +543,6 @@ pub(crate) const WORK_ITEM_ATTEMPTS_CREATE_SQL: &str =
     )
 )";
 
-pub(crate) const WORK_TERMINAL_CUTS_CREATE_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS work_terminal_cuts (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    branch_id VARCHAR(64) NOT NULL,
-    graph_revision BIGINT NOT NULL,
-    attempt_id VARCHAR(64) NOT NULL,
-    control_epoch BIGINT NOT NULL,
-    PRIMARY KEY (owner_id, work_id, branch_id, graph_revision),
-    UNIQUE KEY uq_work_terminal_cut_attempt (owner_id, attempt_id)
-)";
-
 pub(crate) const WORK_EVENTS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS work_events (
     owner_id VARCHAR(128) NOT NULL,
     work_id VARCHAR(64) NOT NULL,
@@ -997,7 +551,6 @@ pub(crate) const WORK_EVENTS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS work
     event_kind VARCHAR(32) NOT NULL,
     work_revision BIGINT NULL,
     goal_revision BIGINT NULL,
-    criterion_set_revision BIGINT NULL,
     branch_revision BIGINT NULL,
     graph_revision BIGINT NULL,
     source_ref VARCHAR(256) NOT NULL,
@@ -1008,14 +561,9 @@ pub(crate) const WORK_EVENTS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS work
     INDEX idx_work_events_branch_seq (owner_id, work_id, branch_id, event_seq),
     CONSTRAINT chk_work_event_seq CHECK (event_seq > 0),
     CONSTRAINT chk_work_event_kind CHECK (event_kind IN (
-        'work_created', 'criteria_accepted', 'branch_basis_adopted',
+        'work_created',
         'graph_replaced', 'delivery_branch_selected', 'branch_archived', 'branch_restored',
-        'subject_changed',
-        'plan_proposed', 'criteria_proposed', 'proposal_rejected',
-        'check_recorded', 'gaps_accepted',
-        'run_completed', 'run_delegated', 'run_failed', 'run_cancelled',
-        'recovery_point_captured',
-        'runtime_events_expired'
+        'subject_changed'
     )),
     CONSTRAINT chk_work_event_work_revision CHECK (
         work_revision IS NULL OR work_revision > 0
@@ -1023,95 +571,11 @@ pub(crate) const WORK_EVENTS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS work
     CONSTRAINT chk_work_event_goal_revision CHECK (
         goal_revision IS NULL OR goal_revision > 0
     ),
-    CONSTRAINT chk_work_event_criteria_revision CHECK (
-        criterion_set_revision IS NULL OR criterion_set_revision > 0
-    ),
     CONSTRAINT chk_work_event_branch_revision CHECK (
         branch_revision IS NULL OR branch_revision > 0
     ),
     CONSTRAINT chk_work_event_graph_revision CHECK (
         graph_revision IS NULL OR graph_revision > 0
-    )
-)";
-
-pub(crate) const WORK_RUNTIME_EVENT_OUTBOX_CREATE_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS work_runtime_event_outbox (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    branch_id VARCHAR(64) NOT NULL,
-    runtime_event_seq BIGINT NOT NULL,
-    event_kind VARCHAR(32) NOT NULL,
-    graph_revision BIGINT NOT NULL,
-    source_ref VARCHAR(256) NOT NULL,
-    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    PRIMARY KEY (owner_id, work_id, runtime_event_seq),
-    UNIQUE KEY uq_work_runtime_event_source
-        (owner_id, work_id, event_kind, source_ref),
-    CONSTRAINT chk_work_runtime_event_outbox_kind CHECK (event_kind IN (
-        'run_completed', 'run_delegated', 'run_failed', 'run_cancelled'
-    )),
-    CONSTRAINT chk_work_runtime_event_outbox_sequence CHECK (runtime_event_seq > 0),
-    CONSTRAINT chk_work_runtime_event_outbox_graph_revision CHECK (graph_revision > 0)
-)";
-
-pub(crate) const WORK_RUNTIME_EVENT_OUTBOX_SLOTS_CREATE_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS work_runtime_event_outbox_slots (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    last_enqueued_event_seq BIGINT NOT NULL,
-    last_projected_event_seq BIGINT NOT NULL,
-    has_pending TINYINT NOT NULL,
-    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    PRIMARY KEY (owner_id, work_id),
-    INDEX idx_work_runtime_event_pending
-        (has_pending, updated_at, owner_id, work_id),
-    CONSTRAINT chk_work_runtime_event_outbox_sequence CHECK (
-        last_enqueued_event_seq >= 0
-        AND last_projected_event_seq >= 0
-        AND last_projected_event_seq <= last_enqueued_event_seq
-    ),
-    CONSTRAINT chk_work_runtime_event_outbox_pending CHECK (
-        (has_pending = 0 AND last_projected_event_seq = last_enqueued_event_seq)
-        OR
-        (has_pending = 1 AND last_projected_event_seq < last_enqueued_event_seq)
-    )
-)";
-
-pub(crate) const WORK_RECOVERY_POINTS_CREATE_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS work_recovery_points (
-    owner_id VARCHAR(128) NOT NULL,
-    work_id VARCHAR(64) NOT NULL,
-    branch_id VARCHAR(64) NOT NULL,
-    recovery_point_id VARCHAR(128) NOT NULL,
-    request_id VARCHAR(256) NOT NULL,
-    request_hash CHAR(71) NOT NULL,
-    status VARCHAR(16) NOT NULL,
-    manifest_json LONGTEXT NULL,
-    manifest_hash CHAR(71) NULL,
-    failure_reason VARCHAR(1024) NULL,
-    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    ready_at DATETIME(6) NULL,
-    PRIMARY KEY (owner_id, work_id, recovery_point_id),
-    UNIQUE KEY uq_work_recovery_point_request (owner_id, work_id, request_id),
-    INDEX idx_work_recovery_points_branch_status (
-        owner_id, work_id, branch_id, status, created_at, recovery_point_id
-    ),
-    INDEX idx_work_recovery_points_owner_created (
-        owner_id, created_at, work_id, recovery_point_id
-    ),
-    CONSTRAINT chk_work_recovery_point_status CHECK (
-        status IN ('preparing', 'captured', 'ready', 'failed', 'aborted')
-    ),
-    CONSTRAINT chk_work_recovery_point_ready_shape CHECK (
-        (status = 'ready'
-         AND manifest_json IS NOT NULL AND manifest_hash IS NOT NULL AND ready_at IS NOT NULL
-         AND failure_reason IS NULL)
-        OR (status <> 'ready' AND ready_at IS NULL)
-    ),
-    CONSTRAINT chk_work_recovery_point_failure_shape CHECK (
-        (status = 'failed' AND failure_reason IS NOT NULL)
-        OR (status <> 'failed' AND failure_reason IS NULL)
     )
 )";
 
@@ -1127,15 +591,7 @@ pub(crate) const WORK_SCHEMA_TABLES: &[(&str, &str)] = &[
         establishment_operation::WORK_ESTABLISHMENT_OPERATIONS_CREATE_SQL,
     ),
     ("works", WORKS_CREATE_SQL),
-    ("work_goal_revisions", WORK_GOAL_REVISIONS_CREATE_SQL),
-    (
-        "work_criterion_revisions",
-        WORK_CRITERION_REVISIONS_CREATE_SQL,
-    ),
-    ("work_criterion_sets", WORK_CRITERION_SETS_CREATE_SQL),
     ("work_graph_revisions", WORK_GRAPH_REVISIONS_CREATE_SQL),
-    ("work_graph_sequences", WORK_GRAPH_SEQUENCES_CREATE_SQL),
-    ("work_items", WORK_ITEMS_CREATE_SQL),
     ("work_item_revisions", WORK_ITEM_REVISIONS_CREATE_SQL),
     ("work_branches", WORK_BRANCHES_CREATE_SQL),
     (
@@ -1150,45 +606,9 @@ pub(crate) const WORK_SCHEMA_TABLES: &[(&str, &str)] = &[
         "work_branch_deletion_operations",
         WORK_BRANCH_DELETION_OPERATIONS_CREATE_SQL,
     ),
-    ("work_branch_subjects", WORK_BRANCH_SUBJECTS_CREATE_SQL),
-    (
-        "work_proposal_sequences",
-        WORK_PROPOSAL_SEQUENCES_CREATE_SQL,
-    ),
-    ("work_proposals", WORK_PROPOSALS_CREATE_SQL),
-    (
-        "work_proposal_trigger_attempts",
-        WORK_PROPOSAL_TRIGGER_ATTEMPTS_CREATE_SQL,
-    ),
-    ("work_check_runs", WORK_CHECK_RUNS_CREATE_SQL),
-    (
-        "work_acceptance_decisions",
-        WORK_ACCEPTANCE_DECISIONS_CREATE_SQL,
-    ),
-    (
-        "work_current_gap_acceptances",
-        WORK_CURRENT_GAP_ACCEPTANCES_CREATE_SQL,
-    ),
-    ("work_event_sequences", WORK_EVENT_SEQUENCES_CREATE_SQL),
-    (
-        "work_attention_receipts",
-        WORK_ATTENTION_RECEIPTS_CREATE_SQL,
-    ),
     ("work_item_attempts", WORK_ITEM_ATTEMPTS_CREATE_SQL),
-    ("work_terminal_cuts", WORK_TERMINAL_CUTS_CREATE_SQL),
     ("work_events", WORK_EVENTS_CREATE_SQL),
-    (
-        "work_runtime_event_outbox_slots",
-        WORK_RUNTIME_EVENT_OUTBOX_SLOTS_CREATE_SQL,
-    ),
-    (
-        "work_runtime_event_outbox",
-        WORK_RUNTIME_EVENT_OUTBOX_CREATE_SQL,
-    ),
-    ("work_recovery_points", WORK_RECOVERY_POINTS_CREATE_SQL),
 ];
-
-pub(crate) use runtime_event_outbox::enqueue_root_run_terminal_event;
 
 const WORK_ID_MAX_CHARS: usize = 64;
 const WORK_BRANCH_ID_MAX_CHARS: usize = 64;
@@ -1234,22 +654,6 @@ pub enum WorkChangeReasonViolation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-pub enum CriterionStatementViolation {
-    #[error("must not be empty")]
-    Empty,
-    #[error("exceeds the {max_bytes} byte limit")]
-    TooLarge { max_bytes: usize },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-pub enum CriterionCommandViolation {
-    #[error("must not be empty")]
-    Empty,
-    #[error("exceeds the {max_bytes} byte limit")]
-    TooLarge { max_bytes: usize },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum WorkItemTextViolation {
     #[error("must not be empty")]
     Empty,
@@ -1276,20 +680,6 @@ pub enum WorkDomainError {
     RevisionExhausted { field: &'static str },
     #[error("Work item {item_id} has no repository-allocated successor revision")]
     UnallocatedWorkItemRevision { item_id: String },
-    #[error("invalid criterion statement: {violation}")]
-    InvalidCriterionStatement {
-        violation: CriterionStatementViolation,
-    },
-    #[error("invalid criterion command: {violation}")]
-    InvalidCriterionCommand {
-        violation: CriterionCommandViolation,
-    },
-    #[error("criterion set exceeds the {max_members} member limit")]
-    TooManyCriteria { max_members: usize },
-    #[error("criterion set repeats criterion identity {criterion_id}")]
-    DuplicateCriterion { criterion_id: String },
-    #[error("criterion definitions exceed the {max_bytes} byte aggregate limit")]
-    CriteriaPayloadTooLarge { max_bytes: usize },
     #[error("invalid WorkItem text: {violation}")]
     InvalidWorkItemText { violation: WorkItemTextViolation },
     #[error("Work graph exceeds the {max_items} item limit")]
@@ -1310,14 +700,6 @@ pub enum WorkDomainError {
     InvalidTaskGraphPageLimit { max_items: u16 },
     #[error("Task Graph continuation offsets require an exact graph revision")]
     UnpinnedTaskGraphCursor,
-    #[error("Work criteria page limits must be positive and at most {max_items}")]
-    InvalidCriteriaPageLimit { max_items: u16 },
-    #[error("Work criteria page offsets must be at most {max_items}")]
-    InvalidCriteriaPageOffset { max_items: u16 },
-    #[error("Work criteria continuation offsets require an exact criterion-set revision")]
-    UnpinnedCriteriaPageCursor,
-    #[error("Work criteria page entries do not exactly cover one canonical requested slice")]
-    InvalidCriteriaPageEntries,
     #[error("fork origin and fork cursor must either both be present or both be absent")]
     IncompleteForkLineage,
     #[error("current graph revision precedes the branch basis graph revision")]
@@ -1328,12 +710,6 @@ pub enum WorkDomainError {
     DeliveryBranchWorkMismatch,
     #[error("branch is not the Work delivery branch")]
     DeliveryBranchIdentityMismatch,
-    #[error("invalid Work check run: {violation}")]
-    InvalidCheckRun { violation: CheckRunViolation },
-    #[error("invalid Work acceptance decision: {violation}")]
-    InvalidAcceptanceDecision {
-        violation: AcceptanceDecisionViolation,
-    },
     #[error("Work event page limit {value} must be between 1 and {maximum}")]
     InvalidEventPageLimit { value: u16, maximum: u16 },
     #[error("Work catalog page limit {value} must be between 1 and {maximum}")]
@@ -1341,10 +717,6 @@ pub enum WorkDomainError {
     #[error("invalid Work plan proposal: {violation}")]
     InvalidPlanProposal {
         violation: WorkPlanProposalViolation,
-    },
-    #[error("invalid Work criteria proposal: {violation}")]
-    InvalidCriteriaProposal {
-        violation: WorkCriteriaProposalViolation,
     },
 }
 
@@ -1550,7 +922,6 @@ macro_rules! revision_type {
 revision_type!(WorkRevision, "work");
 revision_type!(WorkBranchRevision, "work branch");
 revision_type!(GoalRevision, "goal");
-revision_type!(CriterionSetRevision, "criterion set");
 revision_type!(GraphRevision, "graph");
 
 /// One atomic authority fact for the settlement that made a Work graph
@@ -1579,7 +950,6 @@ pub struct WorkRecordParts {
     pub project_id: Option<ProjectId>,
     pub original_intent_ref: OriginalIntentRef,
     pub current_goal_revision: GoalRevision,
-    pub current_criteria_set_revision: CriterionSetRevision,
     pub delivery_branch_id: WorkBranchId,
     pub created_at: DateTime<Utc>,
     pub archived_at: Option<DateTime<Utc>>,
@@ -1612,7 +982,6 @@ pub struct WorkBranchRecordParts {
     pub origin_branch_id: Option<WorkBranchId>,
     pub fork_cursor: Option<ForkCursorRef>,
     pub goal_revision_ref: GoalRevision,
-    pub criteria_set_revision_ref: CriterionSetRevision,
     pub basis_graph_revision: GraphRevision,
     pub current_graph_revision: GraphRevision,
     pub created_at: DateTime<Utc>,
@@ -1644,7 +1013,7 @@ impl WorkBranchRecord {
 }
 
 /// Verifies the minimum invariant required before a branch may be selected as
-/// a Work's delivery branch. Goal/criteria freshness is a separate derived
+/// a Work's delivery branch. Goal freshness is a separate derived
 /// decision and must not be collapsed into identity validation.
 pub fn validate_delivery_branch_binding(
     work: &WorkRecord,
@@ -1679,7 +1048,6 @@ mod tests {
             project_id: None,
             original_intent_ref: OriginalIntentRef::parse("event-1").expect("intent ref"),
             current_goal_revision: GoalRevision::INITIAL,
-            current_criteria_set_revision: CriterionSetRevision::INITIAL,
             delivery_branch_id: WorkBranchId::parse(delivery_branch_id).expect("branch id"),
             created_at: at(0),
             archived_at: None,
@@ -1696,7 +1064,6 @@ mod tests {
             origin_branch_id: None,
             fork_cursor: None,
             goal_revision_ref: GoalRevision::INITIAL,
-            criteria_set_revision_ref: CriterionSetRevision::INITIAL,
             basis_graph_revision: GraphRevision::INITIAL,
             current_graph_revision: GraphRevision::INITIAL,
             created_at: at(0),
@@ -1850,19 +1217,11 @@ mod tests {
         );
         for required in [
             "works",
-            "work_goal_revisions",
-            "work_criterion_revisions",
-            "work_criterion_sets",
             "work_branches",
             "work_item_revisions",
             "work_graph_revisions",
-            "work_proposal_trigger_attempts",
-            "work_check_runs",
             "work_item_attempts",
-            "work_terminal_cuts",
-            "work_acceptance_decisions",
             "work_events",
-            "work_attention_receipts",
         ] {
             assert!(
                 table_names.contains(required),

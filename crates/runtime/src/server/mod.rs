@@ -126,7 +126,6 @@ pub mod tool_transport;
 pub(crate) mod tool_transport_errors;
 pub(crate) mod tool_transport_metadata;
 pub(crate) mod tool_transport_plan;
-pub(crate) mod tool_work_criteria;
 pub(crate) mod tool_work_lifecycle;
 pub(crate) mod tool_work_plan;
 pub(crate) mod tool_work_proposal;
@@ -142,6 +141,7 @@ use astra_server_types::*;
 mod completions;
 
 pub use request_trace::RequestTrace;
+pub(crate) use request_trace::log_request_id;
 pub use state_builder::build_server_state;
 
 /// Test-only helper: return the raw `Router` without the CORS/body-limit
@@ -302,7 +302,7 @@ pub async fn serve(addr: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
         bg_cancel.clone(),
     ));
     if let Some(ref pool) = state.shared_pool {
-        bg_handles.push(session_memory_runtime::spawn_session_memory_recovery(
+        bg_handles.extend(session_memory_runtime::spawn_session_memory_recovery(
             state.clone(),
             bg_cancel.clone(),
         ));
@@ -319,15 +319,6 @@ pub async fn serve(addr: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
         bg_handles.push(spawn_edge_dispatch_backlog_metrics_refresh(
             pool.clone(),
             state.multi_agent_metrics.clone(),
-            bg_cancel.clone(),
-        ));
-        bg_handles.push(spawn_model_request_metrics_refresh(
-            pool.clone(),
-            state.metrics_registry(),
-            bg_cancel.clone(),
-        ));
-        bg_handles.push(astra_services::work::spawn_work_runtime_event_projector(
-            pool.clone(),
             bg_cancel.clone(),
         ));
         bg_handles.push(
@@ -689,52 +680,10 @@ fn spawn_edge_dispatch_backlog_metrics_refresh(
     })
 }
 
-fn spawn_model_request_metrics_refresh(
-    shared_pool: astra_core::SharedPool,
-    registry: std::sync::Arc<astra_turn_core::pipeline_metrics::MetricsRegistry>,
-    cancel: tokio_util::sync::CancellationToken,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let interval = std::time::Duration::from_secs(15);
-        let timeout = std::time::Duration::from_secs(5);
-        loop {
-            let refresh = astra_services::aggregate_model_request_metrics(&shared_pool);
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                result = tokio::time::timeout(timeout, refresh) => {
-                    match result {
-                        Ok(Ok(rows)) => {
-                            meta_handlers::publish_model_request_metrics(&registry, &rows);
-                        }
-                        Ok(Err(error)) => {
-                            tracing::warn!(
-                                target: "astra_runtime::metrics",
-                                %error,
-                                "failed to refresh model request metrics"
-                            );
-                        }
-                        Err(_) => {
-                            tracing::warn!(
-                                target: "astra_runtime::metrics",
-                                "timed out refreshing model request metrics"
-                            );
-                        }
-                    }
-                }
-            }
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(interval) => {}
-            }
-        }
-    })
-}
-
 pub use astra_server_types::edge_connection_pool;
 
 #[cfg(test)]
 mod tests {
-    use crate::{AppState, ServiceInfo};
     use std::sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -747,12 +696,7 @@ mod tests {
         multi_agent::{EdgeDispatchIdentity, EdgeDispatchRow, EdgeDispatchService},
     };
     use async_trait::async_trait;
-    use axum::{
-        Json,
-        body::Body,
-        http::{Method, Request, StatusCode},
-    };
-    use tower::ServiceExt;
+    use axum::{Json, http::StatusCode};
 
     #[tokio::test(start_paused = true)]
     async fn periodic_sweep_preserves_an_active_refresh_round() {
@@ -1000,37 +944,5 @@ mod tests {
 
         assert_eq!(run_lifecycle.drain_calls.load(Ordering::SeqCst), 1);
         assert_eq!(run_lifecycle.stop_calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn production_router_allows_workspace_blob_over_process_body_limit() {
-        let app = super::build_app(AppState::new(
-            ServiceInfo::default(),
-            Arc::new(crate::app_state::MatrixOneHealthChecker::new(
-                astra_core::MatrixOneSettings::mock(),
-            )),
-        ));
-        let digest = format!("sha256:{}", "0".repeat(64));
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method(Method::PUT)
-                    .uri(format!(
-                        "/v1/works/work-1/branches/branch-1/workspace-recovery-artifacts/artifact-1/chunks/{digest}"
-                    ))
-                    .header(astra_server_types::WORK_API_MAJOR_HEADER, "1")
-                    .body(Body::from(vec![
-                        0_u8;
-                        astra_runtime_env::WORKSPACE_SNAPSHOT_MAX_BLOB_BYTES / 2
-                    ]))
-                    .expect("workspace upload request should build"),
-            )
-            .await
-            .expect("production router should return a response");
-
-        // The route-specific limit must supersede the 4 MiB process default;
-        // the unconfigured test auth service then rejects the request after
-        // the body has been extracted.
-        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
     }
 }

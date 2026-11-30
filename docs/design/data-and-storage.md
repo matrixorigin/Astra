@@ -37,17 +37,53 @@ and target materializations; it does not convert a Server binding into Edge.
 
 Work graph dependencies are stored only in the immutable graph revision's edge
 manifest. Graph validation and revision-pinned readers share that authority;
-there is no relational edge projection. Criterion identity is owned by its
-initial immutable revision. Revision 1 remains retained for the Work lifetime,
-including after removal from an accepted set, so the existing owner/Work-scoped
-primary key prevents identity reuse without a separate identity table.
+there is no relational edge projection. An admitted planning-tool call applies
+its patch in one transaction. The immutable graph revision carries the request
+identity, payload digest and resulting branch revision for exact replay.
+
+## Canonical storage for Work and server coordination
+
+The v135 fresh schema contains 72 table declarations, including 10 Work tables.
+Runner model publication receipts live in `runner_model_binding_publications`.
+The current inference socket's pool is recorded on its Edge registry entry.
+The Work root stores the initial goal. A terminal attempt stores the graph
+revision and control epoch it finalized, with one winner per branch graph.
+The establishment operation retains the exact trigger attempts for its
+bounded deferred graph changes.
+
+The Run journal carries terminal status, errors and replay. Work activity
+records changes to its plan, branches, evidence and decisions. Run completion
+commits directly through the Run state store and its existing event delivery.
+
+The schema component row owns its bootstrap lease and publishes the complete
+table manifest with the readiness version in one fenced update. The account
+row owns the two built-in role grants, `astra_admin` and `astra_user`. The
+runtime sweeper row retains its tool-compaction cursor across lease takeovers.
+Work replay reads the high-water mark and retained floor from the Work root
+together with the bounded activity page. Each Session handoff transition
+commits its exact retry receipt in the existing session operation receipt table
+in the same transaction as the current handoff update. Trusted model endpoints
+keep their exact host and port rules in a reserved admin configuration namespace.
+
+Work goals can include completion requirements in ordinary language. Execution
+results, approvals, tool errors and artifacts keep their canonical Run and
+Session channels. Opening the Web Work view reads the branch and task graph
+without renewing an attachment. Connecting to continue uses the existing
+attachment and control authority.
+
+Fresh schema contract v133 retires Work saved-progress capture and the
+workspace snapshot upload protocol. Web Work pages read the current branch and
+its committed transcript directly. Artifact retention uses the existing JSON
+catalog and durable reference edges. The skill settings and resource-binding
+APIs are retired alongside their registration tables. Device lease revocation
+and expiry persist the authoritative transition on the lease and publish live
+notifications from it.
 
 ## Persistence simplification boundary
 
-The production schema inventory contains 112 table declarations. The earlier
+The v120 production schema inventory contained 112 table declarations. The earlier
 retirement of diagnostic projections and separation of immutable Run openings
-are already part of the baseline. This wave removes the five authoring and
-adaptation tables listed below; it adds no replacement table.
+are already part of the baseline. Earlier waves retired duplicate diagnostics and unused authoring state.
 
 | Journey | Boundary and disposition |
 | --- | --- |
@@ -56,14 +92,13 @@ adaptation tables listed below; it adds no replacement table.
 | Canonical Context, fork and handoff | Preserve heads, immutable nodes, pins, receipts and execution switching. |
 | Event audit and other diagnostics | Preserve the event DAG, semantic/model evidence and identity-collision diagnostics. Generic Context/Decision captures and Server harness snapshot products are retired. |
 | Inference and model routing | Preserve physical provider identity, admission, settlement, usage and route policy; metrics remain a derived projection. |
-| Tools and artifacts | Preserve uncertain-effect recovery, durable reference edges, upload leases, reservations and sealed bytes. |
+| Tools and artifacts | Preserve uncertain-effect recovery and owner-scoped JSON artifacts with durable references. |
 | Workspace, agents, Edge and messaging | Preserve selected provider ownership, dispatch and message coordination. |
 | MCP and skills | Preserve installed capabilities, credentials and version/evaluation journeys. MCP discovery remains a projection. |
 | Plan, session state and semantic reads | Preserve actual authoring gates, owner state and read observations; Work is not an automatic replacement for these callers. |
 | Quotas, bootstrap and maintenance | Preserve admission limits, schema ownership and bounded maintenance progress. |
-| Work roots, revisions, decisions and operations | Preserve branches, evidence, ordering, recovery and cross-Session operations; do not replace sequence high-water marks with retained-row MAX. |
-| Work runtime-event delivery | Preserve the bounded outbox, coverage floor and projection cursor. |
-| Work saved-progress capture | Preserve real capture, package/download and artifact/Context retention. |
+| Work roots, revisions, decisions and operations | Preserve branches, ordering, recovery and cross-Session operations. Sequence high-water marks use the Work root. |
+| Run terminal delivery | Persist outcomes in the Run journal and use the existing Run replay and status APIs. |
 
 The earlier wave removed prompt hash-diff diagnostics (two tables),
 legacy database-versioning HTTP checkpoints (one), Work-specific patch
@@ -199,6 +234,47 @@ The standalone Agent configuration catalog and its CRUD service are retired.
 Edge registration, heartbeat, AgentBindings and Run execution retain their
 canonical owners; no replacement Agent metadata projection is stored.
 
+## Optional database projections
+
+Fresh schema contract `2026-11-27-v128` removes the model request metric
+shards, eight metric-only request-context columns, two unused request-context
+indexes, and the semantic read observation and budget tables. Inference
+settlement and recovery write canonical evidence without an aggregate upsert.
+The dashboard reads existing process-local counters. Exact historical usage
+queries retain their Run and inference ledger sources.
+
+The existing executor-local cache owns optional MCP pure-read reuse. A hit
+completes the exact invocation through the tool ledger. A fill uses the
+confirmed terminal record returned by settlement and the provider's
+acknowledgement of the exact read condition. Both cache operations use local
+memory. Ending the executor releases its cache. Session deletion has no
+cache-table cleanup. A v127 database requires replacement under the existing
+fresh-schema contract.
+
+Fresh schema contract v129 stores the immutable admitted route and price
+on the invocation row. Admission writes both together and session audit reads
+the historical price from that row. Physical attempts retain their own
+delivery and usage records. Event identity collisions use the original
+event's hash and emit structured diagnostics. Fresh bootstrap declares
+106 tables.
+
+Fresh schema contract v130 retires Work read receipts and attachment
+quarantines. Event pages read the current head, retention boundary, and
+bounded event slice together. Browsing Work uses read-only activity and
+event queries. The Work event sequence owns event allocation.
+An attachment with a divergent manifest returns
+`fork_required` directly from the manifest read. An explicit fork or a
+compatible attachment can then proceed through its normal authority checks.
+Fresh bootstrap declares 104 tables.
+
+Fresh schema contract v131 allocates graph revisions on the Work root during
+the existing plan-acceptance lock. New items establish identity with their
+first immutable declaration. Revised items use the accepted graph revision
+and retain the exact parent item revision. Each branch stores its selected
+result on the branch row and updates its branch revision in the same write.
+The existing Work event records the change. Fresh bootstrap declares
+101 tables, including 24 Work tables.
+
 ## Session-memory recovery journal
 
 Fresh schema contract `2026-10-16-v104` includes `agent_session_memory_work`, keyed
@@ -211,6 +287,12 @@ its queued inputs through the existing deletion catalog.
 Ordinary turns create no memory-journal row or input snapshot. Explicit Session
 close/finalize enqueues maintenance; its worker materializes the latest canonical
 Context through the existing coordinator before freezing extraction input.
+A committed HTTP close or finalize can advance that pod's next scan. Scans
+start at least two seconds apart, even with repeated close requests. The same
+bounded query finds due work and the next eligible retry within 30 seconds.
+The worker scans in two seconds after a scan error or when it finds due work.
+An otherwise idle worker scans every 30 seconds to cover other pods and missed
+hints.
 
 Completed extraction drops its input transcript; publication coordinates and
 facts survive independently. Only fully successful governance retires replay

@@ -140,8 +140,6 @@ test("hydrates a persisted failed device change after a page reload", async () =
       branchId="branch-1"
       initialExecution={{ ...execution, operation_id: failed.operation_id, state: "needs_attention" }}
       attachment={{ ...attachment, mode: "controller" }}
-      branchRevision={4}
-      controlBasis={attachment.control_basis}
     />,
   );
 
@@ -164,8 +162,6 @@ test("keeps an interrupted device change recoverable after reload", async () => 
       branchId="branch-1"
       initialExecution={{ ...execution, operation_id: switching.operation_id, state: "switching" }}
       attachment={{ ...attachment, mode: "controller" }}
-      branchRevision={4}
-      controlBasis={attachment.control_basis}
     />,
   );
 
@@ -187,8 +183,6 @@ test("acquires controller before retrying a persisted failed device change from 
       branchId="branch-1"
       initialExecution={{ ...execution, operation_id: failed.operation_id, state: "needs_attention" }}
       attachment={attachment}
-      branchRevision={4}
-      controlBasis={attachment.control_basis}
     />,
   );
 
@@ -215,8 +209,6 @@ test("checks a switching device change without taking control or retrying it", a
       branchId="branch-1"
       initialExecution={{ ...execution, operation_id: switching.operation_id, state: "switching" }}
       attachment={attachment}
-      branchRevision={4}
-      controlBasis={attachment.control_basis}
     />,
   );
 
@@ -238,8 +230,6 @@ test("resumes a permanently switching device change after the original handler e
       branchId="branch-1"
       initialExecution={{ ...execution, operation_id: switching.operation_id, state: "switching" }}
       attachment={attachment}
-      branchRevision={4}
-      controlBasis={attachment.control_basis}
     />,
   );
 
@@ -274,8 +264,6 @@ test("does not retry a recovered device change when controller acquisition is de
       branchId="branch-1"
       initialExecution={{ ...execution, operation_id: failed.operation_id, state: "needs_attention" }}
       attachment={attachment}
-      branchRevision={4}
-      controlBasis={attachment.control_basis}
     />,
   );
 
@@ -304,8 +292,6 @@ test("refreshes placement and generation after a device change settles", async (
       branchId="branch-1"
       initialExecution={{ ...execution, operation_id: switching.operation_id, state: "switching" }}
       attachment={{ ...attachment, mode: "controller" }}
-      branchRevision={4}
-      controlBasis={attachment.control_basis}
     />,
   );
 
@@ -327,8 +313,6 @@ test("ignores a delayed refresh from a previous branch", async () => {
       branchId="branch-1"
       initialExecution={execution}
       attachment={{ ...attachment, branch_id: "branch-1" }}
-      branchRevision={4}
-      controlBasis={attachment.control_basis}
     />,
   );
   fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
@@ -345,8 +329,6 @@ test("ignores a delayed refresh from a previous branch", async () => {
       branchId="branch-2"
       initialExecution={nextExecution}
       attachment={{ ...attachment, branch_id: "branch-2" }}
-      branchRevision={4}
-      controlBasis={attachment.control_basis}
     />,
   );
   resolveOld?.({ ok: true, execution: { ...execution, executor_id: "stale-old" } });
@@ -361,8 +343,6 @@ test("loads owner targets only when the user opens the device picker", async () 
       branchId="branch-1"
       initialExecution={execution}
       attachment={attachment}
-      branchRevision={4}
-      controlBasis={attachment.control_basis}
     />,
   );
 
@@ -386,8 +366,6 @@ test("keeps the Server default truthful and does not offer an unsupported Edge s
         executor_name: "Astra Server",
       }}
       attachment={attachment}
-      branchRevision={4}
-      controlBasis={attachment.control_basis}
     />,
   );
 
@@ -409,8 +387,6 @@ test("takes control explicitly before changing and uses the displayed generation
       branchId="branch-1"
       initialExecution={execution}
       attachment={attachment}
-      branchRevision={4}
-      controlBasis={attachment.control_basis}
     />,
   );
   fireEvent.click(screen.getByRole("button", { name: "Choose device for next turn" }));
@@ -434,6 +410,78 @@ test("takes control explicitly before changing and uses the displayed generation
   );
 });
 
+test("reuses control facts from a conflict and keeps an ambiguous request across refresh", async () => {
+  const conflict = {
+    ...controlSucceeded,
+    state: "conflict" as const,
+    outcome: "head_conflict" as const,
+    branch_revision: 5,
+    control_basis: { writer_epoch: 4, canonical_root_hash: null },
+  };
+  acquireControl
+    .mockResolvedValueOnce({ ok: true, operation: conflict })
+    .mockResolvedValueOnce({ ok: false, status: 503, code: "unavailable", retryable: true });
+  const onControlResult = vi.fn();
+  const props = {
+    workId: "work-1", branchId: "branch-1", initialExecution: execution, attachment,
+    onControlResult,
+  };
+  const { rerender } = render(<WorkExecutionCard {...props} />);
+  const openPicker = () => fireEvent.click(screen.getByRole("button", { name: "Choose device for next turn" }));
+  const chooseDesktop = async () => fireEvent.click(await screen.findByRole("button", { name: /Desktop/i }));
+  openPicker();
+  await chooseDesktop();
+  expect(await screen.findByText("The Work changed. Choose the device again.")).toBeVisible();
+  expect(onControlResult).toHaveBeenCalledWith(conflict);
+  expect(switchExecution).not.toHaveBeenCalled();
+
+  rerender(<WorkExecutionCard {...props} attachment={{
+    ...attachment, branch_revision: 5, control_basis: conflict.control_basis,
+  }} />);
+  await chooseDesktop();
+  expect(await screen.findByText(/The device change was not confirmed/)).toBeVisible();
+  expect(acquireControl.mock.calls[1][0]).toMatchObject({
+    expectedBranchRevision: 5, expectedControlBasis: conflict.control_basis,
+  });
+
+  rerender(<WorkExecutionCard {...props} initialExecution={{ ...execution }} attachment={{
+    ...attachment, branch_revision: 6, control_basis: { writer_epoch: 5, canonical_root_hash: null },
+  }} />);
+  openPicker();
+  await chooseDesktop();
+  await waitFor(() => expect(switchExecution).toHaveBeenCalledTimes(1));
+  expect(acquireControl.mock.calls[2][0]).toEqual(acquireControl.mock.calls[1][0]);
+});
+
+test("an old control receipt cannot authorize a device change on a new attachment", async () => {
+  const replacement = { ...attachment, attachment_id: "attachment-2", attachment_epoch: 2 };
+  acquireControl
+    .mockResolvedValueOnce({ ok: false, status: 503, code: "unavailable", retryable: true })
+    .mockResolvedValueOnce({ ok: true, operation: controlSucceeded })
+    .mockResolvedValueOnce({ ok: true, operation: {
+      ...controlSucceeded, attachment_id: replacement.attachment_id,
+    } });
+  const props = { workId: "work-1", branchId: "branch-1", initialExecution: execution };
+  const { rerender } = render(<WorkExecutionCard {...props} attachment={attachment} />);
+  const chooseDesktop = async () => {
+    fireEvent.click(await screen.findByRole("button", { name: /Desktop/i }));
+  };
+  fireEvent.click(screen.getByRole("button", { name: "Choose device for next turn" }));
+  await chooseDesktop();
+  expect(await screen.findByText(/The device change was not confirmed/)).toBeVisible();
+
+  rerender(<WorkExecutionCard {...props} attachment={replacement} />);
+  await chooseDesktop();
+  await waitFor(() => expect(acquireControl).toHaveBeenCalledTimes(2));
+  expect(acquireControl.mock.calls[1][0]).toEqual(acquireControl.mock.calls[0][0]);
+  expect(await screen.findByText("The Work connection changed. Choose the device again.")).toBeVisible();
+  expect(switchExecution).not.toHaveBeenCalled();
+
+  await chooseDesktop();
+  await waitFor(() => expect(switchExecution).toHaveBeenCalledTimes(1));
+  expect(acquireControl.mock.calls[2][0].attachmentId).toBe(replacement.attachment_id);
+});
+
 test("keeps a failed durable device change retryable without submitting a new target", async () => {
   switchExecution.mockResolvedValueOnce({
     ok: true,
@@ -445,8 +493,6 @@ test("keeps a failed durable device change retryable without submitting a new ta
       branchId="branch-1"
       initialExecution={execution}
       attachment={{ ...attachment, mode: "controller" }}
-      branchRevision={4}
-      controlBasis={attachment.control_basis}
     />,
   );
   fireEvent.click(screen.getByRole("button", { name: "Choose device for next turn" }));
@@ -476,8 +522,6 @@ test("does not leave target loading stuck after a refresh supersedes its request
       branchId="branch-1"
       initialExecution={execution}
       attachment={attachment}
-      branchRevision={4}
-      controlBasis={attachment.control_basis}
     />,
   );
 
@@ -504,8 +548,6 @@ test("refreshes an empty target directory before reopening the picker", async ()
       branchId="branch-1"
       initialExecution={execution}
       attachment={attachment}
-      branchRevision={4}
-      controlBasis={attachment.control_basis}
     />,
   );
 

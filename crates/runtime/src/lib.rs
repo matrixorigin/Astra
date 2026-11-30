@@ -61,7 +61,6 @@ pub mod bash_intent;
 pub mod capabilities;
 pub(crate) mod capability_endpoint_pool;
 pub(crate) mod capacity_model;
-pub(crate) mod llm_provider_admission;
 pub mod matrix_cloud_runtime;
 pub mod memory_hooks;
 pub mod observability;
@@ -174,9 +173,6 @@ pub use astra_services::{
         ModelUsageBrief, SessionAuditService, ToolUsageBrief, UnconfiguredSessionAuditService,
     },
     session_journal,
-    skill_config::{
-        DatabaseSkillConfigService, SkillConfigService, UnconfiguredSkillConfigService,
-    },
     skills::{DatabaseSkillService, SkillRecord, SkillService, UnconfiguredSkillService},
 };
 

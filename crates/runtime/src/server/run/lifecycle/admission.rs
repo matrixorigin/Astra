@@ -124,9 +124,6 @@ pub(super) fn classified_terminal_error_code(error: &astra_core::ClassifiedError
                     return error_code.to_string();
                 }
             }
-            Some("llm_provider_admission") => {
-                return "llm_provider_admission_rejected".to_string();
-            }
             Some("work_admission")
                 if details.get("error_kind").and_then(Value::as_str)
                     == Some("work_lifecycle_topology_conflict") =>

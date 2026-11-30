@@ -39,14 +39,22 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ c
     model?: string;
     workspaceSelection?: WorkspaceSelection | null;
   };
-  let detail = getChat(auth.user.user_id, chatId);
+  let detail: Awaited<ReturnType<typeof getChatHydrated>>;
+  try {
+    detail = getChat(auth.user.user_id, chatId) ??
+      await getChatHydrated(auth.user.user_id, chatId, auth.client);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'failed to load chat';
+    return NextResponse.json({ error: message }, { status: 502 });
+  }
   if (!detail) {
     return NextResponse.json({ error: 'chat not found' }, { status: 404 });
   }
+  const selectedChatId = detail.chat.id;
 
   if (body.archived !== undefined) {
     try {
-      detail = await archiveChat(auth.user.user_id, chatId, body.archived, auth.client);
+      detail = await archiveChat(auth.user.user_id, selectedChatId, body.archived, auth.client);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'failed to update archive state';
       return NextResponse.json({ error: message }, { status: 502 });
@@ -54,12 +62,12 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ c
   }
 
   if (Object.prototype.hasOwnProperty.call(body, 'projectId')) {
-    detail = moveChat(auth.user.user_id, chatId, body.projectId ?? null);
+    detail = moveChat(auth.user.user_id, selectedChatId, body.projectId ?? null);
   }
 
   if (body.model !== undefined) {
     try {
-      detail = await updateChatModel(auth.user.user_id, chatId, body.model, auth.client);
+      detail = await updateChatModel(auth.user.user_id, selectedChatId, body.model, auth.client);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'failed to update chat model';
       return NextResponse.json({ error: message }, { status: 502 });
@@ -87,7 +95,7 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ c
           (await verifyLiveWorkspaceSelection(workspaceSelection, runtime)) ??
           null;
       }
-      detail = await updateChatWorkspaceSelection(auth.user.user_id, chatId, workspaceSelection, auth.client);
+      detail = await updateChatWorkspaceSelection(auth.user.user_id, selectedChatId, workspaceSelection, auth.client);
     } catch (error) {
       if (error instanceof RuntimeClientError && error.status) {
         return NextResponse.json(
@@ -112,12 +120,10 @@ export async function DELETE(_request: NextRequest, context: { params: Promise<{
     return auth.response;
   }
   const { chatId } = await context.params;
-  const detail = getChat(auth.user.user_id, chatId);
-  if (!detail) {
-    return NextResponse.json({ error: 'chat not found' }, { status: 404 });
-  }
   try {
-    const deleted = await deleteChat(auth.user.user_id, chatId, auth.client);
+    const detail = getChat(auth.user.user_id, chatId) ??
+      await getChatHydrated(auth.user.user_id, chatId, auth.client);
+    const deleted = detail && await deleteChat(auth.user.user_id, detail.chat.id, auth.client);
     if (!deleted) {
       return NextResponse.json({ error: 'chat not found' }, { status: 404 });
     }
