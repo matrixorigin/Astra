@@ -82,6 +82,8 @@ fn recorded_approval_conflict_response(
             "run_id": run_id,
             "decision": decision,
             "outcome": outcome,
+            "disposition": existing.pointer("/data/_durable_resolution/disposition")
+                .and_then(Value::as_str),
         }),
     )
 }

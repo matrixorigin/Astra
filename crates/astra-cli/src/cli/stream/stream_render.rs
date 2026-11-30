@@ -1152,6 +1152,7 @@ struct CliSseShared<'a> {
     request_session_execution_lease: Option<
         std::sync::Arc<crate::cli::session::session_execution_lease::RequestSessionExecutionLease>,
     >,
+    pending_superseded_approval_notice: Arc<Mutex<bool>>,
     strict_stream_json: bool,
     has_permission_owner: bool,
     edge_admission_stop: tokio_util::sync::CancellationToken,
@@ -1199,7 +1200,8 @@ struct CliSseEdgeHost<'a> {
     approval_request_tx: Option<chat_stream::ApprovalRequestTx>,
     ask_user_request_tx: Option<chat_stream::AskUserRequestTx>,
     skill_resolver: Option<std::sync::Arc<dyn astra_runtime::turn::skill_tool::SkillResolver>>,
-    cloud_pre_approved: std::collections::HashSet<String>,
+    cloud_pre_approved: std::collections::HashSet<(String, String)>,
+    queued_approvals: std::collections::HashMap<(String, String), QueuedCloudApproval>,
     superseded_approvals: std::collections::HashMap<String, std::collections::HashSet<String>>,
     active_execution_cancel: Option<tokio_util::sync::CancellationToken>,
     tool_result_identities: std::collections::HashMap<String, ToolResultIdentity>,
@@ -1246,6 +1248,7 @@ impl DerefMut for CliSseObserver<'_> {
 #[derive(Debug)]
 enum CliSseControl {
     Session(String),
+    Approval(CloudApprovalResolution),
     Permission {
         run_id: String,
         selection: astra_turn_types::RunPermissionModeSelection,
@@ -1453,11 +1456,11 @@ impl RecordedApprovalDecision {
     }
 }
 
-/// Machine-readable conflict from `POST /approval/respond`. A recorded
-/// terminal decision is not a malformed lifecycle contract.
+/// A recorded conflict can refer to a queued choice or a final decision.
+/// Its receipt disposition supplies the evidence of resume authority.
 fn recorded_approval_decision(
     error: &astra_thin_client::ThinClientError,
-) -> Option<RecordedApprovalDecision> {
+) -> Option<(RecordedApprovalDecision, bool)> {
     let astra_thin_client::ThinClientError::Api { status, body } = error else {
         return None;
     };
@@ -1470,26 +1473,34 @@ fn recorded_approval_decision(
     {
         return None;
     }
-    match value
+    let decision = match value
         .pointer("/metadata/decision")
         .and_then(serde_json::Value::as_str)
     {
-        Some("allow") => Some(RecordedApprovalDecision::Allow),
-        Some("allow_session") => Some(RecordedApprovalDecision::AllowSession),
-        Some("deny") => Some(RecordedApprovalDecision::Deny),
-        Some("timeout") => Some(RecordedApprovalDecision::Timeout),
-        _ => None,
-    }
+        Some("allow") => RecordedApprovalDecision::Allow,
+        Some("allow_session") => RecordedApprovalDecision::AllowSession,
+        Some("deny") => RecordedApprovalDecision::Deny,
+        Some("timeout") => RecordedApprovalDecision::Timeout,
+        _ => return None,
+    };
+    let resumed = value
+        .pointer("/metadata/disposition")
+        .and_then(Value::as_str)
+        == Some("resumed");
+    Some((decision, resumed))
 }
 
-fn durable_allow_was_acknowledged(result: &Result<(), PostApprovalError>) -> bool {
-    match result {
-        Ok(()) => true,
-        Err(PostApprovalError::AlreadyRecorded(
-            RecordedApprovalDecision::Allow | RecordedApprovalDecision::AllowSession,
-        )) => true,
-        Err(_) => false,
-    }
+fn durable_allow_was_acknowledged(
+    result: &Result<ApprovalAcknowledgement, PostApprovalError>,
+) -> bool {
+    matches!(
+        result,
+        Ok(ApprovalAcknowledgement::Final)
+            | Err(PostApprovalError::AlreadyRecorded(
+                RecordedApprovalDecision::Allow | RecordedApprovalDecision::AllowSession,
+                true,
+            ))
+    )
 }
 
 // Both callback handlers route 401 through mark_edge_auth_failure before this classifier.
@@ -1643,30 +1654,66 @@ enum PostApprovalError {
         retry: Option<astra_thin_client::ThinClientError>,
     },
     RequestFailed(String),
-    AlreadyRecorded(RecordedApprovalDecision),
+    AlreadyRecorded(RecordedApprovalDecision, bool),
     Superseded,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ApprovalAcknowledgement {
+    Final,
+    Queued,
+}
+
+impl ApprovalAcknowledgement {
+    fn from_response(response: &Value) -> Self {
+        if response.get("queued").and_then(Value::as_bool) == Some(true) {
+            Self::Queued
+        } else {
+            Self::Final
+        }
+    }
 }
 
 #[derive(Debug)]
 struct CloudApproval {
     decision: astra_thin_client::ApprovalDecision,
-    memory: Option<CloudApprovalMemory>,
+    effect: Option<CloudApprovalEffect>,
 }
 
 impl From<astra_thin_client::ApprovalDecision> for CloudApproval {
     fn from(decision: astra_thin_client::ApprovalDecision) -> Self {
         Self {
             decision,
-            memory: None,
+            effect: None,
         }
     }
 }
 
 #[derive(Debug)]
-struct CloudApprovalMemory {
-    action: ApprovalMemoryAction,
-    args: Value,
-    match_target: Option<astra_turn_core::permission::match_target::AllowMatchTarget>,
+enum CloudApprovalEffect {
+    Remember {
+        action: ApprovalMemoryAction,
+        args: Value,
+        match_target: Option<astra_turn_core::permission::match_target::AllowMatchTarget>,
+    },
+    PlanReview {
+        approved: bool,
+        mode: Option<crate::cli::permission_manager::PermissionMode>,
+    },
+}
+
+struct QueuedCloudApproval {
+    session_id: String,
+    tool: String,
+    approval: CloudApproval,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct CloudApprovalResolution {
+    run_id: String,
+    request_id: String,
+    decision: String,
+    disposition: String,
 }
 
 const SUPERSEDED_APPROVAL_NOTICE: &str =
@@ -1689,7 +1736,7 @@ impl std::fmt::Display for PostApprovalError {
             }
             Self::RequestFailed(error) => f.write_str(error),
             Self::Superseded => f.write_str(SUPERSEDED_APPROVAL_NOTICE),
-            Self::AlreadyRecorded(decision) => {
+            Self::AlreadyRecorded(decision, _) => {
                 write!(
                     f,
                     "approval_decision_already_recorded:{}",
@@ -2339,6 +2386,7 @@ impl<'a> CliSseStreamHost<'a> {
                 stream_event_sink: ctx.stream_event_sink,
                 incremental_state: ctx.incremental_state,
                 request_session_execution_lease: ctx.request_session_execution_lease,
+                pending_superseded_approval_notice: Arc::new(Mutex::new(false)),
                 strict_stream_json: false,
                 has_permission_owner: ctx.perm_manager.is_some(),
                 edge_admission_stop: tokio_util::sync::CancellationToken::new(),
@@ -2384,6 +2432,7 @@ impl<'a> CliSseStreamHost<'a> {
             ask_user_request_tx: ctx.ask_user_request_tx,
             skill_resolver: ctx.skill_resolver,
             cloud_pre_approved: std::collections::HashSet::new(),
+            queued_approvals: std::collections::HashMap::new(),
             superseded_approvals: std::collections::HashMap::new(),
             active_execution_cancel: None,
             tool_result_identities: std::collections::HashMap::new(),
@@ -2458,6 +2507,21 @@ impl CliSseShared<'_> {
                     }
                 }
             }
+        }
+    }
+
+    fn try_flush_superseded_approval_notice(&self) {
+        let mut pending =
+            astra_core::sync_poison::recover_mutex_lock(&self.pending_superseded_approval_notice);
+        if *pending
+            && self.stream_event_tx.as_ref().is_some_and(|tx| {
+                tx.try_send(chat_stream::StreamEvent::SystemInfo(
+                    SUPERSEDED_APPROVAL_NOTICE.into(),
+                ))
+                .is_ok()
+            })
+        {
+            *pending = false;
         }
     }
 
@@ -3497,8 +3561,8 @@ impl CliSseEdgeHost<'_> {
         body: &astra_thin_client::ApprovalRespondRequest,
         error: &astra_thin_client::ThinClientError,
     ) -> Option<PostApprovalError> {
-        if let Some(decision) = recorded_approval_decision(error) {
-            return Some(PostApprovalError::AlreadyRecorded(decision));
+        if let Some((decision, resumed)) = recorded_approval_decision(error) {
+            return Some(PostApprovalError::AlreadyRecorded(decision, resumed));
         }
         let astra_thin_client::ThinClientError::Api {
             status,
@@ -3516,27 +3580,103 @@ impl CliSseEdgeHost<'_> {
             return None;
         }
 
-        // The Server settled this approval. A queued projection of the same
-        // request must not execute or generate another callback.
-        self.cloud_pre_approved.remove(&body.request_id);
-        if self
-            .superseded_approvals
-            .entry(body.run_id.clone())
-            .or_default()
-            .insert(body.request_id.clone())
-        {
-            self.shared
-                .try_emit_stream_event(chat_stream::StreamEvent::SystemInfo(
-                    SUPERSEDED_APPROVAL_NOTICE.into(),
-                ));
-        }
+        self.record_superseded_approval(&body.run_id, &body.request_id);
         Some(PostApprovalError::Superseded)
+    }
+
+    fn record_superseded_approval(&mut self, run_id: &str, request_id: &str) {
+        self.cloud_pre_approved
+            .remove(&(run_id.to_owned(), request_id.to_owned()));
+        if !self
+            .superseded_approvals
+            .entry(run_id.to_owned())
+            .or_default()
+            .insert(request_id.to_owned())
+        {
+            return;
+        }
+        if let Some(sink) = &self.shared.stream_event_sink {
+            sink.send(chat_stream::StreamEvent::SystemInfo(
+                SUPERSEDED_APPROVAL_NOTICE.into(),
+            ));
+        }
+        if self.shared.stream_event_tx.is_some() {
+            *astra_core::sync_poison::recover_mutex_lock(
+                &self.shared.pending_superseded_approval_notice,
+            ) = true;
+            self.shared.try_flush_superseded_approval_notice();
+        }
+    }
+
+    async fn apply_confirmed_approval(
+        &mut self,
+        session_id: &str,
+        tool: &str,
+        effect: Option<CloudApprovalEffect>,
+    ) {
+        match effect {
+            Some(CloudApprovalEffect::Remember {
+                action,
+                args,
+                match_target,
+            }) => {
+                if let Some(manager) = self.perm_manager.as_mut() {
+                    apply_approval_memory_action(
+                        manager,
+                        action,
+                        tool,
+                        &args,
+                        match_target.as_ref(),
+                        self.shared.stream_event_tx.as_ref(),
+                    );
+                }
+            }
+            Some(CloudApprovalEffect::PlanReview { approved, mode }) => {
+                if self.executor.active_session_id().as_deref() == Some(session_id) {
+                    self.executor.apply_remote_plan_review(approved, mode).await;
+                }
+            }
+            None => {}
+        }
+    }
+
+    async fn reconcile_queued_approval(&mut self, receipt: CloudApprovalResolution) {
+        use astra_thin_client::ApprovalDecision;
+        let key = (receipt.run_id, receipt.request_id);
+        let Some(queued) = self.queued_approvals.remove(&key) else {
+            return;
+        };
+        if receipt.disposition == "superseded" {
+            self.record_superseded_approval(&key.0, &key.1);
+        } else if receipt.disposition == "resumed"
+            && matches!(
+                (&queued.approval.decision, receipt.decision.as_str()),
+                (ApprovalDecision::Allow, "allow")
+                    | (ApprovalDecision::AllowSession, "allow_session")
+                    | (ApprovalDecision::Deny, "deny")
+            )
+        {
+            if queued.approval.decision != ApprovalDecision::Deny {
+                self.cloud_pre_approved.insert(key);
+            }
+            self.apply_confirmed_approval(&queued.session_id, &queued.tool, queued.approval.effect)
+                .await;
+        }
+    }
+
+    fn bind_session(&mut self, session_id: &str) {
+        if self.executor.active_session_id().as_deref() != Some(session_id) {
+            self.executor.set_active_session_id(session_id.to_owned());
+        }
+        if let Some(manager) = self.perm_manager.as_mut() {
+            manager.set_active_session_id(session_id);
+        }
     }
 
     async fn post_approval_with_auth_retry(
         &mut self,
         body: &astra_thin_client::ApprovalRespondRequest,
-    ) -> Result<(), PostApprovalError> {
+    ) -> Result<ApprovalAcknowledgement, PostApprovalError> {
         if !self.resolve_edge_owner_bearer().await {
             self.mark_edge_auth_failure(&body.run_id);
             return Err(PostApprovalError::AuthRefreshFailed);
@@ -3545,7 +3685,7 @@ impl CliSseEdgeHost<'_> {
         // token is the only credential source for owned callback posts.
         let api = self.api.clone().without_bearer_provider();
         let error = match api.post_approval(Some(self.token.as_str()), body).await {
-            Ok(_) => return Ok(()),
+            Ok(response) => return Ok(ApprovalAcknowledgement::from_response(&response)),
             Err(error) => error,
         };
         if let Some(settled) = self.settle_approval_conflict(body, &error) {
@@ -3575,7 +3715,7 @@ impl CliSseEdgeHost<'_> {
         }
 
         let retry = match api.post_approval(Some(self.token.as_str()), body).await {
-            Ok(_) => return Ok(()),
+            Ok(response) => return Ok(ApprovalAcknowledgement::from_response(&response)),
             Err(retry) => retry,
         };
         if let Some(settled) = self.settle_approval_conflict(body, &retry) {
@@ -4332,7 +4472,7 @@ impl CliSseEdgeHost<'_> {
                     _ = self.wait_for_permission_selection() => return Err(ApprovalWaitError::PermissionModePending),
                     _ = self.edge_admission_stop.cancelled() => return Err(ApprovalWaitError::AdmissionClosed),
                     _ = async { if let Some(cancel) = &cancel { cancel.cancelled().await } else { std::future::pending::<()>().await } } => return Ok(ApprovalDecision::Deny.into()),
-                    outcome = self.executor.resolve_remote_plan_review(detail) => outcome,
+                    outcome = self.executor.resolve_exit_plan_mode_via_overlay(detail) => outcome,
                     _ = async {
                         if let Some(tx) = &self.stream_event_tx { tx.closed().await } else { std::future::pending::<()>().await }
                     } => {
@@ -4340,16 +4480,22 @@ impl CliSseEdgeHost<'_> {
                         return Err(ApprovalWaitError::ObserverUnavailable);
                     },
                 } {
-                    Ok(true) => ApprovalDecision::Allow,
-                    Ok(false) => ApprovalDecision::Deny,
+                    Ok((approved, mode)) => CloudApproval {
+                        decision: if approved {
+                            ApprovalDecision::Allow
+                        } else {
+                            ApprovalDecision::Deny
+                        },
+                        effect: Some(CloudApprovalEffect::PlanReview { approved, mode }),
+                    },
                     Err(error) => {
                         astra_core::agent_warn!(
                             "permission",
                             "Could not open plan review for server-owned run: {error}"
                         );
-                        ApprovalDecision::Deny
+                        ApprovalDecision::Deny.into()
                     }
-                }.into(),
+                },
             );
         }
 
@@ -4479,7 +4625,7 @@ impl CliSseEdgeHost<'_> {
                 };
                 CloudApproval {
                     decision,
-                    memory: Some(CloudApprovalMemory {
+                    effect: Some(CloudApprovalEffect::Remember {
                         action,
                         args: approval_args,
                         match_target: response.match_target().cloned(),
@@ -4747,7 +4893,7 @@ impl SseStreamObserver for CliSseStreamHost<'_> {
         }
         self.observer.shared.has_permission_owner = self.edge.perm_manager.is_some();
         if let Some(control) = self.observer.on_accepted_sse_event(event).await? {
-            self.edge.apply_control(control);
+            self.edge.apply_control(control).await;
         }
         Ok(None)
     }
@@ -4772,8 +4918,8 @@ impl SseStreamObserver for CliSseStreamHost<'_> {
     fn on_session_id(&mut self, session_id: &str) -> Option<Self::Control> {
         self.observer
             .on_session_identity(session_id, self.edge.last_bound_run_id.as_deref());
-        if let Some(control) = self.observer.on_session_id(session_id) {
-            self.edge.apply_control(control);
+        if let Some(CliSseControl::Session(session_id)) = self.observer.on_session_id(session_id) {
+            self.edge.bind_session(&session_id);
         }
         None
     }
@@ -4849,6 +4995,14 @@ impl SseStreamObserver for CliSseObserver<'_> {
         &mut self,
         event: &Value,
     ) -> Result<Option<Self::Control>, String> {
+        self.shared.try_flush_superseded_approval_notice();
+        if event.get("type").and_then(Value::as_str) == Some("approval_resolved") {
+            return Ok(
+                serde_json::from_value::<CloudApprovalResolution>(event.clone())
+                    .ok()
+                    .map(CliSseControl::Approval),
+            );
+        }
         let mut control = None;
         if event.get("type").and_then(Value::as_str) == Some("run_model_outcome") {
             let run_id = event
@@ -5474,16 +5628,10 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
     fn prepare_stream(&mut self, accum: &ChatTurnSseAccum) {
         self.last_bound_run_id.clone_from(&accum.run_id);
     }
-    fn apply_control(&mut self, control: CliSseControl) {
+    async fn apply_control(&mut self, control: CliSseControl) {
         match control {
-            CliSseControl::Session(session_id) => {
-                if self.executor.active_session_id().as_deref() != Some(session_id.as_str()) {
-                    self.executor.set_active_session_id(session_id.clone());
-                }
-                if let Some(manager) = self.perm_manager.as_mut() {
-                    manager.set_active_session_id(&session_id);
-                }
-            }
+            CliSseControl::Session(session_id) => self.bind_session(&session_id),
+            CliSseControl::Approval(receipt) => self.reconcile_queued_approval(receipt).await,
             CliSseControl::Permission { run_id, selection } => {
                 self.executor
                     .apply_runtime_permission_sandbox(selection.mode);
@@ -5594,7 +5742,9 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
         // This eliminates the double-prompt issue where the same operation requires
         // both cloud approval and local approval.
         let read_only_execution = request.read_only_execution;
-        let cloud_approved = self.cloud_pre_approved.remove(request_id);
+        let cloud_approved = self
+            .cloud_pre_approved
+            .remove(&(request.run_id.clone(), request_id.to_owned()));
 
         let decision = if read_only_execution {
             match self.perm_manager.as_mut() {
@@ -6193,6 +6343,16 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                 reason: Some("approval requires run_id".to_string()),
             };
         };
+        if self
+            .queued_approvals
+            .contains_key(&(run_id.to_owned(), request_id.to_owned()))
+        {
+            return EdgeApprovalResult {
+                request_id: request_id.to_owned(),
+                decision: "queued".into(),
+                reason: None,
+            };
+        }
         if self.approval_was_superseded(run_id, request_id) {
             return EdgeApprovalResult {
                 request_id: request_id.to_owned(),
@@ -6237,15 +6397,10 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                 Some("Approval unavailable: stream observer closed".to_string()),
             ),
         };
-        let CloudApproval { decision, memory } = approval;
-        let allowed = matches!(
-            &decision,
-            astra_thin_client::ApprovalDecision::Allow
-                | astra_thin_client::ApprovalDecision::AllowSession
-        );
+        let allowed = approval.decision != astra_thin_client::ApprovalDecision::Deny;
         let body = astra_thin_client::ApprovalRespondRequest {
             request_id: request_id.to_string(),
-            decision,
+            decision: approval.decision.clone(),
             reason: observer_reason.clone(),
             session_id: session_id.to_string(),
             run_id: run_id.to_string(),
@@ -6255,28 +6410,33 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
         let post_result = self.post_approval_with_auth_retry(&body).await;
         let acknowledged_allow = durable_allow_was_acknowledged(&post_result);
         if allowed && acknowledged_allow {
-            // Only an acknowledged durable approval can bypass the local
-            // permission check for a coalesced tool_request. A retry that
-            // learns the first allow was already recorded is that acknowledgement.
-            self.cloud_pre_approved.insert(request_id.to_string());
-            if post_result.is_ok()
-                && let Some(memory) = memory
-                && let Some(manager) = self.perm_manager.as_mut()
-            {
-                apply_approval_memory_action(
-                    manager,
-                    memory.action,
-                    tool,
-                    &memory.args,
-                    memory.match_target.as_ref(),
-                    self.shared.stream_event_tx.as_ref(),
+            // A previously recorded allow can cover this invocation only.
+            self.cloud_pre_approved
+                .insert((run_id.to_owned(), request_id.to_owned()));
+        }
+        match &post_result {
+            Ok(ApprovalAcknowledgement::Final) => {
+                self.apply_confirmed_approval(session_id, tool, approval.effect)
+                    .await;
+            }
+            Ok(ApprovalAcknowledgement::Queued) => {
+                self.queued_approvals.insert(
+                    (run_id.to_owned(), request_id.to_owned()),
+                    QueuedCloudApproval {
+                        session_id: session_id.to_owned(),
+                        tool: tool.to_owned(),
+                        approval,
+                    },
                 );
             }
+            Err(_) => {}
         }
         EdgeApprovalResult {
             request_id: request_id.to_string(),
             decision: if allowed && acknowledged_allow {
                 "allow"
+            } else if matches!(post_result, Ok(ApprovalAcknowledgement::Queued)) {
+                "queued"
             } else {
                 "deny"
             }
@@ -7273,6 +7433,7 @@ pub(crate) struct TurnResult {
     /// queue without waiting. The outer turn owner may reconcile it after the
     /// stream host has returned; it is never silently discarded here.
     pub(crate) pending_reliable_stream_event: Option<chat_stream::StreamEvent>,
+    pub(crate) pending_superseded_approval_notice: Option<chat_stream::StreamEvent>,
     /// Complete canonical Explain Analyze facts retained outside the lossy
     /// observer lane. The outer turn owner reconciles this before settlement.
     pub(crate) pending_explain_analyze_snapshot: Option<chat_stream::StreamEvent>,
@@ -7305,6 +7466,7 @@ impl TurnResult {
             callback_failure_run_id: None,
             output_transport_failure: None,
             pending_reliable_stream_event: None,
+            pending_superseded_approval_notice: None,
             pending_explain_analyze_snapshot: None,
         }
     }
@@ -8979,6 +9141,7 @@ pub(crate) async fn consume_turn_sse(
         refreshed_token,
         output_transport_failure,
         pending_reliable_stream_event,
+        pending_superseded_approval_notice,
         pending_explain_analyze_snapshot,
         observer_failure,
     ) = if let Some(mut ctx) = edge {
@@ -9060,6 +9223,12 @@ pub(crate) async fn consume_turn_sse(
         let refreshed_token = (host.token != original_token).then(|| host.token.clone());
         let output_transport_failure = host.observer.output_transport_failure;
         let pending_reliable_stream_event = host.observer.pending_reliable_stream_event.take();
+        host.shared.try_flush_superseded_approval_notice();
+        let pending_superseded_approval_notice = (*astra_core::sync_poison::recover_mutex_lock(
+            &host.shared.pending_superseded_approval_notice,
+        ))
+        .then(|| chat_stream::StreamEvent::SystemInfo(SUPERSEDED_APPROVAL_NOTICE.into()));
+
         let pending_explain_analyze_snapshot =
             host.observer.pending_explain_analyze_snapshot.take();
         let observer_failure = StreamObserverFailure::from_raw(
@@ -9078,6 +9247,7 @@ pub(crate) async fn consume_turn_sse(
             refreshed_token,
             output_transport_failure,
             pending_reliable_stream_event,
+            pending_superseded_approval_notice,
             pending_explain_analyze_snapshot,
             observer_failure,
         )
@@ -9107,6 +9277,7 @@ pub(crate) async fn consume_turn_sse(
             md,
             lw,
             false,
+            None,
             None,
             None,
             None,
@@ -9185,6 +9356,7 @@ pub(crate) async fn consume_turn_sse(
         callback_failure_run_id,
         output_transport_failure,
         pending_reliable_stream_event,
+        pending_superseded_approval_notice,
         pending_explain_analyze_snapshot,
     };
     sanitize_final_stream_text(&mut result);
@@ -12484,16 +12656,22 @@ mod tests {
         use wiremock::matchers::body_partial_json;
 
         let (_sessions, _guard) = crate::tests::isolated_sessions_dir();
-        for batch in [false, true] {
+        for (batch, queued) in [(false, false), (true, false), (true, true)] {
             let server = MockServer::start().await;
+            let approval_response = if queued {
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"queued":true}))
+            } else {
+                ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                    "error_code":astra_thin_client::RUN_INTERACTION_SUPERSEDED_CODE
+                }))
+            };
             Mock::given(method("POST"))
                 .and(path("/approval/respond"))
                 .and(body_partial_json(serde_json::json!({
                     "request_id":"obsolete","decision":"allow_session"
                 })))
-                .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
-                    "error_code":astra_thin_client::RUN_INTERACTION_SUPERSEDED_CODE
-                })))
+                .respond_with(approval_response)
                 .expect(1)
                 .mount(&server)
                 .await;
@@ -12516,6 +12694,7 @@ mod tests {
             manager.set_mode(crate::cli::permission_manager::PermissionMode::Prompt);
             let (approval_tx, mut approval_rx) = tokio::sync::mpsc::channel(4);
             let (event_tx, mut events) = tokio::sync::mpsc::channel(32);
+            let backlog_tx = event_tx.clone();
             let mut host = CliSseStreamHost::from_edge_ctx(
                 EdgeSseContext {
                     api: &api,
@@ -12558,19 +12737,22 @@ mod tests {
                 "execution_timeout_ms":30000,"execution_deadline_unix_ms":4102444800000u64,
                 "tool":"write_file","args":{"path":path,"content":"must never run"}
             });
+            let receipt = if queued {
+                "data: {\"type\":\"approval_resolved\",\"run_id\":\"run\",\"request_id\":\"obsolete\",\"decision\":\"allow_session\",\"disposition\":\"superseded\"}\n\n"
+            } else {
+                ""
+            };
             let wire = format!(
-                "data: {{\"type\":\"session_info\",\"session_id\":\"session\",\"run_id\":\"run\"}}\n\ndata: {approval}\n\ndata: {obsolete_tool}\n\n"
+                "data: {{\"type\":\"session_info\",\"session_id\":\"session\",\"run_id\":\"run\"}}\n\ndata: {approval}\n\n{receipt}data: {obsolete_tool}\n\n"
             );
+            let notice_pending = host.shared.pending_superseded_approval_notice.clone();
             let mut chunks = Box::pin(
                 futures_util::stream::iter([Ok::<_, String>(wire.into_bytes())]).chain(
                     futures_util::stream::once(async {
-                        loop {
-                            let event = events.recv().await.expect("approval status event");
-                            if let chat_stream::StreamEvent::SystemInfo(notice) = event {
-                                assert_eq!(notice, super::SUPERSEDED_APPROVAL_NOTICE);
-                                break;
-                            }
+                        while !*astra_core::sync_poison::recover_mutex_lock(&notice_pending) {
+                            tokio::task::yield_now().await;
                         }
+                        while events.try_recv().is_ok() {}
                         Ok(b"data: {\"type\":\"text_delta\",\"content\":\"continued under newer guidance\"}\n\ndata: [DONE]\n\n".to_vec())
                     }),
                 ),
@@ -12585,10 +12767,14 @@ mod tests {
                         None,
                     ),
                     async {
-                        approval_rx
-                            .recv()
-                            .await
-                            .unwrap()
+                        let obsolete = approval_rx.recv().await.unwrap();
+                        // Fill the observer queue after the run binding and
+                        // before the HTTP callback can emit its notice.
+                        while backlog_tx
+                            .try_send(chat_stream::StreamEvent::StatusLine("backlog".into()))
+                            .is_ok()
+                        {}
+                        obsolete
                             .response_tx
                             .send(chat_stream::ApprovalResponse::AlwaysAllow)
                             .unwrap();
@@ -12606,10 +12792,17 @@ mod tests {
             })
             .await
             .unwrap();
+            drop(chunks);
             let (outcome, abort) = stream;
             assert_eq!(abort, None);
             assert_eq!(outcome.accum.full_text, "continued under newer guidance");
-            assert_eq!(outcome.approval_results[0].decision, "deny");
+            assert_eq!(
+                outcome.approval_results[0].decision,
+                if queued { "queued" } else { "deny" }
+            );
+            assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+                event, chat_stream::StreamEvent::SystemInfo(note) if note == super::SUPERSEDED_APPROVAL_NOTICE
+            )));
             if batch {
                 assert_eq!(outcome.approval_results[1].decision, "allow");
             }
@@ -12617,7 +12810,11 @@ mod tests {
             assert!(!path.exists());
             assert!(!cancel.is_cancelled());
             assert!(host.callback_failure.is_none());
-            assert!(!host.cloud_pre_approved.contains("obsolete"));
+            assert!(
+                !host
+                    .cloud_pre_approved
+                    .contains(&("run".into(), "obsolete".into()))
+            );
             assert!(!workspace.path().join(".astra/permissions.json").exists());
             assert_eq!(
                 host.perm_manager
@@ -12687,7 +12884,7 @@ mod tests {
 
         assert_eq!(
             recorded_approval_decision(&error),
-            Some(RecordedApprovalDecision::Timeout)
+            Some((RecordedApprovalDecision::Timeout, false))
         );
         assert_eq!(
             recorded_approval_decision(&astra_thin_client::ThinClientError::Api {
@@ -12698,13 +12895,16 @@ mod tests {
             "a 409 without the recorded-decision code is not an acknowledgement"
         );
         assert!(durable_allow_was_acknowledged(&Err(
-            PostApprovalError::AlreadyRecorded(RecordedApprovalDecision::Allow)
+            PostApprovalError::AlreadyRecorded(RecordedApprovalDecision::Allow, true)
         )));
         assert!(durable_allow_was_acknowledged(&Err(
-            PostApprovalError::AlreadyRecorded(RecordedApprovalDecision::AllowSession)
+            PostApprovalError::AlreadyRecorded(RecordedApprovalDecision::AllowSession, true)
         )));
         assert!(!durable_allow_was_acknowledged(&Err(
-            PostApprovalError::AlreadyRecorded(RecordedApprovalDecision::Timeout)
+            PostApprovalError::AlreadyRecorded(RecordedApprovalDecision::Allow, false)
+        ))); // A conflicting queued receipt has no resume authority.
+        assert!(!durable_allow_was_acknowledged(&Err(
+            PostApprovalError::AlreadyRecorded(RecordedApprovalDecision::Timeout, false)
         )));
     }
 
@@ -13384,66 +13584,118 @@ mod tests {
 
     #[serial_test::serial]
     #[tokio::test]
-    async fn server_exit_plan_approval_uses_plan_review_and_stages_selected_mode() {
-        let server = MockServer::start().await;
-        let api = astra_thin_client::ThinClient::new(&server.uri(), None).expect("thin client");
-        let temp = tempdir().expect("tempdir");
-        let executor = std::sync::Arc::new(crate::edge_tools::ToolExecutor::new(temp.path()));
-        let (plan_tx, mut plan_rx) = tokio::sync::mpsc::channel::<
-            crate::cli::chat_stream::PlanReviewRequest,
-        >(chat_stream::INTERACTIVE_REQUEST_CHANNEL_CAPACITY);
-        executor.set_plan_review_request_tx(Some(plan_tx));
-        let mut pm =
-            crate::cli::permission_manager::PermissionManager::with_project(false, temp.path());
-        let mut host = CliSseStreamHost::from_edge_ctx(
-            EdgeSseContext {
-                api: &api,
-                token: "tok",
-                executor_id: "edge-test",
-                executor: executor.clone(),
-                render_policy: RenderPolicy::Stream,
-                perm_manager: Some(&mut pm),
-                cancel_token: None,
-                stream_event_tx: None,
-                stream_event_sink: None,
-                approval_request_tx: None,
-                ask_user_request_tx: None,
-                skill_resolver: None,
-                compensate_non_file_on_failure: false,
+    async fn server_exit_plan_approval_updates_local_state_only_after_confirmation() {
+        for (response, queued_outcome, applies) in [
+            (
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true})),
+                None,
+                true,
+            ),
+            (
+                ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                    "error_code": astra_thin_client::RUN_INTERACTION_SUPERSEDED_CODE
+                })),
+                None,
+                false,
+            ),
+            (
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"queued":true})),
+                Some("resumed"),
+                true,
+            ),
+            (
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"queued":true})),
+                Some("superseded"),
+                false,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/approval/respond"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let api = astra_thin_client::ThinClient::new(&server.uri(), None).expect("thin client");
+            let temp = tempdir().expect("tempdir");
+            let executor = std::sync::Arc::new(crate::edge_tools::ToolExecutor::new(temp.path()));
+            executor.set_active_session_id("session");
+            let (plan_tx, mut plan_rx) =
+                tokio::sync::mpsc::channel::<crate::cli::chat_stream::PlanReviewRequest>(
+                    chat_stream::INTERACTIVE_REQUEST_CHANNEL_CAPACITY,
+                );
+            executor.set_plan_review_request_tx(Some(plan_tx));
+            let mut pm =
+                crate::cli::permission_manager::PermissionManager::with_project(false, temp.path());
+            let mut host = CliSseStreamHost::from_edge_ctx(
+                EdgeSseContext {
+                    api: &api,
+                    token: "tok",
+                    executor_id: "edge-test",
+                    executor: executor.clone(),
+                    render_policy: RenderPolicy::Stream,
+                    perm_manager: Some(&mut pm),
+                    cancel_token: None,
+                    stream_event_tx: None,
+                    stream_event_sink: None,
+                    approval_request_tx: None,
+                    ask_user_request_tx: None,
+                    skill_resolver: None,
+                    compensate_non_file_on_failure: false,
 
-                incremental_state: None,
-                request_session_execution_lease: None,
-            },
-            80,
-            false,
-        );
+                    incremental_state: None,
+                    request_session_execution_lease: None,
+                },
+                80,
+                false,
+            );
 
-        let decision_fut = host.resolve_cloud_approval_via_tui(
-            "exit_plan_mode",
-            Some("1. Verify the journey\n2. Ship"),
-            Some("Review plan"),
-            astra_thin_client::ApprovalKind::Standard,
-        );
-        let responder = async {
-            let request = plan_rx.recv().await.expect("plan review request");
-            assert_eq!(request.plan_markdown, "1. Verify the journey\n2. Ship");
-            request
-                .response_tx
-                .send(crate::cli::chat_stream::PlanReviewDecision::Approve {
-                    mode: Some(crate::cli::permission_manager::PermissionMode::AcceptEdits),
-                })
-                .expect("send plan decision");
-        };
-        let (decision, ()) = tokio::join!(decision_fut, responder);
+            let decision_fut = host.resolve_approval(
+                "plan-1",
+                "exit_plan_mode",
+                astra_thin_client::ApprovalKind::Standard,
+                Some("session"),
+                Some("run"),
+                Some("1. Verify the journey\n2. Ship"),
+                Some("Review plan"),
+            );
+            let responder = async {
+                let request = plan_rx.recv().await.expect("plan review request");
+                assert_eq!(request.plan_markdown, "1. Verify the journey\n2. Ship");
+                request
+                    .response_tx
+                    .send(crate::cli::chat_stream::PlanReviewDecision::Approve {
+                        mode: Some(crate::cli::permission_manager::PermissionMode::AcceptEdits),
+                    })
+                    .expect("send plan decision");
+            };
+            let (decision, ()) = tokio::join!(decision_fut, responder);
 
-        assert_eq!(
-            decision.map(|approval| approval.decision),
-            Ok(astra_thin_client::ApprovalDecision::Allow)
-        );
-        assert_eq!(
-            executor.take_pending_permission_mode_change(),
-            Some(crate::cli::permission_manager::PermissionMode::AcceptEdits)
-        );
+            if let Some(disposition) = queued_outcome {
+                assert_eq!(decision.decision, "queued");
+                assert!(executor.take_pending_permission_mode_change().is_none());
+                host.on_accepted_sse_event(&serde_json::json!({
+                    "type":"approval_resolved", "run_id":"different-run", "request_id":"plan-1",
+                    "disposition":"resumed","decision":"allow"
+                }))
+                .await
+                .unwrap();
+                assert!(executor.take_pending_permission_mode_change().is_none());
+                host.on_accepted_sse_event(&serde_json::json!({
+                    "type":"approval_resolved", "run_id":"run", "request_id":"plan-1",
+                    "disposition":disposition, "decision":"allow"
+                }))
+                .await
+                .unwrap();
+            }
+            assert_eq!(
+                executor.take_pending_permission_mode_change(),
+                applies.then_some(crate::cli::permission_manager::PermissionMode::AcceptEdits)
+            );
+            assert_eq!(executor.take_pending_round_tool_boost().is_some(), applies);
+        }
     }
 
     #[serial_test::serial]
@@ -18737,16 +18989,18 @@ mod tests {
     #[serial_test::serial]
     #[tokio::test]
     async fn cloud_approval_always_persists_benign_project_scope() {
-        for (tool, detail, kind) in [
+        for (tool, detail, kind, queued) in [
             (
                 "write_file",
                 "src/main.rs",
                 astra_thin_client::ApprovalKind::Standard,
+                false,
             ),
             (
                 "bash",
                 "cargo test --lib",
                 astra_thin_client::ApprovalKind::Explicit,
+                true,
             ),
         ] {
             let server = MockServer::start().await;
@@ -18755,7 +19009,9 @@ mod tests {
                 .and(wiremock::matchers::body_partial_json(
                     serde_json::json!({"decision":"allow_session"}),
                 ))
-                .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"queued":queued})),
+                )
                 .expect(1)
                 .mount(&server)
                 .await;
@@ -18827,6 +19083,16 @@ mod tests {
                         .expect("send response");
                 };
                 let (decision, ()) = tokio::join!(decision_fut, responder);
+                if queued {
+                    assert!(host.cloud_pre_approved.is_empty());
+                    assert!(!temp.path().join(".astra/permissions.json").exists());
+                    host.on_accepted_sse_event(&serde_json::json!({
+                        "type":"approval_resolved", "run_id":"run", "request_id":"approval",
+                        "decision":"allow_session", "disposition":"resumed"
+                    }))
+                    .await
+                    .unwrap();
+                }
                 let second = tokio::time::timeout(
                     std::time::Duration::from_secs(1),
                     host.resolve_cloud_approval_via_tui(tool, Some(&later_detail), None, kind),
@@ -18844,7 +19110,7 @@ mod tests {
                 decision
             };
 
-            assert_eq!(decision.decision, "allow");
+            assert_eq!(decision.decision, if queued { "queued" } else { "allow" });
 
             let saved: crate::cli::permission_manager::PermissionSettings = serde_json::from_slice(
                 &std::fs::read(temp.path().join(".astra/permissions.json"))

@@ -397,6 +397,26 @@ impl ThinClient {
         Ok(serde_json::from_str(&text)?)
     }
 
+    async fn bounded_response_body(
+        resp: &mut Response,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ThinClientError> {
+        if resp
+            .content_length()
+            .is_some_and(|length| length > max_bytes as u64)
+        {
+            return Err(ThinClientError::ResponseTooLarge { limit: max_bytes });
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+                return Err(ThinClientError::ResponseTooLarge { limit: max_bytes });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
     /// Callback handlers commit the decision before replying and callers do
     /// not consume a response payload. A successful status is therefore the
     /// acknowledgement boundary; waiting for an optional JSON body can turn
@@ -1570,20 +1590,8 @@ impl ThinClient {
             .timeout(authed_text_request_timeout())
             .send()
             .await?;
-        if resp
-            .content_length()
-            .is_some_and(|length| length > max_bytes as u64)
-        {
-            return Err(ThinClientError::ResponseTooLarge { limit: max_bytes });
-        }
         let status = resp.status();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
-            if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
-                return Err(ThinClientError::ResponseTooLarge { limit: max_bytes });
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = Self::bounded_response_body(&mut resp, max_bytes).await?;
         if !status.is_success() {
             return Err(ThinClientError::Api {
                 status,
@@ -2756,6 +2764,17 @@ impl ThinClient {
                 .send()
                 .await
             {
+                Ok(mut resp) if resp.status().is_success() => {
+                    // Approval success can carry a queued receipt. An empty
+                    // acknowledgement remains valid for older servers.
+                    let body =
+                        Self::bounded_response_body(&mut resp, CALLBACK_ERROR_BODY_LIMIT).await?;
+                    return if body.is_empty() {
+                        Ok(Value::Null)
+                    } else {
+                        serde_json::from_slice(&body).map_err(Into::into)
+                    };
+                }
                 Ok(resp) => return Self::callback_ack_or_error(resp, false).await,
                 Err(error)
                     if attempt + 1 < attempts
@@ -5656,7 +5675,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approval_callback_success_does_not_wait_for_optional_response_body() {
+    async fn approval_callback_does_not_confirm_a_stalled_receipt() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5705,14 +5724,14 @@ mod tests {
         };
 
         let result = tokio::time::timeout(
-            Duration::from_millis(500),
-            client.post_approval_with_policy(Some("tok"), &body, Duration::from_secs(2), 2),
+            Duration::from_secs(1),
+            client.post_approval_with_policy(Some("tok"), &body, Duration::from_millis(150), 2),
         )
         .await
-        .expect("successful callback status must not wait for a response body")
-        .unwrap();
+        .expect("approval receipt read must observe the HTTP deadline")
+        .expect_err("status alone cannot confirm an incomplete receipt");
 
-        assert!(result.is_null());
+        assert!(result.is_transport());
         server.abort();
     }
 

@@ -39976,6 +39976,89 @@ fn edge_tool_request_has_a_replayable_canonical_fact() {
 }
 
 #[tokio::test]
+async fn queued_edge_approval_projects_only_its_final_disposition() {
+    use astra_services::runs::{DurableRunInteractionKind, DurableRunInteractionResolveOutcome};
+    use server_loop_host::HostInteractionSink;
+
+    for superseded in [false, true] {
+        let engine = RunEngine::new(Arc::new(InMemoryRunStateStore::new()));
+        engine.start_run("run", "user", "session").await.unwrap();
+        let (event_tx, mut events) = mpsc::channel(4);
+        let sink = DurableHostInteractionSink {
+            run_engine: engine.clone(),
+            user_id: "user".into(),
+            run_id: "run".into(),
+            session_id: "session".into(),
+            agent_id: None,
+            event_tx: Some(event_tx),
+        };
+        sink.commit_approval_batch_and_deliver(
+            json!({
+                "type": "approval_required",
+                "request_id": "req",
+                "tool": "write_file",
+                "approval_kind": "standard",
+            }),
+            -1,
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(events.try_recv().unwrap()["type"], "approval_required");
+
+        let received = engine
+            .resolve_run_interaction(
+                "user",
+                "session",
+                "run",
+                "req",
+                DurableRunInteractionKind::Approval,
+                json!({
+                    "request_id": "req",
+                    "decision": "allow_session",
+                    "outcome": "approved",
+                    "tool": "write_file",
+                    "approval_kind": "standard",
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            received,
+            DurableRunInteractionResolveOutcome::Queued(_)
+        ));
+        assert!(events.try_recv().is_err());
+
+        if superseded {
+            engine
+                .append_event(
+                    "user",
+                    "session",
+                    "run",
+                    json!({
+                        "event_type": "user_intent",
+                        "idempotency_key": "intent:new",
+                        "data": {"intent_id": "new", "delivery": "guide_current_run"},
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+        let frontier = sink.begin_edge_approval_wait("req", -1, 0).await;
+        assert_eq!(frontier.is_err(), superseded);
+        let receipt = events.try_recv().unwrap();
+        assert_eq!(receipt["type"], "approval_resolved");
+        assert_eq!(receipt["run_id"], "run");
+        assert_eq!(receipt["request_id"], "req");
+        assert_eq!(receipt["decision"], "allow_session");
+        assert_eq!(
+            receipt["disposition"],
+            if superseded { "superseded" } else { "resumed" }
+        );
+    }
+}
+
+#[tokio::test]
 async fn full_live_queue_cannot_hide_or_precede_durable_approval_truth() {
     let engine = RunEngine::new(Arc::new(InMemoryRunStateStore::new()));
     let authority = engine

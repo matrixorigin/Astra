@@ -678,6 +678,7 @@ fn attached_stream_event_requires_reliable_delivery(event: &Value) -> bool {
         Some(
             "approval_required"
                 | "approval_batch_required"
+                | "approval_resolved"
                 | "tool_request"
                 | "tool_call_end"
                 | "ask_user_prompted"
@@ -1327,7 +1328,7 @@ fn incrementally_persisted_edge_interaction_event(event: &Value) -> bool {
     // append that projection as a second durable receipt at settlement.
     matches!(
         event.get("type").and_then(Value::as_str),
-        Some("permission_mode_applied" | "run_model_outcome")
+        Some("permission_mode_applied" | "run_model_outcome" | "approval_resolved")
     ) || !canonical_edge_interaction_events(event).is_empty()
 }
 
@@ -1352,6 +1353,20 @@ struct DurableHostInteractionSink {
 }
 
 impl DurableHostInteractionSink {
+    async fn project_edge_approval_resolution(&self, event: Value) {
+        if let Some(event_tx) = &self.event_tx {
+            for projection in
+                run_handlers::transform_stream_run_events_for_client(&self.run_id, vec![event])
+            {
+                // This fact is only local to the observed exchange, but it must
+                // reach the client before any tool admitted by this receipt.
+                if event_tx.send(projection).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
     async fn resolve_edge_approval_durably(
         &self,
         request_id: &str,
@@ -1380,6 +1395,7 @@ impl DurableHostInteractionSink {
                 if interaction_is_superseded(data) {
                     // Supersession is a durable rejection, never authority for
                     // the originally allowed action, even on callback replay.
+                    self.project_edge_approval_resolution(existing).await;
                     return Ok(server_loop_host::EdgeApprovalSettlement::Deny);
                 }
                 if data
@@ -1472,7 +1488,10 @@ impl DurableHostInteractionSink {
                     self.run_id
                 ));
             }
-            astra_services::runs::DurableRunInteractionResolveOutcome::Superseded { .. } => {
+            astra_services::runs::DurableRunInteractionResolveOutcome::Superseded {
+                event, ..
+            } => {
+                self.project_edge_approval_resolution(event).await;
                 return Ok(server_loop_host::EdgeApprovalSettlement::Deny);
             }
         }
@@ -1626,6 +1645,7 @@ impl server_loop_host::HostInteractionSink for DurableHostInteractionSink {
             astra_services::runs::DurableRunInteractionWaitOutcome::Waiting => Ok(()),
             astra_services::runs::DurableRunInteractionWaitOutcome::AlreadyResolved(event) => {
                 let data = event.get("data").unwrap_or(&event);
+                self.project_edge_approval_resolution(event.clone()).await;
                 match (
                     data.get("decision").and_then(Value::as_str),
                     data.pointer("/_durable_resolution/disposition")
@@ -2025,7 +2045,9 @@ async fn project_shared_run_interaction_resolution(
                 object.remove("index");
                 object.insert(CHILD_INTERACTION_LIVE_FIELD.into(), Value::Bool(true));
             }
-            let sent = if stream.child {
+            let sent = if stream.child
+                || event.get("type").and_then(Value::as_str) == Some("approval_resolved")
+            {
                 stream.sender.send(event).await.is_ok()
             } else {
                 stream.sender.try_send(event).is_ok()

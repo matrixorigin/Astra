@@ -219,8 +219,13 @@ A typed `run_interaction_superseded` conflict from the approval callback means
 the Server settled the old approval after accepting newer guidance. The CLI
 keeps observing the same run, reports the obsolete approval as status, and
 discards any queued tool request for that approval. It cannot turn the obsolete
-decision into a local grant. The CLI saves a new remembered permission only
-after the Server acknowledges the selected decision.
+decision into a local grant. An HTTP acknowledgement with `queued: true`
+records receipt of the response while the execution frontier is still closed.
+The CLI waits for the matching `approval_resolved` fact before applying
+remembered permissions or a plan-review selection. The Server projects only
+the run and request identity, decision, and durable disposition. A superseded
+resolution drops the pending local choice and retains its notice when the TUI
+queue is full.
 
 During inference, committed guidance wakes a cancellation token scoped to that
 provider request. The loop awaits its existing usage and partial-output settlement,
