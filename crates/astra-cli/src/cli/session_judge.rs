@@ -91,14 +91,11 @@ fn requires_client_session_ref(error: &ThinClientError) -> bool {
             == Some("client_session_ref_invalid")
 }
 
-/// Persisted Session IDs are UUIDs for ordinary creation and the lowercase
-/// 64-character SHA-256 hex identity for provider creation.
+/// The returned Session ID is opaque to the CLI. The Server's persisted-ID
+/// contract (`validate_persisted_session_id`) owns its grammar and storage
+/// limit; the thin client encodes it as one URL segment for cleanup.
 fn is_persisted_session_id(id: &str) -> bool {
-    uuid::Uuid::parse_str(id).is_ok()
-        || (id.len() == 64
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    astra_services::validate_persisted_session_id(id).is_ok()
 }
 
 /// The command's model selector uses the same catalog resolver as chat, with
@@ -538,15 +535,57 @@ mod tests {
         assert_eq!(result["stage"], "create_session");
     }
 
+    /// A persisted ID outside both creation generators' formats, as written by
+    /// the production completion fixture (`jev-ledger-<uuid simple>`).
+    const LEDGER_SESSION: &str = "jev-ledger-0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
     #[test]
-    fn persisted_session_id_contract_accepts_uuid_and_provider_hash_only() {
+    fn persisted_session_id_uses_the_server_persisted_contract() {
         assert!(is_persisted_session_id(SESSION));
         assert!(is_persisted_session_id(PROVIDER_SESSION));
-        assert!(!is_persisted_session_id(&PROVIDER_SESSION.to_uppercase()));
-        assert!(!is_persisted_session_id(&PROVIDER_SESSION[..63]));
-        assert!(!is_persisted_session_id(&format!("{PROVIDER_SESSION}0")));
+        assert!(is_persisted_session_id(LEDGER_SESSION));
+        assert!(is_persisted_session_id(
+            &"a".repeat(astra_services::MAX_PERSISTED_SESSION_ID_BYTES)
+        ));
+        assert!(!is_persisted_session_id(
+            &"a".repeat(astra_services::MAX_PERSISTED_SESSION_ID_BYTES + 1)
+        ));
         assert!(!is_persisted_session_id("../sessions"));
+        assert!(!is_persisted_session_id("unsafe/session"));
         assert!(!is_persisted_session_id(""));
+    }
+
+    #[tokio::test]
+    async fn canonical_persisted_session_id_reaches_completion_and_cleanup() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sessions"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({"session_id": LEDGER_SESSION})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({"session_id": LEDGER_SESSION}),
+            ))
+            .respond_with(completion())
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/sessions/{LEDGER_SESSION}/close")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = ThinClient::new(&server.uri(), None).unwrap();
+        let result = execute(&api, "test-token", "offering-1", &judgment_input(), 37).await;
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["session_id"], LEDGER_SESSION);
+        assert!(result.get("cleanup_warning").is_none(), "{result}");
     }
 
     #[tokio::test]

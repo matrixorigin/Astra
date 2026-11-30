@@ -98,18 +98,8 @@ impl ChatStreamRequest {
     }
 }
 
-/// `POST /sessions` (matches `SessionCreateRequest` on server).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-pub struct SessionCreateRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_session_ref: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<serde_json::Map<String, Value>>,
-}
+/// `POST /sessions` body, owned by the Server type crate.
+pub use astra_server_types::SessionCreateRequest;
 
 /// `PUT /sessions/{id}` body subset.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -1140,6 +1130,30 @@ pub use astra_turn_types::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_create_request_is_the_server_wire_type() {
+        let request = SessionCreateRequest {
+            client_session_ref: Some("session-judge-1".into()),
+            title: Some("Evidence judgment".into()),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"client_session_ref": "session-judge-1", "title": "Evidence judgment"}),
+            "absent fields stay omitted on the wire"
+        );
+        let decoded: astra_server_types::SessionCreateRequest =
+            serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded, request);
+        assert!(
+            serde_json::from_value::<SessionCreateRequest>(serde_json::json!({"extra": 1}))
+                .is_err(),
+            "the Server's strict decoding is preserved"
+        );
+    }
+
     use serde_json::json;
 
     #[test]

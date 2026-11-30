@@ -180,7 +180,7 @@ pub fn session_run_activity(session_id: &str, run_id: &str) -> String {
 }
 
 pub fn session_close(id: &str) -> String {
-    format!("/sessions/{id}/close")
+    format!("/sessions/{}/close", model_segment(id))
 }
 
 #[inline]
@@ -532,6 +532,15 @@ mod tests {
     #[test]
     fn session_close_path() {
         assert_eq!(session_close("s1"), "/sessions/s1/close");
+    }
+
+    #[test]
+    fn session_close_path_encodes_opaque_id_as_one_segment() {
+        assert_eq!(
+            session_close("jev-ledger-0f1e2d3c"),
+            "/sessions/jev-ledger-0f1e2d3c/close"
+        );
+        assert_eq!(session_close("a b?c#d"), "/sessions/a%20b%3Fc%23d/close");
     }
 
     #[test]
