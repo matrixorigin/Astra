@@ -16,7 +16,7 @@ import { getStore, getChat, claimChatStreamProjection, withChatStreamProjection,
   releaseChatStreamProjection, beginStreamingMessage, createChatWithMessage, queueDeferredRunInput, resumeActiveRun, stopActiveRun, updateStreamingAssistantMessage, setChatActiveRun, getChatHydrated } from "@/lib/api/web-store";
 import { WebRuntimeClient, getRuntimeClient as getStoreRuntimeClient, requireRuntimeClient as requireStoreRuntimeClient } from "@/lib/runtime-client/server";
 import { streamExistingChatRun, streamChatMessage } from "@/lib/api/chats";
-import { isNotFoundError } from "@/lib/api/errors";
+import { isNotFoundError, isWebChatNotFoundError } from "@/lib/api/errors";
 import { RuntimeClientError } from "@/lib/runtime-client/errors";
 
 function chat(owner = "owner", id = "chat") {
@@ -1174,4 +1174,132 @@ it("the browser closes an open body at DONE and ignores following frames", async
   expect(read).toHaveBeenCalledTimes(1);
   expect(cancel).toHaveBeenCalledTimes(1);
   expect(releaseLock).toHaveBeenCalledTimes(1);
+});
+
+it("recovers an admitted Run after its response is lost before headers", async () => {
+  const { createServer } = await import("node:http");
+  const admitted: Array<{ session_id: string; message: string }> = [];
+  const server = createServer(async (request, response) => {
+    if (request.method === "GET" && request.url?.startsWith("/sessions/session/transcript?")) {
+      const created_at = "2026-10-21T00:00:00Z";
+      response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+        kind: "conversation", history_loaded: true, items: [],
+        session: { session_id: "session", status: "active", metadata: { source: "web_v1" }, created_at },
+        selected_root: { run_id: "admitted-root", status: "running", waiting_for: null, created_at },
+      }));
+      return;
+    }
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    if (request.method !== "POST" || request.url !== "/chat/stream") {
+      response.writeHead(404).end();
+      return;
+    }
+    const { session_id, message } = JSON.parse(Buffer.concat(chunks).toString());
+    admitted.push({ session_id, message });
+    request.socket.destroy();
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address() as { port: number };
+    const client = new WebRuntimeClient({ mode: "live", apiUrl: `http://127.0.0.1:${port}`, accessToken: "test-token",
+      source: "none", demoMode: false, hasAccessToken: true, hasRefreshToken: false, message: "Test runtime" });
+    vi.spyOn(client.sdk, "listSessionArtifacts").mockResolvedValue({ artifacts: [] } as never);
+    vi.mocked(requireRuntimeUser).mockResolvedValue({ user: { user_id: "owner" }, response: null, client } as never);
+    const response = await startPost();
+    await response.clone().text();
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(response);
+    await expect(streamChatMessage("chat", payload, {})).rejects.toMatchObject({
+      code: "stream_observation_interrupted",
+    });
+    fetch.mockRestore();
+    expect(selectedMessage().status).toBe("streaming");
+    await expect(getChatHydrated("owner", "chat", client)).resolves.toMatchObject({
+      activeRun: { runId: "admitted-root", status: "running", nextEventIndex: 0 },
+    });
+    expect(admitted).toEqual([{ session_id: "session", message: payload.content }]);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it("distinguishes an upstream routing 404 from the Web route's missing Chat", async () => {
+  const client = runtime(backend([]));
+  vi.mocked(client.fetchResponse).mockResolvedValue(new Response("Upstream route temporarily unavailable", { status: 404 }));
+  const response = await startPost();
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(response);
+  const error = await streamChatMessage("chat", payload, {}).catch(failure => failure);
+  expect({ chatExists: !!getChat("owner", "chat"), upstreamStatus: error?.status, meansDeleteChat: isWebChatNotFoundError(error) })
+    .toEqual({ chatExists: true, upstreamStatus: 404, meansDeleteChat: false });
+  const missing = await POST(new Request("http://web.test/api/chats/missing/stream", { method: "POST" }) as never,
+    { params: Promise.resolve({ chatId: "missing" }) });
+  fetch.mockResolvedValue(missing);
+  expect(isWebChatNotFoundError(await streamChatMessage("missing", payload, {}).catch(failure => failure))).toBe(true);
+});
+
+it("retains upstream throttle diagnostics alongside the continuation error", async () => {
+  await prefix("Partial answer ");
+  const client = runtime(backend([]));
+  vi.mocked(client.fetchResponse).mockResolvedValue(new Response(JSON.stringify({
+    detail: "Runtime is busy", error_code: "rate_limited", retryable: true,
+  }), { status: 429, headers: { "Content-Type": "application/json", "x-request-id": "attach-429" } }));
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(await attach(8));
+  await expect(streamExistingChatRun("chat", "root", {}, { nextEventIndex: 8, assistantMessageId: assistantId }))
+    .rejects.toMatchObject({ code: "stream_observation_interrupted", status: 502, requestId: "attach-429",
+      cause: { status: 429, code: "rate_limited" } });
+  expect(getChat("owner", "chat")?.activeRun).toMatchObject({ runId: "root", nextEventIndex: 8 });
+});
+
+it("releases a continuation when the HTTP error body stalls after its status", async () => {
+  await prefix("Partial answer");
+  vi.useFakeTimers();
+  vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    const client = runtime(backend([]));
+    vi.mocked(client.fetchResponse).mockImplementation(async (_path, init) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          init?.signal?.addEventListener("abort", () => controller.error(init.signal?.reason), { once: true });
+        },
+      });
+      return new Response(body, { status: 503 });
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(await attach(8));
+    const result = expect(streamExistingChatRun("chat", "root", {}, {
+      nextEventIndex: 8, assistantMessageId: assistantId,
+    })).rejects.toMatchObject({ code: "stream_observation_interrupted", cause: { status: 503 } });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await result;
+    expect(getStore("owner").chats[0].streamProjection?.writer).toBeUndefined();
+    expect(getChat("owner", "chat")?.activeRun).toMatchObject({ runId: "root", nextEventIndex: 8 });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("preserves an SSE admission error's Runtime status, domain code and request ID", async () => {
+  runtime(backend([{ type: "error", code: "RATE_LIMITED", error_code: "weighted_session_admission_rejected", retryable: true,
+    error_kind: "rate_limit", http_status: 429, message: "Run capacity reached", request_id: "admission-429" }, "[DONE]"]));
+  const response = await startPost();
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(response);
+  await expect(streamChatMessage("chat", payload, {})).rejects.toMatchObject({
+    status: 429, code: "weighted_session_admission_rejected", requestId: "admission-429",
+  });
+  expect(selectedMessage().status).toBe("failed");
+});
+
+it("recovers when the browser loses the Web response before headers", async () => {
+  vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("fetch failed"));
+  await expect(streamChatMessage("chat", payload, {})).rejects.toMatchObject({ code: "stream_observation_interrupted" });
+});
+
+it("retains an unconfirmed turn after an upstream gateway failure", async () => {
+  const client = runtime(backend([]));
+  vi.mocked(client.fetchResponse).mockResolvedValue(new Response("Gateway timeout", { status: 504 }));
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(await startPost());
+  await expect(streamChatMessage("chat", payload, {})).rejects.toMatchObject({
+    code: "stream_observation_interrupted", cause: { status: 504 },
+  });
+  expect(selectedMessage().status).toBe("streaming");
 });

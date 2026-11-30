@@ -244,12 +244,29 @@ type ChatStreamState = {
   terminalStatus?: string;
   terminalCancellationOrigin?: string;
   waitingFor?: string;
-  error?: string;
-  errorCode?: string;
-  errorStatus?: number;
+  error?: WebApiError;
   nextEventIndex?: number;
   artifacts?: NonNullable<ChatMessage["artifacts"]>;
 };
+
+function readHttpErrorStatus(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 400 && value <= 599 ? value : undefined;
+}
+
+function streamFrameError(event: Record<string, unknown>, message: string, previous?: WebApiError) {
+  const code = typeof event.code === "string" ? event.code : undefined;
+  const domainCode = typeof event.error_code === "string" ? event.error_code : undefined;
+  const requestId = typeof event.request_id === "string" ? event.request_id : undefined;
+  const httpStatus = readHttpErrorStatus(event.http_status);
+  const status = readHttpErrorStatus(event.status);
+  if (code !== "stream_observation_interrupted") {
+    return new WebApiError(httpStatus ?? status ?? 500, message, domainCode ?? code, { requestId });
+  }
+  const cause = httpStatus !== undefined || domainCode
+    ? new WebApiError(httpStatus ?? 502, message, domainCode, { requestId }) : previous;
+  const detail = previous?.detail ? `${previous.detail}\n${message}` : message;
+  return new WebApiError(status ?? 502, detail, code, { cause, requestId: requestId ?? cause?.requestId });
+}
 
 function normalizeEventIndex(value: unknown): number | null {
   if (value === undefined || value === null) {
@@ -359,8 +376,8 @@ function applyStreamEvent(
     state.text = initial.assistantText;
     state.reasoning = initial.reasoningText;
     state.reasoningFromThinkingTags = initial.reasoningFromThinkingTags;
-    state.error = initial.lastStatus === "failed" ? initial.lastFailureMessage ?? "Astra run failed." : undefined;
-    state.errorCode = initial.errorCode;
+    const failure = initial.lastStatus === "failed" ? initial.lastFailureMessage ?? "Astra run failed." : "";
+    state.error = failure || initial.errorCode ? new WebApiError(500, failure, initial.errorCode) : undefined;
     state.terminalStatus = initial.terminalStatus;
     state.terminalCancellationOrigin = initial.terminalCancellationOrigin;
     state.waitingFor = initial.waitingFor;
@@ -396,7 +413,7 @@ function applyStreamEvent(
     typeof event.run_id === "string" && event.run_id.trim()) {
     state.runId = event.run_id;
   }
-  if (state.error && state.runLifecycle === "finished" && isRunLifecycleEvent(type) &&
+  if (state.error?.detail && state.runLifecycle === "finished" && isRunLifecycleEvent(type) &&
     type !== "run_error" && type !== "run_finished") {
     forwardWorkSurfaceEvent(event, handlers);
     return;
@@ -485,7 +502,7 @@ function applyStreamEvent(
 
   if (type === "run_started" && typeof event.run_id === "string") {
     forwardWorkSurfaceEvent(event, handlers);
-    if (state.error) return;
+    if (state.error?.detail) return;
     state.runLifecycle = "running";
     handlers.onRunStarted?.(event.run_id);
     handlers.onRunUpdated?.(
@@ -597,7 +614,7 @@ function applyStreamEvent(
 
   if (type === "run_paused" && typeof event.run_id === "string") {
     forwardWorkSurfaceEvent(event, handlers);
-    if (state.error) return;
+    if (state.error?.detail) return;
     state.runLifecycle = "paused";
     handlers.onRunUpdated?.(
       runUpdate(state, {
@@ -611,7 +628,7 @@ function applyStreamEvent(
 
   if (type === "run_resumed" && typeof event.run_id === "string") {
     forwardWorkSurfaceEvent(event, handlers);
-    if (state.error) return;
+    if (state.error?.detail) return;
     state.runLifecycle = "running";
     state.terminalStatus = undefined;
     state.terminalCancellationOrigin = undefined;
@@ -631,9 +648,8 @@ function applyStreamEvent(
 
   if (type === "run_error") {
     forwardWorkSurfaceEvent(event, handlers);
-    if (state.errorCode === "canonical_persistence_failed") return;
-    state.error = eventMessage(event, "The run reported an error.");
-    state.errorCode = typeof event.error_code === "string" ? event.error_code : undefined;
+    if (state.error?.code === "canonical_persistence_failed") return;
+    state.error = streamFrameError(event, eventMessage(event, "The run reported an error."));
     return;
   }
 
@@ -689,29 +705,18 @@ function applyStreamEvent(
   }
 
   if (type === "error") {
-    if (state.errorCode === "canonical_persistence_failed") return;
+    if (state.error?.code === "canonical_persistence_failed") return;
     const message = typeof event.message === "string" ? event.message : "Astra stream failed.";
-    state.error = event.code === "stream_observation_interrupted" && state.error
-      ? state.error + "\n" + message : message;
-    state.errorCode = typeof event.code === "string" ? event.code : undefined;
-    state.errorStatus =
-      typeof event.status === "number" &&
-      Number.isFinite(event.status) &&
-      event.status >= 400
-        ? Math.trunc(event.status)
-        : undefined;
+    state.error = streamFrameError(event, message, state.error);
     return;
   }
 
   if (type === "run_finished") {
     forwardWorkSurfaceEvent(event, handlers);
     const status = rootRunFinishedStatus(event, state.runId);
-    if (state.errorCode === "canonical_persistence_failed" && status !== "failed" && status !== "cancelled") return;
+    if (state.error?.code === "canonical_persistence_failed" && status !== "failed" && status !== "cancelled") return;
     const diagnostic = state.error;
-    const diagnosticCode = state.errorCode;
     state.error = undefined;
-    state.errorCode = undefined;
-    state.errorStatus = undefined;
     state.terminalStatus = status;
     state.terminalCancellationOrigin = typeof event.cancellation_origin === "string" ? event.cancellation_origin : undefined;
     state.waitingFor = status === "paused" && typeof event.waiting_for === "string" ? event.waiting_for : undefined;
@@ -740,9 +745,11 @@ function applyStreamEvent(
     }
     if (status === "failed") {
       handlers.onRunUpdated?.(runUpdate(state, { runId: state.runId!, status: "failed", waitingFor: null }));
-      if (typeof event.error === "string" && event.error.trim()) state.error = event.error;
-      else state.error = diagnostic || "Astra run failed.";
-      state.errorCode = typeof event.error_code === "string" ? event.error_code : diagnosticCode;
+      const detail = typeof event.error === "string" && event.error.trim()
+        ? event.error : diagnostic?.detail || "Astra run failed.";
+      const code = typeof event.error_code === "string" ? event.error_code : diagnostic?.code;
+      state.error = new WebApiError(diagnostic?.status ?? 500, detail, code,
+        diagnostic && { cause: diagnostic.cause, requestId: diagnostic.requestId });
     }
     state.runLifecycle = requiresRunCompletionProjection(event) ? "running" : "finished";
   }
@@ -813,11 +820,11 @@ async function consumeChatStream(
         }
         // A trailing socket failure cannot replace the canonical failure the
         // runtime already reported. Callback/protocol exceptions stay outside.
-        if (!replayOnly && (state.errorCode === "canonical_persistence_failed" || state.runLifecycle !== "running")) {
+        if (!replayOnly && (state.error?.code === "canonical_persistence_failed" || state.runLifecycle !== "running")) {
           buffer = "";
           break;
         }
-        throw replayOnly ? error : streamObservationInterrupted(state.error);
+        throw replayOnly ? error : streamObservationInterrupted(state.error?.detail, state.error);
       }
       const { value, done } = chunk;
       if (handlers.signal?.aborted) {
@@ -865,10 +872,10 @@ async function consumeChatStream(
     reader.releaseLock();
   }
 
-  if (state.error) {
+  if (state.error?.detail) {
     if (!replayOnly && state.runId && state.runLifecycle === "running"
-      && state.errorCode !== "canonical_persistence_failed") throw streamObservationInterrupted(state.error);
-    throw new WebApiError(state.errorStatus ?? 500, state.error, state.errorCode);
+      && state.error.code !== "canonical_persistence_failed") throw streamObservationInterrupted(state.error.detail, state.error);
+    throw state.error;
   }
   if (replayOnly) {
     if (!sawCompletion) throw streamObservationInterrupted("Durable replay ended before its completion marker.");
@@ -905,14 +912,19 @@ async function fetchChatStream(
   const cancel = () => idle.abort(handlers.signal?.reason);
   handlers.signal?.addEventListener("abort", cancel, { once: true });
   if (handlers.signal?.aborted) cancel();
+  let response: Response | undefined;
   try {
-    const response = await fetch(url, { ...request, signal: idle.signal });
+    response = await fetch(url, { ...request, signal: idle.signal });
     timer.progress();
     return await consumeChatStream(response, handlers, timer.progress, nextEventIndex, replayOnly, expectedBinding);
   } catch (error) {
     if (idle.signal.aborted && !handlers.signal?.aborted &&
-        (!(error instanceof WebApiError) || error.code === "stream_observation_interrupted")) {
+        (!(error instanceof WebApiError) ||
+          error.code === "stream_observation_interrupted" && !error.cause && !error.requestId)) {
       throw idle.signal.reason;
+    }
+    if (!response && !handlers.signal?.aborted) {
+      throw streamObservationInterrupted(error instanceof Error ? error.message : undefined);
     }
     throw error;
   } finally {

@@ -12,7 +12,7 @@ import {
   startSseIdleTimeout,
 } from "@astra/sdk";
 import { requireRuntimeUser } from "@/lib/api/auth-guard";
-import { WebApiError, streamObservationInterrupted } from "@/lib/api/errors";
+import { WEB_CHAT_NOT_FOUND, WebApiError, streamObservationInterrupted } from "@/lib/api/errors";
 import {
   beginStreamingMessage,
   claimChatStreamProjection,
@@ -42,6 +42,7 @@ import {
   WebRuntimeClient,
   runtimeErrorDetail,
 } from "@/lib/runtime-client";
+import type { RuntimeRequestInit } from "@/lib/runtime-client/server";
 import type {
   ChatArtifactRef,
   SendMessageRequest,
@@ -55,6 +56,7 @@ import {
 import { verifyLiveWorkspaceSelection } from "@/lib/workspace-selection-server";
 
 const encoder = new TextEncoder();
+const UPSTREAM_ERROR_BODY_TIMEOUT_MS = 5_000;
 
 function sseFrame(event: unknown) {
   return encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
@@ -146,16 +148,16 @@ function applyBackendStreamEvent(
 }
 
 function proxyRunStream(params: {
-  backendResponse: (
+  prepareBackendRequest: (
     emit: (event: unknown) => void,
     signal: AbortSignal,
     captureArtifactBaseline: () => Promise<void>,
-  ) => Promise<Response>;
+  ) => Promise<[path: string, init: RuntimeRequestInit]>;
   backendAbortController: AbortController;
   ownerUserId: string;
   chatId: string;
   sessionId: string | (() => string);
-  runtime: WebRuntimeClient | (() => Promise<WebRuntimeClient>);
+  runtime: WebRuntimeClient;
   assistantMessageId: string;
   projectionLease?: ChatStreamProjectionLease;
   replayOnly?: boolean;
@@ -168,7 +170,7 @@ function proxyRunStream(params: {
   const interactionProtocolHeader = ASTRA_AGENT_INTERACTION_API_MAJOR_HEADER;
   const expectedInteractionProtocol = ASTRA_AGENT_INTERACTION_API_MAJOR;
   const {
-    backendResponse,
+    prepareBackendRequest,
     backendAbortController,
     ownerUserId,
     chatId,
@@ -182,9 +184,6 @@ function proxyRunStream(params: {
   } = params;
   const currentSessionId =
     typeof sessionId === "function" ? sessionId : () => sessionId;
-  const currentRuntime =
-    typeof runtime === "function" ? runtime : () => Promise.resolve(runtime);
-
   let lease = projectionLease;
   if (!replayOnly && !lease) {
     try {
@@ -218,8 +217,8 @@ function proxyRunStream(params: {
       const idleController = new AbortController();
       const upstreamSignal = AbortSignal.any([backendAbortController.signal, idleController.signal]);
       let upstreamStatus: number | undefined;
-      let phase = "response_headers";
-      const idle = startSseIdleTimeout(ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, () => {
+      let phase = "prepare";
+      const onIdle = () => {
         if (clientCancelled || backendAbortController.signal.aborted) return;
         console.warn("astra_web_stream_idle", {
           chat_id: chatId,
@@ -232,7 +231,8 @@ function proxyRunStream(params: {
         idleController.abort(streamObservationInterrupted(
           "The upstream stream made no progress before its idle deadline.",
         ));
-      });
+      };
+      let idle = startSseIdleTimeout(ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, onIdle);
       const enqueueFrame = (event: unknown) => {
         if (clientCancelled || !mutate(() => {})) return false;
         try {
@@ -262,23 +262,24 @@ function proxyRunStream(params: {
       const captureArtifactBaseline = async () => {
         phase = "attachment_baseline";
         try {
-          const artifacts = await fetchSessionArtifacts(await currentRuntime(), currentSessionId(), upstreamSignal);
+          const artifacts = await fetchSessionArtifacts(runtime, currentSessionId(), upstreamSignal);
           knownArtifactIds = new Set(artifacts.map(artifact => artifact.id));
         } catch (error) {
           // Without a baseline, don't attach older Session files to this answer.
           knownArtifactIds = undefined;
           if (!upstreamSignal.aborted) warnAttachmentsUnavailable(error);
         } finally {
-          phase = "response_headers";
+          phase = "prepare";
         }
       };
-      const observationError = () => {
+      const observationError = (detail?: string) => {
         const reason: unknown = idleController.signal.reason;
-        return reason instanceof WebApiError ? reason : streamObservationInterrupted();
+        return reason instanceof WebApiError ? reason : streamObservationInterrupted(detail);
       };
-      const interruptObservation = () => {
-        const error = observationError();
-        enqueueFrame({ type: "error", message: error.detail, status: error.status, code: error.code });
+      const interruptObservation = (detail?: string, upstream?: Partial<Pick<WebApiError, "status" | "code" | "requestId">>) => {
+        const error = observationError(detail);
+        enqueueFrame({ type: "error", message: error.detail, status: error.status, code: error.code,
+          http_status: upstream?.status, error_code: upstream?.code, request_id: upstream?.requestId });
       };
       const closeController = () => {
         if (clientCancelled) {
@@ -316,10 +317,18 @@ function proxyRunStream(params: {
         }
         let resolvedBackendResponse: Response;
         try {
-          resolvedBackendResponse = await backendResponse(enqueueFrame, upstreamSignal, captureArtifactBaseline);
+          const request = await prepareBackendRequest(enqueueFrame, upstreamSignal, captureArtifactBaseline);
+          upstreamSignal.throwIfAborted();
+          phase = "response_headers";
+          resolvedBackendResponse = await runtime.fetchResponse(...request);
           upstreamStatus = resolvedBackendResponse.status;
           phase = resolvedBackendResponse.ok ? "stream" : "http_error_body";
-          idle.progress();
+          if (resolvedBackendResponse.ok) {
+            idle.progress();
+          } else {
+            idle.dispose();
+            idle = startSseIdleTimeout(UPSTREAM_ERROR_BODY_TIMEOUT_MS, onIdle);
+          }
           mutate(() => {
             if (!lease) return;
             const sessionId = currentSessionId();
@@ -332,15 +341,12 @@ function proxyRunStream(params: {
           if (clientCancelled) {
             return;
           }
-          const message =
-            error instanceof Error ? error.message : "Astra stream failed.";
-          const status =
-            error instanceof RuntimeClientError ? error.status : undefined;
-          const code =
-            error instanceof RuntimeClientError ? error.code : undefined;
-          if (idleController.signal.aborted || (!replayOnly && projectionLease)) {
+          const message = error instanceof Error ? error.message : "Astra stream failed.";
+          const rejection = error instanceof RuntimeClientError ? error : undefined;
+          if (idleController.signal.aborted ||
+              !replayOnly && (projectionLease || phase === "response_headers" && !rejection)) {
             if (state.lastStatus === "streaming" && state.runLifecycle === "running") {
-              interruptObservation();
+              interruptObservation(message, rejection);
             }
             return;
           }
@@ -356,23 +362,23 @@ function proxyRunStream(params: {
             );
             setChatActiveRun(ownerUserId, chatId, undefined);
           }
-          enqueueFrame({ type: "error", message, status, code });
+          enqueueFrame({ type: "error", message, status: rejection?.status, code: rejection?.code });
           return;
         }
         if (clientCancelled || !mutate(() => {})) return;
         if (!resolvedBackendResponse.ok || !resolvedBackendResponse.body) {
-          if (!replayOnly && projectionLease) {
-            if (state.lastStatus === "streaming" && state.runLifecycle === "running") {
-              interruptObservation();
-            }
-            backendAbortController.abort();
-            return;
-          }
+          const status = resolvedBackendResponse.status;
           const upstreamError = resolvedBackendResponse.ok
             ? undefined
             : await readAstraError(resolvedBackendResponse);
           const detail = upstreamError?.detail ?? "Astra stream response has no body.";
-          if (clientCancelled) {
+          const requestId = resolvedBackendResponse.headers?.get("x-request-id") ?? undefined;
+          if (clientCancelled) return;
+          if (!replayOnly && (projectionLease || status === 408 || status >= 500)) {
+            if (state.lastStatus === "streaming" && state.runLifecycle === "running") {
+              interruptObservation(detail, upstreamError && { status, code: upstreamError.code, requestId });
+            }
+            backendAbortController.abort();
             return;
           }
           if (!replayOnly) {
@@ -387,9 +393,9 @@ function proxyRunStream(params: {
             );
             setChatActiveRun(ownerUserId, chatId, undefined);
           }
-          enqueueFrame({ type: "error", message: detail, ...(upstreamError
-            ? { status: resolvedBackendResponse.status, code: upstreamError.code }
-            : { upstream_status: upstreamStatus }) });
+          enqueueFrame({ type: "error", message: detail, request_id: requestId, ...(upstreamError
+            ? { http_status: status, error_code: upstreamError.code }
+            : { upstream_status: status }) });
           return;
         }
         const actualInteractionProtocol = resolvedBackendResponse.headers.get(
@@ -543,9 +549,7 @@ function proxyRunStream(params: {
             let loadedArtifacts: ChatArtifactRef[] = [];
             try {
               phase = "attachments";
-              const runtimeClient = await currentRuntime();
-              if (clientCancelled || !mutate(() => {})) return;
-              loadedArtifacts = await fetchSessionArtifacts(runtimeClient, currentSessionId(), upstreamSignal);
+              loadedArtifacts = await fetchSessionArtifacts(runtime, currentSessionId(), upstreamSignal);
             } catch (error) {
               if (clientCancelled || !mutate(() => {})) return;
               warnAttachmentsUnavailable(error);
@@ -631,7 +635,7 @@ export async function POST(
   const { chatId } = await context.params;
   const chat = getChat(ownerUserId, chatId);
   if (!chat) {
-    return NextResponse.json({ error: "chat not found" }, { status: 404 });
+    return NextResponse.json({ error: "chat not found", code: WEB_CHAT_NOT_FOUND }, { status: 404 });
   }
   if (chat.chat.archivedAt) {
     return NextResponse.json(
@@ -656,7 +660,7 @@ export async function POST(
     body.options?.activeTools,
     body.options?.webSearch,
   );
-  const getStreamRuntime = async () => auth.client;
+  const runtime = auth.client;
   const hasRequestedWorkspace = Object.prototype.hasOwnProperty.call(
     body,
     "workspace",
@@ -706,13 +710,12 @@ export async function POST(
     return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
   }
   if (!started) {
-    return NextResponse.json({ error: "chat not found" }, { status: 404 });
+    return NextResponse.json({ error: "chat not found", code: WEB_CHAT_NOT_FOUND }, { status: 404 });
   }
   const backendAbortController = new AbortController();
 
   return proxyRunStream({
-    backendResponse: async (emit, signal, captureArtifactBaseline) => {
-      const runtime = await getStreamRuntime();
+    prepareBackendRequest: async (emit, signal, captureArtifactBaseline) => {
       const liveWorkspaceSelection = await verifyLiveWorkspaceSelection(
         workspaceSelection,
         runtime,
@@ -756,8 +759,7 @@ export async function POST(
         session_id: runtimeSessionId,
       });
       if (hasPriorMessages) await captureArtifactBaseline();
-      signal.throwIfAborted();
-      return runtime.fetchResponse(PATH_CHAT_STREAM, {
+      return [PATH_CHAT_STREAM, {
         method: "POST",
         auth: "required",
         retryUnauthorized: true,
@@ -795,13 +797,13 @@ export async function POST(
               : { mode: "off" },
           },
         },
-      });
+      }];
     },
     backendAbortController,
     ownerUserId,
     chatId,
     sessionId: () => runtimeSessionId,
-    runtime: getStreamRuntime,
+    runtime,
     assistantMessageId: started.assistantMessage.id,
     localMessages: {
       userMessage: started.userMessage,
@@ -827,7 +829,7 @@ export async function GET(
 
   const chat = getChat(ownerUserId, chatId);
   if (!chat) {
-    return NextResponse.json({ error: "chat not found" }, { status: 404 });
+    return NextResponse.json({ error: "chat not found", code: WEB_CHAT_NOT_FOUND }, { status: 404 });
   }
 
   const replayOnly = request.nextUrl.searchParams.get("replay_only") === "true";
@@ -867,15 +869,14 @@ export async function GET(
   })}`;
 
   return proxyRunStream({
-    backendResponse: async (_emit, signal, captureArtifactBaseline) => {
+    prepareBackendRequest: async (_emit, signal, captureArtifactBaseline) => {
       if (!replayOnly) await captureArtifactBaseline();
-      signal.throwIfAborted();
-      return runtime.fetchResponse(backendStreamPath, {
+      return [backendStreamPath, {
         method: "GET",
         auth: "required",
         operation: `stream existing web run ${runId}`,
         signal,
-      });
+      }];
     },
     backendAbortController,
     ownerUserId,
