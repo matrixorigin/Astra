@@ -18,13 +18,12 @@ use crate::turn::llm::client::{
     wait_optional_deadline,
 };
 
-fn bedrock_response_id(response: &reqwest::Response) -> Option<String> {
+pub(crate) fn bedrock_response_id(response: &reqwest::Response) -> Option<&str> {
     response
         .headers()
         .get("x-amzn-requestid")
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
 }
 
 /// Every non-success carries the accumulator snapshot so callers preserve
@@ -176,7 +175,7 @@ async fn collect_bedrock_stream_with_usage_observer(
     let mut decoder = FrameDecoder::new();
     let mut accum = BedrockStreamAccumulator::new();
     accum
-        .set_provider_response_id(bedrock_response_id(&response))
+        .set_provider_response_id(bedrock_response_id(&response).map(str::to_owned))
         .map_err(|error| BedrockStreamError::Transport {
             error: error.to_string(),
             partial: accum.clone().into_result(model_name),
@@ -417,7 +416,7 @@ pub(crate) mod tests {
                 socket
                     .write_all(
                         format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nTransfer-Encoding: chunked\r\nx-amzn-requestid: {request_id}\r\nConnection: close\r\n\r\n"
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nTransfer-Encoding: chunked\r\nx-request-id: req_0123456789abcdef\r\nx-amzn-requestid: {request_id}\r\nConnection: close\r\n\r\n"
                         )
                         .as_bytes(),
                     )
@@ -446,7 +445,7 @@ pub(crate) mod tests {
                 socket
                     .write_all(
                         format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nContent-Length: {}\r\nx-amzn-requestid: {request_id}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nContent-Length: {}\r\nx-request-id: req_0123456789abcdef\r\nx-amzn-requestid: {request_id}\r\nConnection: close\r\n\r\n",
                             terminal_prefix.len()
                         )
                         .as_bytes(),

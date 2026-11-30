@@ -300,15 +300,25 @@ fn append_envelope_cause(
 }
 
 /// Extract validated correlation IDs from the provider's response headers.
-fn llm_provider_request_id(headers: &reqwest::header::HeaderMap) -> Option<String> {
-    ["x-request-id", "request-id", "x-amzn-requestid"]
-        .into_iter()
-        .find_map(|name| {
-            headers
+fn llm_provider_request_id(response: &reqwest::Response, provider: &str) -> Option<String> {
+    let native = || {
+        crate::turn::bedrock::transport::bedrock_response_id(response)
+            .and_then(astra_core::validated_llm_provider_request_id)
+    };
+    let generic = || {
+        ["x-request-id", "request-id"].into_iter().find_map(|name| {
+            response
+                .headers()
                 .get(name)
                 .and_then(|value| value.to_str().ok())
                 .and_then(astra_core::validated_llm_provider_request_id)
         })
+    };
+    if provider_uses_bedrock_converse(provider) {
+        native().or_else(generic)
+    } else {
+        generic().or_else(native)
+    }
 }
 
 /// Attach an already validated provider request ID at the common error owner,
@@ -342,6 +352,29 @@ fn attach_provider_response_details(
         details["request_id"] = Value::String(request_id.to_owned());
     }
     error.with_details_json(details.to_string())
+}
+
+pub(crate) fn provider_response_evidence(
+    error: &astra_core::ClassifiedError,
+) -> (Option<u16>, Option<String>) {
+    error
+        .details_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .as_ref()
+        .map(astra_core::error_kind::llm_provider_response_evidence)
+        .unwrap_or_default()
+}
+
+pub(super) fn preserve_provider_response_evidence(
+    error: astra_core::ClassifiedError,
+    observed: &astra_core::ClassifiedError,
+) -> astra_core::ClassifiedError {
+    let (status, request_id) = provider_response_evidence(observed);
+    match status {
+        Some(status) => attach_provider_response_details(error, status, request_id.as_deref()),
+        None => error,
+    }
 }
 
 /// Attach bounded stream evidence before adding potentially large partial output.
@@ -2040,26 +2073,10 @@ async fn finish_observed_http_rejection(
     observer: Option<&dyn ProviderAttemptObserver>,
     attempt_index: Option<u32>,
     rejection: &astra_core::ClassifiedError,
-    status: u16,
-    header_request_id: Option<&str>,
 ) -> Result<(), astra_core::ClassifiedError> {
     finish_observed_provider_error(observer, attempt_index, rejection)
         .await
-        .map_err(|settlement_error| {
-            // Preserve the validated upstream ID chosen by the rejection parser.
-            let request_id = rejection
-                .details_json
-                .as_deref()
-                .and_then(|details| serde_json::from_str::<Value>(details).ok())
-                .and_then(|details| {
-                    astra_core::validated_llm_provider_request_id(details["request_id"].as_str()?)
-                });
-            attach_provider_response_details(
-                settlement_error,
-                status,
-                request_id.as_deref().or(header_request_id),
-            )
-        })
+        .map_err(|error| preserve_provider_response_evidence(error, rejection))
 }
 
 pub(crate) async fn finish_observed_provider_error_with_partial(
@@ -5976,11 +5993,15 @@ impl LlmAttemptSpan {
         }
     }
 
-    fn received_response(&mut self, response: &reqwest::Response) -> Option<String> {
+    fn received_response(
+        &mut self,
+        response: &reqwest::Response,
+        provider: &str,
+    ) -> Option<String> {
         self.span
             .record("http.response.status_code", response.status().as_u16());
         self.phase = "response_body";
-        let request_id = llm_provider_request_id(response.headers());
+        let request_id = llm_provider_request_id(response, provider);
         if let Some(request_id) = request_id.as_deref() {
             self.span.record("provider.request.id", request_id);
         }
@@ -6198,69 +6219,41 @@ async fn call_prepared_llm_attempts(
             ))
             .inspect_err(LlmAttemptSpan::note_error);
         }
-        // Provider work deadline guard: abort if we've already spent too long across retries.
-        if started.elapsed() >= total_budget {
-            return Err(astra_core::ClassifiedError::new(
+        let deadline = |phase| {
+            let error = astra_core::ClassifiedError::new(
                 astra_core::ErrorKind::ProviderDeadline,
                 format!(
-                    "LLM provider work deadline reached ({:.0}s): {}",
-                    total_budget.as_secs_f64(),
-                    last_error.message
+                    "LLM provider work deadline reached ({:.0}s) {phase}",
+                    total_budget.as_secs_f64()
                 ),
-            ))
-            .inspect_err(LlmAttemptSpan::note_error);
+            );
+            // No new request has started. Keep the last observed response as context.
+            Err(preserve_provider_response_evidence(error, &last_error))
+                .inspect_err(LlmAttemptSpan::note_error)
+        };
+        let remaining = total_budget.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return deadline("before provider request");
         }
         if attempt > 0 {
-            // A provider/cooldown hint owns the next delay when present.
-            // Otherwise use generic exponential backoff. This prevents a
-            // rate-limit response from sleeping in both places.
-            let delay = retry_delay_override_ms
-                .take()
-                .unwrap_or_else(|| retry_backoff_ms(attempt));
-            let remaining = total_budget.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                return Err(astra_core::ClassifiedError::new(
-                    astra_core::ErrorKind::ProviderDeadline,
-                    format!(
-                        "LLM provider work deadline reached ({:.0}s) before provider retry",
-                        total_budget.as_secs_f64()
-                    ),
-                ));
-            }
-            let sleep = tokio::time::sleep(std::time::Duration::from_millis(delay));
-            tokio::pin!(sleep);
+            // The provider hint or generic backoff shares the remaining work budget.
+            let delay = Duration::from_millis(
+                retry_delay_override_ms
+                    .take()
+                    .unwrap_or_else(|| retry_backoff_ms(attempt)),
+            );
             tokio::select! {
                 biased;
                 _ = wait_llm_cancel(cancel) => return Err(astra_core::ClassifiedError::new(
                     astra_core::ErrorKind::Cancelled,
                     "LLM call cancelled",
                 )),
-                _ = tokio::time::sleep(remaining), if remaining <= std::time::Duration::from_millis(delay) => {
-                    return Err(astra_core::ClassifiedError::new(
-                        astra_core::ErrorKind::ProviderDeadline,
-                        format!(
-                            "LLM provider work deadline reached ({:.0}s) during provider retry backoff",
-                            total_budget.as_secs_f64()
-                        ),
-                    ));
-                }
-                _ = &mut sleep => {}
+                _ = tokio::time::sleep(delay.min(remaining)) => {}
             }
-        }
-
-        // Scheduler delay after a retry backoff is outside the HTTP attempt.
-        // Recheck the hard deadline before journaling `begin_attempt`; a
-        // durable attempt must correspond to a request that can actually be
-        // sent, not to an already exhausted retry loop.
-        if started.elapsed() >= total_budget {
-            return Err(astra_core::ClassifiedError::new(
-                astra_core::ErrorKind::ProviderDeadline,
-                format!(
-                    "LLM provider work deadline reached ({:.0}s) before provider retry request",
-                    total_budget.as_secs_f64()
-                ),
-            ))
-            .inspect_err(LlmAttemptSpan::note_error);
+            // A delayed wakeup must not journal an attempt that cannot be sent.
+            if remaining <= delay || started.elapsed() >= total_budget {
+                return deadline("during provider retry backoff");
+            }
         }
 
         // Every configured observer is wrapped by
@@ -6493,7 +6486,7 @@ async fn call_prepared_llm_attempts(
             }
         };
 
-        let provider_request_id = llm_attempt.received_response(&response);
+        let provider_request_id = llm_attempt.received_response(&response, provider);
         let request_id = provider_request_id.as_deref();
         let status = response.status().as_u16();
         let with_response_evidence =
@@ -7049,14 +7042,7 @@ async fn call_prepared_llm_attempts(
         };
         if let Some(rejection) = structured_error {
             let error = rejection.classified;
-            finish_observed_http_rejection(
-                attempt_observer,
-                observed_attempt,
-                &error,
-                status,
-                request_id,
-            )
-            .await?;
+            finish_observed_http_rejection(attempt_observer, observed_attempt, &error).await?;
             if rejection.retryable && (status >= 500 || subscription.is_some() && status == 401) {
                 last_error = error;
                 continue;
@@ -7070,14 +7056,7 @@ async fn call_prepared_llm_attempts(
         // a provider-body interpretation of gateway-owned billing or identity.
         if let Some(error) = provider_access_error(status, None) {
             let error = attach_provider_request_id(error, status, response_request_id);
-            finish_observed_http_rejection(
-                attempt_observer,
-                observed_attempt,
-                &error,
-                status,
-                response_request_id,
-            )
-            .await?;
+            finish_observed_http_rejection(attempt_observer, observed_attempt, &error).await?;
             return Err(error);
         }
 
@@ -7104,14 +7083,7 @@ async fn call_prepared_llm_attempts(
             status,
             response_request_id,
         );
-        finish_observed_http_rejection(
-            attempt_observer,
-            observed_attempt,
-            &error,
-            status,
-            response_request_id,
-        )
-        .await?;
+        finish_observed_http_rejection(attempt_observer, observed_attempt, &error).await?;
 
         if is_rate_limit_status(status) {
             let tpm_exhaustion = is_tpm_exhaustion(&text);
@@ -8938,7 +8910,7 @@ async fn call_llm_nonstream_attempts(
         }
     };
     let status = resp.status();
-    let request_id = llm_attempt.received_response(&resp);
+    let request_id = llm_attempt.received_response(&resp, provider);
     if !status.is_success() {
         let status = status.as_u16();
         let html_response = provider_error_response_is_html(resp.headers());
@@ -9047,27 +9019,15 @@ async fn call_llm_nonstream_attempts(
             };
             attach_provider_request_id(error, status, response_request_id)
         };
-        finish_observed_http_rejection(
-            attempt_observer,
-            observed_attempt,
-            &error,
-            status,
-            request_id.as_deref(),
-        )
-        .await?;
+        finish_observed_http_rejection(attempt_observer, observed_attempt, &error).await?;
         return Err(error);
     }
     let with_response_evidence =
         |error| attach_provider_response_details(error, status.as_u16(), request_id.as_deref());
     let transport_response_id = provider_uses_bedrock_converse(provider)
-        .then(|| {
-            resp.headers()
-                .get("x-amzn-requestid")
-                .and_then(|value| value.to_str().ok())
-                .filter(|value| !value.is_empty())
-                .map(ToString::to_string)
-        })
-        .flatten();
+        .then(|| crate::turn::bedrock::transport::bedrock_response_id(&resp))
+        .flatten()
+        .map(str::to_owned);
     let response = resp
         .bytes()
         .await
@@ -14009,11 +13969,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_retry_exhaustion_keeps_the_final_response_evidence() {
-        let _retry_guard = set_test_retry_backoff_ms(0);
+    async fn http_retry_exit_keeps_the_last_response_evidence() {
+        use astra_core::ErrorKind;
+
         let messages = [json!({"role":"user","content":"x"})];
-        let failed = FailingFinishAttemptObserver(astra_core::ErrorKind::DatabaseError);
-        for settle_fails in [false, true] {
+        let failed = FailingFinishAttemptObserver(ErrorKind::DatabaseError);
+        for (kind, expected_attempts, backoff_ms, budget) in [
+            (
+                ErrorKind::ServerError,
+                LLM_MAX_RETRIES + 1,
+                0,
+                Duration::from_secs(5),
+            ),
+            (ErrorKind::DatabaseError, 1, 0, Duration::from_secs(5)),
+            (
+                ErrorKind::ProviderDeadline,
+                1,
+                10_000,
+                Duration::from_millis(500),
+            ),
+        ] {
+            let _retry_guard = set_test_retry_backoff_ms(backoff_ms);
             let attempts = Arc::new(AtomicU32::new(0));
             let seen = attempts.clone();
             let base = spawn_local_http_server(Router::new().route(
@@ -14030,14 +14006,15 @@ mod tests {
                 }),
             ))
             .await;
-            let error = call_trace_fixture(
+            let error = call_llm_and_collect_with_total_budget_for_test(
                 trace_fixture_call(&messages, &base, "openai"),
-                true,
-                settle_fails.then_some(&failed as &dyn ProviderAttemptObserver),
+                (kind == ErrorKind::DatabaseError)
+                    .then_some(&failed as &dyn ProviderAttemptObserver),
+                budget,
             )
             .await
             .unwrap_err();
-            let expected_attempts = if settle_fails { 1 } else { LLM_MAX_RETRIES + 1 };
+            assert_eq!(error.kind, kind);
             assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
             let details: Value =
                 serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
@@ -14046,11 +14023,12 @@ mod tests {
                 details["request_id"],
                 format!("req_{expected_attempts:016x}")
             );
-            if settle_fails {
-                assert_eq!(error.kind, astra_core::ErrorKind::DatabaseError);
+            if kind == ErrorKind::DatabaseError {
                 assert_eq!(details["provider_terminal"]["status"], "failed");
+            } else if kind == ErrorKind::ProviderDeadline {
+                assert!(error.message.contains("during provider retry backoff"));
+                assert!(details.get("provider_terminal").is_none());
             } else {
-                assert_eq!(error.kind, astra_core::ErrorKind::ServerError);
                 assert!(
                     error
                         .message
