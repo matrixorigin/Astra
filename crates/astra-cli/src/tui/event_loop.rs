@@ -4054,18 +4054,8 @@ fn recover_queued_followups_after_cancelled_read(
 
 fn accept_owned_tui_event(event: TuiAppEvent, current_turn: Option<&str>) -> Option<TuiAppEvent> {
     match event {
-        TuiAppEvent::CloudSyncAccessBlocked(snapshot) => {
-            if snapshot.is_current()
-                && let Some(blocker) = crate::cli::cloud_sync::sync_cloud_access_blocker(&snapshot)
-            {
-                let report = crate::cli::cloud_sync::SyncOutboxDrainReport {
-                    blocker: Some(blocker),
-                    ..Default::default()
-                };
-                report.user_notice().map(TuiAppEvent::SystemWarning)
-            } else {
-                None
-            }
+        TuiAppEvent::CloudSyncAccessBlocked(incident) => {
+            incident.current_message().map(TuiAppEvent::SystemWarning)
         }
         TuiAppEvent::CloudSyncIssue(warning) => {
             warning.current_message().map(TuiAppEvent::SystemWarning)
@@ -4084,9 +4074,9 @@ async fn forward_sync_warnings(
 ) {
     loop {
         let blocked = source.borrow_and_update().clone();
-        if let Some((snapshot, _)) = blocked
+        if let Some(incident) = blocked
             && output
-                .send(TuiAppEvent::CloudSyncAccessBlocked(snapshot))
+                .send(TuiAppEvent::CloudSyncAccessBlocked(incident))
                 .await
                 .is_err()
         {
@@ -30570,15 +30560,21 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(
-            accept_owned_tui_event(event, None),
+            accept_owned_tui_event(event.clone(), None),
             Some(TuiAppEvent::SystemWarning(text)) if text.contains("/login")
         ));
         crate::cli::cloud_sync::clear_sync_cloud_access();
-        assert!(
-            accept_owned_tui_event(TuiAppEvent::CloudSyncAccessBlocked(snapshot.clone()), None)
-                .is_none()
-        );
+        assert!(accept_owned_tui_event(event.clone(), None).is_none());
         crate::cli::cloud_sync::block_sync_cloud_access(&snapshot);
+        let replacement = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(accept_owned_tui_event(event, None).is_none());
+        assert!(matches!(
+            &replacement,
+            TuiAppEvent::CloudSyncAccessBlocked(_)
+        ));
         crate::cli::cloud_sync::report_new_sync_terminal(&snapshot.owner_scope, 1);
         let previous_owner_warning = loop {
             let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
@@ -30591,9 +30587,7 @@ mod tests {
         };
         let _other = install_cli_profile_identity_for_test("b", Some("account-b")).unwrap();
         assert!(accept_owned_tui_event(previous_owner_warning, None).is_none());
-        assert!(
-            accept_owned_tui_event(TuiAppEvent::CloudSyncAccessBlocked(snapshot), None).is_none()
-        );
+        assert!(accept_owned_tui_event(replacement, None).is_none());
         crate::cli::cloud_sync::clear_sync_cloud_access();
         observer.abort();
         let _ = observer.await;

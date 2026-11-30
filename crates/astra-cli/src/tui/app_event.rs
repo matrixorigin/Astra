@@ -155,7 +155,7 @@ pub(crate) enum TuiAppEvent {
     TurnComplete,
     TurnError(String),
     /// Cloud sync access denial, bound to the login that observed it.
-    CloudSyncAccessBlocked(crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot),
+    CloudSyncAccessBlocked(crate::cli::cloud_sync::CloudAccessBlock),
     /// A current sync warning for the local account that observed it.
     CloudSyncIssue(crate::cli::cloud_sync::QueuedSyncWarning),
     SystemWarning(String),

@@ -143,7 +143,8 @@ This includes the scheduling read that decides no further drain is due. Its
 result can clear only an incident already present when that read began. The
 final read also cancels a failed local settlement and its retry delay if a
 peer has already confirmed the entire batch. Missing-token and rejected-access
-notices expire when their authentication binding is replaced.
+notices expire when their authentication binding or access incident is replaced. A
+successful local read retires its read warning even if the drain then needs sign-in.
 A new observer starts at the current count. Subsequent startup checks and
 drains leave those historical records in `astra doctor`. Retryable delivery
 failures warn once while pending, including after login. A successful delivery
@@ -152,7 +153,9 @@ A post-login journal projection that fails after the login prompt returns still
 notifies the current owner. A durable marker is confirmed once its source
 cursor reaches the end of the append, including when another process advanced
 it. An uncertain append has no such boundary. Its warning remains until a
-replacement login marker in that journal is successfully appended and projected. Browser and password login
+replacement login marker in that journal is successfully appended and projected,
+including by a background worker. A coalesced journal warning remains visible
+while any incident first reported in that update is still active. Browser and password login
 share a background sync operation. If projection and delivery take longer than
 the login notice window, or the drain finds unconfirmed work, that operation
 reports the outcome once while synchronization continues. At display time the

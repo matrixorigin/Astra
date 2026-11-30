@@ -66,10 +66,37 @@ const SYNC_OUTBOX_JOURNAL_INGEST_MAX_CONSECUTIVE_FAILURES: u32 = 5;
 static SYNC_OUTBOX_DRAIN_OWNER: AtomicU64 = AtomicU64::new(0);
 static SYNC_OUTBOX_NEXT_DRAIN_OWNER: AtomicU64 = AtomicU64::new(1);
 static SYNC_OUTBOX_RETRY_WAKE: Mutex<Option<SyncOutboxRetryWake>> = Mutex::new(None);
-pub(crate) type CloudAccessBlock = (
-    crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
-    SyncOutboxDrainBlocker,
-);
+#[derive(Debug)]
+pub(crate) struct CloudAccessIncident {
+    snapshot: crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
+    reason: SyncOutboxDrainBlocker,
+}
+pub(crate) type CloudAccessBlock = Arc<CloudAccessIncident>;
+
+impl CloudAccessIncident {
+    fn is_current(&self) -> bool {
+        self.snapshot.is_current()
+            && self.snapshot.legacy_binding.as_ref().is_none_or(|binding| {
+                self.snapshot
+                    .profile_name
+                    .as_deref()
+                    .is_some_and(|profile| binding.matches_profile(profile))
+            })
+    }
+
+    pub(crate) fn current_message(self: &Arc<Self>) -> Option<String> {
+        if self.is_current()
+            && SYNC_OUTBOX_CLOUD_ACCESS
+                .borrow()
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(self, current))
+        {
+            SyncOutboxNotice::Blocked(self.reason).user_notice()
+        } else {
+            None
+        }
+    }
+}
 static SYNC_OUTBOX_CLOUD_ACCESS: LazyLock<watch::Sender<Option<CloudAccessBlock>>> =
     LazyLock::new(|| watch::channel(None).0);
 // The active owner has a bounded, process-local notice snapshot. Counters
@@ -80,7 +107,7 @@ pub(crate) enum SyncOutboxNotice {
     Retrying(u32),
     NewlyTerminal(u32),
     LoginSyncPending,
-    JournalProjectionFailed,
+    JournalProjectionFailed { after: u64, through: u64 },
     Blocked(SyncOutboxDrainBlocker),
 }
 
@@ -93,7 +120,7 @@ impl SyncOutboxNotice {
             Self::LoginSyncPending => {
                 report.blocker = Some(SyncOutboxDrainBlocker::LocalSyncPending)
             }
-            Self::JournalProjectionFailed => {
+            Self::JournalProjectionFailed { .. } => {
                 report.blocker = Some(SyncOutboxDrainBlocker::LocalJournalSync);
             }
             Self::Blocked(blocker) => report.blocker = Some(blocker),
@@ -151,6 +178,19 @@ impl SyncNoticeState {
                 self.last_retry_count = report.failed;
             }
         }
+        if report.status_read
+            && matches!(
+                self.blocker,
+                Some(
+                    SyncOutboxDrainBlocker::LocalOutboxRead
+                        | SyncOutboxDrainBlocker::LocalStatusRead
+                )
+            )
+            && observed.is_some_and(|prior| self.blocker_revision == prior.blocker_revision)
+            && report.blocker != self.blocker
+        {
+            self.blocker = None;
+        }
         match report.blocker {
             Some(
                 SyncOutboxDrainBlocker::MissingAccessToken
@@ -180,13 +220,6 @@ impl SyncNoticeState {
                     || report.terminal > 0
                     || (self.blocker == Some(SyncOutboxDrainBlocker::LocalSettlementWrite)
                         && outbox_confirmed_empty)
-                    || matches!(
-                        self.blocker,
-                        Some(
-                            SyncOutboxDrainBlocker::LocalOutboxRead
-                                | SyncOutboxDrainBlocker::LocalStatusRead
-                        )
-                    )
                 {
                     self.blocker = None;
                 }
@@ -204,12 +237,13 @@ impl SyncNoticeState {
             SyncOutboxNotice::LoginSyncPending => {
                 self.active_login.filter(|id| *id == self.login_pending)
             }
-            SyncOutboxNotice::JournalProjectionFailed => self
+            SyncOutboxNotice::JournalProjectionFailed { after, through } => self
                 .failed_journals
                 .values()
                 .map(|failure| failure.notice)
                 .chain(self.unbound_projection_failure)
-                .max(),
+                .any(|id| after < id && id <= through)
+                .then_some(through),
         }
     }
 
@@ -233,12 +267,14 @@ impl SyncNoticeState {
         {
             notices.push(SyncOutboxNotice::LoginSyncPending);
         }
+        let journals = SyncOutboxNotice::JournalProjectionFailed {
+            after: seen.projection_failures,
+            through: self.projection_failures,
+        };
         if self.projection_failures != seen.projection_failures
-            && self
-                .active_incident(SyncOutboxNotice::JournalProjectionFailed)
-                .is_some_and(|id| id > seen.projection_failures)
+            && self.active_incident(journals).is_some()
         {
-            notices.push(SyncOutboxNotice::JournalProjectionFailed);
+            notices.push(journals);
         }
         notices
     }
@@ -431,20 +467,14 @@ pub(crate) fn subscribe_sync_cloud_access() -> watch::Receiver<Option<CloudAcces
 pub(crate) fn sync_cloud_access_is_blocked(
     snapshot: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
 ) -> bool {
-    sync_cloud_access_blocker(snapshot) == Some(SyncOutboxDrainBlocker::CloudAccessRequired)
-}
-
-pub(crate) fn sync_cloud_access_blocker(
-    snapshot: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
-) -> Option<SyncOutboxDrainBlocker> {
     let blocked = SYNC_OUTBOX_CLOUD_ACCESS
         .borrow()
         .as_ref()
-        .filter(|(s, _)| s == snapshot)
-        .map(|(_, reason)| *reason);
+        .filter(|block| &block.snapshot == snapshot)
+        .map(|block| block.reason);
     if blocked.is_none() {
         SYNC_OUTBOX_CLOUD_ACCESS.send_if_modified(|current| {
-            if current.as_ref().is_some_and(|(old, _)| !old.is_current()) {
+            if current.as_ref().is_some_and(|block| !block.is_current()) {
                 *current = None;
                 true
             } else {
@@ -452,7 +482,7 @@ pub(crate) fn sync_cloud_access_blocker(
             }
         });
     }
-    blocked
+    blocked == Some(SyncOutboxDrainBlocker::CloudAccessRequired)
 }
 
 pub(crate) fn block_sync_cloud_access(
@@ -465,15 +495,19 @@ fn set_sync_cloud_access_blocker(
     snapshot: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
     reason: SyncOutboxDrainBlocker,
 ) {
+    let incident = CloudAccessIncident {
+        snapshot: snapshot.clone(),
+        reason,
+    };
     SYNC_OUTBOX_CLOUD_ACCESS.send_if_modified(|blocked| {
-        if !snapshot.is_current()
+        if !incident.is_current()
             || blocked
                 .as_ref()
-                .is_some_and(|(s, r)| s == snapshot && *r == reason)
+                .is_some_and(|block| &block.snapshot == snapshot && block.reason == reason)
         {
             return false;
         }
-        *blocked = Some((snapshot.clone(), reason));
+        *blocked = Some(Arc::new(incident));
         true
     });
 }
@@ -557,6 +591,7 @@ fn notify_login_projection_failure(
             state.journal_revision += 1;
             let failed = Arc::make_mut(&mut state.failed_journals);
             if let Some(existing) = failed.get_mut(id) {
+                // Only the append that observed an uncertain incident may supply its replacement boundary.
                 existing.marker_end = existing.marker_end.zip(marker_end).map(|(a, b)| a.max(b));
                 existing.revision = state.journal_revision;
                 return;
@@ -1115,10 +1150,6 @@ fn project_journals_blocking(
         if deltas.is_empty() {
             continue;
         }
-        let delta_ends = deltas
-            .iter()
-            .map(|delta| (delta.source_session_id().to_owned(), delta.next_offset()))
-            .collect::<BTreeMap<_, _>>();
         let batch_outcome = store.append_journal_deltas(deltas);
         match batch_outcome {
             Ok(batch_outcome) => {
@@ -1126,12 +1157,14 @@ fn project_journals_blocking(
                 for (session_id, outcome) in batch_outcome.outcomes {
                     match outcome {
                         SyncOutboxJournalDeltaOutcome::Appended {
-                            poisoned, skipped, ..
+                            end,
+                            poisoned,
+                            skipped,
+                            ..
                         } => {
                             newly_terminal = newly_terminal
                                 .saturating_add(poisoned)
                                 .saturating_add(skipped);
-                            let end = delta_ends[&session_id];
                             outcomes.insert(
                                 session_id,
                                 Ok(JournalProjection {
@@ -1163,11 +1196,10 @@ fn project_journals_blocking(
             }
             Err(error) => {
                 let message = error.to_string();
-                for session_id in delta_ends.into_keys() {
-                    outcomes.insert(
-                        session_id,
-                        Err(std::io::Error::new(error.kind(), message.clone())),
-                    );
+                for session_id in session_ids {
+                    outcomes
+                        .entry(session_id.clone())
+                        .or_insert_with(|| Err(std::io::Error::new(error.kind(), message.clone())));
                 }
             }
         }
@@ -1226,6 +1258,7 @@ pub(crate) struct SyncOutboxDrainReport {
     pub terminal: u32,
     /// A durable status read found no pending or in-flight record with a delivery error.
     pub retry_clear: bool,
+    pub status_read: bool,
     pub remaining_ready: u32,
     pub remaining_unconfirmed: u32,
     pub blocker: Option<SyncOutboxDrainBlocker>,
@@ -1260,6 +1293,7 @@ impl SyncOutboxDrainBlocker {
 
 impl SyncOutboxDrainReport {
     fn observe_status(&mut self, status: &SyncOutboxStatus) {
+        self.status_read = true;
         self.retry_clear = status.last_pending_failure.is_none();
         self.remaining_ready = status.claimable.min(u64::from(u32::MAX)) as u32;
         self.remaining_unconfirmed = status
@@ -1762,8 +1796,9 @@ async fn drain_sync_outbox_for_snapshot(
         return report;
     }
     SYNC_OUTBOX_CLOUD_ACCESS.send_if_modified(|blocked| {
-        if blocked.as_ref().is_some_and(|(s, reason)| {
-            s == auth_snapshot && *reason == SyncOutboxDrainBlocker::MissingAccessToken
+        if blocked.as_ref().is_some_and(|block| {
+            &block.snapshot == auth_snapshot
+                && block.reason == SyncOutboxDrainBlocker::MissingAccessToken
         }) {
             *blocked = None;
             return true;
@@ -1830,6 +1865,7 @@ async fn drain_sync_outbox_for_snapshot(
     if !auth_snapshot.is_current() {
         return report;
     }
+    report.status_read = false;
     *observed = SYNC_OUTBOX_NOTICES.observed(&auth_snapshot.owner_scope);
     match run_sync_outbox_io(store, |store| store.status()).await {
         Ok(status) => report.observe_status(&status),
@@ -2828,6 +2864,24 @@ pub(crate) fn append_cloud_pull_sync_journal_for_immediate_drain(
         .as_ref()
         .and_then(|(owner, _)| SYNC_OUTBOX_NOTICES.observed(owner));
     let append = append_cloud_pull_sync_marker(state, profile, source, pull, pref_keys);
+    // Publish the durable replacement boundary before the immediate and background
+    // projectors race. An append started before a newer failure cannot replace it.
+    if let (Ok(Some(end)), Some((owner, id)), Some(observed)) = (&append, &binding, observed)
+        && let Some(incident) = observed.state.failed_journals.get(id)
+    {
+        SYNC_OUTBOX_NOTICES.update_observed(owner, |state, generation| {
+            if generation == observed.generation && state.failed_journals.get(id) == Some(incident)
+            {
+                state.journal_revision += 1;
+                let replacement = JournalIncident {
+                    marker_end: incident.marker_end.max(Some(*end)),
+                    revision: state.journal_revision,
+                    ..*incident
+                };
+                Arc::make_mut(&mut state.failed_journals).insert(id.clone(), replacement);
+            }
+        });
+    }
     async move {
         let projection = if !matches!(append, Ok(None))
             && let Some((owner, session_id)) = &binding
@@ -2861,17 +2915,6 @@ pub(crate) fn append_cloud_pull_sync_journal_for_immediate_drain(
             return Err(LoginJournalError::Projection {
                 marker_end,
                 source: std::io::Error::other("journal cursor has not reached the login marker"),
-            });
-        }
-        if let (Some((owner, id)), Some(observed)) = (binding, observed)
-            && let Some(incident) = observed.state.failed_journals.get(&id)
-        {
-            SYNC_OUTBOX_NOTICES.update_observed(&owner, |state, generation| {
-                if generation == observed.generation
-                    && state.failed_journals.get(&id) == Some(incident)
-                {
-                    Arc::make_mut(&mut state.failed_journals).remove(&id);
-                }
             });
         }
         Ok(true)
@@ -5255,15 +5298,63 @@ mod notice_tests {
             },
         );
         assert_eq!(
-            state.active_incident(SyncOutboxNotice::JournalProjectionFailed),
+            state.active_incident(SyncOutboxNotice::JournalProjectionFailed {
+                after: 1,
+                through: 2
+            }),
             Some(2)
         );
         Arc::make_mut(&mut state.failed_journals).remove("durable");
         assert_eq!(
-            state.active_incident(SyncOutboxNotice::JournalProjectionFailed),
-            Some(1)
+            state.active_incident(SyncOutboxNotice::JournalProjectionFailed {
+                after: 1,
+                through: 2
+            }),
+            None
         );
         assert!(state.notices_since(&seen).is_empty());
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn coalesced_journal_warning_covers_each_unread_incident_until_display() {
+        let owner = astra_services::local_owner_scope();
+        let channel = SyncNoticeChannel::new();
+        let mut notices = channel.subscribe();
+        for (id, notice) in [("a", 1), ("b", 2)] {
+            channel.update(&owner, |state| {
+                state.projection_failures = notice;
+                Arc::make_mut(&mut state.failed_journals).insert(
+                    id.into(),
+                    JournalIncident {
+                        notice,
+                        marker_end: Some(40),
+                        revision: notice,
+                    },
+                );
+            });
+        }
+        let (_, batch) = notices.recv().await.unwrap();
+        assert_eq!(batch.len(), 1);
+        let queued = notices.queued_warning(batch[0]).unwrap();
+        channel.update(&owner, |s| {
+            Arc::make_mut(&mut s.failed_journals).remove("b");
+        });
+        assert!(queued.message_in(&channel).is_some());
+        channel.update(&owner, |s| {
+            Arc::make_mut(&mut s.failed_journals).remove("a");
+            s.unbound_projection_failure = Some(3);
+            s.projection_failures = 3;
+        });
+        assert!(queued.message_in(&channel).is_none());
+        let (_, next) = notices.recv().await.unwrap();
+        assert!(
+            notices
+                .queued_warning(next[0])
+                .unwrap()
+                .message_in(&channel)
+                .is_some()
+        );
     }
 
     #[serial_test::serial]
@@ -5393,7 +5484,10 @@ mod notice_tests {
                     SyncOutboxNotice::Retrying(2),
                     SyncOutboxNotice::NewlyTerminal(3),
                     SyncOutboxNotice::LoginSyncPending,
-                    SyncOutboxNotice::JournalProjectionFailed,
+                    SyncOutboxNotice::JournalProjectionFailed {
+                        after: 0,
+                        through: 1
+                    },
                 ]
             ))
         );

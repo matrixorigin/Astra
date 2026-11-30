@@ -275,6 +275,7 @@ pub enum SyncOutboxEnqueueOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncOutboxJournalDeltaOutcome {
     Appended {
+        end: u64,
         scanned_events: usize,
         inserted: usize,
         duplicates: usize,
@@ -636,6 +637,7 @@ impl SyncOutboxStore {
                 outcomes.insert(
                     delta.source_session_id,
                     SyncOutboxJournalDeltaOutcome::Appended {
+                        end: delta.next_offset,
                         scanned_events: delta.scanned_events,
                         inserted,
                         duplicates,
@@ -2075,6 +2077,7 @@ mod tests {
                 )
                 .unwrap(),
             SyncOutboxJournalDeltaOutcome::Appended {
+                end: _,
                 scanned_events: 64,
                 inserted: 0,
                 duplicates: 0,
@@ -2516,6 +2519,7 @@ mod tests {
         assert_eq!(
             outcome,
             SyncOutboxJournalDeltaOutcome::Appended {
+                end: 42,
                 scanned_events: 2,
                 inserted: 1,
                 duplicates: 0,
@@ -2540,6 +2544,7 @@ mod tests {
         assert!(matches!(
             outcome,
             SyncOutboxJournalDeltaOutcome::Appended {
+                end: 256,
                 scanned_events: 2,
                 inserted: 2,
                 duplicates: 0,
