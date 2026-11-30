@@ -70,6 +70,8 @@ static SYNC_OUTBOX_RETRY_WAKE: Mutex<Option<SyncOutboxRetryWake>> = Mutex::new(N
 pub(crate) struct CloudAccessIncident {
     snapshot: crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
     reason: SyncOutboxDrainBlocker,
+    // Repeated misses share one UI episode, but an older read cannot settle a newer miss.
+    observations: AtomicU64,
 }
 pub(crate) type CloudAccessBlock = Arc<CloudAccessIncident>;
 
@@ -359,7 +361,7 @@ impl SyncNoticeChannel {
         // Lock access before notices, as in set_sync_cloud_access_blocker. A late
         // failure may not re-arm a retry notice after another drain pauses delivery.
         let access = SYNC_OUTBOX_CLOUD_ACCESS.borrow();
-        let can_retry = !access.as_ref().is_some_and(|block| block.pauses(auth));
+        let can_retry = !access.as_ref().is_some_and(|block| &block.snapshot == auth);
         self.update_observed(owner, |state, generation| {
             state.terminal = state.terminal.saturating_add(u64::from(report.terminal));
             if auth.is_current() {
@@ -510,24 +512,65 @@ fn set_sync_cloud_access_blocker(
     let incident = CloudAccessIncident {
         snapshot: snapshot.clone(),
         reason,
+        observations: AtomicU64::new(1),
     };
     SYNC_OUTBOX_CLOUD_ACCESS.send_if_modified(|blocked| {
-        if !incident.is_current()
-            || blocked.as_ref().is_some_and(|block| {
-                &block.snapshot == snapshot
-                    && (block.reason == reason
-                        || block.reason == SyncOutboxDrainBlocker::CloudAccessRequired)
-            })
-        {
+        if !incident.is_current() {
             return false;
         }
-        if reason == SyncOutboxDrainBlocker::CloudAccessRequired {
-            // Retiring the episode also invalidates notices already queued in the TUI.
-            SYNC_OUTBOX_NOTICES.update(&snapshot.owner_scope, |state| state.retrying = false);
+        if let Some(block) = blocked.as_ref().filter(|block| &block.snapshot == snapshot) {
+            if block.reason == reason {
+                block.observations.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            if block.pauses(snapshot) {
+                return false;
+            }
         }
+        // Both auth failures stop automatic retries. Independent wakes may still probe a token miss.
+        SYNC_OUTBOX_NOTICES.update(&snapshot.owner_scope, |state| state.retrying = false);
         *blocked = Some(Arc::new(incident));
         true
     });
+}
+
+fn observed_missing_token(
+    auth: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
+) -> Option<(CloudAccessBlock, u64)> {
+    SYNC_OUTBOX_CLOUD_ACCESS
+        .borrow()
+        .as_ref()
+        .filter(|block| {
+            &block.snapshot == auth && block.reason == SyncOutboxDrainBlocker::MissingAccessToken
+        })
+        .map(|block| (block.clone(), block.observations.load(Ordering::Relaxed)))
+}
+
+fn retire_missing_token(observed: Option<(CloudAccessBlock, u64)>) {
+    let Some((incident, revision)) = observed else {
+        return;
+    };
+    SYNC_OUTBOX_CLOUD_ACCESS.send_if_modified(|current| {
+        if current.as_ref().is_some_and(|block| {
+            Arc::ptr_eq(block, &incident) && block.observations.load(Ordering::Relaxed) == revision
+        }) {
+            *current = None;
+            return true;
+        }
+        false
+    });
+}
+
+async fn read_delivery_status(
+    store: SyncOutboxStore,
+    auth: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
+) -> std::io::Result<SyncOutboxStatus> {
+    let observed = observed_missing_token(auth);
+    let status = run_sync_outbox_io(store, |store| store.status()).await?;
+    if status.pending == 0 && status.in_flight == 0 {
+        retire_missing_token(observed);
+    }
+    Ok(status)
 }
 
 pub(crate) fn clear_sync_cloud_access() {
@@ -1473,7 +1516,7 @@ fn schedule_sync_outbox_drain_after(delay: Duration) {
             let owner = &auth_snapshot.owner_scope;
             let observed = SYNC_OUTBOX_NOTICES.observed(owner);
             match SyncOutboxStore::for_owner(owner) {
-                Ok(store) => match run_sync_outbox_io(store, |store| store.status()).await {
+                Ok(store) => match read_delivery_status(store, &auth_snapshot).await {
                     Ok(status) => {
                         if auth_snapshot.is_current() {
                             let mut report = SyncOutboxDrainReport::default();
@@ -1778,7 +1821,7 @@ async fn drain_sync_outbox_for_snapshot(
             return report;
         }
     };
-    match run_sync_outbox_io(store.clone(), |store| store.status()).await {
+    match read_delivery_status(store.clone(), auth_snapshot).await {
         Ok(status) => {
             report.observe_status(&status);
             if report.remaining_ready == 0 {
@@ -1797,6 +1840,7 @@ async fn drain_sync_outbox_for_snapshot(
             return report;
         }
     }
+    let missing_token = observed_missing_token(auth_snapshot);
     let token = sync_access_token(auth_snapshot).await;
     let Some(token) = token else {
         if auth_snapshot.is_current() {
@@ -1811,16 +1855,7 @@ async fn drain_sync_outbox_for_snapshot(
     if !auth_snapshot.is_current() {
         return report;
     }
-    SYNC_OUTBOX_CLOUD_ACCESS.send_if_modified(|blocked| {
-        if blocked.as_ref().is_some_and(|block| {
-            &block.snapshot == auth_snapshot
-                && block.reason == SyncOutboxDrainBlocker::MissingAccessToken
-        }) {
-            *blocked = None;
-            return true;
-        }
-        false
-    });
+    retire_missing_token(missing_token);
     let client = match astra_thin_client::ThinClient::new(&cloud_base, Some(token.clone())) {
         Ok(client) => match &auth_snapshot.native_binding {
             Some(binding) => client.with_bearer_provider(binding.clone()),
@@ -1883,7 +1918,7 @@ async fn drain_sync_outbox_for_snapshot(
     }
     report.status_read = false;
     *observed = SYNC_OUTBOX_NOTICES.observed(&auth_snapshot.owner_scope);
-    match run_sync_outbox_io(store, |store| store.status()).await {
+    match read_delivery_status(store, auth_snapshot).await {
         Ok(status) => report.observe_status(&status),
         Err(error) => {
             report
@@ -4985,7 +5020,16 @@ mod tests {
                 super::schedule_sync_outbox_retry_wake(Duration::from_secs(30));
                 tokio::task::yield_now().await;
                 let snapshot = cli_owner_auth_snapshot();
+                let miss = super::SyncOutboxDrainBlocker::MissingAccessToken;
+                super::set_sync_cloud_access_blocker(&snapshot, miss);
+                let before_read = super::observed_missing_token(&snapshot);
+                super::set_sync_cloud_access_blocker(&snapshot, miss);
+                super::retire_missing_token(before_read);
+                let current_miss = super::observed_missing_token(&snapshot);
+                assert!(current_miss.is_some());
+                assert!(!super::sync_cloud_access_is_blocked(&snapshot));
                 super::block_sync_cloud_access(&snapshot);
+                super::retire_missing_token(current_miss);
                 let rejected = super::SYNC_OUTBOX_CLOUD_ACCESS.borrow().clone().unwrap();
                 super::set_sync_cloud_access_blocker(
                     &snapshot,

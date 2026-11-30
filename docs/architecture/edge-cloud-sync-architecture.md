@@ -185,7 +185,10 @@ the TUI reports the access problem, and records remain pending and immediately
 claimable after a new login. A delayed token lookup cannot undo a confirmed
 access rejection for the same login. Pausing delivery also retires any queued
 automatic-retry warning. A new retryable failure after sign-in can warn again.
-This pause is process-local: restart probes once
+A missing token also retires the automatic-retry warning. A later wake can
+probe for credentials again. Observing zero pending and zero in-flight
+records clears the observed missing-token warning even if a peer delivered them.
+The HTTP access pause is process-local: restart probes once
 again, while changes made by another process or silent permission changes do
 not wake an already-running client. A token rotation within the same login also
 needs an explicit sign-in to resume a blocked sync. Payment, request-timeout, locking, and

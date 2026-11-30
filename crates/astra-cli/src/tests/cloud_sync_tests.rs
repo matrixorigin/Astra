@@ -726,6 +726,16 @@ async fn post_login_retry_warning_rearms_only_after_confirmed_delivery() {
 #[serial_test::serial]
 #[tokio::test]
 async fn access_rejection_retires_queued_retry_until_a_new_failure_after_login() {
+    check_access_failure_retires_retry(false).await;
+}
+
+#[serial_test::serial]
+#[tokio::test]
+async fn missing_token_retires_queued_retry_until_a_new_failure_after_login() {
+    check_access_failure_retires_retry(true).await;
+}
+
+async fn check_access_failure_retires_retry(missing_token: bool) {
     use std::sync::{
         Arc,
         atomic::{AtomicU16, Ordering},
@@ -762,7 +772,7 @@ async fn access_rejection_retires_queued_retry_until_a_new_failure_after_login()
         tokio::time::timeout(std::time::Duration::from_secs(8), async {
             loop {
                 let report = cloud_sync::try_drain_sync_outbox(10).await;
-                if report.attempted > 0 {
+                if report.attempted > 0 || report.blocker.is_some() {
                     return report;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -776,15 +786,30 @@ async fn access_rejection_retires_queued_retry_until_a_new_failure_after_login()
         .await
         .unwrap()
         .unwrap();
-    status.store(403, Ordering::SeqCst);
-    let rejected = drain_when_ready().await;
-    assert_eq!(
-        rejected.blocker,
-        Some(cloud_sync::SyncOutboxDrainBlocker::CloudAccessRequired)
-    );
-    assert_eq!(rejected.remaining_unconfirmed, 1);
+    let credentials = crate::cli::cli_config::cli_utils::credentials_path();
+    let saved = temp.path().join("saved-credentials");
+    let (blocker, warning) = if missing_token {
+        std::fs::rename(&credentials, &saved).unwrap();
+        (
+            cloud_sync::SyncOutboxDrainBlocker::MissingAccessToken,
+            "no authenticated cloud token",
+        )
+    } else {
+        status.store(403, Ordering::SeqCst);
+        (
+            cloud_sync::SyncOutboxDrainBlocker::CloudAccessRequired,
+            "rejected",
+        )
+    };
+    let blocked = drain_when_ready().await;
+    assert_eq!(blocked.blocker, Some(blocker));
+    assert_eq!(blocked.remaining_unconfirmed, 1);
+    if missing_token {
+        assert_eq!(blocked.attempted, 0);
+        std::fs::rename(saved, credentials).unwrap();
+    }
     assert!(queued_retry().is_none());
-    assert!(next_warning(&mut warnings).await.contains("rejected"));
+    assert!(next_warning(&mut warnings).await.contains(warning));
     assert_quiet(&mut warnings).await;
     cloud_sync::clear_sync_cloud_access();
     status.store(503, Ordering::SeqCst);
@@ -2223,7 +2248,42 @@ async fn drain_empty_sync_outbox_does_not_require_cloud_credentials() {
     let _api = EnvVarGuard::set("ASTRA_API_URL", &server.uri());
     let _auth = install_test_cloud_auth(None);
 
+    cloud_sync::clear_sync_cloud_access();
+    let mut warnings = crate::tui::SyncWarningProbe::subscribe();
+    let store = SyncOutboxStore::local();
+    store
+        .enqueue_journal_event(session_journal::JournalEvent::config_change(
+            Some("settled-by-peer"),
+            "model",
+            "test",
+        ))
+        .unwrap();
+    assert_eq!(
+        cloud_sync::try_drain_sync_outbox(10).await.blocker,
+        Some(cloud_sync::SyncOutboxDrainBlocker::MissingAccessToken)
+    );
+    let queued = tokio::time::timeout(std::time::Duration::from_secs(3), warnings.queued())
+        .await
+        .unwrap()
+        .unwrap();
+    let record = store
+        .claim_ready_records(1, usize::MAX)
+        .unwrap()
+        .pop()
+        .unwrap();
+    // A peer claim is still outstanding. Only its acknowledgement settles the warning.
+    assert_eq!(
+        cloud_sync::try_drain_sync_outbox(10)
+            .await
+            .remaining_unconfirmed,
+        1
+    );
+    assert!(cloud_sync::subscribe_sync_cloud_access().borrow().is_some());
+    store
+        .acknowledge(&record.record_id, Some(&record.payload_hash))
+        .unwrap();
     let report = cloud_sync::try_drain_sync_outbox(10).await;
+    assert_eq!(queued(), None);
     assert!(report.cloud_configured);
     assert_eq!(report.attempted, 0);
     assert_eq!(report.remaining_ready, 0);
