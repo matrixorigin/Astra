@@ -18,19 +18,21 @@ use astra_turn_types::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use sqlx::{MySql, Row};
+use sqlx::Row;
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
     CancellationSafeTransaction, SessionContextCoordinator, SessionContextCoordinatorError,
     TransactionConnection, TransferWriterOutcome, WriterTransferRequestV1,
+    session_context_coordinator::{hash_receipt, load_database_receipt},
 };
 
 const MAX_ATTACHMENT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_HANDOFF_DEADLINE: Duration = Duration::from_secs(60 * 60);
 const MAX_IDEMPOTENCY_BYTES: usize = 512;
 const MAX_ACTIVE_ATTACHMENTS_PER_BRANCH: i64 = 64;
+const HANDOFF_TRANSITION_OPERATION: &str = "handoff_transition";
 
 #[derive(Debug, Error)]
 pub enum SessionHandoffError {
@@ -67,14 +69,8 @@ pub enum SessionHandoffError {
     ActiveRunsRemain { run_id: String },
     #[error("forced takeover effect evidence exceeds the bounded safety capacity")]
     EffectEvidenceCapacityExceeded,
-    #[error(
-        "local manifest {observed_manifest_root} diverges from Server head; fork is required (quarantine {quarantine_id})"
-    )]
-    ForkRequired {
-        quarantine_id: String,
-        observed_manifest_root: String,
-        current_manifest_root: Option<String>,
-    },
+    #[error("local manifest {observed_manifest_root} diverges from Server head; fork is required")]
+    ForkRequired { observed_manifest_root: String },
     #[error("handoff state requires repair: {0}")]
     NeedsRepair(String),
     #[error(transparent)]
@@ -114,9 +110,9 @@ pub struct AttachSessionOutcomeV1 {
 /// The identity of a logical read attachment is stable across observations.
 ///
 /// `after_manifest_root` and actor authority epochs describe the caller's
-/// current observation and are deliberately excluded. A Web page refresh must
-/// renew the same bounded attachment after a new turn instead of consuming a
-/// new attachment slot. The actor identity remains part of the fingerprint:
+/// current observation and are deliberately excluded. Reconnecting after a
+/// new turn can renew the same bounded attachment. The actor identity remains
+/// part of the fingerprint:
 /// two browser/device instances must never silently share a controller
 /// attachment, even when they observe the same Work branch. The authenticated
 /// SessionKey, surface, and placement also remain part of the identity.
@@ -236,44 +232,6 @@ impl DatabaseSessionHandoffService {
         Self { pool, coordinator }
     }
 
-    pub async fn list_handoff_events(
-        &self,
-        key: &SessionKeyV1,
-        limit: u32,
-    ) -> Result<Vec<SessionHandoffEventV1>, SessionHandoffError> {
-        key.validate()
-            .map_err(|error| SessionHandoffError::Invalid(error.to_string()))?;
-        let rows = sqlx::query(
-            "SELECT event_json, created_at
-             FROM session_handoff_events
-             WHERE isolation_domain = ? AND owner_user_id = ?
-               AND session_id = ? AND branch_id = ?
-             ORDER BY created_at DESC, handoff_id DESC, transition_seq DESC
-             LIMIT ?",
-        )
-        .bind(&key.isolation_domain)
-        .bind(&key.owner_user_id)
-        .bind(&key.session_id)
-        .bind(&key.branch_id)
-        .bind(i64::from(limit.clamp(1, 500)))
-        .fetch_all(self.pool.get())
-        .await
-        .map_err(|source| database_error("list_handoff_events", source))?;
-        rows.into_iter()
-            .map(|row| {
-                let transition: HandoffTransitionEventV1 =
-                    decode_json_row(&row, "event_json", "handoff event")?;
-                Ok(SessionHandoffEventV1 {
-                    from_state: transition.from_state,
-                    record: transition.record,
-                    created_at: row
-                        .try_get("created_at")
-                        .map_err(|source| database_error("decode_handoff_event_time", source))?,
-                })
-            })
-            .collect()
-    }
-
     /// Read the exact O(1) control CAS basis. This includes the global writer
     /// epoch even before the first canonical message is committed.
     pub async fn load_controller_basis(
@@ -298,8 +256,6 @@ impl DatabaseSessionHandoffService {
     ) -> Result<AttachSessionOutcomeV1, SessionHandoffError> {
         validate_attach_request(request)?;
         validate_duration(ttl, MAX_ATTACHMENT_TTL, "attachment TTL")?;
-        let request_hash = attach_request_hash(request)?;
-        let idempotency_hash = identity_hash("attach", &request.idempotency_key);
         let delta = match self
             .coordinator
             .load_manifest_delta(&request.key, request.after_manifest_root.as_deref())
@@ -311,24 +267,14 @@ impl DatabaseSessionHandoffService {
                     .after_manifest_root
                     .as_deref()
                     .expect("divergence requires an observed manifest root");
-                let current_head = self.coordinator.load_head(&request.key).await?;
-                let quarantine_id = quarantine_divergent_attachment(
-                    self.pool.get(),
-                    &request.key,
-                    observed_manifest_root,
-                    current_head.as_ref(),
-                    &idempotency_hash,
-                    &request_hash,
-                )
-                .await?;
                 return Err(SessionHandoffError::ForkRequired {
-                    quarantine_id,
                     observed_manifest_root: observed_manifest_root.to_owned(),
-                    current_manifest_root: current_head.map(|head| head.latest_manifest_root),
                 });
             }
             Err(error) => return Err(error.into()),
         };
+        let request_hash = attach_request_hash(request)?;
+        let idempotency_hash = identity_hash("attach", &request.idempotency_key);
         let mut tx = self.begin("begin_attach").await?;
 
         // All attachment mutations use the branch slot before touching an
@@ -844,7 +790,6 @@ impl DatabaseSessionHandoffService {
             .validate()
             .map_err(|error| SessionHandoffError::Invalid(error.to_string()))?;
         insert_handoff(&mut tx, &record, &idempotency_hash, &request_hash).await?;
-        insert_transition_event(&mut tx, None, &record, &request_hash).await?;
         sqlx::query(
             "UPDATE session_handoff_slots
              SET active_handoff_id = ?, updated_at = NOW(6)
@@ -977,30 +922,19 @@ impl DatabaseSessionHandoffService {
         let mut tx = self.begin("begin_transition_handoff").await?;
         let now = database_now_ms(&mut tx).await?;
 
-        if let Some(row) = sqlx::query(
-            "SELECT request_hash, event_json FROM session_handoff_events
-             WHERE isolation_domain = ? AND owner_user_id = ?
-               AND session_id = ? AND branch_id = ?
-               AND handoff_id = ? AND transition_seq = ?",
+        if let Some(record) = load_transition_retry(
+            &mut tx,
+            &request.key,
+            &request.handoff_id,
+            next_sequence,
+            &request_hash,
         )
-        .bind(&request.key.isolation_domain)
-        .bind(&request.key.owner_user_id)
-        .bind(&request.key.session_id)
-        .bind(&request.key.branch_id)
-        .bind(&request.handoff_id)
-        .bind(i64_from_u64("transition sequence", next_sequence)?)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|source| database_error("load_transition_retry", source))?
+        .await?
         {
-            verify_request_hash(&row, &request_hash)?;
-            let event: HandoffTransitionEventV1 =
-                decode_json_row(&row, "event_json", "handoff_transition")?;
-            validate_stored_handoff(&event.record, &request.key)?;
             tx.commit()
                 .await
                 .map_err(|source| database_error("commit_transition_retry", source))?;
-            return Ok(event.record);
+            return Ok(record);
         }
 
         let locked_run = lock_handoff_execution_scope(
@@ -1079,8 +1013,7 @@ impl DatabaseSessionHandoffService {
         record
             .validate()
             .map_err(|error| SessionHandoffError::Invalid(error.to_string()))?;
-        update_handoff(&mut tx, &record).await?;
-        insert_transition_event(&mut tx, Some(from), &record, &request_hash).await?;
+        update_handoff(&mut tx, &record, &request_hash).await?;
         if record.state.is_terminal() {
             clear_active_slot(&mut tx, &record.key, &record.handoff_id).await?;
         }
@@ -1100,8 +1033,6 @@ impl DatabaseSessionHandoffService {
         expected_transition_seq: u64,
         idempotency_key: &str,
     ) -> Result<SessionHandoffRecordV1, SessionHandoffError> {
-        validate_key_and_id(key, handoff_id)?;
-        validate_identity("idempotency key", idempotency_key, MAX_IDEMPOTENCY_BYTES)?;
         let request = TransitionSessionHandoffV1 {
             idempotency_key: idempotency_key.to_owned(),
             key: key.clone(),
@@ -1114,6 +1045,7 @@ impl DatabaseSessionHandoffService {
                 ..HandoffTransitionPatchV1::default()
             },
         };
+        validate_transition_request(&request)?;
         let request_hash = stable_hash(b"astra.activate-session-handoff.v1\0", &request)?;
         let next_sequence = expected_transition_seq
             .checked_add(1)
@@ -1121,30 +1053,13 @@ impl DatabaseSessionHandoffService {
         let mut tx = self.begin("begin_activate_handoff").await?;
         let now = database_now_ms(&mut tx).await?;
 
-        if let Some(row) = sqlx::query(
-            "SELECT request_hash, event_json FROM session_handoff_events
-             WHERE isolation_domain = ? AND owner_user_id = ?
-               AND session_id = ? AND branch_id = ?
-               AND handoff_id = ? AND transition_seq = ?",
-        )
-        .bind(&key.isolation_domain)
-        .bind(&key.owner_user_id)
-        .bind(&key.session_id)
-        .bind(&key.branch_id)
-        .bind(handoff_id)
-        .bind(i64_from_u64("transition sequence", next_sequence)?)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|source| database_error("load_activation_retry", source))?
+        if let Some(record) =
+            load_transition_retry(&mut tx, key, handoff_id, next_sequence, &request_hash).await?
         {
-            verify_request_hash(&row, &request_hash)?;
-            let event: HandoffTransitionEventV1 =
-                decode_json_row(&row, "event_json", "handoff_transition")?;
-            validate_stored_handoff(&event.record, key)?;
             tx.commit()
                 .await
                 .map_err(|source| database_error("commit_activation_retry", source))?;
-            return Ok(event.record);
+            return Ok(record);
         }
 
         let locked_run = lock_handoff_execution_scope(&mut tx, key, handoff_id, None, true).await?;
@@ -1218,8 +1133,7 @@ impl DatabaseSessionHandoffService {
         record
             .validate()
             .map_err(|error| SessionHandoffError::Invalid(error.to_string()))?;
-        update_handoff(&mut tx, &record).await?;
-        insert_transition_event(&mut tx, Some(from), &record, &request_hash).await?;
+        update_handoff(&mut tx, &record, &request_hash).await?;
         clear_active_slot(&mut tx, key, handoff_id).await?;
         tx.commit()
             .await
@@ -1345,19 +1259,6 @@ impl DatabaseSessionHandoffService {
             .await
             .map_err(|source| database_error(operation, source))
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct HandoffTransitionEventV1 {
-    from_state: Option<SessionHandoffStateV1>,
-    record: SessionHandoffRecordV1,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SessionHandoffEventV1 {
-    pub from_state: Option<SessionHandoffStateV1>,
-    pub record: SessionHandoffRecordV1,
-    pub created_at: chrono::NaiveDateTime,
 }
 
 fn validate_attach_request(request: &AttachSessionRequestV1) -> Result<(), SessionHandoffError> {
@@ -1673,62 +1574,6 @@ async fn seal_forced_takeover_effects(
     record.risk.effects_sealed_at_unix_ms = Some(now_unix_ms);
     record.status_detail = Some("forced_effects_sealed".into());
     Ok(())
-}
-
-async fn quarantine_divergent_attachment(
-    pool: &sqlx::Pool<MySql>,
-    key: &SessionKeyV1,
-    observed_manifest_root: &str,
-    current_head: Option<&SessionContextHeadV1>,
-    idempotency_hash: &str,
-    request_hash: &str,
-) -> Result<String, SessionHandoffError> {
-    let candidate_id = Uuid::new_v4().to_string();
-    let mut tx = CancellationSafeTransaction::begin(pool)
-        .await
-        .map_err(|source| database_error("begin_attachment_quarantine", source))?;
-    sqlx::query(
-        "INSERT IGNORE INTO session_attachment_quarantines
-         (isolation_domain, owner_user_id, session_id, branch_id, quarantine_id,
-          idempotency_hash, request_hash, observed_manifest_root,
-          current_manifest_root, reason)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'divergent_manifest')",
-    )
-    .bind(&key.isolation_domain)
-    .bind(&key.owner_user_id)
-    .bind(&key.session_id)
-    .bind(&key.branch_id)
-    .bind(&candidate_id)
-    .bind(idempotency_hash)
-    .bind(request_hash)
-    .bind(observed_manifest_root)
-    .bind(current_head.map(|head| head.latest_manifest_root.as_str()))
-    .execute(&mut *tx)
-    .await
-    .map_err(|source| database_error("insert_attachment_quarantine", source))?;
-    let row = sqlx::query(
-        "SELECT quarantine_id, request_hash
-         FROM session_attachment_quarantines
-         WHERE isolation_domain = ? AND owner_user_id = ?
-           AND session_id = ? AND branch_id = ? AND idempotency_hash = ?
-         FOR UPDATE",
-    )
-    .bind(&key.isolation_domain)
-    .bind(&key.owner_user_id)
-    .bind(&key.session_id)
-    .bind(&key.branch_id)
-    .bind(idempotency_hash)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|source| database_error("load_attachment_quarantine", source))?;
-    verify_request_hash(&row, request_hash)?;
-    let quarantine_id = row
-        .try_get("quarantine_id")
-        .map_err(|source| database_error("decode_attachment_quarantine", source))?;
-    tx.commit()
-        .await
-        .map_err(|source| database_error("commit_attachment_quarantine", source))?;
-    Ok(quarantine_id)
 }
 
 /// Share the execution admission fence before acquiring handoff/attachment
@@ -2304,7 +2149,9 @@ async fn insert_handoff(
 async fn update_handoff(
     tx: &mut CancellationSafeTransaction,
     record: &SessionHandoffRecordV1,
+    request_hash: &str,
 ) -> Result<(), SessionHandoffError> {
+    let record_json = to_json("handoff", record)?;
     let result = sqlx::query(
         "UPDATE session_handoffs
          SET state = ?, transition_seq = ?, deadline_ms = ?,
@@ -2315,7 +2162,7 @@ async fn update_handoff(
     .bind(state_name(record.state))
     .bind(i64_from_u64("transition sequence", record.transition_seq)?)
     .bind(record.deadline_unix_ms)
-    .bind(to_json("handoff", record)?)
+    .bind(&record_json)
     .bind(&record.key.isolation_domain)
     .bind(&record.key.owner_user_id)
     .bind(&record.key.session_id)
@@ -2329,39 +2176,63 @@ async fn update_handoff(
             "handoff row disappeared during transition".into(),
         ));
     }
-    Ok(())
-}
-
-async fn insert_transition_event(
-    tx: &mut CancellationSafeTransaction,
-    from_state: Option<SessionHandoffStateV1>,
-    record: &SessionHandoffRecordV1,
-    request_hash: &str,
-) -> Result<(), SessionHandoffError> {
-    let event = HandoffTransitionEventV1 {
-        from_state,
-        record: record.clone(),
-    };
     sqlx::query(
-        "INSERT INTO session_handoff_events
-         (isolation_domain, owner_user_id, session_id, branch_id, handoff_id,
-          transition_seq, request_hash, from_state, to_state, event_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO session_context_operation_receipts
+         (isolation_domain, owner_user_id, session_id, branch_id, operation_kind,
+          idempotency_hash, request_hash, receipt_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&record.key.isolation_domain)
     .bind(&record.key.owner_user_id)
     .bind(&record.key.session_id)
     .bind(&record.key.branch_id)
-    .bind(&record.handoff_id)
-    .bind(i64_from_u64("transition sequence", record.transition_seq)?)
+    .bind(HANDOFF_TRANSITION_OPERATION)
+    .bind(hash_receipt(
+        HANDOFF_TRANSITION_OPERATION,
+        &transition_receipt_key(&record.handoff_id, record.transition_seq),
+    ))
     .bind(request_hash)
-    .bind(from_state.map(state_name))
-    .bind(state_name(record.state))
-    .bind(to_json("handoff_transition", &event)?)
+    .bind(record_json)
     .execute(&mut **tx)
     .await
-    .map_err(|source| database_error("insert_handoff_event", source))?;
+    .map_err(|source| database_error("insert_handoff_transition_receipt", source))?;
     Ok(())
+}
+
+fn transition_receipt_key(handoff_id: &str, sequence: u64) -> String {
+    format!("{handoff_id}:{sequence}")
+}
+
+async fn load_transition_retry(
+    tx: &mut CancellationSafeTransaction,
+    key: &SessionKeyV1,
+    handoff_id: &str,
+    sequence: u64,
+    request_hash: &str,
+) -> Result<Option<SessionHandoffRecordV1>, SessionHandoffError> {
+    let record = load_database_receipt::<SessionHandoffRecordV1>(
+        tx,
+        key,
+        HANDOFF_TRANSITION_OPERATION,
+        &transition_receipt_key(handoff_id, sequence),
+        request_hash,
+    )
+    .await
+    .map_err(|error| match error {
+        SessionContextCoordinatorError::IdempotencyMismatch => {
+            SessionHandoffError::IdempotencyMismatch
+        }
+        other => other.into(),
+    })?;
+    if let Some(record) = &record {
+        validate_stored_handoff(record, key)?;
+        if record.handoff_id != handoff_id || record.transition_seq != sequence {
+            return Err(SessionHandoffError::NeedsRepair(
+                "stored handoff transition receipt identity mismatch".into(),
+            ));
+        }
+    }
+    Ok(record)
 }
 
 async fn clear_active_slot(
@@ -2661,8 +2532,6 @@ mod tests {
             .unwrap_or_else(|error| panic!("cleanup {table}: {error}"));
         }
         for table in [
-            "session_attachment_quarantines",
-            "session_handoff_events",
             "session_handoffs",
             "session_attachments",
             "session_handoff_slots",
@@ -3201,7 +3070,7 @@ mod tests {
             CoordinatorMutationV1::Applied { cursor } => cursor,
             other => panic!("unexpected commit outcome {other:?}"),
         };
-        let quarantine_id = match service
+        let error = service
             .attach_read_only(
                 &AttachSessionRequestV1 {
                     idempotency_key: "divergent-attachment".into(),
@@ -3214,29 +3083,29 @@ mod tests {
                 Duration::from_secs(60),
             )
             .await
-            .expect_err("divergent local root must not attach")
-        {
-            SessionHandoffError::ForkRequired { quarantine_id, .. } => quarantine_id,
-            other => panic!("unexpected divergent attach error {other:?}"),
-        };
-        let quarantine_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM session_attachment_quarantines
+            .expect_err("divergent local root must not attach");
+        assert!(matches!(
+            error,
+            SessionHandoffError::ForkRequired { observed_manifest_root }
+                if observed_manifest_root == "0".repeat(64)
+        ));
+        let attachments: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM session_attachments
              WHERE isolation_domain = ? AND owner_user_id = ?
-               AND session_id = ? AND branch_id = ? AND quarantine_id = ?",
+               AND session_id = ? AND branch_id = ?",
         )
         .bind(&key.isolation_domain)
         .bind(&key.owner_user_id)
         .bind(&key.session_id)
         .bind(&key.branch_id)
-        .bind(quarantine_id)
         .fetch_one(pool.get())
         .await
-        .expect("count quarantine");
-        assert_eq!(quarantine_count, 1);
+        .expect("count attachments after divergent request");
+        assert_eq!(attachments, 0);
         let source_attachment = service
             .attach_read_only(
                 &AttachSessionRequestV1 {
-                    idempotency_key: "source-attachment".into(),
+                    idempotency_key: "divergent-attachment".into(),
                     key: key.clone(),
                     actor: source_actor,
                     placement: SessionPlacementV1::Cli,
@@ -3761,29 +3630,47 @@ mod tests {
                 .expect("target reserve"),
             ReserveTurnOutcome::Reserved(_)
         ));
-        let event_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM session_handoff_events
+        let receipts: Vec<String> = sqlx::query_scalar(
+            "SELECT receipt_json FROM session_context_operation_receipts
              WHERE isolation_domain = ? AND owner_user_id = ?
-               AND session_id = ? AND branch_id = ? AND handoff_id = ?",
+               AND session_id = ? AND branch_id = ? AND operation_kind = ?",
         )
         .bind(&key.isolation_domain)
         .bind(&key.owner_user_id)
         .bind(&key.session_id)
         .bind(&key.branch_id)
-        .bind(&handoff.handoff_id)
-        .fetch_one(pool.get())
+        .bind(HANDOFF_TRANSITION_OPERATION)
+        .fetch_all(pool.get())
         .await
-        .expect("count handoff events");
-        assert_eq!(event_count, 8);
-        let handoff_events = service
-            .list_handoff_events(&key, 100)
-            .await
-            .expect("list typed handoff events");
-        assert_eq!(handoff_events.len(), 8);
+        .expect("load handoff receipts");
+        let mut receipts: Vec<SessionHandoffRecordV1> = receipts
+            .iter()
+            .map(|receipt| serde_json::from_str(receipt).expect("decode handoff receipt"))
+            .collect();
+        receipts.sort_unstable_by_key(|receipt| receipt.transition_seq);
+        assert_eq!(receipts.len(), 7);
+        assert_eq!(receipts.last(), Some(&handoff));
+        let mut historical_retry = TransitionSessionHandoffV1 {
+            idempotency_key: "validate".into(),
+            key: key.clone(),
+            handoff_id: handoff.handoff_id.clone(),
+            expected_state: SessionHandoffStateV1::Requested,
+            expected_transition_seq: 1,
+            next_state: SessionHandoffStateV1::Validating,
+            patch: HandoffTransitionPatchV1::default(),
+        };
         assert_eq!(
-            handoff_events.first().map(|event| event.record.state),
-            Some(SessionHandoffStateV1::Active)
+            service
+                .transition_handoff(&historical_retry)
+                .await
+                .expect("replay the first transition after activation"),
+            receipts[0],
         );
+        historical_retry.patch.status_detail = Some("different transition".into());
+        assert!(matches!(
+            service.transition_handoff(&historical_retry).await,
+            Err(SessionHandoffError::IdempotencyMismatch)
+        ));
         let rejected_old_writer: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM session_context_authority_events
              WHERE isolation_domain = ? AND owner_user_id = ?

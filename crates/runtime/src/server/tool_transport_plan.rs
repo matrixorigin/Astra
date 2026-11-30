@@ -14,7 +14,7 @@ pub(crate) enum EdgeTransportAttempt {
     AdmissionRejected(String),
     AdmissionOutcomeUnknown(String),
     TransportDisconnected,
-    Unavailable,
+    Unavailable(&'static str),
 }
 
 #[derive(Debug, Clone)]

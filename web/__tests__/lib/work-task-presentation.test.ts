@@ -21,7 +21,6 @@ function task(overrides: Partial<WorkTaskGraphItemV2> = {}): WorkTaskGraphItemV2
       blocker_kind: null,
       unavailable_capabilities: [],
     },
-    verification: { status: "unknown", latest_check: null },
     ...overrides,
   };
 }
@@ -46,74 +45,17 @@ const delivered: WorkTaskGraphItemV2["delivery"] = {
   unavailable_capabilities: [],
 };
 
-test("terminal execution, delivery, and verification remain independent", () => {
+test("terminal execution needs an explicit delivery result before completion", () => {
   const runOnly = task({ execution: terminalRun });
   expect(workTaskPresentation(runOnly).label).toBe("Result not reported");
   expect(isWorkTaskOpen(runOnly)).toBe(true);
   expect(workTaskNeedsAttention(runOnly)).toBe(true);
-
-  const deliveredWithoutEvidence = task({ execution: terminalRun, delivery: delivered });
-  expect(workTaskPresentation(deliveredWithoutEvidence).label).toBe("Needs verification");
-  expect(isWorkTaskOpen(deliveredWithoutEvidence)).toBe(true);
-
-  const checked = task({
-    execution: terminalRun,
-    delivery: delivered,
-    verification: {
-      status: "evidence_available",
-      latest_check: {
-        check_run_id: "check-1",
-        criterion: { criterion_id: "criterion-1", revision: 1 },
-        criterion_set_revision: 1,
-        graph_revision: 1,
-        verifier_kind: "test",
-        outcome: "passed",
-        coverage: "complete",
-        subject_revision: `sha256:${"a".repeat(64)}`,
-        evidence_ref_count: 1,
-        produced_at: "2026-08-04T00:00:00Z",
-        expires_at: null,
-        freshness: "current",
-      },
-    },
-  });
-  expect(workTaskPresentation(checked)).toMatchObject({
-    label: "Verified",
-    verified: true,
+  const completed = task({ execution: terminalRun, delivery: delivered });
+  expect(workTaskPresentation(completed)).toMatchObject({
+    label: "Completed",
     needsAttention: false,
   });
-  expect(isWorkTaskOpen(checked)).toBe(false);
-});
-
-test("passed evidence is not verified without complete durable coverage", () => {
-  const incomplete = task({
-    execution: terminalRun,
-    delivery: delivered,
-    verification: {
-      status: "evidence_available",
-      latest_check: {
-        check_run_id: "check-partial",
-        criterion: { criterion_id: "criterion-1", revision: 1 },
-        criterion_set_revision: 1,
-        graph_revision: 1,
-        verifier_kind: "test",
-        outcome: "passed",
-        coverage: "partial",
-        subject_revision: `sha256:${"a".repeat(64)}`,
-        evidence_ref_count: 1,
-        produced_at: "2026-08-04T00:00:00Z",
-        expires_at: null,
-        freshness: "current",
-      },
-    },
-  });
-
-  expect(workTaskPresentation(incomplete)).toMatchObject({
-    label: "Needs verification",
-    verified: false,
-    needsAttention: true,
-  });
-  expect(isWorkTaskOpen(incomplete)).toBe(true);
+  expect(isWorkTaskOpen(completed)).toBe(false);
 });
 
 test("typed blockers and failed attempts stay visible as open attention", () => {
@@ -137,7 +79,7 @@ test("typed blockers and failed attempts stay visible as open attention", () => 
     working: 0,
     planned: 0,
     attention: 2,
-    verified: 0,
+    completed: 0,
     open: 2,
   });
 });

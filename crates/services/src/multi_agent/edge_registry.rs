@@ -3,6 +3,7 @@
 //! Split from the monolithic `multi_agent.rs`.
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -11,8 +12,13 @@ use super::metrics::SharedMultiAgentMetrics;
 use crate::cancellation_safe_db::{CancellationSafePoolConnection, CancellationSafeTransaction};
 use crate::db_row::RowExt as EdgeRegistryDbRow;
 
+mod heartbeats;
+
 const CURRENT_READ_MAX_ATTEMPTS: u32 = 6;
 const CURRENT_READ_BASE_BACKOFF_MS: u64 = 25;
+pub(super) const AND_FRESH_EDGE_LEASE_SQL: &str =
+    " AND last_heartbeat_at >= DATE_SUB(NOW(6), INTERVAL 90 SECOND)";
+pub const EDGE_HEARTBEAT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const WORK_ATTESTATION_TOOL: &str = "bash";
 /// Server-validated support for Work attestation through the WebSocket relay.
 pub const WORK_ATTESTATION_CAPABILITY: &str = "work_workspace_attestation_v1";
@@ -244,7 +250,7 @@ fn heartbeat_generation_query<'q>(
 ) -> sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments> {
     sqlx::query(
         "UPDATE edge_agent_registry \
-         SET last_heartbeat_at = NOW(6), \
+         SET last_heartbeat_at = CASE WHEN edge_id = ? THEN NOW(6) ELSE last_heartbeat_at END, \
              registration_claim_expires_at = CASE \
                  WHEN registration_state = 2 AND edge_id = ? \
                       AND registration_claim_id = ? \
@@ -256,6 +262,7 @@ fn heartbeat_generation_query<'q>(
                 OR (registration_state = 2 AND edge_id = ? \
                     AND registration_claim_id = ?))",
     )
+    .bind(edge_id)
     .bind(edge_id)
     .bind(claim_id)
     .bind(user_id)
@@ -530,6 +537,22 @@ pub trait EdgeRegistryService: Send + Sync {
         registration_claim_id: Option<&str>,
     ) -> Result<(), HeartbeatError>;
 
+    /// Renew a published socket using the registry identity returned by its
+    /// registration. Durable stores can share this write across sockets.
+    async fn heartbeat_connected(
+        &self,
+        lease: &EdgeRegistrationLease,
+    ) -> Result<(), HeartbeatError> {
+        let edge = &lease.current;
+        self.heartbeat(
+            &edge.user_id,
+            &edge.edge_agent_id,
+            &edge.edge_id,
+            lease.claim_id.as_deref(),
+        )
+        .await
+    }
+
     /// Find the most-recently-active registry record for a given edge_agent_id,
     /// scoped to a workspace when `workspace_id` is `Some`.  Used by the
     /// cross-pod dispatch path to locate a sandbox edge registered under a
@@ -547,10 +570,21 @@ pub trait EdgeRegistryService: Send + Sync {
         workspace_id: Option<&str>,
     ) -> Result<Option<EdgeAgentRecord>, String>;
 
-    /// Find one active Edge owned by this exact user, agent identity, and
-    /// workspace scope. The owner predicate is part of the lookup contract so
-    /// callers never need to load a user's full registry to authorize one
-    /// execution binding.
+    /// Resolve a fresh, pinned agent within a known registry owner.
+    async fn find_by_user_and_agent(
+        &self,
+        user_id: &str,
+        edge_agent_id: &str,
+    ) -> Result<Option<EdgeAgentRecord>, String> {
+        Ok(self
+            .list_by_user(user_id)
+            .await?
+            .into_iter()
+            .find(|edge| edge.edge_agent_id == edge_agent_id))
+    }
+
+    /// Resolve the published identity for an exact owner, agent and workspace.
+    /// HTTP and WebSocket execution binding checks share the published view.
     async fn find_by_user_agent_and_workspace(
         &self,
         user_id: &str,
@@ -590,8 +624,17 @@ pub trait EdgeRegistryService: Send + Sync {
             .collect())
     }
 
-    /// List all registered edge agents for a user (for cross-pod dispatch routing).
+    /// List fresh published edges for a user (for cross-pod dispatch routing).
     async fn list_by_user(&self, user_id: &str) -> Result<Vec<EdgeAgentRecord>, String>;
+
+    /// Read fresh published connections with the durable store's clock.
+    /// A backend without a durable registry leaves status to the socket pool.
+    async fn list_connected_by_user(
+        &self,
+        _user_id: &str,
+    ) -> Result<Option<Vec<EdgeAgentRecord>>, String> {
+        Ok(None)
+    }
 
     /// Remove only the exact connection incarnation registered by this socket.
     /// Durable backends retain an inactive, non-routable owner row so a later
@@ -642,6 +685,7 @@ pub trait EdgeRegistryService: Send + Sync {
 pub struct DatabaseEdgeRegistryService {
     pool: sqlx::Pool<sqlx::MySql>,
     metrics: Option<SharedMultiAgentMetrics>,
+    heartbeat_batcher: Option<heartbeats::HeartbeatBatcher>,
 }
 
 impl DatabaseEdgeRegistryService {
@@ -649,19 +693,47 @@ impl DatabaseEdgeRegistryService {
         Self {
             pool,
             metrics: None,
+            heartbeat_batcher: None,
         }
     }
 
     pub fn from_shared(shared: &astra_core::SharedPool) -> Self {
-        Self {
-            pool: shared.get().clone(),
-            metrics: None,
-        }
+        Self::new(shared.get().clone())
     }
 
     pub fn with_metrics(mut self, metrics: SharedMultiAgentMetrics) -> Self {
         self.metrics = Some(metrics);
         self
+    }
+
+    pub fn with_batched_heartbeats(mut self) -> Self {
+        self.heartbeat_batcher = Some(heartbeats::HeartbeatBatcher::start(self.pool.clone()));
+        self
+    }
+
+    async fn find_owned_published_edge(
+        &self,
+        user_id: &str,
+        edge_agent_id: &str,
+        require_fresh_lease: bool,
+    ) -> Result<Option<EdgeAgentRecord>, String> {
+        let freshness = if require_fresh_lease {
+            AND_FRESH_EDGE_LEASE_SQL
+        } else {
+            ""
+        };
+        let lookup_sql = format!(
+            "SELECT {EDGE_AGENT_RECORD_COLUMNS} FROM edge_agent_registry \
+             WHERE user_id = ? AND edge_agent_id = ? AND registration_state = 1{freshness}"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(lookup_sql))
+            .bind(user_id)
+            .bind(edge_agent_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("edge_registry find_by_user_and_agent: {e}"))?;
+        let record = row.as_ref().map(decode_edge_agent_record).transpose()?;
+        Ok(record.filter(|edge| edge.user_id == user_id && edge.edge_agent_id == edge_agent_id))
     }
 
     async fn load_registration_state_for_update(
@@ -1057,7 +1129,8 @@ impl DatabaseEdgeRegistryService {
                         sqlx::query(
                             "UPDATE edge_agent_registry \
                              SET edge_id = ?, hostname = ?, worktree_path = ?, capabilities_json = ?, \
-                                 workspace_id = ?, materialization_id = ?, last_heartbeat_at = NOW(6), \
+                                 workspace_id = ?, materialization_id = ?, \
+                                 last_heartbeat_at = CASE WHEN registration_state = 2 THEN CAST(? AS DATETIME(6)) ELSE last_heartbeat_at END, \
                                  registration_claim_id = NULL, registration_claim_expires_at = NULL, \
                                  registration_state = 1, registration_previous_edge_id = NULL \
                              WHERE user_id = ? AND registry_id = ? AND registration_claim_id = ?",
@@ -1068,6 +1141,7 @@ impl DatabaseEdgeRegistryService {
                         .bind(&previous_capabilities)
                         .bind(&previous.workspace_id)
                         .bind(&previous.materialization_id)
+                        .bind(&previous.last_heartbeat_at)
                         .bind(&lease.current.user_id)
                         .bind(registry_id)
                         .bind(claim_id)
@@ -1692,13 +1766,9 @@ impl EdgeRegistryService for DatabaseEdgeRegistryService {
         edge_id_header: &str,
         registration_claim_id: Option<&str>,
     ) -> Result<(), HeartbeatError> {
-        // Guard on edge_id so a stale connection cannot refresh (or resurrect)
-        // the row after a newer connection has replaced it. register_or_update
-        // already set edge_id to the current connection's value, so we only
-        // touch last_heartbeat_at and never rewrite edge_id here. If a newer
-        // connection has taken over (edge_id differs), this matches 0 rows. A
-        // finalized current generation also remains healthy if releasing its
-        // durable claim had an outcome-unknown storage failure.
+        // A predecessor can settle its work while publication is pending.
+        // Only the current edge_id renews the lease. SQLx counts matched rows
+        // for a predecessor heartbeat, which leaves the timestamp unchanged.
         let mut connection = CancellationSafePoolConnection::acquire(&self.pool)
             .await
             .map_err(|e| HeartbeatError::StorageFailure(format!("edge heartbeat acquire: {e}")))?;
@@ -1736,6 +1806,28 @@ impl EdgeRegistryService for DatabaseEdgeRegistryService {
             };
         }
         Ok(())
+    }
+
+    async fn heartbeat_connected(
+        &self,
+        lease: &EdgeRegistrationLease,
+    ) -> Result<(), HeartbeatError> {
+        let edge = &lease.current;
+        let _permit = if let Some(batcher) = &self.heartbeat_batcher {
+            if batcher.renew(edge).await? {
+                return Ok(());
+            }
+            Some(batcher.recovery_permit().await)
+        } else {
+            None
+        };
+        self.heartbeat(
+            &edge.user_id,
+            &edge.edge_agent_id,
+            &edge.edge_id,
+            lease.claim_id.as_deref(),
+        )
+        .await
     }
     #[tracing::instrument(skip(self), fields(user_id = %user_id, edge_agent_id = %edge_agent_id))]
     async fn unregister_generation(
@@ -1857,7 +1949,8 @@ impl EdgeRegistryService for DatabaseEdgeRegistryService {
             "SELECT {EDGE_AGENT_RECORD_COLUMNS} FROM edge_agent_registry \
              WHERE edge_agent_id = ? \
                AND registration_state = 1 \
-               AND ((? IS NOT NULL AND workspace_id = ?) OR (? IS NULL AND workspace_id IS NULL)) \
+               AND ((? IS NOT NULL AND workspace_id = ?) OR (? IS NULL AND workspace_id IS NULL))\
+               {AND_FRESH_EDGE_LEASE_SQL} \
              ORDER BY last_heartbeat_at DESC LIMIT 1"
         );
         let row = sqlx::query(sqlx::AssertSqlSafe(lookup_sql))
@@ -1873,45 +1966,47 @@ impl EdgeRegistryService for DatabaseEdgeRegistryService {
     }
 
     #[tracing::instrument(skip(self), fields(user_id = %user_id, edge_agent_id = %edge_agent_id))]
+    async fn find_by_user_and_agent(
+        &self,
+        user_id: &str,
+        edge_agent_id: &str,
+    ) -> Result<Option<EdgeAgentRecord>, String> {
+        self.find_owned_published_edge(user_id, edge_agent_id, true)
+            .await
+    }
+
     async fn find_by_user_agent_and_workspace(
         &self,
         user_id: &str,
         edge_agent_id: &str,
         workspace_id: Option<&str>,
     ) -> Result<Option<EdgeAgentRecord>, String> {
-        let lookup_sql = format!(
-            "SELECT {EDGE_AGENT_RECORD_COLUMNS} FROM edge_agent_registry \
-             WHERE user_id = ? AND edge_agent_id = ? \
-               AND registration_state = 1 \
-               AND ((? IS NOT NULL AND workspace_id = ?) OR (? IS NULL AND workspace_id IS NULL)) \
-             LIMIT 1"
-        );
-        let row = sqlx::query(sqlx::AssertSqlSafe(lookup_sql))
-            .bind(user_id)
-            .bind(edge_agent_id)
-            .bind(workspace_id)
-            .bind(workspace_id)
-            .bind(workspace_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| format!("edge_registry find_by_user_agent_and_workspace: {e}"))?;
-        row.as_ref().map(decode_edge_agent_record).transpose()
+        Ok(self
+            .find_owned_published_edge(user_id, edge_agent_id, false)
+            .await?
+            .filter(|edge| edge.workspace_id.as_deref() == workspace_id))
     }
 
     #[tracing::instrument(skip(self), fields(user_id = %user_id))]
     async fn list_by_user(&self, user_id: &str) -> Result<Vec<EdgeAgentRecord>, String> {
         let list_sql = format!(
-            "SELECT {EDGE_AGENT_RECORD_COLUMNS} FROM edge_agent_registry \
-             WHERE user_id = ? AND registration_state = 1 \
+            "SELECT {EDGE_AGENT_RECORD_COLUMNS} FROM edge_agent_registry
+             WHERE registration_state = 1 AND user_id = ?{AND_FRESH_EDGE_LEASE_SQL}
              ORDER BY last_heartbeat_at DESC"
         );
         let rows = sqlx::query(sqlx::AssertSqlSafe(list_sql))
             .bind(user_id)
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| format!("edge_registry list_by_user: {e}"))?;
-
+            .map_err(|e| format!("edge_registry list published edges: {e}"))?;
         rows.iter().map(decode_edge_agent_record).collect()
+    }
+
+    async fn list_connected_by_user(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<Vec<EdgeAgentRecord>>, String> {
+        self.list_by_user(user_id).await.map(Some)
     }
 
     #[tracing::instrument(skip(self), fields(user_id = %user_id))]
@@ -1922,7 +2017,7 @@ impl EdgeRegistryService for DatabaseEdgeRegistryService {
     ) -> Result<Vec<EdgeAgentRecord>, String> {
         let list_sql = format!(
             "SELECT {EDGE_AGENT_RECORD_COLUMNS} FROM edge_agent_registry \
-             WHERE user_id = ? AND registration_state = 1 \
+             WHERE user_id = ? AND registration_state = 1{AND_FRESH_EDGE_LEASE_SQL} \
                AND workspace_id IS NULL \
                AND materialization_id IS NOT NULL \
                AND CHAR_LENGTH(TRIM(materialization_id)) > 0 \

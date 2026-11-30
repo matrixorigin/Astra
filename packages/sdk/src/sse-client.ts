@@ -1,27 +1,36 @@
 import type { StreamEvent, ConnectionState, SSEClientOptions } from './types';
 import { headersInitToRecord } from './http';
 
+/** Astra's Chat and Work streams send a heartbeat during idle execution. */
+export const ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS = 300_000;
+
+function allowsObservationRetry(status: number): boolean {
+  return status < 400 || status >= 500 || status === 408 || status === 429;
+}
+
 /** Read Axum-style `{ detail }` or common `{ message, error }` from a failed fetch body. */
 export async function readHttpErrorMessage(response: Response): Promise<string> {
-  const statusLine = `${response.status} ${response.statusText}`.trim();
   try {
-    const text = await response.text();
-    if (!text?.trim()) return statusLine;
-    try {
-      const j = JSON.parse(text) as { detail?: string; message?: string; error?: string | { message?: string } };
-      if (typeof j.detail === 'string' && j.detail) return j.detail;
-      if (typeof j.message === 'string' && j.message) return j.message;
-      if (typeof j.error === 'string' && j.error) return j.error;
-      if (j.error && typeof j.error === 'object' && typeof j.error.message === 'string') {
-        return j.error.message;
-      }
-    } catch {
-      return text;
-    }
-    return text;
+    return decodeHttpErrorMessage(response, await response.text());
   } catch {
-    return statusLine;
+    return decodeHttpErrorMessage(response, '');
   }
+}
+
+function decodeHttpErrorMessage(response: Response, text: string): string {
+  if (!text?.trim()) return `${response.status} ${response.statusText}`.trim();
+  try {
+    const json = JSON.parse(text) as { detail?: string; message?: string; error?: string | { message?: string } };
+    if (typeof json.detail === 'string' && json.detail) return json.detail;
+    if (typeof json.message === 'string' && json.message) return json.message;
+    if (typeof json.error === 'string' && json.error) return json.error;
+    if (json.error && typeof json.error === 'object' && typeof json.error.message === 'string') {
+      return json.error.message;
+    }
+  } catch {
+    // A completed response can have a plain text or malformed JSON body.
+  }
+  return text;
 }
 
 /** Parse buffered SSE using the same framing as the HTTP stream. */
@@ -46,8 +55,7 @@ function collectSseReplay() {
     }
     const event = parseSseEvent(data);
     if (event === undefined) throw new TypeError('Invalid SSE event JSON');
-    if (!event || typeof event !== 'object' || Array.isArray(event) ||
-        typeof event.type !== 'string') throw new TypeError('Invalid SSE event envelope');
+    if (!isSseEventEnvelope(event)) throw new TypeError('Invalid SSE event envelope');
     events.push(event);
   });
   return {
@@ -83,7 +91,8 @@ export async function readSseReplay(
     }
     return result;
   } finally {
-    await reader.cancel().catch(() => {});
+    // A tee may keep cancellation pending until its other consumer finishes.
+    void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }
@@ -95,6 +104,11 @@ function parseSseEvent(data: string): StreamEvent | undefined {
     // Ignore malformed JSON.
     return undefined;
   }
+}
+
+function isSseEventEnvelope(event: unknown): event is StreamEvent {
+  return event !== null && typeof event === 'object' && !Array.isArray(event)
+    && 'type' in event && typeof event.type === 'string' && event.type.trim() !== '';
 }
 
 /** Shared incremental line/data framing for buffered and live SSE consumers. */
@@ -255,6 +269,7 @@ export class SSEClient {
         headers = headersInitToRecord(headers, { 'Content-Type': 'application/json' });
       }
 
+      this.resetHeartbeatTimer();
       response = await (this.options.transport ?? fetch)(this.options.url, {
         method: this.options.method ?? 'GET',
         headers,
@@ -263,19 +278,23 @@ export class SSEClient {
       });
 
       if (this.closed || linkedSignal.aborted) return;
+      if (heartbeatController.signal.aborted) throw heartbeatController.signal.reason;
+      this.resetHeartbeatTimer();
       if (!response.ok) {
         if (this.options.decodeHttpError) {
           const event = await this.options.decodeHttpError(response);
           if (this.closed || linkedSignal.aborted) return;
+          if (heartbeatController.signal.aborted) throw heartbeatController.signal.reason;
           this.options.onStateChange?.('error');
           if (this.closed || linkedSignal.aborted) return;
           this.options.onEvent(event);
           return;
         }
-        const detail = await readHttpErrorMessage(response);
+        const detail = decodeHttpErrorMessage(response, await response.text());
         if (this.closed || linkedSignal.aborted) return;
-        if (response.status >= 400 && response.status < 500 && response.status !== 408
-          && (this.options.method === 'POST' || response.status !== 429)) {
+        if (heartbeatController.signal.aborted) throw heartbeatController.signal.reason;
+        if (!allowsObservationRetry(response.status)
+          || (this.options.method === 'POST' && response.status === 429)) {
           this.options.onStateChange?.('error');
           if (this.closed || linkedSignal.aborted) return;
           this.options.onEvent({
@@ -290,7 +309,7 @@ export class SSEClient {
       }
 
       this.options.onStateChange?.('connected');
-      await this.readStream(response.body, linkedSignal, heartbeatController);
+      await this.readStream(response.body, linkedSignal);
       if (linkedSignal.aborted) return;
       if (heartbeatController.signal.aborted && !this.sawStreamCompletion) {
         throw new Error('Heartbeat timeout');
@@ -300,22 +319,28 @@ export class SSEClient {
         this.options.onStateChange?.('disconnected');
       }
     } catch (err) {
+      if (this.heartbeatController === heartbeatController) this.clearHeartbeatTimer();
       if (this.closed || linkedSignal.aborted || this.sawStreamCompletion) return;
       const message = err instanceof Error ? err.message : 'Unknown error';
+      const timeoutPhase = !response ? 'waiting for response headers'
+        : response.ok ? 'without heartbeat' : 'reading the HTTP error response';
+      const retryable = this.options.method !== 'POST' && this.retryCount < this.options.maxRetries
+        && (!response || response.ok || allowsObservationRetry(response.status));
       this.options.onStateChange?.('error');
       if (this.closed || linkedSignal.aborted) return;
       this.options.onEvent({
         type: 'error',
         ...(response && !response.ok ? { http_status: response.status } : {}),
         message: heartbeatController.signal.aborted
-          ? `Connection timed out after ${this.options.heartbeatTimeoutMs}ms without heartbeat`
+          ? `Connection timed out after ${this.options.heartbeatTimeoutMs}ms ${timeoutPhase}`
           : `Connection error: ${message}`,
         code: 'stream_observation_interrupted',
         error_kind: 'stream_transport',
-        retryable: this.options.method !== 'POST' && this.retryCount < this.options.maxRetries,
+        retryable,
       } as StreamEvent);
-      retry = await this.maybeRetry(linkedSignal);
+      if (retryable) retry = await this.maybeRetry(linkedSignal);
     } finally {
+      if (this.heartbeatController === heartbeatController) this.clearHeartbeatTimer();
       fetchSignal.dispose();
       linked.dispose();
     }
@@ -331,9 +356,7 @@ export class SSEClient {
     this.options.onStateChange?.('disconnected');
   }
 
-  private async readStream(
-    body: ReadableStream<Uint8Array>, signal: AbortSignal, heartbeatController: AbortController,
-  ): Promise<void> {
+  private async readStream(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<void> {
     if (signal.aborted) return;
     const reader = body.getReader();
     // Preserve the BOM here; SseDataParser owns removing exactly one leading BOM.
@@ -350,7 +373,6 @@ export class SSEClient {
     let streamError: unknown;
 
     try {
-      this.resetHeartbeatTimer();
       while (!this.closed && !signal.aborted && !this.sawStreamCompletion) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -372,13 +394,10 @@ export class SSEClient {
         parser.push(decoder.decode());
         parser.finish();
       }
-      // close() already cleared the cancelled attempt's timer. A replacement
-      // connection may now own the shared timer.
-      if (this.heartbeatController === heartbeatController) this.clearHeartbeatTimer();
       if (this.sawStreamCompletion) {
         // DONE owns observation closure; release an otherwise open response body.
         // A trailing reset/cancel error cannot replace the selected closure.
-        await reader.cancel().catch(() => {});
+        void reader.cancel().catch(() => {});
       }
       reader.releaseLock();
     }
@@ -403,10 +422,11 @@ export class SSEClient {
     const event = parseSseEvent(data);
     if (event === undefined) return;
     try {
-      this.resetHeartbeatTimer();
+      // A parseable payload still reaches the consumer's protocol validator.
+      if (isSseEventEnvelope(event)) this.resetHeartbeatTimer();
       this.options.onEvent(event);
     } catch {
-      // Preserve the existing tolerance for invalid events or callback errors.
+      // A consumer callback cannot terminate the transport.
     }
   }
 
@@ -430,10 +450,10 @@ export class SSEClient {
   }
 
   private async maybeRetry(signal: AbortSignal): Promise<boolean> {
-    this.retryCount++;
-    if (this.closed || signal.aborted || this.options.method === 'POST' || this.retryCount > this.options.maxRetries) return false;
+    if (this.closed || signal.aborted) return false;
 
-    const delay = this.options.retryDelayMs * Math.pow(1.5, this.retryCount - 1);
+    const delay = this.options.retryDelayMs * Math.pow(1.5, this.retryCount);
+    this.retryCount++;
     await new Promise<void>((resolve) => {
       const finish = () => {
         clearTimeout(timer);

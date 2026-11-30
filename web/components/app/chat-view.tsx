@@ -261,6 +261,7 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
   useEffect(
     () =>
       subscribeChatLifecycleChange((event) => {
+        if (event.action === "create") return;
         if (event.action === "clearArchived") {
           if (isArchived) {
             router.replace(chatListHref);

@@ -37,7 +37,18 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
         .expect("repeated core schema bootstrap");
 
     let schema = current_schema(&pool).await;
+    let manifest = load_core_schema_table_contracts(pool.get()).await.unwrap();
     for retired in [
+        "astra_schema_bootstrap_leases",
+        "astra_schema_table_contracts",
+        "auth_roles",
+        "auth_user_roles",
+        "maintenance_sweep_cursors",
+        "work_goal_revisions",
+        "work_proposal_trigger_attempts",
+        "work_runtime_event_outbox",
+        "work_runtime_event_outbox_slots",
+        "work_terminal_cuts",
         "agent_agents",
         "user_skill_sources",
         "user_skill_versions",
@@ -51,14 +62,10 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
             column_names(&pool, &schema, retired).await.is_empty(),
             "retired table {retired}"
         );
-        let claims: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM astra_schema_table_contracts WHERE table_name = ?",
-        )
-        .bind(retired)
-        .fetch_one(pool.get())
-        .await
-        .unwrap();
-        assert_eq!(claims, 0, "retired table authority {retired}");
+        assert!(
+            manifest.iter().all(|table| table.name != retired),
+            "retired table authority {retired}"
+        );
     }
     assert!(
         !column_names(&pool, &schema, "session_artifacts")
@@ -159,14 +166,8 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
     let contracts = load_core_schema_table_contracts(pool.get())
         .await
         .expect("load generated core schema table authority");
-    let model_claim_hash = contracts
-        .iter()
-        .find(|table| table.name == "user_llm_models")
-        .unwrap()
-        .ddl_sha256
-        .clone();
     assert!(
-        contracts.len() >= 90,
+        contracts.len() == 66,
         "bootstrap must publish the complete generated authority, got {} claims",
         contracts.len()
     );
@@ -178,13 +179,15 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
     assert!(missing.is_empty(), "missing catalog tables: {missing:?}");
     assert!(contracts.iter().all(|table| table.ddl_sha256.len() == 64));
     for expected in [
-        "work_proposal_sequences",
-        "work_proposals",
+        "work_branches",
+        "work_events",
+        "work_graph_revisions",
+        "session_handoffs",
         "auth_refresh_tokens",
     ] {
         assert!(
             contracts.iter().any(|table| table.name == expected),
-            "canonical proposal owner is missing from schema authority: {expected}"
+            "canonical storage owner is missing from schema authority: {expected}"
         );
         assert!(
             existing.contains(expected),
@@ -192,6 +195,26 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
         );
     }
     for retired in [
+        "work_criterion_revisions",
+        "work_criterion_sets",
+        "work_check_runs",
+        "work_acceptance_decisions",
+        "work_current_gap_acceptances",
+        "work_proposals",
+        "work_event_sequences",
+        "session_handoff_events",
+        "runtime_llm_trusted_domains",
+        "llm_provider_admission_windows",
+        "session_device_lease_events",
+        "skill_settings",
+        "skill_resource_bindings",
+        "llm_provider_admission_pacing",
+        "work_proposal_sequences",
+        "work_recovery_points",
+        "session_artifact_content_chunks",
+        "session_artifact_content_refs",
+        "session_artifact_content_upload_leases",
+        "session_artifact_content_reservations",
         "context_manifests",
         "context_manifest_items",
         "work_patch_artifacts",
@@ -260,51 +283,29 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
     for retired in ["thinking_capability", "thinking_probe_error"] {
         assert!(!model_columns.iter().any(|column| column == retired));
     }
-    let proposal_columns = column_names(&pool, &schema, "work_proposals").await;
-    for expected in [
-        "proposal_kind",
-        "criterion_count",
-        "item_change_count",
-        "dependency_change_count",
-        "resolution_ref",
-        "result_work_revision",
-        "result_criteria_set_revision",
-        "result_branch_revision",
-        "result_graph_revision",
+    let graph = column_names(&pool, &schema, "work_graph_revisions").await;
+    for expected in ["patch_ref", "patch_hash", "result_branch_revision"] {
+        assert!(graph.iter().any(|column| column == expected));
+    }
+    let work = column_names(&pool, &schema, "works").await;
+    for expected in ["last_event_seq", "retained_from_event_seq", "last_event_at"] {
+        assert!(work.iter().any(|column| column == expected));
+    }
+    let branch_columns = column_names(&pool, &schema, "work_branches").await;
+    for retired in [
+        "last_proposal_seq",
+        "pending_count",
+        "criteria_set_revision_ref",
     ] {
         assert!(
-            proposal_columns.iter().any(|column| column == expected),
-            "work_proposals is missing acceptance fact {expected}"
+            !branch_columns.iter().any(|column| column == retired),
+            "fresh Work branches must omit the retired column {retired}"
         );
     }
-    for retired in ["addition_count", "dependency_count"] {
-        assert!(
-            !proposal_columns.iter().any(|column| column == retired),
-            "retired additive-only proposal column must not survive the clean schema cut: {retired}"
-        );
-    }
-    assert!(
-        !column_names(&pool, &schema, "work_proposal_sequences")
-            .await
-            .iter()
-            .any(|column| column == "pending_count"),
-        "pending rows are the sole bounded queue truth; do not restore a mutable counter"
-    );
     assert_eq!(
         index_columns(&pool, &schema, "work_branches", "uq_work_branches_session").await,
         ["owner_id", "session_id"],
         "session-to-Work lookup must be owner-scoped and index-bounded"
-    );
-    assert_eq!(
-        index_columns(
-            &pool,
-            &schema,
-            "work_runtime_event_outbox_slots",
-            "idx_work_runtime_event_pending",
-        )
-        .await,
-        ["has_pending", "updated_at", "owner_id", "work_id"],
-        "runtime projection polling must scale with dirty Work, not retained Work"
     );
     assert_eq!(
         unique_key_columns(
@@ -317,40 +318,27 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
         ["owner_id", "attempt_id"],
         "attempt identity must be owner-scoped and independent of its execution carrier"
     );
-    let attempt_columns = column_names(&pool, &schema, "work_item_attempts").await;
-    for retired in ["terminal_graph_revision", "terminal_control_epoch"] {
-        assert!(
-            !attempt_columns.iter().any(|column| column == retired),
-            "terminal authority must not be split across nullable attempt column {retired}"
+    for column in ["terminal_graph_revision", "terminal_control_epoch"] {
+        assert_eq!(
+            column_nullable(&pool, &schema, "work_item_attempts", column).await,
+            Some(true)
         );
     }
-    assert_eq!(
-        column_names(&pool, &schema, "work_terminal_cuts").await,
-        [
-            "owner_id",
-            "work_id",
-            "branch_id",
-            "graph_revision",
-            "attempt_id",
-            "control_epoch",
-        ],
-        "terminal cut must remain one minimal, non-null authority relation"
-    );
-    assert_eq!(
-        primary_key_columns(&pool, &schema, "work_terminal_cuts").await,
-        ["owner_id", "work_id", "branch_id", "graph_revision"],
-        "one Work branch graph revision can have exactly one terminal settlement"
-    );
     assert_eq!(
         unique_key_columns(
             &pool,
             &schema,
-            "work_terminal_cuts",
-            "uq_work_terminal_cut_attempt",
+            "work_item_attempts",
+            "uq_work_attempt_terminal_graph"
         )
         .await,
-        ["owner_id", "attempt_id"],
-        "one immutable attempt can publish at most one terminal graph cut"
+        [
+            "owner_id",
+            "work_id",
+            "branch_id",
+            "terminal_graph_revision"
+        ],
+        "one attempt can publish the terminal result for a branch graph"
     );
     assert_eq!(
         index_columns(
@@ -382,13 +370,15 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
     .unwrap();
     assert_eq!(contracts, 1, "repeated bootstrap must remain idempotent");
 
-    // An interrupted fresh bootstrap can leave canonical tables and claims,
-    // no readiness marker, and an expired lease. It must be safe to retry.
+    // A crashed bootstrap may leave incomplete tables and an expired lease.
+    // The same component row owns the lease and publishes readiness atomically.
     for sql in [
-        "DELETE FROM astra_schema_contracts WHERE component = 'astra-core'",
-        "DELETE FROM astra_schema_table_contracts WHERE table_name = 'conversation_manifest_nodes'",
+        "UPDATE astra_schema_contracts
+         SET contract_version = NULL, table_manifest_json = NULL, completed_at = NULL,
+             bootstrap_holder_id = 'crashed-owner',
+             bootstrap_expires_at = DATE_SUB(NOW(6), INTERVAL 1 SECOND)
+         WHERE component = 'astra-core'",
         "DROP TABLE conversation_manifest_nodes",
-        "INSERT INTO astra_schema_bootstrap_leases (component, holder_id, lease_expires_at) VALUES ('astra-core', 'crashed-owner', DATE_SUB(NOW(6), INTERVAL 1 SECOND))",
     ] {
         sqlx::query(sql).execute(pool.get()).await.unwrap();
     }
@@ -530,7 +520,7 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
             );
             if !completed {
                 let ready: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM astra_schema_contracts WHERE component='astra-core'",
+                    "SELECT COUNT(*) FROM astra_schema_contracts WHERE component='astra-core' AND contract_version IS NOT NULL",
                 )
                 .fetch_one(pool.get())
                 .await
@@ -543,28 +533,39 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
             .await
             .unwrap();
     }
-    for completed in [true, false] {
-        if !completed {
-            sqlx::query("DELETE FROM astra_schema_contracts WHERE component='astra-core'")
-                .execute(pool.get())
-                .await
-                .unwrap();
-        }
-        sqlx::query("UPDATE astra_schema_table_contracts SET ddl_sha256=? WHERE table_name='user_llm_models'").bind("a".repeat(64)).execute(pool.get()).await.unwrap();
-        assert!(
-            ensure_core_schema(&settings, &bootstrap_catalog)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("user_llm_models")
-        );
-        let unchanged: String = sqlx::query_scalar("SELECT ddl_sha256 FROM astra_schema_table_contracts WHERE table_name='user_llm_models'").fetch_one(pool.get()).await.unwrap();
-        assert_eq!(unchanged, "a".repeat(64));
-        sqlx::query("UPDATE astra_schema_table_contracts SET ddl_sha256=? WHERE table_name='user_llm_models'").bind(&model_claim_hash).execute(pool.get()).await.unwrap();
+    let manifest = load_core_schema_table_contracts(pool.get()).await.unwrap();
+    let mut invalid_manifest = manifest.clone();
+    invalid_manifest
+        .iter_mut()
+        .find(|table| table.name == "user_llm_models")
+        .unwrap()
+        .ddl_sha256 = "a".repeat(64);
+    let update_manifest =
+        "UPDATE astra_schema_contracts SET table_manifest_json = ? WHERE component = 'astra-core'";
+    sqlx::query(update_manifest)
+        .bind(serde_json::to_string(&invalid_manifest).unwrap())
+        .execute(pool.get())
+        .await
+        .unwrap();
+    assert!(
         ensure_core_schema(&settings, &bootstrap_catalog)
             .await
-            .unwrap();
-    }
+            .unwrap_err()
+            .to_string()
+            .contains("user_llm_models")
+    );
+    assert_eq!(
+        load_core_schema_table_contracts(pool.get()).await.unwrap(),
+        invalid_manifest
+    );
+    sqlx::query(update_manifest)
+        .bind(serde_json::to_string(&manifest).unwrap())
+        .execute(pool.get())
+        .await
+        .unwrap();
+    ensure_core_schema(&settings, &bootstrap_catalog)
+        .await
+        .unwrap();
     for (index, create, drop_index) in [
         (
             "uq_auth_refresh_browser_handle",
@@ -676,7 +677,7 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
     .execute(pool.get())
     .await
     .unwrap();
-    sqlx::query("ALTER TABLE auth_user_roles DROP INDEX idx_auth_user_roles_role_id")
+    sqlx::query("ALTER TABLE auth_users DROP INDEX idx_auth_users_admin")
         .execute(pool.get())
         .await
         .unwrap();
@@ -691,20 +692,15 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
             .await
             .expect_err("missing key must fail validation without repair")
             .to_string();
-        assert!(error.contains("idx_auth_user_roles_role_id"), "{error}");
+        assert!(error.contains("idx_auth_users_admin"), "{error}");
         assert!(
-            index_columns(
-                &pool,
-                &schema,
-                "auth_user_roles",
-                "idx_auth_user_roles_role_id"
-            )
-            .await
-            .is_empty()
+            index_columns(&pool, &schema, "auth_users", "idx_auth_users_admin")
+                .await
+                .is_empty()
         );
     }
     // Restore only this disposable fixture's index to isolate column drift.
-    sqlx::query("CREATE INDEX idx_auth_user_roles_role_id ON auth_user_roles (role_id)")
+    sqlx::query("CREATE INDEX idx_auth_users_admin ON auth_users (is_admin)")
         .execute(pool.get())
         .await
         .unwrap();
@@ -738,7 +734,7 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
         );
     }
     let markers: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM astra_schema_contracts WHERE component = 'astra-core'",
+        "SELECT COUNT(*) FROM astra_schema_contracts WHERE component = 'astra-core' AND contract_version IS NOT NULL",
     )
     .fetch_one(pool.get())
     .await
@@ -793,6 +789,13 @@ async fn schema_rationalization_runtime_contract() {
         "harness_snapshots",
         "session_state_item_events",
         "user_skill_evaluations",
+        "model_request_metric_shards",
+        "semantic_read_observations",
+        "semantic_read_observation_budgets",
+        "observation_identity_collisions",
+        "inference_routes",
+        "work_attention_receipts",
+        "session_attachment_quarantines",
         "prompt_chunks",
         "harness_sources",
         "harness_decisions",
@@ -810,61 +813,32 @@ async fn schema_rationalization_runtime_contract() {
         );
     }
 
-    let request_context = column_names(&pool, &schema, "model_request_context_events").await;
-    for expected in [
-        "event_id",
-        "user_id",
-        "attempt_id",
-        "invocation_id",
-        "event_stage",
-        "topology",
-        "provider",
-        "model_family",
-        "purpose",
-        "event_json",
-    ] {
-        assert!(
-            request_context.iter().any(|column| column == expected),
-            "model_request_context_events missing {expected}"
-        );
-    }
+    assert!(
+        !column_names(&pool, &schema, "inference_invocations")
+            .await
+            .iter()
+            .any(|name| name == "route_id"),
+        "route identity is derived from invocation identity"
+    );
+    assert_eq!(
+        column_names(&pool, &schema, "model_request_context_events").await,
+        [
+            "event_id",
+            "user_id",
+            "attempt_id",
+            "invocation_id",
+            "session_id",
+            "run_id",
+            "event_stage",
+            "terminal_status",
+            "event_json",
+            "created_at",
+        ]
+    );
     assert_eq!(
         primary_key_columns(&pool, &schema, "model_request_context_events").await,
         ["user_id", "event_id"],
         "model request context events must remain owner scoped"
-    );
-    let request_metric_totals = column_names(&pool, &schema, "model_request_metric_shards").await;
-    for expected in [
-        "metric_shard",
-        "topology",
-        "provider",
-        "model_family",
-        "purpose",
-        "terminal_status",
-        "requests",
-        "input_tokens",
-        "output_tokens",
-        "cache_read_tokens",
-        "cache_creation_tokens",
-    ] {
-        assert!(
-            request_metric_totals
-                .iter()
-                .any(|column| column == expected),
-            "model_request_metric_shards missing {expected}"
-        );
-    }
-    assert_eq!(
-        primary_key_columns(&pool, &schema, "model_request_metric_shards").await,
-        [
-            "metric_shard",
-            "topology",
-            "provider",
-            "model_family",
-            "purpose",
-            "terminal_status"
-        ],
-        "model request metric totals must remain bounded to explicit low-cardinality dimensions"
     );
     assert_eq!(
         primary_key_columns(&pool, &schema, "agent_sessions").await,
@@ -923,6 +897,16 @@ async fn schema_rationalization_runtime_contract() {
         ["user_id", "registry_id"],
         "edge registry identity must be owner-bound so registry_id lookups never scan across tenants"
     );
+    assert!(
+        index_columns(
+            &pool,
+            &schema,
+            "edge_agent_registry",
+            "idx_edge_registry_user_heartbeat",
+        )
+        .await
+        .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -934,23 +918,9 @@ async fn work_foundation_schema_has_single_owner_and_session_binding() {
     for (table, primary_key) in [
         ("works", &["owner_id", "work_id"][..]),
         (
-            "work_goal_revisions",
-            &["owner_id", "work_id", "revision"][..],
-        ),
-        (
-            "work_criterion_revisions",
-            &["owner_id", "work_id", "criterion_id", "revision"][..],
-        ),
-        (
-            "work_criterion_sets",
-            &["owner_id", "work_id", "revision"][..],
-        ),
-        (
             "work_graph_revisions",
             &["owner_id", "work_id", "revision"][..],
         ),
-        ("work_graph_sequences", &["owner_id", "work_id"][..]),
-        ("work_items", &["owner_id", "work_id", "item_id"][..]),
         (
             "work_item_revisions",
             &["owner_id", "work_id", "item_id", "revision"][..],
@@ -965,14 +935,6 @@ async fn work_foundation_schema_has_single_owner_and_session_binding() {
                 "work_item_revision",
                 "attempt_id",
             ][..],
-        ),
-        (
-            "work_terminal_cuts",
-            &["owner_id", "work_id", "branch_id", "graph_revision"][..],
-        ),
-        (
-            "work_proposal_trigger_attempts",
-            &["owner_id", "work_id", "branch_id", "proposal_id"][..],
         ),
         ("work_branches", &["owner_id", "work_id", "branch_id"][..]),
         (
@@ -1032,13 +994,6 @@ async fn work_foundation_schema_has_single_owner_and_session_binding() {
         "work_id must be a globally stable public identity"
     );
 
-    assert!(
-        column_names(&pool, &schema, "work_criterion_sets")
-            .await
-            .iter()
-            .any(|column| column == "member_count"),
-        "criterion-set summaries must not deserialize full manifests"
-    );
     let graph_columns = column_names(&pool, &schema, "work_graph_revisions").await;
     for expected in ["item_count", "edge_count"] {
         assert!(
@@ -1047,12 +1002,40 @@ async fn work_foundation_schema_has_single_owner_and_session_binding() {
         );
     }
     assert!(
-        column_names(&pool, &schema, "work_items")
+        column_names(&pool, &schema, "works")
             .await
             .iter()
-            .any(|column| column == "last_revision"),
-        "WorkItem identities require one global revision allocator across sibling branches"
+            .any(|column| column == "last_graph_revision"),
+        "the Work root allocates revisions across sibling branches"
     );
+    let branch_columns = column_names(&pool, &schema, "work_branches").await;
+    for expected in [
+        "subject_record_revision",
+        "subject_branch_revision",
+        "subject_graph_revision",
+        "subject_ref",
+        "subject_revision",
+        "subject_source_ref",
+        "subject_created_at",
+        "subject_updated_at",
+    ] {
+        assert!(branch_columns.iter().any(|column| column == expected));
+    }
+    for retired in [
+        "work_items",
+        "work_graph_sequences",
+        "work_branch_subjects",
+        "work_goal_revisions",
+        "work_proposal_trigger_attempts",
+        "work_runtime_event_outbox",
+        "work_runtime_event_outbox_slots",
+        "work_terminal_cuts",
+    ] {
+        assert!(
+            column_names(&pool, &schema, retired).await.is_empty(),
+            "fresh schema still contains {retired}"
+        );
+    }
     assert_eq!(
         index_columns(
             &pool,
@@ -1065,21 +1048,20 @@ async fn work_foundation_schema_has_single_owner_and_session_binding() {
         "accepted graph lookup must remain bounded after proposal pruning"
     );
     assert_eq!(
-        index_columns(
+        column_nullable(
             &pool,
             &schema,
-            "work_proposal_trigger_attempts",
-            "idx_work_proposal_trigger_attempt"
+            "work_establishment_operations",
+            "mutation_triggers_json"
         )
         .await,
-        [
-            "owner_id",
-            "work_id",
-            "branch_id",
-            "trigger_attempt_id",
-            "proposal_id"
-        ],
-        "trigger provenance lookup must remain owner and branch scoped"
+        Some(true),
+        "trigger provenance lives on the bounded establishment operation"
+    );
+    assert_eq!(
+        column_nullable(&pool, &schema, "works", "goal_text").await,
+        Some(false),
+        "the Work root owns its goal"
     );
     assert!(
         column_names(&pool, &schema, "work_item_revisions")
@@ -1094,16 +1076,11 @@ async fn work_foundation_schema_has_single_owner_and_session_binding() {
         .expect("load generated core schema table authority");
     for table in [
         "works",
-        "work_goal_revisions",
-        "work_criterion_revisions",
-        "work_criterion_sets",
+        "work_establishment_operations",
         "work_graph_revisions",
-        "work_graph_sequences",
-        "work_items",
         "work_item_revisions",
         "work_branches",
         "work_branch_deletion_operations",
-        "work_proposal_trigger_attempts",
     ] {
         let contract = contracts
             .iter()
@@ -1802,17 +1779,6 @@ async fn phase1_run_durability_schema_contract() {
         "one active handoff slot must be serialized by the complete SessionKey"
     );
     assert_eq!(
-        primary_key_columns(&pool, &schema, "session_attachment_quarantines").await,
-        [
-            "isolation_domain",
-            "owner_user_id",
-            "session_id",
-            "branch_id",
-            "quarantine_id"
-        ],
-        "divergent local roots must be quarantined inside the complete SessionKey"
-    );
-    assert_eq!(
         primary_key_columns(&pool, &schema, "session_attachments").await,
         [
             "isolation_domain",
@@ -1834,17 +1800,12 @@ async fn phase1_run_durability_schema_contract() {
         ],
         "handoff records must carry the complete SessionKey"
     );
-    assert_eq!(
-        primary_key_columns(&pool, &schema, "session_handoff_events").await,
-        [
-            "isolation_domain",
-            "owner_user_id",
-            "session_id",
-            "branch_id",
-            "handoff_id",
-            "transition_seq"
-        ],
-        "handoff transitions require an owner-scoped monotonic identity"
+    assert!(
+        !column_names(&pool, &schema, "session_handoffs")
+            .await
+            .iter()
+            .any(|column| column == "transition_receipts_json"),
+        "handoff rows must not accumulate transition receipt history",
     );
     assert_eq!(
         index_columns(
@@ -2027,51 +1988,6 @@ async fn phase2_web_hydration_schema_contract() {
         "device challenges must be owner-bound"
     );
 
-    let lease_events = column_names(&pool, &schema, "session_device_lease_events").await;
-    for expected in [
-        "lease_event_id",
-        "lease_id",
-        "user_id",
-        "session_id",
-        "device_id",
-        "device_fingerprint",
-        "event_type",
-        "reason",
-        "ended_at_server",
-    ] {
-        assert!(
-            lease_events.iter().any(|column| column == expected),
-            "session_device_lease_events missing {expected}"
-        );
-    }
-    assert_eq!(
-        primary_key_columns(&pool, &schema, "session_device_lease_events").await,
-        ["user_id", "lease_event_id"],
-        "session_device_lease_events primary key must carry the owner boundary"
-    );
-    assert_eq!(
-        index_columns(
-            &pool,
-            &schema,
-            "session_device_lease_events",
-            "idx_lease_events_owner_session_device"
-        )
-        .await,
-        ["user_id", "session_id", "device_id", "created_at"],
-        "device lease event session/device lookups must stay owner-bound"
-    );
-    assert!(
-        index_columns(
-            &pool,
-            &schema,
-            "session_device_lease_events",
-            "idx_lease_events_session_device"
-        )
-        .await
-        .is_empty(),
-        "session_device_lease_events must not keep ownerless session/device index idx_lease_events_session_device"
-    );
-
     let transcript_pk = primary_key_columns(&pool, &schema, "session_transcript_items").await;
     assert_eq!(
         transcript_pk,
@@ -2210,27 +2126,6 @@ async fn phase2_web_hydration_schema_contract() {
         ],
         "archived invocation replay must resolve one bounded identity-key range"
     );
-    assert_eq!(
-        primary_key_columns(&pool, &schema, "semantic_read_observations").await,
-        ["user_id", "session_id", "key_id"],
-        "semantic observations must be owner/session scoped and content addressed"
-    );
-    assert_eq!(
-        primary_key_columns(&pool, &schema, "semantic_read_observation_budgets").await,
-        ["user_id", "session_id"],
-        "semantic cache aggregate accounting must use its own owner/session lock instead of the session authority row"
-    );
-    assert_eq!(
-        index_columns(
-            &pool,
-            &schema,
-            "semantic_read_observations",
-            "idx_semantic_read_observations_session_state_access"
-        )
-        .await,
-        ["user_id", "session_id", "state", "last_accessed_at"],
-        "capacity and deterministic LRU operations require one session/state/access index"
-    );
 }
 
 #[tokio::test]
@@ -2301,43 +2196,6 @@ async fn transcript_source_identity_is_collation_unique_and_owner_session_scoped
         .execute(pool.get())
         .await
         .unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
-async fn observation_collision_schema_contract() {
-    let pool = common::setup_pool().await;
-    let schema = current_schema(&pool).await;
-    let collisions = column_names(&pool, &schema, "observation_identity_collisions").await;
-    for expected in [
-        "user_id",
-        "identity_kind",
-        "identity_id",
-        "stored_payload_hash",
-        "attempted_payload_hash",
-        "collision_count",
-        "expires_at",
-    ] {
-        assert!(
-            collisions.iter().any(|column| column == expected),
-            "observation_identity_collisions missing {expected}"
-        );
-    }
-    assert_eq!(
-        primary_key_columns(&pool, &schema, "observation_identity_collisions").await,
-        ["user_id", "identity_kind", "identity_id"],
-        "collision receipts must have one bounded row per tenant-scoped identity"
-    );
-    assert_eq!(
-        index_columns(
-            &pool,
-            &schema,
-            "observation_identity_collisions",
-            "idx_observation_collisions_expiry"
-        )
-        .await,
-        ["expires_at", "user_id", "identity_kind", "identity_id"]
-    );
 }
 
 #[tokio::test]

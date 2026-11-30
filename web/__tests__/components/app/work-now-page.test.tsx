@@ -21,11 +21,7 @@ const page: WorkCatalogPageV1 = {
       delivery_branch_revision: 2,
       graph_revision: 2,
       graph_item_count: 3,
-      pending_decision_count: 1,
       event_head: 4,
-      seen_through_event_seq: 3,
-      unseen_event_count: 1,
-      attention: "needs_review",
       delivery_branch_activity: "waiting",
       created_at: "2026-08-01T02:00:00Z",
       last_activity_at: "2026-08-01T02:01:00Z",
@@ -38,11 +34,7 @@ const page: WorkCatalogPageV1 = {
       delivery_branch_revision: 1,
       graph_revision: 1,
       graph_item_count: 1,
-      pending_decision_count: 0,
       event_head: 2,
-      seen_through_event_seq: null,
-      unseen_event_count: 2,
-      attention: "updated",
       delivery_branch_activity: "working",
       created_at: "2026-08-01T01:00:00Z",
       last_activity_at: "2026-08-01T01:01:00Z",
@@ -55,11 +47,7 @@ const page: WorkCatalogPageV1 = {
       delivery_branch_revision: 1,
       graph_revision: 1,
       graph_item_count: 2,
-      pending_decision_count: 0,
       event_head: 3,
-      seen_through_event_seq: 3,
-      unseen_event_count: 0,
-      attention: "none",
       delivery_branch_activity: "idle",
       created_at: "2026-08-01T00:00:00Z",
       last_activity_at: "2026-08-01T00:01:00Z",
@@ -76,16 +64,14 @@ beforeEach(() => {
   refreshNow.mockResolvedValue({ ok: true, page });
 });
 
-test("groups Work by server-owned attention without exposing runtime identity", () => {
+test("lists recent Work and activity without exposing runtime identity", () => {
   render(<WorkNowPage page={page} isLatest />);
 
-  const needsDecision = screen.getByRole("region", { name: "Needs your review" });
-  expect(within(needsDecision).getByText("Review the proposed completion contract")).toBeVisible();
-  expect(within(needsDecision).getByText(/1 to review/)).toBeVisible();
-  expect(screen.getByRole("region", { name: "New activity" })).toHaveTextContent("2 new");
-  expect(screen.getByRole("region", { name: "New activity" })).toHaveTextContent("Working");
-  expect(needsDecision).toHaveTextContent("Waiting");
-  expect(screen.getByRole("region", { name: "No action needed" })).toHaveTextContent("up to date");
+  const recent = screen.getByRole("region", { name: "Recent work" });
+  expect(within(recent).getByText("Review the proposed completion contract")).toBeVisible();
+  expect(recent).toHaveTextContent("Working");
+  expect(recent).toHaveTextContent("Waiting");
+  expect(recent).toHaveTextContent("Idle");
   expect(screen.queryByText(/session-/i)).not.toBeInTheDocument();
   expect(screen.getByRole("link", { name: /older work/i })).toHaveAttribute(
     "href",
@@ -139,7 +125,7 @@ test("latest Now discovers a Work created on another surface", async () => {
   }
 });
 
-test("ignores a pending latest refresh after navigating to an older page", async () => {
+test("resumes the latest refresh after an obsolete request settles", async () => {
   vi.useFakeTimers();
   vi.spyOn(Math, "random").mockReturnValue(0.5);
   let finishLatest!: (result: { ok: true; page: WorkCatalogPageV1 }) => void;
@@ -160,12 +146,17 @@ test("ignores a pending latest refresh after navigating to an older page", async
     ),
     next_cursor: null,
   };
-  refreshNow.mockImplementation(
+  refreshNow.mockImplementationOnce(
     () =>
       new Promise((resolve) => {
         finishLatest = resolve;
       }),
   );
+  const refreshedPage = {
+    ...page,
+    entries: [{ ...page.entries[0]!, goal: "Fresh latest response" }],
+  };
+  refreshNow.mockResolvedValue({ ok: true, page: refreshedPage });
   try {
     const rendered = render(<WorkNowPage page={page} isLatest />);
     await act(async () => {
@@ -175,12 +166,17 @@ test("ignores a pending latest refresh after navigating to an older page", async
 
     rendered.rerender(<WorkNowPage page={historicalPage} isLatest={false} />);
     expect(screen.getByText("Selected historical page")).toBeVisible();
+    rendered.rerender(<WorkNowPage page={page} isLatest />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(refreshNow).toHaveBeenCalledTimes(1);
+
     await act(async () => {
       finishLatest({ ok: true, page: latestUpdate });
       await Promise.resolve();
     });
 
-    expect(screen.getByText("Selected historical page")).toBeVisible();
+    expect(refreshNow).toHaveBeenCalledTimes(2);
+    expect(screen.getByText("Fresh latest response")).toBeVisible();
     expect(screen.queryByText("Stale latest response")).not.toBeInTheDocument();
   } finally {
     vi.useRealTimers();
@@ -198,6 +194,27 @@ test("keeps historical Now pages quiet", async () => {
     expect(refreshNow).not.toHaveBeenCalled();
   } finally {
     vi.useRealTimers();
+  }
+});
+
+test("switches to quiet catalog reads after the last active Work settles", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  refreshNow.mockResolvedValue({
+    ok: true,
+    page: { ...page, entries: [page.entries[2]!] },
+  });
+  try {
+    render(<WorkNowPage page={page} isLatest />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(refreshNow).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(29_999); });
+    expect(refreshNow).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(refreshNow).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
   }
 });
 

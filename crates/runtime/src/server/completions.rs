@@ -11,6 +11,15 @@ use astra_server_types::{
 };
 use std::time::Duration;
 
+const METRIC_STANDALONE_COMPLETIONS_TOTAL: &str = "astra_llm_standalone_completions_total";
+
+pub(super) fn register_metrics(registry: &astra_turn_core::pipeline_metrics::MetricsRegistry) {
+    registry.register_counter(
+        METRIC_STANDALONE_COMPLETIONS_TOTAL,
+        "Standalone completion requests by outcome.",
+    );
+}
+
 fn completion_response_id(response_id: Option<&str>) -> String {
     response_id
         .map(|s| s.to_string())
@@ -26,40 +35,6 @@ fn completion_timeout(timeout_ms: u64) -> Result<Duration, (StatusCode, Json<Err
         ));
     }
     Ok(Duration::from_millis(timeout_ms))
-}
-
-fn completion_admission_estimated_tokens(
-    messages: &[serde_json::Value],
-    max_output_tokens: u32,
-) -> u64 {
-    crate::prompts::estimate_wire_input_tokens(messages, 0)
-        .saturating_add(max_output_tokens as usize)
-        .try_into()
-        .unwrap_or(u64::MAX)
-}
-
-fn provider_admission_http_error(
-    error: astra_core::ClassifiedError,
-) -> (StatusCode, Json<ErrorResponse>) {
-    let (status, error_code) = match error.kind {
-        astra_core::ErrorKind::RateLimit => {
-            (StatusCode::TOO_MANY_REQUESTS, "model_provider_limited")
-        }
-        astra_core::ErrorKind::DatabaseError => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "model_provider_admission_unavailable",
-        ),
-        _ => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "model_provider_admission_rejected",
-        ),
-    };
-    crate::error_response_coded_with_metadata(
-        status,
-        "LLM provider admission rejected this request",
-        error_code,
-        serde_json::json!({"error_kind": error.kind}),
-    )
 }
 
 /// `POST /v1/chat/completions` — lightweight LLM proxy.
@@ -215,24 +190,10 @@ pub(super) async fn completions_handler(
     let invocation_scope = request.invocation_scope();
     let purpose = request.purpose();
 
-    // Use the same provider capacity policy as agent turns. This gate runs
-    // before durable admission and provider I/O, so a rejected request cannot
-    // reserve lifecycle state or consume provider capacity.
     let requested_temperature = request.temperature;
     let default_temperature = request.temperature_or_default();
     let mut messages = request.messages;
     crate::turn::llm::client::strip_empty_assistant_tool_calls(&mut messages);
-    let admission_estimated_tokens = completion_admission_estimated_tokens(&messages, max_tokens);
-    crate::llm_provider_admission::admit_llm_provider_request(
-        Some(shared_pool),
-        &admitted.provider,
-        &admitted.model_name,
-        admission_estimated_tokens,
-        crate::turn::llm::client::LlmCancel::None,
-    )
-    .await
-    .map_err(provider_admission_http_error)?;
-
     let durable_ledger = crate::turn::llm::durable::DurableInferenceLedger::new(
         shared_pool.clone(),
         user.user_id,
@@ -279,13 +240,19 @@ pub(super) async fn completions_handler(
             provider_timeout,
         )
         .await;
-    let parsed = match parsed.into_result() {
-        Ok(parsed) => parsed,
+    let (outcome, response) = match parsed.into_result() {
+        Ok(parsed) => ("succeeded", Ok(parsed)),
         Err(error) if crate::turn::llm::durable::is_ledger_error(&error) => {
-            return Err(inference_ledger_http_error(error));
+            ("ledger_error", Err(inference_ledger_http_error(error)))
         }
-        Err(error) => return Err(provider_request_http_error(error)),
+        Err(error) => ("provider_error", Err(provider_request_http_error(error))),
     };
+    state.metrics_registry.increment_counter(
+        METRIC_STANDALONE_COMPLETIONS_TOTAL,
+        &[("outcome", outcome)],
+        1,
+    );
+    let parsed = response?;
 
     // 5. Build the stable OpenAI-compatible response surface.
 
@@ -293,11 +260,6 @@ pub(super) async fn completions_handler(
     let content = parsed.full_text;
     let finish_reason = parsed.finish_reason.unwrap_or_else(|| "stop".to_string());
     let usage = completion_usage(&parsed.usage, parsed.usage_presence);
-    crate::llm_provider_admission::record_llm_provider_admission_calibration(
-        admission_estimated_tokens,
-        &parsed.usage,
-    );
-
     Ok(Json(CompletionResponse {
         judgment_provenance: parsed.judgment_provenance,
         id: response_id,
@@ -335,7 +297,7 @@ fn provider_request_http_error(
         status,
         format!("Upstream LLM request failed ({}): {detail}", error.kind),
         code,
-        serde_json::json!({"error_kind": error.kind}),
+        completion_error_metadata(&error),
     )
 }
 
@@ -372,8 +334,20 @@ fn inference_ledger_http_error(
         status,
         "Durable inference admission or settlement failed",
         error_code,
-        serde_json::json!({"error_kind": error.kind}),
+        completion_error_metadata(&error),
     )
+}
+
+fn completion_error_metadata(error: &astra_core::ClassifiedError) -> serde_json::Value {
+    let mut metadata = serde_json::json!({"error_kind": error.kind});
+    let (http_status, request_id) = crate::turn::llm::client::provider_response_evidence(error);
+    if let Some(status) = http_status {
+        metadata["provider_http_status"] = serde_json::json!(status);
+        if let Some(request_id) = request_id {
+            metadata["provider_request_id"] = serde_json::json!(request_id);
+        }
+    }
+    metadata
 }
 
 fn completion_usage(
@@ -435,13 +409,26 @@ mod tests {
             ErrorKind::DatabaseError,
             ErrorKind::ContractViolation,
         ] {
-            for map in [
-                provider_request_http_error,
-                provider_admission_http_error,
-                inference_ledger_http_error,
-            ] {
+            for map in [provider_request_http_error, inference_ledger_http_error] {
                 let (_, body) = map(ClassifiedError::new(kind, "private-provider-sentinel"));
                 assert_eq!(body.metadata, Some(json!({"error_kind":kind})));
+                let (_, body) = map(ClassifiedError::new(kind, "private-provider-sentinel")
+                    .with_details_json(
+                        json!({
+                            "http_status": 403,
+                            "request_id": "req_0123456789abcdef",
+                            "partial_reasoning": "private provider body",
+                        })
+                        .to_string(),
+                    ));
+                assert_eq!(
+                    body.metadata,
+                    Some(json!({
+                        "error_kind": kind,
+                        "provider_http_status": 403,
+                        "provider_request_id": "req_0123456789abcdef",
+                    }))
+                );
             }
         }
         assert_eq!(
@@ -801,32 +788,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn completion_admission_estimate_covers_prompt_and_server_bounded_output() {
-        let messages = vec![json!({"role": "user", "content": "classify this request"})];
-        let estimate = completion_admission_estimated_tokens(&messages, 64);
-        let expected = (crate::prompts::estimate_wire_input_tokens(&messages, 0) + 64) as u64;
-        assert_eq!(estimate, expected);
-        assert!(estimate >= 64);
-        assert!(
-            estimate < 14_000,
-            "opaque completion requests must not inherit the agent system-prompt estimate"
-        );
-    }
-
-    #[test]
-    fn provider_admission_rate_limit_is_visible_to_completion_clients() {
-        let error = provider_admission_http_error(astra_core::ClassifiedError::new(
-            astra_core::ErrorKind::RateLimit,
-            "provider capacity exhausted",
-        ));
-        assert_eq!(error.0, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(
-            error.1.error_code.as_deref(),
-            Some("model_provider_limited")
-        );
-    }
-
     #[tokio::test]
     async fn completion_rejects_excessive_output_before_model_or_provider_work() {
         let state = AppState::new(Default::default(), Arc::new(Healthy))
@@ -1105,12 +1066,10 @@ mod tests {
         );
 
         let durable = sqlx::query(
-            "SELECT r.scope_kind, r.run_id, i.operation_id, i.status AS invocation_status,
+            "SELECT i.scope_kind, i.run_id, i.operation_id, i.status AS invocation_status,
                     i.input_tokens, i.output_tokens, a.status AS attempt_status,
                     a.provider_response_id
              FROM inference_invocations i
-             JOIN inference_routes r
-               ON r.user_id = i.user_id AND r.route_id = i.route_id
              JOIN inference_provider_attempts a
                ON a.user_id = i.user_id AND a.invocation_id = i.invocation_id
              WHERE i.user_id = 'test-user' AND i.session_id = ?",
@@ -1322,7 +1281,6 @@ mod tests {
             "DELETE FROM inference_invocation_settlement_debts WHERE user_id = 'test-user' AND session_id = ?",
             "DELETE FROM inference_provider_attempts WHERE user_id = 'test-user' AND session_id = ?",
             "DELETE FROM inference_invocations WHERE user_id = 'test-user' AND session_id = ?",
-            "DELETE FROM inference_routes WHERE user_id = 'test-user' AND session_id = ?",
             "DELETE FROM agent_sessions WHERE user_id = 'test-user' AND session_id = ?",
         ] {
             sqlx::query(statement)
@@ -1520,7 +1478,6 @@ mod tests {
             "DELETE FROM inference_invocation_settlement_debts WHERE user_id='test-user' AND session_id=?",
             "DELETE FROM inference_provider_attempts WHERE user_id='test-user' AND session_id=?",
             "DELETE FROM inference_invocations WHERE user_id='test-user' AND session_id=?",
-            "DELETE FROM inference_routes WHERE user_id='test-user' AND session_id=?",
             "DELETE FROM agent_sessions WHERE user_id='test-user' AND session_id=?",
         ] {
             sqlx::query(statement)

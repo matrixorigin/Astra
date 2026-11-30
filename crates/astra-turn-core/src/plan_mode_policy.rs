@@ -23,12 +23,7 @@ fn is_plan_internal_authoring_tool(tool_name: &str, args: &Value) -> bool {
             args.get("action").and_then(Value::as_str),
             Some("recall" | "expand" | "profile" | "remember" | "update")
         ),
-        "task_output"
-        | "task_list"
-        | "start_work"
-        | "propose_work_plan"
-        | "inspect_work_criteria"
-        | "propose_work_criteria" => true,
+        "task_output" | "task_list" | "start_work" | "propose_work_plan" => true,
         _ => false,
     }
 }
@@ -155,22 +150,6 @@ mod tests {
                         "expected_result": "The draft is testable"
                     }],
                     "dependencies": []
-                }),
-            ),
-            ("inspect_work_criteria", json!({})),
-            (
-                "propose_work_criteria",
-                json!({
-                    "context_id": "work-plan-context:basis",
-                    "members": [{
-                        "member_kind": "new",
-                        "criterion_id": "tests-pass",
-                        "definition": {
-                            "kind": "test_check",
-                            "statement": "Relevant tests pass.",
-                            "command": "cargo test"
-                        }
-                    }]
                 }),
             ),
             (

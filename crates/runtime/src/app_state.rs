@@ -170,7 +170,6 @@ pub struct AppState {
     pub(crate) marketplace_service: Arc<dyn MarketplaceService>,
     pub(crate) session_audit_service: Arc<dyn SessionAuditService>,
     pub(crate) skill_service: Arc<dyn SkillService>,
-    pub(crate) skill_config_service: Arc<dyn SkillConfigService>,
     pub(crate) mcp_registry_service: Arc<dyn astra_services::McpRegistryService>,
     pub(crate) agent_binding_service: Arc<dyn astra_services::AgentBindingService>,
     pub(crate) llm_trusted_domain_service:
@@ -196,6 +195,7 @@ pub struct AppState {
     pub(crate) memoria_self_hosted_fallback_enabled: bool,
     memoria_health_cache: Arc<std::sync::RwLock<CachedMemoriaHealth>>,
     memoria_health_refresh: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) session_memory_wakeup: Arc<tokio::sync::Notify>,
     pub shared_pool: Option<SharedPool>,
     /// Auxiliary database pools owned by the application lifecycle, such as
     /// the bounded control-plane reservation used by auth and health checks.
@@ -271,7 +271,6 @@ impl AppState {
             marketplace_service: Arc::new(UnconfiguredMarketplaceService),
             session_audit_service: Arc::new(UnconfiguredSessionAuditService),
             skill_service: Arc::new(UnconfiguredSkillService),
-            skill_config_service: Arc::new(UnconfiguredSkillConfigService),
             mcp_registry_service: Arc::new(astra_services::UnconfiguredMcpRegistryService),
             agent_binding_service: Arc::new(astra_services::UnconfiguredAgentBindingService),
             llm_trusted_domain_service: Arc::new(
@@ -303,6 +302,7 @@ impl AppState {
                 MemoriaHealth::Disabled,
             ))),
             memoria_health_refresh: Arc::new(tokio::sync::Mutex::new(())),
+            session_memory_wakeup: Arc::new(tokio::sync::Notify::new()),
             shared_pool: None,
             auxiliary_pools: Vec::new(),
             matrix_cloud_runtime: None,
@@ -500,14 +500,6 @@ impl AppState {
 
     pub fn with_skill_service(mut self, skill_service: Arc<dyn SkillService>) -> Self {
         self.skill_service = skill_service;
-        self
-    }
-
-    pub fn with_skill_config_service(
-        mut self,
-        skill_config_service: Arc<dyn SkillConfigService>,
-    ) -> Self {
-        self.skill_config_service = skill_config_service;
         self
     }
 

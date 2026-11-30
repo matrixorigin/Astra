@@ -141,6 +141,23 @@ where
 
 // ── HomeGuard ──────────────────────────────────────────────────────────
 
+#[cfg(unix)]
+pub(crate) fn run_home_fixture(test: &str, workspace_env: &str, workspace: &Path, home: &Path) {
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env(workspace_env, workspace)
+        .env("HOME", home)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("1 passed"),
+        "{test} with HOME={}:\n{stdout}\n{}",
+        home.display(),
+        String::from_utf8_lossy(&child.stderr),
+    );
+}
+
 #[derive(Debug)]
 pub(crate) struct HomeGuard {
     prev: Option<OsString>,
@@ -576,4 +593,23 @@ mod tests {
             "guard drop must clear the credentials directory override"
         );
     }
+}
+
+/// Give a subprocess fresh terminal defaults and an isolated project directory.
+pub(crate) fn configure_terminal(
+    command: &mut std::process::Command,
+    settings: &str,
+) -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("terminal config root");
+    let config_dir = root.path().join("config");
+    std::fs::create_dir(&config_dir).expect("terminal config directory");
+    std::fs::write(
+        config_dir.join("runtime.toml"),
+        format!("[tui]\n{settings}\n"),
+    )
+    .expect("write terminal config");
+    command
+        .env("ASTRA_LOCAL_STATE_ROOT", root.path())
+        .current_dir(root.path());
+    root
 }

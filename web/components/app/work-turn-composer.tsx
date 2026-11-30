@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
   SSEClient,
   isOwnedRunFinishedEvent,
   requiresRunCompletionProjection,
@@ -94,9 +95,10 @@ function takeoverPhaseLabel(operation: WorkBranchControlOperationV2) {
 }
 
 async function decodeHttpError(response: Response): Promise<StreamEvent> {
+  const raw = await response.text();
   let body: Partial<WorkApiErrorV1> = {};
   try {
-    body = (await response.json()) as Partial<WorkApiErrorV1>;
+    body = JSON.parse(raw) as Partial<WorkApiErrorV1>;
   } catch {
     // Status remains sufficient for deterministic recovery UI.
   }
@@ -111,7 +113,7 @@ async function decodeHttpError(response: Response): Promise<StreamEvent> {
         : body.code === "writer_conflict"
           ? "This Work is active elsewhere. You can keep viewing it here."
           : body.code === "attachment_fenced"
-            ? "This view is no longer attached. Refresh before continuing."
+            ? "The Work connection expired. Select Reconnect to Work before continuing."
         : response.status === 409
           ? "This Work changed before the turn could start."
           : "The Work turn could not start.",
@@ -131,6 +133,7 @@ export function WorkTurnComposer({
   initialInteractions,
   pollInteractions = false,
   onActivityChange,
+  onControlResult,
 }: {
   workId: string;
   branchId: string;
@@ -141,6 +144,7 @@ export function WorkTurnComposer({
   initialInteractions?: WorkBranchInteractionPageV1 | null;
   pollInteractions?: boolean;
   onActivityChange?: (active: boolean) => void;
+  onControlResult?: (operation: WorkBranchControlOperationV2) => void;
 }) {
   const [draft, setDraft] = useState(initialDraft);
   const [messages, setMessages] = useState<LocalMessage[]>([]);
@@ -165,8 +169,8 @@ export function WorkTurnComposer({
   const interactionRefresh = useRef<{ version: number; promise: Promise<boolean> } | null>(null);
   const interactionScope = useRef({ workId, branchId });
   const interactionVersion = useRef(0);
-  const workIdentity = useRef({ workId, branchId });
-  workIdentity.current = { workId, branchId };
+  const workIdentity = useRef({ workId, branchId, attachmentId });
+  workIdentity.current = { workId, branchId, attachmentId };
   const [submittingInteractions, setSubmittingInteractions] = useState<Set<string>>(() => new Set());
   const [promptDrafts, setPromptDrafts] = useState<Record<string, Record<string, PromptAnswer>>>({});
   const interactionKey = pendingInteraction
@@ -187,10 +191,11 @@ export function WorkTurnComposer({
       return next;
     });
   }
-  const [currentControlBasis, setCurrentControlBasis] = useState(controlBasis);
   const pending = useRef<PendingTurn | null>(null);
   const controlBlocked = useRef(false);
-  const controlRequestId = useRef<string | null>(null);
+  const controlRequest = useRef<Omit<
+    Parameters<typeof forceTakeoverWorkBranchAction>[0], "password" | "memoriaProof"
+  > | null>(null);
   const activeControlOperationId = useRef<string | null>(null);
   const rootRunId = useRef<string | null>(null);
   const stream = useRef<SSEClient | null>(null);
@@ -254,10 +259,6 @@ export function WorkTurnComposer({
   useEffect(() => {
     onActivityChange?.(pending.current !== null);
   }, [onActivityChange, state]);
-
-  useEffect(() => {
-    setCurrentControlBasis(controlBasis);
-  }, [controlBasis]);
 
   useEffect(() => {
     if (interactionScope.current.workId !== workId || interactionScope.current.branchId !== branchId) {
@@ -500,9 +501,16 @@ export function WorkTurnComposer({
           }
           controlBlocked.current = true;
           setControlConflict(true);
-        } else if (!recovering && !rootRunId.current && event.http_status !== undefined
-          && event.http_status >= 400 && event.http_status < 500 && event.http_status !== 408) {
+        } else if (
+          !recovering && !rootRunId.current && event.code !== "stream_observation_interrupted"
+          && event.http_status !== undefined && event.http_status >= 400
+          && event.http_status < 500 && event.http_status !== 408
+        ) {
           // Only a definite pre-admission rejection releases this request.
+          if (event.code === "attachment_fenced" &&
+              event.action_hints?.includes("retry_attach") && pending.current) {
+            restoreDraft(pending.current);
+          }
           pending.current = null;
         }
         setState("disconnected");
@@ -543,6 +551,7 @@ export function WorkTurnComposer({
         message: turn.message,
       }),
       maxRetries: 0,
+      heartbeatTimeoutMs: ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
       decodeHttpError,
       onEvent: event => handleEvent(event, recovering),
       onStateChange: (connection) => {
@@ -570,6 +579,7 @@ export function WorkTurnComposer({
     assistantMessageId.current = assistantId;
     // A new request must not inherit an earlier interaction's root.
     rootRunId.current = null;
+    controlRequest.current = null;
     pending.current = { requestId, message, mayHaveRun: false };
     interactionVersion.current += 1;
     setMessages((current) => [
@@ -614,7 +624,7 @@ export function WorkTurnComposer({
       if (!result.ok) {
         setError(
           result.code === "attachment_fenced"
-            ? "This Work view expired. Refresh to answer the request from a fresh attachment."
+            ? "The Work connection expired. Select Reconnect to Work, then answer again."
             : result.code === "interaction_response_conflict"
               ? "Another surface already answered this request. Refresh to see the current Work state."
               : result.retryable
@@ -722,6 +732,15 @@ export function WorkTurnComposer({
     void answerInteraction({ kind: "user_prompt", cancelled: false, answers: { answers } });
   }
 
+  function restoreDraft(turn: PendingTurn) {
+    setDraft(turn.message);
+    const userId = `user:${turn.requestId}`;
+    const assistantId = `assistant:${turn.requestId}`;
+    setMessages(current =>
+      current.filter(message => message.id !== userId && message.id !== assistantId),
+    );
+  }
+
   function viewLive() {
     const turn = pending.current;
     if (turn?.mayHaveRun) {
@@ -732,13 +751,9 @@ export function WorkTurnComposer({
       router.refresh();
       return;
     }
-    if (turn) {
-      setDraft(turn.message);
-      setMessages((current) =>
-        current.filter((message) => !message.id.endsWith(turn.requestId)),
-      );
-    }
+    if (turn) restoreDraft(turn);
     pending.current = null;
+    controlRequest.current = null;
     stream.current?.close();
     controlBlocked.current = false;
     setControlConflict(false);
@@ -754,9 +769,13 @@ export function WorkTurnComposer({
   function finishTakeover(operation: WorkBranchControlOperationV2, turn: PendingTurn) {
     activeControlOperationId.current = null;
     setControlOperation(null);
-    controlRequestId.current = null;
+    controlRequest.current = null;
+    if (operation.attachment_id !== workIdentity.current.attachmentId) {
+      setError("The Work connection changed. Confirm again to take control here.");
+      return;
+    }
     if (operation.state === "succeeded") {
-      if (operation.control_basis) setCurrentControlBasis(operation.control_basis);
+      onControlResult?.(operation);
       controlBlocked.current = false;
       setControlConflict(false);
       setConfirmingTakeover(false);
@@ -769,14 +788,13 @@ export function WorkTurnComposer({
       setError("Taking control was stopped. Refresh to confirm the recorded Work status.");
       return;
     }
-    if (operation.outcome === "head_conflict" && operation.control_basis) {
-      setCurrentControlBasis(operation.control_basis);
-      setError("The branch advanced. Continue here again from the latest safe point.");
-      return;
-    }
-    if (operation.outcome === "branch_revision_conflict") {
-      setError("The Work plan changed. Refreshing the current branch before continuing.");
-      router.refresh();
+    if (operation.outcome === "head_conflict" || operation.outcome === "branch_revision_conflict") {
+      if (operation.control_basis && onControlResult) {
+        onControlResult(operation);
+        setError("The Work changed. Confirm again to take control from the latest saved point.");
+      } else {
+        setError("The Work changed. Select Reconnect to Work before trying again.");
+      }
       return;
     }
     setError("This Work is still running elsewhere. You can keep viewing it here.");
@@ -812,6 +830,7 @@ export function WorkTurnComposer({
       if (!mounted.current || activeControlOperationId.current !== operationId) return;
       if (result.ok) {
         activeControlOperationId.current = null;
+        controlRequest.current = null;
         setControlOperation(null);
         setTakingControl(false);
         setConfirmingTakeover(false);
@@ -854,7 +873,7 @@ export function WorkTurnComposer({
       !turn ||
       !attachmentId ||
       branchRevision === undefined ||
-      !currentControlBasis ||
+      !controlBasis ||
       takeoverPassword.length === 0 ||
       takingControl
     ) {
@@ -862,43 +881,46 @@ export function WorkTurnComposer({
     }
     setTakingControl(true);
     setError(null);
-    const requestId =
-      controlRequestId.current ?? `web-work-control:${crypto.randomUUID()}`;
-    controlRequestId.current = requestId;
+    const request = controlRequest.current ?? {
+      workId,
+      branchId,
+      attachmentId,
+      requestId: `web-work-control:${crypto.randomUUID()}`,
+      expectedBranchRevision: branchRevision,
+      expectedControlBasis: controlBasis,
+    };
+    // A reauthentication proof may be renewed. The control request stays exact.
+    controlRequest.current = request;
     try {
       // A failed exchange may already have consumed the one-time evidence.
       // Do not leave it available for an accidental retry.
       if (takeoverMethod.method === "memoria") setTakeoverPassword("");
       const result = await forceTakeoverWorkBranchAction({
-        workId,
-        branchId,
-        attachmentId,
-        requestId,
-        expectedBranchRevision: branchRevision,
-        expectedControlBasis: currentControlBasis,
+        ...request,
         ...(takeoverMethod.method === "memoria" ? { memoriaProof: takeoverPassword } : { password: takeoverPassword }),
       });
-      if (!mounted.current) return;
+      if (!mounted.current || pending.current !== turn) return;
       if (!result.ok) {
         if (
           !result.retryable &&
           result.code !== "reauthentication_required" &&
           result.status !== 403
         ) {
-          controlRequestId.current = null;
+          controlRequest.current = null;
         }
         setError(
           result.status === 401
               ? "Identity verification was not accepted or your sign-in expired. The Work stayed on the other device."
             : result.code === "reauthentication_required" || result.status === 403
               ? "Identity verification was not accepted. The Work stayed on the other device."
-            : result.retryable
-              ? "This Work could not be continued here yet. You can safely try again."
-              : "This Work could not continue on this device.",
+            : result.code === "attachment_fenced"
+              ? "The Work connection expired. Select Reconnect to Work, then try again."
+              : result.retryable
+                ? "This Work could not be continued here yet. You can safely try again."
+                : "This Work could not continue on this device.",
         );
         return;
       }
-      controlRequestId.current = null;
       setTakeoverPassword("");
       const operation = result.operation;
       if (operation.state === "pending") {
@@ -1124,7 +1146,7 @@ export function WorkTurnComposer({
             </div>
           )}
           {!attachmentId ? (
-            <p className="mt-3 text-xs text-warning">This view cannot answer yet because its attachment expired. Refresh the Work.</p>
+            <p className="mt-3 text-xs text-warning">Connect to continue before answering this request.</p>
           ) : null}
         </div>
       ) : null}
@@ -1139,7 +1161,7 @@ export function WorkTurnComposer({
           }`}
         >
           <span className="min-w-0 flex-1">{error}</span>
-          {controlConflict && branchRevision !== undefined && currentControlBasis ? (
+          {controlConflict && branchRevision !== undefined && controlBasis ? (
             confirmingTakeover ? (
               <div className="basis-full rounded-control border border-warning/20 bg-surface px-3 py-3">
                 {controlOperation ? (

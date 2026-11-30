@@ -102,31 +102,9 @@
         ]
       },
       {
-        "title": "Provider Admission Attempts",
-        "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 29},
-        "targets": [
-          {
-            "expr": "rate(astra_llm_provider_admission_attempts_total[5m])",
-            "legendFormat": "{{mode}} {{scope}} {{outcome}}"
-          }
-        ]
-      },
-      {
-        "title": "Provider Admission Tokens",
-        "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 29},
-        "targets": [
-          {
-            "expr": "rate(astra_llm_provider_admission_tokens_total[5m])",
-            "legendFormat": "{{mode}} {{scope}} {{outcome}}"
-          }
-        ]
-      },
-      {
         "title": "Provider Cooldown State",
         "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 37},
+        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 29},
         "targets": [
           {
             "expr": "astra_llm_provider_rate_limit_state",
@@ -141,7 +119,7 @@
       {
         "title": "Provider Rate Limit Errors",
         "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 37},
+        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 29},
         "targets": [
           {
             "expr": "rate(astra_llm_provider_rate_limit_errors_total[5m])",
@@ -154,24 +132,9 @@
         ]
       },
       {
-        "title": "Provider Admission Calibration",
-        "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 45},
-        "targets": [
-          {
-            "expr": "rate(astra_llm_provider_admission_calibration_samples_total[5m])",
-            "legendFormat": "{{outcome}} samples"
-          },
-          {
-            "expr": "rate(astra_llm_provider_admission_calibration_abs_error_tokens_total[5m])",
-            "legendFormat": "{{outcome}} abs token error"
-          }
-        ]
-      },
-      {
         "title": "Run Control And Recovery",
         "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 45},
+        "gridPos": {"h": 8, "w": 24, "x": 0, "y": 37},
         "targets": [
           {
             "expr": "rate(astra_run_control_poll_attempts_total[5m])",
@@ -194,7 +157,7 @@
       {
         "title": "Durable Run Event Writes",
         "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 53},
+        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 45},
         "targets": [
           {
             "expr": "rate(astra_durable_run_event_batches_total[5m])",
@@ -209,7 +172,7 @@
       {
         "title": "Durable Run Event Bytes",
         "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 53},
+        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 45},
         "targets": [
           {
             "expr": "rate(astra_durable_run_event_bytes_total[5m])",
@@ -220,7 +183,7 @@
       {
         "title": "Edge Dispatch Backlog",
         "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 61},
+        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 53},
         "targets": [
           {
             "expr": "astra_edge_dispatch_pending_rows",
@@ -243,7 +206,7 @@
       {
         "title": "Edge Dispatch Outcomes",
         "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 61},
+        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 53},
         "targets": [
           {
             "expr": "rate(astra_edge_dispatch_claimed_total[5m])",
@@ -274,7 +237,7 @@
       {
         "title": "Edge Dispatch Mean Latency",
         "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 69},
+        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 61},
         "targets": [
           {
             "expr": "rate(astra_edge_dispatch_claim_wait_us_total[5m]) / clamp_min(rate(astra_edge_dispatch_claim_wait_count[5m]), 1) / 1000",
@@ -289,7 +252,7 @@
       {
         "title": "Interaction Durable Journal",
         "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 77},
+        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 69},
         "targets": [
           {
             "expr": "rate(astra_interaction_approval_lookup_total[5m])",
@@ -304,7 +267,7 @@
       {
         "title": "Memory Sidecar Observer",
         "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 85},
+        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 77},
         "targets": [
           {
             "expr": "rate(astra_turn_observer_dispatches_total[5m])",
@@ -319,7 +282,7 @@
       {
         "title": "Event Ingestion Backpressure",
         "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 93},
+        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 85},
         "targets": [
           {
             "expr": "rate(astra_event_ingestion_enqueue_overflows_total[5m])",
@@ -338,7 +301,7 @@
       {
         "title": "Event Ingestion Flush Health",
         "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 93},
+        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 85},
         "targets": [
           {
             "expr": "rate(astra_event_ingestion_events_received_total[5m])",

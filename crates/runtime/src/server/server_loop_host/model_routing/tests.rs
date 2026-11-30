@@ -14,7 +14,6 @@ use axum::{Json, http::StatusCode};
 async fn auto_entrypoint_reuses_builtin_judge_and_dispatches_the_selected_model() {
     for (auxiliary_policy, malformed) in [
         (None, false),
-        (Some("capacity_aware"), false),
         (Some("boundary_only"), false),
         (Some("always"), false),
         (Some("disabled"), false),

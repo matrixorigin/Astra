@@ -11981,7 +11981,6 @@ mod tests {
                 "kind": "snapshot",
                 "goal": "deliver the safe change",
                 "graph_revision": 1,
-                "criteria_member_count": 0,
                 "tasks": []
             }
         })

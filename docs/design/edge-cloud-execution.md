@@ -147,6 +147,15 @@ degraded call recovery remains on the Server before dispatch.
 | Server fallback denied | Block affected capability, not the whole session. |
 | Sync degraded | Continue only for safe operations and expose sync state. |
 
+| Failure | Recovery |
+| --- | --- |
+| TCP, proxy CONNECT, TLS or WebSocket upgrade stalls | The standalone Runner gives the whole connection attempt 30 seconds. Shutdown can end setup immediately. |
+| WebSocket Ping or Pong during authentication | Answer or consume the control frame within the original authentication deadline. The application acknowledgement still establishes the authenticated identity. |
+| Peer stops sending without closing TCP | Both ends observe inbound bytes. Registration counts the authentication read. The Server renews only for new peer bytes and retires an idle connection on the heartbeat cadence after 90 seconds. |
+| Server accepts then repeatedly closes | Short-lived attachments share the Runner's increasing, jittered reconnect delay, capped at 60 seconds. The delay resets after two heartbeat intervals of serving the authenticated connection. |
+| Registry lookup fails or the published lease expires | On a route miss, look up the exact retained invocation once under the existing result-read budget. Return its recorded outcome when available. An unresolved or unreadable invocation reports an unknown outcome. A missing invocation reports route unavailability. |
+| Result or acknowledgement is lost across reconnect | Replay the existing journal's pending request and generation keys. Send only a result that is still awaiting that generation's acknowledgement. |
+
 ## Edge connection identity and lifecycle
 
 An Edge connection is a capability-provider binding, not merely an authenticated
@@ -190,13 +199,12 @@ they did not run; an uncertain outcome is not retried as a known failure.
 Server and Edge use the same round-trip-safe floating-point parser. Deploy them
 together; requests produced with an older parser are not rewritten on replay.
 There is no per-socket periodic dispatch query during normal observation.
-The observer batches up to 1,024 connected targets and uses the
-status-leading dispatch index. Its SQL can match cross-pairs; only exact local
-subscriptions are notified. Idle sweeps wait 500 ms, so a remote admission
-after an idle sweep can take that long to be observed. The index permits a
-status-prefix scan without reading completed history; the chosen plan depends
-on MatrixOne. Each Server may still scan the global pending backlog and the
-database may aggregate cross-pairs.
+The observer batches up to 1,024 connected targets. It applies status, owner,
+and Edge filters for index pruning, then joins exact owner and Edge pairs.
+Idle sweeps wait 500 ms, so a remote admission after an idle sweep can take
+that long to be observed. The chosen plan depends on MatrixOne. A batch with
+many owners may still scan the global pending prefix. Only matched targets
+reach grouping and delivery.
 A stalled observation query wakes connections for bounded-concurrency
 individual probes; failed batches also trigger their own recovery probes.
 Result acknowledgements and retirement notices use the bounded writer queue.
@@ -212,8 +220,14 @@ Queued direct work is checked again after acquiring the socket writer: a request
 already cancelled or expired at that check is skipped. Cancellation racing with
 the check may arrive after sending starts. On one Server, the current connection
 generation is checked before starting a relay claim and through the first send
-poll. A claim already in progress can race with replacement; replacement on
-another Server is still detected through the existing registry heartbeat. Direct request writes
+poll. The existing durable relay claim and direct socket admission also check
+the exact registry connection ID and the 90-second lease using the database
+clock, including across Servers. Direct enqueue uses the same connection
+selected for admission. Local admissions wake that connection, and the
+existing batched observer finds work after a handoff, matches the current lease,
+and supplies a count to size the claim. Recovery notifications can still
+request a sizing probe. Results settle by invocation identity.
+Direct request writes
 retain their existing five-second timeout; after an uncertain partial write,
 cancellation across reconnect remains best effort.
 The relay batches known unsent receipts into a conditional update with
@@ -297,10 +311,21 @@ outcome remains unknown where another delivery path cannot be ruled out.
 Expiry after polling closes the writer so buffered bytes
 cannot be flushed by later work. A shorter-lived request can still expire
 behind older reservations when retained payloads fill the shared byte budget.
-The generation-fenced registration heartbeat is polled beside frame reads.
-Each attempt has a ten-second limit and is cancelled on disconnect. Three
-consecutive storage failures retire the socket. A cancelled heartbeat checkout
-is closed so the pool cannot reuse it while a response is still pending.
+Sockets renew first after 30 seconds. The second renewal is spread over the
+following 15 to 30 seconds, then each socket renews every 30 seconds. Heartbeat
+waits run beside frame reads and have a ten-second limit. The Server groups 5
+to 64 published generations per update with a 500 ms collection window and at
+most two batches in flight. A full affected count confirms the batch. A partial
+write checks which exact published generations have a fresh heartbeat. Smaller
+batches and generations without confirmation use the per-generation path.
+Bulk and individual renewals share a pool-sized budget of at most four
+concurrent writes. Pools of at least three reserve a checkout for other
+traffic and permit two renewal writes to make progress around one blocked row.
+The bulk checkout uses a one-second database lock wait and restores its
+original setting before reuse. A batch checkout failure returns a storage
+error to each waiting socket. Three consecutive storage failures retire the
+socket. Closed sockets release their queued waits. A cancelled SQL checkout is
+closed before reuse.
 The CLI native delivery mode renews through that WebSocket. Generic interactive
 HTTP registration and its heartbeat are started only for the HTTP delivery mode.
 Registry cleanup has a single generation-fenced owner and runs independently
@@ -391,6 +416,28 @@ stores the edge dispatch owner, not the session principal that owns the
 and `agent_runs` has a `(user_id, run_id)` primary key. The actual cleanup
 plan depends on MatrixOne's optimizer.
 
+The registry records the last heartbeat on the owner-scoped Edge row. Status,
+durable dispatch, and Work target selection use the database clock to filter
+published rows to the same 90-second lease window before decoding capabilities
+or applying the target limit. Connection age comes from the exact local
+generation. During publication, only the finalized socket's heartbeats
+renew its lease. A rollback restores the predecessor's heartbeat evidence
+from the registration snapshot. Pinned native dispatch resolves its owner
+and Edge by connection key before applying workspace and capability checks. Durable dispatch to a
+pinned same-owner Edge also loads just that registry record. HTTP binding and
+callback authorization still resolve the published owner, identity, and scope
+because their heartbeat cadence is independent of the WebSocket lease window.
+
+For investigation, query structured Server connection logs by `connection_id`
+or `edge_agent_id`. The detach event carries its reason, idle time, in-flight
+dispatch count, and pending receipt count. Count route failures by error kind
+and outcome certainty in the structured tool-route logs, then correlate by
+Run ID and tool call ID. Registry lookup errors include the durable request ID.
+The existing route failure diagnostic
+distinguishes `no_fresh_edge_lease` from `registry_lookup_failed`; a post-dispatch
+failure still carries the existing outcome-unknown evidence. These signals
+come from the existing logs and tool results.
+
 Work workspace attestation uses durable relay admission even when the Edge
 socket is local. The relay checks the selected connection incarnation, its
 attestation capability, and its materialization before stripping the marker
@@ -436,6 +483,7 @@ Edge-originated facts that must survive reconnect require durable outbox semanti
   not match;
 - prove that failed durable registration cannot leave a dispatchable route;
 - exercise overlapping reconnect and stale-disconnect ordering;
+- cover silent sockets, a stalled upgrade, and exact-generation result replay;
 - verify workspace-scoped dispatch and offline/degraded behavior.
 
 ## Edge disconnect settlement and result transport

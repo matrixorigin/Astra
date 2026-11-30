@@ -51,7 +51,7 @@ import { StrictMode } from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { WorkTurnComposer } from "@/components/app/work-turn-composer";
 import { ToastProvider } from "@/components/ui/toast";
-import type { WorkBranchInteractionPageV1 } from "@astra/sdk";
+import { ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, type WorkBranchInteractionPageV1 } from "@astra/sdk";
 
 async function pollInteractions(interactions: WorkBranchInteractionPageV1["interactions"]) {
   refreshInteractions.mockResolvedValueOnce({ ok: true, page: {
@@ -91,6 +91,42 @@ test("keeps continuation unavailable without a durable attachment", () => {
   expect(streamHarness.instances).toHaveLength(0);
 });
 
+test.each([false, true])("handles an expired attachment without guessing admission (%s)", async (recovering) => {
+  streamHarness.real = true;
+  const fetch = vi.spyOn(globalThis, "fetch");
+  if (recovering) fetch.mockResolvedValueOnce(new Response("Unconfirmed", { status: 503 }));
+  fetch.mockResolvedValueOnce(new Response(JSON.stringify({
+    code: "attachment_fenced", retryable: false, action_hints: ["retry_attach"],
+  }), { status: 409 }));
+
+  const props = { workId: "work-1", branchId: "branch-1", attachmentId: "attachment-1" };
+  const rendered = render(<WorkTurnComposer {...props} />);
+  const message = "Keep my guidance during reconnect";
+  try {
+    const draft = screen.getByRole("textbox", { name: "Guide this Work" });
+    fireEvent.change(draft, { target: { value: message } });
+    fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
+    if (recovering) fireEvent.click(await screen.findByRole("button", { name: "Reconnect" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("The Work connection expired");
+
+    rendered.rerender(<WorkTurnComposer {...props} attachmentId="attachment-2" />);
+    if (recovering) {
+      expect(draft).toHaveValue("");
+      expect(screen.getByRole("alert")).toHaveTextContent("original turn remains unconfirmed");
+      expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+      expect(fetch.mock.calls[1][1]?.body).toEqual(fetch.mock.calls[0][1]?.body);
+    } else {
+      expect(draft).toHaveValue(message);
+      expect(screen.queryByText("You", { exact: true })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Send guidance" })).toBeEnabled();
+      expect(fetch).toHaveBeenCalledOnce();
+    }
+  } finally {
+    rendered.unmount();
+    fetch.mockRestore();
+  }
+});
+
 test("shows hook configuration warnings and continues the same Work turn", async () => {
   render(<ToastProvider><WorkTurnComposer workId="work-1" branchId="branch-1" attachmentId="attachment-1" /></ToastProvider>);
   fireEvent.change(screen.getByRole("textbox", { name: "Guide this Work" }), { target: { value: "Continue" } });
@@ -111,6 +147,56 @@ test("shows hook configuration warnings and continues the same Work turn", async
   });
   expect(screen.getByRole("textbox", { name: "Guide this Work" })).toBeEnabled();
   expect(refresh).toHaveBeenCalledOnce();
+});
+
+test("an old takeover receipt cannot resume guidance on a new attachment", async () => {
+  const oldReceipt = {
+    schema_version: 2,
+    operation_id: "control-original",
+    work_id: "work-1",
+    branch_id: "branch-1",
+    attachment_id: "attachment-1",
+    kind: "force_takeover",
+    state: "succeeded",
+    outcome: "taken_over",
+    branch_revision: 3,
+    control_basis: { writer_epoch: 5, canonical_root_hash: null },
+    created_at: "2026-08-01T00:00:00Z",
+    completed_at: "2026-08-01T00:00:01Z",
+  };
+  forceTakeover
+    .mockResolvedValueOnce({ ok: false, status: 503, code: "unavailable", retryable: true })
+    .mockResolvedValueOnce({ ok: true, operation: oldReceipt })
+    .mockResolvedValueOnce({ ok: true, operation: { ...oldReceipt, attachment_id: "attachment-2" } });
+  const props = { workId: "work-1", branchId: "branch-1", branchRevision: 3,
+    controlBasis: { writer_epoch: 4, canonical_root_hash: null } };
+  const { rerender } = render(<WorkTurnComposer {...props} attachmentId="attachment-1" />);
+  fireEvent.change(screen.getByRole("textbox", { name: "Guide this Work" }), { target: { value: "Continue" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
+  act(() => streamHarness.instances[0]!.options.onEvent({
+    type: "error", code: "writer_conflict", message: "Active elsewhere", retryable: false, http_status: 409,
+  }));
+  fireEvent.click(screen.getByRole("button", { name: "Continue here" }));
+  const confirm = async () => {
+    fireEvent.change(await screen.findByLabelText("Password"), { target: { value: "test-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+  };
+  await confirm();
+  expect(await screen.findByText(/You can safely try again/)).toBeVisible();
+
+  rerender(<WorkTurnComposer {...props} attachmentId="attachment-2" />);
+  await confirm();
+  await waitFor(() => expect(forceTakeover).toHaveBeenCalledTimes(2));
+  expect(forceTakeover.mock.calls[1][0]).toEqual(forceTakeover.mock.calls[0][0]);
+  expect(await screen.findByText("The Work connection changed. Confirm again to take control here.")).toBeVisible();
+  expect(streamHarness.instances).toHaveLength(1);
+
+  await confirm();
+  await waitFor(() => expect(streamHarness.instances).toHaveLength(2));
+  expect(forceTakeover.mock.calls[2][0].attachmentId).toBe("attachment-2");
+  const original = JSON.parse(String(streamHarness.instances[0]!.options.body));
+  const resumed = JSON.parse(String(streamHarness.instances[1]!.options.body));
+  expect(resumed).toMatchObject({ request_id: original.request_id, attachment_id: "attachment-2" });
 });
 
 test("Memoria takeover requests fresh verification and submits no password", async () => {
@@ -1109,6 +1195,44 @@ test.each(["missing receipt", "completed receipt", "diagnostic", "5xx", "408", "
   expect(screen.getByText("Durably saved answer")).toBeInTheDocument();
   expect(screen.getByRole("textbox", { name: "Guide this Work" })).toBeEnabled();
   expect(refresh).toHaveBeenCalledOnce();
+});
+
+test.each(["timeout", "reset"])("preserves the request when reading a 409 body fails (%s)", async (failure) => {
+  streamHarness.real = true;
+  vi.useFakeTimers();
+  let resetBody: () => void;
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async (_input, init) => {
+    const body = new ReadableStream({
+      start(controller) {
+        const signal = init?.signal;
+        signal?.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+        controller.enqueue(new TextEncoder().encode('{"code":"attachment_fenced"'));
+        resetBody = () => controller.error(new TypeError("Response body reset"));
+      },
+    });
+    return new Response(body, { status: 409 });
+  }).mockResolvedValueOnce(new Response("Temporarily unavailable", { status: 503 }));
+  const rendered = render(<WorkTurnComposer workId="work-1" branchId="branch-1" attachmentId="attachment-1" />);
+  try {
+    const input = screen.getByRole("textbox", { name: "Guide this Work" });
+    fireEvent.change(input, { target: { value: "Keep this guidance" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
+    await act(async () => {
+      if (failure === "reset") resetBody();
+      else await vi.advanceTimersByTimeAsync(ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS);
+    });
+    expect(input).toBeDisabled();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Reconnect" })));
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(fetch.mock.calls[1][1]?.body)).request_id).toBe(
+      JSON.parse(String(fetch.mock.calls[0][1]?.body)).request_id,
+    );
+  } finally {
+    rendered.unmount();
+    fetch.mockRestore();
+    vi.useRealTimers();
+  }
 });
 
 test("fails closed when a Work stream exposes internal session identity", () => {

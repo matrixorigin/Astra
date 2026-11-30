@@ -819,6 +819,212 @@ async fn edge_dispatch_large_request_preserves_admission_and_replay() {
         .unwrap();
 }
 
+#[tokio::test]
+#[ignore = "requires MatrixOne; set ASTRA_TEST_DB_IT=1"]
+async fn edge_dispatch_claims_follow_registry_generation_through_handoff() {
+    require_env();
+    let pool = common::setup_pool().await;
+    let registry = DatabaseEdgeRegistryService::from_shared(&pool);
+    let dispatch = DatabaseEdgeDispatchService::from_shared(&pool);
+    let user = format!("ed-handoff-{}", unique_suffix());
+    let edge = "runner";
+    let predecessor = publish_registry_predecessor(&registry, &user, edge).await;
+    let old = predecessor.current.edge_id.as_str();
+    let in_flight = dispatch_identity(&user, "in-flight");
+    let pending = dispatch_identity(&user, "pending");
+    let fresh = dispatch_identity(&user, "fresh");
+    let payload = serde_json::json!({"tool":"grep", "args":{}});
+    let expire_lease = async |connection_id: &str| {
+        sqlx::query(
+            "UPDATE edge_agent_registry SET last_heartbeat_at = DATE_SUB(NOW(6), INTERVAL 91 SECOND) \
+             WHERE user_id = ? AND edge_agent_id = ? AND edge_id = ?",
+        )
+        .bind(&user)
+        .bind(edge)
+        .bind(connection_id)
+        .execute(pool.get())
+        .await
+        .unwrap();
+    };
+
+    assert_eq!(
+        dispatch
+            .admit_and_claim_socket_dispatch(&in_flight, edge, &payload, old)
+            .await
+            .unwrap(),
+        Some(EdgeDirectDispatchAdmission::Claimed)
+    );
+    dispatch
+        .admit_dispatch(&pending, edge, &payload)
+        .await
+        .unwrap();
+    let prepared = dispatch
+        .prepare_poll_pending(&user, edge, Some(old), None)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let replacement = claim_registry_successor(&registry, &user, edge).await;
+    assert!(registry.finalize_registration(&replacement).await.unwrap());
+    let new = replacement.current.edge_id.as_str();
+    let limits = dispatch.pending_limits().unwrap();
+    let (rows, _) = prepared
+        .claim(limits.reserve_relay_request().await.unwrap())
+        .await
+        .unwrap();
+    assert!(rows.is_empty(), "the pre-handoff probe confers no claim");
+    assert_eq!(
+        dispatch
+            .admit_and_claim_socket_dispatch(&fresh, edge, &payload, old)
+            .await,
+        Ok(None)
+    );
+    for identity in [&pending, &in_flight] {
+        assert_eq!(
+            dispatch
+                .admit_and_claim_socket_dispatch(identity, edge, &payload, old)
+                .await
+                .unwrap(),
+            Some(EdgeDirectDispatchAdmission::Observing)
+        );
+    }
+    let result = r#"{"status":"completed","output":"settled after the handoff"}"#;
+    assert!(
+        dispatch
+            .deliver_result(&in_flight, edge, result)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        dispatch
+            .admit_and_claim_socket_dispatch(&in_flight, edge, &payload, old)
+            .await
+            .unwrap(),
+        Some(EdgeDirectDispatchAdmission::Terminal(result.into()))
+    );
+
+    expire_lease(new).await;
+    registry.heartbeat_connected(&predecessor).await.unwrap();
+    assert_eq!(
+        dispatch
+            .admit_and_claim_socket_dispatch(&fresh, edge, &payload, new)
+            .await,
+        Ok(None),
+        "a predecessor heartbeat acknowledges its own custody without renewing the successor"
+    );
+    registry.heartbeat_connected(&replacement).await.unwrap();
+
+    // The finalized successor can claim before publication once it renews
+    // its own lease. The original relay payload must still be intact.
+    let prepared = dispatch
+        .prepare_poll_pending(&user, edge, Some(new), None)
+        .await
+        .unwrap()
+        .unwrap();
+    let (rows, _) = prepared
+        .claim(limits.reserve_relay_request().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].identity(), pending);
+    assert_eq!(parse_dispatch_payload(&rows[0].payload_json), payload);
+    assert_eq!(
+        dispatch
+            .admit_and_claim_socket_dispatch(&fresh, edge, &serde_json::json!({}), new)
+            .await
+            .unwrap(),
+        Some(EdgeDirectDispatchAdmission::Claimed)
+    );
+
+    assert!(registry.release_registration(&replacement).await.unwrap());
+    let pending_direct = dispatch_identity(&user, "pending-direct");
+    dispatch
+        .admit_dispatch(&pending_direct, edge, &payload)
+        .await
+        .unwrap();
+    assert_eq!(
+        dispatch
+            .admit_and_claim_socket_dispatch(&pending_direct, edge, &payload, new)
+            .await
+            .unwrap(),
+        Some(EdgeDirectDispatchAdmission::Claimed)
+    );
+
+    let queued = dispatch_identity(&user, "queued-at-expiry");
+    let new_direct = dispatch_identity(&user, "direct-at-expiry");
+    dispatch
+        .admit_dispatch(&queued, edge, &payload)
+        .await
+        .unwrap();
+    let prepared = dispatch
+        .prepare_poll_pending(&user, edge, Some(new), None)
+        .await
+        .unwrap()
+        .unwrap();
+    expire_lease(new).await;
+
+    assert_eq!(
+        dispatch
+            .admit_and_claim_socket_dispatch(&new_direct, edge, &payload, new)
+            .await,
+        Ok(None),
+        "an expired socket cannot create a new direct claim"
+    );
+    assert_eq!(
+        dispatch
+            .admit_and_claim_socket_dispatch(&queued, edge, &payload, new)
+            .await,
+        Ok(Some(EdgeDirectDispatchAdmission::Observing)),
+        "the expired socket cannot take over a pending relay row"
+    );
+    let (rows, _) = prepared
+        .claim(limits.reserve_relay_request().await.unwrap())
+        .await
+        .unwrap();
+    assert!(
+        rows.is_empty(),
+        "the relay rechecks freshness at claim time"
+    );
+    assert!(
+        dispatch
+            .deliver_result(&pending_direct, edge, result)
+            .await
+            .unwrap(),
+        "a prior claim can settle after its lease expires"
+    );
+    assert_eq!(
+        dispatch
+            .admit_and_claim_socket_dispatch(&pending_direct, edge, &payload, new)
+            .await,
+        Ok(Some(EdgeDirectDispatchAdmission::Terminal(result.into())))
+    );
+
+    registry.heartbeat(&user, edge, new, None).await.unwrap();
+    let prepared = dispatch
+        .prepare_poll_pending(&user, edge, Some(new), None)
+        .await
+        .unwrap()
+        .unwrap();
+    let (rows, _) = prepared
+        .claim(limits.reserve_relay_request().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].identity(), queued);
+    assert_eq!(parse_dispatch_payload(&rows[0].payload_json), payload);
+
+    sqlx::query("DELETE FROM edge_pending_dispatch WHERE user_id = ?")
+        .bind(&user)
+        .execute(pool.get())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM edge_agent_registry WHERE user_id = ?")
+        .bind(&user)
+        .execute(pool.get())
+        .await
+        .unwrap();
+}
+
 const BATCHED_RESULT_SELECT: &[u8] =
     b"SELECT user_id, session_id, run_id, turn_chain_id, request_id, status, result_json";
 const OBSERVED_RECEIPT: &str = r#"{"status":"completed","output":"ready"}"#;
@@ -2926,6 +3132,11 @@ async fn edge_registry_registration_lease_restores_the_exact_predecessor() {
         .next()
         .expect("restored predecessor record");
     assert_eq!(restored.edge_id, old_edge_id);
+    assert_eq!(
+        restored.last_heartbeat_at,
+        replacement.previous.as_ref().unwrap().last_heartbeat_at,
+        "rollback restores peer evidence from the predecessor's claim snapshot"
+    );
     assert_eq!(restored.hostname.as_deref(), Some("old-host"));
     assert_eq!(restored.worktree_path.as_deref(), Some("/old/worktree"));
     assert_eq!(restored.capabilities, Some(old_capabilities));
@@ -3382,6 +3593,12 @@ async fn edge_registry_native_targets_filter_before_limit_and_exclude_scoped_row
             )
         })
         .chain([
+            (
+                "agent-a-stale".into(),
+                &builtin_tools,
+                None,
+                Some("/workspace/project"),
+            ),
             ("agent-missing-root".into(), &builtin_tools, None, None),
             (
                 "agent-rest".into(),
@@ -3422,8 +3639,16 @@ async fn edge_registry_native_targets_filter_before_limit_and_exclude_scoped_row
         .expect("seed Work target candidate");
     }
 
+    sqlx::query(
+        "UPDATE edge_agent_registry SET last_heartbeat_at = '2000-01-01 00:00:00'
+         WHERE user_id = ? AND edge_agent_id = 'agent-a-stale'",
+    )
+    .bind(&user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
     let targets = svc
-        .list_native_execution_targets(&user_id, 25)
+        .list_native_execution_targets(&user_id, 1)
         .await
         .expect("list native execution targets");
     assert_eq!(targets.len(), 1);

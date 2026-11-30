@@ -45,9 +45,9 @@ import type {
   ProjectDetail,
   ProjectListResponse,
   ProjectSummary,
+  RecentItem,
   SearchResponse,
   SidebarData,
-  UserSummary,
   WorkspaceSelection,
 } from "@/lib/api/types";
 import {
@@ -160,6 +160,10 @@ const LOCAL_STOPPED_RUN_GRACE_MS = 30 * 60_000;
 const SESSION_SYNC_PAGE_SIZE = 200;
 const RUN_SYNC_PAGE_SIZE = 200;
 const CHAT_HISTORY_LIMIT = 200;
+const WEB_CHAT_SOURCE = "web_v1";
+const WEB_SESSION_READ_TIMEOUT_MS = 15_000;
+const SIDEBAR_RECENT_LIMIT = 80;
+const SIDEBAR_ARCHIVED_LIMIT = 50;
 const MAX_DEFERRED_INPUT_CHARS = 20_000;
 const LEGACY_LOCAL_CHAT_IDS = new Set(["chat-web-agent-notes"]);
 const WORKSPACE_SELECTION_METADATA_KEY = "workspace_selection";
@@ -504,14 +508,6 @@ export function getStore(ownerUserId = DEFAULT_STORE_SCOPE) {
   const store = globalThis.__astraWebStores[ownerUserId];
   normalizeCanonicalChatIds(store);
   return store;
-}
-
-export function getCurrentUser(): UserSummary {
-  return {
-    id: "local-user",
-    name: "Astra user",
-    plan: "free",
-  };
 }
 
 export async function listChats(
@@ -1581,116 +1577,79 @@ export async function deleteArchivedChats(
 
 export async function getSidebar(
   ownerUserId: string,
-  client?: WebRuntimeClient,
-): Promise<SidebarData> {
-  await syncBackendSessions(ownerUserId, client);
-  const store = getStore(ownerUserId);
-  const recentChats: Array<{
-    kind: "chat";
-    id: string;
-    title: string;
-    href: string;
-    updatedAt: string;
-  }> = store.chats
+  client: WebRuntimeClient,
+): Promise<Omit<SidebarData, "user">> {
+  // Rendering navigation only needs the bounded Session metadata pages.
+  const init = { signal: AbortSignal.timeout(WEB_SESSION_READ_TIMEOUT_MS) };
+  const [recent, archived] = await Promise.all([
+    client.sdk.listRuntimeSessions({
+      source: WEB_CHAT_SOURCE, excludeSessionStatus: "archived", limit: SIDEBAR_RECENT_LIMIT,
+    }, init),
+    client.sdk.listRuntimeSessions({
+      source: WEB_CHAT_SOURCE, sessionStatus: "archived", limit: SIDEBAR_ARCHIVED_LIMIT,
+    }, init),
+  ]);
+  const store = globalThis.__astraWebStores?.[ownerUserId] ?? seedStore();
+  const projects = new Map(store.projects.map((project) => [project.id, project]));
+  const recentById = new Map<string, ChatRecord>();
+  for (const session of recent.sessions) {
+    const chat = chatRecordFromBackendSession(session);
+    if (chat) recentById.set(chat.id, chat);
+  }
+  for (const chat of store.chats) {
+    if (isUnpersistedLocalChat(chat) && !recentById.has(chat.id)) {
+      recentById.set(chat.id, chat);
+    }
+  }
+
+  const toItem = (chat: ChatRecord): RecentItem => {
+    const projectId = chat.projectId && projects.has(chat.projectId) ? chat.projectId : null;
+    return {
+      kind: "chat",
+      id: chat.id,
+      title: chat.title ?? chat.lastMessagePreview?.slice(0, 48) ?? "Untitled",
+      href: projectId ? `/projects/${projectId}/chats/${chat.id}` : `/chats/${chat.id}`,
+      updatedAt: chat.lastMessageAt,
+    };
+  };
+
+  const recentOtherChats: RecentItem[] = [];
+  const untitled: RecentItem[] = [];
+  const projectGroups = new Map<string, SidebarData["recentProjectGroups"][number]>();
+  const recentChats = [...recentById.values()]
     .filter((chat) => !chat.archivedAt)
-    .map((chat) => ({
-      kind: "chat",
-      id: chat.id,
-      title: chat.title ?? chat.lastMessagePreview?.slice(0, 48) ?? "Untitled",
-      href: chat.projectId
-        ? `/projects/${chat.projectId}/chats/${chat.id}`
-        : `/chats/${chat.id}`,
-      updatedAt: chat.lastMessageAt,
-    }));
-  const projectChats = store.chats
-    .filter((chat) => !chat.archivedAt && chat.projectId)
     .sort((a, b) => b.lastMessageAt.localeCompare(a.lastMessageAt));
-  const recentProjectGroups = store.projects
-    .map((project) => {
-      const chats = projectChats
-        .filter((chat) => chat.projectId === project.id)
-        .slice(0, 8)
-        .map((chat) => ({
-          kind: "chat" as const,
-          id: chat.id,
-          title:
-            chat.title ?? chat.lastMessagePreview?.slice(0, 48) ?? "Untitled",
-          href: `/projects/${project.id}/chats/${chat.id}`,
-          updatedAt: chat.lastMessageAt,
-        }));
-      if (!chats.length) {
-        return null;
-      }
-      const updatedAt = chats[0]?.updatedAt ?? project.updatedAt;
-      return {
+  for (const chat of recentChats) {
+    const item = toItem(chat);
+    if (item.title === "Untitled" && untitled.length < 20) untitled.push(item);
+    const project = chat.projectId ? projects.get(chat.projectId) : undefined;
+    if (!project) {
+      if (recentOtherChats.length < 20) recentOtherChats.push(item);
+      continue;
+    }
+    const group = projectGroups.get(project.id);
+    if (group) {
+      if (group.chats.length < 8) group.chats.push(item);
+    } else if (projectGroups.size < 10) {
+      projectGroups.set(project.id, {
         project: {
-          kind: "project" as const,
-          id: project.id,
-          title: project.name,
-          href: `/projects/${project.id}`,
-          updatedAt,
+          kind: "project", id: project.id, title: project.name,
+          href: `/projects/${project.id}`, updatedAt: project.updatedAt,
         },
-        chats,
-        updatedAt,
-      };
-    })
-    .filter((group): group is NonNullable<typeof group> => Boolean(group))
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-    .slice(0, 10);
-  const recentOtherChats = store.chats
-    .filter((chat) => !chat.archivedAt && !chat.projectId)
-    .sort((a, b) => b.lastMessageAt.localeCompare(a.lastMessageAt))
-    .slice(0, 20)
-    .map((chat) => ({
-      kind: "chat" as const,
-      id: chat.id,
-      title: chat.title ?? chat.lastMessagePreview?.slice(0, 48) ?? "Untitled",
-      href: `/chats/${chat.id}`,
-      updatedAt: chat.lastMessageAt,
-    }));
-  const archivedChats: Array<{
-    kind: "chat";
-    id: string;
-    title: string;
-    href: string;
-    updatedAt: string;
-  }> = store.chats
-    .filter((chat) => chat.archivedAt)
-    .map((chat) => ({
-      kind: "chat",
-      id: chat.id,
-      title: chat.title ?? chat.lastMessagePreview?.slice(0, 48) ?? "Untitled",
-      href: chat.projectId
-        ? `/projects/${chat.projectId}/chats/${chat.id}`
-        : `/chats/${chat.id}`,
-      updatedAt: chat.archivedAt ?? chat.lastMessageAt,
-    }));
-  const recentProjects: Array<{
-    kind: "project";
-    id: string;
-    title: string;
-    href: string;
-    updatedAt: string;
-  }> = store.projects.map((project) => ({
-    kind: "project",
-    id: project.id,
-    title: project.name,
-    href: `/projects/${project.id}`,
-    updatedAt: project.updatedAt,
-  }));
-  const recents = [...recentChats, ...recentProjects]
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-    .slice(0, 20);
-  const untitled = recentChats.filter((chat) => chat.title === "Untitled");
+        chats: [item],
+        updatedAt: item.updatedAt,
+      });
+    }
+  }
+
   return {
-    recents,
-    recentProjectGroups,
+    recentProjectGroups: [...projectGroups.values()],
     recentOtherChats,
     untitled,
-    archivedChats: archivedChats
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      .slice(0, 50),
-    user: getCurrentUser(),
+    archivedChats: archived.sessions.flatMap((session) => {
+      const chat = chatRecordFromBackendSession(session);
+      return chat?.archivedAt ? [toItem(chat)] : [];
+    }),
   };
 }
 
@@ -1786,7 +1745,7 @@ function metadataString(
 }
 
 function isWebSession(session: RuntimeSessionResponse): boolean {
-  return metadataString(session.metadata, "source") === "web_v1";
+  return metadataString(session.metadata, "source") === WEB_CHAT_SOURCE;
 }
 
 function isUnpersistedLocalChat(chat: ChatRecord): boolean {
@@ -2113,12 +2072,19 @@ async function syncBackendTranscript(ownerUserId: string, chatId: string, admitt
 
   let backendSessionId = sessionId;
   if (!backendSessionId) {
-    // Resolve legacy Web IDs through the existing directory; known Sessions
-    // read directly, without enumerating the owner's Runs or other Sessions.
-    const sessions = await listAllBackendSessions(client, ownerUserId);
+    // Resolve the exact owner-scoped Web identity on a cold pod. Two rows
+    // suffice to reject ambiguous aliases, without loading the directory.
+    const { sessions } = await client.sdk.listRuntimeSessions(
+      { source: WEB_CHAT_SOURCE, webChatId: chatId, limit: 2 },
+      { signal: AbortSignal.timeout(WEB_SESSION_READ_TIMEOUT_MS) },
+    ).catch((error) => {
+      throw runtimeOperationError("Cannot resolve the selected Web chat", error);
+    });
     if (!stillCurrent()) return currentChat()?.id;
-    backendSessionId = sessions.find(session => session.session_id === chatId ||
-      metadataString(session.metadata, "web_chat_id") === chatId)?.session_id;
+    const exact = sessions.find(session => session.session_id === chatId && isWebSession(session));
+    const alias = sessions.length === 1 && isWebSession(sessions[0]) &&
+      metadataString(sessions[0].metadata, "web_chat_id") === chatId ? sessions[0] : undefined;
+    backendSessionId = (exact ?? alias)?.session_id;
     if (!backendSessionId) return;
   }
   let parsed;
@@ -2231,7 +2197,7 @@ async function createBackendSession(params: {
       agent_id: null,
       title: params.title,
       metadata: {
-        source: "web_v1",
+        source: WEB_CHAT_SOURCE,
         web_chat_id: params.chatId,
         project_id: params.projectId,
         initial_model: params.model,

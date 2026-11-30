@@ -1,14 +1,12 @@
 use super::repository::{DatabaseWorkRepository, WorkRepositoryError};
 use super::{
-    CriterionSetRevision, GoalRevision, GraphRevision, InternalSessionId, WorkBranchId,
-    WorkBranchRevision, WorkBranchRuntimeBinding, WorkCheckFreshness, WorkContentHash, WorkGoal,
-    WorkId, WorkItemCheckFact, WorkItemDeclarationState, WorkItemExecution,
-    WorkItemExecutionRunRef, WorkItemExecutionStatus, WorkItemId, WorkItemKind, WorkItemRevision,
-    WorkItemRevisionRef, WorkItemText, WorkItemVerification, WorkOwnerId, WorkPlanBasis,
+    GoalRevision, GraphRevision, InternalSessionId, WorkBranchId, WorkBranchRevision,
+    WorkBranchRuntimeBinding, WorkContentHash, WorkGoal, WorkId, WorkItemDeclarationState,
+    WorkItemExecution, WorkItemExecutionRunRef, WorkItemExecutionStatus, WorkItemId, WorkItemKind,
+    WorkItemRevision, WorkItemRevisionRef, WorkItemText, WorkOwnerId, WorkPlanBasis,
     WorkPlanContext, WorkPlanItem, WorkRevision, WorkSessionPlanBinding, WorkTaskGraphPage,
     WorkTaskGraphQuery,
 };
-use chrono::Utc;
 use sqlx::{MySql, QueryBuilder, Row, Transaction, query};
 use std::collections::BTreeMap;
 
@@ -228,14 +226,11 @@ async fn load_basis_and_graph(
 ) -> Result<(WorkPlanBasis, super::graph_repository::PersistedGraph), WorkRepositoryError> {
     let mut builder = QueryBuilder::<MySql>::new(
         "SELECT w.work_id, w.work_revision,
-                w.current_goal_revision, w.current_criteria_set_revision,
+                w.current_goal_revision,
                 CASE WHEN w.archived_at IS NULL THEN 0 ELSE 1 END AS work_archived,
-                g.revision AS goal_revision, g.goal_text,
-                cs.revision AS criteria_set_revision,
-                cs.member_count AS criteria_member_count,
-                cs.member_manifest_hash AS criteria_manifest_hash,
+                w.goal_text,
                 b.branch_id, b.branch_revision,
-                b.goal_revision_ref, b.criteria_set_revision_ref,
+                b.goal_revision_ref,
                 b.basis_graph_revision, b.current_graph_revision,
                 CASE WHEN b.archived_at IS NULL THEN 0 ELSE 1 END AS branch_archived,
                 gr.revision AS graph_revision,
@@ -244,12 +239,6 @@ async fn load_basis_and_graph(
          FROM work_branches b
          JOIN works w
            ON w.owner_id = b.owner_id AND w.work_id = b.work_id
-         LEFT JOIN work_goal_revisions g
-           ON g.owner_id = w.owner_id AND g.work_id = w.work_id
-          AND g.revision = w.current_goal_revision
-         LEFT JOIN work_criterion_sets cs
-           ON cs.owner_id = w.owner_id AND cs.work_id = w.work_id
-          AND cs.revision = w.current_criteria_set_revision
          LEFT JOIN work_graph_revisions gr
            ON gr.owner_id = b.owner_id AND gr.work_id = b.work_id
           AND gr.revision = b.current_graph_revision
@@ -292,43 +281,12 @@ async fn load_basis_and_graph(
         .map_err(|source| WorkRepositoryError::corrupt("Work plan basis", source))?;
     let goal_revision = GoalRevision::new(integer("current_goal_revision")?)
         .map_err(|source| WorkRepositoryError::corrupt("Work plan basis", source))?;
-    let materialized_goal_revision = GoalRevision::new(integer("goal_revision")?)
-        .map_err(|source| WorkRepositoryError::corrupt("Work plan basis", source))?;
-    if materialized_goal_revision != goal_revision {
-        return Err(WorkRepositoryError::corrupt(
-            "Work plan basis",
-            std::io::Error::other("current Goal revision is missing or incoherent"),
-        ));
-    }
-    let criteria_set_revision =
-        CriterionSetRevision::new(integer("current_criteria_set_revision")?)
-            .map_err(|source| WorkRepositoryError::corrupt("Work plan basis", source))?;
-    let materialized_criteria_set_revision =
-        CriterionSetRevision::new(integer("criteria_set_revision")?)
-            .map_err(|source| WorkRepositoryError::corrupt("Work plan basis", source))?;
-    if materialized_criteria_set_revision != criteria_set_revision {
-        return Err(WorkRepositoryError::corrupt(
-            "Work plan basis",
-            std::io::Error::other("current criterion-set revision is missing or incoherent"),
-        ));
-    }
     let branch_goal_revision = GoalRevision::new(integer("goal_revision_ref")?)
         .map_err(|source| WorkRepositoryError::corrupt("Work plan basis", source))?;
     if branch_goal_revision > goal_revision {
         return Err(WorkRepositoryError::corrupt(
             "Work plan basis",
             std::io::Error::other("branch Goal revision is ahead of current Work Goal"),
-        ));
-    }
-    let branch_criteria_set_revision =
-        CriterionSetRevision::new(integer("criteria_set_revision_ref")?)
-            .map_err(|source| WorkRepositoryError::corrupt("Work plan basis", source))?;
-    if branch_criteria_set_revision > criteria_set_revision {
-        return Err(WorkRepositoryError::corrupt(
-            "Work plan basis",
-            std::io::Error::other(
-                "branch criterion-set revision is ahead of current Work criteria",
-            ),
         ));
     }
     let branch_basis_graph_revision = GraphRevision::new(integer("basis_graph_revision")?)
@@ -366,23 +324,11 @@ async fn load_basis_and_graph(
         goal_revision,
         goal: WorkGoal::parse(string("goal_text")?)
             .map_err(|source| WorkRepositoryError::corrupt("Work plan basis", source))?,
-        criteria_set_revision,
-        criteria_member_count: bounded_count(
-            "Work plan criteria",
-            row.try_get("criteria_member_count")
-                .map_err(|source| WorkRepositoryError::corrupt("Work plan basis", source))?,
-            super::criteria::CRITERION_SET_MAX_MEMBERS,
-        )?,
-        criteria_manifest_hash: parsed_hash(
-            "Work plan criteria",
-            string("criteria_manifest_hash")?,
-        )?,
         branch_id: WorkBranchId::parse(string("branch_id")?)
             .map_err(|source| WorkRepositoryError::corrupt("Work plan basis", source))?,
         branch_revision: WorkBranchRevision::new(integer("branch_revision")?)
             .map_err(|source| WorkRepositoryError::corrupt("Work plan basis", source))?,
         branch_goal_revision,
-        branch_criteria_set_revision,
         branch_basis_graph_revision,
         graph_revision,
         graph_item_count: bounded_count(
@@ -400,38 +346,6 @@ async fn load_basis_and_graph(
         graph_manifest_hash: parsed_hash("Work plan graph", graph_manifest_hash)?,
     };
     Ok((basis, graph))
-}
-
-/// Load and validate the immutable Work/branch basis while the caller holds
-/// the Work and branch row locks. Recovery publication uses this narrow seam
-/// so a revision number is never accepted without checking the canonical Goal,
-/// criterion-set, graph manifest/hash, and every referenced WorkItem revision.
-pub(super) async fn load_recovery_basis_in_transaction(
-    transaction: &mut Transaction<'_, MySql>,
-    owner_id: &WorkOwnerId,
-    work_id: &WorkId,
-    branch_id: &WorkBranchId,
-) -> Result<WorkPlanBasis, WorkRepositoryError> {
-    let (basis, graph) = load_basis_and_graph(
-        transaction,
-        owner_id,
-        WorkPlanLookup::Branch { work_id, branch_id },
-    )
-    .await?;
-    // The graph manifest/hash check above proves the immutable graph envelope;
-    // this second bounded read proves each referenced item revision still
-    // exists and decodes under the canonical item contract.
-    let _ = load_graph_items(transaction, owner_id, work_id, &graph.item_refs).await?;
-    super::criteria_read_repository::validate_criteria_set_in_transaction(
-        transaction,
-        owner_id,
-        work_id,
-        basis.criteria_set_revision,
-        basis.criteria_member_count,
-        &basis.criteria_manifest_hash,
-    )
-    .await?;
-    Ok(basis)
 }
 
 async fn load_graph_items(
@@ -698,8 +612,7 @@ pub(super) async fn load_item_executions(
         builder
             .push(
                 "(SELECT a.executor_run_id, a.execution_mode, a.status, a.graph_revision,
-                           c.graph_revision AS terminal_graph_revision,
-                           c.control_epoch AS terminal_control_epoch, a.work_item_id,
+                           a.terminal_graph_revision, a.terminal_control_epoch, a.work_item_id,
                            a.work_item_revision, a.attempt_id, a.run_generation,
                            a.last_event_idx,
                            DATE_FORMAT(a.updated_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS updated_at,
@@ -708,11 +621,6 @@ pub(super) async fn load_item_executions(
                            a.blocker_kind AS delivery_blocker_kind,
                            a.unavailable_capabilities_json AS delivery_unavailable_capabilities_json
                     FROM work_item_attempts a
-                    LEFT JOIN work_terminal_cuts c
-                      ON c.owner_id = a.owner_id
-                     AND c.work_id = a.work_id
-                     AND c.branch_id = a.branch_id
-                     AND c.attempt_id = a.attempt_id
                     WHERE a.owner_id = ",
             )
             .push_bind(owner_id.as_str())
@@ -906,256 +814,6 @@ pub(super) async fn load_item_executions(
     Ok((executions, deliveries))
 }
 
-async fn load_item_verifications(
-    transaction: &mut Transaction<'_, MySql>,
-    owner_id: &WorkOwnerId,
-    work_id: &WorkId,
-    branch_id: &WorkBranchId,
-    branch_criteria_set_revision: CriterionSetRevision,
-    current_graph_revision: GraphRevision,
-    executions: &BTreeMap<WorkItemRevisionRef, WorkItemExecution>,
-) -> Result<BTreeMap<WorkItemRevisionRef, WorkItemVerification>, WorkRepositoryError> {
-    let attempts = executions
-        .iter()
-        .filter_map(|(item, execution)| execution.run.as_ref().map(|run| (item, &run.attempt_id)))
-        .collect::<Vec<_>>();
-    if attempts.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-
-    // Like execution reconciliation, this is one bounded round trip composed
-    // of exact-prefix latest-row seeks. Check history can grow without making
-    // a Task Graph page scan or sort all prior attempts.
-    let mut builder = QueryBuilder::<MySql>::new(
-        "SELECT check_run_id, graph_revision, work_item_id, work_item_revision,
-                work_item_attempt_id, criterion_set_revision, criterion_id,
-                criterion_revision, subject_ref, subject_revision, verifier_kind,
-                outcome, coverage_state, evidence_ref_count, produced_at, expires_at,
-                current_subject_graph_revision, current_subject_ref,
-                current_subject_revision
-         FROM (",
-    );
-    for (index, (item, attempt_id)) in attempts.iter().enumerate() {
-        if index > 0 {
-            builder.push(" UNION ALL ");
-        }
-        builder
-            .push(
-                "(SELECT c.check_run_id, c.graph_revision, c.work_item_id,
-                           c.work_item_revision, c.work_item_attempt_id,
-                           c.criterion_set_revision, c.criterion_id, c.criterion_revision,
-                           c.subject_ref, c.subject_revision, c.verifier_kind, c.outcome,
-                           c.coverage_state, c.evidence_ref_count,
-                           DATE_FORMAT(c.produced_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS produced_at,
-                           DATE_FORMAT(c.expires_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS expires_at,
-                           s.graph_revision AS current_subject_graph_revision,
-                           s.subject_ref AS current_subject_ref,
-                           s.subject_revision AS current_subject_revision
-                    FROM work_check_runs c
-                    LEFT JOIN work_branch_subjects s
-                      ON s.owner_id = c.owner_id AND s.work_id = c.work_id
-                     AND s.branch_id = c.branch_id
-                    WHERE c.owner_id = ",
-            )
-            .push_bind(owner_id.as_str())
-            .push(" AND c.work_id = ")
-            .push_bind(work_id.as_str())
-            .push(" AND c.branch_id = ")
-            .push_bind(branch_id.as_str())
-            .push(" AND c.work_item_id = ")
-            .push_bind(item.item_id.as_str())
-            .push(" AND c.work_item_revision = ")
-            .push_bind(item.revision.get())
-            .push(" AND c.work_item_attempt_id = ")
-            .push_bind(attempt_id.as_str())
-            .push(" ORDER BY c.produced_at DESC, c.check_run_id DESC LIMIT 1)");
-    }
-    builder.push(") AS latest_item_checks");
-    let rows = builder
-        .build()
-        .fetch_all(&mut **transaction)
-        .await
-        .map_err(|source| {
-            WorkRepositoryError::persistence("load WorkItem verification projection", source)
-        })?;
-
-    let now = Utc::now();
-    let mut verifications = BTreeMap::new();
-    for row in rows {
-        let text = |field: &'static str| {
-            row.try_get::<String, _>(field).map_err(|source| {
-                WorkRepositoryError::corrupt("WorkItem verification projection", source)
-            })
-        };
-        let optional_text = |field: &'static str| {
-            row.try_get::<Option<String>, _>(field).map_err(|source| {
-                WorkRepositoryError::corrupt("WorkItem verification projection", source)
-            })
-        };
-        let item = WorkItemRevisionRef {
-            item_id: WorkItemId::parse(text("work_item_id")?).map_err(|source| {
-                WorkRepositoryError::corrupt("WorkItem verification projection", source)
-            })?,
-            revision: WorkItemRevision::new(row.try_get("work_item_revision").map_err(
-                |source| WorkRepositoryError::corrupt("WorkItem verification projection", source),
-            )?)
-            .map_err(|source| {
-                WorkRepositoryError::corrupt("WorkItem verification projection", source)
-            })?,
-        };
-        let attempt_id =
-            super::WorkItemAttemptId::parse(text("work_item_attempt_id")?).map_err(|source| {
-                WorkRepositoryError::corrupt("WorkItem verification projection", source)
-            })?;
-        if executions
-            .get(&item)
-            .and_then(|execution| execution.run.as_ref())
-            .is_none_or(|run| run.attempt_id != attempt_id)
-        {
-            return Err(WorkRepositoryError::corrupt(
-                "WorkItem verification projection",
-                std::io::Error::other("check does not belong to the projected item attempt"),
-            ));
-        }
-        let check_graph_revision =
-            GraphRevision::new(row.try_get("graph_revision").map_err(|source| {
-                WorkRepositoryError::corrupt("WorkItem verification projection", source)
-            })?)
-            .map_err(|source| {
-                WorkRepositoryError::corrupt("WorkItem verification projection", source)
-            })?;
-        let subject_ref = text("subject_ref")?;
-        let subject_revision =
-            WorkContentHash::parse(text("subject_revision")?).map_err(|message| {
-                WorkRepositoryError::corrupt(
-                    "WorkItem verification projection",
-                    std::io::Error::other(message),
-                )
-            })?;
-        let expires_at = optional_text("expires_at")?
-            .map(|value| {
-                super::repository::decode_timestamp(
-                    "WorkItem verification projection",
-                    "expires_at",
-                    value,
-                )
-            })
-            .transpose()?;
-        let current_subject_graph = row
-            .try_get::<Option<i64>, _>("current_subject_graph_revision")
-            .map_err(|source| {
-                WorkRepositoryError::corrupt("WorkItem verification projection", source)
-            })?
-            .map(GraphRevision::new)
-            .transpose()
-            .map_err(|source| {
-                WorkRepositoryError::corrupt("WorkItem verification projection", source)
-            })?;
-        let current_subject_ref = optional_text("current_subject_ref")?;
-        let current_subject_revision = optional_text("current_subject_revision")?;
-        let check_criteria_set_revision =
-            CriterionSetRevision::new(row.try_get("criterion_set_revision").map_err(|source| {
-                WorkRepositoryError::corrupt("WorkItem verification projection", source)
-            })?)
-            .map_err(|source| {
-                WorkRepositoryError::corrupt("WorkItem verification projection", source)
-            })?;
-        let freshness = if check_criteria_set_revision != branch_criteria_set_revision {
-            WorkCheckFreshness::CriteriaChanged
-        } else if check_graph_revision != current_graph_revision {
-            WorkCheckFreshness::GraphChanged
-        } else if current_subject_graph.is_none()
-            || current_subject_ref.is_none()
-            || current_subject_revision.is_none()
-        {
-            WorkCheckFreshness::SubjectUnavailable
-        } else if current_subject_graph != Some(current_graph_revision) {
-            WorkCheckFreshness::GraphChanged
-        } else if current_subject_ref.as_deref() != Some(subject_ref.as_str())
-            || current_subject_revision.as_deref() != Some(subject_revision.as_str())
-        {
-            WorkCheckFreshness::SubjectChanged
-        } else if expires_at.is_some_and(|expires_at| expires_at <= now) {
-            WorkCheckFreshness::Expired
-        } else {
-            WorkCheckFreshness::Current
-        };
-        let persisted_enum = |field: &'static str, value: String| {
-            WorkRepositoryError::corrupt(
-                "WorkItem verification projection",
-                std::io::Error::other(format!("unknown persisted {field}: {value}")),
-            )
-        };
-        let verifier = text("verifier_kind")?;
-        let outcome = text("outcome")?;
-        let coverage = text("coverage_state")?;
-        let verifier_kind = super::CheckVerifierKind::from_persisted(&verifier)
-            .ok_or_else(|| persisted_enum("verifier kind", verifier))?;
-        let outcome = super::CheckOutcome::from_persisted(&outcome)
-            .ok_or_else(|| persisted_enum("check outcome", outcome))?;
-        let coverage = super::CheckCoverage::from_persisted(&coverage)
-            .ok_or_else(|| persisted_enum("check coverage", coverage))?;
-        let evidence_ref_count = row
-            .try_get::<i32, _>("evidence_ref_count")
-            .map_err(|source| {
-                WorkRepositoryError::corrupt("WorkItem verification projection", source)
-            })?;
-        let evidence_ref_count = u16::try_from(evidence_ref_count).map_err(|source| {
-            WorkRepositoryError::corrupt("WorkItem verification projection", source)
-        })?;
-        if (outcome == super::CheckOutcome::Passed
-            && (coverage != super::CheckCoverage::Complete || evidence_ref_count == 0))
-            || (outcome == super::CheckOutcome::Failed && evidence_ref_count == 0)
-        {
-            return Err(WorkRepositoryError::corrupt(
-                "WorkItem verification projection",
-                std::io::Error::other("persisted check outcome lacks coherent coverage evidence"),
-            ));
-        }
-        let verification = WorkItemVerification::from_check(WorkItemCheckFact {
-            check_run_id: super::CheckRunId::parse(text("check_run_id")?).map_err(|source| {
-                WorkRepositoryError::corrupt("WorkItem verification projection", source)
-            })?,
-            criterion: super::CriterionRevisionRef {
-                criterion_id: super::CriterionId::parse(text("criterion_id")?).map_err(
-                    |source| {
-                        WorkRepositoryError::corrupt("WorkItem verification projection", source)
-                    },
-                )?,
-                revision: super::CriterionRevision::new(
-                    row.try_get("criterion_revision").map_err(|source| {
-                        WorkRepositoryError::corrupt("WorkItem verification projection", source)
-                    })?,
-                )
-                .map_err(|source| {
-                    WorkRepositoryError::corrupt("WorkItem verification projection", source)
-                })?,
-            },
-            criterion_set_revision: check_criteria_set_revision,
-            graph_revision: check_graph_revision,
-            verifier_kind,
-            outcome,
-            coverage,
-            subject_revision,
-            evidence_ref_count,
-            produced_at: super::repository::decode_timestamp(
-                "WorkItem verification projection",
-                "produced_at",
-                text("produced_at")?,
-            )?,
-            expires_at,
-            freshness,
-        });
-        if verifications.insert(item, verification).is_some() {
-            return Err(WorkRepositoryError::corrupt(
-                "WorkItem verification projection",
-                std::io::Error::other("multiple latest checks returned for one WorkItem"),
-            ));
-        }
-    }
-    Ok(verifications)
-}
-
 pub(super) async fn load_task_graph_page(
     repository: &DatabaseWorkRepository,
     query: WorkTaskGraphQuery,
@@ -1211,23 +869,12 @@ pub(super) async fn load_task_graph_page(
         &graph.item_refs[item_offset..item_end],
     )
     .await?;
-    let verifications = load_item_verifications(
-        &mut transaction,
-        &query.owner_id,
-        &basis.work_id,
-        &basis.branch_id,
-        basis.branch_criteria_set_revision,
-        basis.graph_revision,
-        &executions,
-    )
-    .await?;
     let page = WorkTaskGraphPage::from_parts(
         basis,
         &query,
         items,
         executions,
         deliveries,
-        verifications,
         graph.edges[dependency_offset..dependency_end].to_vec(),
     )?;
     transaction.commit().await.map_err(|source| {

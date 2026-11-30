@@ -52,12 +52,6 @@ pub(crate) struct ServiceEdgeStatusQuery {
     pub user_id: String,
 }
 
-/// Heartbeat TTL: DB entries whose `last_heartbeat_at` is older than this are
-/// treated as stale (edge likely disconnected from another pod).
-/// Must be >= 3× EDGE_HEARTBEAT_INTERVAL_SECS (30s) to tolerate tick jitter
-/// and the MissedTickBehavior::Delay policy without false disconnects.
-const HEARTBEAT_TTL_SECS: i64 = 90;
-
 pub(crate) async fn edge_service_status_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -69,47 +63,43 @@ pub(crate) async fn edge_service_status_handler(
         return Err(error_response(StatusCode::BAD_REQUEST, "user_id required"));
     }
 
-    // Build in-memory pool lookup for connected_secs enrichment (this-pod connections).
-    let in_memory_edges = state
-        .edge_connection_pool
-        .get_all_user_edges(&query.user_id);
-    let in_memory: std::collections::HashMap<String, std::time::Instant> = in_memory_edges
-        .into_iter()
-        .map(|info| (info.edge_agent_id.clone(), info.connected_at))
-        .collect();
-
-    // Primary: query DB registry for cross-pod correctness.
-    // The DB registry is the authoritative source for multi-pod clusters;
-    // falling back to the in-memory pool would return incomplete data and
-    // silently mislead callers. Return 503 on failure so the client can
-    // distinguish between "no edges" and "status unavailable".
-    let db_records = match state
+    let records = state
         .execution
         .edge_registry_service
-        .list_by_user(&query.user_id)
+        .list_connected_by_user(&query.user_id)
         .await
-    {
-        Ok(records) => records,
-        Err(e) => {
+        .map_err(|error| {
             tracing::warn!(
                 target: "astra_runtime::edge_service_status",
                 user_id = %query.user_id,
-                error = %e,
-                "edge_registry list_by_user failed; returning 503 to signal degraded state"
+                %error,
+                "edge registry unavailable"
             );
-            return Err(error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "edge registry unavailable",
-            ));
-        }
-    };
+            error_response(StatusCode::SERVICE_UNAVAILABLE, "edge registry unavailable")
+        })?;
 
-    // When no DB records are found (unconfigured / single-pod deployment),
-    // synthesise records from the in-memory pool so that callers can see
-    // locally connected edges even without a DB registry.
-    let now = Utc::now();
-    if db_records.is_empty() && !in_memory.is_empty() {
-        let edges: Vec<edge_status_handler::EdgeInfo> = state
+    let edges = match records {
+        Some(records) => records
+            .into_iter()
+            .map(|record| {
+                let connected_secs = state
+                    .edge_connection_pool
+                    .connected_at_for_registry_generation(
+                        &query.user_id,
+                        &record.edge_agent_id,
+                        &record.edge_id,
+                    )
+                    .map_or(0, |connected| connected.elapsed().as_secs());
+                edge_status_handler::EdgeInfo {
+                    connected_secs,
+                    capabilities: record.capabilities,
+                    edge_agent_id: record.edge_agent_id,
+                    hostname: record.hostname,
+                    workspace_dir: record.worktree_path,
+                }
+            })
+            .collect(),
+        None => state
             .edge_connection_pool
             .get_all_user_edges(&query.user_id)
             .into_iter()
@@ -120,53 +110,7 @@ pub(crate) async fn edge_service_status_handler(
                 hostname: info.hostname,
                 workspace_dir: info.workspace_dir,
             })
-            .collect();
-        return Ok(Json(edge_status_handler::EdgeStatusResponse { edges }));
-    }
-
-    let edges: Vec<edge_status_handler::EdgeInfo> = db_records
-        .into_iter()
-        .filter_map(|record| {
-            // Apply heartbeat TTL: discard entries whose last heartbeat is too old.
-            // The format from `CAST(last_heartbeat_at AS CHAR)` is "%Y-%m-%d %H:%M:%S%.6f".
-            let heartbeat_naive = chrono::NaiveDateTime::parse_from_str(
-                &record.last_heartbeat_at,
-                "%Y-%m-%d %H:%M:%S%.6f",
-            )
-            .or_else(|_| {
-                chrono::NaiveDateTime::parse_from_str(
-                    &record.last_heartbeat_at,
-                    "%Y-%m-%d %H:%M:%S",
-                )
-            })
-            .ok()?;
-            let heartbeat_at = heartbeat_naive.and_utc();
-            let age_secs = (now - heartbeat_at).num_seconds();
-            if age_secs > HEARTBEAT_TTL_SECS {
-                tracing::debug!(
-                    target: "astra_runtime::edge_service_status",
-                    edge_agent_id = %record.edge_agent_id,
-                    age_secs,
-                    "edge_registry: discarding stale entry"
-                );
-                return None;
-            }
-
-            // Use in-memory connected_at if the edge is also locally tracked.
-            let connected_secs = in_memory
-                .get(&record.edge_agent_id)
-                .map(|connected_at| connected_at.elapsed().as_secs())
-                .unwrap_or(0);
-
-            Some(edge_status_handler::EdgeInfo {
-                edge_agent_id: record.edge_agent_id,
-                hostname: record.hostname,
-                workspace_dir: record.worktree_path,
-                capabilities: record.capabilities,
-                connected_secs,
-            })
-        })
-        .collect();
-
+            .collect(),
+    };
     Ok(Json(edge_status_handler::EdgeStatusResponse { edges }))
 }

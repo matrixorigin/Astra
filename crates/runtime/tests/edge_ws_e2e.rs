@@ -706,6 +706,7 @@ impl astra_services::multi_agent::EdgeDispatchService for TestEdgeDispatch {
         &self,
         user_id: &str,
         edge_agent_id: &str,
+        _connection_id: Option<&str>,
     ) -> Result<
         Option<
             tokio::sync::watch::Receiver<
@@ -736,6 +737,8 @@ impl astra_services::multi_agent::EdgeDispatchService for TestEdgeDispatch {
         &'a self,
         user_id: &'a str,
         edge_agent_id: &'a str,
+        _connection_id: Option<&'a str>,
+        _observed_pending: Option<usize>,
     ) -> Result<Option<PreparedEdgeDispatch<'a>>, String> {
         let count = self
             .rows
@@ -2591,6 +2594,12 @@ async fn progressing_relays_yield_shared_capacity_at_their_request_deadlines() {
     let mut buffer = vec![0; 128 * 1024];
     for step in 0..12 {
         for (socket, _) in &mut slow {
+            // The Runner still sends heartbeats while it receives a partial
+            // tool frame. Only the downstream transfer is slow in this case.
+            socket
+                .send(Message::Text(r#"{"type":"edge_ping"}"#.into()))
+                .await
+                .unwrap();
             tokio::time::timeout(
                 Duration::from_secs(5),
                 socket.get_mut().read_exact(&mut buffer),
@@ -3205,6 +3214,261 @@ async fn matrixone_relay_settles_expired_suffix_while_head_frame_is_blocked() {
     .unwrap()
     .unwrap();
     server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1 and MATRIXONE_* settings"]
+async fn matrixone_cross_server_handoff_blocks_new_work_on_open_predecessor() {
+    use astra_services::multi_agent::{
+        DatabaseEdgeDispatchService, DatabaseEdgeRegistryService, EdgeRegistryService,
+    };
+
+    assert_eq!(std::env::var("ASTRA_TEST_DB_IT").as_deref(), Ok("1"));
+    let settings = astra_core::MatrixOneSettings::from_env();
+    astra_services::storage::ensure_core_schema(&settings, "mysql")
+        .await
+        .unwrap();
+    let pool_a = astra_core::SharedPool::new(&settings).await.unwrap();
+    let pool_b = astra_core::SharedPool::new(&settings).await.unwrap();
+    let service_a = Arc::new(DatabaseEdgeDispatchService::from_shared(&pool_a));
+    let service_b = Arc::new(DatabaseEdgeDispatchService::from_shared(&pool_b));
+    let registry_a = Arc::new(DatabaseEdgeRegistryService::from_shared(&pool_a));
+    let (addr_a, state_a, server_a) =
+        spawn_test_server_with_services(Some(service_a.clone()), Some(registry_a.clone()), None)
+            .await;
+    let (addr_b, _, server_b) = spawn_test_server_with_services(
+        Some(service_b.clone()),
+        Some(Arc::new(DatabaseEdgeRegistryService::from_shared(&pool_b))),
+        None,
+    )
+    .await;
+    let edge = format!("edge-handoff-{}", uuid::Uuid::new_v4());
+    let seed = uuid::Uuid::new_v4().as_u128() as usize;
+    let (prior, payload) = test_relay_request(seed);
+    let mut predecessor = ws_auth(addr_a, &edge, "host-a").await;
+    service_a
+        .admit_dispatch(&prior, &edge, &parse_dispatch_payload(&payload))
+        .await
+        .unwrap();
+    let prior_request = next_edge_message(&mut predecessor).await;
+    assert_eq!(prior_request["request_id"], prior.request_id);
+    let predecessor_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(record) = registry_a
+                .find_by_user_and_agent(&prior.user_id, &edge)
+                .await
+                .unwrap()
+            {
+                break record.edge_id;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the predecessor publishes its lease before the next registration");
+    let mut predecessor_wake = service_a
+        .subscribe_pending_wakeup(&prior.user_id, &edge, Some(&predecessor_id))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        predecessor_wake.wait_for(|wake| !wake.may_have_work()),
+    )
+    .await
+    .expect("observer confirms that the predecessor drained its first request")
+    .unwrap();
+
+    // The successor can finish auth but cannot race the predecessor for the
+    // first claim while its claim budget is held here.
+    let claim = &service_b.pending_limits().unwrap().claim;
+    let budget = claim
+        .acquire_many(claim.available_permits() as u32)
+        .await
+        .unwrap();
+    let mut successor = ws_auth(addr_b, &edge, "host-b").await;
+    assert!(
+        state_a
+            .edge_connection_pool
+            .has_connected_edge(&prior.user_id)
+    );
+    let successor_id = registry_a
+        .current_edge_id(&prior.user_id, &edge)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(successor_id, predecessor_id);
+    let (next, payload) = test_relay_request(seed.wrapping_add(1));
+    service_a
+        .admit_dispatch_with_wake_target(
+            &next,
+            &edge,
+            &parse_dispatch_payload(&payload),
+            Some(&successor_id),
+        )
+        .await
+        .unwrap();
+    tokio::select! {
+        frame = predecessor.next() => panic!("predecessor received a frame: {frame:?}"),
+        wake = predecessor_wake.wait_for(|wake| wake.may_have_work()) => {
+            panic!("the predecessor's Server woke the obsolete socket: {wake:?}")
+        }
+        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+    }
+    drop(budget);
+    assert_eq!(
+        next_edge_message(&mut successor).await["request_id"],
+        next.request_id
+    );
+
+    predecessor
+        .send(Message::Text(
+            json!({
+                "type": "edge_tool_result",
+                "request_id": prior_request["request_id"],
+                "identity": prior_request["identity"],
+                "delivery_generation": prior_request["delivery_generation"],
+                "output": "finished on the original connection",
+                "is_error": false,
+                "duration_ms": 1,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ack = next_edge_message(&mut predecessor).await;
+    assert_eq!(ack["type"], "edge_tool_result_ack");
+    assert_eq!(ack["request_id"], prior.request_id);
+
+    server_a.abort();
+    server_b.abort();
+    sqlx::query("DELETE FROM edge_pending_dispatch WHERE user_id = ? AND edge_agent_id = ?")
+        .bind(&prior.user_id)
+        .bind(&edge)
+        .execute(pool_a.get())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM edge_agent_registry WHERE user_id = ? AND edge_agent_id = ?")
+        .bind(&prior.user_id)
+        .bind(&edge)
+        .execute(pool_a.get())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1 and MATRIXONE_* settings"]
+async fn matrixone_expired_runner_replays_the_durable_tool_outcome() {
+    use astra_services::multi_agent::{
+        DatabaseEdgeDispatchService, DatabaseEdgeRegistryService, EdgeRegistryService,
+    };
+
+    assert_eq!(std::env::var("ASTRA_TEST_DB_IT").as_deref(), Ok("1"));
+    let settings = astra_core::MatrixOneSettings::from_env();
+    astra_services::storage::ensure_core_schema(&settings, "mysql")
+        .await
+        .unwrap();
+    let db = astra_core::SharedPool::new(&settings).await.unwrap();
+    let registry = Arc::new(DatabaseEdgeRegistryService::from_shared(&db));
+    let relay = Arc::new(DatabaseEdgeDispatchService::from_shared(&db));
+    let (addr, _, server) =
+        spawn_test_server_with_services(Some(relay), Some(registry.clone()), None).await;
+    let edge = format!("edge-outcome-{}", uuid::Uuid::new_v4());
+    let user = "test-user-1";
+    let mut runner = ws_auth(addr, &edge, "outcome-host").await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while registry
+            .find_by_user_and_agent(user, &edge)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let origin = ToolExecutionService::builder()
+        .edge_dispatch_service(Arc::new(DatabaseEdgeDispatchService::from_shared(&db)))
+        .edge_registry_service(registry)
+        .build();
+    let mut completed = edge_call_request(&edge, "outcome-host", ToolPolicySnapshot::default());
+    completed.run_id = format!("run-{edge}");
+    let submit = |request| {
+        let origin = origin.clone();
+        tokio::spawn(async move { origin.execute(request, &NoLocalExecution).await })
+    };
+    let first = submit(completed.clone());
+    let frame = next_edge_message(&mut runner).await;
+    assert_eq!(frame["type"], "edge_tool_request");
+    runner
+        .send(Message::Text(
+            json!({
+                "type": "edge_tool_result",
+                "request_id": frame["request_id"],
+                "identity": frame["identity"],
+                "delivery_generation": frame["delivery_generation"],
+                "output": "recorded success",
+                "is_error": false,
+                "duration_ms": 1,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_edge_message(&mut runner).await["type"],
+        "edge_tool_result_ack"
+    );
+    assert_eq!(first.await.unwrap().output, "recorded success");
+
+    let mut claimed = completed.clone();
+    claimed.tool_call_id = "claimed".into();
+    let in_flight = submit(claimed.clone());
+    assert_eq!(
+        next_edge_message(&mut runner).await["type"],
+        "edge_tool_request"
+    );
+    sqlx::query(
+        "UPDATE edge_agent_registry SET last_heartbeat_at = DATE_SUB(NOW(6), INTERVAL 91 SECOND) \
+         WHERE user_id = ? AND edge_agent_id = ?",
+    )
+    .bind(user)
+    .bind(&edge)
+    .execute(db.get())
+    .await
+    .unwrap();
+
+    let replay = origin.execute(completed, &NoLocalExecution).await;
+    assert!(!replay.is_error, "{replay:?}");
+    assert_eq!(replay.output, "recorded success");
+    let uncertain = origin.execute(claimed.clone(), &NoLocalExecution).await;
+    let fields = uncertain.metadata.unwrap();
+    assert_eq!(fields["outcome_certainty"], "unknown");
+    assert!(fields.get("execution_started").is_none());
+    claimed.tool_call_id = "never-admitted".into();
+    let unavailable = origin.execute(claimed, &NoLocalExecution).await;
+    let fields = unavailable.metadata.unwrap();
+    assert_eq!(fields["error_kind"], "transport_unavailable");
+    assert_eq!(fields["execution_started"], false);
+
+    in_flight.abort();
+    server.abort();
+    sqlx::query("DELETE FROM edge_pending_dispatch WHERE user_id = ? AND edge_agent_id = ?")
+        .bind(user)
+        .bind(&edge)
+        .execute(db.get())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM edge_agent_registry WHERE user_id = ? AND edge_agent_id = ?")
+        .bind(user)
+        .bind(&edge)
+        .execute(db.get())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -4219,19 +4483,6 @@ async fn start_direct_edge_call_with_policy(
     policy: ToolPolicySnapshot,
 ) -> tokio::task::JoinHandle<astra_tools::ToolResult> {
     let user = "test-user-1";
-    struct NoLocalExecution;
-
-    #[async_trait]
-    impl ServerLocalToolTransport for NoLocalExecution {
-        async fn execute_server_local_tool(
-            &self,
-            _: &ToolExecutionRequest,
-            _: Option<&tokio_util::sync::CancellationToken>,
-        ) -> astra_tools::ToolResult {
-            panic!("Edge work must never run locally");
-        }
-    }
-
     tokio::time::timeout(Duration::from_secs(2), async {
         while state
             .edge_connection_pool
@@ -4247,8 +4498,30 @@ async fn start_direct_edge_call_with_policy(
         .edge_connection_pool(state.edge_connection_pool.clone())
         .edge_dispatch_service(dispatch)
         .build();
-    let request = ToolExecutionRequest {
-        user_id: user.into(),
+    let request = edge_call_request(edge, hostname, policy);
+    tokio::spawn(async move { service.execute(request, &NoLocalExecution).await })
+}
+
+struct NoLocalExecution;
+
+#[async_trait]
+impl ServerLocalToolTransport for NoLocalExecution {
+    async fn execute_server_local_tool(
+        &self,
+        _: &ToolExecutionRequest,
+        _: Option<&tokio_util::sync::CancellationToken>,
+    ) -> astra_tools::ToolResult {
+        panic!("Edge work must never run locally");
+    }
+}
+
+fn edge_call_request(
+    edge: &str,
+    hostname: &str,
+    policy: ToolPolicySnapshot,
+) -> ToolExecutionRequest {
+    ToolExecutionRequest {
+        user_id: "test-user-1".into(),
         run_id: "replay-run".into(),
         session_id: "replay-session".into(),
         turn_chain_id: "replay-chain".into(),
@@ -4275,8 +4548,7 @@ async fn start_direct_edge_call_with_policy(
         provider_stage_dispatch: None,
         selected_offer: None,
         policy,
-    };
-    tokio::spawn(async move { service.execute(request, &NoLocalExecution).await })
+    }
 }
 
 // All these tests share the production process-wide retry permits.
@@ -6499,7 +6771,6 @@ async fn stalled_heartbeat_does_not_block_receipts_or_disconnect() {
         .await
         .expect("heartbeat started");
     tokio::time::resume();
-    assert_eq!(next_edge_message(&mut socket).await["type"], "edge_pong");
 
     ping_edge(&mut socket).await;
     send_admission_rejection(&mut socket, &request).await;
@@ -6526,77 +6797,53 @@ async fn stalled_heartbeat_does_not_block_receipts_or_disconnect() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn edge_ws_heartbeat_tick_updates_db_registry() {
+async fn silent_edge_stops_renewing_while_a_healthy_runner_stays_online() {
     let registry = Arc::new(RecordingEdgeRegistry::default());
-    let registry_clone = Arc::clone(&registry);
+    let (addr, state, server) =
+        spawn_test_server_with_services(None, Some(registry.clone()), None).await;
+    let mut silent = ws_auth(addr, "silent", "host").await;
+    let mut healthy = ws_auth(addr, "healthy", "host").await;
+    ping_edge(&mut healthy).await;
 
-    let state = AppState::new(
-        ServiceInfo::new("edge-b3-test", "0.0.0-test", ""),
-        Arc::new(StubHealthChecker),
-    )
-    .with_auth_service(Arc::new(StubAuthService))
-    .with_edge_registry_service(registry_clone);
-    let app = astra_runtime::build_app(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    // Yield to let axum's accept loop start before we attempt to connect.
-    for _ in 0..20 {
+    // Keep the silent socket open without sending anything after authentication.
+    // Only advance virtual time between real I/O barriers.
+    for _ in 0..4 {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
         tokio::task::yield_now().await;
+        tokio::time::resume();
+        ping_edge(&mut healthy).await;
     }
-
-    // Complete the real socket handshake before pausing Tokio time. Starting
-    // the runtime paused makes timeout() eligible for automatic time advance
-    // while real TCP I/O is still pending, which can spuriously expire auth
-    // when the full workspace suite is under load.
-    let mut ws = ws_auth(addr, "edge-b3", "host-b3").await;
-
-    // AuthOk is deliberately sent before the connection is published and the
-    // read loop starts. Use an application ping/pong as a readiness barrier so
-    // the heartbeat interval is guaranteed to exist before advancing time.
-    ws.send(Message::Text(
-        json!({ "type": "edge_ping" }).to_string().into(),
-    ))
+    let closing = next_edge_message(&mut silent).await;
+    assert_eq!(closing["type"], "edge_closing");
+    assert_eq!(closing["reason"], "edge receive idle timeout");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while state
+            .edge_connection_pool
+            .find_user_edge_by_agent_and_workspace("test-user-1", "silent", None)
+            .is_some()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
     .await
-    .expect("send readiness ping");
-    let pong = ws
-        .next()
-        .await
-        .expect("readiness pong frame")
-        .expect("readiness pong message");
-    let pong: serde_json::Value =
-        serde_json::from_str(&pong.into_text().expect("readiness pong text"))
-            .expect("readiness pong JSON");
-    assert_eq!(
-        pong["type"], "edge_pong",
-        "unexpected readiness reply: {pong}"
-    );
-
-    // Real networking and a globally paused Tokio clock do not compose: when
-    // the runtime is otherwise idle, virtual time may jump to the auth timeout
-    // before the socket is scheduled. Freeze time only after the real TCP/WS
-    // handshake has completed.
-    tokio::time::pause();
-
-    // Advance mock clock past one heartbeat interval (30 s) so the ticker fires.
-    // Wait for the registry call itself instead of guessing how many executor
-    // yields the WebSocket task needs under full-suite load.
-    tokio::time::advance(std::time::Duration::from_secs(31)).await;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        registry.notify.notified(),
-    )
-    .await
-    .expect("heartbeat registry call after advancing the mock clock");
-
-    let beats = registry.heartbeats.lock().unwrap().clone();
-    assert!(
-        beats
-            .iter()
-            .any(|(uid, eid, _)| uid == "test-user-1" && eid == "edge-b3"),
-        "heartbeat must be called after advancing mock clock 31s: {beats:?}"
-    );
-
+    .expect("the silent socket must be unpublished");
+    {
+        let beats = registry.heartbeats.lock().unwrap();
+        assert!(
+            !beats.iter().any(|(_, agent, _)| agent == "silent"),
+            "authentication bytes must not trigger a second lease write"
+        );
+        assert!(
+            beats
+                .iter()
+                .filter(|(_, agent, _)| agent == "healthy")
+                .count()
+                >= 3
+        );
+    }
+    let mut replacement = ws_auth(addr, "silent", "replacement").await;
+    ping_edge(&mut replacement).await;
     server.abort();
 }
 
@@ -6625,12 +6872,17 @@ async fn persistent_heartbeat_storage_failure_opens_circuit_and_closes_connectio
     .unwrap();
     let _ = ws.next().await.expect("readiness frame").expect("pong");
 
-    tokio::time::pause();
-    for _ in 0..3 {
+    for attempt in 0..3 {
+        tokio::time::pause();
         tokio::time::advance(std::time::Duration::from_secs(31)).await;
-        tokio::task::yield_now().await;
+        tokio::time::timeout(Duration::from_secs(1), registry.notify.notified())
+            .await
+            .expect("live peer still attempts the heartbeat");
+        tokio::time::resume();
+        if attempt < 2 {
+            ping_edge(&mut ws).await;
+        }
     }
-    tokio::time::resume();
 
     let closing = tokio::time::timeout(std::time::Duration::from_secs(1), async {
         loop {

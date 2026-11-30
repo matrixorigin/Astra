@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -10,6 +11,7 @@ use astra_core::work_unit::{
     WorkUnitObservation, WorkUnitObservationMode, WorkUnitStatus, WorkUnitWakePolicy,
 };
 use astra_runtime::tool_sandbox::{IsolationLevel, SandboxPolicy, filter_environment};
+use astra_sandbox::{BashPathFormError, BashPathWord};
 use astra_tools::detach::render_bash_detached_marker;
 use astra_tools::exit_semantics;
 use astra_tools::shell_output_capture::BashOutputCapture;
@@ -369,10 +371,6 @@ fn annotate_environment_background_termination(
         ),
         ("background_task_pid".to_string(), Value::from(pid)),
     ]);
-}
-
-fn empty_nonzero_exit_output(exit_code: i32) -> String {
-    format!("Error: command failed (exit code {exit_code})")
 }
 
 // ---------------------------------------------------------------------------
@@ -903,43 +901,14 @@ fn check_bash_sensitive_path_boundary(
     })
 }
 
-fn shell_tokenize_like_bash(input: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut chars = input.chars().peekable();
-    let mut in_double_quote = false;
-    let mut in_single_quote = false;
-
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' if !in_single_quote => in_double_quote = !in_double_quote,
-            '\'' if !in_double_quote => in_single_quote = !in_single_quote,
-            '\\' if !in_single_quote => {
-                if let Some(next) = chars.next() {
-                    if next == '\n' || next == '\r' {
-                        continue;
-                    }
-                    if let Some(escaped) = escaped_shell_analysis_char(next) {
-                        current.push(escaped);
-                    } else {
-                        current.push(next);
-                    }
-                }
-            }
-            c if c.is_whitespace() && !in_double_quote && !in_single_quote => {
-                if !current.is_empty() {
-                    tokens.push(std::mem::take(&mut current));
-                }
-            }
-            _ => current.push(ch),
-        }
-    }
-
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-
-    tokens
+fn shell_path_words(input: &str) -> Vec<BashPathWord<'_>> {
+    astra_sandbox::bash_path_tokens(input, astra_sandbox::BashPathScan::PathExpressions)
+        .into_iter()
+        .filter_map(|token| match token {
+            astra_sandbox::BashPathToken::Word(word) => Some(word),
+            astra_sandbox::BashPathToken::Redirect(_) => None,
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -1086,7 +1055,7 @@ fn is_shell_assignment_token(token: &str) -> bool {
         && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
 }
 
-fn first_segment_subcommand(parts: &[String]) -> Option<&str> {
+fn first_segment_subcommand<'a>(parts: &'a [BashPathWord<'_>]) -> Option<&'a str> {
     let mut idx = 0usize;
     while parts
         .get(idx)
@@ -1124,33 +1093,6 @@ fn first_segment_subcommand(parts: &[String]) -> Option<&str> {
     Some(base.rsplit('/').next().unwrap_or(base))
 }
 
-const ESCAPED_SHELL_DOLLAR: char = '\u{E000}';
-const ESCAPED_SHELL_TILDE: char = '\u{E001}';
-const ESCAPED_SHELL_OPEN_BRACE: char = '\u{E002}';
-const ESCAPED_SHELL_CLOSE_BRACE: char = '\u{E003}';
-
-fn escaped_shell_analysis_char(ch: char) -> Option<char> {
-    match ch {
-        '$' => Some(ESCAPED_SHELL_DOLLAR),
-        '~' => Some(ESCAPED_SHELL_TILDE),
-        '{' => Some(ESCAPED_SHELL_OPEN_BRACE),
-        '}' => Some(ESCAPED_SHELL_CLOSE_BRACE),
-        _ => None,
-    }
-}
-
-fn restore_escaped_shell_analysis_chars(arg: &str) -> String {
-    arg.chars()
-        .map(|ch| match ch {
-            ESCAPED_SHELL_DOLLAR => '$',
-            ESCAPED_SHELL_TILDE => '~',
-            ESCAPED_SHELL_OPEN_BRACE => '{',
-            ESCAPED_SHELL_CLOSE_BRACE => '}',
-            _ => ch,
-        })
-        .collect()
-}
-
 fn shell_short_flag_cluster(flag: &str) -> Option<&str> {
     let rest = flag.strip_prefix('-')?;
     if rest.is_empty() || rest.starts_with('-') || !rest.chars().all(|ch| ch.is_ascii_alphabetic())
@@ -1169,7 +1111,6 @@ fn is_shell_read_from_stdin_flag(flag: &str) -> bool {
 }
 
 enum ShellFlagValueKind {
-    NestedCommand,
     InitCommand,
     Path,
     Other,
@@ -1177,7 +1118,6 @@ enum ShellFlagValueKind {
 
 fn shell_flag_value_kind(flag: &str) -> Option<ShellFlagValueKind> {
     match flag {
-        "--command" => Some(ShellFlagValueKind::NestedCommand),
         "-C" | "--init-command" => Some(ShellFlagValueKind::InitCommand),
         "--rcfile" | "--init-file" => Some(ShellFlagValueKind::Path),
         "-o" | "+o" | "-O" | "+O" => Some(ShellFlagValueKind::Other),
@@ -1187,103 +1127,117 @@ fn shell_flag_value_kind(flag: &str) -> Option<ShellFlagValueKind> {
 
 fn validate_command_path_arg(
     policy: &BashPathContext<'_>,
-    arg: &str,
+    word: &BashPathWord<'_>,
     oldpwd: Option<&std::path::Path>,
 ) -> Option<ShellRunError> {
-    if let Some(msg) = validate_brace_expansion_path_arg(policy, arg, oldpwd) {
-        return Some(msg);
-    }
-
-    validate_plain_command_path_arg(policy, arg, oldpwd)
+    validate_command_path_value(policy, word, word.as_str(), oldpwd)
 }
 
-fn validate_plain_command_path_arg(
+fn validate_command_path_value(
     policy: &BashPathContext<'_>,
-    arg: &str,
+    word: &BashPathWord<'_>,
+    path: &str,
     oldpwd: Option<&std::path::Path>,
 ) -> Option<ShellRunError> {
-    let literal_arg = restore_escaped_shell_analysis_chars(arg);
-    if let Some(kind) = unresolved_static_dir_reference_kind(policy, arg, oldpwd) {
-        return Some(ShellRunError::from(format!(
-            "{}The command references '{}' using {} which cannot be statically validated against the project directory '{}'. Use a literal path within the project or a typed file tool so the access scope can be checked. Access outside the project requires permission.",
-            SANDBOX_DENIED_PREFIX,
-            literal_arg,
-            kind,
-            policy.project_root.display(),
-        )));
-    }
-
-    let resolved = if literal_arg.starts_with('/') {
-        std::path::PathBuf::from(&literal_arg)
-    } else if let Some(expanded) = expand_static_dir_reference(policy, arg, oldpwd) {
-        expanded
-    } else {
-        policy.working_dir.join(&literal_arg)
+    let home = OnceCell::new();
+    let directory = |name: &str| match name {
+        "HOME" => home.get_or_init(dirs::home_dir).as_deref(),
+        "PWD" => Some(policy.working_dir),
+        "OLDPWD" => oldpwd,
+        _ => None,
     };
-    let path_str = resolved.to_string_lossy();
-    if let Err(error) = validate_path(policy, &path_str) {
-        if error.is_boundary_violation() {
-            let mut error = ShellRunError::new(format!(
-                "{}The command references '{}' which is outside the project directory '{}'. Ask the user for permission before accessing files outside the project.",
+    let mut denial: Option<(String, Option<PathBuf>)> = None;
+    let checked = word.visit_path_forms(path, |form| {
+        let resolved = astra_sandbox::resolve_bash_path_word(form, &directory).map_err(|kind| {
+            ShellRunError::from(format!(
+                "{}The command references '{}' using {} which cannot be statically validated against the project directory '{}'. Use a literal path within the project or a typed file tool so the access scope can be checked. Access outside the project requires permission.",
                 SANDBOX_DENIED_PREFIX,
-                literal_arg,
+                astra_sandbox::decode_bash_path_word(form),
+                kind,
                 policy.project_root.display(),
-            ));
-            error.approval_scope = astra_sandbox::SandboxApprovalScope::for_target(&resolved);
-            return Some(error);
-        }
-        return Some(ShellRunError::from(format!(
-            "{SANDBOX_DENIED_PREFIX}Sandbox: {error}"
-        )));
-    }
-    None
-}
-
-fn validate_brace_expansion_path_arg(
-    policy: &BashPathContext<'_>,
-    arg: &str,
-    oldpwd: Option<&std::path::Path>,
-) -> Option<ShellRunError> {
-    match brace_expansion_candidates(arg)? {
-        BraceExpansionCandidates::RequiresReview => Some(ShellRunError::from(
-            brace_expansion_boundary_review_message(policy, arg),
-        )),
-        BraceExpansionCandidates::Expanded(candidates) => {
-            for candidate in candidates {
-                if validate_plain_command_path_arg(policy, &candidate, oldpwd).is_some() {
-                    return Some(ShellRunError::from(
-                        brace_expansion_boundary_review_message(policy, arg),
-                    ));
-                }
+            ))
+        })?;
+        let resolved = policy.working_dir.join(resolved.as_ref());
+        let Err(error) = validate_path(policy, &resolved.to_string_lossy()) else {
+            return Ok(());
+        };
+        let Some(candidate) = error.approval_directory() else {
+            return Err(ShellRunError::from(format!(
+                "{SANDBOX_DENIED_PREFIX}Sandbox: {error}"
+            )));
+        };
+        if let Some((_, common)) = denial.as_mut() {
+            if common.as_deref() != Some(candidate) {
+                *common = None;
             }
-            None
+        } else {
+            denial = Some((
+                astra_sandbox::decode_bash_path_word(form).into_owned(),
+                Some(candidate.to_path_buf()),
+            ));
+        }
+        Ok(())
+    });
+    match checked {
+        Ok(()) => {}
+        Err(BashPathFormError::Rejected(error)) => return Some(error),
+        Err(BashPathFormError::UnresolvedBraceExpansion) => {
+            return Some(ShellRunError::from(format!(
+                "{}The command references '{}' using brace expansion that cannot be resolved to one list of paths. Use concrete paths so each access can be checked.",
+                SANDBOX_DENIED_PREFIX,
+                astra_sandbox::decode_bash_path_word(path),
+            )));
         }
     }
-}
 
-fn brace_expansion_boundary_review_message(policy: &BashPathContext<'_>, arg: &str) -> String {
-    format!(
-        "{}The command references '{}' using shell brace expansion, which may fan out to multiple paths that cannot be statically validated against the project directory '{}'. Ask the user for permission before accessing files outside the project.",
-        SANDBOX_DENIED_PREFIX,
-        arg,
-        policy.project_root.display(),
-    )
+    let (form, common) = denial?;
+    let Some(common) = common else {
+        return Some(ShellRunError::from(format!(
+            "{}The path expression '{}' requires approval for more than one directory. Use separate commands to request access to each directory.",
+            SANDBOX_DENIED_PREFIX,
+            astra_sandbox::decode_bash_path_word(path),
+        )));
+    };
+    let approval_scope = astra_sandbox::SandboxApprovalScope::for_directory(&common)
+        .ok()
+        .filter(|scope| scope.path() == common);
+    let guidance = if approval_scope.is_some() {
+        "Ask the user for permission before accessing files outside the project."
+    } else {
+        "Use an authorized path or an existing directory that can be approved."
+    };
+    Some(ShellRunError {
+        approval_scope,
+        ..ShellRunError::new(format!(
+            "{SANDBOX_DENIED_PREFIX}The command references '{form}' which is outside the project directory '{}'. {guidance}",
+            policy.project_root.display(),
+        ))
+    })
 }
 
 fn check_shell_interpreter_path_boundary(
     policy: &BashPathContext<'_>,
-    parts: &[String],
+    parts: &[BashPathWord<'_>],
     oldpwd: Option<&std::path::Path>,
 ) -> Option<ShellRunError> {
+    // The outer shell passes decoded text as the inner shell's source.
+    let check_command = |source: &str| {
+        check_bash_path_boundary_in_context(
+            policy,
+            &astra_sandbox::decode_bash_path_word(source),
+            oldpwd,
+        )
+    };
     let mut idx = 1usize;
     while idx < parts.len() {
-        let arg = parts[idx].as_str();
+        let word = &parts[idx];
+        let arg = word.as_str();
 
         if let Some(inner) = arg.strip_prefix("--command=") {
-            return check_bash_path_boundary_in_context(policy, inner, oldpwd);
+            return check_command(inner);
         }
         if let Some(inner) = arg.strip_prefix("--init-command=") {
-            if let Some(msg) = check_bash_path_boundary_in_context(policy, inner, oldpwd) {
+            if let Some(msg) = check_command(inner) {
                 return Some(msg);
             }
             idx += 1;
@@ -1293,7 +1247,7 @@ fn check_shell_interpreter_path_boundary(
             .strip_prefix("--rcfile=")
             .or_else(|| arg.strip_prefix("--init-file="))
         {
-            if let Some(msg) = validate_command_path_arg(policy, path, oldpwd) {
+            if let Some(msg) = validate_command_path_value(policy, word, path, oldpwd) {
                 return Some(msg);
             }
             idx += 1;
@@ -1306,10 +1260,11 @@ fn check_shell_interpreter_path_boundary(
                 .and_then(|script| validate_command_path_arg(policy, script, oldpwd));
         }
 
-        if is_nested_shell_c_flag(arg) {
+        if is_nested_shell_c_flag(arg) || arg == "--command" {
             return parts
                 .get(idx + 1)
-                .and_then(|inner| check_bash_path_boundary_in_context(policy, inner, oldpwd));
+                .map(BashPathWord::as_str)
+                .and_then(check_command);
         }
 
         if is_shell_read_from_stdin_flag(arg) {
@@ -1317,14 +1272,9 @@ fn check_shell_interpreter_path_boundary(
         }
 
         match shell_flag_value_kind(arg) {
-            Some(ShellFlagValueKind::NestedCommand) => {
-                return parts
-                    .get(idx + 1)
-                    .and_then(|inner| check_bash_path_boundary_in_context(policy, inner, oldpwd));
-            }
             Some(ShellFlagValueKind::InitCommand) => {
                 if let Some(inner) = parts.get(idx + 1)
-                    && let Some(msg) = check_bash_path_boundary_in_context(policy, inner, oldpwd)
+                    && let Some(msg) = check_command(inner)
                 {
                     return Some(msg);
                 }
@@ -1352,197 +1302,10 @@ fn check_shell_interpreter_path_boundary(
             continue;
         }
 
-        return validate_command_path_arg(policy, arg, oldpwd);
+        return validate_command_path_arg(policy, word, oldpwd);
     }
 
     None
-}
-
-fn expand_static_dir_reference(
-    policy: &BashPathContext<'_>,
-    arg: &str,
-    oldpwd: Option<&std::path::Path>,
-) -> Option<std::path::PathBuf> {
-    expand_home_dir_reference(arg)
-        .or_else(|| expand_project_dir_reference(policy, arg))
-        .or_else(|| expand_oldpwd_dir_reference(arg, oldpwd))
-}
-
-fn expand_home_dir_reference(arg: &str) -> Option<std::path::PathBuf> {
-    let home = dirs::home_dir()?;
-    if matches!(arg, "~" | "$HOME" | "${HOME}") {
-        return Some(home);
-    }
-    let suffix = arg
-        .strip_prefix("~/")
-        .or_else(|| arg.strip_prefix("$HOME/"))
-        .or_else(|| arg.strip_prefix("${HOME}/"))?;
-    Some(home.join(suffix))
-}
-
-fn expand_project_dir_reference(
-    policy: &BashPathContext<'_>,
-    arg: &str,
-) -> Option<std::path::PathBuf> {
-    if matches!(arg, "$PWD" | "${PWD}" | "~+") {
-        return Some(policy.working_dir.to_path_buf());
-    }
-    let suffix = arg
-        .strip_prefix("$PWD/")
-        .or_else(|| arg.strip_prefix("${PWD}/"))
-        .or_else(|| arg.strip_prefix("~+/"))?;
-    Some(policy.working_dir.join(suffix))
-}
-
-fn expand_oldpwd_dir_reference(
-    arg: &str,
-    oldpwd: Option<&std::path::Path>,
-) -> Option<std::path::PathBuf> {
-    let oldpwd = oldpwd?;
-    if matches!(arg, "$OLDPWD" | "${OLDPWD}" | "~-") {
-        return Some(oldpwd.to_path_buf());
-    }
-    let suffix = arg
-        .strip_prefix("$OLDPWD/")
-        .or_else(|| arg.strip_prefix("${OLDPWD}/"))
-        .or_else(|| arg.strip_prefix("~-/"))?;
-    Some(oldpwd.join(suffix))
-}
-
-fn unresolved_static_dir_reference_kind(
-    policy: &BashPathContext<'_>,
-    arg: &str,
-    oldpwd: Option<&std::path::Path>,
-) -> Option<&'static str> {
-    if is_named_tilde_user_reference(arg) {
-        return Some("~user home-directory expansion");
-    }
-
-    (is_complex_dir_parameter_reference(arg, "HOME")
-        || is_complex_dir_parameter_reference(arg, "PWD")
-        || is_complex_dir_parameter_reference(arg, "OLDPWD"))
-    .then_some("shell parameter expansion from a directory anchor")
-    .or_else(|| {
-        (expand_static_dir_reference(policy, arg, oldpwd).is_none()
-            && contains_unresolved_shell_variable(arg))
-        .then_some("shell variable expansion")
-    })
-}
-
-fn is_named_tilde_user_reference(arg: &str) -> bool {
-    let Some(rest) = arg.strip_prefix('~') else {
-        return false;
-    };
-    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('+') || rest.starts_with('-') {
-        return false;
-    }
-
-    let login = rest.split('/').next().unwrap_or_default();
-    !login.is_empty()
-        && login
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
-}
-
-fn is_complex_dir_parameter_reference(arg: &str, name: &str) -> bool {
-    let exact = format!("${{{name}}}");
-    if arg == exact || arg.starts_with(&format!("{exact}/")) {
-        return false;
-    }
-    if let Some(rest) = arg.strip_prefix(&exact) {
-        return !rest.is_empty();
-    }
-
-    let Some(rest) = arg.strip_prefix(&format!("${{{name}")) else {
-        return false;
-    };
-
-    matches!(
-        rest.as_bytes().first().copied(),
-        Some(b':' | b'-' | b'=' | b'?' | b'+' | b'%' | b'#' | b'/' | b'^' | b',')
-    )
-}
-
-fn contains_unresolved_shell_variable(arg: &str) -> bool {
-    let bytes = arg.as_bytes();
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        if bytes[idx] != b'$' {
-            idx += 1;
-            continue;
-        }
-        match bytes.get(idx + 1).copied() {
-            Some(b'{') => return true,
-            Some(next)
-                if next.is_ascii_alphanumeric()
-                    || matches!(next, b'_' | b'*' | b'@' | b'#' | b'?' | b'-' | b'$' | b'!') =>
-            {
-                return true;
-            }
-            _ => idx += 1,
-        }
-    }
-    false
-}
-
-enum BraceExpansionCandidates {
-    Expanded(Vec<String>),
-    RequiresReview,
-}
-
-fn brace_expansion_candidates(arg: &str) -> Option<BraceExpansionCandidates> {
-    let mut start = None;
-    let mut end = None;
-    let mut depth = 0usize;
-    let mut saw_comma = false;
-
-    for (idx, ch) in arg.char_indices() {
-        match ch {
-            '{' => {
-                if depth == 0 {
-                    start = Some(idx);
-                } else {
-                    return Some(BraceExpansionCandidates::RequiresReview);
-                }
-                depth += 1;
-            }
-            '}' => {
-                if depth == 0 {
-                    return Some(BraceExpansionCandidates::RequiresReview);
-                }
-                depth -= 1;
-                if depth == 0 {
-                    end = Some(idx);
-                    break;
-                }
-            }
-            ',' if depth == 1 => saw_comma = true,
-            _ => {}
-        }
-    }
-
-    let (start, end) = match (start, end) {
-        (Some(start), Some(end)) if saw_comma => (start, end),
-        _ => return None,
-    };
-
-    if arg[end + 1..].contains('{') || arg[end + 1..].contains('}') {
-        return Some(BraceExpansionCandidates::RequiresReview);
-    }
-
-    let prefix = &arg[..start];
-    let suffix = &arg[end + 1..];
-    let inner = &arg[start + 1..end];
-    if inner.contains('{') || inner.contains('}') {
-        return Some(BraceExpansionCandidates::RequiresReview);
-    }
-
-    Some(BraceExpansionCandidates::Expanded(
-        inner
-            .split(',')
-            .map(|part| format!("{prefix}{part}{suffix}"))
-            .collect(),
-    ))
 }
 
 fn process_substitution_commands(command: &str) -> Vec<&str> {
@@ -1761,7 +1524,7 @@ fn check_redirection_path_boundary(
                         || matches!(target_ch, '|' | ';' | '&' | '\n' | '\r' | '<' | '>' | ')'))
                 {
                     let raw_target = command[target_start..byte_idx].trim();
-                    if let Some(target) = shell_tokenize_like_bash(raw_target).first()
+                    if let Some(target) = shell_path_words(raw_target).first()
                         && let Some(msg) = validate_command_path_arg(policy, target, oldpwd)
                     {
                         return Some(msg);
@@ -1774,7 +1537,7 @@ fn check_redirection_path_boundary(
 
             if idx >= chars.len() {
                 let raw_target = command[target_start..].trim();
-                if let Some(target) = shell_tokenize_like_bash(raw_target).first()
+                if let Some(target) = shell_path_words(raw_target).first()
                     && let Some(msg) = validate_command_path_arg(policy, target, oldpwd)
                 {
                     return Some(msg);
@@ -2322,7 +2085,7 @@ fn shell_loop_body_token_indices(
 
 fn shell_loop_body_subcommand_requires_boundary_review(body: &str) -> Option<String> {
     for segment in bash_command_segments(body) {
-        let parts = shell_tokenize_like_bash(segment);
+        let parts = shell_path_words(segment);
         let Some(base) = first_segment_subcommand(&parts) else {
             continue;
         };
@@ -2333,7 +2096,7 @@ fn shell_loop_body_subcommand_requires_boundary_review(body: &str) -> Option<Str
     None
 }
 
-fn shell_loop_segment_requires_boundary_review(base: &str, parts: &[String]) -> bool {
+fn shell_loop_segment_requires_boundary_review(base: &str, parts: &[BashPathWord<'_>]) -> bool {
     if is_shell_interpreter_command(base) {
         return true;
     }
@@ -2358,7 +2121,7 @@ impl std::fmt::Display for ShellLoopKind {
     }
 }
 
-fn xargs_subcommand_requires_boundary_review(parts: &[String]) -> Option<String> {
+fn xargs_subcommand_requires_boundary_review(parts: &[BashPathWord<'_>]) -> Option<String> {
     let mut idx = 1usize;
     while idx < parts.len() {
         let token = parts[idx].as_str();
@@ -2416,7 +2179,9 @@ fn xargs_flag_requires_value(flag: &str) -> bool {
             && !flag.starts_with("--")
 }
 
-fn find_exec_subcommand_requires_boundary_review(parts: &[String]) -> Option<(String, String)> {
+fn find_exec_subcommand_requires_boundary_review(
+    parts: &[BashPathWord<'_>],
+) -> Option<(String, String)> {
     let mut idx = 1usize;
     while idx < parts.len() {
         let token = parts[idx].as_str();
@@ -2441,7 +2206,7 @@ fn find_exec_subcommand_requires_boundary_review(parts: &[String]) -> Option<(St
     None
 }
 
-fn fd_subcommand_requires_boundary_review(parts: &[String]) -> Option<(String, String)> {
+fn fd_subcommand_requires_boundary_review(parts: &[BashPathWord<'_>]) -> Option<(String, String)> {
     let mut idx = 1usize;
     while idx < parts.len() {
         let token = parts[idx].as_str();
@@ -2475,7 +2240,7 @@ fn fd_subcommand_requires_boundary_review(parts: &[String]) -> Option<(String, S
     None
 }
 
-fn parallel_subcommand_requires_boundary_review(parts: &[String]) -> Option<String> {
+fn parallel_subcommand_requires_boundary_review(parts: &[BashPathWord<'_>]) -> Option<String> {
     let separator_idx = parts
         .iter()
         .position(|part| matches!(part.as_str(), ":::" | "::::" | ":::+" | "::::+"))?;
@@ -2519,21 +2284,22 @@ fn parallel_flag_consumed_tokens(flag: &str) -> usize {
 
 fn check_awk_path_boundary(
     policy: &BashPathContext<'_>,
-    parts: &[String],
+    parts: &[BashPathWord<'_>],
     oldpwd: Option<&std::path::Path>,
 ) -> Option<ShellRunError> {
     let mut idx = 1usize;
     let mut skipped_program = false;
 
     while idx < parts.len() {
-        let arg = parts[idx].as_str();
+        let word = &parts[idx];
+        let arg = word.as_str();
         if arg == "--" {
             idx += 1;
             break;
         }
 
         if let Some(path) = awk_inline_path_flag_value(arg) {
-            if let Some(msg) = validate_command_path_arg(policy, path, oldpwd) {
+            if let Some(msg) = validate_command_path_value(policy, word, path, oldpwd) {
                 return Some(msg);
             }
             idx += 1;
@@ -2565,7 +2331,7 @@ fn check_awk_path_boundary(
             idx += 1;
             continue;
         }
-        if let Some(msg) = validate_command_path_arg(policy, arg, oldpwd) {
+        if let Some(msg) = validate_command_path_arg(policy, word, oldpwd) {
             return Some(msg);
         }
         idx += 1;
@@ -2605,21 +2371,22 @@ fn awk_inline_non_path_flag_value(flag: &str) -> bool {
 
 fn check_sed_path_boundary(
     policy: &BashPathContext<'_>,
-    parts: &[String],
+    parts: &[BashPathWord<'_>],
     oldpwd: Option<&std::path::Path>,
 ) -> Option<ShellRunError> {
     let mut idx = 1usize;
     let mut skipped_program = false;
 
     while idx < parts.len() {
-        let arg = parts[idx].as_str();
+        let word = &parts[idx];
+        let arg = word.as_str();
         if arg == "--" {
             idx += 1;
             break;
         }
 
         if let Some(path) = sed_inline_path_flag_value(arg) {
-            if let Some(msg) = validate_command_path_arg(policy, path, oldpwd) {
+            if let Some(msg) = validate_command_path_value(policy, word, path, oldpwd) {
                 return Some(msg);
             }
             idx += 1;
@@ -2651,7 +2418,7 @@ fn check_sed_path_boundary(
             idx += 1;
             continue;
         }
-        if let Some(msg) = validate_command_path_arg(policy, arg, oldpwd) {
+        if let Some(msg) = validate_command_path_arg(policy, word, oldpwd) {
             return Some(msg);
         }
         idx += 1;
@@ -2688,17 +2455,17 @@ fn sed_inline_non_path_flag_value(flag: &str) -> bool {
 
 fn validate_command_path_operand(
     policy: &BashPathContext<'_>,
-    arg: &str,
+    arg: &BashPathWord<'_>,
     oldpwd: Option<&std::path::Path>,
 ) -> Option<ShellRunError> {
-    (arg != "-")
+    (arg.as_str() != "-")
         .then(|| validate_command_path_arg(policy, arg, oldpwd))
         .flatten()
 }
 
 fn check_tar_path_boundary(
     policy: &BashPathContext<'_>,
-    parts: &[String],
+    parts: &[BashPathWord<'_>],
     oldpwd: Option<&std::path::Path>,
 ) -> Option<ShellRunError> {
     let mut idx = 1usize;
@@ -2720,14 +2487,17 @@ fn check_tar_path_boundary(
         }
     } else {
         while idx < parts.len() {
-            let arg = parts[idx].as_str();
+            let word = &parts[idx];
+            let arg = word.as_str();
             if arg == "--" {
                 idx += 1;
                 break;
             }
 
             if let Some(path) = tar_inline_path_flag_value(arg) {
-                if let Some(msg) = validate_command_path_operand(policy, path, oldpwd) {
+                if path != "-"
+                    && let Some(msg) = validate_command_path_value(policy, word, path, oldpwd)
+                {
                     return Some(msg);
                 }
                 idx += 1;
@@ -2800,19 +2570,22 @@ fn tar_inline_path_flag_value(flag: &str) -> Option<&str> {
 
 fn check_patch_path_boundary(
     policy: &BashPathContext<'_>,
-    parts: &[String],
+    parts: &[BashPathWord<'_>],
     oldpwd: Option<&std::path::Path>,
 ) -> Option<ShellRunError> {
     let mut idx = 1usize;
     while idx < parts.len() {
-        let arg = parts[idx].as_str();
+        let word = &parts[idx];
+        let arg = word.as_str();
         if arg == "--" {
             idx += 1;
             break;
         }
 
         if let Some(path) = patch_inline_path_flag_value(arg) {
-            if let Some(msg) = validate_command_path_operand(policy, path, oldpwd) {
+            if path != "-"
+                && let Some(msg) = validate_command_path_value(policy, word, path, oldpwd)
+            {
                 return Some(msg);
             }
             idx += 1;
@@ -2835,7 +2608,7 @@ fn check_patch_path_boundary(
             idx += 1;
             continue;
         }
-        if let Some(msg) = validate_command_path_operand(policy, arg, oldpwd) {
+        if let Some(msg) = validate_command_path_operand(policy, word, oldpwd) {
             return Some(msg);
         }
         idx += 1;
@@ -2887,7 +2660,7 @@ fn check_single_command_path_boundary(
         return Some(msg);
     }
 
-    let parts = shell_tokenize_like_bash(command);
+    let parts = shell_path_words(command);
     if parts.is_empty() {
         return None;
     }
@@ -4838,7 +4611,7 @@ impl ToolExecutor {
             result = if out.status.success() {
                 "(no output)".to_string()
             } else {
-                empty_nonzero_exit_output(exit_code)
+                exit_semantics::process_exit_status(exit_code)
             };
         } else {
             result =
@@ -4851,7 +4624,8 @@ impl ToolExecutor {
             }
 
             if !out.status.success() {
-                result.push_str(&format!("\n(exit code {exit_code})"));
+                result.push('\n');
+                result.push_str(&exit_semantics::process_exit_status(exit_code));
             }
         }
         let mut outcome = if out.status.success() {
@@ -4957,7 +4731,12 @@ struct BashOutputRenderer {
 }
 
 impl BashOutputRenderer {
-    fn render_output(&self, command: &str, out: std::process::Output) -> (String, bool) {
+    fn render_output(
+        &self,
+        command: &str,
+        out: &std::process::Output,
+        exit_code: i32,
+    ) -> (String, bool) {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         let mut result = String::new();
@@ -4969,20 +4748,8 @@ impl BashOutputRenderer {
         }
         let has_warning = !result.is_empty();
 
-        let exit_code = astra_tools::shell_ops::exit_code_from_status(&out.status);
-        let exit_semantics = exit_semantics::classify_exit(exit_code);
-        let result_class = exit_semantics::classify_command_result(Some(exit_code));
-        let execution_failed = exit_semantics.is_tool_error() || result_class.is_tool_error();
-
-        // `execute()` is a legacy string-only boundary. It cannot carry the
-        // structured `is_error` bit returned by `render_bash_outcome`, so an
-        // execution failure must have a stable textual failure envelope as
-        // well. Otherwise a useful stderr line such as "command not found"
-        // was recorded as a successful tool call by string consumers.
-        if execution_failed {
-            result.push_str(&format!(
-                "Error: bash execution failed (exit code {exit_code})"
-            ));
+        if exit_code != 0 {
+            result.push_str(&exit_semantics::process_exit_status(exit_code));
         }
         if !stdout.is_empty() {
             if !result.is_empty() {
@@ -5000,20 +4767,13 @@ impl BashOutputRenderer {
         if (!stdout.is_empty() || !stderr.is_empty())
             && stdout.trim().is_empty()
             && stderr.trim().is_empty()
-            && !execution_failed
+            && exit_code == 0
             && !has_warning
         {
             return ("(output contains only whitespace)".to_string(), false);
         }
         if result.is_empty() {
-            return (
-                if out.status.success() {
-                    "(no output)".to_string()
-                } else {
-                    empty_nonzero_exit_output(exit_code)
-                },
-                false,
-            );
+            return ("(no output)".to_string(), false);
         }
 
         result = astra_text_utils::credential_redaction::redact_credentials_for_display(&result).0;
@@ -5026,10 +4786,6 @@ impl BashOutputRenderer {
                 astra_text_utils::credential_redaction::truncate_redacted_head_tail(&result, limit);
         }
 
-        // Preserve the actual exit code alongside command output.
-        if !out.status.success() && !execution_failed {
-            result.push_str(&format!("\n(exit code {exit_code})"));
-        }
         if let Some(hint) = exit_semantics::shell_exit_hint(exit_code) {
             result.push('\n');
             result.push_str(hint);
@@ -5047,8 +4803,8 @@ impl BashOutputRenderer {
         let exit_code = astra_tools::shell_ops::exit_code_from_status(&out.status);
         let exit_semantics = astra_tools::exit_semantics::classify_exit(exit_code);
         let result_class = astra_tools::exit_semantics::classify_command_result(Some(exit_code));
-        let (output, truncated) = self.render_output(command, out);
-        let mut outcome = if exit_semantics.is_tool_error() || result_class.is_tool_error() {
+        let (output, truncated) = self.render_output(command, &out, exit_code);
+        let mut outcome = if exit_code != 0 {
             super::ToolExecutionOutcome::error(output)
         } else {
             super::ToolExecutionOutcome::ok(output)
@@ -7802,6 +7558,7 @@ mod tests {
         let policy = SandboxPolicy::for_project("/home/user/project");
         for (label, cmd) in [
             ("bash -c", r#"bash -c "cat /etc/passwd""#),
+            ("inner tilde expansion", "bash -c 'cat ~/workspace-fixture'"),
             ("bash -lc", r#"bash -lc "cat /etc/passwd""#),
             ("bash -ceu", r#"bash -ceu "cat /etc/passwd""#),
             ("bash script path", "bash /etc/passwd"),
@@ -8221,48 +7978,24 @@ mod tests {
     }
 
     #[test]
-    fn complex_home_parameter_expansion_requires_boundary_review() {
+    fn complex_directory_parameter_expansions_require_boundary_review() {
         use astra_runtime::tool_sandbox::SandboxPolicy;
         let policy = SandboxPolicy::for_project("/home/user/project");
-        let result = check_bash_path_boundary(&policy, "cat ${HOME:-/tmp}/.bashrc");
-        assert!(
-            result
-                .as_deref()
-                .is_some_and(|msg| msg.starts_with(super::SANDBOX_DENIED_PREFIX)
-                    && msg.contains("${HOME:-/tmp}/.bashrc")
-                    && msg.contains("directory anchor")),
-            "complex HOME parameter-expansion forms should require boundary review"
-        );
-    }
-
-    #[test]
-    fn complex_pwd_parameter_expansion_requires_boundary_review() {
-        use astra_runtime::tool_sandbox::SandboxPolicy;
-        let policy = SandboxPolicy::for_project("/home/user/project");
-        let result = check_bash_path_boundary(&policy, "cat ${PWD%/project}/secret.txt");
-        assert!(
-            result
-                .as_deref()
-                .is_some_and(|msg| msg.starts_with(super::SANDBOX_DENIED_PREFIX)
-                    && msg.contains("${PWD%/project}/secret.txt")
-                    && msg.contains("directory anchor")),
-            "complex PWD parameter-expansion forms should require boundary review"
-        );
-    }
-
-    #[test]
-    fn complex_oldpwd_parameter_expansion_requires_boundary_review() {
-        use astra_runtime::tool_sandbox::SandboxPolicy;
-        let policy = SandboxPolicy::for_project("/home/user/project");
-        let result = check_bash_path_boundary(&policy, "cat ${OLDPWD:?missing}/secret.txt");
-        assert!(
-            result
-                .as_deref()
-                .is_some_and(|msg| msg.starts_with(super::SANDBOX_DENIED_PREFIX)
-                    && msg.contains("${OLDPWD:?missing}/secret.txt")
-                    && msg.contains("directory anchor")),
-            "complex OLDPWD parameter-expansion forms should require boundary review"
-        );
+        for expression in [
+            "${HOME:-/tmp}/file.txt",
+            "${PWD%/project}/file.txt",
+            "${OLDPWD:?missing}/file.txt",
+        ] {
+            let result = check_bash_path_boundary(&policy, &format!("cat {expression}"));
+            assert!(
+                result.as_deref().is_some_and(|message| {
+                    message.starts_with(super::SANDBOX_DENIED_PREFIX)
+                        && message.contains(expression)
+                        && message.contains("shell variable expansion")
+                }),
+                "{expression}: {result:?}"
+            );
+        }
     }
 
     #[test]
@@ -8373,21 +8106,6 @@ mod tests {
     }
 
     #[test]
-    fn brace_expansion_with_outside_path_requires_boundary_review() {
-        use astra_runtime::tool_sandbox::SandboxPolicy;
-        let policy = SandboxPolicy::for_project("/home/user/project");
-        let result = check_bash_path_boundary(&policy, "cat {src/main.rs,/etc/passwd}");
-        assert!(
-            result
-                .as_deref()
-                .is_some_and(|msg| msg.starts_with(super::SANDBOX_DENIED_PREFIX)
-                    && msg.contains("{src/main.rs,/etc/passwd}")
-                    && msg.contains("brace expansion")),
-            "brace fan-out should require boundary review when one branch escapes"
-        );
-    }
-
-    #[test]
     fn brace_expansion_inside_project_is_allowed() {
         use astra_runtime::tool_sandbox::SandboxPolicy;
         let policy = SandboxPolicy::for_project("/home/user/project");
@@ -8396,6 +8114,145 @@ mod tests {
             result.is_none(),
             "simple in-project brace expansions should remain allowed"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn composed_bash_paths_match_the_workspace_candidates() {
+        use crate::edge_tools::all_tool_schemas;
+        use crate::test_utils::{run_home_fixture, test_temp_dir};
+
+        use astra_runtime::tool_sandbox::SandboxPolicy;
+
+        const WORKSPACE: &str = "ASTRA_TEST_COMPOSED_BASH_WORKSPACE";
+        let Some(root) = std::env::var_os(WORKSPACE).map(std::path::PathBuf::from) else {
+            let workspace = test_temp_dir();
+            let root = workspace.path().canonicalize().unwrap();
+            run_home_fixture(
+                "edge_tools::shell::tests::composed_bash_paths_match_the_workspace_candidates",
+                WORKSPACE,
+                &root,
+                &root.join("home/child"),
+            );
+            return;
+        };
+        let root = root.as_path();
+        let home = root.join("home/child");
+        for directory in [&home, &root.join("reports/child"), &root.join("~")] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::write(root.join("report.txt"), "workspace report\n").unwrap();
+        std::fs::write(home.join("report.txt"), "home report\n").unwrap();
+        std::fs::write(root.join("~/report.txt"), "literal report\n").unwrap();
+        for (name, contents) in [("old", "old report\n"), ("new", "new report\n")] {
+            std::fs::write(root.join(format!("{{archive}}{name}.txt")), contents).unwrap();
+        }
+        let disabled = root.join(format!("{{.,{}}}/report.txt", root.display()));
+        std::fs::create_dir_all(disabled.parent().unwrap()).unwrap();
+        std::fs::write(disabled, "brace expansion disabled\n").unwrap();
+        let executor = ToolExecutor::new(root);
+        executor.set_current_visible_tool_schemas(&all_tool_schemas());
+        let mut standard = SandboxPolicy::for_project(root);
+        standard.clear_allowed_paths();
+        for policy in [Some(standard), None] {
+            *executor.sandbox_policy.write().unwrap() = policy;
+            for (command, expected) in [
+                (
+                    "cat {~,./reports/child}/../../report.txt",
+                    "workspace report\nworkspace report",
+                ),
+                ("cat {~,'~'}/report.txt", "home report\nliteral report"),
+                ("cat {archive}{old,new}.txt", "old report\nnew report"),
+                (
+                    "cat {.,$PWD}/report.txt",
+                    "workspace report\nworkspace report",
+                ),
+                (
+                    r#"cat {.,"${HOME}"}/report.txt"#,
+                    "workspace report\nhome report",
+                ),
+                (
+                    r#"set +B; cat {.,"${PWD}"}/report.txt"#,
+                    "brace expansion disabled",
+                ),
+                (r#"name=report.txt; cat "$PWD"/"$name""#, "workspace report"),
+            ] {
+                let result = executor
+                    .execute_with_metadata("bash", &serde_json::json!({"command": command}))
+                    .await;
+                assert!(!result.is_error, "{command}: {result:?}");
+                assert_eq!(result.output.trim(), expected, "{command}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn composed_bash_denials_use_only_a_common_directory_scope() {
+        use super::shell_escape;
+        use crate::edge_tools::all_tool_schemas;
+        use crate::test_utils::test_temp_dir;
+        use astra_runtime::tool_sandbox::SandboxPolicy;
+        use serde_json::json;
+
+        let fixture = test_temp_dir();
+        let workspace = fixture.path().join("workspace");
+        let reports = fixture.path().join("reports");
+        let other = fixture.path().join("other");
+        for directory in [&workspace, &reports, &other] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        std::fs::write(reports.join("draft.txt"), "draft\n").unwrap();
+        std::fs::write(reports.join("final.txt"), "final\n").unwrap();
+        std::fs::write(reports.join(".env"), "synthetic fixture\n").unwrap();
+        std::fs::write(other.join("final.txt"), "other\n").unwrap();
+
+        let executor = ToolExecutor::new(&workspace);
+        executor.set_current_visible_tool_schemas(&all_tool_schemas());
+        let mut policy = SandboxPolicy::for_project(&workspace);
+        policy.clear_allowed_paths();
+        *executor.sandbox_policy.write().unwrap() = Some(policy);
+        let path = shell_escape(reports.to_str().unwrap());
+        let same_directory = format!("cat {path}/{{draft,final}}.txt");
+        let mut granted = None;
+        for (command, approvable) in [
+            (same_directory.as_str().to_owned(), true),
+            (
+                format!(
+                    "cat {{{path},{}}}/final.txt",
+                    shell_escape(other.to_str().unwrap())
+                ),
+                false,
+            ),
+            (format!("cat {path}/{{draft.txt,.env}}"), false),
+        ] {
+            let denied = executor
+                .execute_with_metadata("bash", &json!({"command": &command}))
+                .await;
+            assert!(denied.is_error, "{command}: {denied:?}");
+            let facts = denied.tool_result_fields.unwrap();
+            assert_eq!(facts["execution_started"], false, "{command}");
+            assert_eq!(
+                facts["recovery_evidence"]["cause"], "permission_boundary",
+                "{command}"
+            );
+            assert_eq!(
+                denied.sandbox_approval_scope.is_some(),
+                approvable,
+                "{command}"
+            );
+            if approvable {
+                granted = denied.sandbox_approval_scope;
+            }
+        }
+        let scope = granted.unwrap();
+        assert_eq!(scope.path(), reports.canonicalize().unwrap());
+        executor.expand_approved_sandbox_scope(&scope).unwrap();
+        let result = executor
+            .execute_with_metadata("bash", &json!({"command": same_directory}))
+            .await;
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(result.output.trim(), "draft\nfinal");
     }
 
     #[test]
@@ -9180,7 +9037,7 @@ mod tests {
                 .execute_with_metadata("bash", &serde_json::json!({"command": command}))
                 .await;
             assert!(result.is_error, "{command}: {result:?}");
-            assert!(result.output.contains("exit code 1"), "{result:?}");
+            assert!(result.output.starts_with("[exit code: 1]"), "{result:?}");
             let fields = result.tool_result_fields.unwrap();
             assert_eq!(fields["exit_code"], 1);
             assert_eq!(fields["result_class"], "execution_error");

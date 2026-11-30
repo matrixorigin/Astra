@@ -435,7 +435,6 @@ pub(crate) fn live_work_update_from_server_event(
         WorkTaskBoardChangeV1::Snapshot {
             goal,
             graph_revision,
-            criteria_member_count,
             tasks,
         } => {
             if goal.trim().is_empty()
@@ -454,7 +453,6 @@ pub(crate) fn live_work_update_from_server_event(
                     branch_id: update.branch_id,
                     goal,
                     graph_revision,
-                    criteria_member_count,
                     milestone_count: 0,
                 },
                 tasks,
@@ -499,7 +497,6 @@ fn reject_unknown_work_task_board_event_fields(update: &Value) -> Result<(), Str
             "kind",
             "goal",
             "graph_revision",
-            "criteria_member_count",
             "tasks",
         ],
         "upsert" => &[
@@ -625,10 +622,6 @@ fn project_live_task(
     metadata.insert(
         "delivery_status".into(),
         Value::String(delivery_status.into()),
-    );
-    metadata.insert(
-        "verification_status".into(),
-        Value::String("unknown".into()),
     );
     if let Some(summary) = task.delivery_summary {
         metadata.insert("delivery_summary".into(), Value::String(summary));
@@ -936,10 +929,6 @@ fn project_work_graph(
             Value::Bool(item.execution.terminal),
         );
         metadata.insert(
-            "verification_status".into(),
-            Value::String(item.verification.status.as_str().into()),
-        );
-        metadata.insert(
             "delivery_status".into(),
             Value::String(item.delivery.status.as_str().into()),
         );
@@ -970,59 +959,6 @@ fn project_work_graph(
             metadata.insert("run_generation".into(), Value::from(run.run_generation));
             metadata.insert("run_last_event_idx".into(), Value::from(run.last_event_idx));
         }
-        if let Some(check) = item.verification.latest_check.as_ref() {
-            metadata.insert(
-                "check_run_id".into(),
-                Value::String(check.check_run_id.clone()),
-            );
-            metadata.insert(
-                "check_criterion_id".into(),
-                Value::String(check.criterion.criterion_id.clone()),
-            );
-            metadata.insert(
-                "check_criterion_revision".into(),
-                Value::from(check.criterion.revision),
-            );
-            metadata.insert(
-                "check_criterion_set_revision".into(),
-                Value::from(check.criterion_set_revision),
-            );
-            metadata.insert(
-                "check_graph_revision".into(),
-                Value::from(check.graph_revision),
-            );
-            metadata.insert(
-                "check_verifier_kind".into(),
-                Value::String(check.verifier_kind.as_str().into()),
-            );
-            metadata.insert(
-                "check_outcome".into(),
-                Value::String(check.outcome.as_str().into()),
-            );
-            metadata.insert(
-                "check_freshness".into(),
-                Value::String(check.freshness.as_str().into()),
-            );
-            metadata.insert(
-                "check_coverage".into(),
-                Value::String(check.coverage.as_str().into()),
-            );
-            metadata.insert(
-                "check_subject_revision".into(),
-                Value::String(check.subject_revision.clone()),
-            );
-            metadata.insert(
-                "check_evidence_ref_count".into(),
-                Value::from(check.evidence_ref_count),
-            );
-            metadata.insert(
-                "check_produced_at".into(),
-                Value::String(check.produced_at.clone()),
-            );
-            if let Some(expires_at) = check.expires_at.as_ref() {
-                metadata.insert("check_expires_at".into(), Value::String(expires_at.clone()));
-            }
-        }
         let status = projected_execution_status(&item)?;
         let blockers = blockers_by_task.remove(&item.item_id).unwrap_or_default();
         let blocks = blocks_by_task.remove(&item.item_id).unwrap_or_default();
@@ -1052,7 +988,6 @@ fn project_work_graph(
             branch_id: basis.branch_id,
             goal: basis.goal,
             graph_revision: basis.graph_revision,
-            criteria_member_count: basis.criteria_member_count,
             milestone_count,
         },
         tasks: rows,
@@ -1548,13 +1483,9 @@ mod tests {
                 "work_revision": 3,
                 "goal_revision": 2,
                 "goal": "Ship a reliable migration",
-                "criteria_set_revision": 4,
-                "criteria_member_count": 2,
-                "criteria_manifest_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "branch_id": "main",
                 "branch_revision": 5,
                 "branch_goal_revision": 2,
-                "branch_criteria_set_revision": 4,
                 "branch_basis_graph_revision": 7,
                 "graph_revision": 7,
                 "graph_item_count": 3,
@@ -1587,8 +1518,7 @@ mod tests {
                                 "updated_at": "2026-08-03T00:00:00Z"
                             }
                         },
-                        "delivery": {"status": "unreported", "summary": null, "blocker_kind": null, "unavailable_capabilities": []},
-                        "verification": {"status": "unknown", "latest_check": null}
+                        "delivery": {"status": "unreported", "summary": null, "blocker_kind": null, "unavailable_capabilities": []}
                     },
                     {
                         "item_id": "apply",
@@ -1598,8 +1528,7 @@ mod tests {
                         "expected_result": "All records use the new schema",
                         "declaration_state": "active",
                         "execution": {"status": "not_started", "terminal": false, "run": null},
-                        "delivery": {"status": "unreported", "summary": null, "blocker_kind": null, "unavailable_capabilities": []},
-                        "verification": {"status": "unknown", "latest_check": null}
+                        "delivery": {"status": "unreported", "summary": null, "blocker_kind": null, "unavailable_capabilities": []}
                     },
                     {
                         "item_id": "inspect",
@@ -1609,8 +1538,7 @@ mod tests {
                         "expected_result": "Migration evidence is collected",
                         "declaration_state": "active",
                         "execution": {"status": "not_started", "terminal": false, "run": null},
-                        "delivery": {"status": "unreported", "summary": null, "blocker_kind": null, "unavailable_capabilities": []},
-                        "verification": {"status": "unknown", "latest_check": null}
+                        "delivery": {"status": "unreported", "summary": null, "blocker_kind": null, "unavailable_capabilities": []}
                     }
                 ]
             },
@@ -1641,7 +1569,6 @@ mod tests {
                 .expect("canonical graph projects");
 
         assert_eq!(projected.work.goal, "Ship a reliable migration");
-        assert_eq!(projected.work.criteria_member_count, 2);
         assert_eq!(projected.work.milestone_count, 1);
         assert_eq!(projected.tasks.len(), 2);
         assert_eq!(projected.tasks[0].id, "work:work-42:main:apply");
@@ -1650,9 +1577,9 @@ mod tests {
             projected.tasks[0]
                 .metadata
                 .as_ref()
-                .and_then(|metadata| metadata.get("verification_status")),
-            Some(&json!("unknown")),
-            "verification remains an independent fact"
+                .and_then(|metadata| metadata.get("delivery_status")),
+            Some(&json!("unreported")),
+            "a pending task has no reported delivery"
         );
         assert!(
             projected.tasks[0].blocked_by.is_empty(),
@@ -1728,7 +1655,7 @@ mod tests {
     }
 
     #[test]
-    fn graph_item_rejects_incoherent_execution_and_verification_facts() {
+    fn graph_item_rejects_incoherent_execution_and_delivery_facts() {
         let mut page = graph_page();
         page.items
             .entries
@@ -1737,11 +1664,6 @@ mod tests {
             .unwrap()
             .execution
             .terminal = false;
-        assert!(page.validate().is_err());
-
-        let mut page = graph_page();
-        page.items.entries[0].verification.status =
-            astra_thin_client::WorkItemVerificationStatusV2::EvidenceAvailable;
         assert!(page.validate().is_err());
 
         let mut page = graph_page();
@@ -1765,7 +1687,6 @@ mod tests {
                 "kind": "snapshot",
                 "goal": "Ship a reliable migration",
                 "graph_revision": 7,
-                "criteria_member_count": 0,
                 "tasks": [
                     {
                         "item_id": "apply",
@@ -1858,7 +1779,6 @@ mod tests {
                 "kind": "snapshot",
                 "goal": "g".repeat(WORK_TASK_BOARD_TEXT_MAX_BYTES + 1),
                 "graph_revision": 1,
-                "criteria_member_count": 0,
                 "tasks": [{
                     "item_id": "apply",
                     "item_revision": 1,

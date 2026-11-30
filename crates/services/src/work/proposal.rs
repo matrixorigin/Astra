@@ -1,18 +1,13 @@
 use super::{
-    CriterionSetRevision, GoalRevision, GraphRevision, NewWorkItem, WorkBranchId,
-    WorkBranchRevision, WorkChangeReason, WorkChangeRef, WorkContentHash, WorkDomainError, WorkId,
-    WorkItemEdge, WorkItemRevisionChange, WorkOwnerId, WorkRevision, validate_resource_identity,
+    GoalRevision, GraphRevision, NewWorkItem, WorkBranchId, WorkBranchRevision, WorkChangeReason,
+    WorkChangeRef, WorkContentHash, WorkDomainError, WorkId, WorkItemEdge, WorkItemRevisionChange,
+    WorkOwnerId, WorkRevision, validate_resource_identity,
 };
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 const WORK_PROPOSAL_ID_MAX_CHARS: usize = 64;
 pub(crate) const PLAN_PROPOSAL_MAX_ADDITIONS: usize = 64;
 pub(crate) const PLAN_PROPOSAL_MAX_DEPENDENCIES: usize = 256;
-pub(crate) const PLAN_PROPOSAL_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
-pub(crate) const WORK_PROPOSAL_MAX_PENDING_PER_BRANCH: i64 = 8;
-pub(crate) const WORK_PROPOSAL_RETAINED_TERMINAL_PER_BRANCH: i64 = 64;
-pub(crate) const WORK_PROPOSAL_TTL_DAYS: i64 = 7;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
@@ -32,30 +27,6 @@ impl WorkProposalId {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum WorkProposalKind {
-    PlanPatch,
-    CriteriaSet,
-}
-
-impl WorkProposalKind {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::PlanPatch => "plan_patch",
-            Self::CriteriaSet => "criteria_set",
-        }
-    }
-
-    pub(crate) fn from_persisted(value: &str) -> Option<Self> {
-        match value {
-            "plan_patch" => Some(Self::PlanPatch),
-            "criteria_set" => Some(Self::CriteriaSet),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
 pub enum WorkProposalSourceKind {
     Model,
     Reflection,
@@ -66,39 +37,6 @@ impl WorkProposalSourceKind {
         match self {
             Self::Model => "model",
             Self::Reflection => "reflection",
-        }
-    }
-
-    pub(crate) fn from_persisted(value: &str) -> Option<Self> {
-        match value {
-            "model" => Some(Self::Model),
-            "reflection" => Some(Self::Reflection),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkProposalStatus {
-    Pending,
-    Accepted,
-    Rejected,
-    Stale,
-    Superseded,
-    Expired,
-}
-
-impl WorkProposalStatus {
-    pub(crate) fn from_persisted(value: &str) -> Option<Self> {
-        match value {
-            "pending" => Some(Self::Pending),
-            "accepted" => Some(Self::Accepted),
-            "rejected" => Some(Self::Rejected),
-            "stale" => Some(Self::Stale),
-            "superseded" => Some(Self::Superseded),
-            "expired" => Some(Self::Expired),
-            _ => None,
         }
     }
 }
@@ -129,8 +67,7 @@ pub enum WorkPlanProposalViolation {
     PayloadTooLarge,
 }
 
-/// Non-authoritative, revision-pinned graph patch. It cannot mutate the graph
-/// until a separate deterministic acceptance action revalidates it.
+/// Revision-pinned change to apply after normal tool admission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct NewWorkPlanProposal {
     pub owner_id: WorkOwnerId,
@@ -139,7 +76,6 @@ pub struct NewWorkPlanProposal {
     pub proposal_id: WorkProposalId,
     pub expected_work_revision: WorkRevision,
     pub expected_goal_revision: GoalRevision,
-    pub expected_criteria_set_revision: CriterionSetRevision,
     pub expected_branch_revision: WorkBranchRevision,
     pub expected_graph_revision: GraphRevision,
     pub additions: Vec<NewWorkItem>,
@@ -238,48 +174,17 @@ fn invalid(violation: WorkPlanProposalViolation) -> WorkDomainError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecordedWorkPlanProposal {
-    pub proposal: NewWorkPlanProposal,
-    pub proposal_seq: i64,
+pub struct AppliedWorkPlanPatch {
+    pub graph_revision: GraphRevision,
+    pub branch_revision: WorkBranchRevision,
     pub payload_hash: WorkContentHash,
-    pub status: WorkProposalStatus,
-    pub proposed_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub resolution: Option<WorkPlanProposalResolution>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkPlanProposalResolution {
-    pub resolution_ref: WorkChangeRef,
-    pub resolved_at: DateTime<Utc>,
-    pub result_branch_revision: Option<WorkBranchRevision>,
-    pub result_graph_revision: Option<GraphRevision>,
-}
-
-/// Exact deterministic admission command for one durable plan proposal.
-///
-/// The caller repeats the immutable proposal basis rather than asking the
-/// repository to apply whichever branch head happens to be current.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkPlanProposalAcceptance {
-    pub owner_id: WorkOwnerId,
-    pub work_id: WorkId,
-    pub branch_id: WorkBranchId,
-    pub proposal_id: WorkProposalId,
-    pub payload_hash: WorkContentHash,
-    pub expected_work_revision: WorkRevision,
-    pub expected_goal_revision: GoalRevision,
-    pub expected_criteria_set_revision: CriterionSetRevision,
-    pub expected_branch_revision: WorkBranchRevision,
-    pub expected_graph_revision: GraphRevision,
-    pub resolution_ref: WorkChangeRef,
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::{
-        CriterionSetRevision, GoalRevision, GraphRevision, WorkItemDeclarationState, WorkItemId,
-        WorkItemKind, WorkItemRevision, WorkItemRevisionChange, WorkItemText,
+        GoalRevision, GraphRevision, WorkItemDeclarationState, WorkItemId, WorkItemKind,
+        WorkItemRevision, WorkItemRevisionChange, WorkItemText,
     };
     use super::*;
 
@@ -322,7 +227,6 @@ mod tests {
             proposal_id: WorkProposalId::parse("proposal").expect("proposal"),
             expected_work_revision: WorkRevision::INITIAL,
             expected_goal_revision: GoalRevision::INITIAL,
-            expected_criteria_set_revision: CriterionSetRevision::INITIAL,
             expected_branch_revision: WorkBranchRevision::INITIAL,
             expected_graph_revision: GraphRevision::INITIAL,
             additions,

@@ -68,52 +68,20 @@ pub fn classify_tool_idempotency(tool_name: &str, args: Option<&Value>) -> ToolI
         },
 
         // Pure read tools — safe to re-execute
-        "read_file"
-        | "grep"
-        | "glob"
-        | "list_dir"
-        | "task_output"
-        | "task_list"
-        | "symbols"
-        | "find_definition"
-        | "find_references"
-        | "symbol_search"
-        | "hover_info"
-        | "call_graph"
-        | "type_hierarchy"
-        | "dead_code"
-        | "extract_members"
-        | "web_fetch"
-        | "web_search"
-        | "memory_search"
-        | "memory_retrieve"
-        | "memory_profile"
-        | "inspect_work_plan"
-        | "inspect_work_criteria"
-        | "mo_query"
-        | "get_agent_info"
-        | "introspect"
-        | "model_catalog"
-        | "reflect"
-        | "context_analysis"
-        | "diagnose"
-        | "search"
-        | "find"
-        | "tool_search"
-        | "lsp"
-        | "skill"
-        | "discover_skills"
-        | "brief"
-        | "query_context" => ToolIdempotency::PureRead,
+        "read_file" | "grep" | "glob" | "list_dir" | "task_output" | "task_list" | "symbols"
+        | "find_definition" | "find_references" | "symbol_search" | "hover_info" | "call_graph"
+        | "type_hierarchy" | "dead_code" | "extract_members" | "web_fetch" | "web_search"
+        | "memory_search" | "memory_retrieve" | "memory_profile" | "inspect_work_plan"
+        | "mo_query" | "get_agent_info" | "introspect" | "model_catalog" | "reflect"
+        | "context_analysis" | "diagnose" | "search" | "find" | "tool_search" | "lsp" | "skill"
+        | "discover_skills" | "brief" | "query_context" => ToolIdempotency::PureRead,
 
         // ask_user blocks until user responds — retrying it would double-prompt.
         // sleep has wall-clock side effects — not safe to retry transparently.
         "ask_user" | "sleep" => ToolIdempotency::NonIdempotent,
 
         // Idempotent writes — overwrite semantics
-        "write_file" | "start_work" | "propose_work_plan" | "propose_work_criteria" => {
-            ToolIdempotency::IdempotentWrite
-        }
+        "write_file" | "start_work" | "propose_work_plan" => ToolIdempotency::IdempotentWrite,
 
         // Everything else: non-idempotent (safe default)
         _ => ToolIdempotency::NonIdempotent,

@@ -23,7 +23,6 @@ pub(crate) struct WorkBoardContext {
     pub branch_id: String,
     pub goal: String,
     pub graph_revision: i64,
-    pub criteria_member_count: u16,
     pub milestone_count: u16,
 }
 
@@ -494,7 +493,6 @@ mod tests {
             branch_id: "main".into(),
             goal: "Ship the bounded work surface".into(),
             graph_revision: 3,
-            criteria_member_count: 0,
             milestone_count: 0,
         };
         let active = task("work:work-1:main:task-1", SessionTaskStatusKind::InProgress);
@@ -532,7 +530,6 @@ mod tests {
             branch_id: "main".into(),
             goal: "Ship the bounded work surface".into(),
             graph_revision: 3,
-            criteria_member_count: 0,
             milestone_count: 0,
         };
         let mut first = task("work:work-1:main:task-1", SessionTaskStatusKind::InProgress);

@@ -62,10 +62,6 @@ pub(super) fn add_routes(router: Router<AppState>) -> Router<AppState> {
             post(session::session_handlers::trust_session_device_handler),
         )
         .route(
-            "/sessions/{session_id}/device/events",
-            get(session::session_handlers::session_device_events_handler),
-        )
-        .route(
             "/sessions/{session_id}/memory/status",
             get(session::session_handlers::session_memory_status_handler),
         )

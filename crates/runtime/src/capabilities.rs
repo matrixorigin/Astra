@@ -1400,8 +1400,6 @@ mod tests {
         assert!(tool_names.contains(&"run_next_work_item".to_string()));
         assert!(tool_names.contains(&"inspect_work_plan".to_string()));
         assert!(tool_names.contains(&"propose_work_plan".to_string()));
-        assert!(tool_names.contains(&"inspect_work_criteria".to_string()));
-        assert!(tool_names.contains(&"propose_work_criteria".to_string()));
         let generic_child_tool_names = names(server_builtin_tool_schemas(&generic_child));
         assert!(generic_child_tool_names.contains(&"agent".to_string()));
         assert!(
@@ -1420,8 +1418,6 @@ mod tests {
         assert!(!no_database_tool_names.contains(&"start_work".to_string()));
         assert!(!no_database_tool_names.contains(&"run_next_work_item".to_string()));
         assert!(!no_database_tool_names.contains(&"propose_work_plan".to_string()));
-        assert!(!no_database_tool_names.contains(&"inspect_work_criteria".to_string()));
-        assert!(!no_database_tool_names.contains(&"propose_work_criteria".to_string()));
 
         // full_server_capabilities_for_tests also includes AgentSpawner
         assert!(full_server_capabilities_for_tests().has(Capability::AgentSpawner));

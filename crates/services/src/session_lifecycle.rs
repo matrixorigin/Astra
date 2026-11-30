@@ -146,14 +146,6 @@ const SESSION_DELETE_DIRECT_TABLES: &[SessionDeleteStatement] = &[
         sql: "DELETE FROM work_branch_control_operations WHERE session_id = ? AND owner_id = ?",
     },
     SessionDeleteStatement {
-        label: "session_attachment_quarantines",
-        sql: "DELETE FROM session_attachment_quarantines WHERE session_id = ? AND owner_user_id = ?",
-    },
-    SessionDeleteStatement {
-        label: "session_handoff_events",
-        sql: "DELETE FROM session_handoff_events WHERE session_id = ? AND owner_user_id = ?",
-    },
-    SessionDeleteStatement {
         label: "session_handoffs",
         sql: "DELETE FROM session_handoffs WHERE session_id = ? AND owner_user_id = ?",
     },
@@ -208,10 +200,6 @@ const SESSION_DELETE_DIRECT_TABLES: &[SessionDeleteStatement] = &[
         sql: "DELETE FROM session_context_heads WHERE session_id = ? AND owner_user_id = ?",
     },
     SessionDeleteStatement {
-        label: "observation_identity_collisions",
-        sql: "DELETE FROM observation_identity_collisions WHERE session_id = ? AND user_id = ?",
-    },
-    SessionDeleteStatement {
         label: "workspace_records",
         sql: "DELETE FROM workspace_records WHERE session_id = ? AND owner_id = ?",
     },
@@ -222,10 +210,6 @@ const SESSION_DELETE_DIRECT_TABLES: &[SessionDeleteStatement] = &[
     SessionDeleteStatement {
         label: "tool_invocation_archive_chunks",
         sql: "DELETE FROM tool_invocation_archive_chunks WHERE session_id = ? AND user_id = ?",
-    },
-    SessionDeleteStatement {
-        label: "session_device_lease_events",
-        sql: "DELETE FROM session_device_lease_events WHERE session_id = ? AND user_id = ?",
     },
     SessionDeleteStatement {
         label: "session_device_challenges",
@@ -243,14 +227,6 @@ const SESSION_DELETE_DIRECT_TABLES: &[SessionDeleteStatement] = &[
         label: "tool_invocation_ledger",
         sql: "DELETE FROM tool_invocation_ledger WHERE session_id = ? AND user_id = ?",
     },
-    SessionDeleteStatement {
-        label: "semantic_read_observations",
-        sql: "DELETE FROM semantic_read_observations WHERE session_id = ? AND user_id = ?",
-    },
-    SessionDeleteStatement {
-        label: "semantic_read_observation_budgets",
-        sql: "DELETE FROM semantic_read_observation_budgets WHERE session_id = ? AND user_id = ?",
-    },
 ];
 
 // Artifact projections (state items and context manifests) update their
@@ -262,18 +238,6 @@ const SESSION_DELETE_ARTIFACT_TABLES: &[SessionDeleteStatement] = &[
     SessionDeleteStatement {
         label: "session_artifact_references",
         sql: "DELETE FROM session_artifact_references WHERE session_id = ? AND user_id = ?",
-    },
-    SessionDeleteStatement {
-        label: "session_artifact_content_refs",
-        sql: "DELETE FROM session_artifact_content_refs WHERE session_id = ? AND user_id = ?",
-    },
-    SessionDeleteStatement {
-        label: "session_artifact_content_upload_leases",
-        sql: "DELETE FROM session_artifact_content_upload_leases WHERE session_id = ? AND user_id = ?",
-    },
-    SessionDeleteStatement {
-        label: "session_artifact_content_reservations",
-        sql: "DELETE FROM session_artifact_content_reservations WHERE session_id = ? AND user_id = ?",
     },
     SessionDeleteStatement {
         label: "session_artifacts",
@@ -298,13 +262,6 @@ const SESSION_DELETE_DIRECT_BATCH_TABLES: &[SessionBatchDeleteStatement] = &[
         sql: "DELETE FROM inference_invocations
              WHERE session_id = ? AND user_id = ?
              ORDER BY created_at ASC, invocation_id ASC
-             LIMIT ?",
-    },
-    SessionBatchDeleteStatement {
-        label: "inference_routes",
-        sql: "DELETE FROM inference_routes
-             WHERE session_id = ? AND user_id = ?
-             ORDER BY created_at ASC, route_id ASC
              LIMIT ?",
     },
     SessionBatchDeleteStatement {
@@ -360,14 +317,9 @@ const SESSION_DELETE_CORE_RESIDUAL_TABLES: &[(&str, &str)] = &[
     ("session_execution_switches", "owner_user_id"),
     ("session_context_operation_receipts", "owner_user_id"),
     ("session_context_authority_events", "owner_user_id"),
-    ("session_handoff_events", "owner_user_id"),
     ("session_handoffs", "owner_user_id"),
     ("session_attachments", "owner_user_id"),
     ("session_handoff_slots", "owner_user_id"),
-    ("session_attachment_quarantines", "owner_user_id"),
-    ("session_artifact_content_refs", "user_id"),
-    ("session_artifact_content_upload_leases", "user_id"),
-    ("session_artifact_content_reservations", "user_id"),
     ("work_branch_control_operations", "owner_id"),
     ("agent_events", "user_id"),
     ("agent_event_edges", "user_id"),
@@ -764,8 +716,6 @@ pub(crate) async fn hard_delete_session_rows(
             "delete_session.lock_lifecycle_fence: pending delete fence not found".to_string()
         })?;
 
-    ensure_no_live_work_recovery_points(tx, session_id, user_id).await?;
-
     delete_session_plans(tx, session_id, user_id, &mut outcome).await?;
 
     // Inference settlement takes locks in invocation -> child-row order.
@@ -864,7 +814,7 @@ pub(crate) async fn hard_delete_session_rows(
     // the artifact lease/catalog locks only now. This keeps delete ordering
     // compatible with both projection writers (state/context -> catalog) and
     // retention GC (lease -> catalog -> edges).
-    lock_session_artifact_content_rows(tx, session_id, user_id).await?;
+    lock_session_artifact_catalog(tx, session_id, user_id).await?;
     for statement in SESSION_DELETE_ARTIFACT_TABLES {
         let rows_deleted = delete_session_rows_session_user(
             tx,
@@ -1049,8 +999,6 @@ pub(crate) async fn mark_session_deleting_tx(
     session_id: &str,
     user_id: &str,
 ) -> Result<(), String> {
-    ensure_no_live_work_recovery_points(tx, session_id, user_id).await?;
-
     let result = query(MARK_SESSION_DELETING_SQL)
         .bind(session_id)
         .bind(user_id)
@@ -1084,85 +1032,11 @@ pub(crate) async fn mark_session_deleting_tx(
     Ok(())
 }
 
-/// Saved progress is owned by Work even though the originating Session is the
-/// provenance key used by the artifact catalog.  Refuse a Session hard-delete
-/// while a live recovery point still depends on that provenance; otherwise the
-/// existing cleanup would remove the catalog/reference rows and leave users
-/// with a saved point that cannot be inspected or restored.
-async fn ensure_no_live_work_recovery_points(
+async fn lock_session_artifact_catalog(
     tx: &mut sqlx::Transaction<'_, MySql>,
     session_id: &str,
     user_id: &str,
 ) -> Result<(), String> {
-    let retained = query(
-        "SELECT recovery_point_id, work_recovery_points.work_id,
-                work_recovery_points.branch_id, works.delivery_branch_id
-         FROM work_recovery_points
-         JOIN work_branches
-           ON work_branches.owner_id = work_recovery_points.owner_id
-          AND work_branches.work_id = work_recovery_points.work_id
-          AND work_branches.branch_id = work_recovery_points.branch_id
-         JOIN works
-           ON works.owner_id = work_recovery_points.owner_id
-          AND works.work_id = work_recovery_points.work_id
-         WHERE work_recovery_points.owner_id = ?
-           AND work_recovery_points.status IN ('preparing', 'captured', 'ready')
-           AND work_branches.session_id = ?
-         ORDER BY work_recovery_points.created_at ASC, recovery_point_id ASC
-         LIMIT 1
-         FOR UPDATE",
-    )
-    .bind(user_id)
-    .bind(session_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|source| format!("delete_session.check_recovery_points: {source}"))?;
-    let Some(row) = retained else {
-        return Ok(());
-    };
-    let recovery_point_id: String = row
-        .try_get("recovery_point_id")
-        .map_err(|source| format!("delete_session.check_recovery_points.id: {source}"))?;
-    let work_id: String = row
-        .try_get("work_id")
-        .map_err(|source| format!("delete_session.check_recovery_points.work: {source}"))?;
-    let branch_id: String = row
-        .try_get("branch_id")
-        .map_err(|source| format!("delete_session.check_recovery_points.branch: {source}"))?;
-    let delivery_branch_id: String = row.try_get("delivery_branch_id").map_err(|source| {
-        format!("delete_session.check_recovery_points.delivery_branch: {source}")
-    })?;
-    if branch_id == delivery_branch_id {
-        Err(format!(
-            "delete_session.recovery_point_retained: Work {work_id} has saved progress {recovery_point_id} on its delivery branch {branch_id}; open Work {work_id} and choose another delivery branch before deleting this Session (the delivery branch cannot be deleted)"
-        ))
-    } else {
-        Err(format!(
-            "delete_session.recovery_point_retained: Work {work_id} has saved progress {recovery_point_id} on alternative branch {branch_id}; open Work {work_id} and delete that branch to release the saved progress, then retry deleting this Session"
-        ))
-    }
-}
-
-async fn lock_session_artifact_content_rows(
-    tx: &mut sqlx::Transaction<'_, MySql>,
-    session_id: &str,
-    user_id: &str,
-) -> Result<(), String> {
-    // Upload leases are optional because sealed artifacts have already
-    // released theirs. Lock all present leases before any catalog row.
-    query_scalar::<_, String>(
-        "SELECT artifact_id
-         FROM session_artifact_content_upload_leases
-         WHERE user_id = ? AND session_id = ?
-         ORDER BY artifact_id ASC
-         FOR UPDATE",
-    )
-    .bind(user_id)
-    .bind(session_id)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(|source| format!("delete_session.lock_artifact_upload_leases: {source}"))?;
-
     query_scalar::<_, String>(
         "SELECT artifact_id
          FROM session_artifacts
@@ -1499,7 +1373,6 @@ mod tests {
                 "inference_invocation_settlement_debts",
                 "inference_invocations",
                 "inference_provider_attempts",
-                "inference_routes",
                 "model_request_context_events",
             ])
         );

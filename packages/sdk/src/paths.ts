@@ -92,10 +92,6 @@ export function workSessionBindingPath(sessionId: string): string {
   return `${PATH_WORKS}/session-bindings/${encodeURIComponent(sessionId)}`;
 }
 
-export function workReadCursorPath(workId: string): string {
-  return `${workPath(workId)}/read-cursor`;
-}
-
 export function workEventsPath(workId: string): string {
   return `${workPath(workId)}/events`;
 }
@@ -114,10 +110,6 @@ export function workBranchComparisonsPath(workId: string): string {
 
 export function workActionsPath(workId: string): string {
   return `${workPath(workId)}/actions`;
-}
-
-export function workCriteriaPath(workId: string): string {
-  return `${workPath(workId)}/criteria`;
 }
 
 function workBranchPath(
@@ -158,78 +150,6 @@ export function workBranchExecutionPath(workId: string, branchId: string): strin
 
 export function workBranchExecutionTargetsPath(workId: string, branchId: string): string {
   return `${workBranchExecutionPath(workId, branchId)}/targets`;
-}
-
-export function workBranchRecoveryPointsPath(workId: string, branchId: string): string {
-  return `${workBranchPath(workId, branchId)}/recovery-points`;
-}
-
-export function workBranchWorkspaceRecoveryArtifactsPath(
-  workId: string,
-  branchId: string,
-): string {
-  return `${workBranchPath(workId, branchId)}/workspace-recovery-artifacts`;
-}
-
-export function workBranchWorkspaceRecoveryBasisPath(
-  workId: string,
-  branchId: string,
-): string {
-  return `${workBranchPath(workId, branchId)}/workspace-recovery-basis`;
-}
-
-export function workBranchWorkspaceRecoveryArtifactPath(
-  workId: string,
-  branchId: string,
-  artifactId: string,
-): string {
-  if (
-    artifactId === "." ||
-    artifactId === ".." ||
-    artifactId.length === 0 ||
-    Array.from(artifactId).length > 64 ||
-    !/^[A-Za-z0-9._-]+$/u.test(artifactId)
-  ) {
-    throw new TypeError("artifactId is not a canonical workspace artifact identity");
-  }
-  return `${workBranchWorkspaceRecoveryArtifactsPath(workId, branchId)}/${encodeURIComponent(artifactId)}`;
-}
-
-export function workBranchWorkspaceRecoveryChunkPath(
-  workId: string,
-  branchId: string,
-  artifactId: string,
-  digest: string,
-): string {
-  if (!/^sha256:[0-9a-f]{64}$/u.test(digest)) {
-    throw new TypeError("digest is not a canonical content digest");
-  }
-  return `${workBranchWorkspaceRecoveryArtifactPath(workId, branchId, artifactId)}/chunks/${encodeURIComponent(digest)}`;
-}
-
-export function workBranchWorkspaceRecoverySealPath(
-  workId: string,
-  branchId: string,
-  artifactId: string,
-): string {
-  return `${workBranchWorkspaceRecoveryArtifactPath(workId, branchId, artifactId)}/seal`;
-}
-
-export function workBranchRecoveryPointPath(
-  workId: string,
-  branchId: string,
-  recoveryPointId: string,
-): string {
-  if (
-    recoveryPointId === "." ||
-    recoveryPointId === ".." ||
-    recoveryPointId.length === 0 ||
-    Array.from(recoveryPointId).length > 128 ||
-    !/^[A-Za-z0-9._-]+$/u.test(recoveryPointId)
-  ) {
-    throw new TypeError("recoveryPointId is not a canonical recovery point identity");
-  }
-  return `${workBranchRecoveryPointsPath(workId, branchId)}/${encodeURIComponent(recoveryPointId)}`;
 }
 
 export function workBranchExecutionSwitchesPath(workId: string, branchId: string): string {
@@ -367,38 +287,6 @@ export function workBranchActivityPath(
   branchId: string,
 ): string {
   return `${workBranchPath(workId, branchId)}/activity`;
-}
-
-export function workBranchCriteriaProposalsPath(
-  workId: string,
-  branchId: string,
-): string {
-  return `${workBranchPath(workId, branchId)}/criteria-proposals`;
-}
-
-export function workBranchCriteriaProposalPath(
-  workId: string,
-  branchId: string,
-  proposalId: string,
-): string {
-  if (
-    proposalId === "." ||
-    proposalId === ".." ||
-    proposalId.length === 0 ||
-    Array.from(proposalId).length > 64 ||
-    !/^[A-Za-z0-9._-]+$/u.test(proposalId)
-  ) {
-    throw new TypeError("proposalId is not a canonical Work resource identity");
-  }
-  return `${workBranchCriteriaProposalsPath(workId, branchId)}/${encodeURIComponent(proposalId)}`;
-}
-
-export function workBranchCriteriaProposalDecisionPath(
-  workId: string,
-  branchId: string,
-  proposalId: string,
-): string {
-  return `${workBranchCriteriaProposalPath(workId, branchId, proposalId)}/decision`;
 }
 
 export function sessionAuditSummaryPath(sessionId: string): string {

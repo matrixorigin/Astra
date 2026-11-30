@@ -21,17 +21,10 @@ use astra_services::{
         RunListCursor, RunListRecord, RunStartIdempotencyKind, RunStateStore, RunStatusRecord,
     },
     work::{
-        CheckCoverage, CheckEvidenceRef, CheckOutcome, CheckRunId, CheckVerifierKind,
-        CriterionCommand, CriterionDefinition, CriterionId, CriterionRevision,
-        CriterionRevisionRef, CriterionSetRevision, CriterionStatement,
         DatabaseWorkBranchControlService, DatabaseWorkBranchCreationService,
-        DatabaseWorkRepository, ForkCursorRef, GraphRevision, InternalSessionId, NewWorkCheckRun,
-        NewWorkCriteriaProposal, OriginalIntentRef, WorkBranchBasisChange,
-        WorkBranchCreationRequest, WorkBranchId, WorkBranchRevision, WorkBranchSubjectChange,
-        WorkChangeRef, WorkContentHash, WorkCriteriaProposalMember, WorkGenesis, WorkGenesisParts,
-        WorkGoal, WorkId, WorkItemAttemptId, WorkItemId, WorkItemRevision, WorkItemRevisionRef,
-        WorkOwnerId, WorkProposalId, WorkProposalSourceKind, WorkRepository, WorkRepositoryError,
-        WorkRevision, WorkSubjectRef,
+        DatabaseWorkRepository, ForkCursorRef, GraphRevision, InternalSessionId, OriginalIntentRef,
+        WorkBranchCreationRequest, WorkBranchId, WorkBranchRevision, WorkContentHash, WorkGenesis,
+        WorkGenesisParts, WorkGoal, WorkId, WorkOwnerId, WorkRepository, WorkRepositoryError,
     },
 };
 use astra_turn_types::{
@@ -311,10 +304,6 @@ fn id(prefix: &str) -> String {
     format!("{prefix}-{}", Uuid::new_v4())
 }
 
-fn hash(byte: char) -> WorkContentHash {
-    WorkContentHash::parse(format!("sha256:{}", byte.to_string().repeat(64))).expect("hash")
-}
-
 fn assert_field_absent(value: &Value, forbidden: &str) {
     match value {
         Value::Object(object) => {
@@ -344,7 +333,6 @@ async fn cleanup_owner(pool: &SharedPool, owner_id: &str) {
         ("conversation_manifest_pins", "owner_user_id"),
         ("conversation_manifest_nodes", "owner_user_id"),
         ("session_context_heads", "owner_user_id"),
-        ("session_handoff_events", "owner_user_id"),
         ("session_handoffs", "owner_user_id"),
         ("session_attachments", "owner_user_id"),
         ("session_handoff_slots", "owner_user_id"),
@@ -357,32 +345,12 @@ async fn cleanup_owner(pool: &SharedPool, owner_id: &str) {
         ("agent_run_openings", "user_id"),
         ("agent_runs", "user_id"),
         ("work_item_attempts", "owner_id"),
-        ("work_recovery_points", "owner_id"),
-        ("session_artifact_content_refs", "user_id"),
-        ("session_artifact_content_upload_leases", "user_id"),
-        ("session_artifact_content_reservations", "user_id"),
-        ("session_artifact_content_chunks", "user_id"),
         ("session_artifact_references", "user_id"),
         ("session_artifacts", "user_id"),
-        ("work_runtime_event_outbox", "owner_id"),
-        ("work_runtime_event_outbox_slots", "owner_id"),
         ("work_events", "owner_id"),
-        ("work_attention_receipts", "owner_id"),
-        ("work_event_sequences", "owner_id"),
-        ("work_current_gap_acceptances", "owner_id"),
-        ("work_acceptance_decisions", "owner_id"),
-        ("work_check_runs", "owner_id"),
-        ("work_proposals", "owner_id"),
-        ("work_proposal_sequences", "owner_id"),
-        ("work_branch_subjects", "owner_id"),
         ("work_branches", "owner_id"),
         ("work_item_revisions", "owner_id"),
-        ("work_items", "owner_id"),
         ("work_graph_revisions", "owner_id"),
-        ("work_graph_sequences", "owner_id"),
-        ("work_criterion_sets", "owner_id"),
-        ("work_criterion_revisions", "owner_id"),
-        ("work_goal_revisions", "owner_id"),
         ("works", "owner_id"),
         ("agent_sessions", "user_id"),
         ("workspace_records", "owner_id"),
@@ -994,53 +962,6 @@ async fn post_work(app: Router, user_id: &str, body_json: Value) -> (StatusCode,
     (status, value)
 }
 
-async fn get_work_criteria(
-    app: Router,
-    user_id: &str,
-    work_id: &str,
-    query: &str,
-) -> (StatusCode, Value, usize) {
-    let request = Request::builder()
-        .uri(format!("/v1/works/{work_id}/criteria{query}"))
-        .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
-        .body(body::Body::empty())
-        .expect("request");
-    let response = app.oneshot(request).await.expect("response");
-    let status = response.status();
-    let bytes = body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("Work criteria page is bounded");
-    let length = bytes.len();
-    let value = serde_json::from_slice(&bytes).expect("JSON response");
-    (status, value, length)
-}
-
-async fn put_read_cursor(
-    app: Router,
-    user_id: &str,
-    work_id: &str,
-    body_json: Value,
-) -> (StatusCode, Value) {
-    let request = Request::builder()
-        .method("PUT")
-        .uri(format!("/v1/works/{work_id}/read-cursor"))
-        .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
-        .header("content-type", "application/json")
-        .body(body::Body::from(
-            serde_json::to_vec(&body_json).expect("request JSON"),
-        ))
-        .expect("request");
-    let response = app.oneshot(request).await.expect("response");
-    let status = response.status();
-    let bytes = body::to_bytes(response.into_body(), 8 * 1024)
-        .await
-        .expect("read-cursor response is bounded");
-    let value = serde_json::from_slice(&bytes).expect("JSON response");
-    (status, value)
-}
-
 async fn get_work_events(
     app: Router,
     user_id: &str,
@@ -1118,82 +1039,6 @@ async fn get_work_execution(
     (status, value)
 }
 
-async fn post_work_recovery_point(
-    app: Router,
-    user_id: &str,
-    work_id: &str,
-    branch_id: &str,
-    payload: Value,
-) -> (StatusCode, Value) {
-    let request = Request::builder()
-        .method("POST")
-        .uri(format!(
-            "/v1/works/{work_id}/branches/{branch_id}/recovery-points"
-        ))
-        .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
-        .header("content-type", "application/json")
-        .body(body::Body::from(
-            serde_json::to_vec(&payload).expect("recovery point request JSON"),
-        ))
-        .expect("request");
-    let response = app.oneshot(request).await.expect("response");
-    let status = response.status();
-    let bytes = body::to_bytes(response.into_body(), 64 * 1024)
-        .await
-        .expect("recovery point response is bounded");
-    let value = serde_json::from_slice(&bytes).expect("JSON recovery point response");
-    (status, value)
-}
-
-async fn get_work_recovery_points(
-    app: Router,
-    user_id: &str,
-    work_id: &str,
-    branch_id: &str,
-    query: &str,
-) -> (StatusCode, Value) {
-    let request = Request::builder()
-        .uri(format!(
-            "/v1/works/{work_id}/branches/{branch_id}/recovery-points{query}"
-        ))
-        .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
-        .body(body::Body::empty())
-        .expect("request");
-    let response = app.oneshot(request).await.expect("response");
-    let status = response.status();
-    let bytes = body::to_bytes(response.into_body(), 256 * 1024)
-        .await
-        .expect("recovery point page is bounded");
-    let value = serde_json::from_slice(&bytes).expect("JSON recovery point page");
-    (status, value)
-}
-
-async fn get_work_recovery_point(
-    app: Router,
-    user_id: &str,
-    work_id: &str,
-    branch_id: &str,
-    recovery_point_id: &str,
-) -> (StatusCode, Value) {
-    let request = Request::builder()
-        .uri(format!(
-            "/v1/works/{work_id}/branches/{branch_id}/recovery-points/{recovery_point_id}"
-        ))
-        .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
-        .body(body::Body::empty())
-        .expect("request");
-    let response = app.oneshot(request).await.expect("response");
-    let status = response.status();
-    let bytes = body::to_bytes(response.into_body(), 64 * 1024)
-        .await
-        .expect("recovery point detail is bounded");
-    let value = serde_json::from_slice(&bytes).expect("JSON recovery point detail");
-    (status, value)
-}
-
 async fn get_work_task_graph(
     app: Router,
     user_id: &str,
@@ -1264,49 +1109,6 @@ async fn post_work_session_binding(
     (status, value)
 }
 
-async fn criteria_proposal_request(
-    app: Router,
-    user_id: &str,
-    method: &str,
-    work_id: &str,
-    branch_id: &str,
-    proposal_id: Option<&str>,
-    decision: Option<Value>,
-) -> (StatusCode, Value, usize) {
-    let suffix = proposal_id
-        .map(|proposal_id| format!("/{proposal_id}"))
-        .unwrap_or_default();
-    let suffix = if decision.is_some() {
-        format!("{suffix}/decision")
-    } else {
-        suffix
-    };
-    let mut request = Request::builder()
-        .method(method)
-        .uri(format!(
-            "/v1/works/{work_id}/branches/{branch_id}/criteria-proposals{suffix}"
-        ))
-        .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1");
-    let body = if let Some(decision) = decision {
-        request = request.header("content-type", "application/json");
-        body::Body::from(serde_json::to_vec(&decision).expect("decision JSON"))
-    } else {
-        body::Body::empty()
-    };
-    let response = app
-        .oneshot(request.body(body).expect("request"))
-        .await
-        .expect("response");
-    let status = response.status();
-    let bytes = body::to_bytes(response.into_body(), 3 * 1024 * 1024)
-        .await
-        .expect("criteria proposal response is bounded");
-    let length = bytes.len();
-    let value = serde_json::from_slice(&bytes).expect("JSON response");
-    (status, value, length)
-}
-
 #[tokio::test]
 #[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
 async fn work_branch_recovers_and_answers_a_child_protected_write() {
@@ -1334,7 +1136,7 @@ async fn work_branch_recovers_and_answers_a_child_protected_write() {
         app.clone(),
         &owner,
         serde_json::json!({
-            "request_id":"child-approval-work", "goal":"Review the delegated change.", "criteria":[]
+            "request_id":"child-approval-work", "goal":"Review the delegated change."
         }),
     )
     .await;
@@ -1525,19 +1327,6 @@ async fn post_work_is_atomic_owner_scoped_and_exactly_idempotent_under_race() {
     let request = serde_json::json!({
         "request_id": "start-work-race",
         "goal": "Ship one atomic public Work creation boundary.",
-        "criteria": [
-            {
-                "criterion_id": "tests-pass",
-                "kind": "test_check",
-                "statement": "Relevant tests pass.",
-                "command": "cargo test -p astra-runtime work_handlers"
-            },
-            {
-                "criterion_id": "review-complete",
-                "kind": "human_review",
-                "statement": "The user accepts the reviewable result."
-            }
-        ]
     });
 
     let (left, right) = tokio::join!(
@@ -1556,7 +1345,6 @@ async fn post_work_is_atomic_owner_scoped_and_exactly_idempotent_under_race() {
         left.1["overview"]["delivery"]["status"],
         "subject_unavailable"
     );
-    assert_eq!(left.1["overview"]["criteria"]["member_count"], 2);
     assert_eq!(left.1["overview"]["event_head"], 1);
     assert_field_absent(&left.1, "session_id");
     let work_count: i64 =
@@ -1574,71 +1362,12 @@ async fn post_work_is_atomic_owner_scoped_and_exactly_idempotent_under_race() {
             .expect("session count");
     assert_eq!(work_count, 1);
     assert_eq!(session_count, 1);
-    let criterion_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM work_criterion_revisions WHERE owner_id = ? AND work_id = ?",
-    )
-    .bind(&owner_id)
-    .bind(work_id)
-    .fetch_one(pool.get())
-    .await
-    .expect("criterion revision count");
-    assert_eq!(criterion_count, 2);
-    let initial_set = sqlx::query(
-        "SELECT member_count, accepted_by_kind, accepted_by_id, member_manifest_json
-         FROM work_criterion_sets
-         WHERE owner_id = ? AND work_id = ? AND revision = 1",
-    )
-    .bind(&owner_id)
-    .bind(work_id)
-    .fetch_one(pool.get())
-    .await
-    .expect("initial criterion set");
-    assert_eq!(initial_set.try_get::<i64, _>("member_count").unwrap(), 2);
-    assert_eq!(
-        initial_set
-            .try_get::<String, _>("accepted_by_kind")
-            .unwrap(),
-        "user"
-    );
-    assert_eq!(
-        initial_set.try_get::<String, _>("accepted_by_id").unwrap(),
-        owner_id
-    );
-    let member_manifest: Value = serde_json::from_str(
-        &initial_set
-            .try_get::<String, _>("member_manifest_json")
-            .unwrap(),
-    )
-    .expect("criterion manifest");
-    assert_eq!(
-        member_manifest["members"],
-        serde_json::json!([
-            {"criterion_id": "review-complete", "revision": 1},
-            {"criterion_id": "tests-pass", "revision": 1}
-        ])
-    );
-
-    let mut reordered = request.clone();
-    reordered["criteria"]
-        .as_array_mut()
-        .expect("criteria array")
-        .reverse();
-    let (reordered_status, reordered_body) = post_work(app.clone(), &owner_id, reordered).await;
-    assert_eq!(reordered_status, StatusCode::CREATED);
-    assert_eq!(reordered_body, left.1, "criterion order is not semantic");
-
     let (mismatch_status, mismatch) = post_work(
         app.clone(),
         &owner_id,
         serde_json::json!({
             "request_id": "start-work-race",
-            "goal": "Ship one atomic public Work creation boundary.",
-            "criteria": [{
-                "criterion_id": "tests-pass",
-                "kind": "test_check",
-                "statement": "A different verification contract.",
-                "command": "cargo test -p astra-runtime work_handlers"
-            }]
+            "goal": "Ship the Work with a different completion requirement."
         }),
     )
     .await;
@@ -1655,7 +1384,6 @@ async fn post_work_is_atomic_owner_scoped_and_exactly_idempotent_under_race() {
         serde_json::json!({
             "request_id": "another-request",
             "goal": "Do not accept client-owned continuity.",
-            "criteria": [],
             "session_id": "client-session"
         }),
     )
@@ -1669,7 +1397,7 @@ async fn post_work_is_atomic_owner_scoped_and_exactly_idempotent_under_race() {
 
 #[tokio::test]
 #[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
-async fn work_catalog_is_owner_scoped_keyset_bounded_and_server_classified() {
+async fn work_catalog_is_owner_scoped_and_projects_activity() {
     let Some((app, pool)) = setup().await else {
         return;
     };
@@ -1684,7 +1412,6 @@ async fn work_catalog_is_owner_scoped_keyset_bounded_and_server_classified() {
         serde_json::json!({
             "request_id": "catalog-older",
             "goal": "Older owner-scoped Work.",
-            "criteria": []
         }),
     )
     .await;
@@ -1693,8 +1420,7 @@ async fn work_catalog_is_owner_scoped_keyset_bounded_and_server_classified() {
         &owner_id,
         serde_json::json!({
             "request_id": "catalog-newer",
-            "goal": "Newer Work with a decision waiting.",
-            "criteria": []
+            "goal": "Newer Work with an active Run.",
         }),
     )
     .await;
@@ -1704,7 +1430,6 @@ async fn work_catalog_is_owner_scoped_keyset_bounded_and_server_classified() {
         serde_json::json!({
             "request_id": "catalog-other",
             "goal": "A different owner's Work.",
-            "criteria": []
         }),
     )
     .await;
@@ -1730,29 +1455,6 @@ async fn work_catalog_is_owner_scoped_keyset_bounded_and_server_classified() {
             .expect("set deterministic catalog order");
     }
     let repository = DatabaseWorkRepository::new(pool.clone());
-    repository
-        .propose_criteria(NewWorkCriteriaProposal {
-            owner_id: WorkOwnerId::parse(&owner_id).expect("owner"),
-            work_id: WorkId::parse(newer_id).expect("work"),
-            branch_id: WorkBranchId::parse(newer_branch).expect("branch"),
-            proposal_id: WorkProposalId::parse(id("catalog-proposal")).expect("proposal"),
-            expected_work_revision: WorkRevision::INITIAL,
-            expected_goal_revision: astra_services::work::GoalRevision::INITIAL,
-            expected_criteria_set_revision: CriterionSetRevision::INITIAL,
-            expected_branch_revision: WorkBranchRevision::INITIAL,
-            expected_graph_revision: GraphRevision::INITIAL,
-            members: vec![WorkCriteriaProposalMember::New {
-                criterion_id: CriterionId::parse("catalog-review").expect("criterion"),
-                definition: CriterionDefinition::HumanReview {
-                    statement: CriterionStatement::parse("The result is reviewable.")
-                        .expect("statement"),
-                },
-            }],
-            source_kind: WorkProposalSourceKind::Model,
-            source_ref: WorkChangeRef::parse(id("catalog-source")).expect("source"),
-        })
-        .await
-        .expect("propose catalog decision");
     let binding = repository
         .load_branch_runtime_binding(
             &WorkOwnerId::parse(&owner_id).expect("owner"),
@@ -1763,7 +1465,8 @@ async fn work_catalog_is_owner_scoped_keyset_bounded_and_server_classified() {
         .expect("delivery runtime binding");
     let active_run_id = id("catalog-active-run");
     let now = chrono::Utc::now().to_rfc3339();
-    DatabaseRunStateStore::new(pool.clone())
+    let run_store = DatabaseRunStateStore::new(pool.clone());
+    run_store
         .insert_run(DurableRunRecord {
             opening: Default::default(),
             opening_hash: None,
@@ -1819,10 +1522,8 @@ async fn work_catalog_is_owner_scoped_keyset_bounded_and_server_classified() {
     assert!(first_bytes < 64 * 1024);
     assert_eq!(first["entries"].as_array().map(Vec::len), Some(1));
     assert_eq!(first["entries"][0]["work_id"], newer_id);
-    assert_eq!(first["entries"][0]["attention"], "needs_review");
     assert_eq!(first["entries"][0]["delivery_branch_activity"], "working");
-    assert_eq!(first["entries"][0]["pending_decision_count"], 1);
-    assert_eq!(first["entries"][0]["unseen_event_count"], 2);
+    assert_eq!(first["entries"][0]["event_head"], 1);
     assert_field_absent(&first, "session_id");
     let cursor_time = first["next_cursor"]["created_at"]
         .as_str()
@@ -1845,16 +1546,65 @@ async fn work_catalog_is_owner_scoped_keyset_bounded_and_server_classified() {
     assert_eq!(active["work_id"], newer_id);
     assert_eq!(active["branch_id"], newer_branch);
     assert_eq!(active["branch_revision"], 1);
+    assert_eq!(active["event_head"], 1);
     assert_eq!(active["activity"], "working");
+    assert_eq!(active["pause_cursor"], Value::Null);
     assert!(active["observed_at"].as_str().is_some());
     assert_field_absent(&active, "session_id");
     assert_field_absent(&active, "run_id");
+
+    let mut previous_pause_cursor = None;
+    for expected_status in ["running", "paused", "running"] {
+        let pausing = expected_status == "running";
+        let (status, waiting_for, event_type) = if pausing {
+            ("paused", Some("user_resume"), "run_paused")
+        } else {
+            ("running", None, "run_resumed")
+        };
+        assert!(
+            run_store
+                .update_run_status_with_events_if_current(
+                    &owner_id,
+                    binding.session_id.as_str(),
+                    &active_run_id,
+                    &[expected_status],
+                    None,
+                    status,
+                    waiting_for,
+                    None,
+                    &[serde_json::json!({"event_type": event_type, "data": {}})],
+                )
+                .await
+                .expect("persist Run transition")
+        );
+        if !pausing {
+            continue;
+        }
+        let (status, paused, _) =
+            get_work_branch_activity(app.clone(), &owner_id, newer_id, newer_branch).await;
+        assert_eq!(status, StatusCode::OK, "activity: {paused}");
+        assert_eq!(paused["activity"], "paused");
+        assert_eq!(paused["event_head"], active["event_head"]);
+        let pause_cursor = paused["pause_cursor"]
+            .as_str()
+            .expect("opaque pause cursor");
+        WorkContentHash::parse(pause_cursor).expect("canonical pause cursor");
+        assert_ne!(previous_pause_cursor.as_deref(), Some(pause_cursor));
+        previous_pause_cursor = Some(pause_cursor.to_owned());
+        let (status, observed_again, _) =
+            get_work_branch_activity(app.clone(), &owner_id, newer_id, newer_branch).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(observed_again["pause_cursor"], paused["pause_cursor"]);
+        assert_field_absent(&paused, "run_id");
+    }
 
     let (idle_status, idle, idle_bytes) =
         get_work_branch_activity(app.clone(), &owner_id, older_id, older_branch).await;
     assert_eq!(idle_status, StatusCode::OK, "activity: {idle}");
     assert!(idle_bytes < 4 * 1024);
     assert_eq!(idle["activity"], "idle");
+    assert_eq!(idle["pause_cursor"], Value::Null);
+    assert_eq!(idle["event_head"], 1);
     assert_eq!(idle["work_id"], older_id);
     assert_eq!(idle["branch_id"], older_branch);
 
@@ -1899,7 +1649,6 @@ async fn work_branch_read_attachment_is_idempotent_owner_scoped_and_reaped() {
         serde_json::json!({
             "request_id": "attachment-work",
             "goal": "Keep read continuity durable and bounded.",
-            "criteria": []
         }),
     )
     .await;
@@ -2132,7 +1881,6 @@ async fn work_branch_web_clients_keep_independent_observers_and_control() {
         serde_json::json!({
             "request_id": "web-client-work",
             "goal": "Keep browser observers independent while control remains explicit.",
-            "criteria": []
         }),
     )
     .await;
@@ -2282,7 +2030,6 @@ async fn work_branch_control_is_durable_owner_scoped_and_cas_guarded() {
         serde_json::json!({
             "request_id": "control-work",
             "goal": "Move branch control explicitly without stealing execution authority.",
-            "criteria": []
         }),
     )
     .await;
@@ -3071,313 +2818,6 @@ async fn work_branch_control_is_durable_owner_scoped_and_cas_guarded() {
 
 #[tokio::test]
 #[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
-async fn work_criteria_route_is_bounded_owner_scoped_and_revision_pinned() {
-    let Some((app, pool)) = setup().await else {
-        return;
-    };
-    let owner_id = id("owner");
-    let other_owner_id = id("other-owner");
-    cleanup_owner(&pool, &owner_id).await;
-    cleanup_owner(&pool, &other_owner_id).await;
-    let (create_status, created) = post_work(
-        app.clone(),
-        &owner_id,
-        serde_json::json!({
-            "request_id": "start-for-criteria-read",
-            "goal": "Show the accepted Done-when contract.",
-            "criteria": [
-                {
-                    "criterion_id": "tests-pass",
-                    "kind": "test_check",
-                    "statement": "Relevant tests pass.",
-                    "command": "cargo test -p astra-runtime work_handlers"
-                },
-                {
-                    "criterion_id": "review-complete",
-                    "kind": "human_review",
-                    "statement": "The result is reviewable."
-                }
-            ]
-        }),
-    )
-    .await;
-    assert_eq!(create_status, StatusCode::CREATED, "created: {created}");
-    let work_id = created["overview"]["work_id"].as_str().expect("work id");
-
-    let (first_status, first, first_bytes) =
-        get_work_criteria(app.clone(), &owner_id, work_id, "?limit=1").await;
-    assert_eq!(first_status, StatusCode::OK, "first page: {first}");
-    assert!(first_bytes < 128 * 1024);
-    assert_eq!(first["schema_version"], 1);
-    assert_eq!(first["basis"]["criteria_set_revision"], 1);
-    assert_eq!(first["basis"]["member_count"], 2);
-    assert_eq!(
-        first["criteria"]["entries"][0]["criterion_id"],
-        "review-complete"
-    );
-    assert_eq!(first["criteria"]["entries"][0]["kind"], "human_review");
-    assert_eq!(first["next_cursor"]["offset"], 1);
-
-    let (second_status, second, _) = get_work_criteria(
-        app.clone(),
-        &owner_id,
-        work_id,
-        "?criteria_set_revision=1&offset=1&limit=1",
-    )
-    .await;
-    assert_eq!(second_status, StatusCode::OK, "second page: {second}");
-    assert_eq!(
-        second["criteria"]["entries"][0]["criterion_id"],
-        "tests-pass"
-    );
-    assert_eq!(second["criteria"]["entries"][0]["kind"], "test_check");
-    assert_eq!(
-        second["criteria"]["entries"][0]["command"],
-        "cargo test -p astra-runtime work_handlers"
-    );
-    assert!(second["next_cursor"].is_null());
-
-    let (unpinned_status, unpinned, _) =
-        get_work_criteria(app.clone(), &owner_id, work_id, "?offset=1").await;
-    assert_eq!(unpinned_status, StatusCode::BAD_REQUEST);
-    assert_eq!(unpinned["code"], "invalid_work_criteria_query");
-    let (other_status, other, _) =
-        get_work_criteria(app.clone(), &other_owner_id, work_id, "").await;
-    assert_eq!(other_status, StatusCode::NOT_FOUND);
-    assert_eq!(other["code"], "work_not_found");
-
-    let branch_id = created["overview"]["delivery_branch"]["branch_id"]
-        .as_str()
-        .expect("branch id");
-    let proposed = DatabaseWorkRepository::new(pool.clone())
-        .propose_criteria(NewWorkCriteriaProposal {
-            owner_id: WorkOwnerId::parse(&owner_id).expect("owner"),
-            work_id: WorkId::parse(work_id).expect("work"),
-            branch_id: WorkBranchId::parse(branch_id).expect("branch"),
-            proposal_id: WorkProposalId::parse(id("criteria-proposal")).expect("proposal"),
-            expected_goal_revision: astra_services::work::GoalRevision::INITIAL,
-            expected_branch_revision: WorkBranchRevision::INITIAL,
-            expected_graph_revision: GraphRevision::INITIAL,
-            expected_work_revision: WorkRevision::INITIAL,
-            expected_criteria_set_revision: CriterionSetRevision::INITIAL,
-            members: ["review-complete", "tests-pass"]
-                .into_iter()
-                .map(|criterion_id| WorkCriteriaProposalMember::Existing {
-                    criterion_id: CriterionId::parse(criterion_id).expect("criterion"),
-                    revision: CriterionRevision::INITIAL,
-                })
-                .collect(),
-            source_ref: WorkChangeRef::parse(id("criteria-change")).expect("source"),
-            source_kind: WorkProposalSourceKind::Model,
-        })
-        .await
-        .expect("advance criterion set");
-    let (status, accepted, _) = criteria_proposal_request(
-        app.clone(), &owner_id, "PUT", work_id, branch_id,
-        Some(proposed.proposal.proposal_id.as_str()),
-        Some(serde_json::json!({
-            "request_id": "accept-fixture-criteria",
-            "decision": "accept",
-            "payload_hash": proposed.payload_hash.as_str(),
-            "expected_work_revision": proposed.proposal.expected_work_revision.get(),
-            "expected_goal_revision": proposed.proposal.expected_goal_revision.get(),
-            "expected_criteria_set_revision": proposed.proposal.expected_criteria_set_revision.get(),
-            "expected_branch_revision": proposed.proposal.expected_branch_revision.get(),
-            "expected_graph_revision": proposed.proposal.expected_graph_revision.get(),
-        })),
-    ).await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "accepted criterion proposal: {accepted}"
-    );
-
-    let (stale_status, stale, _) = get_work_criteria(
-        app.clone(),
-        &owner_id,
-        work_id,
-        "?criteria_set_revision=1&offset=1&limit=1",
-    )
-    .await;
-    assert_eq!(stale_status, StatusCode::CONFLICT);
-    assert_eq!(stale["code"], "work_criteria_revision_conflict");
-
-    let (current_status, current, _) = get_work_criteria(app, &owner_id, work_id, "?limit=1").await;
-    assert_eq!(current_status, StatusCode::OK);
-    assert_eq!(current["basis"]["criteria_set_revision"], 2);
-    cleanup_owner(&pool, &owner_id).await;
-    cleanup_owner(&pool, &other_owner_id).await;
-}
-
-#[tokio::test]
-#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
-async fn criteria_proposal_http_contract_is_bounded_scoped_and_exactly_idempotent() {
-    let Some((app, pool)) = setup().await else {
-        return;
-    };
-    let owner_id = id("owner");
-    let other_owner_id = id("other-owner");
-    cleanup_owner(&pool, &owner_id).await;
-    cleanup_owner(&pool, &other_owner_id).await;
-    let (create_status, created) = post_work(
-        app.clone(),
-        &owner_id,
-        serde_json::json!({
-            "request_id": "start-for-criteria-proposal",
-            "goal": "Review an explicit provisional Done-when contract.",
-            "criteria": []
-        }),
-    )
-    .await;
-    assert_eq!(create_status, StatusCode::CREATED, "created: {created}");
-    let work_id = created["overview"]["work_id"].as_str().expect("work id");
-    let branch_id = created["overview"]["delivery_branch"]["branch_id"]
-        .as_str()
-        .expect("branch id");
-    let proposal_id = id("criteria-proposal");
-    let repository = DatabaseWorkRepository::new(pool.clone());
-    let proposed = repository
-        .propose_criteria(NewWorkCriteriaProposal {
-            owner_id: WorkOwnerId::parse(&owner_id).expect("owner"),
-            work_id: WorkId::parse(work_id).expect("work"),
-            branch_id: WorkBranchId::parse(branch_id).expect("branch"),
-            proposal_id: WorkProposalId::parse(&proposal_id).expect("proposal"),
-            expected_work_revision: WorkRevision::INITIAL,
-            expected_goal_revision: astra_services::work::GoalRevision::INITIAL,
-            expected_criteria_set_revision: CriterionSetRevision::INITIAL,
-            expected_branch_revision: WorkBranchRevision::INITIAL,
-            expected_graph_revision: GraphRevision::INITIAL,
-            members: vec![WorkCriteriaProposalMember::New {
-                criterion_id: CriterionId::parse("relevant-tests-pass").expect("criterion"),
-                definition: CriterionDefinition::TestCheck {
-                    statement: CriterionStatement::parse("Relevant tests pass.")
-                        .expect("statement"),
-                    command: CriterionCommand::parse("cargo test -p astra-runtime work_handlers")
-                        .expect("command"),
-                },
-            }],
-            source_kind: WorkProposalSourceKind::Model,
-            source_ref: WorkChangeRef::parse(id("model-invocation")).expect("source"),
-        })
-        .await
-        .expect("propose criteria");
-
-    let (list_status, list, list_bytes) = criteria_proposal_request(
-        app.clone(),
-        &owner_id,
-        "GET",
-        work_id,
-        branch_id,
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(list_status, StatusCode::OK, "list: {list}");
-    assert!(list_bytes < 16 * 1024, "discovery remains summary-sized");
-    assert_eq!(list["proposals"].as_array().expect("proposals").len(), 1);
-    assert_eq!(list["proposals"][0]["member_count"], 1);
-    assert_field_absent(&list, "members");
-    assert_field_absent(&list, "source_ref");
-
-    let (detail_status, detail, _) = criteria_proposal_request(
-        app.clone(),
-        &owner_id,
-        "GET",
-        work_id,
-        branch_id,
-        Some(&proposal_id),
-        None,
-    )
-    .await;
-    assert_eq!(detail_status, StatusCode::OK, "detail: {detail}");
-    assert_eq!(detail["proposal"]["status"], "pending");
-    assert_eq!(detail["members"][0]["member_kind"], "new");
-    assert_field_absent(&detail, "source_ref");
-
-    for (request_owner, request_branch) in [
-        (other_owner_id.as_str(), branch_id),
-        (owner_id.as_str(), "branch-other"),
-    ] {
-        let (status, response, _) = criteria_proposal_request(
-            app.clone(),
-            request_owner,
-            "GET",
-            work_id,
-            request_branch,
-            Some(&proposal_id),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "isolated: {response}");
-        assert_eq!(response["code"], "work_criteria_proposal_not_found");
-    }
-
-    let decision = serde_json::json!({
-        "request_id": "accept-criteria-proposal",
-        "decision": "accept",
-        "payload_hash": proposed.payload_hash.as_str(),
-        "expected_work_revision": 1,
-        "expected_goal_revision": 1,
-        "expected_criteria_set_revision": 1,
-        "expected_branch_revision": 1,
-        "expected_graph_revision": 1
-    });
-    let (accepted_status, accepted, _) = criteria_proposal_request(
-        app.clone(),
-        &owner_id,
-        "PUT",
-        work_id,
-        branch_id,
-        Some(&proposal_id),
-        Some(decision.clone()),
-    )
-    .await;
-    assert_eq!(accepted_status, StatusCode::OK, "accepted: {accepted}");
-    assert_eq!(accepted["proposal"]["status"], "accepted");
-    assert_eq!(accepted["resolution"]["result_work_revision"], 2);
-    assert_eq!(accepted["resolution"]["result_criteria_set_revision"], 2);
-
-    let (retry_status, retry, _) = criteria_proposal_request(
-        app.clone(),
-        &owner_id,
-        "PUT",
-        work_id,
-        branch_id,
-        Some(&proposal_id),
-        Some(decision),
-    )
-    .await;
-    assert_eq!(retry_status, StatusCode::OK, "retry: {retry}");
-    assert_eq!(retry, accepted, "exact retries return one resolution");
-
-    let (changed_status, changed, _) = criteria_proposal_request(
-        app,
-        &owner_id,
-        "PUT",
-        work_id,
-        branch_id,
-        Some(&proposal_id),
-        Some(serde_json::json!({
-            "request_id": "reject-after-accept",
-            "decision": "reject",
-            "payload_hash": proposed.payload_hash.as_str(),
-            "expected_work_revision": 1,
-            "expected_goal_revision": 1,
-            "expected_criteria_set_revision": 1,
-            "expected_branch_revision": 1,
-            "expected_graph_revision": 1
-        })),
-    )
-    .await;
-    assert_eq!(changed_status, StatusCode::CONFLICT, "changed: {changed}");
-    assert_eq!(changed["code"], "work_proposal_already_resolved");
-
-    cleanup_owner(&pool, &owner_id).await;
-    cleanup_owner(&pool, &other_owner_id).await;
-}
-
-#[tokio::test]
-#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
 async fn work_transcript_is_bounded_committed_owner_scoped_and_causally_honest() {
     let Some((app, pool)) = setup().await else {
         return;
@@ -3392,7 +2832,6 @@ async fn work_transcript_is_bounded_committed_owner_scoped_and_causally_honest()
         serde_json::json!({
             "request_id": "start-for-transcript",
             "goal": "Read only committed bounded conversation history.",
-            "criteria": []
         }),
     )
     .await;
@@ -3517,7 +2956,6 @@ async fn work_fork_is_exact_durable_owner_scoped_and_preserves_a_retained_prefix
         serde_json::json!({
             "request_id": "start-for-fork",
             "goal": "Explore alternatives without changing the original conversation.",
-            "criteria": []
         }),
     )
     .await;
@@ -3793,7 +3231,6 @@ async fn work_fork_is_exact_durable_owner_scoped_and_preserves_a_retained_prefix
         serde_json::json!([
             {"dimension": "conversation", "disposition": "shared"},
             {"dimension": "goal", "disposition": "shared"},
-            {"dimension": "criteria", "disposition": "shared"},
             {"dimension": "task_graph", "disposition": "shared"},
             {"dimension": "checkpoint", "disposition": "gap"},
             {"dimension": "workspace", "disposition": "gap"},
@@ -3820,15 +3257,12 @@ async fn work_fork_is_exact_durable_owner_scoped_and_preserves_a_retained_prefix
     assert_eq!(comparison["blockers"], serde_json::json!([]));
     assert_eq!(comparison["graph_relation"], "same");
     assert_eq!(comparison["subject_relation"], "unavailable");
-    assert_eq!(comparison["evidence_relation"], "same");
+
     assert_eq!(comparison["left"]["branch_id"], origin_branch_id);
     assert_eq!(comparison["left"]["is_delivery"], true);
     assert_eq!(comparison["right"]["branch_id"], child_branch_id);
     assert_eq!(comparison["right"]["is_delivery"], false);
-    assert_eq!(comparison["left_evidence"]["required_count"], 0);
-    assert_eq!(comparison["left_evidence"]["fresh_check_count"], 0);
-    assert_eq!(comparison["right_evidence"]["required_count"], 0);
-    assert_eq!(comparison["right_evidence"]["fresh_check_count"], 0);
+
     assert_eq!(
         comparison["coverage_gaps"],
         serde_json::json!(["change_details", "risks", "time_cost"])
@@ -3860,10 +3294,10 @@ async fn work_fork_is_exact_durable_owner_scoped_and_preserves_a_retained_prefix
             "branch_id": child_branch_id,
             "expected_branch_revision": comparison["right"]["branch_revision"],
             "expected_goal_revision": comparison["right"]["goal_revision_ref"],
-            "expected_criteria_set_revision": comparison["right"]["criteria"]["revision"],
+
             "expected_graph_revision": comparison["right"]["graph"]["current_revision"],
             "expected_subject": comparison["right"]["subject"],
-            "expected_evidence_manifest_hash": comparison["right_evidence"]["manifest_hash"],
+
         }
     });
     let (selection_left, selection_right) = tokio::join!(
@@ -3890,10 +3324,6 @@ async fn work_fork_is_exact_durable_owner_scoped_and_preserves_a_retained_prefix
     assert_eq!(selection_left.1["outcome"], "selected");
     assert_eq!(selection_left.1["delivery_branch_id"], child_branch_id);
     assert_eq!(selection_left.1["work_revision"], 2);
-    assert_eq!(
-        selection_left.1["evidence_manifest_hash"],
-        comparison["right_evidence"]["manifest_hash"]
-    );
     assert_field_absent(&selection_left.1, "session_id");
     let selection_event_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM work_events
@@ -3969,6 +3399,11 @@ async fn work_fork_is_exact_durable_owner_scoped_and_preserves_a_retained_prefix
     .await;
     assert_eq!(archive_replay_status, StatusCode::OK);
     assert_eq!(archive_replay, archived);
+    let (activity_status, activity, _) =
+        get_work_branch_activity(app.clone(), &owner_id, work_id, origin_branch_id).await;
+    assert_eq!(activity_status, StatusCode::NOT_FOUND);
+    assert_eq!(activity["code"], "work_not_found");
+    assert_eq!(activity["retryable"], false);
     let (_, archived_catalog, _) = get_work_branches(app.clone(), &owner_id, work_id).await;
     assert_eq!(archived_catalog["work_revision"], 3);
     assert_eq!(archived_catalog["branches"].as_array().unwrap().len(), 1);
@@ -4034,9 +3469,9 @@ async fn work_fork_is_exact_durable_owner_scoped_and_preserves_a_retained_prefix
             "INSERT INTO work_branches
              (owner_id, work_id, branch_id, branch_revision, session_id,
               origin_branch_id, fork_cursor, goal_revision_ref,
-              criteria_set_revision_ref, basis_graph_revision, current_graph_revision)
+              basis_graph_revision, current_graph_revision)
              SELECT owner_id, work_id, ?, 1, ?, branch_id, ?, goal_revision_ref,
-                    criteria_set_revision_ref, current_graph_revision, current_graph_revision
+                    current_graph_revision, current_graph_revision
              FROM work_branches
              WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
         )
@@ -4131,7 +3566,7 @@ async fn work_fork_abort_recovers_a_prepared_but_invisible_child() {
         serde_json::json!({
             "request_id": "start-for-fork-abort",
             "goal": "Abort an alternative before it becomes visible.",
-            "criteria": []
+
         }),
     )
     .await;
@@ -4325,7 +3760,7 @@ async fn work_turn_route_binds_server_runtime_without_exposing_internal_session(
         serde_json::json!({
             "request_id": "start-for-turn",
             "goal": "Continue through the public Work branch boundary.",
-            "criteria": []
+
         }),
     )
     .await;
@@ -4511,7 +3946,7 @@ async fn work_turn_route_uses_durable_edge_selection_without_server_override() {
         serde_json::json!({
             "request_id": "start-for-edge-turn",
             "goal": "Continue a TUI-created Work on its durable Edge selection.",
-            "criteria": []
+
         }),
     )
     .await;
@@ -4655,131 +4090,6 @@ async fn work_turn_route_uses_durable_edge_selection_without_server_override() {
 
 #[tokio::test]
 #[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
-async fn recovery_point_route_is_canonical_owner_scoped_and_explicit_about_capabilities() {
-    let Some((app, pool)) = setup().await else {
-        return;
-    };
-    let owner_id = id("recovery-owner");
-    let other_owner_id = id("recovery-other-owner");
-    cleanup_owner(&pool, &owner_id).await;
-    cleanup_owner(&pool, &other_owner_id).await;
-
-    let (create_status, created) = post_work(
-        app.clone(),
-        &owner_id,
-        serde_json::json!({
-            "request_id": "start-for-recovery-point",
-            "goal": "Record one stable logical progress boundary.",
-            "criteria": []
-        }),
-    )
-    .await;
-    assert_eq!(create_status, StatusCode::CREATED, "create Work: {created}");
-    let work_id = created["overview"]["work_id"].as_str().expect("Work id");
-    let branch_id = created["overview"]["delivery_branch"]["branch_id"]
-        .as_str()
-        .expect("branch id");
-    let session_id: String = sqlx::query_scalar(
-        "SELECT session_id FROM work_branches WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
-    )
-    .bind(&owner_id)
-    .bind(work_id)
-    .bind(branch_id)
-    .fetch_one(pool.get())
-    .await
-    .expect("Work branch Session id");
-    let cursor = commit_test_conversation_turn(&pool, &owner_id, &session_id, None, 1).await;
-    assert_eq!(cursor.completed_turn, 1);
-
-    let capture = serde_json::json!({
-        "request_id": "save-progress-1",
-        "expected_work_revision": 1,
-        "expected_branch_revision": 1,
-        "reason": "user_requested"
-    });
-    let (capture_status, captured) =
-        post_work_recovery_point(app.clone(), &owner_id, work_id, branch_id, capture.clone()).await;
-    assert_eq!(capture_status, StatusCode::OK, "capture: {captured}");
-    assert_eq!(captured["status"], "captured");
-    assert_eq!(captured["coverage"]["session_state"], true);
-    assert_eq!(captured["coverage"]["work_state"], true);
-    assert_eq!(captured["coverage"]["workspace"], false);
-    assert_eq!(captured["coverage"]["run_frontier"], false);
-    assert_eq!(captured["coverage"]["artifacts"], false);
-    assert_eq!(captured["capabilities"]["can_restore_conversation"], false);
-    assert_eq!(captured["capabilities"]["has_portable_workspace"], false);
-    assert_field_absent(&captured, "session_id");
-    assert_field_absent(&captured, "owner_id");
-    let recovery_point_id = captured["recovery_point_id"]
-        .as_str()
-        .expect("recovery point id");
-
-    // Lost HTTP responses are safe to retry. The original immutable point is
-    // returned even if a later Work mutation would make the old expected
-    // revisions stale.
-    let (replay_status, replay) =
-        post_work_recovery_point(app.clone(), &owner_id, work_id, branch_id, capture).await;
-    assert_eq!(replay_status, StatusCode::OK, "replay: {replay}");
-    assert_eq!(replay, captured);
-
-    let (list_status, listed) =
-        get_work_recovery_points(app.clone(), &owner_id, work_id, branch_id, "?limit=1").await;
-    assert_eq!(list_status, StatusCode::OK, "list: {listed}");
-    assert_eq!(listed["points"].as_array().unwrap().len(), 1);
-    assert_eq!(listed["points"][0]["recovery_point_id"], recovery_point_id);
-
-    let (detail_status, detail) = get_work_recovery_point(
-        app.clone(),
-        &owner_id,
-        work_id,
-        branch_id,
-        recovery_point_id,
-    )
-    .await;
-    assert_eq!(detail_status, StatusCode::OK, "detail: {detail}");
-    assert_eq!(detail, captured);
-
-    let (other_status, other) =
-        get_work_recovery_points(app.clone(), &other_owner_id, work_id, branch_id, "").await;
-    assert_eq!(
-        other_status,
-        StatusCode::NOT_FOUND,
-        "owner isolation: {other}"
-    );
-
-    let (stale_status, stale) = post_work_recovery_point(
-        app.clone(),
-        &owner_id,
-        work_id,
-        branch_id,
-        serde_json::json!({
-            "request_id": "save-progress-stale",
-            "expected_work_revision": 2,
-            "expected_branch_revision": 1,
-            "reason": "user_requested"
-        }),
-    )
-    .await;
-    assert_eq!(stale_status, StatusCode::CONFLICT, "stale basis: {stale}");
-    assert_eq!(stale["code"], "recovery_point_basis_changed");
-
-    let (invalid_cursor_status, invalid_cursor) = get_work_recovery_points(
-        app.clone(),
-        &owner_id,
-        work_id,
-        branch_id,
-        "?before_created_at=2026-09-16T00:00:00Z",
-    )
-    .await;
-    assert_eq!(invalid_cursor_status, StatusCode::BAD_REQUEST);
-    assert_eq!(invalid_cursor["code"], "invalid_recovery_point_cursor");
-
-    cleanup_owner(&pool, &owner_id).await;
-    cleanup_owner(&pool, &other_owner_id).await;
-}
-
-#[tokio::test]
-#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
 async fn task_graph_route_is_bounded_owner_scoped_and_revision_pinned() {
     let Some((app, pool)) = setup().await else {
         return;
@@ -4794,7 +4104,7 @@ async fn task_graph_route_is_bounded_owner_scoped_and_revision_pinned() {
         serde_json::json!({
             "request_id": "start-for-task-graph",
             "goal": "Expose one bounded canonical Task Graph page.",
-            "criteria": []
+
         }),
     )
     .await;
@@ -4952,263 +4262,6 @@ async fn task_graph_route_is_bounded_owner_scoped_and_revision_pinned() {
     assert_eq!(execution["run"]["run_generation"], 3);
     assert_eq!(execution["run"]["last_event_idx"], 6);
 
-    let criterion_id = id("criterion");
-    let repository = DatabaseWorkRepository::new(pool.clone());
-    let proposed = DatabaseWorkRepository::new(pool.clone())
-        .propose_criteria(NewWorkCriteriaProposal {
-            owner_id: WorkOwnerId::parse(&owner_id).expect("owner"),
-            work_id: WorkId::parse(work_id).expect("work"),
-            branch_id: WorkBranchId::parse(branch_id).expect("branch"),
-            proposal_id: WorkProposalId::parse(id("criteria-proposal")).expect("proposal"),
-            expected_goal_revision: astra_services::work::GoalRevision::INITIAL,
-            expected_branch_revision: WorkBranchRevision::INITIAL,
-            expected_graph_revision: GraphRevision::INITIAL,
-            expected_work_revision: WorkRevision::INITIAL,
-            expected_criteria_set_revision: CriterionSetRevision::INITIAL,
-            members: vec![WorkCriteriaProposalMember::New {
-                criterion_id: CriterionId::parse(&criterion_id).expect("criterion"),
-                definition: CriterionDefinition::TestCheck {
-                    statement: astra_services::work::CriterionStatement::parse(
-                        "The exact subject passes its registered verifier.",
-                    )
-                    .expect("statement"),
-                    command: CriterionCommand::parse("cargo test -p example exact_test")
-                        .expect("command"),
-                },
-            }],
-            source_ref: WorkChangeRef::parse(id("criteria-source")).expect("source"),
-            source_kind: WorkProposalSourceKind::Model,
-        })
-        .await
-        .expect("accept typed criterion");
-    let (status, accepted, _) = criteria_proposal_request(
-        app.clone(), &owner_id, "PUT", work_id, branch_id,
-        Some(proposed.proposal.proposal_id.as_str()),
-        Some(serde_json::json!({
-            "request_id": "accept-fixture-criteria",
-            "decision": "accept",
-            "payload_hash": proposed.payload_hash.as_str(),
-            "expected_work_revision": proposed.proposal.expected_work_revision.get(),
-            "expected_goal_revision": proposed.proposal.expected_goal_revision.get(),
-            "expected_criteria_set_revision": proposed.proposal.expected_criteria_set_revision.get(),
-            "expected_branch_revision": proposed.proposal.expected_branch_revision.get(),
-            "expected_graph_revision": proposed.proposal.expected_graph_revision.get(),
-        })),
-    ).await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "accepted criterion proposal: {accepted}"
-    );
-
-    repository
-        .adopt_branch_basis(WorkBranchBasisChange {
-            owner_id: WorkOwnerId::parse(&owner_id).expect("owner"),
-            work_id: WorkId::parse(work_id).expect("work"),
-            branch_id: WorkBranchId::parse(branch_id).expect("branch"),
-            expected_work_revision: WorkRevision::new(2).expect("work r2"),
-            expected_branch_revision: WorkBranchRevision::INITIAL,
-            expected_goal_revision: astra_services::work::GoalRevision::INITIAL,
-            expected_criteria_set_revision: CriterionSetRevision::INITIAL,
-            target_goal_revision: astra_services::work::GoalRevision::INITIAL,
-            target_criteria_set_revision: CriterionSetRevision::new(2).expect("set r2"),
-            source_ref: WorkChangeRef::parse(id("basis-source")).expect("source"),
-        })
-        .await
-        .expect("adopt current typed criterion set");
-    let subject_ref = WorkSubjectRef::parse("workspace/repository/head").expect("subject");
-    repository
-        .set_branch_subject(WorkBranchSubjectChange {
-            owner_id: WorkOwnerId::parse(&owner_id).expect("owner"),
-            work_id: WorkId::parse(work_id).expect("work"),
-            branch_id: WorkBranchId::parse(branch_id).expect("branch"),
-            expected_branch_revision: WorkBranchRevision::new(2).expect("branch r2"),
-            graph_revision: GraphRevision::INITIAL,
-            subject_ref: subject_ref.clone(),
-            subject_revision: hash('c'),
-            source_ref: WorkChangeRef::parse(id("subject-source")).expect("source"),
-        })
-        .await
-        .expect("establish current subject");
-    let now = chrono::Utc::now();
-    let expired_check_run_id = id("expired-check");
-    let mut check = NewWorkCheckRun {
-        owner_id: WorkOwnerId::parse(&owner_id).expect("owner"),
-        work_id: WorkId::parse(work_id).expect("work"),
-        branch_id: WorkBranchId::parse(branch_id).expect("branch"),
-        check_run_id: CheckRunId::parse(&expired_check_run_id).expect("check"),
-        graph_revision: GraphRevision::INITIAL,
-        item: WorkItemRevisionRef {
-            item_id: WorkItemId::root(),
-            revision: WorkItemRevision::INITIAL,
-        },
-        attempt_id: WorkItemAttemptId::parse(&latest_run_id).expect("attempt"),
-        criterion_set_revision: CriterionSetRevision::new(2).expect("set r2"),
-        criterion: CriterionRevisionRef {
-            criterion_id: CriterionId::parse(&criterion_id).expect("criterion"),
-            revision: CriterionRevision::INITIAL,
-        },
-        subject_ref: subject_ref.clone(),
-        subject_revision: hash('c'),
-        artifact_digest: Some(hash('d')),
-        run_ref: WorkChangeRef::parse(&latest_run_id).expect("run"),
-        invocation_ref: WorkChangeRef::parse(id("invocation")).expect("invocation"),
-        verifier_kind: CheckVerifierKind::Test,
-        verifier_fingerprint: hash('e'),
-        environment_fingerprint: hash('f'),
-        outcome: CheckOutcome::Passed,
-        error_kind: None,
-        coverage: CheckCoverage::Complete,
-        coverage_gaps: Vec::new(),
-        evidence_refs: vec![
-            CheckEvidenceRef::parse("urn:astra:artifact:cloud:check/result").expect("evidence"),
-        ],
-        source_cursor: WorkChangeRef::parse(id("expired-check-cursor")).expect("cursor"),
-        produced_at: now - chrono::Duration::minutes(2),
-        expires_at: Some(now - chrono::Duration::minutes(1)),
-    };
-    repository
-        .record_check_run(check.clone())
-        .await
-        .expect("record expired check fact");
-    let (status, expired, _) =
-        get_work_task_graph(app.clone(), &owner_id, work_id, branch_id, "").await;
-    assert_eq!(status, StatusCode::OK, "expired page: {expired}");
-    let verification = &expired["items"]["entries"][0]["verification"];
-    assert_eq!(verification["status"], "stale_evidence");
-    assert_eq!(verification["latest_check"]["freshness"], "expired");
-
-    let check_run_id = id("check");
-    check.check_run_id = CheckRunId::parse(&check_run_id).expect("check");
-    check.source_cursor = WorkChangeRef::parse(id("check-cursor")).expect("cursor");
-    check.produced_at = now;
-    check.expires_at = None;
-    repository
-        .record_check_run(check.clone())
-        .await
-        .expect("record current check fact");
-    let (status, checked, _) =
-        get_work_task_graph(app.clone(), &owner_id, work_id, branch_id, "").await;
-    assert_eq!(status, StatusCode::OK, "checked page: {checked}");
-    let verification = &checked["items"]["entries"][0]["verification"];
-    assert_eq!(verification["status"], "evidence_available");
-    assert_eq!(verification["latest_check"]["check_run_id"], check_run_id);
-    assert_eq!(verification["latest_check"]["outcome"], "passed");
-    assert_eq!(verification["latest_check"]["freshness"], "current");
-
-    let comparison_branch_id = id("evidence-comparison-branch");
-    sqlx::query(
-        "INSERT INTO work_branches
-         (owner_id, work_id, branch_id, branch_revision, session_id,
-          origin_branch_id, fork_cursor, goal_revision_ref,
-          criteria_set_revision_ref, basis_graph_revision, current_graph_revision)
-         SELECT owner_id, work_id, ?, 1, ?, branch_id, ?, goal_revision_ref,
-                criteria_set_revision_ref, current_graph_revision, current_graph_revision
-         FROM work_branches
-         WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
-    )
-    .bind(&comparison_branch_id)
-    .bind(id("evidence-comparison-session"))
-    .bind(format!("sha256:{}", "9".repeat(64)))
-    .bind(&owner_id)
-    .bind(work_id)
-    .bind(branch_id)
-    .execute(pool.get())
-    .await
-    .expect("insert an evidence-free comparison branch");
-    let comparison_request = serde_json::json!({
-        "left_branch_id": branch_id,
-        "right_branch_id": comparison_branch_id,
-    });
-    let (comparison_status, comparison, _) =
-        post_work_branch_comparison(app.clone(), &owner_id, work_id, comparison_request.clone())
-            .await;
-    assert_eq!(
-        comparison_status,
-        StatusCode::OK,
-        "comparison: {comparison}"
-    );
-    assert_eq!(comparison["left_evidence"]["required_count"], 1);
-    assert_eq!(comparison["left_evidence"]["fresh_check_count"], 1);
-    assert_eq!(comparison["right_evidence"]["required_count"], 1);
-    assert_eq!(comparison["right_evidence"]["fresh_check_count"], 0);
-    assert_eq!(comparison["evidence_relation"], "different");
-    assert!(
-        !comparison["coverage_gaps"]
-            .as_array()
-            .expect("coverage gaps")
-            .iter()
-            .any(|gap| gap == "fresh_checks"),
-        "fresh checks are now exact comparison facts"
-    );
-
-    // A newer check does not advance Work or branch revisions, so this proves
-    // the evidence manifest itself participates in selection admission.
-    check.check_run_id = CheckRunId::parse(id("newer-check")).expect("check");
-    check.source_cursor = WorkChangeRef::parse(id("newer-check-cursor")).expect("cursor");
-    check.produced_at = now + chrono::Duration::seconds(1);
-    repository
-        .record_check_run(check)
-        .await
-        .expect("record a newer exact evidence fact");
-    let (evidence_drift_status, evidence_drift) = post_work_action(
-        app.clone(),
-        &owner_id,
-        work_id,
-        serde_json::json!({
-            "request_id": "select-with-stale-evidence",
-            "expected_work_revision": comparison["work_revision"],
-            "action": {
-                "kind": "select_delivery_branch",
-                "branch_id": branch_id,
-                "expected_branch_revision": comparison["left"]["branch_revision"],
-                "expected_goal_revision": comparison["left"]["goal_revision_ref"],
-                "expected_criteria_set_revision": comparison["left"]["criteria"]["revision"],
-                "expected_graph_revision": comparison["left"]["graph"]["current_revision"],
-                "expected_subject": comparison["left"]["subject"],
-                "expected_evidence_manifest_hash": comparison["left_evidence"]["manifest_hash"],
-            }
-        }),
-    )
-    .await;
-    assert_eq!(evidence_drift_status, StatusCode::CONFLICT);
-    assert_eq!(evidence_drift["code"], "work_delivery_selection_conflict");
-    let delivery_after_conflict: String = sqlx::query_scalar(
-        "SELECT delivery_branch_id FROM works WHERE owner_id = ? AND work_id = ?",
-    )
-    .bind(&owner_id)
-    .bind(work_id)
-    .fetch_one(pool.get())
-    .await
-    .expect("delivery identity after evidence conflict");
-    assert_eq!(delivery_after_conflict, branch_id);
-
-    repository
-        .set_branch_subject(WorkBranchSubjectChange {
-            owner_id: WorkOwnerId::parse(&owner_id).expect("owner"),
-            work_id: WorkId::parse(work_id).expect("work"),
-            branch_id: WorkBranchId::parse(branch_id).expect("branch"),
-            expected_branch_revision: WorkBranchRevision::new(3).expect("branch r3"),
-            graph_revision: GraphRevision::INITIAL,
-            subject_ref,
-            subject_revision: hash('a'),
-            source_ref: WorkChangeRef::parse(id("subject-advanced")).expect("source"),
-        })
-        .await
-        .expect("advance subject");
-    let (status, stale_evidence, _) =
-        get_work_task_graph(app.clone(), &owner_id, work_id, branch_id, "").await;
-    assert_eq!(status, StatusCode::OK, "stale page: {stale_evidence}");
-    let verification = &stale_evidence["items"]["entries"][0]["verification"];
-    assert_eq!(verification["status"], "stale_evidence");
-    assert_eq!(verification["latest_check"]["freshness"], "subject_changed");
-    let (stale_comparison_status, stale_comparison, _) =
-        post_work_branch_comparison(app.clone(), &owner_id, work_id, comparison_request).await;
-    assert_eq!(stale_comparison_status, StatusCode::OK);
-    assert_eq!(stale_comparison["left_evidence"]["fresh_check_count"], 0);
-    assert_eq!(stale_comparison["right_evidence"]["fresh_check_count"], 0);
-    assert_eq!(stale_comparison["evidence_relation"], "same");
-
     let (stale_status, stale, _) = get_work_task_graph(
         app.clone(),
         &owner_id,
@@ -5258,7 +4311,6 @@ async fn work_session_binding_bootstraps_public_identity_without_cross_owner_lea
                 original_intent_ref: OriginalIntentRef::parse(id("binding-intent"))
                     .expect("intent"),
                 goal: WorkGoal::parse("Resolve one canonical Work binding.").expect("goal"),
-                criteria: Vec::new(),
             })
             .expect("Work genesis"),
         )
@@ -5344,7 +4396,6 @@ async fn existing_session_promotion_is_atomic_idle_only_and_exactly_idempotent()
     let request = serde_json::json!({
         "request_id": "promote-current-session",
         "goal": "Keep this conversation and track its delivery as one Work.",
-        "criteria": []
     });
     let (left, right) = tokio::join!(
         post_work_session_binding(app.clone(), &owner_id, &session_id, request.clone()),
@@ -5400,7 +4451,6 @@ async fn existing_session_promotion_is_atomic_idle_only_and_exactly_idempotent()
         serde_json::json!({
             "request_id": "different-promotion",
             "goal": "A different Work cannot claim an already-bound session.",
-            "criteria": []
         }),
     )
     .await;
@@ -5436,7 +4486,6 @@ async fn existing_session_promotion_is_atomic_idle_only_and_exactly_idempotent()
         serde_json::json!({
             "request_id": "busy-promotion",
             "goal": "Do not race an active turn.",
-            "criteria": []
         }),
     )
     .await;
@@ -5455,7 +4504,6 @@ async fn existing_session_promotion_is_atomic_idle_only_and_exactly_idempotent()
             .expect("intent"),
         goal: WorkGoal::parse("Track this exact active run without racing another writer.")
             .expect("goal"),
-        criteria: Vec::new(),
     })
     .expect("running-session genesis");
     let repository = DatabaseWorkRepository::new(pool.clone());
@@ -5543,7 +4591,6 @@ async fn existing_session_promotion_is_atomic_idle_only_and_exactly_idempotent()
             .expect("intent"),
         goal: WorkGoal::parse("Reject a slot whose durable run authority is missing.")
             .expect("goal"),
-        criteria: Vec::new(),
     })
     .expect("orphan running-session genesis");
     assert!(matches!(
@@ -5570,7 +4617,6 @@ async fn existing_session_promotion_is_atomic_idle_only_and_exactly_idempotent()
         serde_json::json!({
             "request_id": "closed-promotion",
             "goal": "Do not bind a terminal session.",
-            "criteria": []
         }),
     )
     .await;
@@ -5612,7 +4658,6 @@ async fn get_work_is_exact_version_owner_scoped_and_never_exposes_session_identi
                 project_id: None,
                 original_intent_ref: OriginalIntentRef::parse(id("intent")).expect("intent"),
                 goal: WorkGoal::parse("Return the canonical Work read model.").expect("goal"),
-                criteria: Vec::new(),
             })
             .expect("Work genesis"),
         )
@@ -5629,15 +4674,18 @@ async fn get_work_is_exact_version_owner_scoped_and_never_exposes_session_identi
     assert_eq!(
         body["finding"],
         serde_json::json!({
-            "fact_code": "criteria_not_accepted",
-            "cause_code": "accepted_criteria_empty",
+            "fact_code": "subject_unavailable",
+            "cause_code": "current_subject_missing",
         })
     );
-    assert_eq!(body["satisfaction_evidence_refs"], serde_json::json!([]));
+    assert!(body.get("satisfaction_evidence_refs").is_none());
     assert_eq!(body["overview"]["work_id"], work_id);
     assert_eq!(
-        body["overview"]["delivery"]["status"],
-        "criteria_not_accepted"
+        body["overview"]["delivery"],
+        serde_json::json!({
+            "status": "subject_unavailable",
+            "subject_revision": null,
+        })
     );
     assert_eq!(body["as_of"]["event_head"], body["overview"]["event_head"]);
     assert!(
@@ -5700,7 +4748,6 @@ async fn work_branch_deletion_is_terminal_owner_scoped_and_delivery_safe() {
                 project_id: None,
                 original_intent_ref: OriginalIntentRef::parse(id("intent")).expect("intent"),
                 goal: WorkGoal::parse("Delete one superseded approach safely.").expect("goal"),
-                criteria: Vec::new(),
             })
             .expect("Work genesis"),
         )
@@ -5710,9 +4757,9 @@ async fn work_branch_deletion_is_terminal_owner_scoped_and_delivery_safe() {
         "INSERT INTO work_branches
          (owner_id, work_id, branch_id, branch_revision, session_id,
           origin_branch_id, fork_cursor, goal_revision_ref,
-          criteria_set_revision_ref, basis_graph_revision, current_graph_revision)
+          basis_graph_revision, current_graph_revision)
          SELECT owner_id, work_id, ?, 1, ?, branch_id, ?, goal_revision_ref,
-                criteria_set_revision_ref, current_graph_revision, current_graph_revision
+                current_graph_revision, current_graph_revision
          FROM work_branches
          WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
     )
@@ -5840,7 +4887,7 @@ async fn work_branch_deletion_is_terminal_owner_scoped_and_delivery_safe() {
 
 #[tokio::test]
 #[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
-async fn put_read_cursor_is_exact_monotonic_owner_scoped_and_conflict_typed() {
+async fn work_event_page_is_bounded_owner_scoped_and_conflict_typed() {
     let Some((app, pool)) = setup().await else {
         return;
     };
@@ -5858,33 +4905,12 @@ async fn put_read_cursor_is_exact_monotonic_owner_scoped_and_conflict_typed() {
                 session_id: InternalSessionId::parse(id("session")).expect("session"),
                 project_id: None,
                 original_intent_ref: OriginalIntentRef::parse(id("intent")).expect("intent"),
-                goal: WorkGoal::parse("Persist one exact user read watermark.").expect("goal"),
-                criteria: Vec::new(),
+                goal: WorkGoal::parse("Read the bounded semantic timeline.").expect("goal"),
             })
             .expect("Work genesis"),
         )
         .await
         .expect("genesis");
-
-    let (status, receipt) = put_read_cursor(
-        app.clone(),
-        &owner_id,
-        &work_id,
-        serde_json::json!({"through_event_seq": 1}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "body: {receipt}");
-    assert_eq!(receipt["schema_version"], 1);
-    assert_eq!(receipt["work_id"], work_id);
-    assert_eq!(receipt["through_event_seq"], 1);
-    assert_eq!(receipt["receipt_revision"], 2);
-    assert!(
-        receipt["receipt_hash"]
-            .as_str()
-            .is_some_and(|hash| hash.starts_with("sha256:") && hash.len() == 71)
-    );
-    assert!(receipt.get("owner_id").is_none());
-    assert!(receipt.get("delivered_through_event_seq").is_none());
 
     let (events_status, events, events_length) =
         get_work_events(app.clone(), &owner_id, &work_id, "?limit=1").await;
@@ -5892,7 +4918,6 @@ async fn put_read_cursor_is_exact_monotonic_owner_scoped_and_conflict_typed() {
     assert!(events_length < 64 * 1024);
     assert_eq!(events["schema_version"], 1);
     assert_eq!(events["event_head"], 1);
-    assert_eq!(events["seen_through_event_seq"], 1);
     assert_eq!(events["coverage"], "complete");
     assert_eq!(events["events"][0]["kind"], "work_created");
     assert!(events["events"][0].get("session_id").is_none());
@@ -5900,37 +4925,17 @@ async fn put_read_cursor_is_exact_monotonic_owner_scoped_and_conflict_typed() {
         get_work_events(app.clone(), &owner_id, &work_id, "?after_event_seq=2").await;
     assert_eq!(future_events_status, StatusCode::CONFLICT);
     assert_eq!(future_events["code"], "work_event_cursor_ahead");
+    assert_eq!(
+        future_events["action_hints"],
+        serde_json::json!(["refresh_work"])
+    );
+    let (current_status, current, _) =
+        get_work_events(app.clone(), &owner_id, &work_id, "?after_event_seq=1").await;
+    assert_eq!(current_status, StatusCode::OK);
+    assert_eq!(current["events"], serde_json::json!([]));
+    assert_eq!(current["has_more"], false);
+    assert_eq!(current["coverage"], "complete");
 
-    let (replay_status, replay) = put_read_cursor(
-        app.clone(),
-        &owner_id,
-        &work_id,
-        serde_json::json!({"through_event_seq": 1}),
-    )
-    .await;
-    assert_eq!(replay_status, StatusCode::OK);
-    assert_eq!(replay, receipt, "exact PUT replay must return one receipt");
-
-    let (future_status, future) = put_read_cursor(
-        app.clone(),
-        &owner_id,
-        &work_id,
-        serde_json::json!({"through_event_seq": 2}),
-    )
-    .await;
-    assert_eq!(future_status, StatusCode::CONFLICT);
-    assert_eq!(future["code"], "work_event_cursor_ahead");
-    assert_eq!(future["action_hints"], serde_json::json!(["refresh_work"]));
-
-    let (foreign_status, foreign) = put_read_cursor(
-        app.clone(),
-        &other_owner_id,
-        &work_id,
-        serde_json::json!({"through_event_seq": 1}),
-    )
-    .await;
-    assert_eq!(foreign_status, StatusCode::NOT_FOUND);
-    assert_eq!(foreign["code"], "work_not_found");
     let (foreign_events_status, foreign_events, _) =
         get_work_events(app.clone(), &other_owner_id, &work_id, "").await;
     assert_eq!(foreign_events_status, StatusCode::NOT_FOUND);
@@ -5941,278 +4946,17 @@ async fn put_read_cursor_is_exact_monotonic_owner_scoped_and_conflict_typed() {
     assert_eq!(limit_status, StatusCode::BAD_REQUEST);
     assert_eq!(limit_error["code"], "invalid_work_event_limit");
 
-    let (unknown_status, unknown) = put_read_cursor(
-        app.clone(),
-        &owner_id,
-        &work_id,
-        serde_json::json!({"through_event_seq": 1, "session_id": "legacy"}),
-    )
-    .await;
+    let (unknown_status, unknown, _) =
+        get_work_events(app.clone(), &owner_id, &work_id, "?session_id=legacy").await;
     assert_eq!(unknown_status, StatusCode::BAD_REQUEST);
-    assert_eq!(unknown["code"], "invalid_work_read_cursor_request");
-    let (zero_status, zero) = put_read_cursor(
-        app,
-        &owner_id,
-        &work_id,
-        serde_json::json!({"through_event_seq": 0}),
-    )
-    .await;
+    assert_eq!(unknown["code"], "invalid_work_event_query");
+    let (zero_status, zero, _) =
+        get_work_events(app, &owner_id, &work_id, "?after_event_seq=0").await;
     assert_eq!(zero_status, StatusCode::BAD_REQUEST);
     assert_eq!(zero["code"], "invalid_work_event_cursor");
 
-    let stored_revision = sqlx::query(
-        "SELECT receipt_revision FROM work_attention_receipts
-         WHERE owner_id = ? AND work_id = ?",
-    )
-    .bind(&owner_id)
-    .bind(&work_id)
-    .fetch_one(pool.get())
-    .await
-    .expect("stored read receipt")
-    .try_get::<i64, _>("receipt_revision")
-    .expect("receipt revision");
-    assert_eq!(
-        stored_revision, 2,
-        "replay and rejected requests must not mutate the receipt"
-    );
-
     cleanup_owner(&pool, &owner_id).await;
     cleanup_owner(&pool, &other_owner_id).await;
-}
-
-// Exercise the public byte-upload and canonical publication seam against the
-// same database; no private capture or claim API substitutes for these routes.
-#[tokio::test]
-#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
-async fn workspace_package_http_upload_seal_and_publication_preserve_integrity() {
-    let Some((app, pool)) = setup().await else {
-        return;
-    };
-    let owner = id("workspace-package-owner");
-    let foreign = id("workspace-package-foreign");
-    use futures_util::FutureExt;
-    let outcome = std::panic::AssertUnwindSafe(async {
-        let (status, created) = post_work(app.clone(), &owner, serde_json::json!({
-            "request_id": "workspace-package-work", "goal": "Save a portable workspace boundary", "criteria": []
-        })).await;
-        assert_eq!(status, StatusCode::CREATED, "{created}");
-        let work = created["overview"]["work_id"].as_str().unwrap();
-        let branch = created["overview"]["delivery_branch"]["branch_id"]
-            .as_str()
-            .unwrap();
-        let session: String = sqlx::query_scalar(
-            "SELECT session_id FROM work_branches WHERE owner_id = ? AND work_id = ? AND branch_id = ?",
-        )
-        .bind(&owner)
-        .bind(work)
-        .bind(branch)
-        .fetch_one(pool.get())
-        .await
-        .unwrap();
-        let cursor = commit_test_conversation_turn(&pool, &owner, &session, None, 1).await;
-        let prefix = format!("/v1/works/{work}/branches/{branch}");
-        let (status, basis) = workspace_package_request(
-            app.clone(),
-            &owner,
-            "GET",
-            &format!("{prefix}/workspace-recovery-basis"),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{basis}");
-        use sha2::{Digest, Sha256};
-        let bytes = b"portable workspace\n";
-        let digest = format!("sha256:{:x}", Sha256::digest(bytes));
-        let mut manifest: astra_runtime_env::WorkspaceSnapshotManifestV1 = serde_json::from_value(serde_json::json!({
-            "schema_version": 1, "snapshot_id": "http-snapshot", "logical_workspace_id": basis["logical_workspace_id"],
-            "repository": {"repository_id": "http-repository", "submodules": []},
-            "capture": {"fingerprint_before": digest, "fingerprint_after": digest, "captured_at": "2026-10-03T00:00:00Z", "consistent": true},
-            "entries": [{"path": "README.txt", "kind": "file", "change": "added", "mode": 420, "size": bytes.len(), "digest": digest, "blob_ref": "readme"}],
-            "content": {"content_root": digest, "total_bytes": bytes.len(), "blob_count": 1}
-        })).unwrap();
-        manifest.content.content_root = manifest.computed_content_root().unwrap();
-        manifest.validate().unwrap();
-        let begin = serde_json::json!({
-            "request_id": "save-workspace", "basis": {
-                "work_revision": basis["work_revision"], "branch_revision": basis["branch_revision"], "graph_revision": basis["graph_revision"],
-                "context_head_hash": basis["context_head_hash"], "execution_binding_hash": basis["execution_binding_hash"]
-            }, "snapshot_manifest": manifest, "content_digest": digest, "byte_size": bytes.len(), "chunk_count": 1
-        });
-        let upload_uri = format!("{prefix}/workspace-recovery-artifacts");
-        let (status, upload) = workspace_package_request(
-            app.clone(),
-            &owner,
-            "POST",
-            &upload_uri,
-            Some(begin.clone()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{upload}");
-        assert_eq!(upload["sealed"], false);
-        let artifact = upload["artifact_id"].as_str().unwrap();
-        let artifact_uri = format!("{upload_uri}/{artifact}");
-        let capture = serde_json::json!({"request_id": "save-workspace", "expected_work_revision": basis["work_revision"],
-            "expected_branch_revision": basis["branch_revision"], "reason": "user_requested", "workspace_artifact_id": artifact});
-        let (status, unsealed) =
-            post_work_recovery_point(app.clone(), &owner, work, branch, capture.clone()).await;
-        assert_eq!(status, StatusCode::CONFLICT, "unsealed: {unsealed}");
-        assert_eq!(unsealed["code"], "workspace_recovery_artifact_not_sealed");
-        let (status, _) = workspace_package_bytes(app.clone(), &owner, "PUT", &format!("{artifact_uri}/chunks/{digest}"), bytes.to_vec()).await;
-        assert_eq!(status, StatusCode::OK);
-        let seal = serde_json::json!({"chunks": [{"chunk_index": 0, "digest": digest, "byte_size": bytes.len()}]});
-        let (status, sealed) = workspace_package_request(
-            app.clone(),
-            &owner,
-            "POST",
-            &format!("{artifact_uri}/seal"),
-            Some(seal.clone()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{sealed}");
-        assert_eq!(sealed["sealed"], true);
-        assert_eq!(sealed["verified"], true);
-        let (status, downloaded) =
-            workspace_package_request(app.clone(), &owner, "GET", &artifact_uri, None).await;
-        assert_eq!(status, StatusCode::OK, "{downloaded}");
-        assert_eq!(downloaded, sealed);
-        let (status, downloaded_blob) = workspace_package_bytes(app.clone(), &owner, "GET", &format!("{artifact_uri}/chunks/{digest}"), Vec::new()).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(downloaded_blob, bytes);
-
-        let (status, replay_seal) = workspace_package_request(
-            app.clone(),
-            &owner,
-            "POST",
-            &format!("{artifact_uri}/seal"),
-            Some(seal),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{replay_seal}");
-        assert_eq!(replay_seal, sealed);
-        let (status, foreign_result) =
-            post_work_recovery_point(app.clone(), &foreign, work, branch, capture.clone()).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "foreign: {foreign_result}");
-
-        // Tampering after seal must still be rejected inside publication. The
-        // metadata-only HTTP read cannot authorize a corrupted content row.
-        sqlx::query("UPDATE session_artifact_content_chunks SET content = ? WHERE user_id = ? AND content_digest = ?")
-            .bind(vec![b'x'; bytes.len()]).bind(&owner).bind(&digest).execute(pool.get()).await.unwrap();
-        let (status, corrupted) =
-            post_work_recovery_point(app.clone(), &owner, work, branch, capture.clone()).await;
-        assert_eq!(status, StatusCode::CONFLICT, "corrupted: {corrupted}");
-        assert_eq!(corrupted["code"], "workspace_recovery_package_invalid");
-        assert_eq!(corrupted["retryable"], false);
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM work_recovery_points WHERE owner_id = ? AND work_id = ?",
-        )
-        .bind(&owner)
-        .bind(work)
-        .fetch_one(pool.get())
-        .await
-        .unwrap();
-        assert_eq!(count, 0, "rejected publication leaves no recovery point");
-        sqlx::query("UPDATE session_artifact_content_chunks SET content = ? WHERE user_id = ? AND content_digest = ?")
-            .bind(bytes.as_slice()).bind(&owner).bind(&digest).execute(pool.get()).await.unwrap();
-        let (status, captured) =
-            post_work_recovery_point(app.clone(), &owner, work, branch, capture.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{captured}");
-        assert_eq!(captured["coverage"]["workspace"], true);
-        assert_eq!(captured["coverage"]["artifacts"], true);
-        assert_eq!(captured["capabilities"]["has_portable_workspace"], true);
-        let (status, replay) =
-            post_work_recovery_point(app.clone(), &owner, work, branch, capture.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{replay}");
-        assert_eq!(replay, captured);
-        sqlx::query("UPDATE session_artifact_content_chunks SET content = ? WHERE user_id = ? AND content_digest = ?")
-            .bind(vec![b'x'; bytes.len()]).bind(&owner).bind(&digest).execute(pool.get()).await.unwrap();
-        let (status, receipt) =
-            post_work_recovery_point(app.clone(), &owner, work, branch, capture.clone()).await;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "original committed receipt: {receipt}"
-        );
-        assert_eq!(receipt, captured);
-        let (status, invalid_read) =
-            workspace_package_request(app.clone(), &owner, "GET", &artifact_uri, None).await;
-        assert_eq!(
-            status,
-            StatusCode::CONFLICT,
-            "current content: {invalid_read}"
-        );
-        assert_eq!(invalid_read["code"], "workspace_recovery_package_invalid");
-        sqlx::query("UPDATE session_artifact_content_chunks SET content = ? WHERE user_id = ? AND content_digest = ?")
-            .bind(bytes.as_slice()).bind(&owner).bind(&digest).execute(pool.get()).await.unwrap();
-
-        // A different upload request captures the old basis, then the real Session
-        // advances. Publication must reject it without inventing a new basis.
-        let mut stale_begin = begin;
-        stale_begin["request_id"] = serde_json::json!("save-stale-workspace");
-        let (status, stale_upload) =
-            workspace_package_request(app.clone(), &owner, "POST", &upload_uri, Some(stale_begin))
-                .await;
-        assert_eq!(status, StatusCode::OK, "{stale_upload}");
-        let stale_artifact = stale_upload["artifact_id"].as_str().unwrap();
-        let (status, _) = workspace_package_bytes(app.clone(), &owner, "PUT", &format!("{upload_uri}/{stale_artifact}/chunks/{digest}"), bytes.to_vec()).await;
-        assert_eq!(status, StatusCode::OK);
-
-        let (status, stale_seal) = workspace_package_request(app.clone(), &owner, "POST", &format!("{upload_uri}/{stale_artifact}/seal"), Some(serde_json::json!({"chunks": [{"chunk_index": 0, "digest": digest, "byte_size": bytes.len()}]}))).await;
-        assert_eq!(status, StatusCode::OK, "{stale_seal}");
-        commit_test_conversation_turn(&pool, &owner, &session, Some(&cursor), 2).await;
-        let mut stale_capture = capture;
-        stale_capture["request_id"] = serde_json::json!("save-stale-workspace");
-        stale_capture["workspace_artifact_id"] = serde_json::json!(stale_artifact);
-        let (status, stale) = post_work_recovery_point(app, &owner, work, branch, stale_capture).await;
-        assert_eq!(status, StatusCode::CONFLICT, "stale Session basis: {stale}");
-    }).catch_unwind().await;
-    cleanup_owner(&pool, &owner).await;
-    if let Err(panic) = outcome {
-        std::panic::resume_unwind(panic);
-    }
-}
-
-async fn workspace_package_request(
-    app: Router,
-    owner: &str,
-    method: &str,
-    uri: &str,
-    payload: Option<Value>,
-) -> (StatusCode, Value) {
-    let bytes = payload
-        .map(|value| serde_json::to_vec(&value).unwrap())
-        .unwrap_or_default();
-    let (status, bytes) = workspace_package_bytes(app, owner, method, uri, bytes).await;
-    (status, serde_json::from_slice(&bytes).unwrap())
-}
-
-async fn workspace_package_bytes(
-    app: Router,
-    owner: &str,
-    method: &str,
-    uri: &str,
-    bytes: Vec<u8>,
-) -> (StatusCode, Vec<u8>) {
-    let request = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("authorization", format!("Bearer {owner}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
-        .header(
-            "content-type",
-            if method == "PUT" {
-                "application/octet-stream"
-            } else {
-                "application/json"
-            },
-        )
-        .body(body::Body::from(bytes))
-        .unwrap();
-    let response = app.oneshot(request).await.unwrap();
-    let status = response.status();
-    let bytes = body::to_bytes(response.into_body(), 64 * 1024)
-        .await
-        .unwrap();
-    (status, bytes.to_vec())
 }
 
 /// Actual HTTP/MatrixOne load probe for the two reads made by a bound CLI
@@ -6277,7 +5021,6 @@ async fn thousand_work_observer_refreshes_have_bounded_read_only_sql() {
                 project_id: None,
                 original_intent_ref: OriginalIntentRef::parse(id("observer-load-intent")).unwrap(),
                 goal: WorkGoal::parse("Observe retained Work without writing it.").unwrap(),
-                criteria: vec![],
             })
             .unwrap(),
         )

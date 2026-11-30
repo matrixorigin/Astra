@@ -1,6 +1,6 @@
 import type { ChatDetail } from '@/lib/api/types';
 
-export type ChatLifecycleAction = 'archive' | 'unarchive' | 'delete' | 'clearArchived';
+export type ChatLifecycleAction = 'create' | 'archive' | 'unarchive' | 'delete' | 'clearArchived';
 
 export type ChatLifecycleEventDetail = {
   action: ChatLifecycleAction;

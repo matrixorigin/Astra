@@ -233,6 +233,10 @@ describe("AstraClient — Sessions", () => {
     });
     const result = await createClient().listRuntimeSessions({
       limit: 2,
+      sessionStatus: "archived",
+      excludeSessionStatus: "deleted",
+      source: "web_v1",
+      webChatId: "web-chat",
       cursor: {
         updated_at: "2026-06-29T08:00:00Z",
         session_id: "session-1",
@@ -242,6 +246,10 @@ describe("AstraClient — Sessions", () => {
     const url = (globalThis.fetch as ReturnType<typeof vi.fn>).mock
       .calls[0][0] as string;
     expect(url).toContain("limit=2");
+    expect(url).toContain("session_status=archived");
+    expect(url).toContain("exclude_session_status=deleted");
+    expect(url).toContain("source=web_v1");
+    expect(url).toContain("web_chat_id=web-chat");
     expect(url).toContain("after_updated_at=2026-06-29T08%3A00%3A00Z");
     expect(url).toContain("after_session_id=session-1");
   });

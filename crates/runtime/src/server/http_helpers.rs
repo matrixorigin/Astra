@@ -92,66 +92,6 @@ fn with_interaction_protocol(mut response: Response) -> Response {
     response
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sse_error_response(status: StatusCode, message: impl Into<String>) -> Response {
-    sse_error_response_with_retryable(status, message, status_to_sse_retryable(status))
-}
-
-pub(super) fn sse_error_response_with_retryable(
-    status: StatusCode,
-    message: impl Into<String>,
-    retryable: bool,
-) -> Response {
-    sse_error_response_with_retryable_and_context(
-        status,
-        message,
-        retryable,
-        SseErrorContext::default(),
-    )
-}
-
-pub(super) fn sse_error_response_with_retryable_and_context(
-    status: StatusCode,
-    message: impl Into<String>,
-    retryable: bool,
-    context: SseErrorContext<'_>,
-) -> Response {
-    let message = message.into();
-    let session_id = validated_diagnostic_session_id(context.session_id);
-    tracing::warn!(
-        target: "astra_runtime::sse",
-        http_status = status.as_u16(),
-        error_code = status_to_chat_sse_error_code(status),
-        retryable,
-        request_id = context.request_id.unwrap_or(""),
-        session_id = session_id.unwrap_or(""),
-        run_id = context.run_id.unwrap_or(""),
-        message = %message,
-        "sse error response emitted to client",
-    );
-    let mut event = serde_json::json!({
-        "type": "error",
-        "message": message,
-        "code": status_to_chat_sse_error_code(status),
-        "retryable": retryable,
-        "error_kind": sse_error_kind(status, None).as_str(),
-    });
-    if let Some(object) = event.as_object_mut() {
-        for (field, value) in [
-            ("request_id", context.request_id),
-            ("session_id", session_id),
-        ] {
-            if let Some(value) = value.filter(|value| !value.is_empty()) {
-                object.insert(
-                    field.to_string(),
-                    serde_json::Value::String(value.to_string()),
-                );
-            }
-        }
-    }
-    sse_json_response(vec![event])
-}
-
 /// Evidence for this physical request only. Call exclusively before the Run
 /// lifecycle has been invoked or before a new Run has been persisted.
 pub(super) fn mark_attempt_rejected(error: &mut ErrorResponse) {
@@ -197,8 +137,8 @@ pub(super) fn sse_error_event(
         error_code = status_to_chat_sse_error_code(status),
         retryable = status_to_sse_retryable(status),
         domain_error_code = error.error_code.as_deref().unwrap_or(""),
-        request_id = error.request_id.as_deref().unwrap_or(""),
-        caller_request_id = context.request_id.unwrap_or(""),
+        request_id = %super::request_trace::log_request_id(error.request_id.as_deref().unwrap_or("")),
+        caller_request_id = %super::request_trace::log_request_id(context.request_id.unwrap_or("")),
         session_id,
         run_id = context.run_id.unwrap_or(""),
         agent_binding_id = %agent_binding_id,
@@ -404,7 +344,7 @@ pub(super) fn sse_projected_streaming_response(
                 }
                 tracing::warn!(
                     target: "astra_runtime::sse",
-                    request_id = request_id.as_deref().unwrap_or(""),
+                    request_id = %super::request_trace::log_request_id(request_id.as_deref().unwrap_or("")),
                     session_id = %session_id,
                     run_id = %run_id,
                     event_type = "run_error",
@@ -420,7 +360,7 @@ pub(super) fn sse_projected_streaming_response(
                 // an owner that may still recover and continue the run.
                 tracing::warn!(
                     target: "astra_runtime::sse",
-                    request_id = request_id.as_deref().unwrap_or(""),
+                    request_id = %super::request_trace::log_request_id(request_id.as_deref().unwrap_or("")),
                     session_id = %session_id,
                     run_id = %run_id,
                     event_type = "error",
@@ -442,7 +382,7 @@ pub(super) fn sse_projected_streaming_response(
             {
                 tracing::warn!(
                     target: "astra_runtime::sse",
-                    request_id = request_id.as_deref().unwrap_or(""),
+                    request_id = %super::request_trace::log_request_id(request_id.as_deref().unwrap_or("")),
                     session_id = %session_id,
                     run_id = %run_id,
                     event_type = "run_finished",
@@ -496,7 +436,7 @@ pub(super) fn sse_projected_streaming_response(
                     Err(error) => {
                         tracing::error!(
                             target: "astra_runtime::sse",
-                            request_id = request_id.as_deref().unwrap_or(""),
+                            request_id = %super::request_trace::log_request_id(request_id.as_deref().unwrap_or("")),
                             session_id = %session_id,
                             run_id = %run_id,
                             event_type = event
@@ -712,8 +652,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sse_retry_override_is_scoped_to_the_call_site() {
-        let response = sse_error_response_with_retryable(StatusCode::CONFLICT, "busy", true);
+    async fn sse_conflict_returns_a_versioned_non_retryable_error() {
+        let (status, Json(error)) = error_response(StatusCode::CONFLICT, "busy");
+        let response =
+            sse_error_response_from_error_with_context(status, error, SseErrorContext::default());
         assert_eq!(
             response
                 .headers()
@@ -727,8 +669,7 @@ mod tests {
         let text = String::from_utf8(body.to_vec()).expect("utf8");
         let event = first_sse_json(&text);
         assert_eq!(event["code"], "CONFLICT");
-        assert_eq!(event["retryable"], true);
-        assert!(!status_to_sse_retryable(StatusCode::CONFLICT));
+        assert_eq!(event["retryable"], false);
     }
 
     #[test]

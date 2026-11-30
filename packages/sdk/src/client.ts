@@ -82,19 +82,11 @@ import type {
   WorkBranchRetentionReceiptV1,
   WorkBranchCatalogV1,
   WorkBranchComparisonReportV2,
-  WorkContentHash,
   WorkDeliverySelectionInputV1,
   WorkDeliverySelectionReceiptV1,
   WorkTranscriptPageV1,
-  WorkCriteriaCursorV1,
-  WorkCriteriaPageV1,
-  WorkCriteriaProposalDecisionInput,
-  WorkCriteriaProposalDetailV1,
-  WorkCriteriaProposalListV1,
-  WorkCriteriaProposalSummaryV1,
   WorkObservationReportV1,
   WorkEventPageV1,
-  WorkReadCursorReceiptV1,
   WorkTaskGraphCursorV1,
   WorkTaskGraphPageV2,
   WorkSessionBindingV1,
@@ -103,19 +95,6 @@ import type {
   WorkExecutionViewV1,
   WorkExecutionTargetPageV1,
   WorkExecutionSwitchOperationV1,
-  WorkRecoveryPointCaptureInputV1,
-  WorkRecoveryPointCursorV1,
-  WorkRecoveryPointPageV1,
-  WorkRecoveryPointV1,
-  WorkWorkspaceRecoveryArtifactBeginInputV1,
-  WorkWorkspaceRecoveryArtifactSealInputV1,
-  WorkWorkspaceRecoveryArtifactV1,
-  WorkWorkspaceRecoveryBasisExpectationV1,
-  WorkWorkspaceRecoveryBasisV1,
-  WorkWorkspaceRecoveryDownloadOptionsV1,
-  WorkWorkspaceRecoveryPackageV1,
-  WorkWorkspaceRecoveryChunkV1,
-  WorkWorkspaceRecoveryChunkReceiptV1,
   WorkTurnInput,
   WorkTurnStreamEvent,
   WorkBranchInteractionPageV1,
@@ -187,7 +166,6 @@ import {
   workBranchesPath,
   workBranchComparisonsPath,
   workActionsPath,
-  workCriteriaPath,
   workEventsPath,
   workBranchTurnsPath,
   workBranchInteractionsPath,
@@ -209,21 +187,11 @@ import {
   workBranchExecutionSwitchesPath,
   workBranchExecutionSwitchPath,
   workBranchExecutionSwitchRetryPath,
-  workBranchRecoveryPointsPath,
-  workBranchRecoveryPointPath,
-  workBranchWorkspaceRecoveryArtifactPath,
-  workBranchWorkspaceRecoveryArtifactsPath,
-  workBranchWorkspaceRecoveryBasisPath,
-  workBranchWorkspaceRecoveryChunkPath,
-  workBranchWorkspaceRecoverySealPath,
   workSessionBindingPath,
-  workBranchCriteriaProposalsPath,
-  workBranchCriteriaProposalPath,
-  workBranchCriteriaProposalDecisionPath,
-  workReadCursorPath,
 } from "./paths";
-import { SSEClient, readSseReplay } from "./sse-client";
+import { ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, SSEClient, readSseReplay } from "./sse-client";
 import {
+  decodeAstraError,
   headersInitToRecord,
   readAstraError,
 } from "./http";
@@ -242,23 +210,13 @@ import {
   decodeWorkDeliverySelectionReceiptV1,
   decodeWorkConversationHeadV1,
   decodeWorkTranscriptPageV1,
-  decodeWorkCriteriaPageV1,
-  decodeWorkCriteriaProposalDetailV1,
-  decodeWorkCriteriaProposalListV1,
-  decodeWorkCriteriaProposalSummaryV1,
   decodeWorkEventPageV1,
-  decodeWorkReadCursorReceiptV1,
   decodeWorkTaskGraphPageV2,
   decodeWorkSessionBindingV1,
   decodeWorkBranchActivityResponseV1,
   decodeWorkExecutionViewV1,
   decodeWorkExecutionTargetPageV1,
   decodeWorkExecutionSwitchOperationV1,
-  decodeWorkRecoveryPointV1,
-  decodeWorkRecoveryPointPageV1,
-  decodeWorkWorkspaceRecoveryArtifactV1,
-  decodeWorkWorkspaceRecoveryBasisV1,
-  decodeWorkWorkspaceRecoveryChunkReceiptV1,
   decodeWorkTurnStreamEventV1,
   decodeWorkBranchInteractionPageV1,
   decodeWorkBranchInteractionReceiptV1,
@@ -274,71 +232,6 @@ function assertWorkRequestId(value: string): void {
       "requestId must be non-empty, control-free, and at most 256 UTF-8 bytes",
     );
   }
-}
-
-function assertWorkRecoveryRequestId(value: string): void {
-  assertWorkRequestId(value);
-  if (/\s/u.test(value)) {
-    throw new TypeError("requestId must not contain whitespace for a recovery point");
-  }
-}
-
-function assertWorkContentHash(value: string, field: string): void {
-  if (!/^sha256:[0-9a-f]{64}$/u.test(value)) {
-    throw new TypeError(`${field} must be a canonical SHA-256 content hash`);
-  }
-}
-
-function assertWorkNonNegativeSafeInteger(value: number, field: string): void {
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new TypeError(`${field} must be a non-negative safe integer`);
-  }
-}
-
-function assertWorkRecoveryBasis(
-  basis: WorkWorkspaceRecoveryBasisExpectationV1,
-): void {
-  assertWorkNonNegativeSafeInteger(basis.work_revision, "basis.work_revision");
-  assertWorkNonNegativeSafeInteger(basis.branch_revision, "basis.branch_revision");
-  assertWorkNonNegativeSafeInteger(basis.graph_revision, "basis.graph_revision");
-  if (basis.work_revision === 0 || basis.branch_revision === 0 || basis.graph_revision === 0) {
-    throw new TypeError("basis revisions must be positive safe integers");
-  }
-  assertWorkContentHash(basis.context_head_hash, "basis.context_head_hash");
-  assertWorkContentHash(basis.execution_binding_hash, "basis.execution_binding_hash");
-}
-
-async function sha256ContentDigest(bytes: Uint8Array): Promise<WorkContentHash> {
-  const subtle = globalThis.crypto?.subtle;
-  if (subtle === undefined) {
-    throw new TypeError("workspace recovery verification requires the Web Crypto API");
-  }
-  const digest = await subtle.digest("SHA-256", new Uint8Array(bytes).buffer);
-  const hex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
-  return `sha256:${hex}`;
-}
-
-function createWorkspaceDownloadSignal(external?: AbortSignal): {
-  signal: AbortSignal;
-  abort: () => void;
-  dispose: () => void;
-} {
-  const controller = new AbortController();
-  if (external === undefined) {
-    return { signal: controller.signal, abort: () => controller.abort(), dispose: () => {} };
-  }
-  const onAbort = () => controller.abort();
-  if (external.aborted) {
-    controller.abort();
-  } else {
-    external.addEventListener("abort", onAbort, { once: true });
-  }
-  return {
-    signal: controller.signal,
-    abort: () => controller.abort(),
-    dispose: () => external.removeEventListener("abort", onAbort),
-  };
 }
 
 function assertWorkClientId(value: string): void {
@@ -823,6 +716,8 @@ export class AstraClient {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ refresh_token: revision.refreshToken }),
+        // A shared refresh has its own budget. Caller cancellation only removes that waiter.
+        signal: AbortSignal.timeout(30_000),
         cache: "no-store",
         redirect: "error", // Never forward refresh credentials to a redirect target.
       });
@@ -964,7 +859,7 @@ export class AstraClient {
 
   /** List one bounded owner-scoped Work page in stable creation order. */
   async listWorks(
-    options: { cursor?: WorkCatalogCursorV1; limit?: number } = {},
+    options: { cursor?: WorkCatalogCursorV1; limit?: number; signal?: AbortSignal } = {},
   ): Promise<WorkCatalogPageV1> {
     if (
       options.limit !== undefined &&
@@ -992,6 +887,7 @@ export class AstraClient {
       {
         cache: "no-store",
         headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR },
+        signal: options.signal,
       },
     );
     return decodeWorkCatalogPageV1(raw);
@@ -1006,77 +902,9 @@ export class AstraClient {
         "goal must be non-empty and at most 8192 UTF-8 bytes",
       );
     }
-    if (!Array.isArray(input.criteria) || input.criteria.length > 128) {
-      throw new TypeError("criteria must be an array with at most 128 members");
-    }
-    const criterionIds = new Set<string>();
-    let criteriaPayloadBytes = 0;
-    const criteria = input.criteria.map((criterion) => {
-      if (
-        criterion.criterionId.length === 0 ||
-        criterion.criterionId.length > 64 ||
-        criterion.criterionId === "." ||
-        criterion.criterionId === ".." ||
-        !/^[A-Za-z0-9._-]+$/.test(criterion.criterionId)
-      ) {
-        throw new TypeError(
-          "criterionId must be a safe resource identity of at most 64 characters",
-        );
-      }
-      if (criterionIds.has(criterion.criterionId)) {
-        throw new TypeError(`criteria repeats criterionId ${criterion.criterionId}`);
-      }
-      criterionIds.add(criterion.criterionId);
-      if (
-        criterion.kind !== "command_check" &&
-        criterion.kind !== "test_check" &&
-        criterion.kind !== "human_review"
-      ) {
-        throw new TypeError("criterion kind is not supported by Start Work");
-      }
-      const statementBytes = new TextEncoder().encode(criterion.statement).length;
-      if (criterion.statement.trim().length === 0 || statementBytes > 16 * 1024) {
-        throw new TypeError(
-          "criterion statement must be non-empty and at most 16384 UTF-8 bytes",
-        );
-      }
-      criteriaPayloadBytes += criterion.criterionId.length + statementBytes;
-      if (criterion.kind === "human_review") {
-        return {
-          criterion_id: criterion.criterionId,
-          kind: criterion.kind,
-          statement: criterion.statement,
-        };
-      }
-      const commandBytes = new TextEncoder().encode(criterion.command).length;
-      if (criterion.command.trim().length === 0 || commandBytes > 64 * 1024) {
-        throw new TypeError(
-          "criterion command must be non-empty and at most 65536 UTF-8 bytes",
-        );
-      }
-      criteriaPayloadBytes += commandBytes;
-      return {
-        criterion_id: criterion.criterionId,
-        kind: criterion.kind,
-        statement: criterion.statement,
-        command: criterion.command,
-      };
-    });
-    if (criteriaPayloadBytes > 1024 * 1024) {
-      throw new TypeError(
-        "criterion definitions must total at most 1048576 UTF-8 bytes",
-      );
-    }
-    criteria.sort((left, right) =>
-      left.criterion_id < right.criterion_id
-        ? -1
-        : left.criterion_id > right.criterion_id
-          ? 1
-          : 0,
-    );
     const raw = await this.post<unknown>(
       PATH_WORKS,
-      { request_id: input.requestId, goal: input.goal, criteria },
+      { request_id: input.requestId, goal: input.goal },
       { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
     );
     return decodeWorkObservationReportV1(raw);
@@ -1106,10 +934,12 @@ export class AstraClient {
   async getWorkBranchActivity(
     workId: string,
     branchId: string,
+    options: { signal?: AbortSignal } = {},
   ): Promise<WorkBranchActivityResponseV1> {
     const raw = await this.fetch<unknown>(workBranchActivityPath(workId, branchId), {
       cache: "no-store",
       headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR },
+      signal: options.signal,
     });
     const activity = decodeWorkBranchActivityResponseV1(raw);
     if (activity.work_id !== workId || activity.branch_id !== branchId) {
@@ -1148,420 +978,6 @@ export class AstraClient {
       throw new TypeError("Work execution target page identity disagrees with the request");
     }
     return page;
-  }
-
-  /** Record the current stable Work/Session boundary without claiming a restore. */
-  async captureWorkBranchRecoveryPoint(
-    workId: string,
-    branchId: string,
-    input: WorkRecoveryPointCaptureInputV1,
-  ): Promise<WorkRecoveryPointV1> {
-    assertWorkRecoveryRequestId(input.requestId);
-    if (
-      !Number.isSafeInteger(input.expectedWorkRevision) ||
-      input.expectedWorkRevision < 1 ||
-      !Number.isSafeInteger(input.expectedBranchRevision) ||
-      input.expectedBranchRevision < 1
-    ) {
-      throw new TypeError("expected Work and branch revisions must be positive safe integers");
-    }
-    if (
-      input.reason !== undefined &&
-      ![
-        "user_requested",
-        "before_environment_change",
-        "run_settled",
-        "safe_boundary",
-      ].includes(input.reason)
-    ) {
-      throw new TypeError("reason is not a supported recovery point reason");
-    }
-    const body: Record<string, unknown> = {
-      request_id: input.requestId,
-      expected_work_revision: input.expectedWorkRevision,
-      expected_branch_revision: input.expectedBranchRevision,
-      reason: input.reason ?? "user_requested",
-    };
-    if (input.workspaceArtifactId !== undefined) {
-      if (
-        input.workspaceArtifactId.length === 0 ||
-        input.workspaceArtifactId.length > 64 ||
-        !/^[A-Za-z0-9._-]+$/u.test(input.workspaceArtifactId)
-      ) {
-        throw new TypeError("workspaceArtifactId is not a canonical artifact identity");
-      }
-      body.workspace_artifact_id = input.workspaceArtifactId;
-    }
-    const raw = await this.post<unknown>(
-      workBranchRecoveryPointsPath(workId, branchId),
-      body,
-      { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
-    );
-    const point = decodeWorkRecoveryPointV1(raw);
-    if (point.work_id !== workId || point.branch_id !== branchId) {
-      throw new TypeError("recovery point identity disagrees with the requested branch");
-    }
-    return point;
-  }
-
-  /** List immutable progress records using the server's keyset cursor. */
-  async listWorkBranchRecoveryPoints(
-    workId: string,
-    branchId: string,
-    options: { cursor?: WorkRecoveryPointCursorV1; limit?: number } = {},
-  ): Promise<WorkRecoveryPointPageV1> {
-    if (
-      options.limit !== undefined &&
-      (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 256)
-    ) {
-      throw new TypeError("limit must be a safe integer between 1 and 256");
-    }
-    if (options.cursor !== undefined) {
-      if (!/^[A-Za-z0-9._-]+$/u.test(options.cursor.recovery_point_id)) {
-        throw new TypeError("cursor.recovery_point_id is not canonical");
-      }
-      if (
-        !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/u.test(
-          options.cursor.created_at,
-        ) ||
-        !Number.isFinite(Date.parse(options.cursor.created_at))
-      ) {
-        throw new TypeError("cursor.created_at must be an RFC 3339 UTC timestamp");
-      }
-    }
-    const raw = await this.fetch<unknown>(
-      `${workBranchRecoveryPointsPath(workId, branchId)}${buildQueryString({
-        before_created_at: options.cursor?.created_at,
-        before_recovery_point_id: options.cursor?.recovery_point_id,
-        limit: options.limit,
-      })}`,
-      {
-        cache: "no-store",
-        headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR },
-      },
-    );
-    const page = decodeWorkRecoveryPointPageV1(raw);
-    if (page.work_id !== workId || page.branch_id !== branchId) {
-      throw new TypeError("recovery point page identity disagrees with the requested branch");
-    }
-    return page;
-  }
-
-  /** Read one immutable progress record without changing Work authority. */
-  async getWorkBranchRecoveryPoint(
-    workId: string,
-    branchId: string,
-    recoveryPointId: string,
-  ): Promise<WorkRecoveryPointV1> {
-    const raw = await this.fetch<unknown>(
-      workBranchRecoveryPointPath(workId, branchId, recoveryPointId),
-      { cache: "no-store", headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
-    );
-    const point = decodeWorkRecoveryPointV1(raw);
-    if (
-      point.work_id !== workId ||
-      point.branch_id !== branchId ||
-      point.recovery_point_id !== recoveryPointId
-    ) {
-      throw new TypeError("recovery point identity disagrees with the requested resource");
-    }
-    return point;
-  }
-
-  /** Read the canonical Work/Session basis before capturing local files. */
-  async getWorkBranchWorkspaceRecoveryBasis(
-    workId: string,
-    branchId: string,
-  ): Promise<WorkWorkspaceRecoveryBasisV1> {
-    const raw = await this.fetch<unknown>(
-      workBranchWorkspaceRecoveryBasisPath(workId, branchId),
-      { cache: "no-store", headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
-    );
-    const basis = decodeWorkWorkspaceRecoveryBasisV1(raw);
-    if (basis.work_id !== workId || basis.branch_id !== branchId) {
-      throw new TypeError("workspace recovery basis identity disagrees with the request");
-    }
-    return basis;
-  }
-
-  /** Begin an immutable, owner-scoped workspace package upload for a Work branch. */
-  async beginWorkBranchWorkspaceRecoveryArtifact(
-    workId: string,
-    branchId: string,
-    input: WorkWorkspaceRecoveryArtifactBeginInputV1,
-  ): Promise<WorkWorkspaceRecoveryArtifactV1> {
-    assertWorkRecoveryRequestId(input.requestId);
-    assertWorkRecoveryBasis(input.basis);
-    assertWorkContentHash(input.contentDigest, "contentDigest");
-    assertWorkNonNegativeSafeInteger(input.byteSize, "byteSize");
-    assertWorkNonNegativeSafeInteger(input.chunkCount, "chunkCount");
-    if (
-      input.snapshotManifest === null ||
-      typeof input.snapshotManifest !== "object" ||
-      Array.isArray(input.snapshotManifest)
-    ) {
-      throw new TypeError("snapshotManifest must be a JSON object");
-    }
-    const raw = await this.post<unknown>(
-      workBranchWorkspaceRecoveryArtifactsPath(workId, branchId),
-      {
-        request_id: input.requestId,
-        // The response basis also carries display and identity fields.  The
-        // begin contract intentionally accepts only the immutable expectation
-        // tuple; serialize that exact shape so passing a fetched basis back is
-        // safe with the server's deny-unknown-fields decoder.
-        basis: {
-          work_revision: input.basis.work_revision,
-          branch_revision: input.basis.branch_revision,
-          graph_revision: input.basis.graph_revision,
-          context_head_hash: input.basis.context_head_hash,
-          execution_binding_hash: input.basis.execution_binding_hash,
-        },
-        snapshot_manifest: input.snapshotManifest,
-        content_digest: input.contentDigest,
-        byte_size: input.byteSize,
-        chunk_count: input.chunkCount,
-      },
-      { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
-    );
-    const artifact = decodeWorkWorkspaceRecoveryArtifactV1(raw);
-    if (artifact.work_id !== workId || artifact.branch_id !== branchId) {
-      throw new TypeError("workspace recovery artifact identity disagrees with the request");
-    }
-    return artifact;
-  }
-
-  /** Upload one content-addressed workspace blob. Replays are idempotent. */
-  async putWorkBranchWorkspaceRecoveryChunk(
-    workId: string,
-    branchId: string,
-    artifactId: string,
-    digest: WorkWorkspaceRecoveryChunkV1["digest"],
-    bytes: Uint8Array,
-  ): Promise<WorkWorkspaceRecoveryChunkReceiptV1> {
-    assertWorkContentHash(digest, "digest");
-    workBranchWorkspaceRecoveryChunkPath(workId, branchId, artifactId, digest);
-    if (!(bytes instanceof Uint8Array)) {
-      throw new TypeError("bytes must be a Uint8Array");
-    }
-    const raw = await this.request(
-      workBranchWorkspaceRecoveryChunkPath(workId, branchId, artifactId, digest),
-      {
-        method: "PUT",
-        body: bytes as unknown as BodyInit,
-        headers: {
-          "Content-Type": "application/octet-stream",
-          [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR,
-        },
-      },
-    );
-    const receipt = decodeWorkWorkspaceRecoveryChunkReceiptV1(await raw.json());
-    if (
-      receipt.artifact_id !== artifactId ||
-      receipt.digest !== digest ||
-      receipt.byte_size !== bytes.byteLength
-    ) {
-      throw new TypeError("workspace recovery chunk receipt disagrees with the upload");
-    }
-    return receipt;
-  }
-
-  /** Seal a workspace package after every declared blob has been uploaded. */
-  async sealWorkBranchWorkspaceRecoveryArtifact(
-    workId: string,
-    branchId: string,
-    artifactId: string,
-    input: WorkWorkspaceRecoveryArtifactSealInputV1,
-  ): Promise<WorkWorkspaceRecoveryArtifactV1> {
-    if (!Array.isArray(input.chunks)) {
-      throw new TypeError("chunks must be an array");
-    }
-    const chunks = input.chunks.map((chunk, index) => {
-      if (!Number.isSafeInteger(chunk.chunk_index) || chunk.chunk_index !== index) {
-        throw new TypeError("workspace recovery chunks must have contiguous indexes");
-      }
-      assertWorkContentHash(chunk.digest, `chunks[${index}].digest`);
-      assertWorkNonNegativeSafeInteger(chunk.byte_size, `chunks[${index}].byte_size`);
-      return {
-        chunk_index: chunk.chunk_index,
-        digest: chunk.digest,
-        byte_size: chunk.byte_size,
-      };
-    });
-    const raw = await this.post<unknown>(
-      workBranchWorkspaceRecoverySealPath(workId, branchId, artifactId),
-      { chunks },
-      { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
-    );
-    const artifact = decodeWorkWorkspaceRecoveryArtifactV1(raw);
-    if (
-      artifact.work_id !== workId ||
-      artifact.branch_id !== branchId ||
-      artifact.artifact_id !== artifactId
-    ) {
-      throw new TypeError("sealed workspace recovery artifact identity disagrees with the request");
-    }
-    return artifact;
-  }
-
-  /** Read metadata for a verified workspace package without downloading blobs. */
-  async getWorkBranchWorkspaceRecoveryArtifact(
-    workId: string,
-    branchId: string,
-    artifactId: string,
-    options?: Pick<WorkWorkspaceRecoveryDownloadOptionsV1, "signal">,
-  ): Promise<WorkWorkspaceRecoveryArtifactV1> {
-    const raw = await this.fetch<unknown>(
-      workBranchWorkspaceRecoveryArtifactPath(workId, branchId, artifactId),
-      {
-        cache: "no-store",
-        signal: options?.signal,
-        headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR },
-      },
-    );
-    const artifact = decodeWorkWorkspaceRecoveryArtifactV1(raw);
-    if (
-      artifact.work_id !== workId ||
-      artifact.branch_id !== branchId ||
-      artifact.artifact_id !== artifactId
-    ) {
-      throw new TypeError("workspace recovery artifact identity disagrees with the request");
-    }
-    return artifact;
-  }
-
-  /** Download one verified workspace blob with response metadata checks. */
-  async getWorkBranchWorkspaceRecoveryChunk(
-    workId: string,
-    branchId: string,
-    artifactId: string,
-    digest: WorkWorkspaceRecoveryChunkV1["digest"],
-    options?: Pick<WorkWorkspaceRecoveryDownloadOptionsV1, "signal">,
-  ): Promise<Uint8Array> {
-    const raw = await this.request(
-      workBranchWorkspaceRecoveryChunkPath(workId, branchId, artifactId, digest),
-      {
-        cache: "no-store",
-        signal: options?.signal,
-        headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR },
-      },
-    );
-    // Fetch exposes decoded bytes, but Content-Length describes the encoded body.
-    // A CORS response can expose Content-Length while hiding Content-Encoding.
-    const encoding = raw.headers.get("content-encoding")?.toLowerCase();
-    const identityBody = encoding === "identity" || (encoding === undefined && raw.type !== "cors");
-    const lengthText = identityBody ? raw.headers.get("content-length") : null;
-    const etag = raw.headers.get("etag")?.match(/^"(sha256:[0-9a-f]{64})"$/u)?.[1];
-    const bytes = new Uint8Array(await raw.arrayBuffer());
-    if (
-      lengthText !== null &&
-      (!Number.isSafeInteger(Number(lengthText)) || Number(lengthText) !== bytes.byteLength)
-    ) {
-      throw new TypeError("workspace recovery chunk length disagrees with response metadata");
-    }
-    if (etag !== undefined && etag !== digest) {
-      throw new TypeError("workspace recovery chunk digest disagrees with response metadata");
-    }
-    return bytes;
-  }
-
-  /**
-   * Read a verified package and all of its blobs from a cold client.  The
-   * response contains the manifest and canonical blob order, so no uploader
-   * memory or session-local upload state is needed to reconstruct it.
-   */
-  async downloadWorkBranchWorkspaceRecoveryPackage(
-    workId: string,
-    branchId: string,
-    artifactId: string,
-    options: WorkWorkspaceRecoveryDownloadOptionsV1 = {},
-  ): Promise<WorkWorkspaceRecoveryPackageV1> {
-    const artifact = await this.getWorkBranchWorkspaceRecoveryArtifact(
-      workId,
-      branchId,
-      artifactId,
-      options,
-    );
-    if (!artifact.sealed || !artifact.verified) {
-      throw new TypeError("workspace recovery artifact is not a verified sealed package");
-    }
-    const concurrency = options.concurrency ?? 4;
-    if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
-      throw new TypeError("workspace recovery download concurrency must be a positive safe integer");
-    }
-    if (options.signal?.aborted) {
-      throw new DOMException("The operation was aborted", "AbortError");
-    }
-    const downloadSignal = createWorkspaceDownloadSignal(options.signal);
-    const blobs: Array<WorkWorkspaceRecoveryPackageV1["blobs"][number] | undefined> =
-      new Array(artifact.blobs.length);
-    let nextIndex = 0;
-    let downloadFailed = false;
-    let firstError: unknown;
-    const worker = async (): Promise<void> => {
-      while (!downloadFailed) {
-        if (options.signal?.aborted) {
-          downloadFailed = true;
-          firstError = new DOMException("The operation was aborted", "AbortError");
-          downloadSignal.abort();
-          return;
-        }
-        const index = nextIndex++;
-        const descriptor = artifact.blobs[index];
-        if (descriptor === undefined) return;
-        try {
-          const bytes = await this.getWorkBranchWorkspaceRecoveryChunk(
-            workId,
-            branchId,
-            artifactId,
-            descriptor.digest,
-            { signal: downloadSignal.signal },
-          );
-          if (bytes.byteLength !== descriptor.byte_size) {
-            throw new TypeError(
-              `workspace recovery blob ${descriptor.blob_ref} size disagrees with its layout`,
-            );
-          }
-          const digest = await sha256ContentDigest(bytes);
-          if (digest !== descriptor.digest) {
-            throw new TypeError(
-              `workspace recovery blob ${descriptor.blob_ref} digest disagrees with its layout`,
-            );
-          }
-          blobs[index] = { ...descriptor, bytes };
-        } catch (error) {
-          if (!downloadFailed) {
-            downloadFailed = true;
-            firstError = error;
-            downloadSignal.abort();
-          }
-          return;
-        }
-      }
-    };
-    try {
-      await Promise.all(
-        Array.from({ length: Math.min(concurrency, artifact.blobs.length) }, () => worker()),
-      );
-    } finally {
-      downloadSignal.dispose();
-    }
-    if (downloadFailed) throw firstError;
-    const completedBlobs = blobs as WorkWorkspaceRecoveryPackageV1["blobs"];
-    const totalSize = completedBlobs.reduce((total, blob) => total + blob.bytes.byteLength, 0);
-    if (totalSize !== artifact.byte_size) {
-      throw new TypeError("workspace recovery package size disagrees with its descriptor");
-    }
-    const assembled = new Uint8Array(totalSize);
-    let offset = 0;
-    for (const blob of completedBlobs) {
-      assembled.set(blob.bytes, offset);
-      offset += blob.bytes.byteLength;
-    }
-    if ((await sha256ContentDigest(assembled)) !== artifact.content_digest) {
-      throw new TypeError("workspace recovery package digest disagrees with its descriptor");
-    }
-    return { artifact, blobs: completedBlobs };
   }
 
   /** Request an Edge→Edge handoff using one controller attachment and CAS generation. */
@@ -1710,7 +1126,6 @@ export class AstraClient {
       ["expectedWorkRevision", input.expectedWorkRevision],
       ["expectedBranchRevision", input.expectedBranchRevision],
       ["expectedGoalRevision", input.expectedGoalRevision],
-      ["expectedCriteriaSetRevision", input.expectedCriteriaSetRevision],
       ["expectedGraphRevision", input.expectedGraphRevision],
     ] as const) {
       if (!Number.isSafeInteger(revision) || revision < 1) {
@@ -1734,7 +1149,6 @@ export class AstraClient {
           branch_id: input.branchId,
           expected_branch_revision: input.expectedBranchRevision,
           expected_goal_revision: input.expectedGoalRevision,
-          expected_criteria_set_revision: input.expectedCriteriaSetRevision,
           expected_graph_revision: input.expectedGraphRevision,
           expected_subject:
             input.expectedSubject === null
@@ -1744,7 +1158,6 @@ export class AstraClient {
                   subject_ref: input.expectedSubject.subjectRef,
                   subject_revision: input.expectedSubject.subjectRevision,
                 },
-          expected_evidence_manifest_hash: input.expectedEvidenceManifestHash,
         },
       },
       { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
@@ -1755,8 +1168,7 @@ export class AstraClient {
       receipt.request_id !== input.requestId ||
       receipt.delivery_branch_id !== input.branchId ||
       receipt.branch_revision !== input.expectedBranchRevision ||
-      receipt.graph_revision !== input.expectedGraphRevision ||
-      receipt.evidence_manifest_hash !== input.expectedEvidenceManifestHash
+      receipt.graph_revision !== input.expectedGraphRevision
     ) {
       throw new TypeError("Work delivery selection receipt disagrees with the request");
     }
@@ -2118,166 +1530,7 @@ export class AstraClient {
     return page;
   }
 
-  /** Read one bounded, revision-pinned slice of accepted Done-when criteria. */
-  async getWorkCriteria(
-    workId: string,
-    options: { cursor?: WorkCriteriaCursorV1; limit?: number } = {},
-  ): Promise<WorkCriteriaPageV1> {
-    const cursor = options.cursor;
-    if (
-      cursor !== undefined &&
-      (!Number.isSafeInteger(cursor.criteria_set_revision) ||
-        cursor.criteria_set_revision < 1 ||
-        !Number.isSafeInteger(cursor.offset) ||
-        cursor.offset < 0 ||
-        cursor.offset > 128)
-    ) {
-      throw new TypeError("cursor is not a bounded canonical Work criteria cursor");
-    }
-    if (
-      options.limit !== undefined &&
-      (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 8)
-    ) {
-      throw new TypeError("limit must be a safe integer between 1 and 8");
-    }
-    const raw = await this.fetch<unknown>(
-      `${workCriteriaPath(workId)}${buildQueryString({
-        criteria_set_revision: cursor?.criteria_set_revision,
-        offset: cursor?.offset,
-        limit: options.limit,
-      })}`,
-      { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
-    );
-    const page = decodeWorkCriteriaPageV1(raw);
-    if (page.basis.work_id !== workId) {
-      throw new TypeError("Work criteria page belongs to a different Work");
-    }
-    if (
-      cursor !== undefined &&
-      (page.cursor.criteria_set_revision !== cursor.criteria_set_revision ||
-        page.cursor.offset !== cursor.offset)
-    ) {
-      throw new TypeError("Work criteria page does not continue the requested cursor");
-    }
-    return page;
-  }
-
-  /** Discover the bounded pending Done-when proposal inbox for one branch. */
-  async listWorkCriteriaProposals(
-    workId: string,
-    branchId: string,
-  ): Promise<WorkCriteriaProposalListV1> {
-    const raw = await this.fetch<unknown>(
-      workBranchCriteriaProposalsPath(workId, branchId),
-      { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
-    );
-    const list = decodeWorkCriteriaProposalListV1(raw);
-    if (list.work_id !== workId || list.branch_id !== branchId) {
-      throw new TypeError("Work criteria proposal inbox belongs to a different branch");
-    }
-    return list;
-  }
-
-  /** Load one exact provisional Done-when payload for review. */
-  async getWorkCriteriaProposal(
-    workId: string,
-    branchId: string,
-    proposalId: string,
-  ): Promise<WorkCriteriaProposalDetailV1> {
-    const raw = await this.fetch<unknown>(
-      workBranchCriteriaProposalPath(workId, branchId, proposalId),
-      { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
-    );
-    const detail = decodeWorkCriteriaProposalDetailV1(raw);
-    if (
-      detail.proposal.work_id !== workId ||
-      detail.proposal.branch_id !== branchId ||
-      detail.proposal.proposal_id !== proposalId
-    ) {
-      throw new TypeError("Work criteria proposal response has a different identity");
-    }
-    return detail;
-  }
-
-  /** Accept or reject one immutable proposal using its full observed basis. */
-  async resolveWorkCriteriaProposal(
-    workId: string,
-    branchId: string,
-    proposal: WorkCriteriaProposalSummaryV1,
-    input: WorkCriteriaProposalDecisionInput,
-  ): Promise<WorkCriteriaProposalDetailV1> {
-    const exactProposal = decodeWorkCriteriaProposalSummaryV1(proposal);
-    if (
-      exactProposal.work_id !== workId ||
-      exactProposal.branch_id !== branchId ||
-      exactProposal.status !== "pending"
-    ) {
-      throw new TypeError("only a pending proposal from the requested branch can be resolved");
-    }
-    try {
-      assertWorkRequestId(input.requestId);
-    } catch {
-      throw new TypeError("proposal decision must have a typed action and bounded requestId");
-    }
-    if (input.decision !== "accept" && input.decision !== "reject") {
-      throw new TypeError("proposal decision must have a typed action and bounded requestId");
-    }
-    const raw = await this.put<unknown>(
-      workBranchCriteriaProposalDecisionPath(
-        workId,
-        branchId,
-        exactProposal.proposal_id,
-      ),
-      {
-        request_id: input.requestId,
-        decision: input.decision,
-        payload_hash: exactProposal.payload_hash,
-        expected_work_revision: exactProposal.basis.work_revision,
-        expected_goal_revision: exactProposal.basis.goal_revision,
-        expected_criteria_set_revision: exactProposal.basis.criteria_set_revision,
-        expected_branch_revision: exactProposal.basis.branch_revision,
-        expected_graph_revision: exactProposal.basis.graph_revision,
-      },
-      { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
-    );
-    const detail = decodeWorkCriteriaProposalDetailV1(raw);
-    if (
-      detail.proposal.work_id !== workId ||
-      detail.proposal.branch_id !== branchId ||
-      detail.proposal.proposal_id !== exactProposal.proposal_id ||
-      detail.proposal.payload_hash !== exactProposal.payload_hash ||
-      detail.proposal.status !==
-        (input.decision === "accept" ? "accepted" : "rejected")
-    ) {
-      throw new TypeError("Work criteria proposal resolution is not the requested action");
-    }
-    return detail;
-  }
-
-  /** Monotonically mark one exact committed Work event sequence as seen. */
-  async advanceWorkReadCursor(
-    workId: string,
-    throughEventSeq: number,
-  ): Promise<WorkReadCursorReceiptV1> {
-    if (!Number.isSafeInteger(throughEventSeq) || throughEventSeq < 1) {
-      throw new TypeError("throughEventSeq must be a positive safe integer");
-    }
-    const raw = await this.put<unknown>(
-      workReadCursorPath(workId),
-      { through_event_seq: throughEventSeq },
-      { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
-    );
-    const receipt = decodeWorkReadCursorReceiptV1(raw);
-    if (receipt.work_id !== workId) {
-      throw new TypeError("Work read-cursor receipt belongs to a different Work");
-    }
-    if (receipt.through_event_seq < throughEventSeq) {
-      throw new TypeError("Work read-cursor receipt did not cover the requested event");
-    }
-    return receipt;
-  }
-
-  /** Read a bounded semantic event page without mutating the seen cursor. */
+  /** Read a bounded semantic event page. */
   async listWorkEvents(
     workId: string,
     options: { afterEventSeq?: number; limit?: number } = {},
@@ -2316,6 +1569,7 @@ export class AstraClient {
       cursor?: WorkTaskGraphCursorV1;
       itemLimit?: number;
       dependencyLimit?: number;
+      signal?: AbortSignal;
     } = {},
   ): Promise<WorkTaskGraphPageV2> {
     const cursor = options.cursor;
@@ -2358,7 +1612,7 @@ export class AstraClient {
         dependency_offset: cursor?.dependency_offset,
         dependency_limit: options.dependencyLimit,
       })}`,
-      { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
+      { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR }, signal: options.signal },
     );
     const page = decodeWorkTaskGraphPageV2(raw);
     if (page.basis.work_id !== workId || page.basis.branch_id !== branchId) {
@@ -2389,10 +1643,12 @@ export class AstraClient {
   async getWorkBranchInteractions(
     workId: string,
     branchId: string,
+    options: { signal?: AbortSignal } = {},
   ): Promise<WorkBranchInteractionPageV1> {
     const raw = await this.fetch<unknown>(workBranchInteractionsPath(workId, branchId), {
       cache: "no-store",
       headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR },
+      signal: options.signal,
     });
     const page = decodeWorkBranchInteractionPageV1(raw);
     if (page.work_id !== workId || page.branch_id !== branchId) {
@@ -2503,7 +1759,7 @@ export class AstraClient {
       onStateChange: callbacks.onStateChange,
       onRawLine: callbacks.onRawLine,
       decodeHttpError: async (response) => {
-        const error = await readAstraError(response);
+        const error = decodeAstraError(response, await response.text());
         return {
           type: "error",
           ...(error.code ? { code: error.code, error_code: error.code } : {}),
@@ -2517,6 +1773,7 @@ export class AstraClient {
         };
       },
       maxRetries: 0,
+      heartbeatTimeoutMs: ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
       signal: callbacks.signal,
     });
     client.connect().catch(() => {});
@@ -2563,9 +1820,14 @@ export class AstraClient {
   /** Raw runtime session list for clients that need pagination and metadata. */
   async listRuntimeSessions(
     params: RuntimeSessionListParams = {},
+    init: Pick<RequestInit, "signal"> = {},
   ): Promise<RuntimeSessionListResponse> {
     const q = buildQueryString({
-      ...(params.limit !== undefined ? { limit: params.limit } : {}),
+      limit: params.limit,
+      session_status: params.sessionStatus,
+      exclude_session_status: params.excludeSessionStatus,
+      source: params.source,
+      web_chat_id: params.webChatId,
       ...(params.cursor
         ? {
             after_updated_at: params.cursor.updated_at,
@@ -2573,7 +1835,7 @@ export class AstraClient {
           }
         : {}),
     });
-    return this.fetch<RuntimeSessionListResponse>(`${PATH_SESSIONS}${q}`);
+    return this.fetch<RuntimeSessionListResponse>(`${PATH_SESSIONS}${q}`, init);
   }
 
   async deleteSession(sessionId: string): Promise<void> {
@@ -3241,6 +2503,7 @@ export class AstraClient {
       onStateChange: callbacks.onStateChange,
       onRawLine: callbacks.onRawLine,
       maxRetries: 0,
+      heartbeatTimeoutMs: ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
       requireTerminalEvent: true,
       signal: callbacks.signal,
     });
