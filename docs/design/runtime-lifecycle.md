@@ -111,9 +111,12 @@ requests from admission outcomes.
 Host turn responses carry the provider observation, timing and error only.
 Tool callbacks enter through admitted invocations and match exact provider
 request IDs. Tool-round indices, assistant messages and stall signatures come
-from those provider requests; callbacks do not create additional tool slots or
-replacement identities. A callback without a request ID cannot establish
-execution custody or recovery evidence.
+from those provider requests. The assistant message retains text emitted with
+its tool calls so the next inference can see progress already shared. The
+text remains intermediate output and does not establish turn completion.
+Callbacks do not create additional tool slots or replacement identities. A
+callback without a request ID cannot establish execution custody or recovery
+evidence.
 
 A successful declared check records the executed command and its successful
 exit. It does not prove that the workspace stayed unchanged or that a different

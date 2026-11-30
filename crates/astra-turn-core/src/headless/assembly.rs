@@ -538,12 +538,18 @@ fn openai_tool_call_entries_from_server(tool_calls: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// Assistant message with `content: null` and OpenAI-shaped provider `tool_calls`.
+/// Assistant message with OpenAI-shaped provider `tool_calls`.
 pub fn openai_assistant_with_tool_calls_message(
     server_tool_calls: &[Value],
     reasoning_content: &str,
 ) -> Value {
-    openai_assistant_with_tool_calls_message_ext(server_tool_calls, reasoning_content, "", false)
+    openai_assistant_with_tool_calls_message_ext(
+        server_tool_calls,
+        reasoning_content,
+        "",
+        false,
+        "",
+    )
 }
 
 /// Extended variant that accepts `force_reasoning_field`.
@@ -556,11 +562,13 @@ pub fn openai_assistant_with_tool_calls_message_ext(
     reasoning_content: &str,
     reasoning_signature: &str,
     force_reasoning_field: bool,
+    assistant_content: &str,
 ) -> Value {
     let tool_calls = openai_tool_call_entries_from_server(server_tool_calls);
+    let content = (!assistant_content.is_empty()).then_some(assistant_content);
     let mut msg = json!({
         "role": "assistant",
-        "content": Value::Null,
+        "content": content,
     });
     if !tool_calls.is_empty() {
         msg["tool_calls"] = Value::Array(tool_calls);
@@ -650,7 +658,7 @@ pub fn begin_headless_tool_round_opening(
     server_tool_calls: &[Value],
     reasoning_content: &str,
 ) -> HeadlessRoundOpening {
-    begin_headless_tool_round_opening_ext(server_tool_calls, reasoning_content, "", false)
+    begin_headless_tool_round_opening_ext(server_tool_calls, reasoning_content, "", false, "")
 }
 
 /// Extended variant that accepts `force_reasoning_field` for thinking-model sessions.
@@ -660,12 +668,14 @@ pub fn begin_headless_tool_round_opening_ext(
     reasoning_content: &str,
     reasoning_signature: &str,
     force_reasoning_field: bool,
+    assistant_content: &str,
 ) -> HeadlessRoundOpening {
     let assistant_message = openai_assistant_with_tool_calls_message_ext(
         server_tool_calls,
         reasoning_content,
         reasoning_signature,
         force_reasoning_field,
+        assistant_content,
     );
     let indices = (0..server_tool_calls.len()).collect::<Vec<_>>();
     let tool_count = indices.len();
