@@ -1509,6 +1509,8 @@ pub async fn pending_runner_owners(
 
 /// Read bounded candidates for the socket owner. Every candidate still needs
 /// to pass the current connection and durable capacity checks when claimed.
+/// Aggregate occupied slots per session before ranking eligible attempts. Keep
+/// the grant body out of the ranking and load it by the selected attempt key.
 pub async fn list_runner_reconciliation(
     pool: &SharedPool,
     connection: &AuthenticatedRunnerConnection,
@@ -1516,7 +1518,7 @@ pub async fn list_runner_reconciliation(
 ) -> ServiceResult<Vec<RunnerInferenceDispatchGrant>> {
     let rows = sqlx::query(
         "WITH inventory AS (
-            SELECT attempt.runner_grant_json, attempt.runner_grant_expires_at, attempt.attempt_id,
+            SELECT attempt.user_id, attempt.runner_grant_expires_at, attempt.attempt_id,
                 attempt.session_id, attempt.runner_dispatch_claim_expires_at,
                 IF(attempt.runner_no_start_evidence IS NULL AND
                     (attempt.runner_dispatch_claim_token IS NOT NULL OR attempt.runner_local_fence_at IS NOT NULL
@@ -1532,17 +1534,19 @@ pub async fn list_runner_reconciliation(
               AND registry.edge_id = ? AND registry.inference_edge_id = registry.edge_id
               AND registry.registration_state = 1 AND registry.last_heartbeat_at > DATE_SUB(NOW(6), INTERVAL 60 SECOND)
               AND attempt.runner_terminal_hash IS NULL AND attempt.runner_capacity_retired_at IS NULL
-        ), capacity AS (
-            SELECT inventory.*, SUM(occupied) OVER () AS runner_used,
-                SUM(occupied) OVER (PARTITION BY session_id) AS session_used FROM inventory
+        ), session_capacity AS (
+            SELECT session_id, SUM(occupied) AS used FROM inventory GROUP BY session_id
         ), eligible AS (
-            SELECT capacity.*, ROW_NUMBER() OVER (PARTITION BY session_id, maintenance
+            SELECT inventory.*, ROW_NUMBER() OVER (PARTITION BY session_id, maintenance
                 ORDER BY runner_grant_expires_at, attempt_id) AS session_position
-            FROM capacity WHERE (runner_dispatch_claim_expires_at IS NULL OR runner_dispatch_claim_expires_at <= NOW(6))
-              AND (maintenance = 1 OR (runner_used < ? AND session_used < ?))
+            FROM inventory WHERE (runner_dispatch_claim_expires_at IS NULL OR runner_dispatch_claim_expires_at <= NOW(6))
+              AND (maintenance = 1 OR ((SELECT SUM(used) FROM session_capacity) < ?
+                AND session_id IN (SELECT session_id FROM session_capacity WHERE used < ?)))
         )
-        SELECT runner_grant_json FROM eligible WHERE maintenance = 1 OR session_position = 1
-        ORDER BY maintenance DESC, runner_grant_expires_at, attempt_id LIMIT ?",
+        SELECT attempt.runner_grant_json FROM eligible JOIN inference_provider_attempts attempt
+          ON attempt.user_id = eligible.user_id AND attempt.attempt_id = eligible.attempt_id
+        WHERE eligible.maintenance = 1 OR eligible.session_position = 1
+        ORDER BY eligible.maintenance DESC, eligible.runner_grant_expires_at, eligible.attempt_id LIMIT ?",
     )
     .bind(&connection.user_id)
     .bind(connection.runner_id.as_str())
