@@ -265,6 +265,55 @@ describe('streamChatMessage cancellation semantics', () => {
       .rejects.toThrow("Incomplete or malformed replay event");
   });
 
+  it("rejects clean EOF before a complete replay receipt", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: true, body: sseBody([
+      'data: {"type":"stream_gap","run_id":"r","index":3}\n\n',
+    ]) });
+    await expect(streamExistingChatRun("chat", "r", {}, { replayOnly: true }))
+      .rejects.toMatchObject({ code: "stream_observation_interrupted" });
+  });
+
+  it.each(["headers", "body"])("ends a silent observation while waiting for the %s", async (phase) => {
+    vi.useFakeTimers();
+    try {
+      globalThis.fetch = vi.fn((_url: RequestInfo | URL, init?: RequestInit) => {
+        if (phase === "body") {
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              init?.signal?.addEventListener("abort", () => controller.error(init.signal?.reason), { once: true });
+            },
+          });
+          return Promise.resolve(new Response(body));
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+        });
+      });
+      const result = expect(streamChatMessage("chat", defaultPayload, {}))
+        .rejects.toMatchObject({ code: "stream_observation_interrupted" });
+      await vi.advanceTimersByTimeAsync(300_000);
+      await result;
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("returns a completed reply while another reader keeps stream cancellation pending", async () => {
+    const [body, sibling] = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(
+          'data: {"type":"text_done","full_text":"complete"}\n\n'
+          + 'data: {"type":"run_finished","run_id":"r","owner_generation":4,"status":"completed"}\n\n'
+          + 'data: {"type":"turn_complete","continuation_owner":"server"}\n\ndata: [DONE]\n\n',
+        ));
+      },
+    }).tee();
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: true, body });
+    await expect(streamExistingChatRun("chat", "r", {})).resolves.toBe("complete");
+    await sibling.cancel();
+  });
+
   it('surfaces durable plan approval and clears it when the run resumes', async () => {
     const onApprovalRequired = vi.fn();
     const onInteractionResolved = vi.fn();
@@ -836,7 +885,7 @@ describe('streamChatMessage cancellation semantics', () => {
 
     expect(globalThis.fetch).toHaveBeenCalledWith(
       '/api/chats/chat-123/stream',
-      expect.objectContaining({ signal }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     expect(body.releaseLock).toHaveBeenCalled();
   });
@@ -1173,7 +1222,7 @@ describe('streamChatMessage cancellation semantics', () => {
 
     expect(globalThis.fetch).toHaveBeenCalledWith(
       '/api/chats/chat%20123/stream?runId=run%2F123',
-      { method: 'GET', signal: undefined },
+      { method: 'GET', signal: expect.any(AbortSignal) },
     );
   });
 
@@ -1199,14 +1248,14 @@ describe('streamChatMessage cancellation semantics', () => {
 
     expect(globalThis.fetch).toHaveBeenCalledWith(
       '/api/chats/chat%20123/stream?runId=run%2F123&last_index=9&assistantMessageId=assistant-queued',
-      { method: 'GET', signal: undefined },
+      { method: 'GET', signal: expect.any(AbortSignal) },
     );
   });
 
   it('requests a finite durable replay for a reported stream gap', async () => {
     (globalThis.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
       ok: true,
-      body: sseBody([]),
+      body: sseBody(['data: [DONE]\n\n']),
     });
 
     await expect(
@@ -1218,7 +1267,7 @@ describe('streamChatMessage cancellation semantics', () => {
 
     expect(globalThis.fetch).toHaveBeenCalledWith(
       '/api/chats/chat%20123/stream?runId=run%2F123&last_index=8&replay_only=true',
-      { method: 'GET', signal: undefined },
+      { method: 'GET', signal: expect.any(AbortSignal) },
     );
   });
 

@@ -12,7 +12,7 @@ import type { WorkTaskGraphPageV2 } from "@astra/sdk";
 import { emitChatLifecycleChange, subscribeChatLifecycleChange } from "@/lib/chat-lifecycle-events";
 import { ChatView } from "@/components/app/chat-view";
 import { ToastProvider } from "@/components/ui/toast";
-import { WebApiError } from "@/lib/api/errors";
+import { WEB_CHAT_NOT_FOUND, WebApiError } from "@/lib/api/errors";
 import type { ChatDetail, ComposerOptions } from "@/lib/api/types";
 import {
   getEdgeStatus,
@@ -2618,8 +2618,9 @@ describe("ChatView deferred-input unhappy paths", () => {
     const initial = makeDetail();
     initial.messages[0].content = "Saved partial answer";
     mockGetChat.mockResolvedValue(initial);
-    const response = owner === "chat" ? new Response("Chat not found", { status: 404 }) : new Response(
-      'data: {"type":"error","message":"The run stream was interrupted.","status":502,"code":"stream_observation_interrupted"}\n\n');
+    const response = owner === "chat"
+      ? Response.json({ error: "Chat not found", code: WEB_CHAT_NOT_FOUND }, { status: 404 })
+      : new Response('data: {"type":"error","message":"The run stream was interrupted.","status":502,"code":"stream_observation_interrupted","http_status":404,"error_code":"run_not_found"}\n\n');
     const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(response);
     try {
       render(<ToastProvider><ChatView initial={initial} /></ToastProvider>);

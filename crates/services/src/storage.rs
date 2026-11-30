@@ -1547,32 +1547,48 @@ pub async fn lock_agent_session_write_fence_state<T>(
 where
     T: TransactionConnection,
 {
+    Ok(acquire_agent_session_write_fence(tx, session_id, user_id)
+        .await?
+        .0)
+}
+
+/// Return the locked state and whether this transaction inserted the fence.
+/// Session creation uses the insertion fact to skip looking up an existing receipt
+/// on the first write.
+pub(crate) async fn acquire_agent_session_write_fence<T>(
+    tx: &mut T,
+    session_id: &str,
+    user_id: &str,
+) -> Result<(AgentSessionWriteFenceState, bool), sqlx::Error>
+where
+    T: TransactionConnection,
+{
     // Session creation establishes the fence before normal child
     // writes. Fast-path the common case so every manifest/event write does not
     // pay an INSERT IGNORE round trip. If this transaction inserted the fence,
     // the inserted row is already write-locked until commit and its nullable
     // deletion fields are known to be clear. Only the duplicate-key path needs
     // a second read to inspect a fence owned by an earlier transaction.
-    let state = match lock_existing_agent_session_write_fence(tx, session_id, user_id).await? {
-        AgentSessionWriteFenceState::Missing => {
-            let result = query(
-                "INSERT IGNORE INTO agent_session_lifecycle_fences \
-                 (session_id, user_id, created_at, updated_at) \
-                 VALUES (?, ?, NOW(6), NOW(6))",
-            )
-            .bind(session_id)
-            .bind(user_id)
-            .execute(&mut **tx)
-            .await?;
-            if result.rows_affected() > 0 {
-                AgentSessionWriteFenceState::Writable
-            } else {
-                lock_existing_agent_session_write_fence(tx, session_id, user_id).await?
-            }
-        }
-        state => state,
-    };
-    Ok(state)
+    let state = lock_existing_agent_session_write_fence(tx, session_id, user_id).await?;
+    if state != AgentSessionWriteFenceState::Missing {
+        return Ok((state, false));
+    }
+    let result = query(
+        "INSERT IGNORE INTO agent_session_lifecycle_fences \
+         (session_id, user_id, created_at, updated_at) \
+         VALUES (?, ?, NOW(6), NOW(6))",
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await?;
+    if result.rows_affected() > 0 {
+        return Ok((AgentSessionWriteFenceState::Writable, true));
+    }
+    Ok((
+        lock_existing_agent_session_write_fence(tx, session_id, user_id).await?,
+        false,
+    ))
 }
 
 pub async fn add_agent_session_event_count_or_create<T>(

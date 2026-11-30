@@ -152,6 +152,7 @@ type Store = {
   projects: ProjectRecord[];
   chats: ChatRecord[];
   files: Record<string, KnowledgeFile[]>;
+  pendingSessionCreations?: Map<string, Promise<string>>;
 };
 
 const LOCAL_ACTIVE_RUN_GRACE_MS = 30_000;
@@ -1473,6 +1474,7 @@ export async function updateChatWorkspaceSelection(
   chatId: string,
   selection: WorkspaceSelection | null,
   client?: WebRuntimeClient,
+  signal?: AbortSignal,
 ) {
   const normalized: WorkspaceSelection | null =
     selection === null
@@ -1490,7 +1492,7 @@ export async function updateChatWorkspaceSelection(
   }
   const binding = { id: chat.id, backendSessionId: chat.backendSessionId };
   if (chat.backendSessionId) {
-    await updateBackendSessionWorkspaceSelection(chat, normalized, client);
+    await updateBackendSessionWorkspaceSelection(chat, normalized, client, signal);
   }
   if (!commitChatMetadata(ownerUserId, binding, { workspaceSelection: normalized ?? undefined })) return null;
   return getChat(ownerUserId, chatId);
@@ -1659,8 +1661,11 @@ export async function ensureChatBackendSession(
   params: {
     model?: string | null;
     runtime?: WebRuntimeClient;
+    signal?: AbortSignal;
   } = {},
 ): Promise<string> {
+  const { signal } = params;
+  signal?.throwIfAborted();
   const store = getStore(ownerUserId);
   const chat = store.chats.find((item) => item.id === chatId);
   if (!chat) {
@@ -1672,20 +1677,41 @@ export async function ensureChatBackendSession(
     return chat.backendSessionId;
   }
 
-  const binding = { id: chat.id, backendSessionId: chat.backendSessionId };
-  const model = requireSelectedOfferingId(params.model ?? chat.model);
-  const session = await createBackendSession({
-    chatId: chat.id,
-    title: chat.title,
-    projectId: chat.projectId,
-    model,
-    workspaceSelection: chat.workspaceSelection,
-    runtime: params.runtime,
-  });
-  if (!commitChatMetadata(ownerUserId, binding, { backendSessionId: session.sessionId })) {
-    throw new Error("The chat was deleted or rebound while its Session was being created.");
+  // A first turn can lose its observer while the Session insert is settling.
+  // All callers for this chat share the write and its eventual binding.
+  const pending = store.pendingSessionCreations ??= new Map();
+  let creation = pending.get(chatId);
+  if (!creation) {
+    const binding = { id: chat.id, backendSessionId: chat.backendSessionId };
+    creation = createBackendSession({
+      chatId: chat.id,
+      title: chat.title,
+      projectId: chat.projectId,
+      model: requireSelectedOfferingId(params.model ?? chat.model),
+      workspaceSelection: chat.workspaceSelection,
+      runtime: params.runtime,
+    }).then(({ sessionId }) => {
+      if (!commitChatMetadata(ownerUserId, binding, { backendSessionId: sessionId }) &&
+        !store.chats.some(current => current.id === chatId && current.backendSessionId === sessionId)) {
+        throw new Error("The chat was deleted or rebound while its Session was being created.");
+      }
+      return sessionId;
+    }).finally(() => pending.delete(chatId));
+    pending.set(chatId, creation);
   }
-  return session.sessionId;
+  if (!signal) return creation;
+
+  let detach!: () => void;
+  const detached = new Promise<never>((_, reject) => {
+    detach = () => reject(signal.reason);
+    signal.addEventListener("abort", detach, { once: true });
+    if (signal.aborted) detach();
+  });
+  try {
+    return await Promise.race([creation, detached]);
+  } finally {
+    signal.removeEventListener("abort", detach);
+  }
 }
 
 export function searchData(ownerUserId: string, query: string): SearchResponse {
@@ -2287,6 +2313,7 @@ async function updateBackendSessionWorkspaceSelection(
   chat: ChatRecord,
   selection: WorkspaceSelection | null,
   admittedClient?: WebRuntimeClient,
+  signal?: AbortSignal,
 ): Promise<void> {
   const sessionId = backendSessionIdForChat(chat);
   const client = admittedClient ?? await requireRuntimeClient({
@@ -2300,7 +2327,7 @@ async function updateBackendSessionWorkspaceSelection(
           ? workspaceSelectionMetadata(selection)
           : null,
       },
-    });
+    }, { signal });
   } catch (error) {
     throw runtimeOperationError(
       `Cannot update persisted session ${sessionId} workspace selection`,

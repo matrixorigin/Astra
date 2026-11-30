@@ -5869,7 +5869,7 @@ impl ToolExecutor {
                 "hover_info" => self.hover_info(args),
                 "symbol_search" => self.symbol_search(args),
                 "mo_query" => {
-                    let outcome = self.mo_query_with_metadata(args, cancel_token);
+                    let outcome = self.mo_query_with_metadata(args, cancel_token).await;
                     *source_is_error = Some(outcome.is_error);
                     *tool_result_fields = outcome.tool_result_fields;
                     outcome.output

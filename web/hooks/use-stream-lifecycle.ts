@@ -32,6 +32,7 @@ import {
   WebApiError,
   isAuthRequiredError,
   isNotFoundError,
+  isWebChatNotFoundError,
 } from "@/lib/api/errors";
 import type {
   ChatDetail,
@@ -731,7 +732,7 @@ export function useStreamLifecycle(
         router.push(`/login?next=${encodeURIComponent(`/chats/${chatId}`)}`);
         return;
       }
-      if (isNotFoundError(error)) {
+      if (isWebChatNotFoundError(error)) {
         router.replace(chatListHref);
         return;
       }
@@ -1124,7 +1125,7 @@ export function useStreamLifecycle(
           );
           return;
         }
-        if (isNotFoundError(error)) {
+        if (isWebChatNotFoundError(error)) {
           const targetAssistantId = currentAssistantId;
           const targetUserId = currentUserId;
           updateDetail((current) => ({

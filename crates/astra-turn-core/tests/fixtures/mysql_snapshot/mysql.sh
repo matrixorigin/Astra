@@ -10,6 +10,23 @@ case "$sql" in
   *'SELECT current_account_name() AS name'*)
     printf '+------+\n| name |\n+------+\n| sys  |\n+------+\n'
     exit 0 ;;
+  'SELECT large_utf8')
+    i=0
+    while [ "$i" -lt 7000 ]; do
+      printf '界'
+      i=$((i + 1))
+    done
+    exit 0 ;;
+  'SELECT missing_column FROM metrics')
+    printf 'ERROR 1054 (42S22): column does not exist\n' >&2
+    exit 1 ;;
+  'SELECT slow_query')
+    : > "$fixture_dir/query_started"
+    sleep 20
+    exit 0 ;;
+  'CALL record_count()'|'UPDATE metrics SET value = 42')
+    printf 'ERROR 2013 (HY000): Lost connection to MySQL server during query\n' >&2
+    exit 1 ;;
   'CREATE SNAPSHOT '*) failure=fail_capture ;;
   'RESTORE ACCOUNT '*) failure=fail_restore ;;
   'DROP SNAPSHOT '*) failure=fail_drop ;;
