@@ -809,14 +809,34 @@ export function useStreamLifecycle(
     }).finally(() => {
       receiving = false;
       signal.removeEventListener("abort", abort);
+      const retry = autoAttachRetryRef.current;
+      const reattach = attachedRunLeaseRef.current === lease && !autoAttachAttemptedRunRef.current
+        && retry?.attempts === RUN_ATTACH_MAX_RETRIES && retry.timer === undefined
+        && sameChatRun(retry.binding, activeBinding);
       clearAttachedRun(runId, lease);
       assistantPatcher.cancel();
+      if (reattach) _setRunAttachRetrySignal(value => value + 1);
     });
   }, [nextStreamAbortController, claimAttachedRun, setDetail, resetWorkSurfaceRun,
     applyWorkSurfaceStreamEvent, applyArtifactPublication, applyExplainAnalyzeEvent, markExplainAnalyzeInvalid,
     addToast, repairExplainAnalyzeFromDurable, handleApprovalRequired,
     clearPendingInteraction, reconcileRunApprovals, clearRunApprovals, setStoppingRun, router, chatListHref, handleProjectionFailure,
-    scheduleAutoAttachRetry, clearAttachedRun]);
+    scheduleAutoAttachRetry, clearAttachedRun, _setRunAttachRetrySignal]);
+
+  useLayoutEffect(() => {
+    const reconnect = () => {
+      const retry = autoAttachRetryRef.current;
+      if (retry?.attempts !== RUN_ATTACH_MAX_RETRIES || retry.timer !== undefined ||
+          !sameChatRun(autoAttachAttemptedRunRef.current, retry.binding) ||
+          !sameChatRun(chatRunBinding(detailRef.current), retry.binding)) return;
+      // Release one observation after connectivity returns. A reader still
+      // unwinding its last failure hands admission back in its cleanup.
+      autoAttachAttemptedRunRef.current = null;
+      if (!attachedRunRef.current) _setRunAttachRetrySignal(value => value + 1);
+    };
+    window.addEventListener("online", reconnect);
+    return () => window.removeEventListener("online", reconnect);
+  }, [_setRunAttachRetrySignal]);
 
   // One committed selection owns live GET admission. Cursor/status progress does
   // not replace an existing transport; a different message/session/root does.

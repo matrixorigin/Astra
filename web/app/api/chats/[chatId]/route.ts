@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { AstraApiError } from '@astra/sdk';
 import { requireRuntimeUser } from '@/lib/api/auth-guard';
+import { beginChatRead } from '@/lib/api/chat-read';
 import { currentUserContext } from '@/lib/auth/current-user';
-import { authErrorResponse, authRequiredResponse } from '@/lib/auth/http-error';
+import { authRequiredResponse } from '@/lib/auth/http-error';
 import { WEB_CHAT_NOT_FOUND } from '@/lib/api/errors';
 import {
-  WEB_SESSION_READ_TIMEOUT_MS,
   archiveChat,
   deleteChat,
   getChat,
@@ -21,9 +20,8 @@ import { verifyLiveWorkspaceSelection } from '@/lib/workspace-selection-server';
 
 export async function GET(request: NextRequest, context: { params: Promise<{ chatId: string }> }) {
   const { chatId } = await context.params;
-  const deadline = AbortSignal.timeout(WEB_SESSION_READ_TIMEOUT_MS);
-  const signal = AbortSignal.any([request.signal, deadline]);
-  let phase = 'authentication';
+  const { signal, failure } = beginChatRead(request.signal, chatId);
+  let phase: 'authentication' | 'conversation' = 'authentication';
   try {
     const auth = await currentUserContext(signal);
     signal.throwIfAborted();
@@ -31,22 +29,11 @@ export async function GET(request: NextRequest, context: { params: Promise<{ cha
 
     phase = 'conversation';
     const detail = await getChatHydrated(auth.user.user_id, chatId, auth.client, signal);
+    signal.throwIfAborted();
     return detail ? NextResponse.json(detail)
       : NextResponse.json({ error: 'chat not found', code: WEB_CHAT_NOT_FOUND }, { status: 404 });
   } catch (error) {
-    const cause = error instanceof Error ? error.cause ?? error : error;
-    const upstream = cause instanceof AstraApiError ? cause : undefined;
-    const timedOut = deadline.aborted && signal.reason === deadline.reason;
-    const code = timedOut ? 'chat_read_timeout' : upstream?.code ?? 'chat_read_unavailable';
-    const diagnostics = { phase, code, http_status: upstream?.status, request_id: upstream?.requestId };
-    if (!request.signal.aborted) {
-      console.warn('astra_web_chat_read_failed', { chat_id: chatId, ...diagnostics });
-    }
-    if (!timedOut && phase === 'authentication') return authErrorResponse(error, diagnostics);
-    return NextResponse.json({
-      error: timedOut ? 'Reading the chat timed out.' : 'Chat details could not be refreshed.',
-      ...diagnostics,
-    }, { status: timedOut ? 504 : 502 });
+    return failure(phase, error);
   }
 }
 

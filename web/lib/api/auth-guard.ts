@@ -1,9 +1,14 @@
 import { authErrorResponse, authRequiredResponse } from "@/lib/auth/http-error";
 import { currentUserContext } from "@/lib/auth/current-user";
 
-export async function requireRuntimeUser() {
+export async function requireRuntimeUser(options?: {
+  signal: AbortSignal;
+  onError: typeof authErrorResponse;
+}) {
   try {
-    const context = await currentUserContext();
+    options?.signal.throwIfAborted();
+    const context = await (options ? currentUserContext(options.signal) : currentUserContext());
+    options?.signal.throwIfAborted();
     if (!context) {
       return {
         user: null,
@@ -18,6 +23,6 @@ export async function requireRuntimeUser() {
       response: null,
     };
   } catch (error) {
-    return { user: null, client: null, response: authErrorResponse(error) };
+    return { user: null, client: null, response: (options?.onError ?? authErrorResponse)(error) };
   }
 }

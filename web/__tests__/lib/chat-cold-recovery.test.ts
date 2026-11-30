@@ -10,7 +10,7 @@ vi.mock("@/lib/runtime-client/server", () => ({
 import { requireRuntimeUser } from "@/lib/api/auth-guard";
 import { currentUserContext } from "@/lib/auth/current-user";
 import { WebRuntimeClient, getRuntimeClient, requireRuntimeClient } from "@/lib/runtime-client/server";
-import { createProject, ensureChatBackendSession, updateChatModel, updateChatWorkspaceSelection, archiveChat, moveChat, deleteChat, getChat, getChatHydrated, getStore, listChats, queueDeferredRunInput, stopActiveRun, updateStreamingAssistantMessage } from "@/lib/api/web-store";
+import { beginStreamingMessage, createProject, ensureChatBackendSession, updateChatModel, updateChatWorkspaceSelection, archiveChat, moveChat, deleteChat, getChat, getChatHydrated, getStore, listChats, queueDeferredRunInput, stopActiveRun, updateStreamingAssistantMessage } from "@/lib/api/web-store";
 import { GET as GETDetail, PATCH as PATCHDetail } from "@/app/api/chats/[chatId]/route";
 import ProjectChatPage from "@/app/(workspace)/projects/[projectId]/chats/[chatId]/page";
 import { DELETE as DELETEArchived } from "@/app/api/chats/route";
@@ -275,6 +275,61 @@ it.each(["run", "other-run"])("returns only the requested Run's durable settleme
   }
   expect(runtime.sdk.listRuntimeSessions).toHaveBeenCalledOnce();
   expect(runtime.sdk.getSessionConversation).toHaveBeenCalledOnce();
+  expect(runtime.fetchResponse).not.toHaveBeenCalled();
+});
+
+it.each([
+  { phase: "Session lookup", selected: "run", interveningPost: false },
+  { phase: "conversation read", selected: "run", interveningPost: false },
+  { phase: "conversation read", selected: "next-run", interveningPost: false },
+  { phase: "conversation read", selected: "run", interveningPost: true },
+])("uses the current published snapshot during a concurrent $phase (root=$selected, POST=$interveningPost)", async ({
+  phase, selected, interveningPost,
+}) => {
+  const runtime = setup();
+  const terminal = conversation(selected, "completed");
+  terminal.items.push({ kind: "raw", session_id: "session", item_seq: 2, run_id: selected,
+    role: "assistant", content: "Saved final answer for both observers" });
+  const firstRead = deferred<RuntimeConversationResponse>();
+  const secondLookup = deferred<{ sessions: typeof session[] }>();
+  const secondRead = deferred<RuntimeConversationResponse>();
+  runtime.sdk.getSessionConversation.mockReturnValueOnce(firstRead.promise).mockReturnValueOnce(secondRead.promise);
+  runtime.sdk.listRuntimeSessions.mockResolvedValueOnce({ sessions: [session] });
+  if (phase === "Session lookup") runtime.sdk.listRuntimeSessions.mockReturnValueOnce(secondLookup.promise);
+  const { NextRequest } = await import("next/server");
+  const observe = (runId: string) => GET(new NextRequest(
+    `http://web.test/api/chats/session/stream?runId=${runId}&sessionId=session&assistantMessageId=old&last_index=8`,
+  ), { params: Promise.resolve({ chatId: "session" }) });
+  const first = observe(selected);
+  await vi.waitFor(() => expect(runtime.sdk.getSessionConversation).toHaveBeenCalledOnce());
+  const second = observe("run");
+  const reads = phase === "Session lookup" ? 1 : 2;
+  await vi.waitFor(() => {
+    expect(runtime.sdk.listRuntimeSessions).toHaveBeenCalledTimes(2);
+    expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(reads);
+  });
+  firstRead.resolve(terminal);
+  const earlier = await first;
+  if (interveningPost) {
+    expect(beginStreamingMessage("owner", "session", { content: "New request" })).not.toBeNull();
+  }
+  secondLookup.resolve({ sessions: [session] });
+  secondRead.resolve(selected === "run" ? terminal : conversation("run", "completed", "Older input"));
+  const later = await second;
+  const shared = selected === "run" && !interveningPost;
+  for (const response of shared ? [earlier, later] : [earlier]) {
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      type: "chat_run_settled", runId: selected, chat: { messages: expect.arrayContaining([
+        expect.objectContaining({ content: "Saved final answer for both observers" }),
+      ]) },
+    });
+  }
+  if (!shared) {
+    expect(later.status).toBe(409);
+    await expect(later.json()).resolves.toMatchObject({ code: "stream_continuation_unavailable" });
+  }
+  expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(reads);
   expect(runtime.fetchResponse).not.toHaveBeenCalled();
 });
 

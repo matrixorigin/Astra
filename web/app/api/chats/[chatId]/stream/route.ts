@@ -12,6 +12,7 @@ import {
   startSseIdleTimeout,
 } from "@astra/sdk";
 import { requireRuntimeUser } from "@/lib/api/auth-guard";
+import { beginChatRead } from "@/lib/api/chat-read";
 import { WEB_CHAT_NOT_FOUND, WebApiError, streamObservationInterrupted } from "@/lib/api/errors";
 import {
   beginStreamingMessage,
@@ -30,7 +31,6 @@ import {
   setChatActiveRun as setStoredActiveRun,
   updateChatWorkspaceSelection,
   updateStreamingAssistantMessage as updateStoredAssistant,
-  WEB_SESSION_READ_TIMEOUT_MS,
 } from "@/lib/api/web-store";
 import { fetchSessionArtifacts } from "@/lib/api/stream-artifacts";
 import {
@@ -822,19 +822,20 @@ export async function GET(
   request: NextRequest,
   context: { params: Promise<{ chatId: string }> },
 ) {
-  const auth = await requireRuntimeUser();
+  const { chatId } = await context.params;
+  const runId = request.nextUrl.searchParams.get("runId")?.trim();
+  const expectedSessionId = request.nextUrl.searchParams.get("sessionId")?.trim();
+  const { signal, failure } = beginChatRead(request.signal, chatId, { runId, sessionId: expectedSessionId });
+  const auth = await requireRuntimeUser({ signal, onError: error => failure("authentication", error) });
   if (auth.response) {
     return auth.response;
   }
   const ownerUserId = auth.user.user_id;
-  const { chatId } = await context.params;
-  const runId = request.nextUrl.searchParams.get("runId")?.trim();
   if (!runId) {
     return NextResponse.json({ error: "runId is required" }, { status: 400 });
   }
 
   const replayOnly = request.nextUrl.searchParams.get("replay_only") === "true";
-  const expectedSessionId = request.nextUrl.searchParams.get("sessionId")?.trim();
   const requestedAssistantMessageId = request.nextUrl.searchParams.get("assistantMessageId");
   const runtime = auth.client;
   const backendAbortController = new AbortController();
@@ -874,20 +875,11 @@ export async function GET(
     let settledRunId: string | undefined;
     // A different Web instance may already have a usable projection.
     if (chat?.activeRun?.runId !== runId || chat.activeRun.nextEventIndex == null) {
-      const deadline = AbortSignal.timeout(WEB_SESSION_READ_TIMEOUT_MS);
-      const signal = request.signal ? AbortSignal.any([request.signal, deadline]) : deadline;
       try {
         ({ chat, settledRunId } = await getChatHydratedSnapshot(ownerUserId, chatId, runtime, signal));
         signal.throwIfAborted();
       } catch (error) {
-        const cause = error instanceof Error ? error.cause ?? error : error;
-        const upstream = cause instanceof AstraApiError ? cause : undefined;
-        const diagnostics = { http_status: upstream?.status, error_code: upstream?.code, request_id: upstream?.requestId };
-        if (!request.signal?.aborted) {
-          console.warn("astra_web_stream_projection_recovery_failed", { chat_id: chatId, run_id: runId, ...diagnostics });
-        }
-        return NextResponse.json({ error: "The run projection could not be recovered.",
-          code: "stream_observation_interrupted", ...diagnostics }, { status: deadline.aborted ? 504 : 502 });
+        return failure("conversation", error);
       }
     }
     if (!chat) return missing();

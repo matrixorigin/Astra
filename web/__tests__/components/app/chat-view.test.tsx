@@ -2679,6 +2679,55 @@ describe("ChatView deferred-input unhappy paths", () => {
     } finally { fetch.mockRestore(); }
   });
 
+  it.each([false, true])("reconnects after a day offline (final refresh pending=%s)", async holdLastRefresh => {
+    vi.useFakeTimers();
+    const actual = await vi.importActual<typeof import("@/lib/api/chats")>("@/lib/api/chats");
+    mockStreamExistingChatRun.mockImplementation(actual.streamExistingChatRun);
+    mockGetChat.mockImplementation(actual.getChat);
+    const initial = makeDetail({ runId: "run", status: "running", assistantMessageId: "old-assistant", nextEventIndex: 8 });
+    const chat = { ...makeDetail(null), messages: [{ ...initial.messages[0],
+      id: "durable-answer", runId: "run", status: "complete" as const, content: "Finished while offline" }] };
+    let online = false;
+    let refreshes = 0;
+    let rejectLastRefresh!: (reason: Error) => void;
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(input => {
+      const isStream = String(input).includes("/stream?");
+      if (!online) {
+        if (!isStream && ++refreshes === 5 && holdLastRefresh) {
+          return new Promise((_resolve, reject) => { rejectLastRefresh = reject; });
+        }
+        return Promise.reject(new TypeError("Network disconnected"));
+      }
+      expect(isStream).toBe(true);
+      return Promise.resolve(Response.json({ type: "chat_run_settled", runId: "run", chat }));
+    });
+    try {
+      render(<ChatView initial={initial} />);
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      for (const delay of [0, 1_000, 2_000, 4_000, 8_000, 86_400_000]) await advance(delay);
+      expect(mockStreamExistingChatRun).toHaveBeenCalledTimes(5);
+      expect(mockGetChat).toHaveBeenCalledTimes(5);
+      online = true;
+      act(() => {
+        window.dispatchEvent(new Event("online"));
+        window.dispatchEvent(new Event("online"));
+      });
+      if (holdLastRefresh) {
+        await advance(0);
+        expect(mockStreamExistingChatRun).toHaveBeenCalledTimes(5);
+        rejectLastRefresh(new TypeError("Previous connection dropped"));
+      }
+      await advance(30_000);
+      expect(screen.getByText("Finished while offline")).toBeInTheDocument();
+      expect(mockStreamExistingChatRun).toHaveBeenCalledTimes(6);
+      expect(mockGetChat).toHaveBeenCalledTimes(5);
+      expect(mockStreamChatMessage).not.toHaveBeenCalled();
+    } finally {
+      fetch.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("accepts a reset from the receiving Web instance and continues on the same connection", async () => {
     const actual = await vi.importActual<typeof import("@/lib/api/chats")>("@/lib/api/chats");
     mockStreamExistingChatRun.mockImplementation(actual.streamExistingChatRun);
