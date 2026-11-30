@@ -335,7 +335,7 @@ fn event_to_json(event: &StreamEvent, owner: &StreamEventOwner) -> String {
         StreamEvent::RuntimeWait { waiting } => {
             serde_json::json!({"type":"runtime_wait", "reason":"agent_input", "waiting":waiting})
         }
-        StreamEvent::StatusLine(text) => {
+        StreamEvent::StatusLine(text) | StreamEvent::SystemInfo(text) => {
             serde_json::json!({"type": "status", "text": text})
         }
         StreamEvent::UserIntentApplied {

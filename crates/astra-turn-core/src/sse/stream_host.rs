@@ -413,6 +413,12 @@ pub trait SseEdgeWork: Send {
         Ok(())
     }
 
+    /// An already settled obsolete approval fences only its own tool request,
+    /// including a request coalesced in the same batch as the approval.
+    fn tool_approval_was_superseded(&self, _request: &ToolBatchRequest) -> bool {
+        false
+    }
+
     /// Whether a terminal host-side control-plane failure has made additional
     /// edge work unsafe. Implementations set this after an approval/tool-result
     /// callback cannot be acknowledged; the protocol loop then stops before a
@@ -1831,6 +1837,12 @@ async fn flush_work_batch_via_host<H: SseEdgeWork>(
             );
         }
     }
+
+    let (tool_batch_positions, tool_batch): (Vec<_>, Vec<_>) = tool_batch_positions
+        .into_iter()
+        .zip(tool_batch)
+        .filter(|(_, request)| !host.tool_approval_was_superseded(request))
+        .unzip();
 
     if host.should_abort_edge_work() && host.stream_observer_error().is_none() {
         for (position, request) in tool_batch_positions.into_iter().zip(tool_batch) {

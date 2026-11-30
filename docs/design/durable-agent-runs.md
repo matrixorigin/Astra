@@ -215,6 +215,13 @@ because guidance arrived. Missing guidance, failed acknowledgement, cancellation
 and owner loss remain fail-closed. Ambiguous admission is reconciled before
 continuation, preserving exact settlement custody.
 
+A typed `run_interaction_superseded` conflict from the approval callback means
+the Server settled the old approval after accepting newer guidance. The CLI
+keeps observing the same run, reports the obsolete approval as status, and
+discards any queued tool request for that approval. It cannot turn the obsolete
+decision into a local grant. The CLI saves a new remembered permission only
+after the Server acknowledges the selected decision.
+
 During inference, committed guidance wakes a cancellation token scoped to that
 provider request. The loop awaits its existing usage and partial-output settlement,
 applies the durable input, then prepares the next request under the same run.
