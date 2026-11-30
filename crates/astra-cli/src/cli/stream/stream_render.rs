@@ -3631,12 +3631,12 @@ impl CliSseEdgeHost<'_> {
                     );
                 }
             }
-            Some(CloudApprovalEffect::PlanReview { approved, mode }) => {
-                if self.executor.active_session_id().as_deref() == Some(session_id) {
-                    self.executor.apply_remote_plan_review(approved, mode).await;
-                }
+            Some(CloudApprovalEffect::PlanReview { approved, mode })
+                if self.executor.active_session_id().as_deref() == Some(session_id) =>
+            {
+                self.executor.apply_remote_plan_review(approved, mode).await;
             }
-            None => {}
+            Some(CloudApprovalEffect::PlanReview { .. }) | None => {}
         }
     }
 

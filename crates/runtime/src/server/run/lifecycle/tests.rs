@@ -28842,7 +28842,7 @@ async fn blocked_child_approval_projection_times_out_and_requests_repair() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn server_only_approval_projects_required_and_resumed_events_to_active_stream() {
+async fn server_only_approval_projects_required_resolved_and_resumed_events_to_active_stream() {
     let svc = test_service();
     svc.run_engine
         .start_run("server-only-stream", "user-1", "server-only-session")
@@ -28902,12 +28902,21 @@ async fn server_only_approval_projects_required_and_resumed_events_to_active_str
         .await
         .expect("approval required must reach the active stream within one second")
         .expect("approval required stream event");
+    let resolved = tokio::time::timeout(Duration::from_secs(1), stream_rx.recv())
+        .await
+        .expect("approval resolution must reach the active stream within one second")
+        .expect("approval resolution stream event");
     let resumed = tokio::time::timeout(Duration::from_secs(1), stream_rx.recv())
         .await
         .expect("approval resumed must reach the active stream within one second")
         .expect("approval resumed stream event");
     assert_eq!(required["type"], "approval_required");
     assert_eq!(required["delivery"], "durable");
+    assert_eq!(resolved["type"], "approval_resolved");
+    assert_eq!(resolved["run_id"], "server-only-stream");
+    assert_eq!(resolved["request_id"], "approval-stream");
+    assert_eq!(resolved["decision"], "allow");
+    assert_eq!(resolved["disposition"], "resumed");
     assert_eq!(resumed["type"], "run_resumed");
     assert_eq!(resumed["interaction_outcome"], "approved");
 }
