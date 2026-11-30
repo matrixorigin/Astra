@@ -16,7 +16,7 @@ use astra_core::canonical_names::{append_unique_names, normalize_name_list};
 use astra_services::session_journal::ToolCallRecord;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Backpressure cap: oldest records are evicted when this is exceeded.
 const MAX_TOOL_RECORDS: usize = 200;
@@ -89,6 +89,7 @@ pub struct IncrementalTurnState {
     pub session_id: Mutex<Option<String>>,
     /// Run id from the first response event.
     pub run_id: Mutex<Option<String>>,
+    observed_root_cancellation: AtomicBool,
 }
 
 impl Default for IncrementalTurnState {
@@ -107,6 +108,7 @@ impl Default for IncrementalTurnState {
             tools_used: Mutex::new(Vec::new()),
             session_id: Mutex::new(None),
             run_id: Mutex::new(None),
+            observed_root_cancellation: AtomicBool::new(false),
         }
     }
 }
@@ -365,6 +367,24 @@ impl IncrementalTurnState {
         if guard.is_none() {
             *guard = Some(rid);
         }
+    }
+
+    /// Publish only a validated cancellation of the first-bound physical run.
+    pub fn observe_root_cancellation(
+        &self,
+        accum: &crate::chat_turn_sse_dispatch::ChatTurnSseAccum,
+    ) {
+        if let Some(terminal) = accum.observed_root_terminal()
+            && terminal.status == crate::chat_turn_sse_dispatch::DurableRunTerminalStatus::Cancelled
+            && unwrap_lock(&self.run_id).as_deref() == Some(terminal.run_id.as_str())
+        {
+            self.observed_root_cancellation
+                .store(true, Ordering::Release);
+        }
+    }
+
+    pub fn observed_root_cancellation(&self) -> bool {
+        self.observed_root_cancellation.load(Ordering::Acquire)
     }
 
     /// Take a snapshot of the current state without consuming self.

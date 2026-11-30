@@ -676,6 +676,10 @@ async fn consume_remote_turn_inner(
         **expected = next.clone();
     }
     if turn.core.has_authoritative_failed_terminal()
+        || root.is_some_and(|terminal| {
+            terminal.status
+                == astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus::Cancelled
+        })
         || (turn.delivery_failure.is_some()
             && root.is_some_and(|terminal| {
                 terminal.status

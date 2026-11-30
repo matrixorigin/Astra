@@ -4517,6 +4517,7 @@ fn sync_incremental_accum_state(
     if let Some(run_id) = accum.run_id.as_deref().filter(|rid| !rid.is_empty()) {
         incremental_state.set_run_id(run_id.to_string());
     }
+    incremental_state.observe_root_cancellation(accum);
     incremental_state.update_text(&accum.full_text);
     if let Some(summary) = accum.server_execution_summary.as_ref() {
         incremental_state.set_llm_rounds(summary.llm_rounds);
@@ -9952,7 +9953,7 @@ mod tests {
                 "synthetic-token",
                 None,
                 &incremental,
-                "test",
+                crate::cli::turn::turn_stream_runner::InteractiveCancelSource::ProcessInterrupt,
                 std::time::Duration::from_secs(3),
             )
             .await

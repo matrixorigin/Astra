@@ -422,9 +422,15 @@ run identity observed on that response, never an active-run lookup by Session.
 Unconfirmed identity or execution settlement remains visible with explicit
 recovery guidance. An ordinary transport or callback detach does not gain
 user-cancellation authority.
-Process shutdown ends the TUI's local observation. When an explicit interrupt
-and a response failure are both ready, the CLI settles cancellation if the
-response has not established a terminal or pre-admission outcome.
+On Unix, process SIGINT follows the TUI shutdown path and ends local
+observation. Raw-mode keyboard Ctrl+C requests an explicit stop through the
+active turn's token. When an explicit stop and a response failure are both
+ready, the CLI settles cancellation only if the response has yet to establish
+a terminal or pre-admission outcome. An owner-stamped root cancellation
+receipt is sufficient to preserve the Server's outcome without a second
+cancellation request. This remains true while local cleanup is pending. A clean
+one-shot interrupt or wall deadline can still return its observed partial output
+after exact-run settlement and local cleanup.
 
 Server recovery preserves the opaque execution handoff checkpoint and fences
 its custody to the adopted owner generation. It does not reconstruct execution
