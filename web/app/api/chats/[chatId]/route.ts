@@ -18,23 +18,25 @@ import { RuntimeClientError } from '@/lib/runtime-client';
 import { verifyLiveWorkspaceSelection } from '@/lib/workspace-selection-server';
 
 export async function GET(request: NextRequest, context: { params: Promise<{ chatId: string }> }) {
+  const { chatId } = await context.params;
   const deadline = AbortSignal.timeout(WEB_SESSION_READ_TIMEOUT_MS);
   const signal = AbortSignal.any([request.signal, deadline]);
-  const auth = await requireRuntimeUser(signal);
-  if (auth.response) {
-    return auth.response;
-  }
-  const { chatId } = await context.params;
+  let phase = 'authentication';
   try {
+    const auth = await requireRuntimeUser(signal);
+    signal.throwIfAborted();
+    if (auth.response) return auth.response;
+
+    phase = 'conversation';
     const detail = await getChatHydrated(auth.user.user_id, chatId, auth.client, signal);
     return detail ? NextResponse.json(detail)
       : NextResponse.json({ error: 'chat not found', code: WEB_CHAT_NOT_FOUND }, { status: 404 });
   } catch (error) {
     const cause = error instanceof Error ? error.cause ?? error : error;
     const upstream = cause instanceof AstraApiError ? cause : undefined;
-    const timedOut = deadline.aborted;
-    const code = upstream?.code ?? (timedOut ? 'chat_read_timeout' : 'chat_read_unavailable');
-    const diagnostics = { code, http_status: upstream?.status, request_id: upstream?.requestId };
+    const timedOut = deadline.aborted && signal.reason === deadline.reason;
+    const code = timedOut ? 'chat_read_timeout' : upstream?.code ?? 'chat_read_unavailable';
+    const diagnostics = { phase, code, http_status: upstream?.status, request_id: upstream?.requestId };
     if (!request.signal.aborted) {
       console.warn('astra_web_chat_read_failed', { chat_id: chatId, ...diagnostics });
     }

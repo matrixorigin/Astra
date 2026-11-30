@@ -1156,20 +1156,19 @@ fn edge_transport_failure_message(
     request: &ToolExecutionRequest,
     outcome_detail: Option<&str>,
 ) -> String {
+    let transport = serde_json::to_value(request.executor.transport)
+        .ok()
+        .and_then(|value| value.as_str().map(ToString::to_string))
+        .unwrap_or_else(|| "edge transport".to_string());
     if let Some(detail) = outcome_detail {
         format!(
-            "Error: the durable edge outcome for tool '{}' on executor '{}' could not be confirmed ({detail}). The request may have reached the edge; reconcile its durable invocation before any retry.",
+            "Error: transport '{transport}' disconnected or could not confirm the durable outcome for tool '{}' on executor '{}' ({detail}). The request may have reached the edge; reconcile its durable invocation before any retry.",
             request.tool_name, request.executor.display_name
         )
     } else {
         format!(
-            "Error: transport '{}' is unavailable before tool '{}' was dispatched to executor '{}'. This is an executor-route failure shared by tools on the same binding; changing the tool name does not change the route. Reconnect or select a different bound executor/provider, or continue with explicitly degraded coverage.",
-            serde_json::to_value(request.executor.transport)
-                .ok()
-                .and_then(|value| value.as_str().map(ToString::to_string))
-                .unwrap_or_else(|| "edge transport".to_string()),
-            request.tool_name,
-            request.executor.display_name
+            "Error: transport '{transport}' is unavailable before tool '{}' was dispatched to executor '{}'. This is an executor-route failure shared by tools on the same binding; changing the tool name does not change the route. Reconnect or select a different bound executor/provider, or continue with explicitly degraded coverage.",
+            request.tool_name, request.executor.display_name
         )
     }
 }

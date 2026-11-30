@@ -7,7 +7,7 @@ export async function currentUserContext(signal?: AbortSignal): Promise<{
   client: WebRuntimeClient;
 } | null> {
   try {
-    const config = await getRuntimeConfig();
+    const config = await (signal ? getRuntimeConfig(signal) : getRuntimeConfig());
     if (config.mode !== "live" || !config.accessToken) return null;
     const client = new WebRuntimeClient(config);
     const user = await client.get<unknown>("/auth/me", { auth: "required", signal });

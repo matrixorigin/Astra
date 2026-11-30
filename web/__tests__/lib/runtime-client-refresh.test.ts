@@ -28,7 +28,9 @@ import {
 import { loginAction, registerAction } from "@/lib/auth/actions";
 import { RuntimeClientError } from "@/lib/runtime-client/errors";
 import { POST as stopRun } from "@/app/api/chats/[chatId]/stop/route";
+import { GET as chatDetail } from "@/app/api/chats/[chatId]/route";
 import { GET as capabilities } from "@/app/api/runtime/capabilities/route";
+import { createServer } from "node:http";
 
 const root = "https://runtime.example/";
 const handle = `bs3.${Buffer.from(root).toString("base64url")}.${Buffer.from("user-id").toString("base64url")}.${Buffer.from("session-id").toString("base64url")}.${Buffer.alloc(32, 1).toString("base64url")}`;
@@ -521,6 +523,57 @@ it("rejects a non-JSON successful current-user response before user mutations", 
   expect(stopRequest.bodyUsed).toBe(false);
   expect(fetch.mock.calls.every(([url]) => ["/auth/me", "/auth/refresh"].includes(new URL(String(url)).pathname))).toBe(true);
   expect(set).not.toHaveBeenCalled();
+});
+
+it.each(["/auth/refresh", "/auth/me"])("reports the Chat deadline when %s stalls", async path => {
+  const calls: string[] = [];
+  let entered!: () => void;
+  let closed!: () => void;
+  const reading = new Promise<void>(resolve => { entered = resolve; });
+  const disconnected = new Promise<void>(resolve => { closed = resolve; });
+  const server = createServer((request, response) => {
+    calls.push(request.url!);
+    response.writeHead(200, { "Content-Type": "application/json" });
+    if (request.url === path) {
+      response.once("close", closed);
+      response.write("{");
+      entered();
+    } else {
+      response.end(JSON.stringify({ access_token: fixtureAccess, refresh_token: jar.get(SESSION_COOKIE) }));
+    }
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const parts = handle.split(".");
+  parts[1] = Buffer.from(`http://127.0.0.1:${port}/`).toString("base64url");
+  jar.set(SESSION_COOKIE, parts.join("."));
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const pending = chatDetail(new NextRequest("http://web.test/api/chats/session"),
+      { params: Promise.resolve({ chatId: "session" }) });
+    const limit = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("The Chat deadline did not end the auth read")), 2_000);
+    });
+    await Promise.race([reading, limit]);
+    deadline.abort(new DOMException("Test deadline", "TimeoutError"));
+    const response = await Promise.race([pending, limit]);
+    expect(response.status).toBe(504);
+    const detail = { code: "chat_read_timeout", phase: "authentication" };
+    await expect(response.json()).resolves.toMatchObject(detail);
+    await Promise.race([disconnected, limit]);
+    expect(warning).toHaveBeenCalledExactlyOnceWith("astra_web_chat_read_failed",
+      expect.objectContaining({ chat_id: "session", ...detail }));
+    expect(calls).toEqual(path === "/auth/refresh" ? [path] : ["/auth/refresh", path]);
+  } finally {
+    clearTimeout(timer);
+    warning.mockRestore();
+    timeout.mockRestore();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });
 
 it.each([[200, 502], [302, 502], [401, 401], [403, 403], [409, 409], [429, 429], [503, 503], [600, 502], [NaN, 502]])(

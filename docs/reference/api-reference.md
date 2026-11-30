@@ -334,8 +334,9 @@ omitting both selects the session audit stream. Items retain ascending
 `session_id`, `items`, `next_before_seq`, and `has_more`. Use the returned
 sequence with the same scope for older items. Artifact hydration is included.
 Physical page references/hashes are no longer part of this response.
-The Runtime returns HTTP 404 with `error_code: "session_not_found"` when the
-Session does not exist for the authenticated owner.
+The `scope=conversation` response uses HTTP 404 with
+`error_code: "session_not_found"` when the Session does not exist for the
+authenticated owner.
 
 Work transcript responses retain their committed cursor and per-item commitment
 fields; a newer canonical context head does not certify transcript publication.

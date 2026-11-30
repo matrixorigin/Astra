@@ -401,7 +401,7 @@ it("keeps a Run and cursor when the conversation route returns a gateway 404", a
     runtime.sdk.getSessionConversation.mockImplementation(sdk.getSessionConversation.bind(sdk));
     const response = await readChatDetail();
     expect(response.status).toBe(502);
-    const evidence = { code: "route_missing", http_status: 404, request_id: "proxy-404" };
+    const evidence = { phase: "conversation", code: "route_missing", http_status: 404, request_id: "proxy-404" };
     await expect(response.json()).resolves.toMatchObject(evidence);
     expect(warning).toHaveBeenCalledExactlyOnceWith("astra_web_chat_read_failed", { chat_id: "session", ...evidence });
     expect(getChat("owner", "session")?.activeRun).toEqual(first?.activeRun);
@@ -441,7 +441,7 @@ it("uses one expired deadline for authentication and both cold conversation read
     deadline.abort(new DOMException("Test deadline", "TimeoutError"));
     const response = await pending;
     expect(response.status).toBe(504);
-    await expect(response.json()).resolves.toMatchObject({ code: "chat_read_timeout" });
+    await expect(response.json()).resolves.toMatchObject({ code: "chat_read_timeout", phase: "conversation" });
     await disconnected;
     expect(runtime.sdk.getSessionConversation).toHaveBeenCalledOnce();
     expect(getChat("owner", "session")).toBeNull();
