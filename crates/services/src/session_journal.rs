@@ -2400,6 +2400,16 @@ impl JournalWriter {
     /// reader cannot parse. See `JournalWriter::append` test
     /// `concurrent_appends_remain_record_separated`.
     pub fn append(&self, event: &JournalEvent) -> std::io::Result<()> {
+        self.append_locked(event).map(drop)
+    }
+
+    /// Byte boundary the outbox cursor must reach to confirm this marker.
+    pub fn append_with_end_offset(&self, event: &JournalEvent) -> std::io::Result<u64> {
+        use std::io::Seek;
+        self.append_locked(event)?.stream_position()
+    }
+
+    fn append_locked(&self, event: &JournalEvent) -> std::io::Result<std::fs::File> {
         use std::io::Write;
         let mut file = open_locked_journal_file(&self.path)?;
         let events = prepend_session_start_if_needed(&self.path, std::slice::from_ref(event))?;
@@ -2416,7 +2426,7 @@ impl JournalWriter {
         // Ensure durability: flush to disk so a crash doesn't lose the event.
         file.sync_data()?;
         update_cached_session_start_state_from_events(&self.path, events.as_ref());
-        Ok(())
+        Ok(file)
     }
 
     /// Commit an end boundary. A retry after an ambiguous fsync failure syncs
