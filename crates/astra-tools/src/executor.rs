@@ -691,27 +691,28 @@ impl DefaultToolExecutor {
         approval: Option<&astra_turn_types::ApprovedBashWrite>,
     ) -> ToolResult {
         let ws = &self.ctx.workspace_root;
+        let cancel = self.ctx.cancel_token.as_deref();
 
         match name {
             // ── File operations ──────────────────────────────────────
-            "read_file" => crate::fs_ops::read_file(ws, args),
+            "read_file" => crate::fs_ops::read_file_with_cancel(ws, args, cancel),
             "write_file" => {
                 if args
                     .get("delete")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
                 {
-                    crate::fs_ops::delete_file(ws, args)
+                    crate::fs_ops::delete_file_with_cancel(ws, args, cancel)
                 } else {
-                    crate::fs_ops::write_file(ws, args)
+                    crate::fs_ops::write_file_with_cancel(ws, args, cancel)
                 }
             }
-            "str_replace" => crate::fs_ops::str_replace(ws, args),
-            "delete_file" => crate::fs_ops::delete_file(ws, args),
+            "str_replace" => crate::fs_ops::str_replace_with_cancel(ws, args, cancel),
+            "delete_file" => crate::fs_ops::delete_file_with_cancel(ws, args, cancel),
             "list_dir" => crate::fs_ops::list_dir(ws, args),
 
             // ── Multi-edit (atomic) ──────────────────────────────────
-            "multi_edit" => crate::fs_ops::multi_edit(ws, args),
+            "multi_edit" => crate::fs_ops::multi_edit_with_cancel(ws, args, cancel),
 
             // ── Shell operations ─────────────────────────────────────
             "bash" => crate::shell_ops::execute_bash_with_environment_at_workdir(
@@ -858,10 +859,6 @@ impl DefaultToolExecutor {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e),
         };
-        let source = match std::fs::read_to_string(&resolved) {
-            Ok(s) => s,
-            Err(e) => return ToolResult::error(format!("Error: Cannot read file: {e}")),
-        };
         let lang = match crate::code_intel::detect_language(&resolved) {
             Some(l) => l,
             None => {
@@ -869,6 +866,10 @@ impl DefaultToolExecutor {
                     "Error: Cannot detect language for '{path_str}'"
                 ));
             }
+        };
+        let source = match crate::fs_ops::read_symbol_source(&resolved) {
+            Ok(source) => source,
+            Err(error) => return error,
         };
         let symbols = crate::code_intel::extract_symbols(&source, lang);
         let outline = symbols
@@ -1853,6 +1854,25 @@ mod tests {
             .await;
         assert!(!result.is_error);
         assert!(result.output.contains("hello"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_symbols_checks_language_and_size_before_reading() {
+        let (tmp, exec) = test_executor();
+        for (path, expected) in [
+            ("large.txt", "Cannot detect language"),
+            ("large.rs", "too large"),
+        ] {
+            std::fs::File::create(tmp.path().join(path))
+                .unwrap()
+                .set_len(10 * 1024 * 1024 + 1)
+                .unwrap();
+            let result = exec
+                .execute("symbols", &serde_json::json!({"path": path}))
+                .await;
+            assert!(result.is_error, "{}", result.output);
+            assert!(result.output.contains(expected), "{}", result.output);
+        }
     }
 
     #[tokio::test]

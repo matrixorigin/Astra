@@ -4,12 +4,15 @@
 //! via `..` is normalized before the boundary check to prevent escapes.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 
 use crate::code_intel;
 use crate::fuzzy_replacer::{
@@ -18,8 +21,10 @@ use crate::fuzzy_replacer::{
 use crate::{ToolResult, per_tool_output_limit};
 
 const READ_FILE_SIZE_LIMIT: usize = 80 * 1024;
-/// Hard ceiling: files above this size are never read into memory for preview.
-const READ_FILE_HARD_LIMIT: usize = 10 * 1024 * 1024;
+/// Maximum source bytes for text reads and whole-file symbol extraction.
+const TEXT_FILE_INPUT_LIMIT: usize = 10 * 1024 * 1024;
+const PATH_CANDIDATE_ENTRY_LIMIT: usize = 20_000;
+const PATH_CANDIDATE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Format file size in MB with one decimal place, avoiding integer division truncation.
 fn format_file_size_mb(size_bytes: u64) -> String {
@@ -316,6 +321,7 @@ fn resolve_existing_path_for_tool(
     workspace_root: &Path,
     path_str: &str,
     tool_name: &str,
+    cancel: Option<&CancellationToken>,
 ) -> Result<PathBuf, ToolResult> {
     let path = resolve_path(workspace_root, path_str).map_err(ToolResult::error)?;
     if path.exists() {
@@ -325,7 +331,13 @@ fn resolve_existing_path_for_tool(
         tool_name,
         path_str,
         "does not exist",
-        workspace_file_identity_candidates(workspace_root, path_str),
+        workspace_file_identity_candidates(
+            workspace_root,
+            path_str,
+            tool_name,
+            PATH_CANDIDATE_ENTRY_LIMIT,
+            cancel,
+        )?,
     ))
 }
 
@@ -333,6 +345,7 @@ fn resolve_write_target_path(
     workspace_root: &Path,
     path_str: &str,
     tool_name: &str,
+    cancel: Option<&CancellationToken>,
 ) -> Result<PathBuf, ToolResult> {
     let path = resolve_path(workspace_root, path_str).map_err(ToolResult::error)?;
     let Some(parent) = path.parent() else {
@@ -341,7 +354,13 @@ fn resolve_write_target_path(
     if parent.exists() {
         return Ok(path);
     }
-    let candidates = workspace_file_identity_candidates(workspace_root, path_str);
+    let candidates = workspace_file_identity_candidates(
+        workspace_root,
+        path_str,
+        tool_name,
+        PATH_CANDIDATE_ENTRY_LIMIT,
+        cancel,
+    )?;
     if candidates.is_empty() {
         return Ok(path);
     }
@@ -353,41 +372,100 @@ fn resolve_write_target_path(
     ))
 }
 
-fn workspace_file_identity_candidates(workspace_root: &Path, requested: &str) -> Vec<String> {
+fn workspace_file_identity_candidates(
+    workspace_root: &Path,
+    requested: &str,
+    tool_name: &str,
+    entry_limit: usize,
+    cancel: Option<&CancellationToken>,
+) -> Result<Vec<String>, ToolResult> {
     let requested_path = Path::new(requested);
     if requested_path.is_absolute() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let requested_components = path_identity_components(requested_path);
     if requested_components.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
+    let deadline = Instant::now() + PATH_CANDIDATE_TIMEOUT;
     let mut best_suffix_len = 0usize;
     let mut candidates = Vec::new();
-    for repo_path in collect_workspace_file_paths(workspace_root, 20_000) {
-        let components = path_identity_components(&repo_path);
-        let max_len = requested_components.len().min(components.len());
-        let Some(matched_len) = (1..=max_len)
-            .rev()
-            .find(|len| path_components_suffix_eq(&components, &requested_components, *len))
-        else {
+    let mut pending = vec![workspace_root.to_path_buf()];
+    let mut visited = 0;
+    while let Some(dir) = pending.pop() {
+        check_path_candidate_budget(tool_name, deadline, cancel)?;
+        let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
-        if matched_len < best_suffix_len {
-            continue;
+        for entry in entries {
+            check_path_candidate_budget(tool_name, deadline, cancel)?;
+            if visited >= entry_limit {
+                return Err(path_candidate_budget_exhausted(tool_name));
+            }
+            visited += 1;
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                if !should_skip_path_identity_dir(&path) {
+                    pending.push(path);
+                }
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(workspace_root) else {
+                continue;
+            };
+            let matched_len = path_identity_components(relative)
+                .iter()
+                .rev()
+                .zip(requested_components.iter().rev())
+                .take_while(|(actual, requested)| actual == requested)
+                .count();
+            if matched_len == 0 || matched_len < best_suffix_len {
+                continue;
+            }
+            if matched_len > best_suffix_len {
+                best_suffix_len = matched_len;
+                candidates.clear();
+            }
+            candidates.push(relative.to_string_lossy().into_owned());
         }
-        if matched_len > best_suffix_len {
-            best_suffix_len = matched_len;
-            candidates.clear();
-        }
-        candidates.push(repo_path.to_string_lossy().to_string());
     }
-
-    candidates.sort();
+    check_path_candidate_budget(tool_name, deadline, cancel)?;
+    candidates.sort_unstable();
     candidates.dedup();
     candidates.truncate(8);
-    candidates
+    Ok(candidates)
+}
+
+fn check_path_candidate_budget(
+    tool_name: &str,
+    deadline: Instant,
+    cancel: Option<&CancellationToken>,
+) -> Result<(), ToolResult> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(crate::cancelled_tool_result(tool_name, false));
+    }
+    if Instant::now() >= deadline {
+        return Err(path_candidate_budget_exhausted(tool_name));
+    }
+    Ok(())
+}
+
+fn path_candidate_budget_exhausted(tool_name: &str) -> ToolResult {
+    caller_correctable_no_effect(
+        format!("Error: {tool_name} reached the workspace path search limit. Use an exact existing workspace path or inspect a narrower directory before retrying."),
+        astra_core::ToolRecoveryAction::NarrowScope,
+    )
+    .with_execution_not_started()
 }
 
 fn path_identity_components(path: &Path) -> Vec<String> {
@@ -401,43 +479,6 @@ fn path_identity_components(path: &Path) -> Vec<String> {
         .collect()
 }
 
-fn path_components_suffix_eq(path_components: &[String], requested: &[String], len: usize) -> bool {
-    if len == 0 || len > path_components.len() || len > requested.len() {
-        return false;
-    }
-    path_components[path_components.len() - len..] == requested[requested.len() - len..]
-}
-
-fn collect_workspace_file_paths(workspace_root: &Path, limit: usize) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![workspace_root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_dir() {
-                if should_skip_path_identity_dir(&path) {
-                    continue;
-                }
-                stack.push(path);
-            } else if file_type.is_file()
-                && let Ok(relative) = path.strip_prefix(workspace_root)
-            {
-                out.push(relative.to_path_buf());
-                if out.len() >= limit {
-                    return out;
-                }
-            }
-        }
-    }
-    out
-}
-
 fn should_skip_path_identity_dir(path: &Path) -> bool {
     matches!(
         path.file_name().and_then(|name| name.to_str()),
@@ -448,10 +489,22 @@ fn should_skip_path_identity_dir(path: &Path) -> bool {
 }
 
 pub fn read_file(workspace_root: &Path, args: &Value) -> ToolResult {
-    read_file_inner(workspace_root, args).with_native_recovery_model_projection()
+    read_file_with_cancel(workspace_root, args, None)
 }
 
-fn read_file_inner(workspace_root: &Path, args: &Value) -> ToolResult {
+pub(crate) fn read_file_with_cancel(
+    workspace_root: &Path,
+    args: &Value,
+    cancel: Option<&CancellationToken>,
+) -> ToolResult {
+    read_file_inner(workspace_root, args, cancel).with_native_recovery_model_projection()
+}
+
+fn read_file_inner(
+    workspace_root: &Path,
+    args: &Value,
+    cancel: Option<&CancellationToken>,
+) -> ToolResult {
     if let Err(error) = validate_read_file_args(args) {
         return caller_correctable_no_effect(
             error,
@@ -475,7 +528,7 @@ fn read_file_inner(workspace_root: &Path, args: &Value) -> ToolResult {
             crate::internal_artifacts::internal_tool_result_artifact_access_error("read_file"),
         );
     }
-    let path = match resolve_existing_path_for_tool(workspace_root, path_str, "read_file") {
+    let path = match resolve_existing_path_for_tool(workspace_root, path_str, "read_file", cancel) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -551,25 +604,12 @@ fn read_file_inner(workspace_root: &Path, args: &Value) -> ToolResult {
         }
     }
 
-    // Hard ceiling: refuse to load extremely large files into memory for full/preview reads.
-    // Range reads (start_line/end_line) and outline are still allowed — they read the file
-    // but produce bounded output, and 10MB is still manageable for a single read_to_string.
-    if !has_range && !outline && metadata.len() as usize > READ_FILE_HARD_LIMIT {
-        return ToolResult::error(format!(
-                "Error: file is too large ({} bytes). Use start_line/end_line to read a specific range, or outline=true.",
-            metadata.len()
-        ))
-        .with_failure_evidence(astra_core::ToolFailureEvidence::new(
-            astra_core::ErrorKind::ToolInvalidArgs,
-            astra_core::ToolFailureCause::InputTooLarge,
-            false,
-            vec![
-                astra_core::ToolRecoveryAction::ReadTargetedRange,
-                astra_core::ToolRecoveryAction::SearchBeforeRead,
-                astra_core::ToolRecoveryAction::NarrowScope,
-            ],
-        ));
-    }
+    let raw_content =
+        match read_bounded_tool_file(&path, metadata.len(), TEXT_FILE_INPUT_LIMIT, "read_file") {
+            Ok(bytes) => utf8_lossy(bytes),
+            Err(error) => return error,
+        };
+    let total_lines = raw_content.lines().count();
 
     // For large files without explicit range, provide a helpful preview instead of error.
     // This auto-pagination helps the agent understand file structure without manual range specification.
@@ -583,13 +623,8 @@ fn read_file_inner(workspace_root: &Path, args: &Value) -> ToolResult {
         const HEAD_LINES: usize = 50;
         const TAIL_LINES: usize = 20;
         let file_size = metadata.len();
-        let raw_preview = match read_to_string_lossy(&path) {
-            Ok(content) => content,
-            Err(e) => return ToolResult::error(format!("Error: Cannot read file: {e}")),
-        };
-        let total_lines = raw_preview.lines().count();
         let safe_preview = astra_text_utils::credential_redaction::redact_line_window(
-            &raw_preview,
+            &raw_content,
             1,
             total_lines,
         );
@@ -657,7 +692,7 @@ fn read_file_inner(workspace_root: &Path, args: &Value) -> ToolResult {
         // Since outline uses tree-sitter, we need to read the full file anyway
         // But only do this for reasonably sized code files (< 1MB)
         if file_size < 1_000_000
-            && let Some(outline_str) = render_outline(&path, &raw_preview, total_lines)
+            && let Some(outline_str) = render_outline(&path, &raw_content, total_lines)
         {
             preview.push_str(&outline_str);
         }
@@ -675,12 +710,6 @@ fn read_file_inner(workspace_root: &Path, args: &Value) -> ToolResult {
 
         return ToolResult::text(preview);
     }
-
-    let raw_content = match read_to_string_lossy(&path) {
-        Ok(content) => content,
-        Err(e) => return ToolResult::error(format!("Error: Cannot read file: {e}")),
-    };
-    let total_lines = raw_content.lines().count();
 
     if outline {
         let rendered = render_outline(&path, &raw_content, total_lines)
@@ -704,9 +733,8 @@ fn read_file_inner(workspace_root: &Path, args: &Value) -> ToolResult {
         return ToolResult::text(numbered);
     }
 
-    let lines: Vec<&str> = raw_content.lines().collect();
-    let range = normalize_read_file_line_range(start_line, end_line, lines.len());
-    if lines.is_empty() {
+    let range = normalize_read_file_line_range(start_line, end_line, total_lines);
+    if total_lines == 0 {
         if has_range {
             return ToolResult::error(format!(
                 "Error: start_line {} exceeds file length 0",
@@ -716,14 +744,13 @@ fn read_file_inner(workspace_root: &Path, args: &Value) -> ToolResult {
         return ToolResult::text("(empty file)".to_string());
     }
 
-    let start = range.start_line.saturating_sub(1).min(lines.len());
-    let end = range.end_line.min(lines.len());
+    let start = range.start_line.saturating_sub(1).min(total_lines);
+    let end = range.end_line.min(total_lines);
 
-    if start >= lines.len() {
+    if start >= total_lines {
         return ToolResult::error(format!(
             "Error: start_line {} exceeds file length {}",
-            range.start_line,
-            lines.len()
+            range.start_line, total_lines
         ));
     }
     if start >= end {
@@ -731,7 +758,7 @@ fn read_file_inner(workspace_root: &Path, args: &Value) -> ToolResult {
             "(empty range: start_line {} >= end_line {} or file has only {} lines)",
             start + 1,
             end,
-            lines.len()
+            total_lines
         ));
     }
 
@@ -741,23 +768,69 @@ fn read_file_inner(workspace_root: &Path, args: &Value) -> ToolResult {
         add_line_numbers(&slice, start + 1),
         per_tool_output_limit("read_file"),
     );
-    if end < lines.len() {
+    if end < total_lines {
         result.push_str(&format!(
             "\n[showing lines {}-{} of {}]",
             start + 1,
             end,
-            lines.len()
+            total_lines
         ));
     }
     ToolResult::text(result)
 }
 
 pub fn read_to_string_lossy(path: &Path) -> std::io::Result<String> {
-    let bytes = std::fs::read(path)?;
-    match String::from_utf8(bytes) {
-        Ok(content) => Ok(content),
-        Err(error) => Ok(String::from_utf8_lossy(&error.into_bytes()).into_owned()),
+    std::fs::read(path).map(utf8_lossy)
+}
+
+fn utf8_lossy(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+}
+
+fn tool_file_size_error(tool_name: &str, limit: usize) -> ToolResult {
+    ToolResult::error(format!(
+        "Error: file is too large for {tool_name} (maximum {limit} bytes). Search with grep or use a smaller input file."
+    ))
+    .with_failure_evidence(astra_core::ToolFailureEvidence::new(
+        astra_core::ErrorKind::ToolInvalidArgs,
+        astra_core::ToolFailureCause::InputTooLarge,
+        false,
+        vec![astra_core::ToolRecoveryAction::SearchBeforeRead],
+    ))
+    .with_execution_not_started()
+}
+
+fn read_bounded_tool_file(
+    path: &Path,
+    size: u64,
+    limit: usize,
+    tool_name: &str,
+) -> Result<Vec<u8>, ToolResult> {
+    if size > limit as u64 {
+        return Err(tool_file_size_error(tool_name, limit));
     }
+    let mut bytes = Vec::with_capacity(size as usize);
+    std::fs::File::open(path)
+        .and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|error| ToolResult::error(format!("Error: Cannot read file: {error}")))?;
+    if bytes.len() > limit {
+        return Err(tool_file_size_error(tool_name, limit));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn read_symbol_source(path: &Path) -> Result<String, ToolResult> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| ToolResult::error(format!("Error: Cannot read file: {error}")))?;
+    if !metadata.is_file() {
+        return Err(ToolResult::error(
+            "Error: symbols requires a regular file.".into(),
+        ));
+    }
+    let bytes = read_bounded_tool_file(path, metadata.len(), TEXT_FILE_INPUT_LIMIT, "symbols")?;
+    String::from_utf8(bytes)
+        .map_err(|error| ToolResult::error(format!("Error: Cannot read file: {error}")))
 }
 
 fn add_line_numbers(content: &str, start_line: usize) -> String {
@@ -970,6 +1043,14 @@ pub fn prepare_write_file(
     workspace_root: &Path,
     args: &Value,
 ) -> Result<PreparedWriteFile, ToolResult> {
+    prepare_write_file_with_cancel(workspace_root, args, None)
+}
+
+fn prepare_write_file_with_cancel(
+    workspace_root: &Path,
+    args: &Value,
+    cancel: Option<&CancellationToken>,
+) -> Result<PreparedWriteFile, ToolResult> {
     let Some(input) = args.as_object() else {
         return Err(ToolResult::error(
             "Error: write_file arguments must be an object".into(),
@@ -998,7 +1079,7 @@ pub fn prepare_write_file(
             ));
         }
     };
-    let path = resolve_write_target_path(workspace_root, path_str, "write_file")?;
+    let path = resolve_write_target_path(workspace_root, path_str, "write_file", cancel)?;
     // Content normalization is part of the invocation contract.  Base it on
     // the path spelling the caller supplied, not on a second canonical path
     // resolution.  The owner has already resolved and authorized `path`; a
@@ -1022,7 +1103,15 @@ pub fn prepare_write_file(
 }
 
 pub fn write_file(workspace_root: &Path, args: &Value) -> ToolResult {
-    match prepare_write_file(workspace_root, args) {
+    write_file_with_cancel(workspace_root, args, None)
+}
+
+pub(crate) fn write_file_with_cancel(
+    workspace_root: &Path,
+    args: &Value,
+    cancel: Option<&CancellationToken>,
+) -> ToolResult {
+    match prepare_write_file_with_cancel(workspace_root, args, cancel) {
         Ok(prepared) => prepared.apply(),
         Err(error) => error,
     }
@@ -1344,17 +1433,26 @@ pub fn prepare_str_replace(
     workspace_root: &Path,
     args: &Value,
 ) -> Result<PreparedStrReplace, ToolResult> {
-    prepare_str_replace_inner(workspace_root, args)
+    prepare_str_replace_with_cancel(workspace_root, args, None)
+}
+
+fn prepare_str_replace_with_cancel(
+    workspace_root: &Path,
+    args: &Value,
+    cancel: Option<&CancellationToken>,
+) -> Result<PreparedStrReplace, ToolResult> {
+    prepare_str_replace_inner(workspace_root, args, cancel)
         .map_err(ToolResult::with_workspace_mutation_not_applied)
 }
 
 fn prepare_str_replace_inner(
     workspace_root: &Path,
     args: &Value,
+    cancel: Option<&CancellationToken>,
 ) -> Result<PreparedStrReplace, ToolResult> {
     let args = validated_single_edit_args(args)?;
     let path_str = args["path"].as_str().expect("validated single-edit path");
-    let path = resolve_existing_path_for_tool(workspace_root, path_str, "str_replace")?;
+    let path = resolve_existing_path_for_tool(workspace_root, path_str, "str_replace", cancel)?;
     let content = std::fs::read_to_string(&path)
         .map_err(|error| ToolResult::error(format!("Error: Cannot read file: {error}")))?;
     PreparedStrReplace::from_authorized_preimage(path, content, &args)
@@ -1477,14 +1575,22 @@ impl PreparedStrReplace {
     }
 }
 pub fn str_replace(workspace_root: &Path, args: &Value) -> ToolResult {
+    str_replace_with_cancel(workspace_root, args, None)
+}
+
+pub(crate) fn str_replace_with_cancel(
+    workspace_root: &Path,
+    args: &Value,
+    cancel: Option<&CancellationToken>,
+) -> ToolResult {
     let args = match normalize_str_replace_invocation_args(args) {
         Ok(args) => args,
         Err(error) => return error,
     };
     if args.get("edits").and_then(Value::as_array).is_some() {
-        return multi_path_edit(workspace_root, &args);
+        return multi_path_edit(workspace_root, &args, cancel);
     }
-    match prepare_str_replace(workspace_root, &args) {
+    match prepare_str_replace_with_cancel(workspace_root, &args, cancel) {
         Ok(prepared) => prepared.apply(),
         Err(error) => error,
     }
@@ -1549,11 +1655,19 @@ pub fn prepare_multi_edit(
     workspace_root: &Path,
     args: &Value,
 ) -> Result<PreparedMultiEdit, ToolResult> {
+    prepare_multi_edit_with_cancel(workspace_root, args, None)
+}
+
+fn prepare_multi_edit_with_cancel(
+    workspace_root: &Path,
+    args: &Value,
+    cancel: Option<&CancellationToken>,
+) -> Result<PreparedMultiEdit, ToolResult> {
     // This phase only resolves and validates inputs and reads preimages. It
     // cannot mutate the workspace; its boundary is therefore the source of
     // the no-effect fact for every preparation failure, including failures
     // that do not have a caller-recovery classification.
-    prepare_multi_edit_inner(workspace_root, args)
+    prepare_multi_edit_inner(workspace_root, args, cancel)
         .map_err(ToolResult::with_workspace_mutation_not_applied)
 }
 
@@ -1579,10 +1693,11 @@ fn batch_arguments(args: &Value) -> Result<(&str, &[Value]), ToolResult> {
 fn prepare_multi_edit_inner(
     workspace_root: &Path,
     args: &Value,
+    cancel: Option<&CancellationToken>,
 ) -> Result<PreparedMultiEdit, ToolResult> {
     let args = normalize_str_replace_args(args).map_err(ToolResult::error)?;
     let path_str = batch_arguments(&args)?.0;
-    let path = resolve_existing_path_for_tool(workspace_root, path_str, "multi_edit")?;
+    let path = resolve_existing_path_for_tool(workspace_root, path_str, "multi_edit", cancel)?;
     let content = std::fs::read_to_string(&path)
         .map_err(|error| ToolResult::error(format!("Error: Cannot read file: {error}")))?;
     PreparedMultiEdit::from_authorized_preimage(path, content, &args)
@@ -1812,7 +1927,7 @@ pub fn prepare_delete_file(
         Some(p) => p,
         None => return Err(ToolResult::error("Error: Missing 'path' parameter".into())),
     };
-    let path = resolve_existing_path_for_tool(workspace_root, path_str, "delete_file")?;
+    let path = resolve_existing_path_for_tool(workspace_root, path_str, "delete_file", None)?;
 
     if !path.exists() {
         return Err(ToolResult::error(format!(
@@ -1839,11 +1954,20 @@ pub fn prepare_delete_file(
 }
 
 pub fn delete_file(workspace_root: &Path, args: &Value) -> ToolResult {
+    delete_file_with_cancel(workspace_root, args, None)
+}
+
+pub(crate) fn delete_file_with_cancel(
+    workspace_root: &Path,
+    args: &Value,
+    cancel: Option<&CancellationToken>,
+) -> ToolResult {
     let path_str = match args.get("path").and_then(|v| v.as_str()) {
         Some(p) => p,
         None => return ToolResult::error("Error: Missing 'path' parameter".into()),
     };
-    let path = match resolve_existing_path_for_tool(workspace_root, path_str, "delete_file") {
+    let path = match resolve_existing_path_for_tool(workspace_root, path_str, "delete_file", cancel)
+    {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -1891,23 +2015,18 @@ pub fn list_dir(workspace_root: &Path, args: &Value) -> ToolResult {
     // `source-journal`), because opening the primary with a stateful parser
     // can implicitly consume or rewrite the companion.  This is advisory:
     // it never hides files, denies bash, or guesses a format-specific name.
-    let mut companion_groups = Vec::new();
-    for (index, primary) in regular_names.iter().enumerate() {
-        let has_companion = regular_names
-            .iter()
-            .enumerate()
-            .any(|(other_index, other)| {
-                index != other_index
-                    && other
-                        .strip_prefix(primary)
-                        .is_some_and(|suffix| !suffix.is_empty() && is_companion_suffix(suffix))
-            });
-        if has_companion {
-            companion_groups.push(primary.as_str());
+    let names: HashSet<&str> = regular_names.iter().map(String::as_str).collect();
+    let mut companion_groups = HashSet::new();
+    for name in &regular_names {
+        for (index, _) in name.match_indices(['.', '-', '_', '~']) {
+            let prefix = &name[..index];
+            if names.contains(prefix) {
+                companion_groups.insert(prefix);
+            }
         }
     }
+    let mut companion_groups: Vec<_> = companion_groups.into_iter().collect();
     companion_groups.sort_unstable();
-    companion_groups.dedup();
     if !companion_groups.is_empty() {
         result.push(format!(
             "Advisory: related source/companion artifacts detected ({}) — for recovery, forensics, migration, or other stateful inspection, copy and checksum the source and companions before opening them with a parser or CLI; the tool may checkpoint, normalize, truncate, lock, or delete them implicitly.",
@@ -1917,19 +2036,20 @@ pub fn list_dir(workspace_root: &Path, args: &Value) -> ToolResult {
     ToolResult::text(result.join("\n"))
 }
 
-fn is_companion_suffix(suffix: &str) -> bool {
-    suffix
-        .chars()
-        .next()
-        .is_some_and(|first| matches!(first, '.' | '-' | '_' | '~'))
-}
-
 /// Apply multiple edits to a single file atomically (all-or-nothing).
 ///
 /// Each edit must have `old_str` and `new_str`. All edits are validated
 /// first (no partial application). `old_str` must match exactly once.
 pub fn multi_edit(workspace_root: &Path, args: &Value) -> ToolResult {
-    match prepare_multi_edit(workspace_root, args) {
+    multi_edit_with_cancel(workspace_root, args, None)
+}
+
+pub(crate) fn multi_edit_with_cancel(
+    workspace_root: &Path,
+    args: &Value,
+    cancel: Option<&CancellationToken>,
+) -> ToolResult {
+    match prepare_multi_edit_with_cancel(workspace_root, args, cancel) {
         Ok(prepared) => prepared.apply(),
         Err(error) => error,
     }
@@ -2089,8 +2209,12 @@ impl PreparedMultiPathEdit {
     }
 }
 
-fn multi_path_edit(workspace_root: &Path, args: &Value) -> ToolResult {
-    match prepare_multi_path_edit(workspace_root, args) {
+fn multi_path_edit(
+    workspace_root: &Path,
+    args: &Value,
+    cancel: Option<&CancellationToken>,
+) -> ToolResult {
+    match prepare_multi_path_edit_with_cancel(workspace_root, args, cancel) {
         Ok(prepared) => prepared.apply(),
         Err(error) => error,
     }
@@ -2140,6 +2264,14 @@ pub fn prepare_multi_path_edit(
     workspace_root: &Path,
     args: &Value,
 ) -> Result<PreparedMultiPathEdit, ToolResult> {
+    prepare_multi_path_edit_with_cancel(workspace_root, args, None)
+}
+
+fn prepare_multi_path_edit_with_cancel(
+    workspace_root: &Path,
+    args: &Value,
+    cancel: Option<&CancellationToken>,
+) -> Result<PreparedMultiPathEdit, ToolResult> {
     let args = normalize_str_replace_args(args).map_err(ToolResult::error)?;
     let top_path = args.get("path").and_then(Value::as_str);
     let edits = match args.get("edits").and_then(Value::as_array) {
@@ -2172,7 +2304,11 @@ pub fn prepare_multi_path_edit(
         if allow_structural_change {
             scoped.insert("allow_structural_change".to_string(), Value::Bool(true));
         }
-        prepared.push(prepare_multi_edit(workspace_root, &Value::Object(scoped))?);
+        prepared.push(prepare_multi_edit_with_cancel(
+            workspace_root,
+            &Value::Object(scoped),
+            cancel,
+        )?);
     }
 
     PreparedMultiPathEdit::from_authorized_edits(prepared)
@@ -3571,29 +3707,33 @@ mod tests {
         let f = std::fs::File::create(&big_path).unwrap();
         f.set_len((10 * 1024 * 1024 + 1) as u64).unwrap();
 
-        let result = read_file(tmp.path(), &serde_json::json!({"path": "huge.txt"}));
-        assert!(result.is_error, "expected error, got: {}", result.output);
-        assert!(
-            result.output.contains("too large"),
-            "got: {}",
-            result.output
-        );
-        let evidence = result
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("recovery_evidence"))
-            .cloned()
-            .and_then(|value| serde_json::from_value::<astra_core::ToolFailureEvidence>(value).ok())
-            .expect("large-file rejection must preserve structured recovery evidence");
-        assert_eq!(evidence.cause, astra_core::ToolFailureCause::InputTooLarge);
-        assert_eq!(
-            evidence.recovery_actions,
-            vec![
-                astra_core::ToolRecoveryAction::ReadTargetedRange,
-                astra_core::ToolRecoveryAction::SearchBeforeRead,
-                astra_core::ToolRecoveryAction::NarrowScope,
-            ]
-        );
+        for args in [
+            serde_json::json!({"path": "huge.txt"}),
+            serde_json::json!({"path": "huge.txt", "start_line": 1, "end_line": 1}),
+            serde_json::json!({"path": "huge.txt", "outline": true}),
+        ] {
+            let result = read_file(tmp.path(), &args);
+            assert!(result.is_error, "expected error, got: {}", result.output);
+            assert!(
+                result.output.contains("too large"),
+                "got: {}",
+                result.output
+            );
+            let evidence = result
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("recovery_evidence"))
+                .cloned()
+                .and_then(|value| {
+                    serde_json::from_value::<astra_core::ToolFailureEvidence>(value).ok()
+                })
+                .expect("large-file rejection must preserve structured recovery evidence");
+            assert_eq!(evidence.cause, astra_core::ToolFailureCause::InputTooLarge);
+            assert_eq!(
+                evidence.recovery_actions,
+                vec![astra_core::ToolRecoveryAction::SearchBeforeRead]
+            );
+        }
     }
 
     #[test]
@@ -5609,6 +5749,53 @@ mod tests {
     }
 
     #[test]
+    fn path_candidate_budget_counts_empty_directories() {
+        let tmp = TempDir::new().unwrap();
+        for index in 0..3 {
+            std::fs::create_dir(tmp.path().join(format!("dir-{index}"))).unwrap();
+        }
+        let error =
+            workspace_file_identity_candidates(tmp.path(), "missing.txt", "read_file", 2, None)
+                .unwrap_err();
+        assert!(
+            error.output.contains("workspace path search limit"),
+            "{}",
+            error.output
+        );
+        assert!(
+            workspace_file_identity_candidates(tmp.path(), "missing.txt", "read_file", 3, None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn path_candidate_traversal_checks_deadline_and_cancellation() {
+        let error = check_path_candidate_budget("read_file", Instant::now(), None).unwrap_err();
+        assert!(
+            error.output.contains("workspace path search limit"),
+            "{}",
+            error.output
+        );
+        let tmp = TempDir::new().unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let error = workspace_file_identity_candidates(
+            tmp.path(),
+            "missing.txt",
+            "read_file",
+            2,
+            Some(&cancel),
+        )
+        .unwrap_err();
+        assert!(
+            error.output.to_lowercase().contains("cancel"),
+            "{}",
+            error.output
+        );
+    }
+
+    #[test]
     fn list_dir_basic() {
         let tmp = TempDir::new().unwrap();
         std::fs::write(tmp.path().join("a.txt"), "").unwrap();
@@ -5630,6 +5817,30 @@ mod tests {
         assert!(result.output.contains("source.bin-journal"));
         assert!(result.output.contains("related source/companion artifacts"));
         assert!(result.output.contains("copy and checksum"));
+    }
+
+    #[test]
+    fn list_dir_reports_all_delimited_prefixes_in_sorted_order() {
+        let tmp = TempDir::new().unwrap();
+        for name in [
+            "数据~backup",
+            "data.db-wal",
+            "data.db",
+            "数据",
+            "data_db",
+            "data",
+        ] {
+            std::fs::write(tmp.path().join(name), "").unwrap();
+        }
+        std::fs::create_dir(tmp.path().join("data.db-wal-shm")).unwrap();
+        let result = list_dir(tmp.path(), &serde_json::json!({}));
+        assert!(
+            result
+                .output
+                .contains("artifacts detected (data, data.db, 数据)"),
+            "{}",
+            result.output
+        );
     }
 
     #[test]

@@ -255,6 +255,15 @@ lifetime output volume is not retained-context occupancy and no longer reduces
 later reads. The full-file size gate, ranged access, delivered coverage,
 redaction and session-owned artifact handling remain in force.
 
+The shared default file executor caps text inputs to `read_file` and `symbols`
+at 10 MiB. Range and outline reads through this executor use the complete bounded
+source for line numbering and redaction. For larger text files, use `grep` over
+a narrow scope or inspect a smaller source. Missing relative paths can trigger
+a candidate search. This search visits at most 20,000 directory entries, checks
+a two-second budget between filesystem operations, and observes the invocation
+cancellation token when supplied. An exhausted search returns an error before
+any file mutation.
+
 Bash command time is carried by the Server's `command_timeout_cap_ms` request
 metadata. The separate delivery deadline includes callback settlement time and
 must not extend the command budget. Missing or invalid command authority rejects
