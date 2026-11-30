@@ -70,8 +70,6 @@ static SYNC_OUTBOX_RETRY_WAKE: Mutex<Option<SyncOutboxRetryWake>> = Mutex::new(N
 pub(crate) struct CloudAccessIncident {
     snapshot: crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
     reason: SyncOutboxDrainBlocker,
-    // Repeated misses share one UI episode, but an older read cannot settle a newer miss.
-    pending_read: AtomicU64,
 }
 pub(crate) type CloudAccessBlock = Arc<CloudAccessIncident>;
 
@@ -102,6 +100,7 @@ impl CloudAccessIncident {
         if self.is_current()
             && SYNC_OUTBOX_CLOUD_ACCESS
                 .borrow()
+                .block
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(self, current))
         {
@@ -111,8 +110,27 @@ impl CloudAccessIncident {
         }
     }
 }
-static SYNC_OUTBOX_CLOUD_ACCESS: LazyLock<watch::Sender<Option<CloudAccessBlock>>> =
-    LazyLock::new(|| watch::channel(None).0);
+#[derive(Default)]
+pub(crate) struct CloudAccessState {
+    pub(crate) block: Option<CloudAccessBlock>,
+    // Latest backlog read represented by the active missing-token episode.
+    pending_read: u64,
+    // Only backlog reads use this order. Credential outcomes are observed at
+    // lookup completion, under this watcher's write lock.
+    cleared_backlog: Option<(astra_services::OwnerScope, u64)>,
+}
+
+impl CloudAccessState {
+    fn cleared_through(&self, owner: &astra_services::OwnerScope) -> u64 {
+        self.cleared_backlog
+            .as_ref()
+            .filter(|(scope, _)| scope == owner)
+            .map_or(0, |(_, order)| *order)
+    }
+}
+
+static SYNC_OUTBOX_CLOUD_ACCESS: LazyLock<watch::Sender<CloudAccessState>> =
+    LazyLock::new(|| watch::channel(CloudAccessState::default()).0);
 // The active owner has a bounded, process-local notice snapshot. Counters
 // survive a blocked TUI without queuing every health transition or rereading
 // historical records. Recovery re-arms at the producer, before coalescing.
@@ -153,7 +171,6 @@ struct SyncNoticeState {
     unbound_projection_failure: Option<u64>,
     projection_failures: u64,
     journal_revision: u64,
-    token_recovered_through: u64,
     retry_notices: u64,
     last_retry_count: u32,
     retrying: bool,
@@ -371,6 +388,7 @@ impl SyncNoticeChannel {
         // failure may not re-arm a retry notice after another drain pauses delivery.
         let access = SYNC_OUTBOX_CLOUD_ACCESS.borrow();
         let can_retry = !access
+            .block
             .as_ref()
             .is_some_and(|block| block.pauses(auth) || block.missing_for(auth));
         self.update_observed(owner, |state, generation| {
@@ -491,21 +509,25 @@ pub(crate) async fn check_startup_outbox_health(owner: &astra_services::OwnerSco
     }
 }
 
-pub(crate) fn subscribe_sync_cloud_access() -> watch::Receiver<Option<CloudAccessBlock>> {
+pub(crate) fn subscribe_sync_cloud_access() -> watch::Receiver<CloudAccessState> {
     SYNC_OUTBOX_CLOUD_ACCESS.subscribe()
 }
 
 pub(crate) fn sync_cloud_access_is_blocked(
     snapshot: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
 ) -> bool {
-    if let Some(block) = SYNC_OUTBOX_CLOUD_ACCESS.borrow().as_ref()
+    if let Some(block) = SYNC_OUTBOX_CLOUD_ACCESS.borrow().block.as_ref()
         && &block.snapshot == snapshot
     {
         return block.pauses(snapshot);
     }
     SYNC_OUTBOX_CLOUD_ACCESS.send_if_modified(|current| {
-        if current.as_ref().is_some_and(|block| !block.is_current()) {
-            *current = None;
+        if current
+            .block
+            .as_ref()
+            .is_some_and(|block| !block.is_current())
+        {
+            current.block = None;
             true
         } else {
             false
@@ -533,9 +555,12 @@ fn set_sync_cloud_access_blocker(
     let incident = CloudAccessIncident {
         snapshot: snapshot.clone(),
         reason,
-        pending_read: AtomicU64::new(pending_read.unwrap_or_default()),
     };
-    SYNC_OUTBOX_CLOUD_ACCESS.send_if_modified(|blocked| {
+    SYNC_OUTBOX_CLOUD_ACCESS.send_if_modified(|state| {
+        if pending_read.is_some_and(|read| read <= state.cleared_through(&snapshot.owner_scope)) {
+            return false;
+        }
+        let blocked = &mut state.block;
         if !incident.is_current()
             || blocked.as_ref().is_some_and(|block| {
                 block.pauses(snapshot)
@@ -546,47 +571,40 @@ fn set_sync_cloud_access_blocker(
         {
             return false;
         }
-        let mut current = false;
-        SYNC_OUTBOX_NOTICES.update(&snapshot.owner_scope, |state| {
-            current = pending_read.is_none_or(|order| order > state.token_recovered_through);
-            if current {
-                state.retrying = false;
-            }
-        });
-        if !current {
-            return false;
-        }
+        SYNC_OUTBOX_NOTICES.update(&snapshot.owner_scope, |state| state.retrying = false);
         if let Some(order) = pending_read
-            && let Some(active) = blocked
+            && blocked
                 .as_ref()
-                .filter(|block| block.missing_for(snapshot) && block.is_current())
+                .is_some_and(|block| block.missing_for(snapshot) && block.is_current())
         {
-            active.pending_read.fetch_max(order, Ordering::Relaxed);
+            state.pending_read = state.pending_read.max(order);
             return false;
         }
+        state.pending_read = pending_read.unwrap_or_default();
         *blocked = Some(Arc::new(incident));
         true
     });
 }
 
-// Both a usable token and a fully settled queue supersede a token miss inferred
-// from the same or an earlier backlog. Apply creation and recovery under the
-// same lock order; comparing the current incident's read preserves newer misses.
-fn record_token_recovery(
+// A usable credential supersedes the current miss even if another record is
+// still leased. An empty backlog only supersedes misses based on older reads.
+fn recover_sync_cloud_access(
     auth: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
-    order: u64,
+    empty_read: Option<u64>,
 ) {
-    SYNC_OUTBOX_CLOUD_ACCESS.send_if_modified(|current| {
+    SYNC_OUTBOX_CLOUD_ACCESS.send_if_modified(|state| {
         if !auth.is_current() {
             return false;
         }
-        SYNC_OUTBOX_NOTICES.update(&auth.owner_scope, |state| {
-            state.token_recovered_through = state.token_recovered_through.max(order);
-        });
-        if current.as_ref().is_some_and(|block| {
-            block.missing_for(auth) && block.pending_read.load(Ordering::Relaxed) <= order
+        if let Some(order) = empty_read
+            && order > state.cleared_through(&auth.owner_scope)
+        {
+            state.cleared_backlog = Some((auth.owner_scope.clone(), order));
+        }
+        if state.block.as_ref().is_some_and(|block| {
+            block.missing_for(auth) && empty_read.is_none_or(|order| state.pending_read <= order)
         }) {
-            *current = None;
+            state.block = None;
             return true;
         }
         false
@@ -607,7 +625,7 @@ async fn read_delivery_status(
     })
     .await?;
     if status.pending == 0 && status.in_flight == 0 {
-        record_token_recovery(auth, order);
+        recover_sync_cloud_access(auth, Some(order));
     }
     Ok((status, order))
 }
@@ -616,11 +634,9 @@ pub(crate) fn clear_sync_cloud_access() {
     // A new login must also wake workers using the previous credentials, even
     // if the old credentials had not yet received an access rejection.
     let owner = astra_services::local_owner_scope();
-    SYNC_OUTBOX_CLOUD_ACCESS.send_modify(|current| {
-        SYNC_OUTBOX_NOTICES.update(&owner, |state| {
-            state.token_recovered_through = next_sync_observation()
-        });
-        *current = None;
+    SYNC_OUTBOX_CLOUD_ACCESS.send_modify(|state| {
+        state.cleared_backlog = Some((owner, next_sync_observation()));
+        state.block = None;
     });
 }
 
@@ -1809,6 +1825,24 @@ pub(crate) async fn try_drain_sync_outbox(limit: usize) -> SyncOutboxDrainReport
     try_drain_sync_outbox_for_snapshot(limit, &auth_snapshot).await
 }
 
+// The caller holds the credential lock; reaching the replacement watcher proves
+// this drain read its backlog and is suspended in credential acquisition.
+#[cfg(test)]
+pub(crate) async fn start_drain_waiting_for_token(
+    snapshot: crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
+) -> tokio::task::JoinHandle<SyncOutboxDrainReport> {
+    let readers = SYNC_OUTBOX_CLOUD_ACCESS.receiver_count();
+    let slow = tokio::spawn(async move { try_drain_sync_outbox_for_snapshot(10, &snapshot).await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while SYNC_OUTBOX_CLOUD_ACCESS.receiver_count() <= readers {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("drain must be waiting for its credential");
+    slow
+}
+
 async fn try_drain_sync_outbox_for_snapshot(
     limit: usize,
     auth_snapshot: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
@@ -1883,10 +1917,9 @@ async fn drain_sync_outbox_for_snapshot(
             return report;
         }
     };
-    let token = sync_access_token(auth_snapshot).await;
+    let token = sync_access_token(auth_snapshot, pending_read).await;
     let Some(token) = token else {
         if auth_snapshot.is_current() {
-            set_sync_cloud_access_blocker(auth_snapshot, Some(pending_read));
             report.blocker = Some(SyncOutboxDrainBlocker::MissingAccessToken);
             tracing::debug!(
                 target: "astra_cli::cloud_sync",
@@ -1898,7 +1931,6 @@ async fn drain_sync_outbox_for_snapshot(
     if !auth_snapshot.is_current() {
         return report;
     }
-    record_token_recovery(auth_snapshot, pending_read);
     let client = match astra_thin_client::ThinClient::new(&cloud_base, Some(token.clone())) {
         Ok(client) => match &auth_snapshot.native_binding {
             Some(binding) => client.with_bearer_provider(binding.clone()),
@@ -2241,6 +2273,7 @@ fn pause_service_delivery(retry_delay_ms: &AtomicU64, delay: Option<Duration>) {
 
 async fn sync_access_token(
     snapshot: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
+    pending_read: u64,
 ) -> Option<String> {
     tokio::select! {
         biased;
@@ -2250,7 +2283,14 @@ async fn sync_access_token(
             } else {
                 snapshot.access_token().await
             }
-        } => token,
+        } => {
+            if token.is_some() {
+                recover_sync_cloud_access(snapshot, None);
+            } else {
+                set_sync_cloud_access_blocker(snapshot, Some(pending_read));
+            }
+            token
+        },
         () = wait_for_sync_owner_replacement(Some(snapshot)) => None,
     }
 }
@@ -4402,7 +4442,10 @@ mod tests {
         let old_pair = binding.pair.lock().await;
         let (waiting_tx, waiting_rx) = tokio::sync::oneshot::channel();
         let resolver = tokio::spawn(async move {
-            let mut token = Box::pin(super::sync_access_token(&snapshot));
+            let mut token = Box::pin(super::sync_access_token(
+                &snapshot,
+                super::next_sync_observation(),
+            ));
             let mut waiting_tx = Some(waiting_tx);
             std::future::poll_fn(|cx| {
                 let result = token.as_mut().poll(cx);
@@ -5064,15 +5107,26 @@ mod tests {
                 tokio::task::yield_now().await;
                 let snapshot = cli_owner_auth_snapshot();
                 let order = super::next_sync_observation();
+                let earlier_pending = super::next_sync_observation();
                 let next = super::next_sync_observation();
                 super::set_sync_cloud_access_blocker(&snapshot, Some(order));
                 super::set_sync_cloud_access_blocker(&snapshot, Some(next));
-                super::record_token_recovery(&snapshot, order);
-                assert!(super::SYNC_OUTBOX_CLOUD_ACCESS.borrow().is_some());
+                super::recover_sync_cloud_access(&snapshot, Some(order));
+                assert!(super::SYNC_OUTBOX_CLOUD_ACCESS.borrow().block.is_some());
                 assert!(!super::sync_cloud_access_is_blocked(&snapshot));
+                // A successful lookup can finish after a miss from a later backlog
+                // read. Conversely, an earlier backlog may finish its lookup last.
+                super::recover_sync_cloud_access(&snapshot, None);
+                assert!(super::SYNC_OUTBOX_CLOUD_ACCESS.borrow().block.is_none());
+                super::set_sync_cloud_access_blocker(&snapshot, Some(earlier_pending));
+                assert!(super::SYNC_OUTBOX_CLOUD_ACCESS.borrow().block.is_some());
                 super::block_sync_cloud_access(&snapshot);
-                super::record_token_recovery(&snapshot, next);
-                let rejected = super::SYNC_OUTBOX_CLOUD_ACCESS.borrow().clone().unwrap();
+                super::recover_sync_cloud_access(&snapshot, None);
+                let rejected = super::SYNC_OUTBOX_CLOUD_ACCESS
+                    .borrow()
+                    .block
+                    .clone()
+                    .unwrap();
                 super::set_sync_cloud_access_blocker(&snapshot, Some(next));
                 assert!(rejected.current_message().is_some());
                 assert!(super::sync_cloud_access_is_blocked(&snapshot));
@@ -5110,7 +5164,7 @@ mod tests {
                 assert!(rejected.current_message().is_none());
                 // A pre-login lookup may finish after explicit sign-in but before a new drain.
                 super::set_sync_cloud_access_blocker(&snapshot, Some(next));
-                assert!(super::SYNC_OUTBOX_CLOUD_ACCESS.borrow().is_none());
+                assert!(super::SYNC_OUTBOX_CLOUD_ACCESS.borrow().block.is_none());
             });
         });
     }
@@ -5146,26 +5200,19 @@ mod tests {
         std::fs::create_dir(&path).unwrap(); // A transient read error preserves the login binding.
         super::clear_sync_cloud_access();
         let mut notices = super::subscribe_sync_cloud_access();
-        let readers = super::SYNC_OUTBOX_CLOUD_ACCESS.receiver_count();
         let store = SyncOutboxStore::local();
+        let delivery = super::subscribe_sync_outbox_notices();
+        let empty = super::try_drain_sync_outbox_for_snapshot(10, &auth).await;
+        assert!(empty.status_read && empty.remaining_unconfirmed == 0);
+        assert!(!delivery.receiver.has_changed().unwrap());
+        assert!(!notices.has_changed().unwrap());
         let enqueue = |value| {
             store
                 .enqueue_journal_event(JournalEvent::config_change(Some("peer"), "model", value))
                 .unwrap()
         };
         enqueue("old");
-        let pending = auth.clone();
-        let slow =
-            tokio::spawn(
-                async move { super::try_drain_sync_outbox_for_snapshot(10, &pending).await },
-            );
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while super::SYNC_OUTBOX_CLOUD_ACCESS.receiver_count() == readers {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("first drain must be waiting for its credential");
+        let slow = super::start_drain_waiting_for_token(auth.clone()).await;
         let old = store.ready_records(1).unwrap().pop().unwrap();
         store
             .acknowledge(&old.record_id, Some(&old.payload_hash))
@@ -5192,6 +5239,7 @@ mod tests {
         assert!(
             notices
                 .borrow_and_update()
+                .block
                 .as_ref()
                 .unwrap()
                 .current_message()

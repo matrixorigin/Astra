@@ -189,7 +189,10 @@ A missing token also retires the automatic-retry warning. A later wake can
 probe for credentials again. Observing zero pending and zero in-flight
 records clears the missing-token warning even if a peer delivered them. A token
 lookup based on an earlier backlog cannot reopen it. Restoring credentials for
-the same profile and account can also clear this warning on the next delivery.
+the same profile and account clears this warning when a lookup obtains a usable
+credential, even with outstanding peer leases. Overlapping lookups publish
+their results as they resolve. A later miss on outstanding work can warn again.
+Healthy reads and lookups without a warning transition do not wake the UI.
 These presentation checks never grant access to deliver under a different binding.
 The HTTP access pause is process-local: restart probes once
 again, while changes made by another process or silent permission changes do

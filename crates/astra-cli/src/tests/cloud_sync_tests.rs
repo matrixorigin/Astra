@@ -843,6 +843,86 @@ async fn check_access_failure_retires_retry(missing_token: bool) {
 
 #[serial_test::serial]
 #[tokio::test]
+async fn overlapping_credential_lookups_recover_with_an_outstanding_peer_lease() {
+    use crate::cli::cli_config::cli_utils::{cli_owner_auth_snapshot, credentials_path};
+    let temp = tempfile::tempdir().unwrap();
+    let _journal = ProcessJournalDirGuard::new(temp.path());
+    let server = MockServer::start().await;
+    let _api = EnvVarGuard::set("ASTRA_API_URL", &server.uri());
+    let _auth = install_test_cloud_auth(Some("token"));
+    cloud_sync::clear_sync_cloud_access();
+    let mut warnings = crate::tui::SyncWarningProbe::subscribe();
+    let store = SyncOutboxStore::local();
+    let enqueue = |session| {
+        store
+            .enqueue_journal_event(session_journal::JournalEvent::config_change(
+                Some(session),
+                "model",
+                "test",
+            ))
+            .unwrap()
+    };
+    enqueue("leased");
+    assert_eq!(store.claim_ready_records(1, usize::MAX).unwrap().len(), 1);
+    enqueue("deliver");
+    let ready = store.ready_records(1).unwrap();
+    Mock::given(method("POST"))
+        .and(path("/sync/outbox/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "schema_version": 1, "acks": event_acks(&ready, "created"), "rejections": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let auth = cli_owner_auth_snapshot();
+    let held = auth.legacy_binding.as_ref().unwrap().pair.lock().await;
+    let slow = cloud_sync::start_drain_waiting_for_token(auth.clone()).await;
+    let credentials = credentials_path();
+    let saved = temp.path().join("saved-credentials");
+    let interrupt = || {
+        std::fs::rename(&credentials, &saved).unwrap();
+        // An unreadable store fails lookup without revoking the active binding.
+        std::fs::create_dir(&credentials).unwrap();
+    };
+    let restore = || {
+        std::fs::remove_dir(&credentials).unwrap();
+        std::fs::rename(&saved, &credentials).unwrap();
+    };
+    interrupt();
+    let miss = cloud_sync::try_drain_sync_outbox(10).await;
+    assert_eq!(
+        miss.blocker,
+        Some(cloud_sync::SyncOutboxDrainBlocker::MissingAccessToken)
+    );
+    let queued = tokio::time::timeout(std::time::Duration::from_secs(3), warnings.queued())
+        .await
+        .unwrap()
+        .unwrap();
+    restore();
+    drop(held);
+    assert_eq!(slow.await.unwrap().acked, 1);
+    assert_eq!(store.status().unwrap().in_flight, 1);
+    assert!(queued().is_none());
+
+    // The peer lease still exists. A genuinely newer miss starts a new episode.
+    enqueue("next");
+    interrupt();
+    assert_eq!(
+        cloud_sync::try_drain_sync_outbox(10).await.blocker,
+        miss.blocker
+    );
+    assert!(
+        next_warning(&mut warnings)
+            .await
+            .contains("no authenticated cloud token")
+    );
+    restore();
+    cloud_sync::clear_sync_cloud_access();
+}
+
+#[serial_test::serial]
+#[tokio::test]
 async fn rate_limit_pauses_newly_queued_sessions_until_the_server_deadline() {
     let temp = tempfile::tempdir().unwrap();
     let _guard = ProcessJournalDirGuard::new(temp.path());
@@ -2298,7 +2378,12 @@ async fn drain_empty_sync_outbox_does_not_require_cloud_credentials() {
             .remaining_unconfirmed,
         1
     );
-    assert!(cloud_sync::subscribe_sync_cloud_access().borrow().is_some());
+    assert!(
+        cloud_sync::subscribe_sync_cloud_access()
+            .borrow()
+            .block
+            .is_some()
+    );
     store
         .acknowledge(&record.record_id, Some(&record.payload_hash))
         .unwrap();

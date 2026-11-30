@@ -4068,12 +4068,12 @@ fn accept_owned_tui_event(event: TuiAppEvent, current_turn: Option<&str>) -> Opt
 }
 
 async fn forward_sync_warnings(
-    mut source: tokio::sync::watch::Receiver<Option<crate::cli::cloud_sync::CloudAccessBlock>>,
+    mut source: tokio::sync::watch::Receiver<crate::cli::cloud_sync::CloudAccessState>,
     mut outbox: crate::cli::cloud_sync::SyncOutboxNotices,
     output: tokio::sync::mpsc::Sender<TuiAppEvent>,
 ) {
     loop {
-        let blocked = source.borrow_and_update().clone();
+        let blocked = source.borrow_and_update().block.clone();
         if let Some(incident) = blocked
             && output
                 .send(TuiAppEvent::CloudSyncAccessBlocked(incident))
@@ -30592,7 +30592,7 @@ mod tests {
         observer.abort();
         let _ = observer.await;
 
-        let (_access_tx, access_rx) = tokio::sync::watch::channel(None);
+        let (_access_tx, access_rx) = tokio::sync::watch::channel(Default::default());
         let (output, events) = tokio::sync::mpsc::channel(1);
         let observer = tokio::spawn(forward_sync_warnings(
             access_rx,
@@ -30614,7 +30614,7 @@ mod tests {
         let owner = astra_services::local_owner_scope();
         report_new_sync_terminal(&owner, 99);
         let notices = subscribe_sync_outbox_notices();
-        let (_access, access_rx) = tokio::sync::watch::channel(None);
+        let (_access, access_rx) = tokio::sync::watch::channel(Default::default());
         let (output, mut events) = tokio::sync::mpsc::channel(1);
         output
             .try_send(TuiAppEvent::SystemWarning("output already full".into()))
