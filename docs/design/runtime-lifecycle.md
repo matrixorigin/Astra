@@ -265,6 +265,21 @@ transaction. Execution starts only within the original committed owner lease
 window. Prior-history restoration excludes the current Run's opening input, which
 becomes history for subsequent Runs.
 
+Fresh root execution also restores exact immutable inputs from earlier interrupted
+roots admitted against the same unfinished Context turn. This includes a first
+Run with no canonical head and an executor fenced after tool rounds. Root identity,
+Session, branch and authority epochs remain checked; explicitly revoked Context is
+not reintroduced. Inputs are read in admission order in one bounded batch, without
+per-historical-Run queries or recovery writes. Oversized recovery fails explicitly
+rather than silently dropping accepted input. Recovered inputs are part of the new
+Run's delta, not its already-committed prefix; its normal atomic terminal commit
+advances the turn and prevents duplicate recovery. Idle compaction preserves the
+unfinished turn. This recovery remembers accepted requests; it does not recreate
+uncommitted assistant/tool messages, infer external effects, or adopt executable
+checkpoint custody. A required runtime observation exposes that execution history
+is unavailable and external effects are unknown, requiring verification before
+repeating actions. Tools must obtain fresh execution authority as usual.
+
 Selected Web detail reads use `GET /sessions/{id}/transcript?scope=conversation`.
 The transcript owner composes committed root/runless history and immutable root
 opening inputs by Session/Run/source identity. Early failure or cancellation

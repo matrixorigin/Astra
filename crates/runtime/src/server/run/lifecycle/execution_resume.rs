@@ -328,6 +328,8 @@ impl AgenticRunLifecycleService {
             authority: proof.receipt().authority.clone(),
             opening_hash: proof.run().opening_hash.clone(),
             prior_messages: Vec::new(),
+            uncommitted_inputs: Vec::new(),
+            _input_recovery_permit: None,
             authorized_session_ids: None,
             had_canonical_head: proof.receipt().authority.base_head.is_some(),
             _weighted_permit: weighted,

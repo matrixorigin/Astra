@@ -962,6 +962,111 @@ impl<T> StagedCoordinatorMutation<T> {
 }
 
 impl DatabaseSessionContextCoordinator {
+    /// Accepted root inputs outlive the executor, even when no terminal
+    /// Context delta could be committed. Only inputs admitted against this
+    /// unfinished turn belong in its successor's delta. A successful Context
+    /// commit advances the turn, so it also retires this read without a second
+    /// mutable recovery cursor. Idle compaction does not advance the turn.
+    ///
+    /// This reads immutable admission facts, never executable checkpoints or
+    /// inferred tool outcomes. Explicitly revoked Context stays revoked.
+    pub async fn materialize_uncommitted_run_inputs(
+        &self,
+        authority: &RunContextAuthority,
+    ) -> Result<Vec<Value>, SessionContextCoordinatorError> {
+        authority.validate()?;
+        let rows = sqlx::query(
+            "WITH candidates AS (
+                SELECT r.user_id, r.session_id, r.run_id, r.created_at,
+                       r.opening_hash, r.context_admission_hash,
+                       o.opening_events_json, o.opening_context_json,
+                       OCTET_LENGTH(o.opening_events_json) +
+                           OCTET_LENGTH(o.opening_context_json) AS stored_bytes
+                FROM agent_runs r
+                JOIN agent_run_openings o ON o.user_id = r.user_id
+                    AND o.session_id = r.session_id AND o.run_id = r.run_id
+                JOIN agent_runs current_run ON current_run.user_id = r.user_id
+                    AND current_run.session_id = r.session_id AND current_run.run_id = ?
+                WHERE r.user_id = ? AND r.session_id = ?
+                    AND r.parent_run_id IS NULL AND r.depth = 0
+                    AND r.run_id <> current_run.run_id AND r.created_at <= current_run.created_at
+                    AND (r.status IN ('failed', 'cancelled') OR
+                        (r.status = 'paused' AND r.owner_pod_id IS NULL))
+                    AND r.context_admission_hash IS NOT NULL
+                    AND CAST(JSON_UNQUOTE(JSON_EXTRACT(o.opening_context_json,
+                        '$.context_authority.turn')) AS SIGNED) = ?
+                    AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(r.terminal_receipt_json,
+                        '$.receipt.context.disposition')), '') NOT IN ('advanced', 'revoked')
+                ORDER BY r.created_at, r.run_id LIMIT 201
+            ), budgeted AS (
+                SELECT c.*, SUM(stored_bytes) OVER (PARTITION BY user_id, session_id
+                    ORDER BY created_at, run_id ROWS UNBOUNDED PRECEDING) AS history_bytes
+                FROM candidates c
+            )
+            SELECT user_id, session_id, run_id, opening_hash, context_admission_hash,
+                CAST(history_bytes AS SIGNED) AS history_bytes,
+                CASE WHEN history_bytes <= ? THEN opening_events_json ELSE NULL END AS opening_events_json,
+                CASE WHEN history_bytes <= ? THEN opening_context_json ELSE NULL END AS opening_context_json,
+                CASE WHEN history_bytes <= ? THEN 1 ELSE 0 END AS opening_body_loaded
+            FROM budgeted ORDER BY created_at, run_id",
+        )
+        .bind(&authority.run_id)
+        .bind(&authority.key.owner_user_id)
+        .bind(&authority.key.session_id)
+        .bind(i64::from(authority.turn))
+        .bind(MAX_CONTEXT_CONTENT_BYTES)
+        .bind(MAX_CONTEXT_CONTENT_BYTES)
+        .bind(MAX_CONTEXT_CONTENT_BYTES)
+        .fetch_all(self.pool.get())
+        .await
+        .map_err(|source| database_error("load_uncommitted_Run_inputs", source))?;
+        if rows.len() > 200 {
+            return Err(SessionContextCoordinatorError::ResourceLimit(
+                "uncommitted Run inputs exceed the history admission limit",
+            ));
+        }
+        let mut messages = Vec::with_capacity(rows.len());
+        for row in rows {
+            if database_u64(&row, "history_bytes")? > MAX_CONTEXT_CONTENT_BYTES {
+                return Err(SessionContextCoordinatorError::ResourceLimit(
+                    "uncommitted Run inputs exceed the Context byte limit",
+                ));
+            }
+            let opening = crate::runs::decode_loaded_run_opening(&row)
+                .map_err(SessionContextCoordinatorError::NeedsRepair)?
+                .ok_or_else(|| {
+                    SessionContextCoordinatorError::NeedsRepair(
+                        "accepted Run input has no immutable opening".into(),
+                    )
+                })?;
+            let input = opening.input().ok_or_else(|| {
+                SessionContextCoordinatorError::NeedsRepair("accepted Run has no input".into())
+            })?;
+            let source = input.context_authority.as_ref().ok_or_else(|| {
+                SessionContextCoordinatorError::NeedsRepair(
+                    "accepted Run has no Context base".into(),
+                )
+            })?;
+            source.validate()?;
+            let run_id: String = row
+                .try_get("run_id")
+                .map_err(|source| database_error("decode_uncommitted_Run_identity", source))?;
+            if source.key != authority.key
+                || source.run_id != run_id
+                || source.turn != authority.turn
+            {
+                return Err(SessionContextCoordinatorError::NeedsRepair(
+                    "uncommitted Run input belongs to another Context".into(),
+                ));
+            }
+            if source.authority_epochs != authority.authority_epochs {
+                continue;
+            }
+            messages.push(serde_json::json!({"role":"user","content":input.original_input}));
+        }
+        Ok(messages)
+    }
+
     async fn commit_turn_inner(
         &self,
         reservation: &TurnReservationV1,

@@ -535,6 +535,7 @@ pub(crate) enum RuntimeAuthorityKind {
     ExecutionTimeBudget,
     OutputCapContinuation,
     ArtifactRecovery,
+    InterruptedRunInputRecovery,
     RuntimeContextSnapshot,
 }
 
@@ -574,6 +575,7 @@ impl RuntimeAuthorityKind {
             Self::ExecutionTimeBudget => "execution_time_budget",
             Self::OutputCapContinuation => "output_cap_continuation",
             Self::ArtifactRecovery => "artifact_recovery",
+            Self::InterruptedRunInputRecovery => "interrupted_run_input_recovery",
             Self::RuntimeContextSnapshot => "runtime_context_snapshot",
         }
     }
@@ -1183,6 +1185,23 @@ pub(crate) fn required_append_only_runtime_authority_message(
     required_runtime_preamble_message(text, kind, lifetime)
         .map(into_append_only_runtime_authority)
         .transpose()
+}
+
+pub(crate) fn interrupted_run_input_recovery_message()
+-> Result<Value, AppendOnlyRuntimeAuthorityError> {
+    let observation = serde_json::json!({
+        "schema": "interrupted_run_input_recovery.v1",
+        "accepted_requests": "restored",
+        "uncommitted_execution_history": "not_restored",
+        "external_effects": "unknown",
+        "boundary_instruction": "Earlier accepted requests were recovered after execution stopped before its conversation state was committed. This does not prove that their tools did not run. Verify persisted results and relevant external state before repeating actions; do not infer completion or replay saved tool calls."
+    });
+    required_append_only_runtime_authority_message(
+        &observation.to_string(),
+        RuntimeAuthorityKind::InterruptedRunInputRecovery,
+        astra_turn_types::RuntimeAuthorityLifetime::CurrentUserTurn,
+    )?
+    .ok_or(AppendOnlyRuntimeAuthorityError::MissingTextContent)
 }
 
 pub(crate) fn append_only_runtime_authority_is_redundant(
