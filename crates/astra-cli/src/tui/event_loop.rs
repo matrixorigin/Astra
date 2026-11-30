@@ -1403,16 +1403,17 @@ async fn ensure_work_start_session(
     if let Some(session_id) = session_id.filter(|value| !value.trim().is_empty()) {
         return Ok(session_id);
     }
+    let body = crate::cli::slash::slash_state::session_create_body(
+        token,
+        serde_json::json!({
+            "title": "Work",
+            "metadata": {
+                "created_by": "tui_work_start"
+            }
+        }),
+    );
     let raw = api
-        .post_sessions_json(
-            token,
-            &serde_json::json!({
-                "title": "Work",
-                "metadata": {
-                    "created_by": "tui_work_start"
-                }
-            }),
-        )
+        .post_sessions_json(token, &body)
         .await
         .map_err(|error| format!("Could not create a durable Session: {error}"))?;
     serde_json::from_str::<serde_json::Value>(&raw)

@@ -2,6 +2,19 @@ use crate::cli::{
     cli_config::cli_utils::{map_thin_err, urlencoding},
     session::session_state::SessionState,
 };
+// Astra resolves MOI Bearer credentials as Provider requests. Generate a new
+// reference for each creation intent; the server still authorizes the credential.
+pub(crate) fn session_create_body(token: &str, mut body: serde_json::Value) -> serde_json::Value {
+    if token.starts_with("moi-user-token-v1.")
+        && let Some(fields) = body.as_object_mut()
+    {
+        fields
+            .entry("client_session_ref")
+            .or_insert_with(|| serde_json::Value::String(uuid::Uuid::new_v4().to_string()));
+    }
+    body
+}
+
 /// Create a fresh server session without publishing it as the profile's
 /// resumable session yet. The identity is provisional until its first turn is
 /// durably admitted; this prevents an admission failure from making an empty
@@ -11,7 +24,7 @@ pub(crate) async fn create_server_session_identity(
     token: &str,
 ) -> Result<String, String> {
     let body = api
-        .post_sessions_json(token, &serde_json::json!({}))
+        .post_sessions_json(token, &session_create_body(token, serde_json::json!({})))
         .await
         .map_err(map_thin_err)?;
     let value: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
@@ -423,7 +436,34 @@ pub(crate) fn parse_reflection_report(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_reflect_args, parse_reflection_report, render_reflect_diff};
+    use super::{
+        parse_reflect_args, parse_reflection_report, render_reflect_diff, session_create_body,
+    };
+
+    #[test]
+    fn moi_session_create_adds_a_distinct_reference_and_preserves_the_payload() {
+        let token = "moi-user-token-v1.synthetic.signature";
+        let body =
+            serde_json::json!({"title": "Work", "metadata": {"created_by": "tui_work_start"}});
+        let first = session_create_body(token, body.clone());
+        let second = session_create_body(token, body);
+        let reference = first["client_session_ref"].as_str().unwrap();
+
+        assert!(uuid::Uuid::parse_str(reference).is_ok());
+        assert_ne!(first["client_session_ref"], second["client_session_ref"]);
+        assert_eq!(first["title"], "Work");
+        assert_eq!(first["metadata"]["created_by"], "tui_work_start");
+        assert_eq!(session_create_body(token, first.clone()), first);
+    }
+
+    #[test]
+    fn first_party_session_create_preserves_the_existing_request() {
+        let body = serde_json::json!({"title": "Work"});
+        assert_eq!(
+            session_create_body("synthetic-first-party", body.clone()),
+            body
+        );
+    }
 
     #[test]
     fn parse_reflect_args_recognises_diff_branch() {
