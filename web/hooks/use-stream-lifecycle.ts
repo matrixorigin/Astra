@@ -86,23 +86,13 @@ function isWorkspaceSelectionError(error: unknown): error is WebApiError {
   );
 }
 
-function hasCompletedAssistantAfterUser(
-  detail: ChatDetail,
-  userMessageId: string,
-) {
-  const userIndex = detail.messages.findIndex((m) => m.id === userMessageId);
-  if (userIndex === -1) return false;
-  for (let i = userIndex + 1; i < detail.messages.length; i++) {
-    const message = detail.messages[i];
-    if (
-      message.role === "assistant" &&
-      message.status !== "streaming" &&
-      message.content.trim()
-    ) {
-      return true;
-    }
-  }
-  return false;
+function hasSettledTurn(detail: ChatDetail, userMessageId: string, runId: string | null) {
+  if (detail.activeRun) return false;
+  const userIndex = detail.messages.findIndex(message => message.id === userMessageId);
+  return detail.messages.some((message, index) =>
+    message.role === "assistant" && (message.status === "complete" || message.status === "failed") &&
+    (runId && message.runId ? message.runId === runId : userIndex !== -1 && index > userIndex),
+  );
 }
 
 export function canAttachRunStream(status: string | undefined | null) {
@@ -858,16 +848,17 @@ export function useStreamLifecycle(
         setDetail: updateDetail,
         getAssistantId: () => currentAssistantId,
       });
-      let pendingRead: Promise<ChatDetail> | undefined;
+      let pendingRead: Promise<ChatDetail | null> | undefined;
       const readCurrentChat = () => pendingRead ??= getChat(detail.chat.id, signal)
+        .catch(() => null)
         .finally(() => { pendingRead = undefined; });
       if (pendingMessageId) {
         const reconcile = async () => {
           if (!canReceive()) return;
           const timer = reconcileTimerRef.current;
-          const refreshed = await readCurrentChat().catch(() => null);
+          const refreshed = await readCurrentChat();
           if (!canReceive() || reconcileTimerRef.current !== timer) return;
-          if (refreshed && hasCompletedAssistantAfterUser(refreshed, pendingMessageId)) {
+          if (refreshed && hasSettledTurn(refreshed, currentUserId, streamRunId)) {
             stopReconcile();
             setStartingRun(false);
             setStoppingRun(false);
@@ -1125,14 +1116,32 @@ export function useStreamLifecycle(
         if (error instanceof WebApiError && error.code === "stream_observation_interrupted") {
           assistantPatcher.flushNow();
           stopReconcile();
-          let observed = detailRef.current;
-          try {
-            const refreshed = await readCurrentChat();
-            if (!canReceive()) return;
-            observed = refreshed;
-            updateDetail(refreshed);
-          } catch { /* Keep the admitted answer and run when refresh is unavailable. */ }
+          const reusedRead = pendingRead !== undefined;
+          const coversStream = (snapshot: ChatDetail, current: ChatDetail) => {
+            const run = snapshot.activeRun;
+            if (!run) return hasSettledTurn(snapshot, currentUserId, streamRunId);
+            const cursor = run.nextEventIndex;
+            if (!run.assistantMessageId || (streamRunId && run.runId !== streamRunId) || cursor == null) return false;
+            const observedCursor = current.activeRun?.nextEventIndex ?? -1;
+            return cursor > observedCursor || (cursor === observedCursor &&
+              !sameRunBinding(chatRunBinding(snapshot), chatRunBinding(current)));
+          };
+          let refreshed = await readCurrentChat();
           if (!canReceive()) return;
+          let observed = detailRef.current;
+          // A shared poll can predate admission. Only read again if it provided
+          // no usable evidence and the stream did not leave a cursor.
+          if (reusedRead && refreshed && !coversStream(refreshed, observed) && observed.activeRun?.nextEventIndex == null) {
+            refreshed = await readCurrentChat();
+            if (!canReceive()) return;
+            observed = detailRef.current;
+          }
+          if (refreshed && coversStream(refreshed, observed)) {
+            const recovered = refreshed;
+            updateDetail(current => coversStream(recovered, current) ? recovered : current);
+            if (!recovered.activeRun) return;
+            observed = recovered;
+          }
           const binding = streamBinding(observed);
           if (!binding || !scheduleAutoAttachRetry(binding)) addToast(error.detail, "warning");
           return;

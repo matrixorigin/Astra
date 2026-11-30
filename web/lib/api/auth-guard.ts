@@ -1,18 +1,14 @@
-import { NextResponse } from "next/server";
-import { authErrorResponse } from "@/lib/auth/http-error";
+import { authErrorResponse, authRequiredResponse } from "@/lib/auth/http-error";
 import { currentUserContext } from "@/lib/auth/current-user";
 
-export async function requireRuntimeUser(signal?: AbortSignal) {
+export async function requireRuntimeUser() {
   try {
-    const context = await currentUserContext(signal);
+    const context = await currentUserContext();
     if (!context) {
       return {
         user: null,
         client: null,
-        response: NextResponse.json(
-          { error: "AUTH_REQUIRED" },
-          { status: 401 },
-        ),
+        response: authRequiredResponse(),
       };
     }
 

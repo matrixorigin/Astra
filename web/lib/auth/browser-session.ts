@@ -1,9 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { cookies } from "next/headers";
-import {
-  RuntimeClientError,
-  readRuntimeErrorDetail,
-} from "@/lib/runtime-client/errors";
+import { RuntimeClientError, runtimeHttpError } from "@/lib/runtime-client/errors";
 import {
   SESSION_COOKIE,
   SESSION_MAX_AGE,
@@ -70,12 +67,7 @@ async function sessionRequest(
     });
   }
   if (!response.ok) {
-    throw new RuntimeClientError({
-      operation: "browser session",
-      path,
-      status: response.status,
-      detail: await readRuntimeErrorDetail(response),
-    });
+    throw await runtimeHttpError(response, "browser session", path);
   }
   try {
     return await response.json();

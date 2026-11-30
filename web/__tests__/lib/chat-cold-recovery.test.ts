@@ -59,6 +59,7 @@ function setup() {
     headers: { "x-astra-agent-interaction-api-major": "3" },
   }));
   const runtime = Object.assign(new WebRuntimeClient({ accessToken: "synthetic-test" } as never), { sdk, fetchResponse });
+  vi.mocked(currentUserContext).mockResolvedValue({ user: { user_id: "owner", display_name: null }, client: runtime } as never);
   vi.mocked(requireRuntimeUser).mockResolvedValue({ user: { user_id: "owner", display_name: null }, client: runtime, response: null } as never);
   vi.mocked(getRuntimeClient).mockResolvedValue(runtime as never);
   vi.mocked(requireRuntimeClient).mockResolvedValue(runtime as never);
@@ -437,7 +438,7 @@ it("uses one expired deadline for authentication and both cold conversation read
     await reading;
     const signal = runtime.sdk.getSessionConversation.mock.calls[0][3].signal;
     expect(runtime.sdk.listRuntimeSessions.mock.calls[0][1].signal).toBe(signal);
-    expect(requireRuntimeUser).toHaveBeenLastCalledWith(signal);
+    expect(currentUserContext).toHaveBeenLastCalledWith(signal);
     deadline.abort(new DOMException("Test deadline", "TimeoutError"));
     const response = await pending;
     expect(response.status).toBe(504);

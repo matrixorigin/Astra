@@ -2432,8 +2432,9 @@ describe("ChatView deferred-input unhappy paths", () => {
         expect(mockStreamExistingChatRun).toHaveBeenCalledOnce();
         replacement = mockStreamExistingChatRun.mock.calls[0][2].signal;
       }
-      await act(async () => resolveTranscript({ ...makeDetail(null), messages: [userMessage,
-        { ...assistant, content: "Recovered A", status: "complete" }],
+      const persistedUser = mode === "interrupted" ? { ...userMessage, id: "input:root-a" } : userMessage;
+      await act(async () => resolveTranscript({ ...makeDetail(null), messages: [persistedUser,
+        { ...assistant, runId: "root-a", content: "Recovered A", status: "complete" }],
       }));
       if (mode === "replaced") {
         expect(replacement?.aborted).toBe(false);
@@ -2450,6 +2451,70 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(mockStopChatRun).not.toHaveBeenCalled();
     } finally { vi.useRealTimers(); }
   });
+
+  it.each(["missing run", "older cursor", "same cursor", "before receipt"] as const)(
+    "recovers a first POST after a stale conversation read (%s)", async (mode) => {
+      vi.useFakeTimers();
+      const actual = await vi.importActual<typeof import("@/lib/api/chats")>("@/lib/api/chats");
+      mockStreamChatMessage.mockImplementation(actual.streamChatMessage);
+      mockGetChat.mockImplementation(actual.getChat);
+      mockStreamExistingChatRun.mockImplementation(() => new Promise(() => {}));
+      const createdAt = "2026-06-07T00:00:00Z";
+      const user = { id: "pending-user", role: "user" as const, content: "First turn", createdAt, status: "complete" as const };
+      const assistant = { id: "assistant-a", role: "assistant" as const, content: "Partial output after admission",
+        createdAt, status: "streaming" as const };
+      const initial = { ...makeDetail(null), messages: [user], pendingTurn: {
+        messageId: user.id, content: user.content, options: composerPayload.options,
+      } };
+      const run = { runId: "root-a", status: "running", assistantMessageId: assistant.id, nextEventIndex: 8 };
+      const latest = { ...makeDetail(run), messages: [user, assistant] };
+      const stale = mode === "older cursor" || mode === "same cursor"
+        ? { ...makeDetail({ ...run, nextEventIndex: mode === "older cursor" ? 3 : 8 }),
+            messages: [user, { ...assistant, content: "Older output" }] }
+        : { ...makeDetail(null), messages: [user] };
+      let stream!: ReadableStreamDefaultController<Uint8Array>;
+      const body = new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } });
+      let finishRead: (() => void) | undefined;
+      const fetch = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+        if (init?.method === "POST") return Promise.resolve(new Response(body));
+        if (input !== "/api/chats/chat-123") throw new Error("Unexpected request: " + input);
+        return finishRead ? Promise.resolve(Response.json(latest))
+          : new Promise(resolve => { finishRead = () => resolve(Response.json(stale)); });
+      });
+      try {
+        render(<ChatView initial={initial} />);
+        await act(async () => vi.advanceTimersByTimeAsync(3_000));
+        expect(mockGetChat).toHaveBeenCalledOnce();
+        if (mode !== "before receipt") {
+          const events = [
+            { type: "local_messages", assistant_message: { ...assistant, content: "" }, user_message: user },
+            { type: "session_info", session_id: "chat-123", run_id: run.runId },
+            { type: "text_delta", content: assistant.content, index: 6 },
+            { type: "run_input_queued", run_id: run.runId, index: 7 },
+          ];
+          await act(async () => {
+            stream.enqueue(new TextEncoder().encode(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")));
+            await vi.advanceTimersByTimeAsync(100);
+          });
+          expect(screen.getByText(assistant.content)).toBeInTheDocument();
+        }
+        await act(async () => { stream.close(); });
+        expect(mockGetChat).toHaveBeenCalledOnce();
+        await act(async () => { finishRead!(); });
+        await act(async () => vi.advanceTimersByTimeAsync(8_000));
+        expect(screen.getByText(assistant.content)).toBeInTheDocument();
+        expect(screen.queryByText("Older output")).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Stop run" })).toBeEnabled();
+        expect(mockStreamExistingChatRun).toHaveBeenCalledExactlyOnceWith("chat-123", run.runId, expect.anything(),
+          { assistantMessageId: assistant.id, nextEventIndex: 8 });
+        expect(mockGetChat).toHaveBeenCalledTimes(mode === "before receipt" ? 2 : 1);
+        expect(mockStreamChatMessage).toHaveBeenCalledOnce();
+      } finally {
+        fetch.mockRestore();
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("admits one observer in StrictMode and none after immediate unmount", async () => {
     mockStreamExistingChatRun.mockImplementation(() => new Promise(() => {}));

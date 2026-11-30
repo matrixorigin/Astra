@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { AstraApiError } from '@astra/sdk';
 import { requireRuntimeUser } from '@/lib/api/auth-guard';
+import { currentUserContext } from '@/lib/auth/current-user';
+import { authErrorResponse, authRequiredResponse } from '@/lib/auth/http-error';
 import { WEB_CHAT_NOT_FOUND } from '@/lib/api/errors';
 import {
   WEB_SESSION_READ_TIMEOUT_MS,
@@ -23,9 +25,9 @@ export async function GET(request: NextRequest, context: { params: Promise<{ cha
   const signal = AbortSignal.any([request.signal, deadline]);
   let phase = 'authentication';
   try {
-    const auth = await requireRuntimeUser(signal);
+    const auth = await currentUserContext(signal);
     signal.throwIfAborted();
-    if (auth.response) return auth.response;
+    if (!auth) return authRequiredResponse();
 
     phase = 'conversation';
     const detail = await getChatHydrated(auth.user.user_id, chatId, auth.client, signal);
@@ -40,6 +42,7 @@ export async function GET(request: NextRequest, context: { params: Promise<{ cha
     if (!request.signal.aborted) {
       console.warn('astra_web_chat_read_failed', { chat_id: chatId, ...diagnostics });
     }
+    if (!timedOut && phase === 'authentication') return authErrorResponse(error, diagnostics);
     return NextResponse.json({
       error: timedOut ? 'Reading the chat timed out.' : 'Chat details could not be refreshed.',
       ...diagnostics,

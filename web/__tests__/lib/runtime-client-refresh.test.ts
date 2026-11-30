@@ -576,6 +576,39 @@ it.each(["/auth/refresh", "/auth/me"])("reports the Chat deadline when %s stalls
   }
 });
 
+it.each([
+  { path: "/auth/refresh", status: 503 },
+  { path: "/auth/me", status: 503 },
+  { path: "/auth/me", status: 401 },
+])("reports $path HTTP $status at the Chat authentication boundary", async ({ path, status }) => {
+  const auth = runtimeFetch();
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => new URL(String(input)).pathname === path
+    ? Response.json({ error_code: "runtime_busy", detail: "Runtime is overloaded" }, {
+      status, headers: { "x-request-id": "auth-fixture-request" },
+    })
+    : auth(input, init));
+  vi.stubGlobal("fetch", fetch);
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    const response = await chatDetail(new NextRequest("http://web.test/api/chats/session"),
+      { params: Promise.resolve({ chatId: "session" }) });
+    expect(response.status).toBe(status);
+    if (status === 401) {
+      await expect(response.json()).resolves.toEqual({ error: "AUTH_REQUIRED" });
+      expect(warning).not.toHaveBeenCalled();
+    } else {
+      const diagnostics = { code: "runtime_busy", phase: "authentication", http_status: 503, request_id: "auth-fixture-request" };
+      await expect(response.json()).resolves.toEqual({ error: "Runtime is overloaded", ...diagnostics });
+      expect(warning).toHaveBeenCalledExactlyOnceWith("astra_web_chat_read_failed", { chat_id: "session", ...diagnostics });
+    }
+    const paths = path === "/auth/refresh" ? [path] : ["/auth/refresh", path];
+    expect(fetch.mock.calls.map(([input]) => new URL(String(input)).pathname))
+      .toEqual(status === 401 ? [...paths, ...paths] : paths);
+  } finally {
+    warning.mockRestore();
+  }
+});
+
 it.each([[200, 502], [302, 502], [401, 401], [403, 403], [409, 409], [429, 429], [503, 503], [600, 502], [NaN, 502]])(
   "normalizes RuntimeClientError status %s to %s", (status, expected) => {
     expect(new RuntimeClientError({ operation: "test", path: "/", detail: "failure", status }).status).toBe(expected);
