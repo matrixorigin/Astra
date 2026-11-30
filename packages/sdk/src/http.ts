@@ -3,6 +3,7 @@ type AstraErrorBody = {
   error?: unknown;
   message?: unknown;
   code?: unknown;
+  error_code?: unknown;
   category?: unknown;
   retryable?: unknown;
   action_hints?: unknown;
@@ -106,6 +107,7 @@ export function decodeAstraError(response: Response, text: string): DecodedAstra
     }
 
     const body = JSON.parse(text) as AstraErrorBody;
+    const code = stringField(body.code) ?? stringField(body.error_code);
     const actionHints = Array.isArray(body.action_hints)
       ? body.action_hints.filter((value): value is string => typeof value === 'string')
       : undefined;
@@ -114,9 +116,9 @@ export function decodeAstraError(response: Response, text: string): DecodedAstra
         stringField(body.detail) ??
         stringField(body.error) ??
         stringField(body.message) ??
-        stringField(body.code) ??
+        code ??
         statusLine,
-      ...(stringField(body.code) ? { code: stringField(body.code) } : {}),
+      ...(code ? { code } : {}),
       ...(stringField(body.category) ? { category: stringField(body.category) } : {}),
       ...(typeof body.retryable === 'boolean' ? { retryable: body.retryable } : {}),
       ...(actionHints ? { actionHints } : {}),

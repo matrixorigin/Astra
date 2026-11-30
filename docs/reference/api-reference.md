@@ -308,6 +308,11 @@ is acknowledged; ordinary observation uses the run stream.
 {"session_id": "uuid", "user_id": "uuid", "status": "active", "event_count": 0}
 ```
 
+For a new Web Chat, `metadata.source = "web_v1"` and
+`metadata.web_chat_id = "web-<UUID>"` identify one Session for the authenticated
+owner. Repeating that creation returns the existing Session and uses no
+additional creation quota. A deleted Session returns `404` on replay.
+
 ### GET /sessions
 
 Query params include `agent_id`, `session_status`, `exclude_session_status`,

@@ -8,6 +8,7 @@ import {
   PATH_CHAT_STREAM,
   buildQueryString,
   chatRunStreamPath,
+  readAstraError,
   startSseIdleTimeout,
 } from "@astra/sdk";
 import { requireRuntimeUser } from "@/lib/api/auth-guard";
@@ -39,7 +40,6 @@ import {
 import {
   RuntimeClientError,
   WebRuntimeClient,
-  readRuntimeErrorDetail,
   runtimeErrorDetail,
 } from "@/lib/runtime-client";
 import type {
@@ -368,9 +368,10 @@ function proxyRunStream(params: {
             backendAbortController.abort();
             return;
           }
-          const detail = resolvedBackendResponse.ok
-            ? "Astra stream response has no body."
-            : await readRuntimeErrorDetail(resolvedBackendResponse);
+          const upstreamError = resolvedBackendResponse.ok
+            ? undefined
+            : await readAstraError(resolvedBackendResponse);
+          const detail = upstreamError?.detail ?? "Astra stream response has no body.";
           if (clientCancelled) {
             return;
           }
@@ -386,7 +387,9 @@ function proxyRunStream(params: {
             );
             setChatActiveRun(ownerUserId, chatId, undefined);
           }
-          enqueueFrame({ type: "error", message: detail, upstream_status: upstreamStatus });
+          enqueueFrame({ type: "error", message: detail, ...(upstreamError
+            ? { status: resolvedBackendResponse.status, code: upstreamError.code }
+            : { upstream_status: upstreamStatus }) });
           return;
         }
         const actualInteractionProtocol = resolvedBackendResponse.headers.get(

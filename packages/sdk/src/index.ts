@@ -468,6 +468,7 @@ export {
   headersInitToRecord,
   isHeadersLike,
   methodCanHaveJson,
+  readAstraError,
   readAstraErrorDetail,
   utf8HeaderByteString,
 } from "./http";

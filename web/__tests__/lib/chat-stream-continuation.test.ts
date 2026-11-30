@@ -959,6 +959,20 @@ it("stops the upstream at DONE, delivers supplemental artifacts, and releases th
   releaseChatStreamProjection(lease);
 });
 
+it.each(["POST", "durable replay"])("preserves upstream HTTP status and error code during %s", async method => {
+  const client = runtime(backend([]));
+  vi.mocked(client.fetchResponse).mockResolvedValue(new Response(JSON.stringify({
+    detail: "Runtime is busy", error_code: "rate_limited", retryable: true,
+  }), { status: 429, headers: { "Content-Type": "application/json" } }));
+  const response = method === "POST" ? await startPost() : await GET({
+    nextUrl: new URL("http://web.test/api/chats/chat/stream?runId=root&assistantMessageId=assistant&replay_only=true"),
+  } as never, { params: Promise.resolve({ chatId: "chat" }) });
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(response);
+  const observed = method === "POST" ? streamChatMessage("chat", payload, {})
+    : streamExistingChatRun("chat", "root", {}, { replayOnly: true });
+  await expect(observed).rejects.toMatchObject({ status: 429, code: "rate_limited", detail: "Runtime is busy" });
+});
+
 it("reports an upstream response without a body without treating HTTP 204 as a Web success", async () => {
   const client = runtime(backend([]));
   vi.mocked(client.fetchResponse).mockResolvedValue(new Response(null, { status: 204 }));
