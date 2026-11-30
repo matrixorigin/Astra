@@ -9,7 +9,8 @@ export async function currentUserContext(signal?: AbortSignal): Promise<{
   try {
     const config = await (signal ? getRuntimeConfig(signal) : getRuntimeConfig());
     if (config.mode !== "live" || !config.accessToken) return null;
-    const client = new WebRuntimeClient(config);
+    // A bounded Web read already exchanged its browser credential with this signal.
+    const client = new WebRuntimeClient(signal ? { ...config, refreshToken: undefined } : config);
     const user = await client.get<unknown>("/auth/me", { auth: "required", signal });
     if (!isAuthUser(user)) {
       throw new RuntimeClientError({

@@ -17,7 +17,8 @@ export async function readWebResponseError(response: Response): Promise<WebApiEr
   const cause = upstreamStatus !== undefined || (code && upstreamCode && code !== upstreamCode)
     ? new WebApiError(upstreamStatus ?? response.status, detail, upstreamCode, { requestId })
     : undefined;
-  return new WebApiError(response.status, detail, code ?? upstreamCode, { requestId, cause });
+  const phase = typeof body?.phase === 'string' ? body.phase : undefined;
+  return new WebApiError(response.status, detail, code ?? upstreamCode, { requestId, cause, phase });
 }
 
 export async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {

@@ -2102,7 +2102,7 @@ async function syncBackendTranscript(
     item.id === chatId || item.backendSessionId === chatId);
   const original = currentChat();
   const sessionId = original?.backendSessionId;
-  const { runId, assistantMessageId, status, waitingFor } = original?.activeRun ?? {};
+  const { runId, assistantMessageId, status, waitingFor, source } = original?.activeRun ?? {};
   const projection = original?.streamProjection;
   const messages = original?.messages;
   const pendingTurn = original?.pendingTurn;
@@ -2111,10 +2111,19 @@ async function syncBackendTranscript(
     current?.id === original?.id && current?.backendSessionId === sessionId &&
     current?.activeRun?.runId === runId && current?.activeRun?.assistantMessageId === assistantMessageId &&
     current?.activeRun?.status === status && current?.activeRun?.waitingFor === waitingFor &&
+    current?.activeRun?.source === source &&
     current?.streamProjection === projection && current?.messages === messages && current?.pendingTurn === pendingTurn;
+  // A directory hint has no conversation or local Run control to displace.
+  const directoryOnly = (current: ChatRecord | undefined, resolvedSessionId = sessionId) =>
+    !!current?.backendSessionId && (!resolvedSessionId || current.backendSessionId === resolvedSessionId) &&
+    !projection && !pendingTurn && (!source || source === "backend_poll") &&
+    !current.streamProjection && !current.pendingTurn &&
+    (!current.activeRun || current.activeRun.source === "backend_poll" && !current.activeRun.assistantMessageId) &&
+    (original ? current.id === original.id && current.messages === messages :
+      current.messages.length === 0 && !current.settledRunId);
   const client = admittedClient ?? await getRuntimeClient({ auth: "required", operation: "read selected conversation" });
   let current = currentChat();
-  if (!client || !sameProjection(current)) return current?.id;
+  if (!client || (!sameProjection(current) && !directoryOnly(current))) return current?.id;
 
   let backendSessionId = sessionId;
   if (!backendSessionId) {
@@ -2126,12 +2135,12 @@ async function syncBackendTranscript(
     ).catch((error) => {
       throw runtimeOperationError("Cannot resolve the selected Web chat", error);
     });
-    current = currentChat();
-    if (!sameProjection(current)) return current?.id;
     const exact = sessions.find(session => session.session_id === chatId && isWebSession(session));
     const alias = sessions.length === 1 && isWebSession(sessions[0]) &&
       metadataString(sessions[0].metadata, "web_chat_id") === chatId ? sessions[0] : undefined;
     backendSessionId = (exact ?? alias)?.session_id;
+    current = currentChat();
+    if (!sameProjection(current) && (!backendSessionId || !directoryOnly(current, backendSessionId))) return current?.id;
     if (!backendSessionId) return;
   }
   let parsed;
@@ -2142,8 +2151,10 @@ async function syncBackendTranscript(
         hasContinuingStream(original) } : undefined, { signal });
   } catch (error) {
     current = currentChat();
-    if (current !== original || !sameProjection(current)) return current?.id;
+    const projectionUnchanged = sameProjection(current);
+    if (!projectionUnchanged && !directoryOnly(current, backendSessionId)) return current?.id;
     if (error instanceof AstraApiError && error.status === 404 && error.code === "session_not_found") {
+      if (!projectionUnchanged || current !== original) return current?.id;
       if (current?.backendSessionId === backendSessionId) {
         discardChatStreamProjection(current);
         const store = getStore(ownerUserId);
@@ -2155,17 +2166,23 @@ async function syncBackendTranscript(
   }
   signal.throwIfAborted();
   const existing = currentChat();
-  if (!sameProjection(existing)) return existing?.id;
+  const projectionUnchanged = sameProjection(existing);
+  if (!projectionUnchanged && !directoryOnly(existing, backendSessionId)) return existing?.id;
   if (parsed.session.session_id !== backendSessionId) {
     throw new Error("Conversation response does not match the selected Session.");
   }
   if (!isWebSession(parsed.session)) return;
+  const root = parsed.selected_root;
+  const terminal = !!root && isTerminalChatRunStatus(root.status);
+  if (!projectionUnchanged) {
+    const listedRunId = existing?.activeRun?.runId;
+    const expectedRunId = listedRunId ?? runId;
+    if (expectedRunId && (root?.run_id !== expectedRunId || (!listedRunId && !terminal))) return existing?.id;
+  }
   // A newly started POST has a parser before its Run identity arrives.
   const livePost = existing?.streamProjection;
   if (livePost?.writer && !livePost.writer.signal.aborted &&
     !livePost.state.runId && !livePost.state.protocolError) return existing?.id;
-  const root = parsed.selected_root;
-  const terminal = !!root && isTerminalChatRunStatus(root.status);
   const stopped = root && isLocallyStoppedRun(existing, root.run_id, Date.now());
   const continuing = existing && hasContinuingStream(existing);
   const warm = existing && root && root.run_id === runId && publicActiveRun(existing)?.nextEventIndex !== undefined &&

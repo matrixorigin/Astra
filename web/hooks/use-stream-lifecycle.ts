@@ -799,10 +799,8 @@ export function useStreamLifecycle(
       }
       if (handleProjectionFailure(error, activeBinding.assistantMessageId, assistantPatcher, updateDetail)) return;
       assistantPatcher.flushNow();
-      let refreshed: ChatDetail | null = null;
-      try {
-        refreshed = await getChat(chatId, signal);
-      } catch { /* Keep admitted output when authoritative refresh is unavailable. */ }
+      const refreshed = error instanceof WebApiError && error.phase === "conversation"
+        ? null : await getChat(chatId, signal).catch(() => null);
       if (!canReceive()) return;
       const scheduled = scheduleAutoAttachRetry(activeBinding);
       if (refreshed) {

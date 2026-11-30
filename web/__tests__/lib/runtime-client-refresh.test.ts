@@ -592,6 +592,61 @@ it.each([
   }
 });
 
+it.each(["/auth/me", "/sessions/session/transcript"])("uses one credential exchange when a bounded Chat read receives 401 from %s", async path => {
+  const calls: string[] = [];
+  let secondExchange!: () => void;
+  const duplicate = new Promise<void>(resolve => { secondExchange = resolve; });
+  const server = createServer((request, response) => {
+    const endpoint = new URL(request.url!, "http://runtime.test").pathname;
+    calls.push(endpoint);
+    response.setHeader("Content-Type", "application/json");
+    switch (endpoint) {
+      case "/auth/refresh":
+        request.resume();
+        if (calls.indexOf(endpoint) !== calls.length - 1) {
+          response.write("{");
+          secondExchange();
+          return;
+        }
+        response.end(JSON.stringify({ access_token: fixtureAccess, refresh_token: jar.get(SESSION_COOKIE) }));
+        return;
+      case path:
+        response.writeHead(401, { "x-request-id": "fixture-auth-401" });
+        response.end(JSON.stringify({ error: "Rejected access token" }));
+        return;
+      case "/auth/me":
+        response.end(JSON.stringify({ user_id: "user-id", username: "Fixture", email: "fixture@example.test", display_name: null }));
+        return;
+      default:
+        response.end(JSON.stringify({ sessions: [{ session_id: "session", metadata: { source: "web_v1" } }] }));
+    }
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const parts = handle.split(".");
+  parts[1] = Buffer.from(`http://127.0.0.1:${port}/`).toString("base64url");
+  jar.set(SESSION_COOKIE, parts.join("."));
+  const browser = new AbortController();
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  const pending = chatStream(new NextRequest("http://web.test/api/chats/session/stream?runId=run&sessionId=session",
+    { signal: browser.signal }), { params: Promise.resolve({ chatId: "session" }) });
+  try {
+    const response = await Promise.race([pending, duplicate.then(() => null)]);
+    const authFailed = path === "/auth/me";
+    expect(calls).toEqual(authFailed ? ["/auth/refresh", path] : ["/auth/refresh", "/auth/me", "/sessions", path]);
+    expect(response?.status).toBe(authFailed ? 401 : 502);
+    await expect(response?.json()).resolves.toMatchObject(authFailed ? { error: "AUTH_REQUIRED" } : {
+      code: "stream_observation_interrupted", phase: "conversation", http_status: 401, request_id: "fixture-auth-401",
+    });
+  } finally {
+    browser.abort();
+    warning.mockRestore();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await pending;
+  }
+});
+
 it.each([
   { path: "/auth/refresh", status: 503 },
   { path: "/auth/me", status: 503 },
@@ -619,7 +674,7 @@ it.each([
     }
     const paths = path === "/auth/refresh" ? [path] : ["/auth/refresh", path];
     expect(fetch.mock.calls.map(([input]) => new URL(String(input)).pathname))
-      .toEqual(status === 401 ? [...paths, ...paths] : paths);
+      .toEqual(paths);
   } finally {
     warning.mockRestore();
   }

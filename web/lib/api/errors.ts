@@ -3,14 +3,16 @@ export class WebApiError extends Error {
   readonly detail: string;
   readonly code?: string;
   readonly requestId?: string;
+  readonly phase?: string;
 
-  constructor(status: number, detail: string, code?: string, options?: ErrorOptions & { requestId?: string }) {
+  constructor(status: number, detail: string, code?: string, options?: ErrorOptions & { requestId?: string; phase?: string }) {
     super(detail, options);
     this.name = "WebApiError";
     this.status = status;
     this.detail = detail;
     this.code = code;
     this.requestId = options?.requestId;
+    this.phase = options?.phase;
   }
 }
 

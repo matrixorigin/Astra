@@ -366,6 +366,71 @@ it("publishes a completed Run when the Chat list refreshes its metadata during a
   expect(runtime.fetchResponse).not.toHaveBeenCalled();
 });
 
+it.each([
+  { status: 503, code: "runtime_unavailable" },
+  { status: 404, code: "route_missing" },
+])("retains an upstream $status conversation error across a directory refresh", async ({ status, code }) => {
+  const runtime = setup();
+  runtime.sdk.getSessionConversation.mockResolvedValue(conversation("earlier", "completed"));
+  await getChatHydrated("owner", "session");
+  runtime.sdk.listRuns.mockResolvedValue({ runs: [] });
+  const inFlight = deferred<RuntimeConversationResponse>();
+  runtime.sdk.getSessionConversation.mockReturnValueOnce(inFlight.promise);
+  const { NextRequest } = await import("next/server");
+  const observing = GET(new NextRequest("http://web.test/api/chats/session/stream?runId=run&sessionId=session&assistantMessageId=old&last_index=8"),
+    { params: Promise.resolve({ chatId: "session" }) });
+  await vi.waitFor(() => expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(2));
+  expect((await GETList(new NextRequest("http://web.test/api/chats"))).status).toBe(200);
+  inFlight.reject(new AstraApiError(status, "Temporary conversation outage", "/sessions/session/transcript",
+    code, undefined, undefined, undefined, "fixture-upstream-read"));
+  const response = await observing;
+  const body = await response.json();
+  expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(2);
+  expect(runtime.fetchResponse).not.toHaveBeenCalled();
+  expect({ status: response.status, ...body }).toMatchObject({ status: 502, phase: "conversation",
+    code: "stream_observation_interrupted", http_status: status, error_code: code, request_id: "fixture-upstream-read" });
+});
+
+it.each([
+  { status: "running", phase: "conversation", listed: "run" },
+  { status: "completed", phase: "conversation", listed: "run" },
+  { status: "completed", phase: "Session lookup", listed: "run" },
+  { status: "completed", phase: "conversation", listed: "successor" },
+])("hydrates a cold Run across a directory refresh during $phase ($status, listed=$listed)", async ({ status, phase, listed }) => {
+  const runtime = setup();
+  const lookup = deferred<{ sessions: typeof session[] }>();
+  const read = deferred<RuntimeConversationResponse>();
+  if (phase === "Session lookup") runtime.sdk.listRuntimeSessions.mockReturnValueOnce(lookup.promise);
+  runtime.sdk.getSessionConversation.mockReturnValueOnce(read.promise);
+  runtime.sdk.listRuns.mockResolvedValue({ runs: [
+    { runId: listed, sessionId: "session", parentRunId: null, depth: 0, status: "running" },
+  ] });
+  const { NextRequest } = await import("next/server");
+  const observing = GET(new NextRequest("http://web.test/api/chats/session/stream?runId=run&sessionId=session&assistantMessageId=old&last_index=8"),
+    { params: Promise.resolve({ chatId: "session" }) });
+  await vi.waitFor(() => expect(phase === "Session lookup"
+    ? runtime.sdk.listRuntimeSessions : runtime.sdk.getSessionConversation).toHaveBeenCalledOnce());
+  expect((await GETList(new NextRequest("http://web.test/api/chats"))).status).toBe(200);
+  expect(getChat("owner", "session")?.activeRun).toMatchObject({ runId: listed, status: "running" });
+  expect(getChat("owner", "session")?.activeRun?.nextEventIndex).toBeUndefined();
+  const snapshot = conversation("run", status);
+  if (status === "completed") snapshot.items.push({kind: "raw", session_id: "session", item_seq: 2,
+    run_id: "run", role: "assistant", content: "Finished while disconnected"});
+  lookup.resolve({ sessions: [session] });
+  read.resolve(snapshot);
+  const response = await observing;
+  const body = await response.text();
+  expect(runtime.sdk.getSessionConversation).toHaveBeenCalledOnce();
+  expect(runtime.sdk.listRuntimeSessions).toHaveBeenCalledTimes(2);
+  if (listed === "run") {
+    expect(response.status).toBe(200);
+    expect(body).toContain(status === "running" ? "recovered answer" : "Finished while disconnected");
+  } else {
+    expect(response.status).toBe(409);
+    expect(getChat("owner", "session")?.activeRun?.runId).toBe(listed);
+  }
+});
+
 it.each(["completed", "failed"])("retains the exact warm parser and deferred guidance when database %s arrives first", async terminalStatus => {
   const runtime = setup();
   const first = await getChatHydrated("owner", "session");
@@ -1129,7 +1194,7 @@ it("rejects an old missing-Session result after A-B-A metadata commits", async (
   await vi.waitFor(() => expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(2));
   await updateChatModel("owner", "session", "B");
   await updateChatModel("owner", "session", "A");
-  read.reject(new AstraApiError(404, "Old Session snapshot was missing", "/sessions/session/transcript"));
+  read.reject(new AstraApiError(404, "Old Session snapshot was missing", "/sessions/session/transcript", "session_not_found"));
   expect((await reading)?.chat.model).toBe("A");
   expect(getChat("owner", "session")?.chat.model).toBe("A");
 });

@@ -2659,6 +2659,35 @@ describe("ChatView deferred-input unhappy paths", () => {
     }
   });
 
+  it.each([502, 504])("backs off after a cold read HTTP %s without reading the conversation again", async status => {
+    vi.useFakeTimers();
+    const actual = await vi.importActual<typeof import("@/lib/api/chats")>("@/lib/api/chats");
+    mockStreamExistingChatRun.mockImplementation(actual.streamExistingChatRun);
+    mockGetChat.mockImplementation(actual.getChat);
+    const initial = makeDetail({ runId: "run", status: "running", assistantMessageId: "old", nextEventIndex: 8 });
+    initial.messages[0].content = "Visible partial answer";
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(input => {
+      const stream = String(input).includes("/stream?");
+      return Promise.resolve(Response.json({
+        error: stream ? "The run projection could not be recovered." : "Chat details could not be refreshed.",
+        phase: "conversation", code: status === 504 ? "chat_read_timeout" : "stream_observation_interrupted",
+        http_status: 503, request_id: stream ? "cold-read-503" : "immediate-read-503",
+      }, { status }));
+    });
+    try {
+      render(<ChatView initial={initial} />);
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      for (const delay of [0, 1_000, 2_000, 4_000, 8_000, 60_000]) await advance(delay);
+      expect(mockStreamExistingChatRun).toHaveBeenCalledTimes(5);
+      expect(mockStreamChatMessage).not.toHaveBeenCalled();
+      expect(screen.getByText("Visible partial answer")).toBeInTheDocument();
+      expect(mockGetChat).not.toHaveBeenCalled();
+    } finally {
+      fetch.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("shows a cold Run's saved answer without another conversation GET", async () => {
     const actual = await vi.importActual<typeof import("@/lib/api/chats")>("@/lib/api/chats");
     mockStreamExistingChatRun.mockImplementation(actual.streamExistingChatRun);
