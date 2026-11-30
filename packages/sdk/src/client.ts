@@ -1798,9 +1798,8 @@ export class AstraClient {
   /** Raw runtime session creation for clients that need metadata/status fields. */
   async createRuntimeSession(
     body: RuntimeSessionCreateBody = {},
-    init: Pick<RequestInit, "signal"> = {},
   ): Promise<RuntimeSessionResponse> {
-    return this.post<RuntimeSessionResponse>(PATH_SESSIONS, body, init);
+    return this.post<RuntimeSessionResponse>(PATH_SESSIONS, body);
   }
 
   async getSession(sessionId: string): Promise<SessionInfo> {

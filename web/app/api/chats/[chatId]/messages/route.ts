@@ -67,7 +67,7 @@ export async function POST(
   try {
     const runtime = auth.client;
     assertCurrent();
-    const sessionId = await ensureChatBackendSession(ownerUserId, chatId, { model, runtime });
+    const sessionId = await ensureChatBackendSession(ownerUserId, chatId, { model, runtime, signal });
     assertCurrent();
     lease.projection.sessionId = sessionId;
     const modelSelection = await resolveModelOfferingSelection(runtime, model);

@@ -13,7 +13,7 @@ import { GET, POST } from "@/app/api/chats/[chatId]/stream/route";
 import { requireRuntimeUser } from "@/lib/api/auth-guard";
 import { requireRuntimeClient } from "@/lib/runtime-client";
 import { getStore, getChat, claimChatStreamProjection, withChatStreamProjection,
-  releaseChatStreamProjection, beginStreamingMessage, queueDeferredRunInput, resumeActiveRun, stopActiveRun, updateStreamingAssistantMessage, setChatActiveRun, getChatHydrated } from "@/lib/api/web-store";
+  releaseChatStreamProjection, beginStreamingMessage, createChatWithMessage, queueDeferredRunInput, resumeActiveRun, stopActiveRun, updateStreamingAssistantMessage, setChatActiveRun, getChatHydrated } from "@/lib/api/web-store";
 import { WebRuntimeClient, getRuntimeClient as getStoreRuntimeClient, requireRuntimeClient as requireStoreRuntimeClient } from "@/lib/runtime-client/server";
 import { streamExistingChatRun, streamChatMessage } from "@/lib/api/chats";
 import { isNotFoundError } from "@/lib/api/errors";
@@ -327,6 +327,61 @@ it("binds POST continuation after creating a distinct backend session", async ()
   expect(response.status).toBe(200);
   await response.text();
   expect(selectedMessage().content).toBe("Partial answer\n\nSave failed");
+});
+
+it.each(["disconnect", "idle deadline"])("shares a pending Session creation after a first-stream %s", async cause => {
+  vi.useFakeTimers();
+  let deliverSession: (() => void) | undefined;
+  try {
+    const client = runtime(backend([bootstrap, { type: "text_done", full_text: "Recovered answer" },
+      { type: "run_finished", run_id: "root", owner_generation: 4, status: "completed" },
+      { type: "turn_complete", continuation_owner: "server" }, "[DONE]"]));
+    const created = await createChatWithMessage("owner", {
+      message: payload.content, model: payload.options.model, options: payload.options,
+    });
+    const url = `http://web.test/api/chats/${created.chatId}/stream`;
+    const params = { params: Promise.resolve({ chatId: created.chatId }) };
+    let entered!: () => void;
+    const creating = new Promise<void>(resolve => { entered = resolve; });
+    const createdSession = (sessionId: string) => new Response(JSON.stringify({ session_id: sessionId }), {
+      status: 201, headers: { "Content-Type": "application/json" },
+    });
+    vi.mocked(client.sdk.createRuntimeSession).mockRestore();
+    const create = vi.spyOn(client.sdk, "fetchResponse")
+      .mockResolvedValue(createdSession("duplicate"))
+      .mockImplementationOnce((_path, init) => new Promise((resolve, reject) => {
+        deliverSession = () => resolve(createdSession("session"));
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+        entered();
+      }));
+    if (cause === "idle deadline") vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    const first = await POST(new Request(url, { method: "POST" }) as never, params);
+    await creating;
+    if (cause === "disconnect") {
+      await first.body!.cancel();
+    } else {
+      const observed = first.text();
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(await observed).toContain('"code":"stream_observation_interrupted"');
+    }
+    const second = await POST(new Request(url, { method: "POST", body: JSON.stringify(payload) }) as never, params);
+    expect(second.status).toBe(200);
+    const observed = second.text();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(client.fetchResponse).not.toHaveBeenCalled();
+
+    deliverSession!();
+    expect(await observed).toContain("Recovered answer");
+    expect(getChat("owner", created.chatId)?.session?.backendSessionId).toBe("session");
+    expect(client.fetchResponse).toHaveBeenCalledExactlyOnceWith("/chat/stream", expect.objectContaining({
+      json: expect.objectContaining({ session_id: "session" }),
+    }));
+  } finally {
+    deliverSession?.();
+    vi.useRealTimers();
+  }
 });
 
 it.each([undefined, 0])("rejects missing continuation even at cursor %s without replacing saved output", async cursor => {

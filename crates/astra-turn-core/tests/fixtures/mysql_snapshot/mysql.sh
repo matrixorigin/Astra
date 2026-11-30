@@ -24,7 +24,7 @@ case "$sql" in
     : > "$fixture_dir/query_started"
     sleep 20
     exit 0 ;;
-  'UPDATE metrics SET value = 42')
+  'CALL record_count()'|'UPDATE metrics SET value = 42')
     printf 'ERROR 2013 (HY000): Lost connection to MySQL server during query\n' >&2
     exit 1 ;;
   'CREATE SNAPSHOT '*) failure=fail_capture ;;

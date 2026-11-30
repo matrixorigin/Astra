@@ -33,7 +33,7 @@ fn mo_current_account() -> Result<&'static str, String> {
     if let Some(account) = ACCOUNT.get() {
         return Ok(account);
     }
-    let result = mo_execute_sql("SELECT current_account_name() AS name", None, None, false);
+    let result = mo_execute_sql("SELECT current_account_name() AS name", None, None);
     if result.is_error {
         return Err(result.output);
     }
@@ -90,14 +90,15 @@ const MYSQL_TIMEOUT: Duration = Duration::from_secs(120);
 const MYSQL_PREVIEW_BYTES: usize = 20_000;
 const MYSQL_STDERR_LIMIT: usize = 64 * 1024;
 
-fn mo_failure(output: String, kind: ErrorKind) -> ToolExecutionOutcome {
-    let mut outcome = ToolExecutionOutcome::error_with_evidence(
-        output,
-        ToolFailureEvidence::from_error_kind(kind),
-    );
-    if kind == ErrorKind::ToolOutcomeUnknown
-        && let Some(fields) = outcome.tool_result_fields.as_mut()
-    {
+fn mo_failure(output: String, kind: ErrorKind, outcome_unknown: bool) -> ToolExecutionOutcome {
+    let mut evidence = ToolFailureEvidence::from_error_kind(if outcome_unknown {
+        ErrorKind::ToolOutcomeUnknown
+    } else {
+        kind
+    });
+    evidence.kind = kind;
+    let mut outcome = ToolExecutionOutcome::error_with_evidence(output, evidence);
+    if outcome_unknown && let Some(fields) = outcome.tool_result_fields.as_mut() {
         insert_unknown_execution_fact(fields);
     }
     outcome
@@ -108,11 +109,10 @@ fn mo_execute_sql(
     sql: &str,
     database: Option<&str>,
     cancel: Option<&CancellationToken>,
-    mutating: bool,
 ) -> ToolExecutionOutcome {
     let configured = match mo_mysql_cmd(database) {
         Ok(command) => command,
-        Err(error) => return mo_failure(error, ErrorKind::ToolBinding),
+        Err(error) => return mo_failure(error, ErrorKind::ToolBinding, false),
     };
     let mut args = configured
         .get_args()
@@ -148,18 +148,21 @@ fn mo_execute_sql(
     let output = match result {
         Ok(result) => result.output,
         Err(error) => {
-            let kind = if error.started && mutating {
-                ErrorKind::ToolOutcomeUnknown
-            } else {
-                match error.phase {
-                    "cancellation" => {
-                        return super::cancelled_tool_execution_outcome("mo_query", error.started);
+            let kind = match error.phase {
+                "cancellation" => {
+                    let mut outcome =
+                        super::cancelled_tool_execution_outcome("mo_query", error.started);
+                    if error.started
+                        && let Some(fields) = outcome.tool_result_fields.as_mut()
+                    {
+                        insert_unknown_execution_fact(fields);
                     }
-                    "timeout" => ErrorKind::ToolTimeout,
-                    "output limit" => ErrorKind::ResourceLimit,
-                    "spawn" => ErrorKind::ToolUnavailable,
-                    _ => ErrorKind::DatabaseError,
+                    return outcome;
                 }
+                "timeout" => ErrorKind::ToolTimeout,
+                "output limit" => ErrorKind::ResourceLimit,
+                "spawn" => ErrorKind::ToolUnavailable,
+                _ => ErrorKind::DatabaseError,
             };
             tracing::warn!(
                 target: "astra.agent",
@@ -173,7 +176,7 @@ fn mo_execute_sql(
             if error.phase == "spawn" {
                 message.push_str(". Check that mysql or mariadb-client is installed.");
             }
-            return mo_failure(message, kind);
+            return mo_failure(message, kind, error.started);
         }
     };
 
@@ -189,23 +192,25 @@ fn mo_execute_sql(
             "Error: {}",
             astra_text_utils::str_preview::truncate_str(detail, MYSQL_PREVIEW_BYTES)
         );
-        let classified = astra_core::classify_tool_output(&message);
-        // These client errors can follow dispatch of a statement or a batch.
+        // A lost result can follow effects even for SQL without a snapshot.
         let connection_lost = detail.lines().any(|line| {
             ["ERROR 2006 (", "ERROR 2013 (", "ERROR 2055 ("]
                 .iter()
                 .any(|prefix| line.starts_with(prefix))
         });
-        let kind = if connection_lost && mutating {
-            ErrorKind::ToolOutcomeUnknown
-        } else if connection_lost {
+        let kind = if connection_lost {
             ErrorKind::Network
-        } else if classified == ErrorKind::Unknown {
-            ErrorKind::DatabaseError
         } else {
-            classified
+            match astra_core::classify_tool_output(&message) {
+                ErrorKind::Unknown => ErrorKind::DatabaseError,
+                kind => kind,
+            }
         };
-        return mo_failure(message, kind);
+        return mo_failure(
+            message,
+            kind,
+            connection_lost || output.status.code().is_none(),
+        );
     }
     if stdout.is_empty() {
         return ToolExecutionOutcome::ok("OK (no results)".to_string());
@@ -258,7 +263,7 @@ impl ToolExecutor {
                 astra_services::snapshot_sql::drop_snapshot_sql(&entry.snapshot_id)
             }
         };
-        let result = mo_execute_sql(&sql, None, None, true);
+        let result = mo_execute_sql(&sql, None, None);
         if result.is_error {
             Err(result.output)
         } else {
@@ -298,7 +303,7 @@ impl ToolExecutor {
             ));
         }
 
-        let mutating = mo_query_requires_pre_state_snapshot(sql, allow_destructive);
+        let needs_snapshot = mo_query_requires_pre_state_snapshot(sql, allow_destructive);
         let sql = sql.to_owned();
         let database = args
             .get("database")
@@ -314,8 +319,8 @@ impl ToolExecutor {
         let _cancel_on_drop = cancel.clone().drop_guard();
         match tokio::task::spawn_blocking(move || {
             let database = database.as_deref();
-            if !mutating {
-                return mo_execute_sql(&sql, database, Some(&cancel), false);
+            if !needs_snapshot {
+                return mo_execute_sql(&sql, database, Some(&cancel));
             }
             astra_turn_core::database_snapshots::with_journal_mut(
                 &journal,
@@ -324,7 +329,7 @@ impl ToolExecutor {
                     let snapshot_id = mo_pre_state_snapshot_name();
                     let resolved_database = resolved_mo_database(database);
                     let mut snapshot = mo_execute_sql(
-                        &mo_create_snapshot_sql(&snapshot_id, database), None, Some(&cancel), true,
+                        &mo_create_snapshot_sql(&snapshot_id, database), None, Some(&cancel),
                     );
                     if snapshot.is_error {
                         snapshot.output = format!(
@@ -334,7 +339,7 @@ impl ToolExecutor {
                         return snapshot;
                     }
                     journal.record(snapshot_id.clone(), Some(resolved_database.clone()), turn);
-                    let mut outcome = mo_execute_sql(&sql, database, Some(&cancel), true);
+                    let mut outcome = mo_execute_sql(&sql, database, Some(&cancel));
                     if !outcome_is_unknown(outcome.tool_result_fields.as_ref()) {
                         outcome = outcome.after_prior_execution();
                     }
@@ -348,7 +353,11 @@ impl ToolExecutor {
         .await
         {
             Ok(outcome) => outcome,
-            Err(error) => mo_failure(format!("Error: MatrixOne worker did not return an outcome: {error}"), ErrorKind::ToolOutcomeUnknown),
+            Err(error) => mo_failure(
+                format!("Error: MatrixOne worker did not return an outcome: {error}"),
+                ErrorKind::ToolOutcomeUnknown,
+                true,
+            ),
         }
     }
 
@@ -724,21 +733,40 @@ mod tests {
             )
         });
         assert!(outcome.is_error);
-        assert_eq!(
-            outcome.tool_result_fields.unwrap()["error_kind"],
-            "cancelled"
-        );
+        let metadata = outcome.tool_result_fields.unwrap();
+        assert_eq!(metadata["error_kind"], "cancelled");
+        assert_eq!(metadata["execution_fact"], "unknown");
 
         std::fs::remove_file(fixture.path().join("fail_capture")).unwrap();
-        let uncertain = runtime.block_on(executor.execute_with_metadata(
-            "mo_query",
-            &serde_json::json!({"sql": "UPDATE metrics SET value = 42", "allow_destructive": true}),
-        ));
-        let metadata = uncertain.tool_result_fields.unwrap();
-        assert!(uncertain.is_error);
-        assert_eq!(metadata["error_kind"], "tool_outcome_unknown");
-        assert_eq!(metadata["execution_fact"], "unknown");
-        assert!(metadata["pre_state_snapshot_id"].is_string());
+        for (statement, needs_snapshot) in [
+            ("CALL record_count()", false),
+            ("UPDATE metrics SET value = 42", true),
+        ] {
+            let before = std::fs::read_to_string(fixture.path().join("sql.log")).unwrap();
+            let uncertain = runtime.block_on(executor.execute_with_metadata(
+                "mo_query",
+                &serde_json::json!({"sql": statement, "allow_destructive": needs_snapshot}),
+            ));
+            let metadata = uncertain.tool_result_fields.unwrap();
+            assert!(uncertain.is_error);
+            assert_eq!(metadata["error_kind"], "network");
+            assert_eq!(metadata["execution_fact"], "unknown");
+            assert_ne!(metadata["disposition"], "rejected");
+            assert_eq!(metadata["retryable"], false);
+            assert_eq!(metadata["recovery_evidence"]["retryable"], false);
+            assert_eq!(metadata["recovery_evidence"]["cause"], "outcome_unknown");
+            assert_eq!(
+                metadata["pre_state_snapshot_id"].is_string(),
+                needs_snapshot
+            );
+            let log = std::fs::read_to_string(fixture.path().join("sql.log")).unwrap();
+            let mut submitted = log.strip_prefix(&before).unwrap().lines();
+            if needs_snapshot {
+                assert!(submitted.next().unwrap().starts_with("CREATE SNAPSHOT "));
+            }
+            assert_eq!(submitted.next(), Some(statement));
+            assert_eq!(submitted.next(), None);
+        }
     }
 
     // ── Parameter validation ──
@@ -789,7 +817,7 @@ mod tests {
             std::env::set_var("MATRIXONE_PORT", "6001");
             std::env::set_var("MATRIXONE_PASSWORD", "test-pw");
         }
-        let result = mo_execute_sql("SELECT 1", None, None, false).output;
+        let result = mo_execute_sql("SELECT 1", None, None).output;
         assert!(
             result.contains("Error") || result.contains("error") || result.contains("not found"),
             "should handle missing mysql gracefully: {result}"
@@ -807,7 +835,7 @@ mod tests {
         unsafe {
             std::env::remove_var("MATRIXONE_PASSWORD");
         }
-        let result = mo_execute_sql("SELECT 1", None, None, false);
+        let result = mo_execute_sql("SELECT 1", None, None);
         assert!(
             result.is_error,
             "should error when MATRIXONE_PASSWORD is unset"
