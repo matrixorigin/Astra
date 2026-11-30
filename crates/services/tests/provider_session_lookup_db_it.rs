@@ -46,6 +46,7 @@ async fn provider_session_creation_is_idempotent_across_service_instances() {
                 provider_scope_id: "scope-a".to_string(),
                 request_authorization_id: "request".to_string(),
                 edge_agent_id: None,
+                runner_terminal: None,
             },
         ),
     };

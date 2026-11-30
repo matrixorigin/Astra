@@ -5,7 +5,8 @@ use crate::cli::{
 // Astra resolves MOI Bearer credentials as Provider requests. Generate a new
 // reference for each creation intent; the server still authorizes the credential.
 pub(crate) fn session_create_body(token: &str, mut body: serde_json::Value) -> serde_json::Value {
-    if token.starts_with("moi-user-token-v1.")
+    if (token.starts_with("moi-user-token-v1.")
+        || token.starts_with(crate::cli::runner_terminal_auth::TOKEN_PREFIX))
         && let Some(fields) = body.as_object_mut()
     {
         fields

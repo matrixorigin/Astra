@@ -461,6 +461,7 @@ pub trait ExternalProviderClient: Send + Sync {
         provider: &ExternalAuthProviderConfig,
         provider_scope_id: String,
         external_subject: String,
+        runner_terminal: Option<&str>,
     ) -> Result<ExternalCatalogResponse, (StatusCode, Json<ErrorResponse>)>;
 
     /// Issue a runtime context for an authorized-request principal using provider_scope_id
@@ -470,6 +471,7 @@ pub trait ExternalProviderClient: Send + Sync {
         provider: &ExternalAuthProviderConfig,
         provider_scope_id: String,
         external_subject: String,
+        runner_terminal: Option<&str>,
         request: ExternalRuntimeContextRequestData,
     ) -> Result<ExternalRuntimeContextResponse, (StatusCode, Json<ErrorResponse>)>;
 }
@@ -692,6 +694,7 @@ impl ExternalProviderClient for HttpExternalProviderClient {
         provider: &ExternalAuthProviderConfig,
         provider_scope_id: String,
         external_subject: String,
+        runner_terminal: Option<&str>,
     ) -> Result<ExternalCatalogResponse, (StatusCode, Json<ErrorResponse>)> {
         self.post_action(
             provider,
@@ -699,6 +702,7 @@ impl ExternalProviderClient for HttpExternalProviderClient {
             ScopeActionPayload {
                 provider_scope_id,
                 external_subject,
+                terminal_credential: runner_terminal,
             },
         )
         .await
@@ -709,6 +713,7 @@ impl ExternalProviderClient for HttpExternalProviderClient {
         provider: &ExternalAuthProviderConfig,
         provider_scope_id: String,
         external_subject: String,
+        runner_terminal: Option<&str>,
         request: ExternalRuntimeContextRequestData,
     ) -> Result<ExternalRuntimeContextResponse, (StatusCode, Json<ErrorResponse>)> {
         self.post_action(
@@ -718,6 +723,7 @@ impl ExternalProviderClient for HttpExternalProviderClient {
                 scope: ScopeActionPayload {
                     provider_scope_id,
                     external_subject,
+                    terminal_credential: runner_terminal,
                 },
                 requested_model_id: request.requested_model_id,
                 requested_tool_ids: request.requested_tool_ids,
@@ -744,15 +750,17 @@ struct AuthorizeRequestActionPayload {
 }
 
 #[derive(Serialize)]
-struct ScopeActionPayload {
+struct ScopeActionPayload<'a> {
     provider_scope_id: String,
     external_subject: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terminal_credential: Option<&'a str>,
 }
 
 #[derive(Serialize)]
-struct ScopeRuntimeContextActionPayload {
+struct ScopeRuntimeContextActionPayload<'a> {
     #[serde(flatten)]
-    scope: ScopeActionPayload,
+    scope: ScopeActionPayload<'a>,
     requested_model_id: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     requested_tool_ids: Vec<String>,
@@ -1164,6 +1172,7 @@ mod tests {
                 &provider(endpoint.clone()),
                 "ws-1".to_string(),
                 "moi-user-1".to_string(),
+                None,
             )
             .await
             .expect("list_catalog should parse MOI catalog");
@@ -1186,6 +1195,7 @@ mod tests {
                 &provider(endpoint.clone()),
                 "ws-1".to_string(),
                 "moi-user-1".to_string(),
+                None,
                 ExternalRuntimeContextRequestData {
                     requested_model_id: "model-qwen".to_string(),
                     requested_tool_ids: vec!["tool-search".to_string()],
@@ -1264,6 +1274,7 @@ mod tests {
                 &provider(endpoint),
                 "ws-1".to_string(),
                 "moi-user-1".to_string(),
+                None,
             )
             .await
             .expect_err("provider catalog failure must be explicit");

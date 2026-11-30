@@ -22,15 +22,34 @@ pub(crate) async fn inject_effective_runtime_context(
                 provider_scope_id: ctx.provider_scope_id.clone(),
             });
         }
-        if principal.is_edge_registration() {
-            hydrate_edge_registration_runtime_context(state, principal, request).await?;
+        if principal.is_runner_terminal() {
+            if request.executor_binding.is_some() {
+                return Err(error_response_coded(
+                    StatusCode::FORBIDDEN,
+                    "Runner terminal requests cannot select a remote executor",
+                    "runner_terminal_executor_forbidden",
+                ));
+            }
+            if request.agent_id.is_some()
+                || request.agent_binding.is_some()
+                || !request.agent_bindings.is_empty()
+            {
+                return Err(error_response_coded(
+                    StatusCode::FORBIDDEN,
+                    "Runner terminal sessions are limited to standalone Astra",
+                    "runner_terminal_agent_forbidden",
+                ));
+            }
+        }
+        if principal.is_edge_registration() || principal.is_runner_terminal() {
+            hydrate_external_runtime_context(state, principal, request).await?;
         }
         return apply_provider_supplied_runtime_context(request);
     }
     reject_unauthorized_capability_descriptors(request)
 }
 
-async fn hydrate_edge_registration_runtime_context(
+async fn hydrate_external_runtime_context(
     state: &AppState,
     principal: &AuthPrincipal,
     request: &mut astra_services::runs::ChatRequestData,
@@ -68,10 +87,13 @@ async fn hydrate_edge_registration_runtime_context(
                 .map(|tool| tool.id.as_str()),
         ));
     }
-    if request.executor_binding.as_ref().is_some_and(|binding| {
-        binding.kind == astra_services::runs::ExecutorBindingRequestKind::EdgeAgent
-            && binding.transport == Some(astra_services::runs::ToolTransportKindRequest::EdgeLedger)
-    }) {
+    if principal.is_runner_terminal()
+        || request.executor_binding.as_ref().is_some_and(|binding| {
+            binding.kind == astra_services::runs::ExecutorBindingRequestKind::EdgeAgent
+                && binding.transport
+                    == Some(astra_services::runs::ToolTransportKindRequest::EdgeLedger)
+        })
+    {
         // Optional WS capacity is not authority for the selected CLI lane.
         context.capability_descriptors.edge_agent = None;
     }
@@ -522,6 +544,7 @@ mod tests {
                     provider_scope_id: "ws-1".to_string(),
                     request_authorization_id: "r1".to_string(),
                     edge_agent_id: Some("edge-test".to_string()),
+                    runner_terminal: None,
                 },
             ),
         }

@@ -393,6 +393,13 @@ pub(crate) async fn create_session_handler(
             "session_request_invalid",
         )
     })?;
+    if principal.is_runner_terminal() && request.agent_id.is_some() {
+        return Err(error_response_coded(
+            StatusCode::FORBIDDEN,
+            "Runner terminal sessions are limited to standalone Astra",
+            "runner_terminal_agent_forbidden",
+        ));
+    }
     let data = SessionCreateRequestData {
         agent_id: request.agent_id,
         title: request.title,

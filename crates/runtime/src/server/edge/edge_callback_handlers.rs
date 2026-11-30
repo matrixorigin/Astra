@@ -2357,6 +2357,7 @@ mod edge_callback_insert_tests {
                         provider_scope_id: self.provider_scope_id.clone(),
                         request_authorization_id: "approval-request".into(),
                         edge_agent_id: None,
+                        runner_terminal: None,
                     },
                 ),
             })
