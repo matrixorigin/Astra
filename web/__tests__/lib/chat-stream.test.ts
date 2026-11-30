@@ -1,5 +1,5 @@
 import { TextDecoder, TextEncoder } from 'util';
-import { streamChatMessage, streamExistingChatRun } from '@/lib/api/chats';
+import { getChat, streamChatMessage, streamExistingChatRun } from '@/lib/api/chats';
 import type { WebApiError } from '@/lib/api/errors';
 
 const defaultPayload = {
@@ -70,6 +70,21 @@ describe('streamChatMessage cancellation semantics', () => {
   beforeEach(() => {
     globalThis.fetch = vi.fn();
     globalThis.TextDecoder = TextDecoder as typeof globalThis.TextDecoder;
+  });
+
+  it.each(['detail', 'continuation'])('preserves the Web deadline and upstream cause for a %s GET', async endpoint => {
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(Response.json({
+      error: 'Reading the chat timed out.',
+      code: 'chat_read_timeout',
+      http_status: 503,
+      error_code: 'runtime_unavailable',
+      request_id: 'fixture-upstream',
+    }, { status: 504 }));
+    const request = endpoint === 'detail' ? getChat('chat') : streamExistingChatRun('chat', 'root', {}, { sessionId: 'session' });
+    await expect(request).rejects.toMatchObject({
+      status: 504, code: 'chat_read_timeout', requestId: 'fixture-upstream',
+      cause: { status: 503, code: 'runtime_unavailable', requestId: 'fixture-upstream' },
+    });
   });
 
   it.each([

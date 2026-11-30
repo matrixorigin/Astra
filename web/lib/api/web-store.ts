@@ -1448,9 +1448,8 @@ export function updateStreamingAssistantMessage(
   return message;
 }
 
-// Metadata commits replace only the shell. In-flight readers can then reject
-// their old snapshot without another revision or cache; live Run/parser owners
-// retain their existing references. Async writers rebind after acknowledgement.
+// Metadata commits replace only the shell. In-flight readers keep the newer
+// metadata while live Run/parser owners retain their existing references.
 function commitChatMetadata(
   ownerUserId: string,
   original: Pick<ChatRecord, "id" | "backendSessionId">,
@@ -2103,21 +2102,19 @@ async function syncBackendTranscript(
     item.id === chatId || item.backendSessionId === chatId);
   const original = currentChat();
   const sessionId = original?.backendSessionId;
-  const runId = original?.activeRun?.runId;
-  const assistantId = original?.activeRun?.assistantMessageId;
+  const { runId, assistantMessageId, status, waitingFor } = original?.activeRun ?? {};
   const projection = original?.streamProjection;
   const messages = original?.messages;
   const pendingTurn = original?.pendingTurn;
-  // A detail read may overlap POST admission, a terminal, or another reader.
-  // Compare the entire existing continuation before publishing success/errors.
-  const stillCurrent = () => {
-    const current = currentChat();
-    return current === original && current?.backendSessionId === sessionId && current?.activeRun?.runId === runId &&
-      current?.activeRun?.assistantMessageId === assistantId && current?.streamProjection === projection &&
-      current?.messages === messages && current?.pendingTurn === pendingTurn;
-  };
+  // Directory refreshes can replace the shell while the conversation is unchanged.
+  const sameProjection = (current: ChatRecord | undefined) =>
+    current?.id === original?.id && current?.backendSessionId === sessionId &&
+    current?.activeRun?.runId === runId && current?.activeRun?.assistantMessageId === assistantMessageId &&
+    current?.activeRun?.status === status && current?.activeRun?.waitingFor === waitingFor &&
+    current?.streamProjection === projection && current?.messages === messages && current?.pendingTurn === pendingTurn;
   const client = admittedClient ?? await getRuntimeClient({ auth: "required", operation: "read selected conversation" });
-  if (!client || !stillCurrent()) return currentChat()?.id;
+  let current = currentChat();
+  if (!client || !sameProjection(current)) return current?.id;
 
   let backendSessionId = sessionId;
   if (!backendSessionId) {
@@ -2129,7 +2126,8 @@ async function syncBackendTranscript(
     ).catch((error) => {
       throw runtimeOperationError("Cannot resolve the selected Web chat", error);
     });
-    if (!stillCurrent()) return currentChat()?.id;
+    current = currentChat();
+    if (!sameProjection(current)) return current?.id;
     const exact = sessions.find(session => session.session_id === chatId && isWebSession(session));
     const alias = sessions.length === 1 && isWebSession(sessions[0]) &&
       metadataString(sessions[0].metadata, "web_chat_id") === chatId ? sessions[0] : undefined;
@@ -2138,29 +2136,30 @@ async function syncBackendTranscript(
   }
   let parsed;
   try {
-    const reusable = runId && publicActiveRun(original)?.nextEventIndex !== undefined;
+    const reusable = original && runId && publicActiveRun(original)?.nextEventIndex !== undefined;
     parsed = await client.sdk.getSessionConversation(backendSessionId, CHAT_HISTORY_LIMIT,
       reusable ? { runId, preserveTerminal: !isLocallyStoppedRun(original, runId, Date.now()) &&
-        !!original && hasContinuingStream(original) } : undefined, { signal });
+        hasContinuingStream(original) } : undefined, { signal });
   } catch (error) {
-    if (!stillCurrent()) return currentChat()?.id;
+    current = currentChat();
+    if (current !== original || !sameProjection(current)) return current?.id;
     if (error instanceof AstraApiError && error.status === 404 && error.code === "session_not_found") {
-      const missing = currentChat();
-      if (missing?.backendSessionId === backendSessionId) {
-        discardChatStreamProjection(missing);
+      if (current?.backendSessionId === backendSessionId) {
+        discardChatStreamProjection(current);
         const store = getStore(ownerUserId);
-        store.chats = store.chats.filter(item => item !== missing);
+        store.chats = store.chats.filter(item => item !== current);
       }
       return;
     }
     throw runtimeOperationError(`Cannot sync persisted transcript for session ${backendSessionId}`, error);
   }
   signal.throwIfAborted();
-  if (!stillCurrent()) return currentChat()?.id;
+  const existing = currentChat();
+  if (!sameProjection(existing)) return existing?.id;
   if (parsed.session.session_id !== backendSessionId) {
     throw new Error("Conversation response does not match the selected Session.");
   }
-  const existing = currentChat();
+  if (!isWebSession(parsed.session)) return;
   // A newly started POST has a parser before its Run identity arrives.
   const livePost = existing?.streamProjection;
   if (livePost?.writer && !livePost.writer.signal.aborted &&
@@ -2175,7 +2174,10 @@ async function syncBackendTranscript(
   // Never turn it into an empty cold transcript after a local Stop/expiry.
   if (!parsed.history_loaded && !warm) return existing?.id;
   if (existing && !warm) discardChatStreamProjection(existing);
-  const record = chatRecordFromBackendSession(parsed.session, existing);
+  // A newer shell supplies metadata when the same conversation read completes.
+  const record = existing && existing !== original
+    ? { ...existing, backendSessionId }
+    : chatRecordFromBackendSession(parsed.session, existing);
   if (!record) return;
   if (root && terminal) forgetLocallyStoppedRun(record, root.run_id);
   const active = root && runBlocksChatTurn(root.status) && !stopped

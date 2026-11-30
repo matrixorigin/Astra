@@ -13,7 +13,7 @@ import { WebRuntimeClient, getRuntimeClient, requireRuntimeClient } from "@/lib/
 import { beginStreamingMessage, createProject, ensureChatBackendSession, updateChatModel, updateChatWorkspaceSelection, archiveChat, moveChat, deleteChat, getChat, getChatHydrated, getStore, listChats, queueDeferredRunInput, stopActiveRun, updateStreamingAssistantMessage } from "@/lib/api/web-store";
 import { GET as GETDetail, PATCH as PATCHDetail } from "@/app/api/chats/[chatId]/route";
 import ProjectChatPage from "@/app/(workspace)/projects/[projectId]/chats/[chatId]/page";
-import { DELETE as DELETEArchived } from "@/app/api/chats/route";
+import { DELETE as DELETEArchived, GET as GETList } from "@/app/api/chats/route";
 import { POST as POSTMessage } from "@/app/api/chats/[chatId]/messages/route";
 import { GET, POST as POSTStream } from "@/app/api/chats/[chatId]/stream/route";
 import { AstraApiError, AstraClient, type RuntimeConversationResponse } from "@astra/sdk";
@@ -330,6 +330,39 @@ it.each([
     await expect(later.json()).resolves.toMatchObject({ code: "stream_continuation_unavailable" });
   }
   expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(reads);
+  expect(runtime.fetchResponse).not.toHaveBeenCalled();
+});
+
+it("publishes a completed Run when the Chat list refreshes its metadata during a read", async () => {
+  const runtime = setup();
+  runtime.sdk.getSessionConversation.mockResolvedValue(conversation("earlier", "completed"));
+  await getChatHydrated("owner", "session");
+  const latest = conversation("run", "completed");
+  latest.session = { ...session, metadata: { ...session.metadata, current_model: "older-model" } };
+  latest.items.push({ kind: "raw", session_id: "session", item_seq: 2, run_id: "run",
+    role: "assistant", content: "Saved answer for the requested Run" });
+  runtime.sdk.listRuntimeSessions.mockResolvedValue({ sessions: [
+    { ...session, metadata: { ...session.metadata, current_model: "current-model" } },
+  ] });
+  runtime.sdk.listRuns.mockResolvedValue({ runs: [
+    { runId: "run", sessionId: "session", parentRunId: null, depth: 0, status: "completed" },
+  ] });
+  const read = deferred<RuntimeConversationResponse>();
+  runtime.sdk.getSessionConversation.mockReturnValueOnce(read.promise);
+  const { NextRequest } = await import("next/server");
+  const observing = GET(new NextRequest("http://web.test/api/chats/session/stream?runId=run&sessionId=session&assistantMessageId=old&last_index=8"),
+    { params: Promise.resolve({ chatId: "session" }) });
+  await vi.waitFor(() => expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(2));
+  expect((await GETList(new NextRequest("http://web.test/api/chats"))).status).toBe(200);
+  expect(getChat("owner", "session")?.chat.model).toBe("current-model");
+  read.resolve(latest);
+  const response = await observing;
+  expect(response.status).toBe(200);
+  await expect(response.json()).resolves.toMatchObject({ type: "chat_run_settled", runId: "run", chat: {
+    chat: { model: "current-model" },
+    messages: expect.arrayContaining([expect.objectContaining({ content: "Saved answer for the requested Run" })]),
+  } });
+  expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(2);
   expect(runtime.fetchResponse).not.toHaveBeenCalled();
 });
 

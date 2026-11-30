@@ -717,7 +717,9 @@ export function useStreamLifecycle(
               detailRef.current.messages.some(message => message.id === assistantMessageId)) return false;
           activeBinding = { ...binding, assistantMessageId };
           claimAttachedRun(activeBinding);
-          autoAttachAttemptedRunRef.current = activeBinding;
+          if (sameRunBinding(autoAttachAttemptedRunRef.current, previous)) {
+            autoAttachAttemptedRunRef.current = activeBinding;
+          }
           updateDetail(current => sameRunBinding(streamBinding(current), previous) ? {
             ...current,
             activeRun: { ...current.activeRun!, assistantMessageId, nextEventIndex: initialization.state.nextEventIndex ?? 0 },
@@ -789,6 +791,10 @@ export function useStreamLifecycle(
       }
       if (isWebChatNotFoundError(error)) {
         router.replace(chatListHref);
+        return;
+      }
+      if (error instanceof WebApiError && error.code === "stream_projection_busy" && scheduleAutoAttachRetry(activeBinding)) {
+        assistantPatcher.flushNow();
         return;
       }
       if (handleProjectionFailure(error, activeBinding.assistantMessageId, assistantPatcher, updateDetail)) return;

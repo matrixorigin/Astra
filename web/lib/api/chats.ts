@@ -2,7 +2,7 @@ import { ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, isOwnedRunFinishedEvent, isRunFinaliz
 import type { StopRunRequest } from "@/lib/api/types";
 import { parseChatSseFrame, isReplayObservationEvent } from "@/lib/api/chat-sse-frame";
 import { pendingRunApproval, type PendingRunApproval } from "@/lib/api/run-approval";
-import { requestJson, toQuery } from "@/lib/api/request";
+import { readWebResponseError, requestJson, toQuery } from "@/lib/api/request";
 import { WebApiError, readHttpErrorStatus, streamObservationInterrupted } from "@/lib/api/errors";
 import type { StreamEventState } from "@/lib/api/stream-event-handler";
 import { isExplainAnalyzeEventV1, isArtifactPublicationV1, cancelledContextObservation, contextSaveWarning } from "@astra/sdk";
@@ -779,18 +779,7 @@ async function consumeChatStream(
   replayOnly = false,
   expectedBinding?: ExpectedStreamBinding,
 ) {
-  if (!response.ok) {
-    let envelope: Record<string, unknown> = {};
-    try {
-      envelope = (await response.json() as Record<string, unknown> | null) ?? {};
-    } catch {
-      // Preserve the HTTP status.
-    }
-    const detail = typeof envelope.error === "string" ? envelope.error :
-      typeof envelope.detail === "string" ? envelope.detail : `${response.status} ${response.statusText}`.trim();
-    throw streamFrameError({ ...envelope, status: response.status,
-      request_id: response.headers?.get("x-request-id") ?? envelope.request_id }, detail);
-  }
+  if (!response.ok) throw await readWebResponseError(response);
   if (expectedBinding?.sessionId && !replayOnly && response.headers?.get("content-type")?.includes("application/json")) {
     const settled = await response.json().catch(() => null) as Partial<SettledChatRun> | null;
     handlers.signal?.throwIfAborted();

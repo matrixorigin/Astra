@@ -729,9 +729,9 @@ describe("ChatView deferred-input unhappy paths", () => {
     }
   });
 
-  it.each(["stream_projection_busy", "stream_continuation_unavailable"])("preserves the answer and active run on %s", async code => {
+  it("preserves the answer and active run when continuation is unavailable", async () => {
     const reason = "The observer cannot resume this stream.";
-    mockStreamExistingChatRun.mockRejectedValue(new WebApiError(409, reason, code));
+    mockStreamExistingChatRun.mockRejectedValue(new WebApiError(409, reason, "stream_continuation_unavailable"));
     const initial = makeDetail({ ...defaultActiveRun, assistantMessageId: "assistant" });
     initial.messages = [{ id: "assistant", role: "assistant", content: "Saved partial answer",
       reasoning: "Saved reasoning", status: "streaming", createdAt: "2026-06-07T00:00:00Z" }];
@@ -2679,7 +2679,50 @@ describe("ChatView deferred-input unhappy paths", () => {
     } finally { fetch.mockRestore(); }
   });
 
-  it.each([false, true])("reconnects after a day offline (final refresh pending=%s)", async holdLastRefresh => {
+  it.each(["released", "still busy"])("backs off when the stream lease is busy, then %s", async state => {
+    vi.useFakeTimers();
+    const actual = await vi.importActual<typeof import("@/lib/api/chats")>("@/lib/api/chats");
+    mockStreamExistingChatRun.mockImplementation(actual.streamExistingChatRun);
+    const initial = makeDetail({ runId: "run", status: "running", assistantMessageId: "old", nextEventIndex: 8 });
+    initial.messages[0].content = "Previously observed answer";
+    const chat = { ...makeDetail(null), messages: [{ ...initial.messages[0],
+      id: "saved", runId: "run", status: "complete" as const, content: "Saved final answer" }] };
+    let busy = true;
+    const reason = "This message is already being observed by another connection.";
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(() => Promise.resolve(busy
+      ? Response.json({ code: "stream_projection_busy", error: reason }, { status: 409 })
+      : Response.json({ type: "chat_run_settled", runId: "run", chat })));
+    try {
+      render(<ToastProvider><ChatView initial={initial} /></ToastProvider>);
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      await advance(0);
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(screen.getByText("Previously observed answer")).toBeInTheDocument();
+      busy = state === "still busy";
+      for (const [i, delay] of (busy ? [1_000, 2_000, 4_000, 8_000] : [1_000]).entries()) {
+        await advance(delay - 1);
+        expect(fetch).toHaveBeenCalledTimes(i + 1);
+        await advance(1);
+        expect(fetch).toHaveBeenCalledTimes(i + 2);
+      }
+      if (busy) {
+        expect(screen.getByRole("alert")).toHaveTextContent(reason);
+        expect(screen.getByText("Previously observed answer")).toBeInTheDocument();
+      } else {
+        expect(screen.getByText("Saved final answer")).toBeInTheDocument();
+        expect(mockStreamExistingChatRun.mock.calls[1][3]).toMatchObject({ nextEventIndex: 8 });
+      }
+      await advance(60_000);
+      expect(fetch).toHaveBeenCalledTimes(busy ? 5 : 2);
+      expect(mockGetChat).not.toHaveBeenCalled();
+      expect(mockStreamChatMessage).not.toHaveBeenCalled();
+    } finally {
+      fetch.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["disconnected", "refresh pending", "projection reset"])("reconnects when the browser comes online (%s)", async phase => {
     vi.useFakeTimers();
     const actual = await vi.importActual<typeof import("@/lib/api/chats")>("@/lib/api/chats");
     mockStreamExistingChatRun.mockImplementation(actual.streamExistingChatRun);
@@ -2687,35 +2730,55 @@ describe("ChatView deferred-input unhappy paths", () => {
     const initial = makeDetail({ runId: "run", status: "running", assistantMessageId: "old-assistant", nextEventIndex: 8 });
     const chat = { ...makeDetail(null), messages: [{ ...initial.messages[0],
       id: "durable-answer", runId: "run", status: "complete" as const, content: "Finished while offline" }] };
+    const failure = new TypeError("Network disconnected");
+    let streamController!: ReadableStreamDefaultController<Uint8Array>;
+    const lastStream = new ReadableStream<Uint8Array>({ start(controller) { streamController = controller; } });
     let online = false;
-    let refreshes = 0;
+    let attempts = 0, refreshes = 0;
     let rejectLastRefresh!: (reason: Error) => void;
     const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(input => {
       const isStream = String(input).includes("/stream?");
-      if (!online) {
-        if (!isStream && ++refreshes === 5 && holdLastRefresh) {
+      if (!isStream) {
+        if (++refreshes === 5 && phase === "refresh pending") {
           return new Promise((_resolve, reject) => { rejectLastRefresh = reject; });
         }
-        return Promise.reject(new TypeError("Network disconnected"));
+        return Promise.reject(failure);
       }
-      expect(isStream).toBe(true);
+      if (!online) {
+        if (++attempts === 5 && phase === "projection reset") return Promise.resolve(new Response(lastStream));
+        return Promise.reject(failure);
+      }
       return Promise.resolve(Response.json({ type: "chat_run_settled", runId: "run", chat }));
     });
     try {
       render(<ChatView initial={initial} />);
       const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
-      for (const delay of [0, 1_000, 2_000, 4_000, 8_000, 86_400_000]) await advance(delay);
+      for (const delay of [0, 1_000, 2_000, 4_000, 8_000]) await advance(delay);
+      if (phase === "disconnected") await advance(86_400_000);
       expect(mockStreamExistingChatRun).toHaveBeenCalledTimes(5);
-      expect(mockGetChat).toHaveBeenCalledTimes(5);
+      expect(mockGetChat).toHaveBeenCalledTimes(phase === "projection reset" ? 4 : 5);
       online = true;
       act(() => {
         window.dispatchEvent(new Event("online"));
         window.dispatchEvent(new Event("online"));
       });
-      if (holdLastRefresh) {
+      if (phase !== "disconnected") {
         await advance(0);
         expect(mockStreamExistingChatRun).toHaveBeenCalledTimes(5);
-        rejectLastRefresh(new TypeError("Previous connection dropped"));
+        if (phase === "refresh pending") {
+          rejectLastRefresh(failure);
+        } else {
+          const frames = [
+            { type: "chat_stream_init", assistant_message_id: "inflight:run", session_id: "chat-123",
+              projection_reset: true, state: { runId: "run", nextEventIndex: 0, assistantRawText: "",
+                assistantText: "", reasoningText: "", lastStatus: "streaming", runLifecycle: "running" } },
+            { type: "error", code: "stream_observation_interrupted", status: 502, message: "Previous stream failed" },
+          ];
+          await act(async () => {
+            streamController.enqueue(new TextEncoder().encode(frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("")));
+            streamController.close();
+          });
+        }
       }
       await advance(30_000);
       expect(screen.getByText("Finished while offline")).toBeInTheDocument();
