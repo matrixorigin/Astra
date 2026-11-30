@@ -6,6 +6,7 @@ use crate::cli::session::session_state::SessionState;
 use crate::cli::stream::streaming_types::StreamResult;
 use crate::cli::turn::local_run_control::LocalRunControl;
 use crossterm::style::Stylize;
+use futures_util::FutureExt;
 use std::sync::Arc;
 
 struct PreparedTurnStreamState {
@@ -94,9 +95,15 @@ pub(crate) async fn execute_stream_turn(request: TurnExecutionRequest<'_>) -> Tu
     *astra_core::sync_poison::recover_mutex_lock(&state.active_turn_local_run_control) =
         Some(prepared.run_control.clone());
     let mut params = build_turn_stream_params(state, input, &prepared);
-    params.auth_owner = auth_owner;
-    let (result, was_user_cancel) =
-        await_stream_with_interrupts(params, &prepared, input.api, input.token).await;
+    params.auth_owner = auth_owner.clone();
+    let (result, was_user_cancel) = await_stream_with_interrupts(
+        stream_chat_sse(params),
+        &prepared,
+        input.api,
+        input.token,
+        auth_owner.as_ref(),
+    )
+    .await;
     // Close the TUI stream at transport close, except when there was no Run
     // and the same input can still recover under this attachment.
     if was_user_cancel
@@ -273,78 +280,98 @@ fn build_turn_stream_params<'a>(
     }
 }
 
-async fn await_stream_with_interrupts<'a>(
-    params: ChatTurnParams<'a>,
+async fn await_stream_with_interrupts(
+    stream_fut: impl std::future::Future<Output = Result<StreamResult, crate::TurnFailure>>,
     prepared: &PreparedTurnStreamState,
     api: &astra_thin_client::ThinClient,
     bearer: &str,
+    auth_owner: Option<&crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
 ) -> (Result<StreamResult, crate::TurnFailure>, bool) {
-    let cancel_token_for_signal = prepared.cancel_token.clone();
-    let incremental_state = prepared.incremental_state.clone();
-    let tui_cancel_token = prepared.tui_cancel_token.clone();
-    let auth_owner = params.auth_owner.clone();
-    let stream_fut = stream_chat_sse(params);
     tokio::pin!(stream_fut);
 
-    let drain_timeout = crate::cli::stream::streaming_types::INTERACTIVE_CANCEL_TIMEOUT;
-    tokio::select! {
+    let cancel_request = async {
+        tokio::select! {
+            biased;
+            Ok(()) = tokio::signal::ctrl_c() => "Ctrl+C",
+            () = async {
+                match prepared.tui_cancel_token.as_ref() {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => "TUI cancel",
+        }
+    };
+    tokio::pin!(cancel_request);
+
+    let (source, completed) = tokio::select! {
         biased;
         mut result = &mut stream_fut => {
-            if let Err(failure) = &mut result
-                && failure.partial.remote_cancel_required
+            // Preserve an observed terminal or admission rejection. If the
+            // stream lost the outcome, settle an explicit cancel already ready
+            // on this poll before committing to an internal detach.
+            if result.as_ref().is_err_and(|failure| {
+                !failure.partial.server_admission_not_dispatched
+                    && !failure.partial.admission_rejected
+                    && failure.partial.observed_run_terminal.is_none()
+            }) && let Some(source) = cancel_request.as_mut().now_or_never()
             {
-                apply_stream_failure_local_cancellation(
-                    failure,
-                    &prepared.run_control,
-                    &cancel_token_for_signal,
-                );
-                if failure.partial.callback_client_detached {
-                    note_interactive_callback_detach(failure);
+                (source, Some(Box::new(result)))
+            } else {
+                if let Err(failure) = &mut result
+                    && failure.partial.remote_cancel_required
+                {
+                    apply_stream_failure_local_cancellation(
+                        failure,
+                        &prepared.run_control,
+                        &prepared.cancel_token,
+                    );
+                    if failure.partial.callback_client_detached {
+                        note_interactive_callback_detach(failure);
+                    }
+                    let fallback_run_id = prepared.incremental_state.snapshot().run_id;
+                    report_server_run_detach_after_internal_failure(
+                        failure
+                            .partial
+                            .remote_cancel_run_id
+                            .as_deref()
+                            .or(failure.partial.run_id.as_deref()),
+                        fallback_run_id.as_deref(),
+                    );
                 }
-                let fallback_run_id = incremental_state.snapshot().run_id;
-                report_server_run_detach_after_internal_failure(
-                    failure
-                        .partial
-                        .remote_cancel_run_id
-                        .as_deref()
-                        .or(failure.partial.run_id.as_deref()),
-                    fallback_run_id.as_deref(),
-                );
+                return (result, false);
             }
-            (result, false)
         },
-        _ = tokio::signal::ctrl_c() => {
-            prepared.run_control.request_cancel_for_user();
-            cancel_token_for_signal.cancel();
-            if tui_cancel_token.is_none() {
-                eprintln!("\n{}", format!(
-                    "  Interrupted. (press Ctrl+C again to force-exit, or wait up to {}s for graceful drain)",
-                    drain_timeout.as_secs(),
-                ).dim());
-            }
-            let drained = settle_interactive_user_cancel(
-                &mut stream_fut,
-                api, bearer, auth_owner.as_ref(), &incremental_state,
-                "Ctrl+C", drain_timeout,
-            ).await;
-            (drained, true)
-        }
-        _ = async {
-            match tui_cancel_token.as_ref() {
-                Some(token) => token.cancelled().await,
-                None => std::future::pending().await,
-            }
-        } => {
-            prepared.run_control.request_cancel_for_user();
-            cancel_token_for_signal.cancel();
-            let drained = settle_interactive_user_cancel(
-                &mut stream_fut,
-                api, bearer, auth_owner.as_ref(), &incremental_state,
-                "TUI cancel", drain_timeout,
-            ).await;
-            (drained, true)
-        }
+        source = &mut cancel_request => (source, None),
+    };
+
+    prepared.run_control.request_cancel_for_user();
+    prepared.cancel_token.cancel();
+    let drain_timeout = crate::cli::stream::streaming_types::INTERACTIVE_CANCEL_TIMEOUT;
+    if prepared.tui_cancel_token.is_none() {
+        eprintln!("\n{}", format!(
+            "  Interrupted. (press Ctrl+C again to force-exit, or wait up to {}s for graceful drain)",
+            drain_timeout.as_secs(),
+        ).dim());
     }
+    // When the stream won the initial poll, draining consumes its recorded
+    // result without polling the completed future a second time.
+    let mut drain = std::pin::pin!(async {
+        match completed {
+            Some(result) => *result,
+            None => stream_fut.await,
+        }
+    });
+    let drained = settle_interactive_user_cancel(
+        &mut drain,
+        api,
+        bearer,
+        auth_owner,
+        &prepared.incremental_state,
+        source,
+        drain_timeout,
+    )
+    .await;
+    (drained, true)
 }
 
 fn apply_stream_failure_local_cancellation(
@@ -784,6 +811,105 @@ mod tests {
     use crate::cli::session::session_state::SessionState;
     use crate::cli::turn::local_run_control::LocalRunControl;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn interactive_cancel_settles_exact_run_when_stream_failure_is_also_ready() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for (user_cancel, process_shutdown) in [(false, false), (false, true), (true, false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("DELETE"))
+                .and(path("/chat/runs/run-owned"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "run_id": "run-owned",
+                    "execution_settled": true,
+                    "context_not_saved": false,
+                })))
+                .expect(u64::from(user_cancel))
+                .mount(&server)
+                .await;
+            let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+            let session_shutdown = tokio_util::sync::CancellationToken::new();
+            let mut state = SessionState::default();
+            let cancel = state.reset_tui_turn_cancel_token();
+            let prepared = prepare_turn_stream_state(&state).await;
+            prepared.incremental_state.set_run_id("run-owned".into());
+            let (finish, stream_ready) = tokio::sync::oneshot::channel::<()>();
+            let stream = async {
+                stream_ready.await.unwrap();
+                Err(crate::TurnFailure {
+                    error: "callback response was lost".into(),
+                    partial: crate::PartialTurnData {
+                        run_id: Some("run-owned".into()),
+                        remote_cancel_required: true,
+                        remote_cancel_run_id: Some("run-callback-child".into()),
+                        callback_client_detached: true,
+                        ..Default::default()
+                    },
+                })
+            };
+            let mut turn = std::pin::pin!(super::await_stream_with_interrupts(
+                stream,
+                &prepared,
+                &api,
+                "test-token",
+                None,
+            ));
+            assert!(futures_util::poll!(turn.as_mut()).is_pending());
+            if user_cancel {
+                prepared.run_control.request_cancel_for_user();
+                cancel.cancel();
+            }
+            if process_shutdown {
+                session_shutdown.cancel();
+                assert!(
+                    !cancel.is_cancelled(),
+                    "process shutdown cannot request Run cancellation"
+                );
+            }
+            finish.send(()).unwrap();
+
+            let (result, interrupted) = turn.await;
+            let failure = result.unwrap_err();
+            assert_eq!(interrupted, user_cancel);
+            assert_eq!(failure.partial.remote_cancel_required, !user_cancel);
+            assert_eq!(
+                failure.partial.cancel_context_not_saved,
+                user_cancel.then_some(Some(false))
+            );
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                usize::from(user_cancel)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn interactive_cancel_preserves_a_ready_stream_success() {
+        let server = wiremock::MockServer::start().await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let cancel = Arc::new(tokio_util::sync::CancellationToken::new());
+        let state = SessionState {
+            tui_cancel_token: Some(cancel.clone()),
+            ..SessionState::default()
+        };
+        let prepared = prepare_turn_stream_state(&state).await;
+        prepared.incremental_state.set_run_id("run-owned".into());
+        cancel.cancel();
+
+        let (result, interrupted) = super::await_stream_with_interrupts(
+            async { Ok(crate::tests::stub_stream_result("completed")) },
+            &prepared,
+            &api,
+            "test-token",
+            None,
+        )
+        .await;
+        assert_eq!(result.unwrap().full_text, "completed");
+        assert!(!interrupted);
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn interactive_cancel_future_is_heap_pinned() {

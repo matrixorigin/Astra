@@ -9701,8 +9701,7 @@ pub(crate) async fn run_tui_session(
         uuid::Uuid::new_v4().simple()
     );
     state.tui_render_policy = Some(crate::cli::stream::stream_render::RenderPolicy::Silent);
-    let mut tui_cancel_token = std::sync::Arc::new(session_shutdown_token.child_token());
-    state.tui_cancel_token = Some(tui_cancel_token.clone());
+    let mut tui_cancel_token = state.reset_tui_turn_cancel_token();
     // Native collaborator delivery is session-scoped. Keep its lifetime on
     // the process/session shutdown token, never on the per-turn interrupt
     // token that is replaced after every Ctrl+C or completed turn.
@@ -13865,11 +13864,7 @@ pub(crate) async fn run_tui_session(
                                         break 'main turn_result.map(|_| ());
                                     }
 
-                                    let new_tok = std::sync::Arc::new(
-                                        session_shutdown_token.child_token(),
-                                    );
-                                    tui_cancel_token = new_tok.clone();
-                                    state.tui_cancel_token = Some(new_tok);
+                                    tui_cancel_token = state.reset_tui_turn_cancel_token();
 
                                     // The same gate used by modal completion. An open view,
                                     // catalog load, or background read must keep the

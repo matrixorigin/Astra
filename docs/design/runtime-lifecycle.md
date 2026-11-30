@@ -422,6 +422,9 @@ run identity observed on that response, never an active-run lookup by Session.
 Unconfirmed identity or execution settlement remains visible with explicit
 recovery guidance. An ordinary transport or callback detach does not gain
 user-cancellation authority.
+Process shutdown ends the TUI's local observation. When an explicit interrupt
+and a response failure are both ready, the CLI settles cancellation if the
+response has not established a terminal or pre-admission outcome.
 
 Server recovery preserves the opaque execution handoff checkpoint and fences
 its custody to the adopted owner generation. It does not reconstruct execution
