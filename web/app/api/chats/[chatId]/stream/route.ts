@@ -24,11 +24,13 @@ import {
   type ChatStreamProjectionLease,
   ensureChatBackendSession,
   getChat,
+  getChatHydrated,
   resolveModelOfferingSelection,
   requireSelectedOfferingId,
   setChatActiveRun as setStoredActiveRun,
   updateChatWorkspaceSelection,
   updateStreamingAssistantMessage as updateStoredAssistant,
+  WEB_SESSION_READ_TIMEOUT_MS,
 } from "@/lib/api/web-store";
 import { fetchSessionArtifacts } from "@/lib/api/stream-artifacts";
 import {
@@ -160,6 +162,7 @@ function proxyRunStream(params: {
   runtime: WebRuntimeClient;
   assistantMessageId: string;
   projectionLease?: ChatStreamProjectionLease;
+  projectionReset?: boolean;
   replayOnly?: boolean;
   replayFromOrigin?: boolean;
   localMessages?: {
@@ -178,6 +181,7 @@ function proxyRunStream(params: {
     runtime,
     assistantMessageId,
     projectionLease,
+    projectionReset,
     replayOnly = false,
     replayFromOrigin = false,
     localMessages,
@@ -311,6 +315,7 @@ function proxyRunStream(params: {
             runId, nextEventIndex, lastStatus, runLifecycle, lastFailureMessage, errorCode, terminalStatus,
             terminalCancellationOrigin, waitingFor } = state;
           if (!enqueueFrame({ type: "chat_stream_init", assistant_message_id: assistantMessageId,
+            projection_reset: projectionReset || undefined,
             session_id: currentSessionId(), state: { assistantRawText, assistantText, reasoningText,
               reasoningFromThinkingTags, runId, nextEventIndex, lastStatus, runLifecycle,
               lastFailureMessage, errorCode, terminalStatus, terminalCancellationOrigin, waitingFor } })) return;
@@ -827,41 +832,79 @@ export async function GET(
     return NextResponse.json({ error: "runId is required" }, { status: 400 });
   }
 
-  const chat = getChat(ownerUserId, chatId);
-  if (!chat) {
-    return NextResponse.json({ error: "chat not found", code: WEB_CHAT_NOT_FOUND }, { status: 404 });
-  }
-
   const replayOnly = request.nextUrl.searchParams.get("replay_only") === "true";
+  const expectedSessionId = request.nextUrl.searchParams.get("sessionId")?.trim();
   const requestedAssistantMessageId = request.nextUrl.searchParams.get("assistantMessageId");
-  const activeRunAssistantMessageId = chat.activeRun?.runId === runId
-    ? chat.activeRun.assistantMessageId : null;
-  const assistantMessageId = requestedAssistantMessageId !== null
-    ? assistantMessageBelongsToChat(chat.messages, requestedAssistantMessageId.trim())
-    : assistantMessageBelongsToChat(chat.messages, activeRunAssistantMessageId) ??
-      (replayOnly ? lastAssistantMessageId(chat.messages) : null);
-  if (!assistantMessageId) {
-    const error = new ChatStreamProjectionError("stream_continuation_unavailable");
-    return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
-  }
-
   const runtime = auth.client;
-
-  const sessionId = chat.session?.backendSessionId ?? chatId;
   const backendAbortController = new AbortController();
-  const lastIndex = normalizedLastIndex(
-    request.nextUrl.searchParams.get("last_index"),
-  );
+  const lastIndex = normalizedLastIndex(request.nextUrl.searchParams.get("last_index"));
+  const conflict = (error = new ChatStreamProjectionError("stream_continuation_unavailable")) =>
+    NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
+  const missing = () => NextResponse.json({ error: "chat not found", code: WEB_CHAT_NOT_FOUND }, { status: 404 });
+  const claim = (selected: NonNullable<ReturnType<typeof getChat>>, assistantId: string, cursor: number) =>
+    claimChatStreamProjection(ownerUserId, selected.chat.id, assistantId, backendAbortController, {
+      sessionId: selected.session?.backendSessionId ?? selected.chat.id,
+      runId,
+      nextEventIndex: cursor,
+    });
+
+  let chat = getChat(ownerUserId, chatId);
+  const mayRecover = !replayOnly && !!expectedSessionId;
+  if (expectedSessionId && chat?.session?.backendSessionId && chat.session.backendSessionId !== expectedSessionId) {
+    return conflict();
+  }
+  let assistantMessageId = chat && (requestedAssistantMessageId !== null
+    ? assistantMessageBelongsToChat(chat.messages, requestedAssistantMessageId.trim())
+    : assistantMessageBelongsToChat(chat.messages, chat.activeRun?.runId === runId ? chat.activeRun.assistantMessageId : null) ??
+      (replayOnly ? lastAssistantMessageId(chat.messages) : null));
   let projectionLease: ChatStreamProjectionLease | undefined;
-  if (!replayOnly) {
+  if (!replayOnly && chat && assistantMessageId &&
+      (!expectedSessionId || chat.session?.backendSessionId === expectedSessionId)) {
     try {
-      projectionLease = claimChatStreamProjection(ownerUserId, chatId, assistantMessageId,
-        backendAbortController, { sessionId, runId, nextEventIndex: lastIndex ?? 0 });
+      projectionLease = claim(chat, assistantMessageId, lastIndex ?? 0);
     } catch (error) {
       if (!(error instanceof ChatStreamProjectionError)) throw error;
-      return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
+      if (!mayRecover || error.code === "stream_projection_busy") return conflict(error);
     }
   }
+
+  let projectionReset = false;
+  if (!projectionLease && mayRecover) {
+    // A different Web instance may already have a usable projection.
+    if (chat?.activeRun?.runId !== runId || chat.activeRun.nextEventIndex == null) {
+      const deadline = AbortSignal.timeout(WEB_SESSION_READ_TIMEOUT_MS);
+      const signal = request.signal ? AbortSignal.any([request.signal, deadline]) : deadline;
+      try {
+        chat = await getChatHydrated(ownerUserId, chatId, runtime, signal);
+        signal.throwIfAborted();
+      } catch (error) {
+        const cause = error instanceof Error ? error.cause ?? error : error;
+        const upstream = cause instanceof AstraApiError ? cause : undefined;
+        const diagnostics = { http_status: upstream?.status, error_code: upstream?.code, request_id: upstream?.requestId };
+        if (!request.signal?.aborted) {
+          console.warn("astra_web_stream_projection_recovery_failed", { chat_id: chatId, run_id: runId, ...diagnostics });
+        }
+        return NextResponse.json({ error: "The run projection could not be recovered.",
+          code: "stream_observation_interrupted", ...diagnostics }, { status: deadline.aborted ? 504 : 502 });
+      }
+    }
+    if (!chat) return missing();
+    const active = chat.activeRun;
+    if (chat.session?.backendSessionId !== expectedSessionId ||
+        active?.runId !== runId || !active.assistantMessageId || active.nextEventIndex == null) return conflict();
+    assistantMessageId = active.assistantMessageId;
+    try {
+      projectionLease = claim(chat, assistantMessageId, active.nextEventIndex);
+      projectionReset = true;
+    } catch (error) {
+      if (!(error instanceof ChatStreamProjectionError)) throw error;
+      return conflict(error);
+    }
+  }
+  if (!chat) return missing();
+  if (!assistantMessageId || (!replayOnly && !projectionLease)) return conflict();
+
+  const sessionId = chat.session?.backendSessionId ?? chat.chat.id;
   const resumeIndex = projectionLease?.projection.state.nextEventIndex ?? lastIndex;
   const backendStreamPath = `${chatRunStreamPath(runId)}${buildQueryString({
     ...(resumeIndex === null ? {} : { last_index: resumeIndex }),
@@ -880,12 +923,13 @@ export async function GET(
     },
     backendAbortController,
     ownerUserId,
-    chatId,
+    chatId: chat.chat.id,
     sessionId,
     runtime,
     assistantMessageId,
     replayOnly,
     replayFromOrigin: lastIndex === null || lastIndex === 0,
     projectionLease,
+    projectionReset,
   });
 }

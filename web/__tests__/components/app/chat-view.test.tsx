@@ -1212,7 +1212,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     expect(screen.getByText("Selected queue replacement B")).toBeInTheDocument();
     expect(mockStreamChatMessage).not.toHaveBeenCalled();
     expect(mockStreamExistingChatRun).toHaveBeenLastCalledWith("chat-123", next.activeRun!.runId, expect.anything(),
-      { assistantMessageId: next.activeRun!.assistantMessageId, nextEventIndex: 12 });
+      { assistantMessageId: next.activeRun!.assistantMessageId, nextEventIndex: 12, sessionId: next.session?.backendSessionId });
     expect(mockStreamExistingChatRun.mock.lastCall?.[2].signal?.aborted).toBe(false);
   });
 
@@ -2347,7 +2347,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       await user.click(screen.getByRole("button", { name: "Resume" }));
       await waitFor(() => expect(screen.getByText("Paused partial continued")).toBeInTheDocument());
       expect(mockStreamExistingChatRun).toHaveBeenCalledExactlyOnceWith("chat-123", "run-123", expect.anything(), {
-        assistantMessageId: "assistant-paused", nextEventIndex: 8,
+        assistantMessageId: "assistant-paused", nextEventIndex: 8, sessionId: "chat-123",
       });
       expect(screen.getByText("Paused partial continued")).toHaveAttribute("data-reasoning", "Saved reasoning");
       expect(screen.getByText("Previous complete answer")).toBeInTheDocument();
@@ -2388,7 +2388,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       else refresh({ ...initial, activeRun: response.activeRun });
     });
     await waitFor(() => expect(mockStreamExistingChatRun).toHaveBeenCalledExactlyOnceWith("chat-123", "run-123", expect.anything(),
-      { assistantMessageId: "assistant-b", nextEventIndex: 12 }));
+      { assistantMessageId: "assistant-b", nextEventIndex: 12, sessionId: "chat-123" }));
     expect(mockStreamExistingChatRun.mock.calls[0][2].signal?.aborted).toBe(false);
     expect(screen.getByText("New selected answer B")).toBeInTheDocument();
     expect(screen.getByText("Paused answer A")).toBeInTheDocument();
@@ -2518,7 +2518,7 @@ describe("ChatView deferred-input unhappy paths", () => {
         expect(screen.queryByText("Older output")).not.toBeInTheDocument();
         expect(screen.getByRole("button", { name: "Stop run" })).toBeEnabled();
         expect(mockStreamExistingChatRun).toHaveBeenCalledExactlyOnceWith("chat-123", run.runId, expect.anything(),
-          { assistantMessageId: assistant.id, nextEventIndex: 8 });
+          { assistantMessageId: assistant.id, nextEventIndex: 8, sessionId: "chat-123" });
       } finally {
         fetch.mockRestore();
         vi.useRealTimers();
@@ -2526,7 +2526,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     },
   );
 
-  it("replays a rebuilt Web projection while retaining the previous answer until replay", async () => {
+  it.each(["complete", "disconnect"] as const)("retains displayed output during rebuilt projection replay (%s)", async ending => {
     vi.useFakeTimers();
     const actual = await vi.importActual<typeof import("@/lib/api/chats")>("@/lib/api/chats");
     mockStreamChatMessage.mockImplementation(actual.streamChatMessage);
@@ -2544,6 +2544,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       pendingTurn: { messageId: user.id, content: user.content, options: composerPayload.options } };
     const cold = { ...makeDetail({ runId, status: "running", assistantMessageId: recoveredId, nextEventIndex: 0 }),
       messages: [user, { ...assistant, id: recoveredId, reasoning: "" }] };
+    let snapshot = cold;
     let post!: ReadableStreamDefaultController<Uint8Array>;
     let replay!: ReadableStreamDefaultController<Uint8Array>;
     const postBody = new ReadableStream<Uint8Array>({ start(controller) { post = controller; } });
@@ -2551,7 +2552,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     const fetch = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
       if (init?.method === "POST") return Promise.resolve(new Response(postBody));
       const url = new URL(String(input), "http://web.test");
-      if (url.pathname === "/api/chats/chat-123") return Promise.resolve(Response.json(cold));
+      if (url.pathname === "/api/chats/chat-123") return Promise.resolve(Response.json(snapshot));
       expect(url.pathname).toBe("/api/chats/chat-123/stream");
       if (url.searchParams.get("assistantMessageId") !== recoveredId || url.searchParams.get("last_index") !== "0") {
         return Promise.resolve(Response.json({ error: "Continuation unavailable", code: "stream_continuation_unavailable" }, { status: 409 }));
@@ -2574,7 +2575,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       await act(async () => { post.close(); });
       await act(async () => vi.advanceTimersByTimeAsync(1_000));
       expect(mockStreamExistingChatRun).toHaveBeenCalledExactlyOnceWith("chat-123", runId, expect.anything(),
-        { assistantMessageId: recoveredId, nextEventIndex: 0 });
+        { assistantMessageId: recoveredId, nextEventIndex: 0, sessionId: "chat-123" });
       await act(async () => {
         replay.enqueue(encode([{ type: "chat_stream_init", assistant_message_id: recoveredId, session_id: "chat-123",
           state: { runId, assistantRawText: "", assistantText: "", reasoningText: "", lastStatus: "streaming",
@@ -2582,10 +2583,25 @@ describe("ChatView deferred-input unhappy paths", () => {
         await vi.advanceTimersByTimeAsync(100);
       });
       expect(screen.getByText("Previously observed answer")).toHaveAttribute("data-reasoning", "Previously observed reasoning");
+      const prefix = "Previously observed";
+      await act(async () => {
+        replay.enqueue(encode([{ type: "text_delta", content: prefix, index: 0 }]));
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      expect(screen.getByText("Previously observed answer")).toBeInTheDocument();
+      if (ending === "disconnect") {
+        snapshot = { ...cold, activeRun: { ...cold.activeRun!, nextEventIndex: 1 },
+          messages: [user, { ...assistant, id: recoveredId, content: prefix, reasoning: "" }] };
+        await act(async () => { replay.close(); });
+        expect(screen.getByText("Previously observed answer")).toHaveAttribute("data-reasoning", "Previously observed reasoning");
+        expect(mockGetChat).toHaveBeenCalledTimes(2);
+        expect(mockStreamChatMessage).toHaveBeenCalledOnce();
+        return;
+      }
       await act(async () => {
         replay.enqueue(encode([
-          { type: "text_delta", content: "Replayed final answer", index: 0 },
-          { type: "run_finished", owner_generation: 4, run_id: runId, status: "completed", index: 1 },
+          { type: "text_done", full_text: "Replayed final answer", index: 1 },
+          { type: "run_finished", owner_generation: 4, run_id: runId, status: "completed", index: 2 },
           { type: "turn_complete", continuation_owner: "server" },
         ]));
         replay.close();
@@ -2598,6 +2614,35 @@ describe("ChatView deferred-input unhappy paths", () => {
       fetch.mockRestore();
       vi.useRealTimers();
     }
+  });
+
+  it("accepts a reset from the receiving Web instance and continues on the same connection", async () => {
+    const actual = await vi.importActual<typeof import("@/lib/api/chats")>("@/lib/api/chats");
+    mockStreamExistingChatRun.mockImplementation(actual.streamExistingChatRun);
+    const initial = makeDetail({ runId: "run", status: "running", assistantMessageId: "old-assistant", nextEventIndex: 8 });
+    initial.messages[0].content = "Previously observed answer";
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(input => {
+      const url = new URL(String(input), "http://web.test");
+      const sameSession = url.searchParams.get("sessionId") === "chat-123";
+      const initialization = { type: "chat_stream_init", assistant_message_id: "inflight:run",
+        session_id: "chat-123", projection_reset: true, state: { runId: "run", assistantRawText: "",
+          assistantText: "", reasoningText: "", lastStatus: "streaming", runLifecycle: "running", nextEventIndex: 0 } };
+      return Promise.resolve(sameSession ? new Response([
+        initialization,
+        { type: "text_delta", content: "Replayed final answer", index: 0 },
+        { type: "run_finished", owner_generation: 4, run_id: "run", status: "completed", index: 1 },
+        { type: "turn_complete", continuation_owner: "server" },
+      ].map(event => `data: ${JSON.stringify(event)}\n\n`).join("")) :
+        Response.json({ error: "missing selection", code: WEB_CHAT_NOT_FOUND }, { status: 404 }));
+    });
+    try {
+      render(<ChatView initial={initial} />);
+      await waitFor(() => expect(screen.getByText("Replayed final answer")).toBeInTheDocument());
+      expect(screen.queryByText("Previously observed answer")).not.toBeInTheDocument();
+      expect(mockStreamExistingChatRun).toHaveBeenCalledOnce();
+      expect(mockGetChat).not.toHaveBeenCalled();
+      expect(replaceMock).not.toHaveBeenCalled();
+    } finally { fetch.mockRestore(); }
   });
 
   it("admits one observer in StrictMode and none after immediate unmount", async () => {
@@ -2754,7 +2799,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(screen.getByRole("button", { name: "Stop run" })).toBeEnabled();
       expect(screen.queryByText(/could not reach the Astra runtime/)).not.toBeInTheDocument();
       expect(mockStreamExistingChatRun).toHaveBeenLastCalledWith("chat-123", "run-123", expect.anything(),
-        { assistantMessageId: assistant.id, nextEventIndex: 8 });
+        { assistantMessageId: assistant.id, nextEventIndex: 8, sessionId: "chat-123" });
       await act(async () => {
         continuation.enqueue(encode([{ type: "text_done", full_text: "Completed answer" },
           { owner_generation: 4, type: "run_finished", run_id: "run-123", status: "completed", index: 8 },
@@ -2812,7 +2857,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     if (recovered) {
       await waitFor(() => expect(screen.getByText("Recovered answer")).toBeInTheDocument());
       expect(mockStreamExistingChatRun).toHaveBeenCalledExactlyOnceWith("chat-123", "run-123", expect.anything(), {
-        assistantMessageId: "assistant-paused", nextEventIndex: 8,
+        assistantMessageId: "assistant-paused", nextEventIndex: 8, sessionId: "chat-123",
       });
     } else {
       await waitFor(() => expect(screen.getByText(/The run resumed, but its stream continuation is unavailable/)).toBeInTheDocument());
@@ -2926,7 +2971,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(screen.getByText("Selected answer B")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Stop run" })).toBeEnabled();
       expect(mockStreamExistingChatRun).toHaveBeenLastCalledWith("chat-123", next.activeRun!.runId, expect.anything(),
-        { assistantMessageId: next.activeRun!.assistantMessageId, nextEventIndex: 12 });
+        { assistantMessageId: next.activeRun!.assistantMessageId, nextEventIndex: 12, sessionId: next.session?.backendSessionId });
     } else if (point === "reply") {
       expect(screen.queryByRole("button", { name: "Stop run" })).not.toBeInTheDocument();
     } else {
@@ -3058,7 +3103,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(mockStreamExistingChatRun).toHaveBeenCalledTimes(reconnect ? 2 : 1);
       if (reconnect) {
         expect(mockStreamExistingChatRun).toHaveBeenLastCalledWith("chat-123", "run-123", expect.anything(),
-          { assistantMessageId: "assistant-live", nextEventIndex: 8 });
+          { assistantMessageId: "assistant-live", nextEventIndex: 8, sessionId: "chat-123" });
         await act(async () => { await vi.advanceTimersByTimeAsync(50); });
         expect(screen.getByText("Recovered live output")).toBeInTheDocument();
       } else if (outcome === "paused") {
@@ -3104,7 +3149,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       await act(async () => polls[1]({ ...current, activeRun: { ...current.activeRun!, status: "running" } }));
       await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
       expect(mockStreamExistingChatRun).toHaveBeenLastCalledWith("chat-123", "run-123", expect.anything(),
-        { assistantMessageId: "assistant-live", nextEventIndex: 12 });
+        { assistantMessageId: "assistant-live", nextEventIndex: 12, sessionId: "chat-123" });
       await act(async () => { await vi.advanceTimersByTimeAsync(50); });
       expect(screen.getByText("Fresh live output")).toBeInTheDocument();
       expect(mockStreamChatMessage).not.toHaveBeenCalled();

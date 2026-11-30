@@ -1326,10 +1326,16 @@ describe("Web continuation initialization", () => {
   const initial = { type: "chat_stream_init", assistant_message_id: "assistant", session_id: "session",
     state: { assistantRawText: "Partial ", assistantText: "Partial", reasoningText: "",
       runId: "root", nextEventIndex: 8, lastStatus: "streaming", runLifecycle: "running" } };
-  it.each(["wrong run", "wrong message", "bad raw", "bad origin", "repeated", "late", "wrong session"])("rejects %s initialization", async (kind) => {
+  it.each(["wrong run", "wrong message", "bad raw", "bad origin", "repeated", "late", "wrong session",
+    "reset for another Run", "reset for another Session"])("rejects %s initialization", async (kind) => {
     const frame = structuredClone(initial);
     if (kind === "wrong run") frame.state.runId = "other";
     if (kind === "wrong message") frame.assistant_message_id = "other";
+    if (kind.startsWith("reset")) {
+      Object.assign(frame, { projection_reset: true });
+      if (kind.endsWith("Run")) frame.state.runId = "other";
+      else frame.session_id = "other";
+    }
     const frames: unknown[] = [kind === "bad raw" ? { ...frame, state: { ...frame.state, assistantRawText: null } } :
       kind === "bad origin" ? { ...frame, state: { ...frame.state, terminalCancellationOrigin: ["user"] } } : frame];
     if (kind === "repeated") frames.push(initial);
@@ -1338,9 +1344,12 @@ describe("Web continuation initialization", () => {
     const body = sseBody(frames.map(event => `data: ${JSON.stringify(event)}\n\n`));
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, body }));
     const onDone = vi.fn();
-    await expect(streamExistingChatRun("chat", "root", { onDone }, { nextEventIndex: 8, assistantMessageId: "assistant" }))
+    const onProjectionReset = vi.fn(() => true);
+    await expect(streamExistingChatRun("chat", "root", { onDone, onProjectionReset },
+      { nextEventIndex: 8, assistantMessageId: "assistant", sessionId: "session" }))
       .rejects.toMatchObject({ code: "contract_violation" });
     expect(onDone).not.toHaveBeenCalled();
+    expect(onProjectionReset).not.toHaveBeenCalled();
     expect(body.releaseLock).toHaveBeenCalled();
   });
 });

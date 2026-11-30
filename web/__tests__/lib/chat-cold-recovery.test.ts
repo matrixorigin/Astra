@@ -219,6 +219,40 @@ it("hydrates an opening-only Run and actually resumes its stream to completion",
   expect(completed?.activeRun).toBeUndefined();
 });
 
+it.each(["cold", "rebuilt"] as const)("recovers an existing stream on a %s Web instance", async (instance) => {
+  const runtime = setup();
+  const { NextRequest } = await import("next/server");
+  const observe = (assistantId: string, index: number, sessionId = "session") => GET(
+    new NextRequest(`http://web.test/api/chats/session/stream?${new URLSearchParams({
+      runId: "run", sessionId, assistantMessageId: assistantId, last_index: String(index),
+    })}`), { params: Promise.resolve({ chatId: "session" }) },
+  );
+  if (instance === "rebuilt") expect((await readChatDetail()).status).toBe(200);
+  const previousAssistantId = instance === "cold" ? "old-uuid" : "inflight:run";
+  const result = await observe(previousAssistantId, 8);
+  expect(result.status).toBe(200);
+  const { streamExistingChatRun } = await import("@/lib/api/chats");
+  const onProjectionReset = vi.fn(() => true);
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(result);
+  try {
+    await expect(streamExistingChatRun("session", "run", { onProjectionReset }, {
+      assistantMessageId: previousAssistantId, nextEventIndex: 8, sessionId: "session",
+    })).resolves.toBe("recovered answer");
+    expect(onProjectionReset).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      projection_reset: true, assistant_message_id: "inflight:run", session_id: "session",
+      state: expect.objectContaining({ runId: "run", nextEventIndex: 0 }),
+    }));
+  } finally {
+    fetch.mockRestore();
+  }
+  expect(runtime.fetchResponse).toHaveBeenCalledExactlyOnceWith("/chat/runs/run/stream?last_index=0",
+    expect.objectContaining({ method: "GET" }));
+  expect(runtime.sdk.listRuntimeSessions).toHaveBeenCalledOnce();
+  expect(runtime.sdk.getSessionConversation).toHaveBeenCalledOnce();
+  expect((await observe("inflight:run", 0, "other-session")).status).toBe(409);
+  expect(runtime.fetchResponse).toHaveBeenCalledOnce();
+});
+
 it.each(["completed", "failed"])("retains the exact warm parser and deferred guidance when database %s arrives first", async terminalStatus => {
   const runtime = setup();
   const first = await getChatHydrated("owner", "session");

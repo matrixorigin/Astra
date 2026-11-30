@@ -136,6 +136,8 @@ export type ChatMessage = {
   content: string;
   /** Durable Run identity for a cold transcript projection. */
   runId?: string;
+  /** Browser-only cursor for the output already displayed during a replay. */
+  displayedEventIndex?: number;
   /** Terminal Context receipt; null means unconfirmed after cancellation. */
   contextNotSaved?: boolean | null;
   activeSkills?: string[];
