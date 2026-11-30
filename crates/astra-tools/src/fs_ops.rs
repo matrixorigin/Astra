@@ -461,10 +461,13 @@ fn check_path_candidate_budget(
 }
 
 fn path_candidate_budget_exhausted(tool_name: &str) -> ToolResult {
-    caller_correctable_no_effect(
-        format!("Error: {tool_name} reached the workspace path search limit. Use an exact existing workspace path or inspect a narrower directory before retrying."),
-        astra_core::ToolRecoveryAction::NarrowScope,
-    )
+    ToolResult::error(format!("Error: {tool_name} reached the workspace path search limit. Inspect the intended directory with list_dir and retry with the exact path. For a new file, ensure its parent directory exists first."))
+    .with_failure_evidence(astra_core::ToolFailureEvidence::new(
+        astra_core::ErrorKind::ResourceLimit,
+        astra_core::ToolFailureCause::ScopeTooBroad,
+        false,
+        vec![astra_core::ToolRecoveryAction::NarrowScope],
+    ))
     .with_execution_not_started()
 }
 
@@ -604,16 +607,18 @@ fn read_file_inner(
         }
     }
 
-    let raw_content =
+    let bytes =
         match read_bounded_tool_file(&path, metadata.len(), TEXT_FILE_INPUT_LIMIT, "read_file") {
-            Ok(bytes) => utf8_lossy(bytes),
+            Ok(bytes) => bytes,
             Err(error) => return error,
         };
+    let file_size = bytes.len();
+    let raw_content = utf8_lossy(bytes);
     let total_lines = raw_content.lines().count();
 
     // For large files without explicit range, provide a helpful preview instead of error.
     // This auto-pagination helps the agent understand file structure without manual range specification.
-    if !has_range && !outline && metadata.len() as usize > READ_FILE_SIZE_LIMIT {
+    if !has_range && !outline && file_size > READ_FILE_SIZE_LIMIT {
         // The hard ceiling above bounds this full source read at 10 MiB.  A
         // range-only head/tail scan is tempting, but it cannot tell whether a
         // selected body line belongs to a PEM block whose BEGIN line was
@@ -622,7 +627,6 @@ fn read_file_inner(
         // pagination while retaining the same bounded preview contract.
         const HEAD_LINES: usize = 50;
         const TAIL_LINES: usize = 20;
-        let file_size = metadata.len();
         let safe_preview = astra_text_utils::credential_redaction::redact_line_window(
             &raw_content,
             1,
@@ -798,7 +802,6 @@ fn tool_file_size_error(tool_name: &str, limit: usize) -> ToolResult {
         false,
         vec![astra_core::ToolRecoveryAction::SearchBeforeRead],
     ))
-    .with_execution_not_started()
 }
 
 fn read_bounded_tool_file(
@@ -808,7 +811,7 @@ fn read_bounded_tool_file(
     tool_name: &str,
 ) -> Result<Vec<u8>, ToolResult> {
     if size > limit as u64 {
-        return Err(tool_file_size_error(tool_name, limit));
+        return Err(tool_file_size_error(tool_name, limit).with_execution_not_started());
     }
     let mut bytes = Vec::with_capacity(size as usize);
     std::fs::File::open(path)
@@ -3700,6 +3703,22 @@ mod tests {
     }
 
     #[test]
+    fn bounded_file_read_enforces_limit_when_metadata_understates_size() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("growing.txt");
+        std::fs::write(&path, b"1234").unwrap();
+        assert_eq!(
+            read_bounded_tool_file(&path, 1, 4, "read_file").unwrap(),
+            b"1234"
+        );
+        std::fs::write(&path, b"12345").unwrap();
+        let error = read_bounded_tool_file(&path, 1, 4, "read_file").unwrap_err();
+        assert!(error.output.contains("too large"));
+        // The read crossed its byte limit after opening the file.
+        assert!(error.metadata.unwrap().get("execution_started").is_none());
+    }
+
+    #[test]
     fn read_file_rejects_extremely_large_files() {
         let tmp = TempDir::new().unwrap();
         let big_path = tmp.path().join("huge.txt");
@@ -5762,6 +5781,12 @@ mod tests {
             "{}",
             error.output
         );
+        let metadata = error.metadata.unwrap();
+        let evidence: astra_core::ToolFailureEvidence =
+            serde_json::from_value(metadata["recovery_evidence"].clone()).unwrap();
+        assert_eq!(evidence.kind, astra_core::ErrorKind::ResourceLimit);
+        assert_eq!(evidence.cause, astra_core::ToolFailureCause::ScopeTooBroad);
+        assert_eq!(metadata["execution_started"], false);
         assert!(
             workspace_file_identity_candidates(tmp.path(), "missing.txt", "read_file", 3, None)
                 .unwrap()
