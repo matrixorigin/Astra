@@ -381,8 +381,9 @@ function applyStreamEvent(
     state.terminalCancellationOrigin = initial.terminalCancellationOrigin;
     state.waitingFor = initial.waitingFor;
     state.runLifecycle = initial.runLifecycle;
-    handlers.onText?.(state.text);
-    handlers.onReasoning?.(state.reasoning);
+    // An empty origin frame announces the replay before it delivers output.
+    if (state.nextEventIndex > 0 || state.text) handlers.onText?.(state.text);
+    if (state.nextEventIndex > 0 || state.reasoning) handlers.onReasoning?.(state.reasoning);
     return;
   }
   state.seenUpstreamEvent = true;

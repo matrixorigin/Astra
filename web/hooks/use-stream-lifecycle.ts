@@ -134,6 +134,25 @@ function streamBinding(detail: ChatDetail): StreamBinding | null {
   return binding?.assistantMessageId ? { ...binding, assistantMessageId: binding.assistantMessageId } : null;
 }
 
+function retainAssistantOutput(current: ChatDetail, recovered: ChatDetail): ChatDetail {
+  const previous = current.activeRun;
+  const next = recovered.activeRun;
+  if (!previous?.assistantMessageId || !next?.assistantMessageId || previous.runId !== next.runId ||
+      previous.assistantMessageId === next.assistantMessageId) return recovered;
+  const observed = current.messages.find(message => message.id === previous.assistantMessageId && message.role === "assistant");
+  if (!observed) return recovered;
+  return {
+    ...recovered,
+    messages: recovered.messages.map(message => message.id === next.assistantMessageId && message.role === "assistant" ? {
+      ...observed,
+      ...message,
+      content: message.content || observed.content,
+      reasoning: message.reasoning || observed.reasoning,
+      explainAnalyzeRepairToken: message.explainAnalyzeRepairToken,
+    } : message),
+  };
+}
+
 type StopOperation = {
   binding: ChatRunBinding;
   retired: boolean;
@@ -848,15 +867,14 @@ export function useStreamLifecycle(
         setDetail: updateDetail,
         getAssistantId: () => currentAssistantId,
       });
-      let pendingRead: Promise<ChatDetail | null> | undefined;
+      let pendingRead: Promise<ChatDetail> | undefined;
       const readCurrentChat = () => pendingRead ??= getChat(detail.chat.id, signal)
-        .catch(() => null)
         .finally(() => { pendingRead = undefined; });
       if (pendingMessageId) {
         const reconcile = async () => {
           if (!canReceive()) return;
           const timer = reconcileTimerRef.current;
-          const refreshed = await readCurrentChat();
+          const refreshed = await readCurrentChat().catch(() => null);
           if (!canReceive() || reconcileTimerRef.current !== timer) return;
           if (refreshed && hasSettledTurn(refreshed, currentUserId, streamRunId)) {
             stopReconcile();
@@ -1118,27 +1136,35 @@ export function useStreamLifecycle(
           stopReconcile();
           const reusedRead = pendingRead !== undefined;
           const coversStream = (snapshot: ChatDetail, current: ChatDetail) => {
+            const expectedSession = streamSessionId ?? current.session?.backendSessionId;
+            if (snapshot.chat.id !== current.chat.id ||
+                (expectedSession && snapshot.session?.backendSessionId !== expectedSession)) return false;
             const run = snapshot.activeRun;
             if (!run) return hasSettledTurn(snapshot, currentUserId, streamRunId);
+            const binding = streamBinding(snapshot);
             const cursor = run.nextEventIndex;
-            if (!run.assistantMessageId || (streamRunId && run.runId !== streamRunId) || cursor == null) return false;
-            const observedCursor = current.activeRun?.nextEventIndex ?? -1;
-            return cursor > observedCursor || (cursor === observedCursor &&
-              !sameRunBinding(chatRunBinding(snapshot), chatRunBinding(current)));
+            const expectedRun = streamRunId ?? current.activeRun?.runId;
+            if (!binding || cursor == null || !Number.isSafeInteger(cursor) || cursor < 0 ||
+                (expectedRun && binding.runId !== expectedRun)) return false;
+            return !sameRunBinding(binding, streamBinding(current)) || cursor > (current.activeRun?.nextEventIndex ?? -1);
           };
-          let refreshed = await readCurrentChat();
+          let chatMissing = false;
+          let refreshed = await readCurrentChat().catch((cause: unknown) => {
+            chatMissing = isWebChatNotFoundError(cause);
+            return null;
+          });
           if (!canReceive()) return;
           let observed = detailRef.current;
-          // A shared poll can predate admission. Only read again if it provided
-          // no usable evidence and the stream did not leave a cursor.
-          if (reusedRead && refreshed && !coversStream(refreshed, observed) && observed.activeRun?.nextEventIndex == null) {
-            refreshed = await readCurrentChat();
+          // The shared poll can predate admission or the Session insert.
+          if (reusedRead && observed.activeRun?.nextEventIndex == null &&
+              (chatMissing || (refreshed && !coversStream(refreshed, observed)))) {
+            refreshed = await readCurrentChat().catch(() => null);
             if (!canReceive()) return;
             observed = detailRef.current;
           }
           if (refreshed && coversStream(refreshed, observed)) {
             const recovered = refreshed;
-            updateDetail(current => coversStream(recovered, current) ? recovered : current);
+            updateDetail(current => coversStream(recovered, current) ? retainAssistantOutput(current, recovered) : current);
             if (!recovered.activeRun) return;
             observed = recovered;
           }
