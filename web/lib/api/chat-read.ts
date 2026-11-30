@@ -1,5 +1,6 @@
 import { AstraApiError } from "@astra/sdk";
 import { NextResponse } from "next/server";
+import { WebApiError } from "@/lib/api/errors";
 import { authErrorResponse } from "@/lib/auth/http-error";
 
 export const WEB_SESSION_READ_TIMEOUT_MS = 15_000;
@@ -18,8 +19,9 @@ export function beginChatRead(
       const upstream = cause instanceof AstraApiError ? cause : undefined;
       const timedOut = deadline.aborted && signal.reason === deadline.reason;
       const interrupted = observation && phase === "conversation";
+      const local = error instanceof WebApiError ? error : undefined;
       const code = timedOut ? "chat_read_timeout"
-        : interrupted ? "stream_observation_interrupted" : upstream?.code ?? "chat_read_unavailable";
+        : local?.code ?? (interrupted ? "stream_observation_interrupted" : upstream?.code ?? "chat_read_unavailable");
       const diagnostics = {
         phase, code, http_status: upstream?.status, request_id: upstream?.requestId,
         ...(observation && { error_code: upstream?.code }),
@@ -35,9 +37,9 @@ export function beginChatRead(
       if (!timedOut && phase === "authentication") return authErrorResponse(error, diagnostics);
       return NextResponse.json({
         error: timedOut ? "Reading the chat timed out."
-          : interrupted ? "The run projection could not be recovered." : "Chat details could not be refreshed.",
+          : local?.detail ?? (interrupted ? "The run projection could not be recovered." : "Chat details could not be refreshed."),
         ...diagnostics,
-      }, { status: timedOut ? 504 : 502 });
+      }, { status: timedOut ? 504 : local?.status ?? 502 });
     },
   };
 }

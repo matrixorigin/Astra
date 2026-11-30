@@ -1177,7 +1177,7 @@ describe("ChatView deferred-input unhappy paths", () => {
         {
           content: "queue this follow-up",
           options: composerPayload.options,
-          pendingMessageId: undefined,
+          clientMessageId: expect.any(String),
         },
         expect.any(Object),
       );
@@ -1658,7 +1658,7 @@ describe("ChatView deferred-input unhappy paths", () => {
         {
           content: "queue this follow-up",
           options: composerPayload.options,
-          pendingMessageId: undefined,
+          clientMessageId: expect.any(String),
         },
         expect.any(Object),
       );
@@ -1864,7 +1864,7 @@ describe("ChatView deferred-input unhappy paths", () => {
         {
           content: "queue this follow-up",
           options: composerPayload.options,
-          pendingMessageId: undefined,
+          clientMessageId: expect.any(String),
         },
         expect.objectContaining({
           signal: expect.any(AbortSignal),
@@ -2525,6 +2525,52 @@ describe("ChatView deferred-input unhappy paths", () => {
       }
     },
   );
+
+  it.each([
+    { turn: "first", status: "completed", own: true },
+    { turn: "follow-up", status: "completed", own: true },
+    { turn: "first", status: "completed", own: false },
+    { turn: "first", status: "running", own: false },
+  ])("correlates a $turn POST without a Run receipt ($status, own=$own)", async ({ turn, status, own }) => {
+    const actual = await vi.importActual<typeof import("@/lib/api/chats")>("@/lib/api/chats");
+    mockStreamChatMessage.mockImplementation(actual.streamChatMessage);
+    mockGetChat.mockImplementation(actual.getChat);
+    const user = { id: crypto.randomUUID(), role: "user" as const, content: composerPayload.text,
+      createdAt: "2026-06-07T00:00:00Z", status: "complete" as const };
+    const initial = makeDetail(null);
+    if (turn === "first") {
+      initial.messages = [user];
+      initial.pendingTurn = { messageId: user.id, content: user.content, options: composerPayload.options };
+    }
+    let submittedId: string | undefined;
+    const answer = "Saved answer from the selected Run";
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        submittedId = body.pendingMessageId ?? body.clientMessageId;
+        return new Response('data: {"type":"session_bound","session_id":"chat-123"}\n\n');
+      }
+      if (url !== "/api/chats/chat-123") throw new Error("Unexpected request: " + url);
+      const receipt = { runId: "root-a", clientMessageId: own ? submittedId : crypto.randomUUID() };
+      const assistant = { ...user, id: "assistant-a", runId: receipt.runId, role: "assistant", content: answer };
+      return Response.json({
+        ...makeDetail(status === "running" ? { ...receipt, status, assistantMessageId: assistant.id, nextEventIndex: 8 } : null),
+        settledRun: status === "completed" ? receipt : undefined,
+        messages: [{ ...user, id: "input:root-a:source" }, assistant],
+      });
+    });
+    try {
+      render(<ChatView initial={initial} />);
+      if (turn === "follow-up") fireEvent.click(screen.getByRole("button", { name: "Submit composer" }));
+      await waitFor(() => expect(mockGetChat).toHaveBeenCalledOnce());
+      await act(async () => {});
+      expect(submittedId).toBeTruthy();
+      expect(screen.queryByText(answer) !== null).toBe(own);
+      expect(mockStreamChatMessage).toHaveBeenCalledOnce();
+      expect(mockStreamExistingChatRun).not.toHaveBeenCalled();
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally { fetch.mockRestore(); }
+  });
 
   it.each(["complete", "disconnect"] as const)("retains displayed output during rebuilt projection replay (%s)", async ending => {
     vi.useFakeTimers();

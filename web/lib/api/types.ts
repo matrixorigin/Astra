@@ -173,9 +173,12 @@ export type ChatDetail = {
     messageCount: number;
   };
   messages: ChatMessage[];
+  /** Terminal root confirmed by the owner-scoped conversation read. */
+  settledRun?: { runId: string; clientMessageId?: string };
   project?: { id: string; name: string };
   activeRun?: {
     runId: string;
+    clientMessageId?: string;
     status: string;
     waitingFor?: string | null;
     assistantMessageId?: string | null;
@@ -244,6 +247,7 @@ export type SendMessageRequest = {
   attachments?: AttachmentRef[];
   options?: ComposerOptions;
   pendingMessageId?: string;
+  clientMessageId?: string;
   workspace?: WorkspaceSelection;
 };
 

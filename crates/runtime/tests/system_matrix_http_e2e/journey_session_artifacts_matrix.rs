@@ -672,6 +672,7 @@ async fn assert_failed_run(
     session: &str,
     body: &str,
     partial: Option<&str>,
+    client_message_id: Option<&str>,
 ) {
     use astra_services::{
         SessionContextCoordinator,
@@ -755,6 +756,10 @@ async fn assert_failed_run(
     assert_eq!(status, StatusCode::OK);
     let display: Value = serde_json::from_slice(&display).unwrap();
     assert_eq!(display["selected_root"]["status"], "failed");
+    assert_eq!(
+        display["selected_root"]["client_message_id"].as_str(),
+        client_message_id
+    );
     let failures: Vec<_> = display["items"]
         .as_array()
         .unwrap()
@@ -1378,8 +1383,10 @@ pub async fn run_server_loop_block_parse_preserves_partial_without_replay_routes
     assert_eq!(st_sess, StatusCode::CREATED, "create session: {sess}");
     let session_id = sess["session_id"].as_str().expect("session_id").to_string();
 
+    let client_message_id = Uuid::new_v4().to_string();
     let payload = json!({
         "message": "trigger a server-loop malformed provider block after progress",
+        "context": { "client_message_id": &client_message_id },
         "session_id": &session_id,
         "model_selection": model_selection(offering_id_from_model_response(&model_j))
     });
@@ -1403,7 +1410,15 @@ pub async fn run_server_loop_block_parse_preserves_partial_without_replay_routes
         "the server must publish the failure and one terminal summary: {body}"
     );
 
-    assert_failed_run(ctx, auth, &session_id, &body, Some(partial_text)).await;
+    assert_failed_run(
+        ctx,
+        auth,
+        &session_id,
+        &body,
+        Some(partial_text),
+        Some(&client_message_id),
+    )
+    .await;
 
     assert_eq!(
         hits.stream_hits.load(Ordering::SeqCst),
@@ -1491,7 +1506,7 @@ pub async fn run_server_loop_transport_preserves_partial_without_replay_routes()
         "the server must publish the failure and one terminal summary: {body}"
     );
 
-    assert_failed_run(ctx, auth, &session_id, &body, Some(partial_text)).await;
+    assert_failed_run(ctx, auth, &session_id, &body, Some(partial_text), None).await;
 
     assert_eq!(
         hits.stream_hits.load(Ordering::SeqCst),
@@ -1581,7 +1596,7 @@ pub async fn run_server_loop_idle_preserves_partial_without_replay_routes() {
         "the server must publish the failure and one terminal summary: {body}"
     );
 
-    assert_failed_run(ctx, auth, &session_id, &body, Some(partial_text)).await;
+    assert_failed_run(ctx, auth, &session_id, &body, Some(partial_text), None).await;
 
     assert_eq!(
         hits.stream_hits.load(Ordering::SeqCst),
@@ -1666,7 +1681,7 @@ pub async fn run_server_loop_rate_limit_failure_session_artifact_latest_and_down
         "the server must publish the failure and one terminal summary: {body}"
     );
 
-    assert_failed_run(ctx, auth, &session_id, &body, None).await;
+    assert_failed_run(ctx, auth, &session_id, &body, None, None).await;
 
     let (cooldown_status, cooldown_body) = stream_chat_full_server_owned(app, auth, payload).await;
     assert_eq!(

@@ -1,3 +1,4 @@
+import { WebApiError } from "@/lib/api/errors";
 import type { StreamEventState } from "@/lib/api/stream-event-handler";
 import { appendRunFailure, resumeStreamProjection } from "@/lib/api/stream-event-helpers";
 import { AstraApiError, isArtifactPublicationV1 } from "@astra/sdk";
@@ -69,8 +70,9 @@ type ChatRecord = ChatSummary & {
   streamProjection?: ChatStreamProjection;
   workspaceSelection?: WorkspaceSelection;
   activeRun?: ChatActiveRunRecord;
-  // The terminal root of the published conversation, if one was read.
-  settledRunId?: string;
+  settledRun?: ChatDetail["settledRun"];
+  // An acknowledged local metadata edit fences older Session-missing reads, including A-B-A.
+  metadataRevision?: number;
   locallyStoppedRuns?: Record<string, string>;
   pendingTurn?: {
     messageId: string;
@@ -444,6 +446,7 @@ function publicActiveRun(
     ? normalizeNextEventIndex(projection.state.nextEventIndex) : null;
   return {
     runId: activeRun.runId,
+    clientMessageId: activeRun.clientMessageId,
     status: activeRun.status,
     waitingFor: activeRun.waitingFor ?? null,
     ...(assistant ? { assistantMessageId: assistant.id } : {}),
@@ -757,6 +760,7 @@ function chatDetail(store: Store, chat: ChatRecord): ChatDetail {
       model: chat.model ?? null,
     },
     messages: chat.messages,
+    settledRun: chat.settledRun,
     session: {
       chatId: chat.id,
       backendSessionId: chat.backendSessionId ?? null,
@@ -777,19 +781,8 @@ export async function getChatHydrated(
   client?: WebRuntimeClient,
   signal?: AbortSignal,
 ): Promise<ChatDetail | null> {
-  return (await getChatHydratedSnapshot(ownerUserId, chatId, client, signal)).chat;
-}
-
-export async function getChatHydratedSnapshot(
-  ownerUserId: string,
-  chatId: string,
-  client?: WebRuntimeClient,
-  signal?: AbortSignal,
-) {
   const canonicalId = await syncBackendTranscript(ownerUserId, chatId, client, signal);
-  const store = getStore(ownerUserId);
-  const record = store.chats.find(item => item.id === (canonicalId ?? chatId));
-  return { chat: record ? chatDetail(store, record) : null, settledRunId: record?.settledRunId };
+  return getChat(ownerUserId, canonicalId ?? chatId);
 }
 
 export async function createChatWithMessage(
@@ -956,34 +949,7 @@ export function setChatActiveRun(
   return chat.activeRun;
 }
 
-/**
- * Merge a stream run update into an existing activeRun record, preserving
- * nextEventIndex for event replay continuity. Used by both store and React
- * hooks to ensure consistent activeRun state across layers.
- */
-export function mergeStreamRunUpdate(
-  run: {
-    runId: string;
-    status: string;
-    waitingFor?: string | null;
-    assistantMessageId?: string | null;
-    nextEventIndex?: number | null;
-  },
-  existingActiveRun: ChatDetail["activeRun"] | undefined,
-): NonNullable<ChatDetail["activeRun"]> {
-  const base = makeActiveRunRecord(
-    {
-      runId: run.runId,
-      status: run.status,
-      assistantMessageId: run.assistantMessageId,
-      nextEventIndex: run.nextEventIndex,
-      waitingFor: run.waitingFor,
-    },
-    "stream",
-  );
-
-  return mergeRunStreamBinding(base, existingActiveRun);
-}
+export { mergeStreamRunUpdate } from "@/lib/api/active-run-merge";
 
 function deferredRunInputIdempotencyKey(runId: string, userMessageId: string) {
   return `web-deferred:${runId}:${userMessageId}`;
@@ -991,7 +957,7 @@ function deferredRunInputIdempotencyKey(runId: string, userMessageId: string) {
 
 function streamingAssistantMessage(chat: ChatRecord, id: string, createdAt: string,
   binding: { sessionId: string; runId?: string; nextEventIndex: number }): ChatMessage {
-  chat.settledRunId = undefined;
+  chat.settledRun = undefined;
   discardChatStreamProjection(chat);
   chat.streamProjection = { assistantMessageId: id, sessionId: binding.sessionId, state: {
     assistantText: "", assistantRawText: "", reasoningText: "", lastStatus: "streaming",
@@ -1459,7 +1425,8 @@ function commitChatMetadata(
   const index = store.chats.findIndex(chat => chat.id === original.id &&
     chat.backendSessionId === original.backendSessionId);
   if (index < 0) return false;
-  store.chats[index] = { ...store.chats[index], ...patch };
+  const current = store.chats[index];
+  store.chats[index] = { ...current, ...patch, metadataRevision: (current.metadataRevision ?? 0) + 1 };
   return true;
 }
 
@@ -1842,7 +1809,8 @@ function chatRecordFromBackendSession(
     streamProjection: existing?.streamProjection,
     workspaceSelection,
     activeRun: existing?.activeRun,
-    settledRunId: existing?.backendSessionId === session.session_id ? existing.settledRunId : undefined,
+    settledRun: existing?.backendSessionId === session.session_id ? existing.settledRun : undefined,
+    metadataRevision: existing?.metadataRevision,
     locallyStoppedRuns: existing?.locallyStoppedRuns,
     pendingTurn: existing?.pendingTurn,
   };
@@ -2007,7 +1975,7 @@ async function syncBackendSessions(
       backend: backendRun,
       backendRunStatuses,
     });
-    if (record.activeRun) record.settledRunId = undefined;
+    if (record.activeRun) record.settledRun = undefined;
     if (record.streamProjection?.state.runId && record.activeRun &&
       record.streamProjection.state.runId !== record.activeRun.runId) {
       discardChatStreamProjection(record);
@@ -2120,7 +2088,7 @@ async function syncBackendTranscript(
     !current.streamProjection && !current.pendingTurn &&
     (!current.activeRun || current.activeRun.source === "backend_poll" && !current.activeRun.assistantMessageId) &&
     (original ? current.id === original.id && current.messages === messages :
-      current.messages.length === 0 && !current.settledRunId);
+      current.messages.length === 0 && !current.settledRun);
   const client = admittedClient ?? await getRuntimeClient({ auth: "required", operation: "read selected conversation" });
   let current = currentChat();
   if (!client || (!sameProjection(current) && !directoryOnly(current))) return current?.id;
@@ -2150,11 +2118,12 @@ async function syncBackendTranscript(
       reusable ? { runId, preserveTerminal: !isLocallyStoppedRun(original, runId, Date.now()) &&
         hasContinuingStream(original) } : undefined, { signal });
   } catch (error) {
+    signal.throwIfAborted();
     current = currentChat();
     const projectionUnchanged = sameProjection(current);
     if (!projectionUnchanged && !directoryOnly(current, backendSessionId)) return current?.id;
     if (error instanceof AstraApiError && error.status === 404 && error.code === "session_not_found") {
-      if (!projectionUnchanged || current !== original) return current?.id;
+      if (current?.metadataRevision !== original?.metadataRevision) return current?.id;
       if (current?.backendSessionId === backendSessionId) {
         discardChatStreamProjection(current);
         const store = getStore(ownerUserId);
@@ -2177,7 +2146,10 @@ async function syncBackendTranscript(
   if (!projectionUnchanged) {
     const listedRunId = existing?.activeRun?.runId;
     const expectedRunId = listedRunId ?? runId;
-    if (expectedRunId && (root?.run_id !== expectedRunId || (!listedRunId && !terminal))) return existing?.id;
+    if (expectedRunId && (root?.run_id !== expectedRunId || (!listedRunId && !terminal))) {
+      // The two reads overlap. Keep the published hint until a fresh conversation resolves their order.
+      throw new WebApiError(409, "The chat list changed during conversation recovery. Retry the read.", "stream_projection_busy");
+    }
   }
   // A newly started POST has a parser before its Run identity arrives.
   const livePost = existing?.streamProjection;
@@ -2198,7 +2170,8 @@ async function syncBackendTranscript(
   if (!record) return;
   if (root && terminal) forgetLocallyStoppedRun(record, root.run_id);
   const active = root && runBlocksChatTurn(root.status) && !stopped
-    ? makeActiveRunRecord({ runId: root.run_id, status: root.status, waitingFor: root.waiting_for }, "backend_poll")
+    ? makeActiveRunRecord({ runId: root.run_id, clientMessageId: root.client_message_id,
+        status: root.status, waitingFor: root.waiting_for }, "backend_poll")
     : undefined;
   const reconciled = mergeActiveRunRecord({
     existing: root?.run_id === existing?.activeRun?.runId ? existing?.activeRun : undefined,
@@ -2240,7 +2213,8 @@ async function syncBackendTranscript(
     record.lastMessageAt = latest?.createdAt ?? record.lastMessageAt;
     record.lastMessagePreview = latest?.content || record.lastMessagePreview;
   }
-  record.settledRunId = terminal && !record.activeRun && !record.pendingTurn ? root.run_id : undefined;
+  record.settledRun = terminal && !record.activeRun && !record.pendingTurn
+    ? { runId: root.run_id, clientMessageId: root.client_message_id } : undefined;
   const store = getStore(ownerUserId);
   const index = store.chats.findIndex(item => item.id === chatId || item.backendSessionId === backendSessionId);
   if (index < 0) store.chats.push(record);

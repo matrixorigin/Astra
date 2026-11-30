@@ -1257,6 +1257,7 @@ describe("chat stream route proxy cancellation", () => {
         method: "POST",
         body: JSON.stringify({
           content: "review /Users/test/astra/src/lib.rs",
+          clientMessageId: "f1385f6a-1276-4e79-863a-203ee6fc2dcb",
           workspace: {
             kind: "edge_workspace",
             edgeAgentId: "edge-1",
@@ -1300,6 +1301,7 @@ describe("chat stream route proxy cancellation", () => {
           status: "online",
         },
         context: expect.objectContaining({
+          client_message_id: "f1385f6a-1276-4e79-863a-203ee6fc2dcb",
           edge_profile: {
             cwd: "/Users/test/astra",
             edge_agent_id: "edge-1",

@@ -25,7 +25,7 @@ import {
   type ChatStreamProjectionLease,
   ensureChatBackendSession,
   getChat,
-  getChatHydratedSnapshot,
+  getChatHydrated,
   resolveModelOfferingSelection,
   requireSelectedOfferingId,
   setChatActiveRun as setStoredActiveRun,
@@ -68,7 +68,7 @@ function sseFrame(event: unknown) {
 async function readSendMessageRequest(
   request: NextRequest,
   chat: ReturnType<typeof getChat>,
-) {
+): Promise<SendMessageRequest | null> {
   const rawBody = await request.text();
   if (rawBody.trim()) {
     try {
@@ -85,7 +85,7 @@ async function readSendMessageRequest(
     options: chat.pendingTurn.options,
     pendingMessageId: chat.pendingTurn.messageId,
     ...(chat.workspaceSelection ? { workspace: chat.workspaceSelection } : {}),
-  } satisfies SendMessageRequest;
+  };
 }
 
 function hasMessagesBeforePendingTurn(
@@ -782,6 +782,7 @@ export async function POST(
           workspace_binding: workspaceBindings.workspaceBinding,
           executor_binding: workspaceBindings.executorBinding,
           context: {
+            client_message_id: body.clientMessageId ?? started.userMessage.id,
             source: "web_v1",
             transport: "next_sse_proxy",
             edge_profile:
@@ -872,11 +873,10 @@ export async function GET(
 
   let projectionReset = false;
   if (!projectionLease && mayRecover) {
-    let settledRunId: string | undefined;
     // A different Web instance may already have a usable projection.
     if (chat?.activeRun?.runId !== runId || chat.activeRun.nextEventIndex == null) {
       try {
-        ({ chat, settledRunId } = await getChatHydratedSnapshot(ownerUserId, chatId, runtime, signal));
+        chat = await getChatHydrated(ownerUserId, chatId, runtime, signal);
         signal.throwIfAborted();
       } catch (error) {
         return failure("conversation", error);
@@ -884,7 +884,7 @@ export async function GET(
     }
     if (!chat) return missing();
     if (chat.session?.backendSessionId !== expectedSessionId) return conflict();
-    if (settledRunId === runId && !chat.activeRun && !chat.pendingTurn) {
+    if (chat.settledRun?.runId === runId && !chat.activeRun && !chat.pendingTurn) {
       return NextResponse.json({ type: "chat_run_settled", runId, chat } satisfies SettledChatRun);
     }
     const active = chat.activeRun;

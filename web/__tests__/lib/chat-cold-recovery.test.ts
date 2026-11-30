@@ -256,6 +256,7 @@ it.each(["cold", "rebuilt"] as const)("recovers an existing stream on a %s Web i
 it.each(["run", "other-run"])("returns only the requested Run's durable settlement on cold attach (%s)", async selected => {
   const runtime = setup();
   const terminal = conversation(selected, "completed");
+  terminal.selected_root!.client_message_id = "f1385f6a-1276-4e79-863a-203ee6fc2dcb";
   terminal.items.push({ kind: "raw", session_id: "session", item_seq: 2, run_id: "run",
     role: "assistant", content: "Saved final answer after disconnection" });
   runtime.sdk.getSessionConversation.mockResolvedValue(terminal);
@@ -267,6 +268,7 @@ it.each(["run", "other-run"])("returns only the requested Run's durable settleme
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toMatchObject({ type: "chat_run_settled", runId: "run", chat: {
       session: { backendSessionId: "session" },
+      settledRun: { runId: selected, clientMessageId: terminal.selected_root!.client_message_id },
       messages: expect.arrayContaining([expect.objectContaining({ content: "Saved final answer after disconnection" })]),
     } });
   } else {
@@ -369,7 +371,8 @@ it("publishes a completed Run when the Chat list refreshes its metadata during a
 it.each([
   { status: 503, code: "runtime_unavailable" },
   { status: 404, code: "route_missing" },
-])("retains an upstream $status conversation error across a directory refresh", async ({ status, code }) => {
+  { status: 404, code: "session_not_found" },
+])("preserves the Runtime conversation result across a directory refresh ($code)", async ({ status, code }) => {
   const runtime = setup();
   runtime.sdk.getSessionConversation.mockResolvedValue(conversation("earlier", "completed"));
   await getChatHydrated("owner", "session");
@@ -387,8 +390,13 @@ it.each([
   const body = await response.json();
   expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(2);
   expect(runtime.fetchResponse).not.toHaveBeenCalled();
-  expect({ status: response.status, ...body }).toMatchObject({ status: 502, phase: "conversation",
-    code: "stream_observation_interrupted", http_status: status, error_code: code, request_id: "fixture-upstream-read" });
+  if (code === "session_not_found") {
+    expect({ status: response.status, ...body }).toMatchObject({ status: 404, code: "web_chat_not_found" });
+    expect(getChat("owner", "session")).toBeNull();
+  } else {
+    expect({ status: response.status, ...body }).toMatchObject({ status: 502, phase: "conversation",
+      code: "stream_observation_interrupted", http_status: status, error_code: code, request_id: "fixture-upstream-read" });
+  }
 });
 
 it.each([
@@ -396,6 +404,8 @@ it.each([
   { status: "completed", phase: "conversation", listed: "run" },
   { status: "completed", phase: "Session lookup", listed: "run" },
   { status: "completed", phase: "conversation", listed: "successor" },
+  { status: "running", phase: "conversation", listed: "previous" },
+  { status: "completed", phase: "conversation", listed: "previous" },
 ])("hydrates a cold Run across a directory refresh during $phase ($status, listed=$listed)", async ({ status, phase, listed }) => {
   const runtime = setup();
   const lookup = deferred<{ sessions: typeof session[] }>();
@@ -406,8 +416,9 @@ it.each([
     { runId: listed, sessionId: "session", parentRunId: null, depth: 0, status: "running" },
   ] });
   const { NextRequest } = await import("next/server");
-  const observing = GET(new NextRequest("http://web.test/api/chats/session/stream?runId=run&sessionId=session&assistantMessageId=old&last_index=8"),
+  const observe = () => GET(new NextRequest("http://web.test/api/chats/session/stream?runId=run&sessionId=session&assistantMessageId=old&last_index=8"),
     { params: Promise.resolve({ chatId: "session" }) });
+  const observing = observe();
   await vi.waitFor(() => expect(phase === "Session lookup"
     ? runtime.sdk.listRuntimeSessions : runtime.sdk.getSessionConversation).toHaveBeenCalledOnce());
   expect((await GETList(new NextRequest("http://web.test/api/chats"))).status).toBe(200);
@@ -427,7 +438,19 @@ it.each([
     expect(body).toContain(status === "running" ? "recovered answer" : "Finished while disconnected");
   } else {
     expect(response.status).toBe(409);
+    expect(JSON.parse(body)).toMatchObject({ code: "stream_projection_busy", phase: "conversation" });
     expect(getChat("owner", "session")?.activeRun?.runId).toBe(listed);
+    runtime.sdk.getSessionConversation.mockResolvedValue(listed === "previous" ? snapshot : conversation(listed));
+    const retried = await observe();
+    if (listed === "previous") {
+      expect(retried.status).toBe(200);
+      expect(await retried.text()).toContain(status === "running" ? "recovered answer" : "Finished while disconnected");
+    } else {
+      expect(retried.status).toBe(409);
+      await expect(retried.json()).resolves.toMatchObject({ code: "stream_continuation_unavailable" });
+    }
+    expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(2);
+    expect(runtime.sdk.listRuntimeSessions).toHaveBeenCalledTimes(2);
   }
 });
 
@@ -1183,8 +1206,9 @@ it("binds the current shell after Session creation overlaps a metadata commit an
   expect(calls.find(([path]) => path === "/chat/stream")?.[1].json?.session_id).toBe("session");
 });
 
-it("rejects an old missing-Session result after A-B-A metadata commits", async () => {
+it.each(["running", "completed"])("fences a missing Session across A-B-A metadata commits (%s)", async status => {
   const runtime = setup();
+  runtime.sdk.getSessionConversation.mockResolvedValue(conversation("run", status));
   await getChatHydrated("owner", "session");
   metadataWriter(runtime);
   await updateChatModel("owner", "session", "A");

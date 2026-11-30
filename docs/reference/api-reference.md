@@ -191,7 +191,11 @@ bounded display view for the authenticated Session owner:
 ```
 
 `session` contains the ordinary Session metadata fields (abbreviated above).
-`selected_root` can be terminal or null. `items` contain either an opening input or
+`selected_root` can be terminal or null. When its opening is loaded, it includes
+`client_message_id` if the caller supplied a valid UUID in `context.client_message_id`
+at admission. This lets a client correlate its submission after losing the Run
+receipt, including when identical text was submitted more than once.
+`items` contain either an opening input or
 `kind: "raw"` with the ordinary transcript fields. Exact committed original-input
 rows suppress their matching opening; conflicting identity/content fails the read.
 Children and foreign Sessions are excluded before the history window. Input time

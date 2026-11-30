@@ -86,13 +86,18 @@ function isWorkspaceSelectionError(error: unknown): error is WebApiError {
   );
 }
 
-function hasSettledTurn(detail: ChatDetail, userMessageId: string, runId: string | null) {
-  if (detail.activeRun) return false;
-  const userIndex = detail.messages.findIndex(message => message.id === userMessageId);
-  return detail.messages.some((message, index) =>
-    message.role === "assistant" && (message.status === "complete" || message.status === "failed") &&
-    (runId && message.runId ? message.runId === runId : userIndex !== -1 && index > userIndex),
-  );
+function hasSettledTurn(detail: ChatDetail, runId: string | null, clientId: string, localId: string) {
+  if (detail.activeRun || detail.pendingTurn) return false;
+  if (detail.settledRun) {
+    if (runId) return detail.settledRun.runId === runId;
+    if (detail.settledRun.clientMessageId) return detail.settledRun.clientMessageId === clientId;
+  }
+  let followsLocalInput = false;
+  return detail.messages.some(message => {
+    if (message.role === "user") followsLocalInput = message.id === localId;
+    return message.role === "assistant" && (message.status === "complete" || message.status === "failed") &&
+      (runId && message.runId ? message.runId === runId : followsLocalInput);
+  });
 }
 
 export function canAttachRunStream(status: string | undefined | null) {
@@ -942,6 +947,12 @@ export function useStreamLifecycle(
         setDetail: updateDetail,
         getAssistantId: () => currentAssistantId,
       });
+      const sameConversation = (snapshot: ChatDetail, current: ChatDetail) => {
+        const sessionId = snapshot.session?.backendSessionId;
+        return snapshot.chat.id === detail.chat.id && current.chat.id === detail.chat.id &&
+          (!streamSessionId || sessionId === streamSessionId) &&
+          (!current.session?.backendSessionId || sessionId === current.session.backendSessionId);
+      };
       let pendingRead: Promise<ChatDetail> | undefined;
       const readCurrentChat = () => pendingRead ??= getChat(detail.chat.id, signal)
         .finally(() => { pendingRead = undefined; });
@@ -951,11 +962,12 @@ export function useStreamLifecycle(
           const timer = reconcileTimerRef.current;
           const refreshed = await readCurrentChat().catch(() => null);
           if (!canReceive() || reconcileTimerRef.current !== timer) return;
-          if (refreshed && hasSettledTurn(refreshed, currentUserId, streamRunId)) {
+          if (refreshed && sameConversation(refreshed, detailRef.current) &&
+              hasSettledTurn(refreshed, streamRunId, userMessage.id, currentUserId)) {
             stopReconcile();
             setStartingRun(false);
             setStoppingRun(false);
-            updateDetail(refreshed);
+            updateDetail(current => sameConversation(refreshed, current) ? refreshed : current);
             controller.abort();
           } else {
             reconcileTimerRef.current = window.setTimeout(reconcile, STREAM_RECONCILE_INTERVAL_MS);
@@ -979,7 +991,7 @@ export function useStreamLifecycle(
       const streamPayload = {
         content: text,
         options,
-        pendingMessageId,
+        ...(pendingMessageId ? { pendingMessageId } : { clientMessageId: userMessage.id }),
         ...(workspaceSelectionExplicit && workspaceSelection
           ? { workspace: workspaceSelection }
           : {}),
@@ -1214,16 +1226,19 @@ export function useStreamLifecycle(
           stopReconcile();
           const reusedRead = pendingRead !== undefined;
           const coversStream = (snapshot: ChatDetail, current: ChatDetail) => {
-            const expectedSession = streamSessionId ?? current.session?.backendSessionId;
-            if (snapshot.chat.id !== current.chat.id ||
-                (expectedSession && snapshot.session?.backendSessionId !== expectedSession)) return false;
+            if (!sameConversation(snapshot, current)) return false;
             const run = snapshot.activeRun;
-            if (!run) return hasSettledTurn(snapshot, currentUserId, streamRunId);
+            if (!run) return hasSettledTurn(snapshot, streamRunId, userMessage.id, currentUserId);
             const binding = streamBinding(snapshot);
             const cursor = run.nextEventIndex;
             const expectedRun = streamRunId ?? current.activeRun?.runId;
-            if (!binding || cursor == null || !Number.isSafeInteger(cursor) || cursor < 0 ||
-                (expectedRun && binding.runId !== expectedRun)) return false;
+            if (!binding || cursor == null || !Number.isSafeInteger(cursor) || cursor < 0) return false;
+            if (expectedRun) {
+              if (binding.runId !== expectedRun) return false;
+            } else if (run.clientMessageId ? run.clientMessageId !== userMessage.id
+              : snapshot.messages.findLast(message => message.role === "user")?.id !== currentUserId) {
+              return false;
+            }
             return !sameRunBinding(binding, streamBinding(current)) || cursor > (current.activeRun?.nextEventIndex ?? -1);
           };
           let chatMissing = false;

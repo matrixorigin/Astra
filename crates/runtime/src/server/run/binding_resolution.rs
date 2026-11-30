@@ -352,6 +352,16 @@ pub(crate) fn run_start_context_from_request(
             let mut fields = execution_bindings
                 .map(binding_snapshot_fields)
                 .unwrap_or_default();
+            // Observation only. A caller can still identify its admitted message after losing the Run receipt.
+            if let Some(id) = request
+                .context
+                .as_ref()
+                .and_then(|context| context.get("client_message_id"))
+                .and_then(Value::as_str)
+                .and_then(|id| uuid::Uuid::try_parse(id).ok())
+            {
+                fields.insert("client_message_id".into(), Value::String(id.to_string()));
+            }
             if let astra_services::runs::ModelSelectionMode::Auto(policy) =
                 &request.model_selection_mode
             {
