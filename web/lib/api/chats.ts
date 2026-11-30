@@ -1,4 +1,4 @@
-import { isOwnedRunFinishedEvent, isRunFinalizationHint, requiresRunCompletionProjection } from "@astra/sdk";
+import { ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, isOwnedRunFinishedEvent, isRunFinalizationHint, requiresRunCompletionProjection, startSseIdleTimeout } from "@astra/sdk";
 import type { StopRunRequest } from "@/lib/api/types";
 import { parseChatSseFrame, isReplayObservationEvent } from "@/lib/api/chat-sse-frame";
 import { pendingRunApproval, type PendingRunApproval } from "@/lib/api/run-approval";
@@ -751,6 +751,7 @@ function applyStreamEvent(
 async function consumeChatStream(
   response: Response,
   handlers: ChatStreamHandlers,
+  recordProgress: () => void,
   initialNextEventIndex = 0,
   replayOnly = false,
   expectedBinding?: { runId: string; assistantMessageId?: string | null },
@@ -789,18 +790,18 @@ async function consumeChatStream(
     expectedAssistantMessageId: expectedBinding?.assistantMessageId,
   };
   let buffer = "";
-  let abortListener: (() => void) | undefined;
+  let sawCompletion = false;
+  let readerCancelled = false;
+  const cancelReader = () => {
+    if (readerCancelled) return;
+    readerCancelled = true;
+    void Promise.resolve(reader.cancel()).catch(() => undefined);
+  };
 
   try {
-    if (handlers.signal) {
-      abortListener = () => {
-        void reader.cancel();
-      };
-      handlers.signal.addEventListener("abort", abortListener, { once: true });
-    }
+    handlers.signal?.addEventListener("abort", cancelReader, { once: true });
     readLoop: for (;;) {
       if (handlers.signal?.aborted) {
-        await reader.cancel();
         throw new DOMException("The chat stream was aborted.", "AbortError");
       }
       let chunk: ReadableStreamReadResult<Uint8Array>;
@@ -832,10 +833,11 @@ async function consumeChatStream(
         const event = parseChatSseFrame(frame, replayOnly);
         if (event === "[DONE]") {
           buffer = "";
-          await Promise.resolve(reader.cancel()).catch(() => undefined);
+          sawCompletion = true;
           break readLoop;
         }
         if (event) {
+          recordProgress();
           if (!replayOnly || isReplayObservationEvent(event)) {
             applyStreamEvent(event, state, handlers);
           }
@@ -849,16 +851,17 @@ async function consumeChatStream(
     }
     if (buffer.trim()) {
       const event = parseChatSseFrame(buffer, replayOnly);
-      if (event && event !== "[DONE]") {
+      if (event === "[DONE]") {
+        sawCompletion = true;
+      } else if (event) {
         if (!replayOnly || isReplayObservationEvent(event)) {
           applyStreamEvent(event, state, handlers);
         }
       }
     }
   } finally {
-    if (handlers.signal && abortListener) {
-      handlers.signal.removeEventListener("abort", abortListener);
-    }
+    handlers.signal?.removeEventListener("abort", cancelReader);
+    cancelReader();
     reader.releaseLock();
   }
 
@@ -867,7 +870,10 @@ async function consumeChatStream(
       && state.errorCode !== "canonical_persistence_failed") throw streamObservationInterrupted(state.error);
     throw new WebApiError(state.errorStatus ?? 500, state.error, state.errorCode);
   }
-  if (replayOnly) return state.text;
+  if (replayOnly) {
+    if (!sawCompletion) throw streamObservationInterrupted("Durable replay ended before its completion marker.");
+    return state.text;
+  }
   if (state.terminalStatus === "cancelled") {
     handlers.onCancelled?.(state.text);
     return state.text;
@@ -884,21 +890,51 @@ async function consumeChatStream(
   return state.text;
 }
 
+async function fetchChatStream(
+  url: string,
+  request: RequestInit,
+  handlers: ChatStreamHandlers,
+  nextEventIndex?: number,
+  replayOnly?: boolean,
+  expectedBinding?: { runId: string; assistantMessageId?: string | null },
+) {
+  const idle = new AbortController();
+  const timer = startSseIdleTimeout(ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, () => {
+    idle.abort(streamObservationInterrupted("The stream made no progress before its idle deadline."));
+  });
+  const cancel = () => idle.abort(handlers.signal?.reason);
+  handlers.signal?.addEventListener("abort", cancel, { once: true });
+  if (handlers.signal?.aborted) cancel();
+  try {
+    const response = await fetch(url, { ...request, signal: idle.signal });
+    timer.progress();
+    return await consumeChatStream(response, handlers, timer.progress, nextEventIndex, replayOnly, expectedBinding);
+  } catch (error) {
+    if (idle.signal.aborted && !handlers.signal?.aborted &&
+        (!(error instanceof WebApiError) || error.code === "stream_observation_interrupted")) {
+      throw idle.signal.reason;
+    }
+    throw error;
+  } finally {
+    handlers.signal?.removeEventListener("abort", cancel);
+    timer.dispose();
+  }
+}
+
 export async function streamChatMessage(
   chatId: string,
   payload: SendMessageRequest,
   handlers: ChatStreamHandlers,
 ) {
-  const response = await fetch(
+  return fetchChatStream(
     `/api/chats/${encodeURIComponent(chatId)}/stream`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-      signal: handlers.signal,
     },
+    handlers,
   );
-  return consumeChatStream(response, handlers);
 }
 
 export async function streamExistingChatRun(
@@ -922,11 +958,14 @@ export async function streamExistingChatRun(
   if (options?.replayOnly) {
     params.set("replay_only", "true");
   }
-  const response = await fetch(
+  return fetchChatStream(
     `/api/chats/${encodeURIComponent(chatId)}/stream?${params.toString()}`,
-    { method: "GET", signal: handlers.signal },
+    { method: "GET" },
+    handlers,
+    nextEventIndex ?? 0,
+    options?.replayOnly,
+    { runId, assistantMessageId: options?.assistantMessageId },
   );
-  return consumeChatStream(response, handlers, nextEventIndex ?? 0, options?.replayOnly, { runId, assistantMessageId: options?.assistantMessageId });
 }
 
 export function updateChatProject(chatId: string, projectId: string | null) {

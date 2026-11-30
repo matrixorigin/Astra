@@ -461,6 +461,7 @@ export {
   isOwnedRunFinishedEvent, isRunTerminalStatus, requiresRunCompletionProjection, isRunFinalizationHint,
   parseSseDataEvents,
   readHttpErrorMessage,
+  startSseIdleTimeout,
 } from "./sse-client";
 export {
   extractJwtSubject,

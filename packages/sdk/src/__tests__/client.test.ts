@@ -491,7 +491,9 @@ describe("AstraClient — Runs", () => {
 
       const stalled = createClient().getRunEventReplay("r1", 9);
       const rejected = expect(stalled).rejects.toThrow("made no progress");
-      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.advanceTimersByTimeAsync(30_000);
+      writer.enqueue(encoder.encode(": keep-alive\n\ndata: {\"type\":"));
+      await vi.advanceTimersByTimeAsync(30_000);
       await rejected;
     } finally {
       vi.useRealTimers();

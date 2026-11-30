@@ -1473,6 +1473,7 @@ export async function updateChatWorkspaceSelection(
   chatId: string,
   selection: WorkspaceSelection | null,
   client?: WebRuntimeClient,
+  signal?: AbortSignal,
 ) {
   const normalized: WorkspaceSelection | null =
     selection === null
@@ -1490,7 +1491,7 @@ export async function updateChatWorkspaceSelection(
   }
   const binding = { id: chat.id, backendSessionId: chat.backendSessionId };
   if (chat.backendSessionId) {
-    await updateBackendSessionWorkspaceSelection(chat, normalized, client);
+    await updateBackendSessionWorkspaceSelection(chat, normalized, client, signal);
   }
   if (!commitChatMetadata(ownerUserId, binding, { workspaceSelection: normalized ?? undefined })) return null;
   return getChat(ownerUserId, chatId);
@@ -1659,6 +1660,7 @@ export async function ensureChatBackendSession(
   params: {
     model?: string | null;
     runtime?: WebRuntimeClient;
+    signal?: AbortSignal;
   } = {},
 ): Promise<string> {
   const store = getStore(ownerUserId);
@@ -1681,6 +1683,7 @@ export async function ensureChatBackendSession(
     model,
     workspaceSelection: chat.workspaceSelection,
     runtime: params.runtime,
+    signal: params.signal,
   });
   if (!commitChatMetadata(ownerUserId, binding, { backendSessionId: session.sessionId })) {
     throw new Error("The chat was deleted or rebound while its Session was being created.");
@@ -2184,6 +2187,7 @@ async function createBackendSession(params: {
   model: string;
   workspaceSelection?: WorkspaceSelection;
   runtime?: WebRuntimeClient;
+  signal?: AbortSignal;
 }): Promise<{ sessionId: string }> {
   const client =
     params.runtime ??
@@ -2210,7 +2214,7 @@ async function createBackendSession(params: {
             }
           : {}),
       },
-    });
+    }, { signal: params.signal });
   } catch (error) {
     throw runtimeOperationError("Cannot create persisted session", error);
   }
@@ -2287,6 +2291,7 @@ async function updateBackendSessionWorkspaceSelection(
   chat: ChatRecord,
   selection: WorkspaceSelection | null,
   admittedClient?: WebRuntimeClient,
+  signal?: AbortSignal,
 ): Promise<void> {
   const sessionId = backendSessionIdForChat(chat);
   const client = admittedClient ?? await requireRuntimeClient({
@@ -2300,7 +2305,7 @@ async function updateBackendSessionWorkspaceSelection(
           ? workspaceSelectionMetadata(selection)
           : null,
       },
-    });
+    }, { signal });
   } catch (error) {
     throw runtimeOperationError(
       `Cannot update persisted session ${sessionId} workspace selection`,

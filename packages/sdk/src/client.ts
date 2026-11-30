@@ -189,7 +189,7 @@ import {
   workBranchExecutionSwitchRetryPath,
   workSessionBindingPath,
 } from "./paths";
-import { ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, SSEClient, readSseReplay } from "./sse-client";
+import { ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, SSEClient, readSseReplay, startSseIdleTimeout } from "./sse-client";
 import {
   decodeAstraError,
   headersInitToRecord,
@@ -1798,8 +1798,9 @@ export class AstraClient {
   /** Raw runtime session creation for clients that need metadata/status fields. */
   async createRuntimeSession(
     body: RuntimeSessionCreateBody = {},
+    init: Pick<RequestInit, "signal"> = {},
   ): Promise<RuntimeSessionResponse> {
-    return this.post<RuntimeSessionResponse>(PATH_SESSIONS, body);
+    return this.post<RuntimeSessionResponse>(PATH_SESSIONS, body, init);
   }
 
   async getSession(sessionId: string): Promise<SessionInfo> {
@@ -1865,8 +1866,9 @@ export class AstraClient {
   async updateRuntimeSession(
     sessionId: string,
     body: RuntimeSessionUpdateBody,
+    init: Pick<RequestInit, "signal"> = {},
   ): Promise<RuntimeSessionResponse> {
-    return this.put<RuntimeSessionResponse>(sessionPath(sessionId), body);
+    return this.put<RuntimeSessionResponse>(sessionPath(sessionId), body, init);
   }
 
   /** Current root and bounded conversation facts from one database snapshot. */
@@ -1896,6 +1898,7 @@ export class AstraClient {
   async listSessionArtifacts(
     sessionId: string,
     params: RuntimeArtifactListParams = {},
+    init: Pick<RequestInit, "signal"> = {},
   ): Promise<RuntimeArtifactListResponse> {
     const q = buildQueryString({
       ...(params.limit !== undefined ? { limit: params.limit } : {}),
@@ -1903,6 +1906,7 @@ export class AstraClient {
     });
     return this.fetch<RuntimeArtifactListResponse>(
       `${sessionArtifactsPath(sessionId)}${q}`,
+      init,
     );
   }
 
@@ -2158,21 +2162,17 @@ export class AstraClient {
     if (mode === "reconcile-pause") query.set("reconcile_pause", "true");
     const path = `${chatRunStreamPath(runId)}?${query}`;
     const idle = new AbortController();
-    const timeoutReplay = () => idle.abort(new Error("Run replay made no progress for 60 seconds"));
-    let timer = setTimeout(timeoutReplay, 60_000);
-    const recordProgress = () => {
-      clearTimeout(timer);
-      timer = setTimeout(timeoutReplay, 60_000);
-    };
+    const timer = startSseIdleTimeout(60_000,
+      () => idle.abort(new Error("Run replay made no progress for 60 seconds")));
     try {
       const response = await this.request(path, {
         headers: { Accept: "text/event-stream" },
         signal: signal ? AbortSignal.any([signal, idle.signal]) : idle.signal,
       });
       if (!response.body) throw new Error("SSE response has no body");
-      return await readSseReplay(response.body, recordProgress);
+      return await readSseReplay(response.body, timer.progress);
     } finally {
-      clearTimeout(timer);
+      timer.dispose();
     }
   }
 

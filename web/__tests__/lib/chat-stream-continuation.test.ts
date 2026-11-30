@@ -904,6 +904,44 @@ it("stops the upstream at DONE, delivers supplemental artifacts, and releases th
   releaseChatStreamProjection(lease);
 });
 
+it("reports an upstream response without a body without treating HTTP 204 as a Web success", async () => {
+  const client = runtime(backend([]));
+  vi.mocked(client.fetchResponse).mockResolvedValue(new Response(null, { status: 204 }));
+  const response = await startPost();
+  const output = response.clone().text();
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(response);
+
+  await expect(streamChatMessage("chat", payload, {})).rejects.toMatchObject({
+    status: 500, detail: "Astra stream response has no body.",
+  });
+  expect(await output).toContain('"upstream_status":204');
+  expect(selectedMessage().status).toBe("failed");
+});
+
+it.each(["POST", "GET"])("continues %s when the attachment baseline is unavailable", async method => {
+  if (method === "GET") await prefix("Partial answer ");
+  const first = backend([bootstrap, { type: "text_delta", content: "continued", index: 8 },
+    { type: "run_finished", run_id: "root", owner_generation: 4, status: "completed", index: 9 }, "[DONE]"]);
+  const client = runtime(first);
+  vi.mocked(client.sdk.listSessionArtifacts).mockRejectedValueOnce(new AstraApiError(503,
+    '{"code":"artifact_unavailable"}', "/sessions/session/artifacts", "artifact_unavailable"));
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  const response = await (method === "POST" ? startPost() : attach(8));
+  const wire = await response.text();
+
+  expect(wire).toContain('"type":"warning"');
+  expect(wire).toContain("artifact_unavailable");
+  expect(wire).not.toContain('"type":"error"');
+  expect(warn).toHaveBeenCalledWith("astra_web_stream_attachments_unavailable", expect.objectContaining({
+    phase: "attachment_baseline", upstream_status: 503, code: "artifact_unavailable",
+  }));
+  expect(selectedMessage()).toMatchObject({
+    content: method === "GET" ? "Partial answer continued" : "continued", status: "complete",
+  });
+  expect(client.fetchResponse).toHaveBeenCalledTimes(1);
+  expect(client.sdk.listSessionArtifacts).toHaveBeenCalledTimes(1);
+});
+
 it.each(["completed", "paused"])("keeps the confirmed %s response when supplemental artifacts fail", async status => {
   const first = backend([bootstrap, { type: "text_done", full_text: "Owner-selected answer" },
     { type: "run_finished", run_id: "root", owner_generation: 4, status, waiting_for: "user_resume" },
@@ -995,27 +1033,56 @@ it.each(["cancel", "replace", "resume"].flatMap(mode =>
     if (successorBackend) await vi.waitFor(() => expect(successorBackend!.releaseLock).toHaveBeenCalledTimes(1));
 });
 
+it("keeps the owned run and cursor when a backend connection goes silent", async () => {
+  vi.useFakeTimers();
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    const client = runtime(backend([]));
+    vi.mocked(client.fetchResponse).mockImplementation(async (_path, init) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const frames = [bootstrap, { type: "text_delta", content: "partial", index: 4 }];
+          controller.enqueue(new TextEncoder().encode(frames.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")));
+          init?.signal?.addEventListener("abort", () => controller.error(init.signal?.reason), { once: true });
+        },
+      });
+      return new Response(body, { headers: { "x-astra-agent-interaction-api-major": "3" } });
+    });
+    const observed = (await startPost()).text();
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(await observed).toContain('"code":"stream_observation_interrupted"');
+    expect(getChat("owner", "chat")!.activeRun).toMatchObject({ runId: "root", nextEventIndex: 5 });
+    expect(selectedMessage()).toMatchObject({ content: "partial", status: "streaming" });
+    expect(warn).toHaveBeenCalledWith("astra_web_stream_idle", expect.objectContaining({
+      run_id: "root", next_event_index: 5, phase: "stream", upstream_status: 200,
+    }));
+    expect(getStore("owner").chats[0].streamProjection?.writer).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("does not start an artifact refresh after another writer takes over during reader cleanup", async () => {
   const first = backend([bootstrap, { type: "text_done", full_text: "Old answer" },
     { type: "run_finished", run_id: "root", owner_generation: 4, status: "completed" },
     { type: "turn_complete", continuation_owner: "server" }, "[DONE]"], true);
-  let release!: () => void;
-  first.cancel.mockImplementation(() => new Promise<void>(resolve => { release = resolve; }));
+  let writer: AbortController | undefined;
+  first.cancel.mockImplementation(() => {
+    const next = beginStreamingMessage("owner", "chat", { content: "Next prompt" })!;
+    writer = new AbortController();
+    const lease = claimChatStreamProjection("owner", "chat", next.assistantMessage.id, writer, { sessionId: "session" });
+    withChatStreamProjection(lease, () => {
+      updateStreamingAssistantMessage("owner", "chat", next.assistantMessage.id, { content: "New answer", status: "streaming" });
+    });
+    return new Promise<void>(() => {});
+  });
   const client = runtime(first);
-  const body = (await startPost()).text();
-  await vi.waitFor(() => expect(first.cancel).toHaveBeenCalledTimes(1));
-  runtime(backend([{ ...bootstrap, run_id: "new-root" }, { type: "text_delta", content: "New answer" }], true));
-  const reader = (await startPost()).body!.getReader();
-  await reader.read();
-  await vi.waitFor(() => expect(selectedMessage().content).toBe("New answer"));
-  const writer = getStore("owner").chats[0].streamProjection?.writer;
-  release();
-  await body;
+  expect(await (await startPost()).text()).toContain("Old answer");
+  expect(first.cancel).toHaveBeenCalledTimes(1);
   expect(client.sdk.listSessionArtifacts).toHaveBeenCalledTimes(1);
   expect(getStore("owner").chats[0].streamProjection?.writer).toBe(writer);
-  expect(selectedMessage()).toMatchObject({ content: "New answer", status: "streaming" });
+  expect(getChat("owner", "chat")!.messages.at(-1)).toMatchObject({ content: "New answer", status: "streaming" });
   expect(first.releaseLock).toHaveBeenCalledTimes(1);
-  await reader.cancel();
 });
 
 it("the browser closes an open body at DONE and ignores following frames", async () => {
