@@ -16120,7 +16120,7 @@ impl DatabaseRunStateStore {
             .map_err(|source| db_error("insert_run_begin", &record.run_id, source).to_string())?;
         let independent = run_requires_independent_admission(&record)
             && durable_run_status_blocks_session(&record.status, record.waiting_for.as_deref());
-        use crate::storage::IndependentRunSessionAdmission;
+        use crate::storage::RunSessionAdmission;
         let session_admission = if independent {
             crate::storage::admit_independent_run_creation(
                 &mut tx,
@@ -16130,13 +16130,12 @@ impl DatabaseRunStateStore {
             )
             .await
         } else {
-            crate::storage::admit_session_execution_write(
+            crate::storage::admit_dependent_run_creation(
                 &mut tx,
                 &record.session_id,
                 &record.user_id,
             )
             .await
-            .map(|()| IndependentRunSessionAdmission::Active(None, None))
         }
         .map_err(|source| {
             if matches!(source, sqlx::Error::RowNotFound) {
@@ -16146,9 +16145,9 @@ impl DatabaseRunStateStore {
             }
         })?;
         let (session_capture_override, provider_scope) = match session_admission {
-            IndependentRunSessionAdmission::Active(capture, scope) => (capture, scope),
-            IndependentRunSessionAdmission::Busy => return Err(RunAdmissionError::SessionBusy),
-            IndependentRunSessionAdmission::Inactive => {
+            RunSessionAdmission::Active(capture, scope) => (capture, scope),
+            RunSessionAdmission::Busy => return Err(RunAdmissionError::SessionBusy),
+            RunSessionAdmission::Inactive => {
                 return Err(RunAdmissionError::SessionInactive);
             }
         };

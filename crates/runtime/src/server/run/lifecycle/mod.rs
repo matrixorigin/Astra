@@ -63,6 +63,7 @@ use astra_services::runs::{
     RuntimeAuthRequest, RuntimeProfileRequest, durable_run_status_blocks_session,
     durable_run_status_is_terminal, durable_run_status_kind,
 };
+use astra_services::session_fork_coordinator::ProviderSessionScopeRequirement;
 use astra_services::skills::SkillService;
 use astra_services::work::{
     DatabaseWorkRepository, InternalSessionId, WorkBranchId, WorkBranchSubjectChange,
@@ -15910,11 +15911,12 @@ impl AgenticRunLifecycleService {
         Ok(bindings)
     }
 
+    /// Returns true only when the request-owned Session row proved its scope.
     async fn authorize_fork_session_request(
         &self,
         user_id: &str,
         request: &mut ChatRequestData,
-    ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    ) -> Result<bool, (StatusCode, Json<ErrorResponse>)> {
         if let Some(session_id) = &request.session_id {
             if let Some(result) = request.session_admission_facts.as_mut().and_then(|facts| {
                 facts.take_chat_scope_authorization(
@@ -15924,17 +15926,18 @@ impl AgenticRunLifecycleService {
                     &self.encryptor,
                 )
             }) {
-                return result.map_err(Self::chat_scope_error);
+                result.map_err(Self::chat_scope_error)?;
+                return Ok(true);
             }
             self.authorize_fork_session_id(
                 user_id,
                 session_id,
                 request.provider_run_owner.as_ref(),
-                astra_services::session_fork_coordinator::ProviderSessionScopeRequirement::ExistingConversation,
+                ProviderSessionScopeRequirement::ExistingConversation,
             )
             .await?;
         }
-        Ok(())
+        Ok(false)
     }
 
     fn chat_scope_error(
@@ -15955,7 +15958,7 @@ impl AgenticRunLifecycleService {
         user_id: &str,
         session_id: &str,
         provider_owner: Option<&astra_services::runs::ProviderRunOwner>,
-        requirement: astra_services::session_fork_coordinator::ProviderSessionScopeRequirement,
+        requirement: ProviderSessionScopeRequirement,
     ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
         if let Some(pool) = &self.shared_pool {
             astra_services::session_fork_coordinator::authorize_provider_fork_session(
@@ -16039,7 +16042,8 @@ impl AgenticRunLifecycleService {
         create_session: Option<astra_services::runs::ChatSessionCreation<'_>>,
     ) -> Result<ChatStreamRecord, (StatusCode, Json<ErrorResponse>)> {
         self.require_invocation_composition()?;
-        self.authorize_fork_session_request(&user_id, &mut request)
+        let verified_owned_row = self
+            .authorize_fork_session_request(&user_id, &mut request)
             .await?;
         self.validate_attached_session_cursor(&user_id, &request)?;
         let start_identity = self.run_start_idempotency(&user_id, &request)?;
@@ -16052,13 +16056,19 @@ impl AgenticRunLifecycleService {
                 .map_err(Self::durable_read_error)?
         {
             let durable = admission.run();
-            self.authorize_fork_session_id(
-                &user_id,
-                &durable.session_id,
-                request.provider_run_owner.as_ref(),
-                astra_services::session_fork_coordinator::ProviderSessionScopeRequirement::ExistingConversation,
-            )
-            .await?;
+            // The principal and provider owner are unchanged since preflight. Only
+            // evidence from an actual owned Session row can cover this replay.
+            if !verified_owned_row
+                || request.session_id.as_deref() != Some(durable.session_id.as_str())
+            {
+                self.authorize_fork_session_id(
+                    &user_id,
+                    &durable.session_id,
+                    request.provider_run_owner.as_ref(),
+                    ProviderSessionScopeRequirement::ExistingConversation,
+                )
+                .await?;
+            }
             if create_session.is_some() {
                 // This unbound request cannot reuse the Session generated for
                 // an earlier task. Previously it created another Session only
@@ -16342,7 +16352,7 @@ impl AgenticRunLifecycleService {
                     &user_id,
                     &existing_session_id,
                     request.provider_run_owner.as_ref(),
-                    astra_services::session_fork_coordinator::ProviderSessionScopeRequirement::ExistingConversation,
+                    ProviderSessionScopeRequirement::ExistingConversation,
                 )
                 .await?;
                 Self::validate_start_request_fingerprint(
@@ -17230,7 +17240,7 @@ impl RunLifecycleService for AgenticRunLifecycleService {
         user_id: String,
         run_id: String,
         owner: astra_services::runs::ProviderRunOwner,
-        requirement: astra_services::session_fork_coordinator::ProviderSessionScopeRequirement,
+        requirement: ProviderSessionScopeRequirement,
     ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
         let scope_unavailable = || {
             error_response_coded(

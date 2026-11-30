@@ -1835,6 +1835,44 @@ async fn edge_chat_scope_reads(
     (super::events(std::str::from_utf8(&body).unwrap()), reads)
 }
 
+async fn assert_dependent_run_scope_reads(
+    engine: &astra_runtime::RunEngine,
+    capture: &super::sql_capture::SqlCapture,
+    user: &str,
+    session: &str,
+    root: &str,
+    bound: bool,
+) {
+    for (parent, retry) in [(Some(root), None), (None, Some(root))] {
+        let run_id = Uuid::new_v4().to_string();
+        let (result, statements) = request_sql(
+            capture,
+            engine.start_run_ext(&run_id, user, session, parent, None, None, retry),
+        )
+        .await;
+        // A child inherits its parent's provider owner. A bare retry supplies none.
+        if bound && retry.is_some() {
+            assert!(
+                result
+                    .unwrap_err()
+                    .contains("outside the authorized provider scope")
+            );
+        } else {
+            result.unwrap();
+        }
+        let reads: Vec<_> = statements
+            .iter()
+            .filter(|s| s.sql.contains("AS scope_manifest"))
+            .collect();
+        assert_eq!(
+            reads.len(),
+            1,
+            "dependent admission must reuse the locked row"
+        );
+        assert!(reads[0].sql.contains("last_event_id") && reads[0].sql.ends_with("FOR UPDATE"));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real disposable MatrixOne; signed Session memory lifecycle"]
 async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
@@ -1908,6 +1946,12 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     settings.matrixone.database = fixture.database.clone();
     let encryptor =
         FernetTokenEncryptor::from_key(settings.token_encryption_key.as_deref()).unwrap();
+    let engine = astra_runtime::RunEngine::new(Arc::new(
+        astra_services::DatabaseRunStateStore::new(
+            fixture.state.shared_pool.as_ref().unwrap().clone(),
+        )
+        .with_scope_encryptor(Arc::new(encryptor.clone())),
+    ));
     let auth = Arc::new(
         DatabaseAuthService::new(settings.matrixone, settings.jwt)
             .with_pool(fixture.state.shared_pool.clone().unwrap())
@@ -2095,15 +2139,61 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
         )
         .await
         .unwrap();
-    let chat_request = |session: &str, workspace: &str| {
-        let payload = json!({"message":"Reply briefly.","session_id":session,
+    let chat_request = |session: &str, workspace: &str, task_ref: Option<&str>| {
+        let mut payload = json!({"message":"Reply briefly.","session_id":session,
             "model_selection":{"offering_id":"moi-contract-offering"}});
-        edge_request("POST", "/chat/stream", &payload.to_string(), workspace)
+        if let Some(task_ref) = task_ref {
+            payload["context"] = json!({"task_ref":task_ref});
+        }
+        let mut request = edge_request("POST", "/chat/stream", &payload.to_string(), workspace);
+        if task_ref.is_some() {
+            // An exact retry retains all forwarded request metadata used in the fingerprint.
+            request
+                .headers_mut()
+                .insert("x-request-id", "scope-budget-replay".parse().unwrap());
+        }
+        request
     };
+    let (first, _) = edge_chat_scope_reads(
+        &app,
+        chat_request(edge_session_id, "moi-contract-workspace", Some("bound")),
+        &capture,
+    )
+    .await;
+    let root = first.iter().find(|e| e["type"] == "session_info").unwrap()["run_id"]
+        .as_str()
+        .unwrap();
+    let (replay, reads) = edge_chat_scope_reads(
+        &app,
+        chat_request(edge_session_id, "moi-contract-workspace", Some("bound")),
+        &capture,
+    )
+    .await;
+    assert!(
+        replay.iter().any(|e| e["type"] == "run_finished"
+            && e["run_id"] == root
+            && e["status"] == "completed"),
+        "expected completed replay of the original Run; observed {:?}",
+        replay
+            .iter()
+            .map(|e| (
+                &e["type"],
+                &e["error_code"],
+                &e["status"],
+                e["run_id"] == root
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        reads.len(),
+        1,
+        "same-Session replay must reuse the owned row"
+    );
+    assert!(reads[0].contains("AS metadata_json"));
     for session in [old_session.session_id.as_str(), edge_session_id] {
         let (events, reads) = edge_chat_scope_reads(
             &app,
-            chat_request(session, "moi-contract-workspace"),
+            chat_request(session, "moi-contract-workspace", None),
             &capture,
         )
         .await;
@@ -2119,10 +2209,22 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
         );
         assert!(reads[0].contains("AS metadata_json"));
         assert!(reads[1].contains("full_llm_capture_override") && reads[1].ends_with("FOR UPDATE"));
+        let root = events.iter().find(|e| e["type"] == "session_info").unwrap()["run_id"]
+            .as_str()
+            .unwrap();
+        assert_dependent_run_scope_reads(
+            &engine,
+            &capture,
+            &edge_owner,
+            session,
+            root,
+            session == edge_session_id,
+        )
+        .await;
     }
     let (events, reads) = edge_chat_scope_reads(
         &app,
-        chat_request(edge_session_id, "other-workspace"),
+        chat_request(edge_session_id, "other-workspace", Some("bound")),
         &capture,
     )
     .await;
@@ -2133,6 +2235,26 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     );
     assert_eq!(reads.len(), 1, "wrong workspace must stop at preflight");
     assert!(reads[0].contains("AS metadata_json"));
+    let (mismatched, reads) = edge_chat_scope_reads(
+        &app,
+        chat_request(
+            &old_session.session_id,
+            "moi-contract-workspace",
+            Some("bound"),
+        ),
+        &capture,
+    )
+    .await;
+    assert!(
+        mismatched
+            .iter()
+            .any(|e| e["error_code"] == "provider_task_ref_session_mismatch")
+    );
+    assert_eq!(
+        reads.len(),
+        2,
+        "a different durable Session needs independent verification"
+    );
     let edge_status_path = format!("/sessions/{edge_session_id}/memory/status");
     let (status, result) = response(
         &app,
