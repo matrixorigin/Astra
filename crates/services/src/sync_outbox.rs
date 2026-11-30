@@ -850,7 +850,17 @@ impl SyncOutboxStore {
     }
 
     pub fn status(&self) -> std::io::Result<SyncOutboxStatus> {
-        self.with_state_readonly(|state| Ok(status_from_state(state, unix_ms()?)))
+        self.status_with_observation(|| ())
+            .map(|(status, ())| status)
+    }
+
+    /// Sample the caller's observation marker while the status is still protected
+    /// by the outbox lock. The sampler must not block or re-enter the store.
+    pub fn status_with_observation<T>(
+        &self,
+        sample: impl FnOnce() -> T,
+    ) -> std::io::Result<(SyncOutboxStatus, T)> {
+        self.with_state_readonly(|state| Ok((status_from_state(state, unix_ms()?), sample())))
     }
 
     fn with_state<R>(

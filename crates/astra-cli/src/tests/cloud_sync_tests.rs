@@ -804,11 +804,31 @@ async fn check_access_failure_retires_retry(missing_token: bool) {
     let blocked = drain_when_ready().await;
     assert_eq!(blocked.blocker, Some(blocker));
     assert_eq!(blocked.remaining_unconfirmed, 1);
+    assert!(queued_retry().is_none());
     if missing_token {
         assert_eq!(blocked.attempted, 0);
+        let display = tokio::time::timeout(std::time::Duration::from_secs(3), warnings.queued())
+            .await
+            .unwrap()
+            .unwrap();
+        let store = SyncOutboxStore::local();
+        let ready = store.ready_records(10).unwrap();
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/sync/outbox/events"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "schema_version": 1, "acks": event_acks(&ready, "created"), "rejections": [],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
         std::fs::rename(saved, credentials).unwrap();
+        // No sign-in and no manual clearing: the next independent wake recovers.
+        assert_eq!(drain_when_ready().await.acked, 1);
+        assert_eq!(display(), None);
+        assert_quiet(&mut warnings).await;
+        return;
     }
-    assert!(queued_retry().is_none());
     assert!(next_warning(&mut warnings).await.contains(warning));
     assert_quiet(&mut warnings).await;
     cloud_sync::clear_sync_cloud_access();

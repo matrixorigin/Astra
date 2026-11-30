@@ -187,7 +187,10 @@ access rejection for the same login. Pausing delivery also retires any queued
 automatic-retry warning. A new retryable failure after sign-in can warn again.
 A missing token also retires the automatic-retry warning. A later wake can
 probe for credentials again. Observing zero pending and zero in-flight
-records clears the observed missing-token warning even if a peer delivered them.
+records clears the missing-token warning even if a peer delivered them. A token
+lookup based on an earlier backlog cannot reopen it. Restoring credentials for
+the same profile and account can also clear this warning on the next delivery.
+These presentation checks never grant access to deliver under a different binding.
 The HTTP access pause is process-local: restart probes once
 again, while changes made by another process or silent permission changes do
 not wake an already-running client. A token rotation within the same login also
