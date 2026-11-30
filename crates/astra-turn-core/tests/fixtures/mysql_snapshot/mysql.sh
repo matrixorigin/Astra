@@ -18,14 +18,21 @@ case "$sql" in
     done
     exit 0 ;;
   'SELECT missing_column FROM metrics')
-    printf 'ERROR 1054 (42S22): column does not exist\n' >&2
+    printf 'ERROR 1054 (42S22) at line 1: column does not exist\n' >&2
+    exit 1 ;;
+  'SELECT connection_unavailable'|'UPDATE metrics SET value = 43')
+    printf "ERROR 2003 (HY000): Can't connect to MySQL server\n" >&2
     exit 1 ;;
   'SELECT slow_query')
     : > "$fixture_dir/query_started"
     sleep 20
     exit 0 ;;
   'CALL record_count()'|'UPDATE metrics SET value = 42')
-    printf 'ERROR 2013 (HY000): Lost connection to MySQL server during query\n' >&2
+    printf 'ERROR 2013 (HY000) at line 1: Lost connection to MySQL server during query\n' >&2
+    exit 1 ;;
+  'SELECT multiple_diagnostics')
+    printf '%s\n' 'ERROR 1054 (42S22) at line 1: column does not exist' \
+      'ERROR 2013 (HY000) at line 2: Lost connection to MySQL server during query' >&2
     exit 1 ;;
   'CREATE SNAPSHOT '*) failure=fail_capture ;;
   'RESTORE ACCOUNT '*) failure=fail_restore ;;

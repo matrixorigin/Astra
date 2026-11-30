@@ -1,9 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { cookies } from "next/headers";
-import {
-  RuntimeClientError,
-  readRuntimeErrorDetail,
-} from "@/lib/runtime-client/errors";
+import { RuntimeClientError, runtimeHttpError } from "@/lib/runtime-client/errors";
 import {
   SESSION_COOKIE,
   SESSION_MAX_AGE,
@@ -48,7 +45,9 @@ async function sessionRequest(
   apiUrl: string,
   path: string,
   body: unknown,
+  signal?: AbortSignal,
 ): Promise<unknown> {
+  const deadline = AbortSignal.timeout(30_000);
   let response: Response;
   try {
     response = await fetch(new URL(path, apiUrl), {
@@ -56,7 +55,7 @@ async function sessionRequest(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
       cache: "no-store",
-      signal: AbortSignal.timeout(30_000),
+      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
       redirect: "error",
     });
   } catch {
@@ -68,12 +67,7 @@ async function sessionRequest(
     });
   }
   if (!response.ok) {
-    throw new RuntimeClientError({
-      operation: "browser session",
-      path,
-      status: response.status,
-      detail: await readRuntimeErrorDetail(response),
-    });
+    throw await runtimeHttpError(response, "browser session", path);
   }
   try {
     return await response.json();
@@ -89,10 +83,11 @@ async function sessionRequest(
 
 export async function resolveBrowserSession(
   selection: Extract<SessionSelection, { mode: "browser" }>,
+  signal?: AbortSignal,
 ): Promise<string> {
   const data = await sessionRequest(selection.apiUrl, "/auth/refresh", {
     refresh_token: selection.handle,
-  });
+  }, signal);
   const tokens = data as {
     access_token?: unknown;
     refresh_token?: unknown;

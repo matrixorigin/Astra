@@ -1,5 +1,5 @@
 import { TextDecoder, TextEncoder } from 'util';
-import { streamChatMessage, streamExistingChatRun } from '@/lib/api/chats';
+import { getChat, streamChatMessage, streamExistingChatRun } from '@/lib/api/chats';
 import type { WebApiError } from '@/lib/api/errors';
 
 const defaultPayload = {
@@ -70,6 +70,21 @@ describe('streamChatMessage cancellation semantics', () => {
   beforeEach(() => {
     globalThis.fetch = vi.fn();
     globalThis.TextDecoder = TextDecoder as typeof globalThis.TextDecoder;
+  });
+
+  it.each(['detail', 'continuation'])('preserves the Web deadline and upstream cause for a %s GET', async endpoint => {
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(Response.json({
+      error: 'Reading the chat timed out.',
+      code: 'chat_read_timeout',
+      http_status: 503,
+      error_code: 'runtime_unavailable',
+      request_id: 'fixture-upstream',
+    }, { status: 504 }));
+    const request = endpoint === 'detail' ? getChat('chat') : streamExistingChatRun('chat', 'root', {}, { sessionId: 'session' });
+    await expect(request).rejects.toMatchObject({
+      status: 504, code: 'chat_read_timeout', requestId: 'fixture-upstream',
+      cause: { status: 503, code: 'runtime_unavailable', requestId: 'fixture-upstream' },
+    });
   });
 
   it.each([
@@ -1326,10 +1341,16 @@ describe("Web continuation initialization", () => {
   const initial = { type: "chat_stream_init", assistant_message_id: "assistant", session_id: "session",
     state: { assistantRawText: "Partial ", assistantText: "Partial", reasoningText: "",
       runId: "root", nextEventIndex: 8, lastStatus: "streaming", runLifecycle: "running" } };
-  it.each(["wrong run", "wrong message", "bad raw", "bad origin", "repeated", "late", "wrong session"])("rejects %s initialization", async (kind) => {
+  it.each(["wrong run", "wrong message", "bad raw", "bad origin", "repeated", "late", "wrong session",
+    "reset for another Run", "reset for another Session"])("rejects %s initialization", async (kind) => {
     const frame = structuredClone(initial);
     if (kind === "wrong run") frame.state.runId = "other";
     if (kind === "wrong message") frame.assistant_message_id = "other";
+    if (kind.startsWith("reset")) {
+      Object.assign(frame, { projection_reset: true });
+      if (kind.endsWith("Run")) frame.state.runId = "other";
+      else frame.session_id = "other";
+    }
     const frames: unknown[] = [kind === "bad raw" ? { ...frame, state: { ...frame.state, assistantRawText: null } } :
       kind === "bad origin" ? { ...frame, state: { ...frame.state, terminalCancellationOrigin: ["user"] } } : frame];
     if (kind === "repeated") frames.push(initial);
@@ -1338,9 +1359,12 @@ describe("Web continuation initialization", () => {
     const body = sseBody(frames.map(event => `data: ${JSON.stringify(event)}\n\n`));
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, body }));
     const onDone = vi.fn();
-    await expect(streamExistingChatRun("chat", "root", { onDone }, { nextEventIndex: 8, assistantMessageId: "assistant" }))
+    const onProjectionReset = vi.fn(() => true);
+    await expect(streamExistingChatRun("chat", "root", { onDone, onProjectionReset },
+      { nextEventIndex: 8, assistantMessageId: "assistant", sessionId: "session" }))
       .rejects.toMatchObject({ code: "contract_violation" });
     expect(onDone).not.toHaveBeenCalled();
+    expect(onProjectionReset).not.toHaveBeenCalled();
     expect(body.releaseLock).toHaveBeenCalled();
   });
 });

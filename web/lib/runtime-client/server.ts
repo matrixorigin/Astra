@@ -3,7 +3,6 @@ import {
   extractJwtSubject,
   headersInitToRecord,
   methodCanHaveJson,
-  readAstraError,
   utf8HeaderByteString,
 } from "@astra/sdk";
 import {
@@ -11,7 +10,7 @@ import {
   getWebConfigurationMessage,
   type RuntimeConfig,
 } from "@/lib/runtime-config";
-import { RuntimeClientError } from "./errors";
+import { RuntimeClientError, runtimeHttpError } from "./errors";
 
 export type RuntimeAuthMode = "required" | "optional" | "none";
 
@@ -77,14 +76,7 @@ export class WebRuntimeClient {
   async request<T>(path: string, init: RuntimeRequestInit = {}): Promise<T> {
     const response = await this.fetchResponse(path, { ...init, retryUnauthorized: init.retryUnauthorized ?? true });
     if (!response.ok) {
-      const error = await readAstraError(response);
-      throw new RuntimeClientError({
-        operation: init.operation ?? `${init.method ?? "GET"} ${path}`,
-        path,
-        status: response.status,
-        detail: error.detail,
-        code: error.code,
-      });
+      throw await runtimeHttpError(response, init.operation ?? `${init.method ?? "GET"} ${path}`, path);
     }
     if (
       response.status === 204 ||

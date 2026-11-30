@@ -26,7 +26,7 @@ import {
   type PendingRunApproval,
 } from "@/lib/api/chats";
 import { appendRunFailure } from "@/lib/api/stream-event-helpers";
-import { chatRunBinding, sameRunBinding, mergeStreamRunUpdate, type ChatRunBinding } from "@/lib/api/active-run-merge";
+import { chatRunBinding, sameChatRun, sameRunBinding, mergeStreamRunUpdate, type ChatRunBinding } from "@/lib/api/active-run-merge";
 import { createAssistantPatchController } from "@/lib/api/assistant-patch-controller";
 import {
   WebApiError,
@@ -86,23 +86,18 @@ function isWorkspaceSelectionError(error: unknown): error is WebApiError {
   );
 }
 
-function hasCompletedAssistantAfterUser(
-  detail: ChatDetail,
-  userMessageId: string,
-) {
-  const userIndex = detail.messages.findIndex((m) => m.id === userMessageId);
-  if (userIndex === -1) return false;
-  for (let i = userIndex + 1; i < detail.messages.length; i++) {
-    const message = detail.messages[i];
-    if (
-      message.role === "assistant" &&
-      message.status !== "streaming" &&
-      message.content.trim()
-    ) {
-      return true;
-    }
+function hasSettledTurn(detail: ChatDetail, runId: string | null, clientId: string, localId: string) {
+  if (detail.activeRun || detail.pendingTurn) return false;
+  if (detail.settledRun) {
+    if (runId) return detail.settledRun.runId === runId;
+    if (detail.settledRun.clientMessageId) return detail.settledRun.clientMessageId === clientId;
   }
-  return false;
+  let followsLocalInput = false;
+  return detail.messages.some(message => {
+    if (message.role === "user") followsLocalInput = message.id === localId;
+    return message.role === "assistant" && (message.status === "complete" || message.status === "failed") &&
+      (runId && message.runId ? message.runId === runId : followsLocalInput);
+  });
 }
 
 export function canAttachRunStream(status: string | undefined | null) {
@@ -138,10 +133,35 @@ function withClientTimeout<T>(
 }
 
 type StreamBinding = ChatRunBinding & { assistantMessageId: string };
+type RunAttachRetry = { binding: ChatRunBinding; attempts: number; timer?: number };
 
 function streamBinding(detail: ChatDetail): StreamBinding | null {
   const binding = chatRunBinding(detail);
   return binding?.assistantMessageId ? { ...binding, assistantMessageId: binding.assistantMessageId } : null;
+}
+
+function retainAssistantOutput(current: ChatDetail, recovered: ChatDetail): ChatDetail {
+  const previous = current.activeRun;
+  const next = recovered.activeRun;
+  if (!previous?.assistantMessageId || !next?.assistantMessageId || previous.runId !== next.runId ||
+      current.session?.backendSessionId !== recovered.session?.backendSessionId) return recovered;
+  const observed = current.messages.find(message => message.id === previous.assistantMessageId && message.role === "assistant");
+  if (!observed) return recovered;
+  const displayedEventIndex = observed.displayedEventIndex ?? previous.nextEventIndex ?? 0;
+  const replaying = (next.nextEventIndex ?? -1) < displayedEventIndex;
+  if (!replaying && previous.assistantMessageId === next.assistantMessageId) return recovered;
+  return {
+    ...recovered,
+    messages: recovered.messages.map(message => message.id === next.assistantMessageId && message.role === "assistant" ? {
+      ...observed,
+      ...message,
+      content: replaying ? observed.content : message.content || observed.content,
+      reasoning: replaying ? observed.reasoning : message.reasoning || observed.reasoning,
+      reasoningStatus: replaying ? observed.reasoningStatus : message.reasoningStatus,
+      displayedEventIndex: replaying ? displayedEventIndex : next.nextEventIndex ?? undefined,
+      explainAnalyzeRepairToken: message.explainAnalyzeRepairToken,
+    } : message),
+  };
 }
 
 type StopOperation = {
@@ -228,20 +248,19 @@ export function useStreamLifecycle(
   const attachedRunRef = useRef<StreamBinding | null>(null);
   const attachedRunLeaseRef = useRef(0);
   const autoAttachAttemptedRunRef = useRef<StreamBinding | null>(null);
-  const autoAttachRetryTimerRef = useRef<number | undefined>(undefined);
-  const autoAttachRetryCountsRef = useRef<Map<string, number>>(new Map());
+  const autoAttachRetryRef = useRef<RunAttachRetry | null>(null);
+  const clearAutoAttachRetry = useCallback(() => {
+    const timer = autoAttachRetryRef.current?.timer;
+    if (timer !== undefined) window.clearTimeout(timer);
+    autoAttachRetryRef.current = null;
+  }, []);
   const reconcileTimerRef = useRef<number | undefined>(undefined);
-  const reconcileIntervalRef = useRef<number | undefined>(undefined);
-  const stopReconcileRef = useRef<() => void>(() => {
-    if (reconcileIntervalRef.current) {
-      window.clearInterval(reconcileIntervalRef.current);
-      reconcileIntervalRef.current = undefined;
-    }
-    if (reconcileTimerRef.current) {
+  const stopReconcile = useCallback(() => {
+    if (reconcileTimerRef.current !== undefined) {
       window.clearTimeout(reconcileTimerRef.current);
       reconcileTimerRef.current = undefined;
     }
-  });
+  }, []);
   const stopOperationRef = useRef<StopOperation | null>(null);
   const runControlMutationRef = useRef(false);
   const detailRef = useRef(detail);
@@ -323,19 +342,25 @@ export function useStreamLifecycle(
   );
 
   const scheduleAutoAttachRetry = useCallback((binding: StreamBinding) => {
-    const key = JSON.stringify(binding);
-    const attempts = autoAttachRetryCountsRef.current.get(key) ?? 0;
-    if (attempts >= RUN_ATTACH_MAX_RETRIES) return false;
-    autoAttachRetryCountsRef.current.set(key, attempts + 1);
-    if (autoAttachRetryTimerRef.current) window.clearTimeout(autoAttachRetryTimerRef.current);
-    autoAttachRetryTimerRef.current = window.setTimeout(() => {
-      autoAttachRetryTimerRef.current = undefined;
-      if (!sameRunBinding(streamBinding(detailRef.current), binding)) return;
-      if (sameRunBinding(autoAttachAttemptedRunRef.current, binding)) autoAttachAttemptedRunRef.current = null;
+    const previous = autoAttachRetryRef.current;
+    const retry: RunAttachRetry = previous && sameChatRun(previous.binding, binding)
+      ? previous : { binding, attempts: 0 };
+    if (retry !== previous) {
+      clearAutoAttachRetry();
+      autoAttachRetryRef.current = retry;
+    }
+    if (retry.timer !== undefined) return true;
+    if (retry.attempts >= RUN_ATTACH_MAX_RETRIES) return false;
+    const delay = Math.min(1_000 * 2 ** retry.attempts, 8_000);
+    retry.attempts += 1;
+    retry.timer = window.setTimeout(() => {
+      retry.timer = undefined;
+      if (autoAttachRetryRef.current !== retry || !sameChatRun(chatRunBinding(detailRef.current), retry.binding)) return;
+      autoAttachAttemptedRunRef.current = null;
       _setRunAttachRetrySignal(signal => signal + 1);
-    }, Math.min(1_000 * 2 ** attempts, 8_000));
+    }, delay);
     return true;
-  }, [_setRunAttachRetrySignal]);
+  }, [_setRunAttachRetrySignal, clearAutoAttachRetry]);
 
   // -- Hydrate work surface --
   const hydrateWorkSurfaceForChat = useCallback(
@@ -630,13 +655,20 @@ export function useStreamLifecycle(
   }, [setDetail, addToast]);
 
   const attachExistingRunStream = useCallback((binding: StreamBinding, nextEventIndex: number) => {
-    const { chatId, runId, assistantMessageId } = binding;
+    const { chatId, runId, sessionId } = binding;
     const controller = nextStreamAbortController();
     const signal = controller.signal;
     const lease = claimAttachedRun(binding);
     let receiving = true;
-    const ownsSelection = (current: ChatDetail) => attachedRunLeaseRef.current === lease &&
-      sameRunBinding(streamBinding(current), binding);
+    let activeBinding = binding;
+    const displayed = detailRef.current.messages.find(message => message.id === binding.assistantMessageId);
+    const displayedEventIndex = displayed?.displayedEventIndex ?? nextEventIndex;
+    let streamCursor = nextEventIndex;
+    const ownsSelection = (current: ChatDetail) => {
+      if (attachedRunLeaseRef.current !== lease) return false;
+      const selected = streamBinding(current);
+      return sameRunBinding(selected, activeBinding) || sameRunBinding(selected, binding);
+    };
     const canReceive = () => receiving && !signal.aborted && ownsSelection(detailRef.current);
     // React may execute an update after a replacement was queued in the same batch.
     // EOF closes callbacks, but already-queued updates retain their valid lease.
@@ -644,12 +676,20 @@ export function useStreamLifecycle(
       ownsSelection(current)
         ? typeof update === "function" ? update(current) : update
         : current);
-    const assistantPatcher = createAssistantPatchController({ setDetail: updateDetail, getAssistantId: () => assistantMessageId });
+    const assistantPatcher = createAssistantPatchController({
+      setDetail: updateDetail, getAssistantId: () => activeBinding.assistantMessageId,
+    });
+    const patchOutput = (patch: Partial<ChatMessage>) => {
+      if (canReceive() && streamCursor >= displayedEventIndex) {
+        assistantPatcher.patchBatched({ ...patch, displayedEventIndex: streamCursor });
+      }
+    };
     const abort = () => { receiving = false; assistantPatcher.cancel(); };
     signal.addEventListener("abort", abort, { once: true });
     resetWorkSurfaceRun(runId);
     const settleMessage = (content: string, paused = false) => {
       assistantPatcher.flushNow();
+      const { assistantMessageId } = activeBinding;
       updateDetail(current => ({
         ...current,
         activeRun: paused ? current.activeRun : undefined,
@@ -667,6 +707,33 @@ export function useStreamLifecycle(
       if (!canReceive()) return;
       await streamExistingChatRun(chatId, runId, {
         signal,
+        onChatSettled: settled => {
+          if (!canReceive() || settled.chat?.id !== chatId) return false;
+          updateDetail(settled);
+          clearRunApprovals();
+          return true;
+        },
+        onStreamCursor: cursor => { streamCursor = cursor; },
+        onProjectionReset: initialization => {
+          if (!canReceive()) return false;
+          const previous = activeBinding;
+          const assistantMessageId = initialization.assistant_message_id;
+          if (assistantMessageId !== previous.assistantMessageId &&
+              detailRef.current.messages.some(message => message.id === assistantMessageId)) return false;
+          activeBinding = { ...binding, assistantMessageId };
+          claimAttachedRun(activeBinding);
+          if (sameRunBinding(autoAttachAttemptedRunRef.current, previous)) {
+            autoAttachAttemptedRunRef.current = activeBinding;
+          }
+          updateDetail(current => sameRunBinding(streamBinding(current), previous) ? {
+            ...current,
+            activeRun: { ...current.activeRun!, assistantMessageId, nextEventIndex: initialization.state.nextEventIndex ?? 0 },
+            messages: current.messages.map(message => message.id === previous.assistantMessageId ? {
+              ...message, id: assistantMessageId, displayedEventIndex, explainAnalyzeRepairToken: undefined,
+            } : message),
+          } : current);
+          return true;
+        },
         onWorkSurfaceEvent: event => {
           if (canReceive()) applyWorkSurfaceStreamEvent(event);
         },
@@ -674,16 +741,16 @@ export function useStreamLifecycle(
           if (canReceive()) addToast(message, "warning");
         },
         onArtifactPublication: event => {
-          if (canReceive()) applyArtifactPublication(assistantMessageId, event, updateDetail);
+          if (canReceive()) applyArtifactPublication(activeBinding.assistantMessageId, event, updateDetail);
         },
         onExplainAnalyzeEvent: event => {
-          if (canReceive()) applyExplainAnalyzeEvent(assistantMessageId, event, updateDetail);
+          if (canReceive()) applyExplainAnalyzeEvent(activeBinding.assistantMessageId, event, updateDetail);
         },
         onExplainAnalyzeInvalid: () => {
-          if (canReceive()) markExplainAnalyzeInvalid(assistantMessageId, updateDetail);
+          if (canReceive()) markExplainAnalyzeInvalid(activeBinding.assistantMessageId, updateDetail);
         },
         onStreamGap: gap => {
-          if (canReceive()) repairExplainAnalyzeFromDurable(assistantMessageId, gap.runId, gap.nextEventIndex);
+          if (canReceive()) repairExplainAnalyzeFromDurable(activeBinding.assistantMessageId, gap.runId, gap.nextEventIndex);
         },
         onApprovalRequired: approval => {
           if (canReceive()) handleApprovalRequired(approval);
@@ -692,6 +759,7 @@ export function useStreamLifecycle(
           if (canReceive()) clearPendingInteraction(runId, requestId);
         },
         onRunUpdated: run => {
+          const { assistantMessageId } = activeBinding;
           if (canReceive()) updateDetail(current => ({
             ...current,
             activeRun: mergeStreamRunUpdate({ ...run, assistantMessageId }, current.activeRun),
@@ -704,15 +772,9 @@ export function useStreamLifecycle(
             setStoppingRun(false);
           }
         },
-        onReasoning: reasoning => {
-          if (canReceive()) assistantPatcher.patchBatched({ reasoning, reasoningStatus: "streaming", status: "streaming" });
-        },
-        onReasoningDone: reasoning => {
-          if (canReceive()) assistantPatcher.patchBatched({ reasoning, reasoningStatus: "complete", status: "streaming" });
-        },
-        onText: content => {
-          if (canReceive()) assistantPatcher.patchBatched({ content, status: "streaming" });
-        },
+        onReasoning: reasoning => patchOutput({ reasoning, reasoningStatus: "streaming", status: "streaming" }),
+        onReasoningDone: reasoning => patchOutput({ reasoning, reasoningStatus: "complete", status: "streaming" }),
+        onText: content => patchOutput({ content, status: "streaming" }),
         onArtifacts: artifacts => {
           if (canReceive()) assistantPatcher.patchBatched({ artifacts });
         },
@@ -725,7 +787,7 @@ export function useStreamLifecycle(
         onPaused: content => {
           if (canReceive()) settleMessage(content, true);
         },
-      }, { assistantMessageId, nextEventIndex });
+      }, { assistantMessageId: binding.assistantMessageId, nextEventIndex, sessionId });
     }).catch(async (error: unknown) => {
       if (!canReceive() || isAbortError(error)) return;
       if (isAuthRequiredError(error)) {
@@ -736,45 +798,66 @@ export function useStreamLifecycle(
         router.replace(chatListHref);
         return;
       }
-      if (handleProjectionFailure(error, assistantMessageId, assistantPatcher, updateDetail)) return;
+      if (error instanceof WebApiError && error.code === "stream_projection_busy" && scheduleAutoAttachRetry(activeBinding)) {
+        assistantPatcher.flushNow();
+        return;
+      }
+      if (handleProjectionFailure(error, activeBinding.assistantMessageId, assistantPatcher, updateDetail)) return;
       assistantPatcher.flushNow();
-      try {
-        const refreshed = await getChat(chatId);
-        if (!canReceive()) return;
-        updateDetail(refreshed);
-      } catch { /* Keep admitted output when authoritative refresh is unavailable. */ }
+      const refreshed = error instanceof WebApiError && error.phase === "conversation"
+        ? null : await getChat(chatId, signal).catch(() => null);
       if (!canReceive()) return;
-      if (!scheduleAutoAttachRetry(binding)) {
+      const scheduled = scheduleAutoAttachRetry(activeBinding);
+      if (refreshed) {
+        const recovered = refreshed;
+        updateDetail(current => retainAssistantOutput(current, recovered));
+      }
+      if (!scheduled) {
         addToast(error instanceof Error ? error.message : "The active run stream could not be reconnected.", "warning");
       }
     }).finally(() => {
       receiving = false;
       signal.removeEventListener("abort", abort);
+      const retry = autoAttachRetryRef.current;
+      const reattach = attachedRunLeaseRef.current === lease && !autoAttachAttemptedRunRef.current
+        && retry?.attempts === RUN_ATTACH_MAX_RETRIES && retry.timer === undefined
+        && sameChatRun(retry.binding, activeBinding);
       clearAttachedRun(runId, lease);
       assistantPatcher.cancel();
+      if (reattach) _setRunAttachRetrySignal(value => value + 1);
     });
   }, [nextStreamAbortController, claimAttachedRun, setDetail, resetWorkSurfaceRun,
     applyWorkSurfaceStreamEvent, applyArtifactPublication, applyExplainAnalyzeEvent, markExplainAnalyzeInvalid,
     addToast, repairExplainAnalyzeFromDurable, handleApprovalRequired,
-    clearPendingInteraction, reconcileRunApprovals, setStoppingRun, router, chatListHref, handleProjectionFailure,
-    scheduleAutoAttachRetry, clearAttachedRun]);
+    clearPendingInteraction, reconcileRunApprovals, clearRunApprovals, setStoppingRun, router, chatListHref, handleProjectionFailure,
+    scheduleAutoAttachRetry, clearAttachedRun, _setRunAttachRetrySignal]);
+
+  useLayoutEffect(() => {
+    const reconnect = () => {
+      const retry = autoAttachRetryRef.current;
+      if (retry?.attempts !== RUN_ATTACH_MAX_RETRIES || retry.timer !== undefined ||
+          !sameChatRun(autoAttachAttemptedRunRef.current, retry.binding) ||
+          !sameChatRun(chatRunBinding(detailRef.current), retry.binding)) return;
+      // Release one observation after connectivity returns. A reader still
+      // unwinding its last failure hands admission back in its cleanup.
+      autoAttachAttemptedRunRef.current = null;
+      if (!attachedRunRef.current) _setRunAttachRetrySignal(value => value + 1);
+    };
+    window.addEventListener("online", reconnect);
+    return () => window.removeEventListener("online", reconnect);
+  }, [_setRunAttachRetrySignal]);
 
   // One committed selection owns live GET admission. Cursor/status progress does
   // not replace an existing transport; a different message/session/root does.
   useLayoutEffect(() => {
     const binding = streamBinding(detail);
+    const selectedRun = binding ?? chatRunBinding(detail);
     const hasAssistant = !!binding && detail.messages.some(message =>
       message.id === binding.assistantMessageId && message.role === "assistant");
     if (attachedRunRef.current && (!sameRunBinding(attachedRunRef.current, binding) || !hasAssistant)) clearAttachedRun();
-    if (!sameRunBinding(autoAttachAttemptedRunRef.current, binding)) {
-      autoAttachAttemptedRunRef.current = null;
-      const selectedKey = binding ? JSON.stringify(binding) : null;
-      for (const key of autoAttachRetryCountsRef.current.keys()) {
-        if (key !== selectedKey) autoAttachRetryCountsRef.current.delete(key);
-      }
-      if (autoAttachRetryTimerRef.current) window.clearTimeout(autoAttachRetryTimerRef.current);
-      autoAttachRetryTimerRef.current = undefined;
-    }
+    if (!sameChatRun(autoAttachAttemptedRunRef.current, selectedRun)) autoAttachAttemptedRunRef.current = null;
+    const previousRetry = autoAttachRetryRef.current;
+    if (previousRetry && !sameChatRun(previousRetry.binding, selectedRun)) clearAutoAttachRetry();
     const stop = stopOperationRef.current;
     if (stop && (!sameRunBinding(chatRunBinding(detail), stop.binding) || !canAttachRunStream(detail.activeRun?.status))) {
       stop.retire();
@@ -784,9 +867,7 @@ export function useStreamLifecycle(
     }
     if (!canAttachRunStream(detail.activeRun?.status)) {
       autoAttachAttemptedRunRef.current = null;
-      autoAttachRetryCountsRef.current.clear();
-      if (autoAttachRetryTimerRef.current) window.clearTimeout(autoAttachRetryTimerRef.current);
-      autoAttachRetryTimerRef.current = undefined;
+      clearAutoAttachRetry();
       return;
     }
     if (isArchived || detail.pendingTurn || runControlBusy || !detail.session?.backendSessionId || !binding ||
@@ -798,13 +879,15 @@ export function useStreamLifecycle(
       // Recovery follows committed selection, including a late cancellation
       // rejection. Hand off once; normal observation owns all later retries.
       stop.retire();
-      if (attempted && !autoAttachRetryTimerRef.current) scheduleAutoAttachRetry(binding);
+      if (attempted) scheduleAutoAttachRetry(binding);
     }
-    if (attempted) return;
+    const retry = autoAttachRetryRef.current;
+    if (attempted || retry?.timer !== undefined ||
+        (retry && retry.attempts >= RUN_ATTACH_MAX_RETRIES && autoAttachAttemptedRunRef.current)) return;
     autoAttachAttemptedRunRef.current = binding;
     attachExistingRunStream(binding, detail.activeRun!.nextEventIndex!);
   }, [detail, isArchived, runControlBusy, runAttachRetrySignal, attachExistingRunStream,
-    clearAttachedRun, scheduleAutoAttachRetry]);
+    clearAttachedRun, clearAutoAttachRetry, scheduleAutoAttachRetry]);
 
   // -- Start new stream --
   const startStream = useCallback(
@@ -852,6 +935,7 @@ export function useStreamLifecycle(
       let streamRunId: string | null = null;
       let streamRunLease: number | null = null;
       let streamSessionId = detail.session?.backendSessionId ?? null;
+      let streamCursor: number | undefined;
       const canReceive = () => !signal.aborted && attachedRunLeaseRef.current === creationLease;
       const updateDetail: Dispatch<SetStateAction<ChatDetail>> = update => setDetail(current => {
         if (attachedRunLeaseRef.current !== creationLease || current.chat.id !== detail.chat.id ||
@@ -863,38 +947,33 @@ export function useStreamLifecycle(
         setDetail: updateDetail,
         getAssistantId: () => currentAssistantId,
       });
-      let recoveredFromHydration = false;
-      const canReconcilePersistedTranscript = Boolean(pendingMessageId);
-      const stopReconcile = () => {
-        stopReconcileRef.current();
-        reconcileTimerRef.current = undefined;
-        reconcileIntervalRef.current = undefined;
+      const sameConversation = (snapshot: ChatDetail, current: ChatDetail) => {
+        const sessionId = snapshot.session?.backendSessionId;
+        return snapshot.chat.id === detail.chat.id && current.chat.id === detail.chat.id &&
+          (!streamSessionId || sessionId === streamSessionId) &&
+          (!current.session?.backendSessionId || sessionId === current.session.backendSessionId);
       };
-      const reconcilePersistedTranscript = async () => {
-        if (!canReceive() || !canReconcilePersistedTranscript || recoveredFromHydration) {
-          return;
-        }
-        const refreshed = await getChat(detail.chat.id).catch(() => null);
-        if (
-          !canReceive() || !refreshed ||
-          !hasCompletedAssistantAfterUser(refreshed, pendingMessageId!)
-        ) {
-          return;
-        }
-        recoveredFromHydration = true;
-        stopReconcile();
-        setStartingRun(false);
-        setStoppingRun(false);
-        updateDetail(refreshed);
-        controller.abort();
-      };
-      if (canReconcilePersistedTranscript) {
-        reconcileTimerRef.current = window.setTimeout(() => {
-          void reconcilePersistedTranscript();
-          reconcileIntervalRef.current = window.setInterval(() => {
-            void reconcilePersistedTranscript();
-          }, STREAM_RECONCILE_INTERVAL_MS);
-        }, STREAM_RECONCILE_INITIAL_DELAY_MS);
+      let pendingRead: Promise<ChatDetail> | undefined;
+      const readCurrentChat = () => pendingRead ??= getChat(detail.chat.id, signal)
+        .finally(() => { pendingRead = undefined; });
+      if (pendingMessageId) {
+        const reconcile = async () => {
+          if (!canReceive()) return;
+          const timer = reconcileTimerRef.current;
+          const refreshed = await readCurrentChat().catch(() => null);
+          if (!canReceive() || reconcileTimerRef.current !== timer) return;
+          if (refreshed && sameConversation(refreshed, detailRef.current) &&
+              hasSettledTurn(refreshed, streamRunId, userMessage.id, currentUserId)) {
+            stopReconcile();
+            setStartingRun(false);
+            setStoppingRun(false);
+            updateDetail(current => sameConversation(refreshed, current) ? refreshed : current);
+            controller.abort();
+          } else {
+            reconcileTimerRef.current = window.setTimeout(reconcile, STREAM_RECONCILE_INTERVAL_MS);
+          }
+        };
+        reconcileTimerRef.current = window.setTimeout(reconcile, STREAM_RECONCILE_INITIAL_DELAY_MS);
       }
 
       setStartingRun(true);
@@ -912,7 +991,7 @@ export function useStreamLifecycle(
       const streamPayload = {
         content: text,
         options,
-        pendingMessageId,
+        ...(pendingMessageId ? { pendingMessageId } : { clientMessageId: userMessage.id }),
         ...(workspaceSelectionExplicit && workspaceSelection
           ? { workspace: workspaceSelection }
           : {}),
@@ -920,6 +999,7 @@ export function useStreamLifecycle(
       try {
         await streamChatMessage(detail.chat.id, streamPayload, {
           signal,
+          onStreamCursor: cursor => { streamCursor = cursor; },
           onWorkSurfaceEvent: event => { if (canReceive()) applyWorkSurfaceStreamEvent(event); },
           onWarning: message => { if (canReceive()) addToast(message, "warning"); },
           onArtifactPublication: event => { if (canReceive()) applyArtifactPublication(currentAssistantId, event, updateDetail); },
@@ -1045,6 +1125,7 @@ export function useStreamLifecycle(
               reasoning,
               reasoningStatus: "streaming",
               status: "streaming",
+              displayedEventIndex: streamCursor,
             });
           },
           onReasoningDone: (reasoning) => {
@@ -1053,11 +1134,12 @@ export function useStreamLifecycle(
               reasoning,
               reasoningStatus: "complete",
               status: "streaming",
+              displayedEventIndex: streamCursor,
             });
           },
           onText: (content) => {
             if (!canReceive()) return;
-            assistantPatcher.patchBatched({ content, status: "streaming" });
+            assistantPatcher.patchBatched({ content, status: "streaming", displayedEventIndex: streamCursor });
           },
           onArtifacts: (artifacts) => {
             if (!canReceive()) return;
@@ -1141,16 +1223,46 @@ export function useStreamLifecycle(
         }
         if (error instanceof WebApiError && error.code === "stream_observation_interrupted") {
           assistantPatcher.flushNow();
-          let observed = detailRef.current;
-          try {
-            const refreshed = await getChat(detail.chat.id);
-            if (!canReceive()) return;
-            observed = refreshed;
-            updateDetail(refreshed);
-          } catch { /* Keep the admitted answer and run when refresh is unavailable. */ }
+          stopReconcile();
+          const reusedRead = pendingRead !== undefined;
+          const coversStream = (snapshot: ChatDetail, current: ChatDetail) => {
+            if (!sameConversation(snapshot, current)) return false;
+            const run = snapshot.activeRun;
+            if (!run) return hasSettledTurn(snapshot, streamRunId, userMessage.id, currentUserId);
+            const binding = streamBinding(snapshot);
+            const cursor = run.nextEventIndex;
+            const expectedRun = streamRunId ?? current.activeRun?.runId;
+            if (!binding || cursor == null || !Number.isSafeInteger(cursor) || cursor < 0) return false;
+            if (expectedRun) {
+              if (binding.runId !== expectedRun) return false;
+            } else if (run.clientMessageId ? run.clientMessageId !== userMessage.id
+              : snapshot.messages.findLast(message => message.role === "user")?.id !== currentUserId) {
+              return false;
+            }
+            return !sameRunBinding(binding, streamBinding(current)) || cursor > (current.activeRun?.nextEventIndex ?? -1);
+          };
+          let chatMissing = false;
+          let refreshed = await readCurrentChat().catch((cause: unknown) => {
+            chatMissing = isWebChatNotFoundError(cause);
+            return null;
+          });
           if (!canReceive()) return;
-          const binding = streamBinding(observed);
-          if (!binding || !scheduleAutoAttachRetry(binding)) addToast(error.detail, "warning");
+          let observed = detailRef.current;
+          // The shared poll can predate admission or the Session insert.
+          if (reusedRead && observed.activeRun?.nextEventIndex == null &&
+              (chatMissing || (refreshed && !coversStream(refreshed, observed)))) {
+            refreshed = await readCurrentChat().catch(() => null);
+            if (!canReceive()) return;
+            observed = detailRef.current;
+          }
+          const recovered = refreshed && coversStream(refreshed, observed) ? refreshed : null;
+          const binding = streamBinding(recovered ?? observed);
+          const scheduled = !!binding && scheduleAutoAttachRetry(binding);
+          if (recovered) {
+            updateDetail(current => coversStream(recovered, current) ? retainAssistantOutput(current, recovered) : current);
+            if (!recovered.activeRun) return;
+          }
+          if (!scheduled) addToast(error.detail, "warning");
           return;
         }
         if (handleProjectionFailure(error, currentAssistantId, assistantPatcher, updateDetail)) return;
@@ -1209,6 +1321,7 @@ export function useStreamLifecycle(
       setStartingRun,
       setStoppingRun,
       setWorkSurface,
+      stopReconcile,
       workspaceSelection,
       workspaceSelectionExplicit,
       router,
@@ -1265,7 +1378,7 @@ export function useStreamLifecycle(
     const binding = chatRunBinding(detail);
     if (!binding || !canStopRun || runControlMutationRef.current) return;
     stopOperationRef.current?.retire();
-    stopReconcileRef.current();
+    stopReconcile();
     const previousRun = detail.activeRun!;
     const cancellingRun = { ...previousRun, status: "cancelling", waitingFor: "cancel_requested" };
     const previousMessage = detail.messages.find(message => message.id === binding.assistantMessageId && message.role === "assistant");
@@ -1367,8 +1480,7 @@ export function useStreamLifecycle(
         }
         const snapshot = detailRef.current;
         try {
-          const refreshed = await withClientTimeout(getChat(binding.chatId),
-            STOP_FAILURE_REFRESH_TIMEOUT_MS, "Timed out refreshing the active run after stop failed.");
+          const refreshed = await getChat(binding.chatId, AbortSignal.timeout(STOP_FAILURE_REFRESH_TIMEOUT_MS));
           if (!owns()) return;
           applyRefresh(refreshed, snapshot);
         } catch {
@@ -1397,7 +1509,7 @@ export function useStreamLifecycle(
       }
     })();
   }, [addToast, canStopRun, chatListHref, clearAttachedRun, detail,
-    hydrateWorkSurfaceForChat, setDetail, setStoppingRun, router]);
+    hydrateWorkSurfaceForChat, setDetail, setStoppingRun, stopReconcile, router]);
 
   // -- Resume active run --
   const resumeActiveRun = useCallback(async () => {
@@ -1545,26 +1657,17 @@ export function useStreamLifecycle(
 
   // -- Cleanup on unmount --
   useLayoutEffect(() => {
-    const stopReconcile = stopReconcileRef.current;
-    const retryCounts = autoAttachRetryCountsRef.current;
     return () => {
       clearAttachedRun();
       autoAttachAttemptedRunRef.current = null;
-      retryCounts.clear();
-      if (autoAttachRetryTimerRef.current) {
-        window.clearTimeout(autoAttachRetryTimerRef.current);
-      }
-      if (reconcileTimerRef.current) {
-        window.clearTimeout(reconcileTimerRef.current);
-      }
+      clearAutoAttachRetry();
       stopReconcile();
       stopOperationRef.current?.retire();
     };
   }, [
     streamAbortRef,
-    autoAttachRetryTimerRef,
-    reconcileTimerRef,
-    stopReconcileRef,
+    clearAutoAttachRetry,
+    stopReconcile,
     clearAttachedRun,
   ]);
 

@@ -4250,8 +4250,9 @@ async fn server_child_cancel_keeps_sibling_transcript_queryable() {
     astra.write(&[0x07]);
     astra.wait_for("Agent runs", UI_TRANSITION_TIMEOUT);
     select_task_slot(&mut astra, 3, UI_TRANSITION_TIMEOUT);
-    astra.write(b"r");
-    astra.wait_for("X stop", UI_TRANSITION_TIMEOUT);
+    astra.wait_for_screen("slot 3 stop control", UI_TRANSITION_TIMEOUT, |screen| {
+        selected_task_slot(screen) == Some(3) && screen.contains("X stop")
+    });
     astra.write(b"x");
     let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
     while mock.cancellation_requests().is_empty() {

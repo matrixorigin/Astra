@@ -1471,7 +1471,7 @@ describe("AstraClient — thin protocol", () => {
 
 describe("AstraClient — Errors", () => {
   test("throws AstraApiError on non-OK response", async () => {
-    globalThis.fetch = mockFetch(404, "Not Found");
+    globalThis.fetch = mockFetch(404, "Not Found", { "x-request-id": "route-404" });
 
     try {
       await createClient().getSession("nonexistent");
@@ -1479,6 +1479,7 @@ describe("AstraClient — Errors", () => {
     } catch (e) {
       expect(e).toBeInstanceOf(AstraApiError);
       expect((e as AstraApiError).status).toBe(404);
+      expect((e as AstraApiError).requestId).toBe("route-404");
     }
   });
 
@@ -1538,7 +1539,7 @@ describe("AstraClient — Errors", () => {
     ).toBe(true);
   });
 
-  test("auto-refresh on 401", async () => {
+  test("auto-refresh on 401 releases the unread response before retrying", async () => {
     const refreshResult = {
       access_token: "refreshed",
       refresh_token: "new-rt",
@@ -1546,18 +1547,13 @@ describe("AstraClient — Errors", () => {
       expires_in: 3600,
     };
     let callCount = 0;
+    const cancel = vi.fn();
 
     globalThis.fetch = vi.fn().mockImplementation((url: string) => {
       callCount++;
       if (callCount === 1) {
         // First call: 401
-        return Promise.resolve({
-          ok: false,
-          status: 401,
-          json: () => Promise.resolve({}),
-          text: () => Promise.resolve("Unauthorized"),
-          headers: new Headers(),
-        });
+        return Promise.resolve(new Response(new ReadableStream({ cancel }), { status: 401 }));
       }
       if (callCount === 2 && url.includes("/auth/refresh")) {
         // Refresh call
@@ -1570,6 +1566,7 @@ describe("AstraClient — Errors", () => {
         });
       }
       // Retry call
+      expect(cancel).toHaveBeenCalledOnce();
       const raw = {
         session_id: "s1",
         user_id: "u1",

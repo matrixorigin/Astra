@@ -721,7 +721,10 @@ export class AstraClient {
         cache: "no-store",
         redirect: "error", // Never forward refresh credentials to a redirect target.
       });
-      if (!res.ok) return false;
+      if (!res.ok) {
+        void res.body?.cancel().catch(() => undefined);
+        return false;
+      }
       const data = (await res.json()) as AuthResult;
       if (
         generation !== this.authGeneration ||
@@ -784,11 +787,18 @@ export class AstraClient {
       ...init,
       headers: headersInitToRecord(this.buildHeaders(auth), requestHeaders),
     });
-    let res = await send();
+    const res = await send();
     if (res.status === 401 && auth !== "none" && (accessToken || revision.refreshToken) && !explicitAuthorization && mayRetry && replayable && !init?.signal?.aborted) {
-      const refreshed = await this.tryRefreshToken(generation, revision, init?.signal);
-      if (init?.signal?.aborted) throw init.signal.reason;
-      if (refreshed && generation === this.authGeneration && this.tokens.notification === "succeeded") res = await send();
+      try {
+        const refreshed = await this.tryRefreshToken(generation, revision, init?.signal);
+        init?.signal?.throwIfAborted();
+        if (!refreshed || generation !== this.authGeneration || this.tokens.notification !== "succeeded") return res;
+      } catch (error) {
+        void res.body?.cancel().catch(() => undefined);
+        throw error;
+      }
+      void res.body?.cancel().catch(() => undefined);
+      return send();
     }
     return res;
   }
@@ -811,6 +821,7 @@ export class AstraClient {
         error.category,
         error.retryable,
         error.actionHints,
+        error.requestId,
       );
     }
 
@@ -1768,6 +1779,7 @@ export class AstraClient {
             ? { retryable: error.retryable }
             : {}),
           http_status: response.status,
+          ...(error.requestId ? { request_id: error.requestId } : {}),
           ...(error.category ? { category: error.category } : {}),
           ...(error.actionHints ? { action_hints: error.actionHints } : {}),
         };
@@ -1872,10 +1884,13 @@ export class AstraClient {
 
   /** Current root and bounded conversation facts from one database snapshot. */
   async getSessionConversation(sessionId: string, limit = 200,
-    continuation?: { runId: string; preserveTerminal: boolean }): Promise<RuntimeConversationResponse> {
+    continuation?: { runId: string; preserveTerminal: boolean },
+    init: Pick<RequestInit, "signal"> = {},
+  ): Promise<RuntimeConversationResponse> {
     return this.fetch<RuntimeConversationResponse>(
       `${sessionTranscriptPath(sessionId)}${buildQueryString({ scope: "conversation", limit,
         ...(continuation ? { reuse_run_id: continuation.runId, reuse_terminal: String(continuation.preserveTerminal) } : {}) })}`,
+      init,
     );
   }
 
@@ -2576,6 +2591,7 @@ export class AstraApiError extends Error {
     public readonly category?: string,
     public readonly retryable?: boolean,
     public readonly actionHints?: string[],
+    public readonly requestId?: string,
   ) {
     super(`Astra API error ${status} on ${path}: ${body.slice(0, 200)}`);
     this.name = "AstraApiError";

@@ -1615,7 +1615,7 @@ export type RuntimeConversationFailure = { message: string; error_code: string |
 export type RuntimeConversationResponse = {
   kind: "conversation";
   session: RuntimeSessionResponse;
-  selected_root: { run_id: string; status: string; waiting_for: string | null; created_at: string } | null;
+  selected_root: { run_id: string; status: string; waiting_for: string | null; created_at: string; client_message_id?: string } | null;
   items: Array<({ kind: "raw"; failure?: RuntimeConversationFailure; context_not_saved?: boolean | null } & RuntimeTranscriptItemResponse) | {
     kind: "opening"; id: string; run_id: string; source_event_id: string; created_at: string; content: string;
   } | {

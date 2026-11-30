@@ -133,8 +133,12 @@ test.each(['chat', 'work'] as const)('%s stream and REST share refresh without r
 
 test('an aborted refresh waiter settles while other callers keep sharing the refresh', async () => {
   const refresh = deferred<Response>();
+  const cancel = vi.fn();
   const fetch = vi.fn(async (url: string, init?: RequestInit) => {
     if (url.endsWith('/auth/refresh')) return refresh.promise;
+    if (url.endsWith('/cancelled')) {
+      return new Response(new ReadableStream({ cancel }), { status: 401 });
+    }
     return bearer(init) === 'Bearer new-access' ? new Response('ok') : unauthorized();
   });
   vi.stubGlobal('fetch', fetch);
@@ -146,6 +150,7 @@ test('an aborted refresh waiter settles while other callers keep sharing the ref
   controller.abort();
   // This must settle without releasing the pending shared refresh.
   await expect(aborted).rejects.toMatchObject({ name: 'AbortError' });
+  expect(cancel).toHaveBeenCalledOnce();
   expect(fetch.mock.calls.filter(([url]) => url.endsWith('/cancelled'))).toHaveLength(1);
   refresh.resolve(Response.json(tokens));
   expect((await other).status).toBe(200);

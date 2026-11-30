@@ -648,21 +648,21 @@ test("keeps the latest Work observation when the polling cadence changes", async
 test("coalesces slow route refreshes and retries an unapplied event head", async () => {
   vi.useFakeTimers();
   vi.spyOn(Math, "random").mockReturnValue(0.5);
+  const initial = snapshot();
+  const route = Promise.withResolvers<WorkOverviewSnapshot>();
+  function RoutedWork() {
+    const [projection, setProjection] = useState(initial as WorkOverviewSnapshot | Promise<WorkOverviewSnapshot>);
+    useEffect(() => {
+      // Match Next's void router.refresh that starts a transition and
+      // publishes the pending route promise through React state.
+      refresh.mockImplementationOnce(() =>
+        startTransition(() => setProjection(route.promise)),
+      );
+    }, []);
+    const committed = projection instanceof Promise ? use(projection) : projection;
+    return <TestWorkOverviewPage initial={committed} initialActivity={idleActivity} />;
+  }
   try {
-    const initial = snapshot();
-    const route = Promise.withResolvers<WorkOverviewSnapshot>();
-    function RoutedWork() {
-      const [projection, setProjection] = useState(initial as WorkOverviewSnapshot | Promise<WorkOverviewSnapshot>);
-      useEffect(() => {
-        // Match Next's void router.refresh that starts a transition and
-        // publishes the pending route promise through React state.
-        refresh.mockImplementationOnce(() =>
-          startTransition(() => setProjection(route.promise)),
-        );
-      }, []);
-      const committed = projection instanceof Promise ? use(projection) : projection;
-      return <TestWorkOverviewPage initial={committed} initialActivity={idleActivity} />;
-    }
     refreshActivity.mockResolvedValue({
       ok: true,
       activity: { ...idleActivity, event_head: 4 },

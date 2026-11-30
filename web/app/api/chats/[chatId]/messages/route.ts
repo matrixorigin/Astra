@@ -77,7 +77,7 @@ export async function POST(
     const run = await runtime.sdk.createRun({
       message: body.content, sessionId, modelSelection,
       allowSkills: activeSkills.length ? activeSkills : undefined, enabledTools: activeTools,
-      context: { source: "web_v1", edge_profile: activeSkills.length || activeTools.length
+      context: { source: "web_v1", client_message_id: body.clientMessageId ?? started.userMessage.id, edge_profile: activeSkills.length || activeTools.length
         ? { ...(activeSkills.length ? { active_skills: activeSkills } : {}),
           ...(activeTools.length ? { active_tools: activeTools } : {}) } : undefined },
     }, { signal });
