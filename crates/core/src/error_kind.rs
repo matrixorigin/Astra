@@ -915,6 +915,21 @@ pub fn validated_llm_provider_request_id(value: &str) -> Option<String> {
     valid.then(|| value.to_string())
 }
 
+/// Read the bounded HTTP facts from a classified model error's details.
+#[must_use]
+pub fn llm_provider_response_evidence(
+    details: &serde_json::Value,
+) -> (Option<u16>, Option<String>) {
+    let status = details["http_status"]
+        .as_u64()
+        .filter(|status| (100..=599).contains(status))
+        .map(|status| status as u16);
+    let request_id = details["request_id"]
+        .as_str()
+        .and_then(validated_llm_provider_request_id);
+    (status, request_id)
+}
+
 /// Content-free transport observations emitted by the provider stream owner.
 #[must_use]
 pub fn validated_stream_failure_reason(value: &str) -> Option<&str> {

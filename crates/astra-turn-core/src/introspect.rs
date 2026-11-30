@@ -131,17 +131,20 @@ pub struct ProviderFailureEntry {
     pub failure_stage: String,
     pub stream_reason: Option<String>,
     pub provider_request_id: Option<String>,
+    pub provider_http_status: Option<u64>,
     pub latency_ms: Option<u64>,
 }
 
 impl ProviderFailureEntry {
     fn summary(&self) -> String {
         format!(
-            "kind={} stage={} stream_reason={} provider_request_id={} latency_ms={}",
+            "kind={} stage={} stream_reason={} provider_request_id={} provider_http_status={} latency_ms={}",
             self.error_kind,
             self.failure_stage,
             self.stream_reason.as_deref().unwrap_or("unknown"),
             self.provider_request_id.as_deref().unwrap_or("unknown"),
+            self.provider_http_status
+                .map_or_else(|| "unknown".into(), |status| status.to_string()),
             self.latency_ms
                 .map_or_else(|| "unknown".into(), |ms| ms.to_string())
         )

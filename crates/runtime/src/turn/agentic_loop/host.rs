@@ -1437,19 +1437,28 @@ fn recent_provider_failures(
         .iter()
         .rev()
         .take(512)
-        .filter(|event| event.run_id == run_id && event.event_type == StepEventType::LlmRoundFailed)
+        .filter(|event| {
+            event.run_id == run_id
+                && matches!(
+                    event.event_type,
+                    StepEventType::LlmRoundFailed | StepEventType::LlmRoundCompleted
+                )
+        })
         .filter_map(|event| {
             let payload = event.payload.as_ref()?;
-            let kind = payload
-                .get("error_kind")
-                .and_then(Value::as_str)
-                .and_then(astra_core::ErrorKind::parse_tag)
-                .unwrap_or(astra_core::ErrorKind::Unknown);
             let stage = payload
                 .get("failure_stage")
                 .and_then(Value::as_str)
                 .filter(|stage| matches!(*stage, "admission" | "provider" | "settlement"))
                 .unwrap_or("unknown");
+            if event.event_type == StepEventType::LlmRoundCompleted && stage != "settlement" {
+                return None;
+            }
+            let kind = payload
+                .get("error_kind")
+                .and_then(Value::as_str)
+                .and_then(astra_core::ErrorKind::parse_tag)
+                .unwrap_or(astra_core::ErrorKind::Unknown);
             let reason = payload
                 .get("stream_failure_reason")
                 .and_then(Value::as_str)
@@ -1462,6 +1471,7 @@ fn recent_provider_failures(
                     .get("provider_request_id")
                     .and_then(Value::as_str)
                     .and_then(astra_core::validated_llm_provider_request_id),
+                provider_http_status: payload.get("provider_http_status").and_then(Value::as_u64),
                 latency_ms: payload.get("latency_ms").and_then(Value::as_u64),
             })
         })
@@ -14545,6 +14555,33 @@ print(json.dumps({'context': 'user said: ' + msg}))
         state.step_recorder.begin_llm_round(
             "model",
             astra_turn_types::InferencePurpose::PrimaryAgent,
+            "completed-without-settlement",
+            0,
+        );
+        let settlement_error = astra_core::ClassifiedError::new(
+            astra_core::ErrorKind::DatabaseError,
+            "private ledger error",
+        )
+        .with_details_json(
+            serde_json::json!({
+                "http_status": 200,
+                "request_id": "req_0123456789abcd00",
+                "provider_terminal": {"status": "succeeded"},
+            })
+            .to_string(),
+        );
+        state.step_recorder.fail_llm_round(
+            "model",
+            astra_turn_types::InferencePurpose::PrimaryAgent,
+            &settlement_error,
+            8,
+            true,
+        );
+        state.step_recorder.end_turn(false);
+        state.step_recorder.begin_turn(4);
+        state.step_recorder.begin_llm_round(
+            "model",
+            astra_turn_types::InferencePurpose::PrimaryAgent,
             "recovery",
             0,
         );
@@ -14558,17 +14595,24 @@ print(json.dumps({'context': 'user said: ' + msg}))
             3,
         );
         let snapshot = build_introspect_snapshot(&state, String::new(), None);
-        assert_eq!(snapshot.provider_failures.len(), 2);
+        assert_eq!(snapshot.provider_failures.len(), 3);
+        let latest = &snapshot.provider_failures[0];
+        assert_eq!(latest.failure_stage, "settlement");
+        assert_eq!(latest.provider_http_status, Some(200));
+        assert_eq!(
+            latest.provider_request_id.as_deref(),
+            Some("req_0123456789abcd00")
+        );
         assert!(snapshot.tool_errors.is_empty());
         for args in [serde_json::json!({}), serde_json::json!({"format":"json"})] {
             let default_report = astra_turn_core::introspect::render_introspect_request(
                 &snapshot,
                 &astra_turn_core::introspect::IntrospectRequest::from_args(&args),
             );
-            assert!(
-                default_report
-                    .contains("Recent model failures in this run: 2 (latest: stream_transport)")
-            );
+            assert!(default_report.contains(&format!(
+                "Recent model failures in this run: 3 (latest: {})",
+                astra_core::ErrorKind::DatabaseError.as_str()
+            )));
         }
         let report = astra_turn_core::introspect::render_introspect_request(
             &snapshot,
@@ -14585,6 +14629,7 @@ print(json.dumps({'context': 'user said: ' + msg}))
             astra_core::ObservationFacet::Errors,
         );
         assert!(local_reflect.contains("invalid_sse_frame_json_eof"));
+        assert!(local_reflect.contains("provider_http_status=200"));
         assert!(!local_reflect.contains("private reasoning"));
         assert!(recent_provider_failures(&state.step_recorder, Some("another-run")).is_empty());
     }

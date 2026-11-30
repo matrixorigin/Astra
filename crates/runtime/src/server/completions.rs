@@ -297,7 +297,7 @@ fn provider_request_http_error(
         status,
         format!("Upstream LLM request failed ({}): {detail}", error.kind),
         code,
-        serde_json::json!({"error_kind": error.kind}),
+        completion_error_metadata(&error),
     )
 }
 
@@ -334,8 +334,20 @@ fn inference_ledger_http_error(
         status,
         "Durable inference admission or settlement failed",
         error_code,
-        serde_json::json!({"error_kind": error.kind}),
+        completion_error_metadata(&error),
     )
+}
+
+fn completion_error_metadata(error: &astra_core::ClassifiedError) -> serde_json::Value {
+    let mut metadata = serde_json::json!({"error_kind": error.kind});
+    let (http_status, request_id) = crate::turn::llm::client::provider_response_evidence(error);
+    if let Some(status) = http_status {
+        metadata["provider_http_status"] = serde_json::json!(status);
+        if let Some(request_id) = request_id {
+            metadata["provider_request_id"] = serde_json::json!(request_id);
+        }
+    }
+    metadata
 }
 
 fn completion_usage(
@@ -400,6 +412,23 @@ mod tests {
             for map in [provider_request_http_error, inference_ledger_http_error] {
                 let (_, body) = map(ClassifiedError::new(kind, "private-provider-sentinel"));
                 assert_eq!(body.metadata, Some(json!({"error_kind":kind})));
+                let (_, body) = map(ClassifiedError::new(kind, "private-provider-sentinel")
+                    .with_details_json(
+                        json!({
+                            "http_status": 403,
+                            "request_id": "req_0123456789abcdef",
+                            "partial_reasoning": "private provider body",
+                        })
+                        .to_string(),
+                    ));
+                assert_eq!(
+                    body.metadata,
+                    Some(json!({
+                        "error_kind": kind,
+                        "provider_http_status": 403,
+                        "provider_request_id": "req_0123456789abcdef",
+                    }))
+                );
             }
         }
         assert_eq!(
