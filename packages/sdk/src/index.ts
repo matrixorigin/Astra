@@ -81,6 +81,7 @@ export type {
   AgentInterruptedEvent,
   ToolApprovalRequestEvent,
   ApprovalRequiredEvent,
+  ApprovalResolvedEvent,
   UserPromptRequiredEvent,
   ToolExecutionStartedEvent,
   ToolOutputDeltaEvent,

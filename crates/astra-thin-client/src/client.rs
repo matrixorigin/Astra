@@ -2768,7 +2768,15 @@ impl ThinClient {
                     // Approval success can carry a queued receipt. An empty
                     // acknowledgement remains valid for older servers.
                     let body =
-                        Self::bounded_response_body(&mut resp, CALLBACK_ERROR_BODY_LIMIT).await?;
+                        match Self::bounded_response_body(&mut resp, CALLBACK_ERROR_BODY_LIMIT)
+                            .await
+                        {
+                            Ok(body) => body,
+                            // A disconnected body read leaves the receipt unknown.
+                            // Replay the same idempotent decision within this budget.
+                            Err(ThinClientError::Http(_)) if attempt + 1 < attempts => continue,
+                            Err(error) => return Err(error),
+                        };
                     return if body.is_empty() {
                         Ok(Value::Null)
                     } else {
@@ -5671,6 +5679,61 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(first, second, "one bounded identical retry is required");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn approval_callback_retries_a_truncated_success_receipt() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for response_body in [r#"{"queued":"#, r#"{"queued":true}"#] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    headers.push(socket.read_u8().await.unwrap());
+                    assert!(headers.len() < 4096);
+                }
+                let length = String::from_utf8(headers)
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let mut request_body = vec![0; length];
+                socket.read_exact(&mut request_body).await.unwrap();
+                requests.push(request_body);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 15\r\n\r\n{response_body}"
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            assert_eq!(requests[0], requests[1]);
+        });
+        let client = ThinClient::new(&format!("http://{address}"), None).unwrap();
+        let body = ApprovalRespondRequest {
+            request_id: "approval-truncated".into(),
+            decision: crate::protocol::ApprovalDecision::AllowSession,
+            reason: None,
+            session_id: "session-1".into(),
+            run_id: "run-1".into(),
+            tool_name: Some("bash".into()),
+            approval_kind: Some(crate::protocol::ApprovalKind::Standard),
+        };
+        let receipt = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.post_approval(Some("tok"), &body),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(receipt, serde_json::json!({"queued": true}));
         server.await.unwrap();
     }
 

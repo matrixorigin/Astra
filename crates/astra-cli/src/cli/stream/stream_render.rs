@@ -3605,6 +3605,10 @@ impl CliSseEdgeHost<'_> {
                 &self.shared.pending_superseded_approval_notice,
             ) = true;
             self.shared.try_flush_superseded_approval_notice();
+        } else if self.shared.stream_event_sink.is_none()
+            && !self.shared.render_policy.suppress_headless()
+        {
+            crate::cli::stream::output_sink::queue_stderr_diagnostic(SUPERSEDED_APPROVAL_NOTICE);
         }
     }
 
@@ -4996,14 +5000,12 @@ impl SseStreamObserver for CliSseObserver<'_> {
         event: &Value,
     ) -> Result<Option<Self::Control>, String> {
         self.shared.try_flush_superseded_approval_notice();
-        if event.get("type").and_then(Value::as_str) == Some("approval_resolved") {
-            return Ok(
-                serde_json::from_value::<CloudApprovalResolution>(event.clone())
-                    .ok()
-                    .map(CliSseControl::Approval),
-            );
-        }
         let mut control = None;
+        if event.get("type").and_then(Value::as_str) == Some("approval_resolved") {
+            control = serde_json::from_value::<CloudApprovalResolution>(event.clone())
+                .ok()
+                .map(CliSseControl::Approval);
+        }
         if event.get("type").and_then(Value::as_str) == Some("run_model_outcome") {
             let run_id = event
                 .get("run_id")

@@ -27,5 +27,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         process_capture.finish()?;
     }
     let exit_code = astra_cli::cli::stream::output_sink::resolved_exit_code(exit_code);
+    astra_cli::cli::stream::output_sink::finish_stderr_diagnostics();
     std::process::exit(exit_code);
 }
