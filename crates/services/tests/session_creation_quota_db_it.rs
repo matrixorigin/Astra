@@ -192,6 +192,7 @@ async fn provider_creation_reserves_daily_quota_once_in_its_transaction() {
                 provider_scope_id: "scope-a".into(),
                 request_authorization_id: "quota-request".into(),
                 edge_agent_id: None,
+                runner_terminal: None,
             },
         ),
     };

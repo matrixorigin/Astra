@@ -1949,6 +1949,7 @@ mod tests {
                 provider_scope_id: scope.to_string(),
                 request_authorization_id: "request-1".to_string(),
                 edge_agent_id: None,
+                runner_terminal: None,
             },
         )
     }

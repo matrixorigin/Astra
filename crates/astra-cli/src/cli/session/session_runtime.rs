@@ -43,6 +43,9 @@ pub(crate) async fn create_tui_pipeline_modules(
 /// Resolve the astra server base URL. Returns `None` when no server
 /// is configured (offline mode).
 pub(crate) fn resolve_cloud_base() -> Option<String> {
+    if let Some(binding) = crate::cli::runner_terminal_auth::load_binding().ok()? {
+        return Some(binding.api_url);
+    }
     if let Some(binding) = crate::cli::native_auth::active() {
         return Some(binding.endpoint().to_owned());
     }
@@ -1547,6 +1550,10 @@ fn access_token_needs_refresh(token: &str, now_epoch: i64) -> bool {
 }
 
 pub(crate) fn active_env_access_token(now_epoch: i64) -> Option<String> {
+    if let Some(binding) = crate::cli::runner_terminal_auth::load_binding().ok()? {
+        return (!access_token_needs_refresh(&binding.access_token, now_epoch))
+            .then_some(binding.access_token);
+    }
     let token = std::env::var("ASTRA_ACCESS_TOKEN").ok()?;
     if token.is_empty() || access_token_needs_refresh(&token, now_epoch) {
         return None;
@@ -1563,6 +1570,9 @@ pub(crate) fn has_environment_access_token() -> bool {
 /// reimplement expiry or precedence rules and accidentally replace it with a
 /// profile credential.
 pub(crate) fn uses_environment_access_token(token: &str) -> bool {
+    if let Ok(Some(binding)) = crate::cli::runner_terminal_auth::load_binding() {
+        return binding.access_token == token;
+    }
     // Provenance only: a bearer selected from ASTRA_ACCESS_TOKEN keeps that
     // classification even after it expires. Compare the raw nonempty
     // environment bearer instead of re-deriving expiry/precedence; never log
@@ -1845,6 +1855,15 @@ async fn fresh_access_token_result(
     api: &astra_thin_client::ThinClient,
     profile: Option<&str>,
 ) -> Result<String, AccessMiss> {
+    if let Some(binding) = crate::cli::runner_terminal_auth::load_binding().map_err(|_| AccessMiss::Unavailable)? {
+        if api.base_url().as_str().trim_end_matches('/') != binding.api_url.trim_end_matches('/') {
+            return Err(AccessMiss::AccountChanged);
+        }
+        if access_token_needs_refresh(&binding.access_token, chrono::Utc::now().timestamp()) {
+            return Err(AccessMiss::ReauthenticationRequired);
+        }
+        return Ok(binding.access_token);
+    }
     if let Some(binding) = crate::cli::native_auth::active() {
         return binding
             .access_token()

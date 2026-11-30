@@ -834,6 +834,7 @@ mod tests {
                         provider_scope_id: "workspace-a".to_string(),
                         request_authorization_id: format!("authorization-{subject}"),
                         edge_agent_id: None,
+                        runner_terminal: None,
                     },
                 ),
             }

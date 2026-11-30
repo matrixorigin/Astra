@@ -589,6 +589,35 @@ pub(crate) fn server_loop_admission_payload_with_execution_time_budget(
     Ok(Value::Object(request))
 }
 
+/// A browser terminal bearer admits model calls without dispatching tools to
+/// the Runner's separately authenticated Edge service.
+fn runner_terminal_admission_payload(
+    prepared: &Value,
+    message: &str,
+    explain: bool,
+    execution_time_budget: Option<astra_services::runs::ExecutionTimeBudget>,
+) -> Result<Value, &'static str> {
+    let model = prepared
+        .get("model_selection")
+        .ok_or("client admission facts are missing a required field")?;
+    let mut request = serde_json::json!({
+        "message": message,
+        "model_selection": model,
+        "explain": explain,
+        "allow_tools": [],
+        "allow_skills": [],
+        "execution_policy": {"turn_intent": "fixed_default", "skill_auto_route": "disabled"}
+    });
+    if let Some(session_id) = prepared.get("session_id") {
+        request["session_id"] = session_id.clone();
+    }
+    if let Some(budget) = execution_time_budget {
+        request["execution_time_budget"] = serde_json::to_value(budget)
+            .expect("ExecutionTimeBudget must remain JSON serializable");
+    }
+    Ok(request)
+}
+
 fn attach_typed_edge_skill_catalog(payload: &mut Value, listing: Option<&Value>) {
     let Some(edge_skills) = listing
         .and_then(|listing| listing.get("edge_skills"))
@@ -1530,16 +1559,28 @@ async fn chat_turn_post_payload_after_prepare(
     let (current_session_id, session_turn) = (prepare.current_session_id, prepare.session_turn);
     let server_message = prepare.message.to_string();
     let server_explain = prepare.explain.explain_on || prepare.explain.explain_verbose;
+    let runner_terminal = token.starts_with(crate::cli::runner_terminal_auth::TOKEN_PREFIX);
     let executor = Arc::clone(&prepare.executor);
     let prepared = prepare_chat_turn_payload(prepare).await;
-    validate_local_workspace_host_for_tool_surface(&executor).await?;
+    if !runner_terminal {
+        validate_local_workspace_host_for_tool_surface(&executor).await?;
+    }
     let execution_time_budget = execution_time_budget_clock.map(|budget| budget.remaining());
-    let mut server_payload = server_loop_admission_payload_with_execution_time_budget(
-        prepared.payload,
-        &server_message,
-        server_explain,
-        execution_time_budget,
-    )
+    let mut server_payload = if runner_terminal {
+        runner_terminal_admission_payload(
+            &prepared.payload,
+            &server_message,
+            server_explain,
+            execution_time_budget,
+        )
+    } else {
+        server_loop_admission_payload_with_execution_time_budget(
+            prepared.payload,
+            &server_message,
+            server_explain,
+            execution_time_budget,
+        )
+    }
     .map_err(str::to_string)?;
     if let Some(action_id) = client_action_id {
         server_payload["client_action_id"] = json!(action_id);
@@ -2161,6 +2202,25 @@ mod tests {
                 ["session_id"],
             "session-1"
         );
+    }
+
+    #[test]
+    fn runner_terminal_admission_keeps_the_session_and_omits_edge_authority() {
+        let prepared = serde_json::json!({
+            "model_selection": {"offering_id": "model"},
+            "session_id": "session",
+            "edge_executor_id": "edge",
+            "edge_profile": {"cwd": "/sandbox"}
+        });
+        let request = super::runner_terminal_admission_payload(&prepared, "hi", false, None)
+            .expect("Runner first-turn admission");
+        assert_eq!(request["message"], "hi");
+        assert_eq!(request["session_id"], "session");
+        assert_eq!(request["model_selection"]["offering_id"], "model");
+        assert_eq!(request["allow_tools"], serde_json::json!([]));
+        assert!(request.get("edge_executor_id").is_none());
+        assert!(request.get("executor_binding").is_none());
+        assert!(request.get("workspace_binding").is_none());
     }
 
     #[test]
