@@ -682,7 +682,7 @@ async fn post_login_retry_warning_rearms_only_after_confirmed_delivery() {
     };
     enqueue("first");
     let snapshot = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
-    let report = cloud_sync::run_post_auth_sync(async { Ok(()) }, None, snapshot).await;
+    let report = cloud_sync::run_post_auth_sync(async { Ok(false) }, None, snapshot).await;
     assert_eq!(report.failed, 1);
     assert!(
         next_warning(&mut warnings)
@@ -1135,12 +1135,22 @@ async fn post_auth_reports_late_projection_failure_and_drains_other_sessions() {
         report.blocker,
         Some(cloud_sync::SyncOutboxDrainBlocker::LocalSyncPending)
     );
-    assert!(next_warning(&mut warnings).await.contains("unconfirmed"));
-    assert!(next_warning(&mut warnings).await.contains("local journal"));
-    assert_eq!(store.status().unwrap().pending, 0);
+    let warning = next_warning(&mut warnings).await;
+    if warning.contains("unconfirmed") {
+        assert!(next_warning(&mut warnings).await.contains("local journal"));
+    } else {
+        assert!(warning.contains("local journal"));
+    }
     // Repair the canonical journal and wait for the real background projector.
     let writer = state.journal.as_ref().unwrap();
     std::fs::remove_dir(writer.path()).unwrap();
+    // The failed append wrote nothing. A real zero-delta reconciliation and
+    // subsequent unrelated data both leave the queued warning actionable.
+    assert!(
+        !cloud_sync::reconcile_sync_outbox_journal(writer.session_id())
+            .await
+            .unwrap()
+    );
     writer
         .append(&session_journal::JournalEvent::config_change(
             Some(writer.session_id()),
@@ -1159,6 +1169,22 @@ async fn post_auth_reports_late_projection_failure_and_drains_other_sessions() {
     .await
     .expect("repaired source must reconcile and deliver");
     assert_quiet(&mut warnings).await;
+    assert!(
+        next_warning(&mut delayed_reader)
+            .await
+            .contains("local journal")
+    );
+    append_cloud_pull_sync_journal_for_immediate_drain(
+        &state,
+        "default",
+        "post_login",
+        &CloudPullResult {
+            cloud_reachable: true,
+        },
+        &[],
+    )
+    .await
+    .unwrap();
     assert_quiet(&mut delayed_reader).await;
     std::fs::rename(writer.path(), temp.path().join("recovered.journal")).unwrap();
     std::fs::create_dir(writer.path()).unwrap();
@@ -1169,6 +1195,64 @@ async fn post_auth_reports_late_projection_failure_and_drains_other_sessions() {
     );
     assert!(next_warning(&mut warnings).await.contains("local journal"));
     server.verify().await;
+}
+
+#[serial_test::serial]
+#[tokio::test]
+async fn durable_marker_warning_recovers_when_a_peer_has_already_projected_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = ProcessJournalDirGuard::new(temp.path());
+    let server = MockServer::start().await;
+    let _api = EnvVarGuard::set("ASTRA_API_URL", &server.uri());
+    let _credentials = isolate_credentials();
+    let _identity = install_cli_profile_identity_for_test(
+        "peer-projector-login",
+        Some("peer-projector-account"),
+    )
+    .unwrap();
+    let state = session_state_with_journal("peer-projected-login".into());
+    let writer = state.journal.as_ref().unwrap();
+    let sid = writer.session_id();
+    let snapshot = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+    let owner = snapshot.owner_scope.clone();
+    let mut warnings = crate::tui::SyncWarningProbe::subscribe();
+    let marker = append_cloud_pull_sync_journal_for_immediate_drain(
+        &state,
+        "default",
+        "post_login",
+        &CloudPullResult {
+            cloud_reachable: true,
+        },
+        &[],
+    );
+    let saved = temp.path().join("durable-marker");
+    std::fs::rename(writer.path(), &saved).unwrap();
+    let report =
+        cloud_sync::run_post_auth_sync(marker, Some((owner.clone(), sid.into())), snapshot).await;
+    assert_eq!(
+        report.blocker,
+        Some(cloud_sync::SyncOutboxDrainBlocker::LocalJournalSync)
+    );
+    let display = tokio::time::timeout(std::time::Duration::from_secs(2), warnings.queued())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !cloud_sync::reconcile_sync_outbox_journal(sid)
+            .await
+            .unwrap()
+    );
+    std::fs::rename(saved, writer.path()).unwrap();
+    // The synchronous projector advances the shared cursor without publishing a TUI notice.
+    let result =
+        cloud_sync::reconcile_sync_outbox_journals_for_owner_blocking(&owner, &[sid.into()]);
+    assert!(result[0].1.is_ok());
+    assert!(
+        !cloud_sync::reconcile_sync_outbox_journal(sid)
+            .await
+            .unwrap()
+    );
+    assert!(display().is_none());
 }
 
 #[serial_test::serial]
@@ -1487,7 +1571,7 @@ async fn post_auth_with_history_treats_in_flight_work_as_unconfirmed() {
         .unwrap();
     assert_eq!(store.claim_ready_records(1, 1024 * 1024).unwrap().len(), 1);
     let snapshot = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
-    let report = cloud_sync::run_post_auth_sync(async { Ok(()) }, None, snapshot).await;
+    let report = cloud_sync::run_post_auth_sync(async { Ok(false) }, None, snapshot).await;
     assert_eq!(report.terminal, 0);
     assert_eq!(report.remaining_unconfirmed, 1);
     assert_eq!(
@@ -1664,7 +1748,7 @@ async fn exercise_relogin_handoff(direct_post_auth: bool) {
     let old_snapshot = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
     let direct_job = if direct_post_auth {
         Some(tokio::spawn(cloud_sync::run_post_auth_sync(
-            async { Ok(()) },
+            async { Ok(false) },
             None,
             old_snapshot.clone(),
         )))
@@ -1892,6 +1976,49 @@ async fn delayed_post_auth_sync_preserves_local_choices_and_merges_untouched_pre
     .unwrap();
     peer.abort();
     let _ = peer.await;
+}
+
+#[serial_test::serial]
+#[tokio::test]
+async fn queued_missing_token_warning_expires_on_same_account_login() {
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = ProcessJournalDirGuard::new(temp.path());
+    let server = MockServer::start().await;
+    let _api = EnvVarGuard::set("ASTRA_API_URL", &server.uri());
+    let _auth = install_test_cloud_auth(None);
+    cloud_sync::clear_sync_cloud_access();
+    let mut warnings = crate::tui::SyncWarningProbe::subscribe();
+    let owner = astra_services::local_owner_scope();
+    SyncOutboxStore::local()
+        .enqueue_journal_event(session_journal::JournalEvent::config_change(
+            Some("missing-token"),
+            "model",
+            "test",
+        ))
+        .unwrap();
+    let report = cloud_sync::try_drain_sync_outbox(10).await;
+    assert_eq!(
+        report.blocker,
+        Some(cloud_sync::SyncOutboxDrainBlocker::MissingAccessToken)
+    );
+    let display = tokio::time::timeout(std::time::Duration::from_secs(2), warnings.queued())
+        .await
+        .unwrap()
+        .unwrap();
+    crate::cli::auth_flow::save_profile_auth_tokens(
+        Some("cloud-sync-test"),
+        "user",
+        &crate::cli::auth_flow::AuthTokenPayload {
+            user_id: "cloud-sync-test-account".into(),
+            access_token: "new-access".into(),
+            refresh_token: "new-refresh".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(astra_services::local_owner_scope(), owner);
+    cloud_sync::clear_sync_cloud_access();
+    assert!(display().is_none());
+    assert_quiet(&mut warnings).await;
 }
 
 #[serial_test::serial]

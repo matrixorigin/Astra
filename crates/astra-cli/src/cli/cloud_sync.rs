@@ -66,9 +66,12 @@ const SYNC_OUTBOX_JOURNAL_INGEST_MAX_CONSECUTIVE_FAILURES: u32 = 5;
 static SYNC_OUTBOX_DRAIN_OWNER: AtomicU64 = AtomicU64::new(0);
 static SYNC_OUTBOX_NEXT_DRAIN_OWNER: AtomicU64 = AtomicU64::new(1);
 static SYNC_OUTBOX_RETRY_WAKE: Mutex<Option<SyncOutboxRetryWake>> = Mutex::new(None);
-static SYNC_OUTBOX_CLOUD_ACCESS: LazyLock<
-    watch::Sender<Option<crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>>,
-> = LazyLock::new(|| watch::channel(None).0);
+pub(crate) type CloudAccessBlock = (
+    crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
+    SyncOutboxDrainBlocker,
+);
+static SYNC_OUTBOX_CLOUD_ACCESS: LazyLock<watch::Sender<Option<CloudAccessBlock>>> =
+    LazyLock::new(|| watch::channel(None).0);
 // The active owner has a bounded, process-local notice snapshot. Counters
 // survive a blocked TUI without queuing every health transition or rereading
 // historical records. Recovery re-arms at the producer, before coalescing.
@@ -105,26 +108,34 @@ struct SyncNoticeState {
     login_pending: u64,
     active_login: Option<u64>,
     login_projected: bool,
-    failed_journals: Arc<BTreeSet<String>>,
-    unbound_projection_failed: bool,
+    failed_journals: Arc<BTreeMap<String, JournalIncident>>,
+    unbound_projection_failure: Option<u64>,
     projection_failures: u64,
+    journal_revision: u64,
     retry_notices: u64,
     last_retry_count: u32,
     retrying: bool,
+    blocker_revision: u64,
+    retry_revision: u64,
     blocker_notices: u64,
     blocker: Option<SyncOutboxDrainBlocker>,
 }
 
 impl SyncNoticeState {
     fn blocked(&mut self, blocker: SyncOutboxDrainBlocker) {
+        self.blocker_revision += 1;
         if self.blocker.replace(blocker) != Some(blocker) {
             self.blocker_notices += 1;
         }
     }
 
+    #[cfg(test)]
     fn settled(&mut self, report: &SyncOutboxDrainReport) {
+        self.apply_delivery(report, Some(&self.clone()));
+    }
+
+    fn apply_delivery(&mut self, report: &SyncOutboxDrainReport, observed: Option<&Self>) {
         if report.failed > 0
-            && !self.retrying
             && !matches!(
                 report.blocker,
                 Some(
@@ -133,21 +144,37 @@ impl SyncNoticeState {
                 )
             )
         {
-            self.retrying = true;
-            self.retry_notices += 1;
-            self.last_retry_count = report.failed;
+            self.retry_revision += 1;
+            if !self.retrying {
+                self.retrying = true;
+                self.retry_notices += 1;
+                self.last_retry_count = report.failed;
+            }
         }
         match report.blocker {
-            Some(SyncOutboxDrainBlocker::CloudAccessRequired) => {}
+            Some(
+                SyncOutboxDrainBlocker::MissingAccessToken
+                | SyncOutboxDrainBlocker::CloudAccessRequired,
+            ) => {}
             Some(blocker) => self.blocked(blocker),
             None => {
-                if report.retry_clear {
+                let Some(observed) = observed else { return };
+                if report.retry_clear && self.retry_revision == observed.retry_revision {
                     self.retrying = false;
                 }
                 // A different process may have persisted the last settlement.
                 // No claimable work alone can also mean an outstanding lease.
                 let outbox_confirmed_empty =
                     report.retry_clear && report.remaining_unconfirmed == 0;
+                if outbox_confirmed_empty
+                    && observed.login_projected
+                    && self.active_login == observed.active_login
+                {
+                    self.active_login = None;
+                }
+                if self.blocker_revision != observed.blocker_revision {
+                    return;
+                }
                 if report.acked > 0
                     || report.failed > 0
                     || report.terminal > 0
@@ -177,9 +204,12 @@ impl SyncNoticeState {
             SyncOutboxNotice::LoginSyncPending => {
                 self.active_login.filter(|id| *id == self.login_pending)
             }
-            SyncOutboxNotice::JournalProjectionFailed => (self.unbound_projection_failed
-                || !self.failed_journals.is_empty())
-            .then_some(self.projection_failures),
+            SyncOutboxNotice::JournalProjectionFailed => self
+                .failed_journals
+                .values()
+                .map(|failure| failure.notice)
+                .chain(self.unbound_projection_failure)
+                .max(),
         }
     }
 
@@ -206,7 +236,7 @@ impl SyncNoticeState {
         if self.projection_failures != seen.projection_failures
             && self
                 .active_incident(SyncOutboxNotice::JournalProjectionFailed)
-                .is_some()
+                .is_some_and(|id| id > seen.projection_failures)
         {
             notices.push(SyncOutboxNotice::JournalProjectionFailed);
         }
@@ -235,6 +265,14 @@ impl SyncNoticeChannel {
         owner: &astra_services::OwnerScope,
         update: impl FnOnce(&mut SyncNoticeState),
     ) {
+        self.update_observed(owner, |state, _| update(state));
+    }
+
+    fn update_observed(
+        &self,
+        owner: &astra_services::OwnerScope,
+        update: impl FnOnce(&mut SyncNoticeState, u64),
+    ) {
         self.0.send_if_modified(|current| {
             if *owner != astra_services::local_owner_scope() {
                 return false;
@@ -249,39 +287,35 @@ impl SyncNoticeChannel {
                     state: SyncNoticeState::default(),
                 });
             }
-            let state = &mut current.as_mut().expect("notice state initialized").state;
+            let current = current.as_mut().expect("notice state initialized");
+            let state = &mut current.state;
             let before = state.clone();
-            update(state);
+            update(state, current.generation);
             *state != before
         });
     }
 
-    fn observe_delivery_status(&self, observed: &SyncNoticeSnapshot, status: &SyncOutboxStatus) {
-        if status.pending != 0 || status.in_flight != 0 {
-            return;
-        }
-        self.0.send_if_modified(|current| {
-            let Some(current) = current.as_mut().filter(|current| {
-                current.owner == observed.owner && current.generation == observed.generation
-            }) else {
-                return false;
-            };
-            let state = &mut current.state;
-            let before = state.clone();
-            let observed = &observed.state;
-            if observed.login_projected && state.active_login == observed.active_login {
-                state.active_login = None;
+    fn observed(&self, owner: &astra_services::OwnerScope) -> Option<SyncNoticeSnapshot> {
+        self.0
+            .borrow()
+            .as_ref()
+            .filter(|s| &s.owner == owner)
+            .cloned()
+    }
+
+    fn publish_delivery(
+        &self,
+        owner: &astra_services::OwnerScope,
+        observed: Option<&SyncNoticeSnapshot>,
+        report: &SyncOutboxDrainReport,
+        current_login: bool,
+    ) {
+        self.update_observed(owner, |state, generation| {
+            state.terminal = state.terminal.saturating_add(u64::from(report.terminal));
+            if current_login {
+                let observed = observed.filter(|s| s.generation == generation && &s.owner == owner);
+                state.apply_delivery(report, observed.map(|s| &s.state));
             }
-            if observed.retrying && state.retry_notices == observed.retry_notices {
-                state.retrying = false;
-            }
-            if observed.blocker == Some(SyncOutboxDrainBlocker::LocalSettlementWrite)
-                && state.blocker == observed.blocker
-                && state.blocker_notices == observed.blocker_notices
-            {
-                state.blocker = None;
-            }
-            before != *state
         });
     }
 
@@ -390,18 +424,27 @@ pub(crate) async fn check_startup_outbox_health(owner: &astra_services::OwnerSco
     }
 }
 
-pub(crate) fn subscribe_sync_cloud_access()
--> watch::Receiver<Option<crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>> {
+pub(crate) fn subscribe_sync_cloud_access() -> watch::Receiver<Option<CloudAccessBlock>> {
     SYNC_OUTBOX_CLOUD_ACCESS.subscribe()
 }
 
 pub(crate) fn sync_cloud_access_is_blocked(
     snapshot: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
 ) -> bool {
-    let blocked = SYNC_OUTBOX_CLOUD_ACCESS.borrow().as_ref() == Some(snapshot);
-    if !blocked {
+    sync_cloud_access_blocker(snapshot) == Some(SyncOutboxDrainBlocker::CloudAccessRequired)
+}
+
+pub(crate) fn sync_cloud_access_blocker(
+    snapshot: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
+) -> Option<SyncOutboxDrainBlocker> {
+    let blocked = SYNC_OUTBOX_CLOUD_ACCESS
+        .borrow()
+        .as_ref()
+        .filter(|(s, _)| s == snapshot)
+        .map(|(_, reason)| *reason);
+    if blocked.is_none() {
         SYNC_OUTBOX_CLOUD_ACCESS.send_if_modified(|current| {
-            if current.as_ref().is_some_and(|old| !old.is_current()) {
+            if current.as_ref().is_some_and(|(old, _)| !old.is_current()) {
                 *current = None;
                 true
             } else {
@@ -415,11 +458,22 @@ pub(crate) fn sync_cloud_access_is_blocked(
 pub(crate) fn block_sync_cloud_access(
     snapshot: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
 ) {
+    set_sync_cloud_access_blocker(snapshot, SyncOutboxDrainBlocker::CloudAccessRequired);
+}
+
+fn set_sync_cloud_access_blocker(
+    snapshot: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
+    reason: SyncOutboxDrainBlocker,
+) {
     SYNC_OUTBOX_CLOUD_ACCESS.send_if_modified(|blocked| {
-        if !snapshot.is_current() || blocked.as_ref() == Some(snapshot) {
+        if !snapshot.is_current()
+            || blocked
+                .as_ref()
+                .is_some_and(|(s, r)| s == snapshot && *r == reason)
+        {
             return false;
         }
-        *blocked = Some(snapshot.clone());
+        *blocked = Some((snapshot.clone(), reason));
         true
     });
 }
@@ -485,19 +539,41 @@ struct JournalIngestOverflow {
     reconcile_owner_ids: BTreeSet<String>,
 }
 
-fn notify_login_projection_failure(owner: &astra_services::OwnerScope, session_id: Option<&str>) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct JournalIncident {
+    notice: u64,
+    // None means the append itself was unconfirmed; no projector cursor can prove it.
+    marker_end: Option<u64>,
+    revision: u64,
+}
+
+fn notify_login_projection_failure(
+    owner: &astra_services::OwnerScope,
+    session_id: Option<&str>,
+    marker_end: Option<u64>,
+) {
     SYNC_OUTBOX_NOTICES.update(owner, |state| {
         if let Some(id) = session_id {
-            if state.failed_journals.contains(id) {
+            state.journal_revision += 1;
+            let failed = Arc::make_mut(&mut state.failed_journals);
+            if let Some(existing) = failed.get_mut(id) {
+                existing.marker_end = existing.marker_end.zip(marker_end).map(|(a, b)| a.max(b));
+                existing.revision = state.journal_revision;
                 return;
             }
-            let failed = Arc::make_mut(&mut state.failed_journals);
             if failed.len() == SYNC_OUTBOX_JOURNAL_INGEST_OVERFLOW_CAPACITY {
                 failed.pop_first();
             }
-            failed.insert(id.to_owned());
+            failed.insert(
+                id.to_owned(),
+                JournalIncident {
+                    notice: state.projection_failures + 1,
+                    marker_end,
+                    revision: state.journal_revision,
+                },
+            );
         } else {
-            state.unbound_projection_failed = true;
+            state.unbound_projection_failure = Some(state.projection_failures + 1);
         }
         state.projection_failures += 1;
     });
@@ -856,7 +932,7 @@ async fn run_sync_outbox_journal_ingest_worker(mut receiver: mpsc::Receiver<Jour
                     match outcome {
                         Ok(projected) => {
                             retry_budget.observe_success(&retry_key);
-                            projected_any |= projected;
+                            projected_any |= projected.advanced;
                         }
                         Err(error) => match retry_budget.observe_failure(&retry_key) {
                             JournalIngestFailureDisposition::RetryAfter(delay) => {
@@ -893,13 +969,15 @@ async fn run_sync_outbox_journal_ingest_worker(mut receiver: mpsc::Receiver<Jour
     }
 }
 
-async fn reconcile_sync_outbox_journal(session_id: &str) -> Result<bool, std::io::Error> {
+pub(crate) async fn reconcile_sync_outbox_journal(
+    session_id: &str,
+) -> Result<bool, std::io::Error> {
     let owner_scope = astra_services::local_owner_scope();
     reconcile_sync_outbox_journals_for_owner(&owner_scope, &[session_id.to_string()])
         .await
         .into_iter()
         .next()
-        .map(|(_, outcome)| outcome)
+        .map(|(_, outcome)| outcome.map(|p| p.advanced))
         .unwrap_or_else(|| {
             Err(std::io::Error::other(
                 "journal reconciliation produced no outcome",
@@ -907,26 +985,31 @@ async fn reconcile_sync_outbox_journal(session_id: &str) -> Result<bool, std::io
         })
 }
 
+struct JournalProjection {
+    advanced: bool,
+    end: u64,
+}
+
 async fn reconcile_sync_outbox_journals_for_owner(
     owner_scope: &astra_services::OwnerScope,
     session_ids: &[String],
-) -> Vec<(String, Result<bool, std::io::Error>)> {
+) -> Vec<(String, std::io::Result<JournalProjection>)> {
+    let observed = SYNC_OUTBOX_NOTICES.observed(owner_scope);
     let owner = owner_scope.clone();
     let sessions = session_ids.to_vec();
-    match tokio::task::spawn_blocking(move || {
-        reconcile_sync_outbox_journals_for_owner_blocking(&owner, &sessions)
-    })
-    .await
-    {
+    match tokio::task::spawn_blocking(move || project_journals_blocking(&owner, &sessions)).await {
         Ok(outcomes) => {
-            let has_failures =
-                SYNC_OUTBOX_NOTICES.0.borrow().as_ref().is_some_and(|s| {
-                    s.owner == *owner_scope && !s.state.failed_journals.is_empty()
-                });
-            if has_failures {
-                SYNC_OUTBOX_NOTICES.update(owner_scope, |state| {
+            if let Some(observed) = observed.filter(|s| !s.state.failed_journals.is_empty()) {
+                SYNC_OUTBOX_NOTICES.update_observed(owner_scope, |state, generation| {
+                    if generation != observed.generation {
+                        return;
+                    }
                     for (id, result) in &outcomes {
-                        if result.is_ok() && state.failed_journals.contains(id) {
+                        if let Ok(projection) = result
+                            && let Some(incident) = observed.state.failed_journals.get(id)
+                            && incident.marker_end.is_some_and(|end| projection.end >= end)
+                            && state.failed_journals.get(id) == Some(incident)
+                        {
                             Arc::make_mut(&mut state.failed_journals).remove(id);
                         }
                     }
@@ -955,6 +1038,16 @@ pub(crate) fn reconcile_sync_outbox_journals_for_owner_blocking(
     owner_scope: &astra_services::OwnerScope,
     session_ids: &[String],
 ) -> Vec<(String, Result<bool, std::io::Error>)> {
+    project_journals_blocking(owner_scope, session_ids)
+        .into_iter()
+        .map(|(id, r)| (id, r.map(|p| p.advanced)))
+        .collect()
+}
+
+fn project_journals_blocking(
+    owner_scope: &astra_services::OwnerScope,
+    session_ids: &[String],
+) -> Vec<(String, std::io::Result<JournalProjection>)> {
     const STALE_OFFSET_RETRIES: usize = 3;
     if session_ids.is_empty() {
         return Vec::new();
@@ -975,7 +1068,7 @@ pub(crate) fn reconcile_sync_outbox_journals_for_owner_blocking(
         }
     };
     let mut pending = session_ids.iter().cloned().collect::<BTreeSet<_>>();
-    let mut outcomes = BTreeMap::<String, Result<bool, std::io::Error>>::new();
+    let mut outcomes = BTreeMap::<String, std::io::Result<JournalProjection>>::new();
     for attempt in 0..STALE_OFFSET_RETRIES {
         if pending.is_empty() {
             break;
@@ -1005,7 +1098,13 @@ pub(crate) fn reconcile_sync_outbox_journals_for_owner_blocking(
             );
             match delta {
                 Ok(delta) if delta.next_offset() == offset => {
-                    outcomes.insert(session_id, Ok(false));
+                    outcomes.insert(
+                        session_id,
+                        Ok(JournalProjection {
+                            advanced: false,
+                            end: offset,
+                        }),
+                    );
                 }
                 Ok(delta) => deltas.push(delta),
                 Err(error) => {
@@ -1016,10 +1115,10 @@ pub(crate) fn reconcile_sync_outbox_journals_for_owner_blocking(
         if deltas.is_empty() {
             continue;
         }
-        let delta_session_ids = deltas
+        let delta_ends = deltas
             .iter()
-            .map(|delta| delta.source_session_id().to_owned())
-            .collect::<Vec<_>>();
+            .map(|delta| (delta.source_session_id().to_owned(), delta.next_offset()))
+            .collect::<BTreeMap<_, _>>();
         let batch_outcome = store.append_journal_deltas(deltas);
         match batch_outcome {
             Ok(batch_outcome) => {
@@ -1032,7 +1131,14 @@ pub(crate) fn reconcile_sync_outbox_journals_for_owner_blocking(
                             newly_terminal = newly_terminal
                                 .saturating_add(poisoned)
                                 .saturating_add(skipped);
-                            outcomes.insert(session_id, Ok(true));
+                            let end = delta_ends[&session_id];
+                            outcomes.insert(
+                                session_id,
+                                Ok(JournalProjection {
+                                    advanced: true,
+                                    end,
+                                }),
+                            );
                         }
                         SyncOutboxJournalDeltaOutcome::StaleSourceOffset { .. } => {
                             if attempt + 1 < STALE_OFFSET_RETRIES {
@@ -1057,7 +1163,7 @@ pub(crate) fn reconcile_sync_outbox_journals_for_owner_blocking(
             }
             Err(error) => {
                 let message = error.to_string();
-                for session_id in delta_session_ids {
+                for session_id in delta_ends.into_keys() {
                     outcomes.insert(
                         session_id,
                         Err(std::io::Error::new(error.kind(), message.clone())),
@@ -1153,6 +1259,24 @@ impl SyncOutboxDrainBlocker {
 }
 
 impl SyncOutboxDrainReport {
+    fn observe_status(&mut self, status: &SyncOutboxStatus) {
+        self.retry_clear = status.last_pending_failure.is_none();
+        self.remaining_ready = status.claimable.min(u64::from(u32::MAX)) as u32;
+        self.remaining_unconfirmed = status
+            .pending
+            .saturating_add(status.in_flight)
+            .min(u64::from(u32::MAX)) as u32;
+        if self.blocker == Some(SyncOutboxDrainBlocker::LocalSettlementWrite) {
+            // A peer may already have settled the batch whose local write failed.
+            if self.remaining_unconfirmed == 0 {
+                self.failed = 0;
+                self.blocker = None;
+            }
+        } else if self.retry_clear {
+            self.failed = 0;
+        }
+    }
+
     pub(crate) fn is_incomplete(&self) -> bool {
         self.failed > 0 || self.terminal > 0 || self.blocker.is_some()
     }
@@ -1294,9 +1418,23 @@ fn schedule_sync_outbox_drain_after(delay: Duration) {
         } else if let Some(blocker) = blocker {
             blocker.retry_delay()
         } else {
-            match SyncOutboxStore::for_owner(&auth_snapshot.owner_scope) {
-                Ok(store) => match delivery_status_for_snapshot(store, &auth_snapshot).await {
-                    Ok(status) => next_sync_outbox_drain_delay(&status),
+            let owner = &auth_snapshot.owner_scope;
+            let observed = SYNC_OUTBOX_NOTICES.observed(owner);
+            match SyncOutboxStore::for_owner(owner) {
+                Ok(store) => match run_sync_outbox_io(store, |store| store.status()).await {
+                    Ok(status) => {
+                        if auth_snapshot.is_current() {
+                            let mut report = SyncOutboxDrainReport::default();
+                            report.observe_status(&status);
+                            SYNC_OUTBOX_NOTICES.publish_delivery(
+                                owner,
+                                observed.as_ref(),
+                                &report,
+                                true,
+                            );
+                        }
+                        next_sync_outbox_drain_delay(&status)
+                    }
                     Err(error) => {
                         tracing::warn!(target: "astra_cli::cloud_sync", ?error, "failed to read sync outbox status while scheduling the next drain");
                         Some(SYNC_OUTBOX_SERVICE_RETRY_DELAY)
@@ -1536,44 +1674,23 @@ async fn try_drain_sync_outbox_for_snapshot(
     limit: usize,
     auth_snapshot: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
 ) -> SyncOutboxDrainReport {
-    let report = drain_sync_outbox_for_snapshot(limit, auth_snapshot).await;
-    // Permanent transitions belong to the outbox owner even if the same
-    // account refreshed its login during settlement. The TUI checks that owner.
+    let owner = &auth_snapshot.owner_scope;
+    let mut observed = SYNC_OUTBOX_NOTICES.observed(owner);
+    let report = drain_sync_outbox_for_snapshot(limit, auth_snapshot, &mut observed).await;
     let current_login = report.cloud_configured && auth_snapshot.is_current();
+    if report.blocker == Some(SyncOutboxDrainBlocker::MissingAccessToken) {
+        set_sync_cloud_access_blocker(auth_snapshot, SyncOutboxDrainBlocker::MissingAccessToken);
+    }
     if current_login || report.terminal > 0 {
-        SYNC_OUTBOX_NOTICES.update(&auth_snapshot.owner_scope, |state| {
-            state.terminal = state.terminal.saturating_add(u64::from(report.terminal));
-            if current_login {
-                state.settled(&report);
-            }
-        });
+        SYNC_OUTBOX_NOTICES.publish_delivery(owner, observed.as_ref(), &report, current_login);
     }
     report
-}
-
-/// A disk read can race another drainer, a new incident, or a login change.
-async fn delivery_status_for_snapshot(
-    store: SyncOutboxStore,
-    snapshot: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
-) -> std::io::Result<SyncOutboxStatus> {
-    let observed = SYNC_OUTBOX_NOTICES
-        .0
-        .borrow()
-        .as_ref()
-        .filter(|s| s.owner == snapshot.owner_scope)
-        .cloned();
-    let status = run_sync_outbox_io(store, |store| store.status()).await?;
-    if let Some(observed) = observed
-        && snapshot.is_current()
-    {
-        SYNC_OUTBOX_NOTICES.observe_delivery_status(&observed, &status);
-    }
-    Ok(status)
 }
 
 async fn drain_sync_outbox_for_snapshot(
     limit: usize,
     auth_snapshot: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
+    observed: &mut Option<SyncNoticeSnapshot>,
 ) -> SyncOutboxDrainReport {
     if auth_snapshot.native_binding.is_none() && crate::cli::native_auth::active().is_some() {
         return SyncOutboxDrainReport {
@@ -1611,17 +1728,14 @@ async fn drain_sync_outbox_for_snapshot(
             return report;
         }
     };
-    match delivery_status_for_snapshot(store.clone(), auth_snapshot).await {
+    match run_sync_outbox_io(store.clone(), |store| store.status()).await {
         Ok(status) => {
-            report.remaining_ready = status.claimable.min(u64::from(u32::MAX)) as u32;
-            report.remaining_unconfirmed = status
-                .pending
-                .saturating_add(status.in_flight)
-                .min(u64::from(u32::MAX)) as u32;
+            report.observe_status(&status);
             if report.remaining_ready == 0 {
-                report.retry_clear = status.last_pending_failure.is_none();
                 return report;
             }
+            // The final read supplies recovery evidence after claims and settlement.
+            report.retry_clear = false;
         }
         Err(error) => {
             report.blocker = Some(SyncOutboxDrainBlocker::LocalOutboxRead);
@@ -1647,6 +1761,15 @@ async fn drain_sync_outbox_for_snapshot(
     if !auth_snapshot.is_current() {
         return report;
     }
+    SYNC_OUTBOX_CLOUD_ACCESS.send_if_modified(|blocked| {
+        if blocked.as_ref().is_some_and(|(s, reason)| {
+            s == auth_snapshot && *reason == SyncOutboxDrainBlocker::MissingAccessToken
+        }) {
+            *blocked = None;
+            return true;
+        }
+        false
+    });
     let client = match astra_thin_client::ThinClient::new(&cloud_base, Some(token.clone())) {
         Ok(client) => match &auth_snapshot.native_binding {
             Some(binding) => client.with_bearer_provider(binding.clone()),
@@ -1707,15 +1830,9 @@ async fn drain_sync_outbox_for_snapshot(
     if !auth_snapshot.is_current() {
         return report;
     }
-    match delivery_status_for_snapshot(store, auth_snapshot).await {
-        Ok(status) => {
-            report.retry_clear = status.last_pending_failure.is_none();
-            report.remaining_ready = status.claimable.min(u64::from(u32::MAX)) as u32;
-            report.remaining_unconfirmed = status
-                .pending
-                .saturating_add(status.in_flight)
-                .min(u64::from(u32::MAX)) as u32;
-        }
+    *observed = SYNC_OUTBOX_NOTICES.observed(&auth_snapshot.owner_scope);
+    match run_sync_outbox_io(store, |store| store.status()).await {
+        Ok(status) => report.observe_status(&status),
         Err(error) => {
             report
                 .blocker
@@ -2678,7 +2795,7 @@ pub(crate) fn append_cloud_pull_sync_journal(
     if let Err(error) = &result {
         tracing::warn!(?error, "failed to append cloud pull journal marker");
     }
-    if !matches!(result, Ok(false))
+    if !matches!(result, Ok(None))
         && let Some(writer) = matching_session_journal(state)
     {
         // An append error can follow a complete write; let the projector
@@ -2687,32 +2804,46 @@ pub(crate) fn append_cloud_pull_sync_journal(
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum LoginJournalError {
+    #[error("marker append failed: {0}")]
+    Append(std::io::Error),
+    #[error("marker projection failed: {source}")]
+    Projection {
+        marker_end: u64,
+        source: std::io::Error,
+    },
+}
+
 pub(crate) fn append_cloud_pull_sync_journal_for_immediate_drain(
     state: &SessionState,
     profile: &str,
     source: &str,
     pull: &CloudPullResult,
     pref_keys: &[String],
-) -> impl Future<Output = std::io::Result<()>> + Send + 'static {
-    let append = append_cloud_pull_sync_marker(state, profile, source, pull, pref_keys);
-    let binding = (!matches!(append, Ok(false)))
-        .then(|| matching_session_journal(state))
-        .flatten()
+) -> impl Future<Output = Result<bool, LoginJournalError>> + Send + 'static {
+    let binding = matching_session_journal(state)
         .map(|writer| (writer.owner_scope().clone(), writer.session_id().to_owned()));
+    let observed = binding
+        .as_ref()
+        .and_then(|(owner, _)| SYNC_OUTBOX_NOTICES.observed(owner));
+    let append = append_cloud_pull_sync_marker(state, profile, source, pull, pref_keys);
     async move {
-        let projection = if let Some((owner, session_id)) = binding {
-            reconcile_sync_outbox_journals_for_owner(&owner, &[session_id])
+        let projection = if !matches!(append, Ok(None))
+            && let Some((owner, session_id)) = &binding
+        {
+            reconcile_sync_outbox_journals_for_owner(owner, std::slice::from_ref(session_id))
                 .await
                 .into_iter()
                 .next()
-                .map(|(_, outcome)| outcome.map(|_| ()))
+                .map(|(_, outcome)| outcome.map(|p| p.end))
                 .unwrap_or_else(|| {
                     Err(std::io::Error::other(
                         "journal projection returned no outcome",
                     ))
                 })
         } else {
-            Ok(())
+            Ok(0)
         };
         if append.is_err()
             && let Err(error) = &projection
@@ -2721,8 +2852,29 @@ pub(crate) fn append_cloud_pull_sync_journal_for_immediate_drain(
         }
         // An append error can follow a complete write. Reconcile what is
         // durable, but preserve the original uncertainty for the caller.
-        append.map(|_| ())?;
-        projection
+        let Some(marker_end) = append.map_err(LoginJournalError::Append)? else {
+            return Ok(false);
+        };
+        let end =
+            projection.map_err(|source| LoginJournalError::Projection { marker_end, source })?;
+        if end < marker_end {
+            return Err(LoginJournalError::Projection {
+                marker_end,
+                source: std::io::Error::other("journal cursor has not reached the login marker"),
+            });
+        }
+        if let (Some((owner, id)), Some(observed)) = (binding, observed)
+            && let Some(incident) = observed.state.failed_journals.get(&id)
+        {
+            SYNC_OUTBOX_NOTICES.update_observed(&owner, |state, generation| {
+                if generation == observed.generation
+                    && state.failed_journals.get(&id) == Some(incident)
+                {
+                    Arc::make_mut(&mut state.failed_journals).remove(&id);
+                }
+            });
+        }
+        Ok(true)
     }
 }
 
@@ -2737,12 +2889,12 @@ fn append_cloud_pull_sync_marker(
     source: &str,
     pull: &CloudPullResult,
     pref_keys: &[String],
-) -> std::io::Result<bool> {
+) -> std::io::Result<Option<u64>> {
     if !should_append_cloud_pull_journal(pull, pref_keys, source) {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(sid) = state.session_id.as_deref() else {
-        return Ok(false);
+        return Ok(None);
     };
     let writer = matching_session_journal(state).ok_or_else(|| {
         std::io::Error::other("cloud pull marker has no matching session journal")
@@ -2756,8 +2908,7 @@ fn append_cloud_pull_sync_marker(
         pref_keys,
         reachable_empty_ack,
     );
-    writer.append(&event)?;
-    Ok(true)
+    writer.append_with_end_offset(&event).map(Some)
 }
 
 /// Re-sync preferences and queued edge events after authentication. Login is
@@ -2795,7 +2946,7 @@ pub(crate) async fn post_auth_cloud_resync_with_wait(
 }
 
 async fn wait_for_post_auth_sync(
-    projection: impl Future<Output = std::io::Result<()>> + Send + 'static,
+    projection: impl Future<Output = Result<bool, LoginJournalError>> + Send + 'static,
     binding: Option<(astra_services::OwnerScope, String)>,
     snapshot: crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
     wait: Duration,
@@ -2818,16 +2969,21 @@ async fn wait_for_post_auth_sync(
     let mut job = tokio::spawn(async move {
         let projection = async {
             let result = projection.await;
-            if result.is_ok() {
-                // Independent drains may settle delivery only after the journal
-                // has finished projecting all records for this login.
-                SYNC_OUTBOX_NOTICES.update(&owner, |state| {
-                    if state.active_login == Some(login) {
+            SYNC_OUTBOX_NOTICES.update(&owner, |state| {
+                if state.active_login != Some(login) {
+                    return;
+                }
+                match &result {
+                    Ok(appended) => {
+                        // Independent drains can confirm delivery after projection.
                         state.login_projected = true;
-                        state.unbound_projection_failed = false;
+                        if *appended {
+                            state.unbound_projection_failure = None;
+                        }
                     }
-                });
-            }
+                    Err(_) => state.active_login = None,
+                }
+            });
             result
         };
         let report = run_post_auth_sync(projection, binding, job_snapshot).await;
@@ -2847,7 +3003,11 @@ async fn wait_for_post_auth_sync(
         Ok(Err(error)) => {
             tracing::warn!(?error, "post-login sync task failed");
             if binding_matches && snapshot.is_current() {
-                notify_login_projection_failure(&snapshot.owner_scope, failure_session.as_deref());
+                notify_login_projection_failure(
+                    &snapshot.owner_scope,
+                    failure_session.as_deref(),
+                    None,
+                );
             }
             SyncOutboxDrainReport {
                 cloud_configured,
@@ -2884,14 +3044,12 @@ async fn wait_for_post_auth_sync(
 }
 
 pub(crate) async fn run_post_auth_sync(
-    projection: impl Future<Output = std::io::Result<()>> + Send,
+    projection: impl Future<Output = Result<bool, LoginJournalError>> + Send,
     binding: Option<(astra_services::OwnerScope, String)>,
     snapshot: crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
 ) -> SyncOutboxDrainReport {
     let projection = projection.await;
-    let mut report = try_drain_sync_outbox_for_snapshot(SYNC_OUTBOX_DRAIN_LIMIT, &snapshot).await;
-    let can_drain_remaining = report.blocker.is_none();
-    if let Err(error) = projection {
+    if let Err(error) = &projection {
         tracing::warn!(
             ?error,
             "post-login journal synchronization could not be confirmed"
@@ -2904,11 +3062,19 @@ pub(crate) async fn run_post_auth_sync(
             notify_login_projection_failure(
                 &snapshot.owner_scope,
                 binding.as_ref().map(|(_, id)| id.as_str()),
+                match error {
+                    LoginJournalError::Append(_) => None,
+                    LoginJournalError::Projection { marker_end, .. } => Some(*marker_end),
+                },
             );
         }
         if let Some((owner, session_id)) = &binding {
             let _ = schedule_sync_outbox_journal_ingestion_for_owner(owner, session_id);
         }
+    }
+    let mut report = try_drain_sync_outbox_for_snapshot(SYNC_OUTBOX_DRAIN_LIMIT, &snapshot).await;
+    let can_drain_remaining = report.blocker.is_none();
+    if projection.is_err() {
         report
             .blocker
             .get_or_insert(SyncOutboxDrainBlocker::LocalJournalSync);
@@ -5071,6 +5237,35 @@ mod tests {
 mod notice_tests {
     use super::*;
 
+    #[test]
+    fn recovered_journal_does_not_redisplay_an_older_unrelated_failure() {
+        let mut state = SyncNoticeState {
+            projection_failures: 1,
+            unbound_projection_failure: Some(1),
+            ..Default::default()
+        };
+        let seen = state.clone();
+        state.projection_failures = 2;
+        Arc::make_mut(&mut state.failed_journals).insert(
+            "durable".into(),
+            JournalIncident {
+                notice: 2,
+                marker_end: Some(40),
+                revision: 1,
+            },
+        );
+        assert_eq!(
+            state.active_incident(SyncOutboxNotice::JournalProjectionFailed),
+            Some(2)
+        );
+        Arc::make_mut(&mut state.failed_journals).remove("durable");
+        assert_eq!(
+            state.active_incident(SyncOutboxNotice::JournalProjectionFailed),
+            Some(1)
+        );
+        assert!(state.notices_since(&seen).is_empty());
+    }
+
     #[serial_test::serial]
     #[tokio::test]
     async fn recovered_incidents_are_silent_before_observation_and_after_queueing() {
@@ -5166,7 +5361,7 @@ mod notice_tests {
         });
         channel.update(&owner, |state| {
             state.projection_failures += 1;
-            state.unbound_projection_failed = true;
+            state.unbound_projection_failure = Some(state.projection_failures);
         });
         // The authoritative recovery and a distinct next failure both occur
         // while the observer cannot consume anything.
@@ -5253,6 +5448,37 @@ mod notice_tests {
 
     #[serial_test::serial]
     #[tokio::test]
+    async fn final_empty_status_recovers_own_failed_write_without_erasing_a_newer_incident() {
+        let owner = astra_services::local_owner_scope();
+        let channel = SyncNoticeChannel::new();
+        let mut notices = channel.subscribe();
+        let blocker = SyncOutboxDrainBlocker::LocalSettlementWrite;
+        channel.update(&owner, |s| s.blocked(blocker));
+        let _ = notices.recv().await.unwrap();
+        let observed = channel.observed(&owner);
+        let mut report = SyncOutboxDrainReport {
+            failed: 2,
+            attempted: 2,
+            blocker: Some(blocker),
+            ..Default::default()
+        };
+        report.observe_status(&SyncOutboxStatus::default());
+        assert!(!report.is_incomplete());
+        assert_eq!(report.blocker, None);
+        channel.publish_delivery(&owner, observed.as_ref(), &report, true);
+        assert_eq!(channel.observed(&owner).unwrap().state.blocker, None);
+
+        // The same older read finishes after a newer drainer reports a failure.
+        channel.update(&owner, |s| s.blocked(blocker));
+        channel.publish_delivery(&owner, observed.as_ref(), &report, true);
+        assert_eq!(
+            notices.recv().await.unwrap().1,
+            [SyncOutboxNotice::Blocked(blocker)]
+        );
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
     async fn scheduling_read_expires_only_the_incident_observed_before_io() {
         let owner = astra_services::local_owner_scope();
         let channel = SyncNoticeChannel::new();
@@ -5263,18 +5489,20 @@ mod notice_tests {
         let notice = early.recv().await.unwrap().1[0];
         let queued = early.queued_warning(notice).unwrap();
         let before = channel.0.borrow().clone().unwrap();
-        channel.observe_delivery_status(
-            &before,
-            &SyncOutboxStatus {
-                in_flight: 1,
-                ..Default::default()
-            },
-        );
+        let publish = |status: &SyncOutboxStatus| {
+            let mut report = SyncOutboxDrainReport::default();
+            report.observe_status(status);
+            channel.publish_delivery(&owner, Some(&before), &report, true);
+        };
+        publish(&SyncOutboxStatus {
+            in_flight: 1,
+            ..Default::default()
+        });
         assert!(queued.message_in(&channel).is_some());
 
         // A second process ACKs between the drain and its final scheduling read.
         let empty = SyncOutboxStatus::default();
-        channel.observe_delivery_status(&before, &empty);
+        publish(&empty);
         assert_eq!(next_sync_outbox_drain_delay(&empty), None);
         assert!(queued.message_in(&channel).is_none());
         channel.update(&owner, |s| s.terminal += 1);
@@ -5284,7 +5512,7 @@ mod notice_tests {
         );
 
         channel.update(&owner, |s| s.blocked(blocker));
-        channel.observe_delivery_status(&before, &empty);
+        publish(&empty);
         assert_eq!(
             late.recv().await.unwrap().1,
             [SyncOutboxNotice::Blocked(blocker)]

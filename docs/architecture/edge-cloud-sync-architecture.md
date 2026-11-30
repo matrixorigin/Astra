@@ -140,14 +140,19 @@ when displayed. A confirmed recovery re-arms the next incident. If another proce
 settles the last outstanding record, the next successful outbox status read
 retires the stale settlement warning, including one already queued for display.
 This includes the scheduling read that decides no further drain is due. Its
-result can clear only an incident already present when that read began.
+result can clear only an incident already present when that read began. The
+final read also cancels a failed local settlement and its retry delay if a
+peer has already confirmed the entire batch. Missing-token and rejected-access
+notices expire when their authentication binding is replaced.
 A new observer starts at the current count. Subsequent startup checks and
 drains leave those historical records in `astra doctor`. Retryable delivery
 failures warn once while pending, including after login. A successful delivery
 of unrelated records does not clear that warning while failed items remain.
 A post-login journal projection that fails after the login prompt returns still
-notifies the current owner. Reconciliation of that same source journal allows
-a subsequent projection failure to notify again. Browser and password login
+notifies the current owner. A durable marker is confirmed once its source
+cursor reaches the end of the append, including when another process advanced
+it. An uncertain append has no such boundary. Its warning remains until a
+replacement login marker in that journal is successfully appended and projected. Browser and password login
 share a background sync operation. If projection and delivery take longer than
 the login notice window, or the drain finds unconfirmed work, that operation
 reports the outcome once while synchronization continues. At display time the

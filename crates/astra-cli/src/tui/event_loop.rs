@@ -4056,12 +4056,10 @@ fn accept_owned_tui_event(event: TuiAppEvent, current_turn: Option<&str>) -> Opt
     match event {
         TuiAppEvent::CloudSyncAccessBlocked(snapshot) => {
             if snapshot.is_current()
-                && crate::cli::cloud_sync::sync_cloud_access_is_blocked(&snapshot)
+                && let Some(blocker) = crate::cli::cloud_sync::sync_cloud_access_blocker(&snapshot)
             {
                 let report = crate::cli::cloud_sync::SyncOutboxDrainReport {
-                    blocker: Some(
-                        crate::cli::cloud_sync::SyncOutboxDrainBlocker::CloudAccessRequired,
-                    ),
+                    blocker: Some(blocker),
                     ..Default::default()
                 };
                 report.user_notice().map(TuiAppEvent::SystemWarning)
@@ -4080,15 +4078,13 @@ fn accept_owned_tui_event(event: TuiAppEvent, current_turn: Option<&str>) -> Opt
 }
 
 async fn forward_sync_warnings(
-    mut source: tokio::sync::watch::Receiver<
-        Option<crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
-    >,
+    mut source: tokio::sync::watch::Receiver<Option<crate::cli::cloud_sync::CloudAccessBlock>>,
     mut outbox: crate::cli::cloud_sync::SyncOutboxNotices,
     output: tokio::sync::mpsc::Sender<TuiAppEvent>,
 ) {
     loop {
         let blocked = source.borrow_and_update().clone();
-        if let Some(snapshot) = blocked
+        if let Some((snapshot, _)) = blocked
             && output
                 .send(TuiAppEvent::CloudSyncAccessBlocked(snapshot))
                 .await
@@ -4139,9 +4135,17 @@ impl SyncWarningProbe {
         Self(events)
     }
 
+    pub(crate) async fn queued(&mut self) -> Option<impl FnOnce() -> Option<String> + use<>> {
+        let event = self.0.recv().await?;
+        Some(move || match accept_owned_tui_event(event, None) {
+            Some(TuiAppEvent::SystemWarning(text)) => Some(text),
+            _ => None,
+        })
+    }
+
     pub(crate) async fn recv(&mut self) -> Option<String> {
-        while let Some(event) = self.0.recv().await {
-            if let Some(TuiAppEvent::SystemWarning(text)) = accept_owned_tui_event(event, None) {
+        while let Some(display) = self.queued().await {
+            if let Some(text) = display() {
                 return Some(text);
             }
         }
@@ -30623,7 +30627,9 @@ mod tests {
             .unwrap();
         report_new_sync_terminal(&owner, 1);
         report_new_sync_terminal(&owner, 2);
-        let observer = tokio::spawn(forward_sync_warnings(access_rx, notices, output));
+        let mut observer = Box::pin(forward_sync_warnings(access_rx, notices, output));
+        assert!(futures_util::poll!(&mut observer).is_pending());
+        let observer = tokio::spawn(observer);
 
         assert!(matches!(
             events.recv().await,
