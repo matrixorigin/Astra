@@ -17,10 +17,13 @@ export function chatRunBinding(detail: ChatDetail): ChatRunBinding | null {
   } : null;
 }
 
-export function sameRunBinding(left: ChatRunBinding | null, right: ChatRunBinding | null) {
+export function sameChatRun(left: ChatRunBinding | null, right: ChatRunBinding | null) {
   return left === right || !!left && !!right && left.chatId === right.chatId &&
-    left.sessionId === right.sessionId && left.runId === right.runId &&
-    left.assistantMessageId === right.assistantMessageId;
+    left.sessionId === right.sessionId && left.runId === right.runId;
+}
+
+export function sameRunBinding(left: ChatRunBinding | null, right: ChatRunBinding | null) {
+  return sameChatRun(left, right) && left?.assistantMessageId === right?.assistantMessageId;
 }
 
 export type ChatActiveRunSource = "backend_poll" | "stream" | "local_mutation";

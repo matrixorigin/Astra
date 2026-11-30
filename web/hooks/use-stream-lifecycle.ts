@@ -26,7 +26,7 @@ import {
   type PendingRunApproval,
 } from "@/lib/api/chats";
 import { appendRunFailure } from "@/lib/api/stream-event-helpers";
-import { chatRunBinding, sameRunBinding, mergeStreamRunUpdate, type ChatRunBinding } from "@/lib/api/active-run-merge";
+import { chatRunBinding, sameChatRun, sameRunBinding, mergeStreamRunUpdate, type ChatRunBinding } from "@/lib/api/active-run-merge";
 import { createAssistantPatchController } from "@/lib/api/assistant-patch-controller";
 import {
   WebApiError,
@@ -128,6 +128,7 @@ function withClientTimeout<T>(
 }
 
 type StreamBinding = ChatRunBinding & { assistantMessageId: string };
+type RunAttachRetry = { binding: ChatRunBinding; attempts: number; timer?: number };
 
 function streamBinding(detail: ChatDetail): StreamBinding | null {
   const binding = chatRunBinding(detail);
@@ -242,8 +243,12 @@ export function useStreamLifecycle(
   const attachedRunRef = useRef<StreamBinding | null>(null);
   const attachedRunLeaseRef = useRef(0);
   const autoAttachAttemptedRunRef = useRef<StreamBinding | null>(null);
-  const autoAttachRetryTimerRef = useRef<number | undefined>(undefined);
-  const autoAttachRetryCountsRef = useRef<Map<string, number>>(new Map());
+  const autoAttachRetryRef = useRef<RunAttachRetry | null>(null);
+  const clearAutoAttachRetry = useCallback(() => {
+    const timer = autoAttachRetryRef.current?.timer;
+    if (timer !== undefined) window.clearTimeout(timer);
+    autoAttachRetryRef.current = null;
+  }, []);
   const reconcileTimerRef = useRef<number | undefined>(undefined);
   const stopReconcile = useCallback(() => {
     if (reconcileTimerRef.current !== undefined) {
@@ -332,19 +337,25 @@ export function useStreamLifecycle(
   );
 
   const scheduleAutoAttachRetry = useCallback((binding: StreamBinding) => {
-    const key = JSON.stringify(binding);
-    const attempts = autoAttachRetryCountsRef.current.get(key) ?? 0;
-    if (attempts >= RUN_ATTACH_MAX_RETRIES) return false;
-    autoAttachRetryCountsRef.current.set(key, attempts + 1);
-    if (autoAttachRetryTimerRef.current) window.clearTimeout(autoAttachRetryTimerRef.current);
-    autoAttachRetryTimerRef.current = window.setTimeout(() => {
-      autoAttachRetryTimerRef.current = undefined;
-      if (!sameRunBinding(streamBinding(detailRef.current), binding)) return;
-      if (sameRunBinding(autoAttachAttemptedRunRef.current, binding)) autoAttachAttemptedRunRef.current = null;
+    const previous = autoAttachRetryRef.current;
+    const retry: RunAttachRetry = previous && sameChatRun(previous.binding, binding)
+      ? previous : { binding, attempts: 0 };
+    if (retry !== previous) {
+      clearAutoAttachRetry();
+      autoAttachRetryRef.current = retry;
+    }
+    if (retry.timer !== undefined) return true;
+    if (retry.attempts >= RUN_ATTACH_MAX_RETRIES) return false;
+    const delay = Math.min(1_000 * 2 ** retry.attempts, 8_000);
+    retry.attempts += 1;
+    retry.timer = window.setTimeout(() => {
+      retry.timer = undefined;
+      if (autoAttachRetryRef.current !== retry || !sameChatRun(chatRunBinding(detailRef.current), retry.binding)) return;
+      autoAttachAttemptedRunRef.current = null;
       _setRunAttachRetrySignal(signal => signal + 1);
-    }, Math.min(1_000 * 2 ** attempts, 8_000));
+    }, delay);
     return true;
-  }, [_setRunAttachRetrySignal]);
+  }, [_setRunAttachRetrySignal, clearAutoAttachRetry]);
 
   // -- Hydrate work surface --
   const hydrateWorkSurfaceForChat = useCallback(
@@ -691,6 +702,12 @@ export function useStreamLifecycle(
       if (!canReceive()) return;
       await streamExistingChatRun(chatId, runId, {
         signal,
+        onChatSettled: settled => {
+          if (!canReceive() || settled.chat?.id !== chatId) return false;
+          updateDetail(settled);
+          clearRunApprovals();
+          return true;
+        },
         onStreamCursor: cursor => { streamCursor = cursor; },
         onProjectionReset: initialization => {
           if (!canReceive()) return false;
@@ -776,13 +793,17 @@ export function useStreamLifecycle(
       }
       if (handleProjectionFailure(error, activeBinding.assistantMessageId, assistantPatcher, updateDetail)) return;
       assistantPatcher.flushNow();
+      let refreshed: ChatDetail | null = null;
       try {
-        const refreshed = await getChat(chatId, signal);
-        if (!canReceive()) return;
-        updateDetail(current => retainAssistantOutput(current, refreshed));
+        refreshed = await getChat(chatId, signal);
       } catch { /* Keep admitted output when authoritative refresh is unavailable. */ }
       if (!canReceive()) return;
-      if (!scheduleAutoAttachRetry(activeBinding)) {
+      const scheduled = scheduleAutoAttachRetry(activeBinding);
+      if (refreshed) {
+        const recovered = refreshed;
+        updateDetail(current => retainAssistantOutput(current, recovered));
+      }
+      if (!scheduled) {
         addToast(error instanceof Error ? error.message : "The active run stream could not be reconnected.", "warning");
       }
     }).finally(() => {
@@ -794,25 +815,20 @@ export function useStreamLifecycle(
   }, [nextStreamAbortController, claimAttachedRun, setDetail, resetWorkSurfaceRun,
     applyWorkSurfaceStreamEvent, applyArtifactPublication, applyExplainAnalyzeEvent, markExplainAnalyzeInvalid,
     addToast, repairExplainAnalyzeFromDurable, handleApprovalRequired,
-    clearPendingInteraction, reconcileRunApprovals, setStoppingRun, router, chatListHref, handleProjectionFailure,
+    clearPendingInteraction, reconcileRunApprovals, clearRunApprovals, setStoppingRun, router, chatListHref, handleProjectionFailure,
     scheduleAutoAttachRetry, clearAttachedRun]);
 
   // One committed selection owns live GET admission. Cursor/status progress does
   // not replace an existing transport; a different message/session/root does.
   useLayoutEffect(() => {
     const binding = streamBinding(detail);
+    const selectedRun = binding ?? chatRunBinding(detail);
     const hasAssistant = !!binding && detail.messages.some(message =>
       message.id === binding.assistantMessageId && message.role === "assistant");
     if (attachedRunRef.current && (!sameRunBinding(attachedRunRef.current, binding) || !hasAssistant)) clearAttachedRun();
-    if (!sameRunBinding(autoAttachAttemptedRunRef.current, binding)) {
-      autoAttachAttemptedRunRef.current = null;
-      const selectedKey = binding ? JSON.stringify(binding) : null;
-      for (const key of autoAttachRetryCountsRef.current.keys()) {
-        if (key !== selectedKey) autoAttachRetryCountsRef.current.delete(key);
-      }
-      if (autoAttachRetryTimerRef.current) window.clearTimeout(autoAttachRetryTimerRef.current);
-      autoAttachRetryTimerRef.current = undefined;
-    }
+    if (!sameChatRun(autoAttachAttemptedRunRef.current, selectedRun)) autoAttachAttemptedRunRef.current = null;
+    const previousRetry = autoAttachRetryRef.current;
+    if (previousRetry && !sameChatRun(previousRetry.binding, selectedRun)) clearAutoAttachRetry();
     const stop = stopOperationRef.current;
     if (stop && (!sameRunBinding(chatRunBinding(detail), stop.binding) || !canAttachRunStream(detail.activeRun?.status))) {
       stop.retire();
@@ -822,9 +838,7 @@ export function useStreamLifecycle(
     }
     if (!canAttachRunStream(detail.activeRun?.status)) {
       autoAttachAttemptedRunRef.current = null;
-      autoAttachRetryCountsRef.current.clear();
-      if (autoAttachRetryTimerRef.current) window.clearTimeout(autoAttachRetryTimerRef.current);
-      autoAttachRetryTimerRef.current = undefined;
+      clearAutoAttachRetry();
       return;
     }
     if (isArchived || detail.pendingTurn || runControlBusy || !detail.session?.backendSessionId || !binding ||
@@ -836,13 +850,15 @@ export function useStreamLifecycle(
       // Recovery follows committed selection, including a late cancellation
       // rejection. Hand off once; normal observation owns all later retries.
       stop.retire();
-      if (attempted && !autoAttachRetryTimerRef.current) scheduleAutoAttachRetry(binding);
+      if (attempted) scheduleAutoAttachRetry(binding);
     }
-    if (attempted) return;
+    const retry = autoAttachRetryRef.current;
+    if (attempted || retry?.timer !== undefined ||
+        (retry && retry.attempts >= RUN_ATTACH_MAX_RETRIES && autoAttachAttemptedRunRef.current)) return;
     autoAttachAttemptedRunRef.current = binding;
     attachExistingRunStream(binding, detail.activeRun!.nextEventIndex!);
   }, [detail, isArchived, runControlBusy, runAttachRetrySignal, attachExistingRunStream,
-    clearAttachedRun, scheduleAutoAttachRetry]);
+    clearAttachedRun, clearAutoAttachRetry, scheduleAutoAttachRetry]);
 
   // -- Start new stream --
   const startStream = useCallback(
@@ -1200,14 +1216,14 @@ export function useStreamLifecycle(
             if (!canReceive()) return;
             observed = detailRef.current;
           }
-          if (refreshed && coversStream(refreshed, observed)) {
-            const recovered = refreshed;
+          const recovered = refreshed && coversStream(refreshed, observed) ? refreshed : null;
+          const binding = streamBinding(recovered ?? observed);
+          const scheduled = !!binding && scheduleAutoAttachRetry(binding);
+          if (recovered) {
             updateDetail(current => coversStream(recovered, current) ? retainAssistantOutput(current, recovered) : current);
             if (!recovered.activeRun) return;
-            observed = recovered;
           }
-          const binding = streamBinding(observed);
-          if (!binding || !scheduleAutoAttachRetry(binding)) addToast(error.detail, "warning");
+          if (!scheduled) addToast(error.detail, "warning");
           return;
         }
         if (handleProjectionFailure(error, currentAssistantId, assistantPatcher, updateDetail)) return;
@@ -1602,20 +1618,16 @@ export function useStreamLifecycle(
 
   // -- Cleanup on unmount --
   useLayoutEffect(() => {
-    const retryCounts = autoAttachRetryCountsRef.current;
     return () => {
       clearAttachedRun();
       autoAttachAttemptedRunRef.current = null;
-      retryCounts.clear();
-      if (autoAttachRetryTimerRef.current) {
-        window.clearTimeout(autoAttachRetryTimerRef.current);
-      }
+      clearAutoAttachRetry();
       stopReconcile();
       stopOperationRef.current?.retire();
     };
   }, [
     streamAbortRef,
-    autoAttachRetryTimerRef,
+    clearAutoAttachRetry,
     stopReconcile,
     clearAttachedRun,
   ]);

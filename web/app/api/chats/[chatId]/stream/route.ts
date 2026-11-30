@@ -24,7 +24,7 @@ import {
   type ChatStreamProjectionLease,
   ensureChatBackendSession,
   getChat,
-  getChatHydrated,
+  getChatHydratedSnapshot,
   resolveModelOfferingSelection,
   requireSelectedOfferingId,
   setChatActiveRun as setStoredActiveRun,
@@ -48,6 +48,7 @@ import type { RuntimeRequestInit } from "@/lib/runtime-client/server";
 import type {
   ChatArtifactRef,
   SendMessageRequest,
+  SettledChatRun,
 } from "@/lib/api/types";
 import {
   normalizeWorkspaceSelection,
@@ -870,12 +871,13 @@ export async function GET(
 
   let projectionReset = false;
   if (!projectionLease && mayRecover) {
+    let settledRunId: string | undefined;
     // A different Web instance may already have a usable projection.
     if (chat?.activeRun?.runId !== runId || chat.activeRun.nextEventIndex == null) {
       const deadline = AbortSignal.timeout(WEB_SESSION_READ_TIMEOUT_MS);
       const signal = request.signal ? AbortSignal.any([request.signal, deadline]) : deadline;
       try {
-        chat = await getChatHydrated(ownerUserId, chatId, runtime, signal);
+        ({ chat, settledRunId } = await getChatHydratedSnapshot(ownerUserId, chatId, runtime, signal));
         signal.throwIfAborted();
       } catch (error) {
         const cause = error instanceof Error ? error.cause ?? error : error;
@@ -889,9 +891,12 @@ export async function GET(
       }
     }
     if (!chat) return missing();
+    if (chat.session?.backendSessionId !== expectedSessionId) return conflict();
+    if (settledRunId === runId && !chat.activeRun && !chat.pendingTurn) {
+      return NextResponse.json({ type: "chat_run_settled", runId, chat } satisfies SettledChatRun);
+    }
     const active = chat.activeRun;
-    if (chat.session?.backendSessionId !== expectedSessionId ||
-        active?.runId !== runId || !active.assistantMessageId || active.nextEventIndex == null) return conflict();
+    if (active?.runId !== runId || !active.assistantMessageId || active.nextEventIndex == null) return conflict();
     assistantMessageId = active.assistantMessageId;
     try {
       projectionLease = claim(chat, assistantMessageId, active.nextEventIndex);

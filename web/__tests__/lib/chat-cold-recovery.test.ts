@@ -253,6 +253,31 @@ it.each(["cold", "rebuilt"] as const)("recovers an existing stream on a %s Web i
   expect(runtime.fetchResponse).toHaveBeenCalledOnce();
 });
 
+it.each(["run", "other-run"])("returns only the requested Run's durable settlement on cold attach (%s)", async selected => {
+  const runtime = setup();
+  const terminal = conversation(selected, "completed");
+  terminal.items.push({ kind: "raw", session_id: "session", item_seq: 2, run_id: "run",
+    role: "assistant", content: "Saved final answer after disconnection" });
+  runtime.sdk.getSessionConversation.mockResolvedValue(terminal);
+  const { NextRequest } = await import("next/server");
+  const response = await GET(new NextRequest(
+    "http://web.test/api/chats/session/stream?runId=run&sessionId=session&assistantMessageId=old&last_index=8",
+  ), { params: Promise.resolve({ chatId: "session" }) });
+  if (selected === "run") {
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ type: "chat_run_settled", runId: "run", chat: {
+      session: { backendSessionId: "session" },
+      messages: expect.arrayContaining([expect.objectContaining({ content: "Saved final answer after disconnection" })]),
+    } });
+  } else {
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toMatchObject({ code: "stream_continuation_unavailable" });
+  }
+  expect(runtime.sdk.listRuntimeSessions).toHaveBeenCalledOnce();
+  expect(runtime.sdk.getSessionConversation).toHaveBeenCalledOnce();
+  expect(runtime.fetchResponse).not.toHaveBeenCalled();
+});
+
 it.each(["completed", "failed"])("retains the exact warm parser and deferred guidance when database %s arrives first", async terminalStatus => {
   const runtime = setup();
   const first = await getChatHydrated("owner", "session");

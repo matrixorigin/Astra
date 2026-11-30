@@ -190,6 +190,12 @@ export type ChatDetail = {
   workspaceSelectionExplicit?: boolean;
 };
 
+export type SettledChatRun = {
+  type: "chat_run_settled";
+  runId: string;
+  chat: ChatDetail;
+};
+
 export type WorkSurfaceRunResponse = {
   runId: string;
   sessionId: string | null;

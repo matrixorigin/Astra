@@ -2616,6 +2616,69 @@ describe("ChatView deferred-input unhappy paths", () => {
     }
   });
 
+  it("shares bounded backoff across assistant projections of the same Run", async () => {
+    vi.useFakeTimers();
+    const actual = await vi.importActual<typeof import("@/lib/api/chats")>("@/lib/api/chats");
+    mockStreamExistingChatRun.mockImplementation(actual.streamExistingChatRun);
+    mockGetChat.mockImplementation(actual.getChat);
+    const warmId = "warm-assistant";
+    const initial = makeDetail({ runId: "run", status: "running", assistantMessageId: warmId, nextEventIndex: 8 });
+    const refreshed = makeDetail({ ...initial.activeRun!, assistantMessageId: "inflight:run" });
+    let attaches = 0;
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(input => {
+      const url = new URL(String(input), "http://web.test");
+      if (!url.pathname.endsWith("/stream")) return Promise.resolve(Response.json(refreshed));
+      if (++attaches > 12) return Promise.resolve(new Response(new ReadableStream()));
+      const events = [
+        { type: "chat_stream_init", assistant_message_id: warmId, session_id: "chat-123",
+          ...(url.searchParams.get("assistantMessageId") !== warmId ? { projection_reset: true } : {}),
+          state: { runId: "run", nextEventIndex: 8, assistantRawText: "", assistantText: "", reasoningText: "",
+            lastStatus: "streaming", runLifecycle: "running" } },
+        { type: "error", code: "stream_observation_interrupted", message: "Runtime stream unavailable", status: 502 },
+      ];
+      return Promise.resolve(new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")));
+    });
+    try {
+      render(<ChatView initial={initial} />);
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      await advance(0);
+      expect(attaches).toBe(1);
+      for (const [i, delay] of [1_000, 2_000, 4_000, 8_000].entries()) {
+        await advance(delay - 1);
+        expect(attaches).toBe(i + 1);
+        await advance(1);
+        expect(attaches).toBe(i + 2);
+      }
+      await advance(60_000);
+      expect(attaches).toBe(5);
+      expect(mockGetChat).toHaveBeenCalledTimes(5);
+      expect(mockStreamChatMessage).not.toHaveBeenCalled();
+    } finally {
+      fetch.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows a cold Run's saved answer without another conversation GET", async () => {
+    const actual = await vi.importActual<typeof import("@/lib/api/chats")>("@/lib/api/chats");
+    mockStreamExistingChatRun.mockImplementation(actual.streamExistingChatRun);
+    const initial = makeDetail({ runId: "run", status: "running", assistantMessageId: "old-assistant", nextEventIndex: 8 });
+    initial.messages[0].content = "Previously visible answer";
+    const chat = { ...makeDetail(null), messages: [{ ...initial.messages[0],
+      id: "durable-answer", runId: "run", status: "complete" as const, content: "Saved final answer" }] };
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      Response.json({ type: "chat_run_settled", runId: "run", chat }),
+    );
+    try {
+      render(<ChatView initial={initial} />);
+      await waitFor(() => expect(screen.getByText("Saved final answer")).toBeInTheDocument());
+      expect(screen.queryByText("Previously visible answer")).not.toBeInTheDocument();
+      expect(mockStreamExistingChatRun).toHaveBeenCalledOnce();
+      expect(mockGetChat).not.toHaveBeenCalled();
+      expect(mockStreamChatMessage).not.toHaveBeenCalled();
+    } finally { fetch.mockRestore(); }
+  });
+
   it("accepts a reset from the receiving Web instance and continues on the same connection", async () => {
     const actual = await vi.importActual<typeof import("@/lib/api/chats")>("@/lib/api/chats");
     mockStreamExistingChatRun.mockImplementation(actual.streamExistingChatRun);

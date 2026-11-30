@@ -33,6 +33,7 @@ import type {
   QueueRunInputResponse,
   SendMessageRequest,
   SendMessageResponse,
+  SettledChatRun,
   ActiveRunMutationResponse,
   WorkSurfaceRunResponse,
   ChatInsightsResponse,
@@ -197,6 +198,7 @@ export function respondChatRunApproval(
 
 export type ChatStreamHandlers = {
   signal?: AbortSignal;
+  onChatSettled?: (chat: ChatDetail) => boolean;
   onProjectionReset?: (initialization: ChatStreamInitialization) => boolean;
   onStreamCursor?: (nextEventIndex: number) => void;
   onLocalMessages?: (messages: {
@@ -788,6 +790,17 @@ async function consumeChatStream(
       typeof envelope.detail === "string" ? envelope.detail : `${response.status} ${response.statusText}`.trim();
     throw streamFrameError({ ...envelope, status: response.status,
       request_id: response.headers?.get("x-request-id") ?? envelope.request_id }, detail);
+  }
+  if (expectedBinding?.sessionId && !replayOnly && response.headers?.get("content-type")?.includes("application/json")) {
+    const settled = await response.json().catch(() => null) as Partial<SettledChatRun> | null;
+    handlers.signal?.throwIfAborted();
+    const chat = settled?.chat;
+    if (settled?.type !== "chat_run_settled" || settled.runId !== expectedBinding.runId ||
+        chat?.session?.backendSessionId !== expectedBinding.sessionId || chat.activeRun || chat.pendingTurn ||
+        !Array.isArray(chat.messages) || !handlers.onChatSettled?.(chat)) {
+      throw new WebApiError(500, "Invalid settled Chat response.", "contract_violation");
+    }
+    return chat.messages.findLast(message => message?.role === "assistant" && message.runId === settled.runId)?.content ?? "";
   }
 
   if (!response.body) {
