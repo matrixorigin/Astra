@@ -1124,7 +1124,10 @@ crash recovery requires a complete journal window since its checkpoint.
 existing optional `agent_id`, `title` and `metadata`. Authentication covers the
 request method, route and exact body. Provider requests create an empty session;
 they do not start a model or import history. First-party creation without a
-client reference retains the ordinary creation path.
+client reference retains the ordinary creation path. The interactive CLI supplies
+a per-creation reference when presenting a MOI bearer token. The server still
+checks the credential purpose, including rejecting Edge registration for
+provider session creation.
 
 The canonical session owner derives a 64-byte session ID from a domain-separated,
 length-delimited SHA-256 of the verified provider, subject, scope, user and client
