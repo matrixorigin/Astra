@@ -45,7 +45,7 @@ pub(crate) async fn execute_edge_bound(
         return edge_transport_failure_result(
             &request, binding,
             vec!["CLI callback delivery is unavailable; Ledger tools cannot use a remote Edge transport".into()],
-            false, None,
+            None,
         );
     }
     let plan = match EdgeBoundExecutionPlan::try_from_request_with_binding(&request, binding) {
@@ -120,19 +120,11 @@ pub(crate) async fn execute_edge_bound(
                 diagnostics.push(format!(
                     "edge-dispatch: admission outcome is unknown: {error}"
                 ));
-                return edge_transport_failure_result(
-                    &request,
-                    binding,
-                    diagnostics,
-                    true,
-                    Some(&error),
-                );
+                return edge_transport_failure_result(&request, binding, diagnostics, Some(&error));
             }
-            EdgeTransportAttempt::TransportDisconnected => {
-                diagnostics.push(
-                    "edge-dispatch: outcome may be unknown after durable dispatch".to_string(),
-                );
-                return edge_transport_failure_result(&request, binding, diagnostics, true, None);
+            EdgeTransportAttempt::TransportDisconnected(reason) => {
+                diagnostics.push(format!("edge-dispatch: {reason}"));
+                return edge_transport_failure_result(&request, binding, diagnostics, Some(reason));
             }
             EdgeTransportAttempt::Unavailable(reason) => {
                 diagnostics.push(format!("edge-dispatch: {reason}"));
@@ -174,18 +166,11 @@ pub(crate) async fn execute_edge_bound(
             diagnostics.push(format!(
                 "edge-websocket: admission outcome is unknown: {error}"
             ));
-            return edge_transport_failure_result(
-                &request,
-                binding,
-                diagnostics,
-                true,
-                Some(&error),
-            );
+            return edge_transport_failure_result(&request, binding, diagnostics, Some(&error));
         }
-        EdgeTransportAttempt::TransportDisconnected => {
-            diagnostics
-                .push("edge-websocket: outcome may be unknown after socket dispatch".to_string());
-            return edge_transport_failure_result(&request, binding, diagnostics, true, None);
+        EdgeTransportAttempt::TransportDisconnected(reason) => {
+            diagnostics.push(format!("edge-websocket: {reason}"));
+            return edge_transport_failure_result(&request, binding, diagnostics, Some(reason));
         }
         EdgeTransportAttempt::Unavailable(reason) => {
             diagnostics.push(format!("edge-websocket: {reason}"));
@@ -198,17 +183,11 @@ pub(crate) async fn execute_edge_bound(
             Ok(None) => {}
             Err(reason) => {
                 diagnostics.push(format!("edge-dispatch: {reason}"));
-                return edge_transport_failure_result(
-                    &request,
-                    binding,
-                    diagnostics,
-                    true,
-                    Some(reason),
-                );
+                return edge_transport_failure_result(&request, binding, diagnostics, Some(reason));
             }
         }
     }
-    edge_transport_failure_result(&request, binding, diagnostics, false, None)
+    edge_transport_failure_result(&request, binding, diagnostics, None)
 }
 
 async fn recover_edge_result(
@@ -516,7 +495,13 @@ async fn try_edge_websocket(
             };
             return match result {
                 Ok(Some(result_json)) => deliver(&result_json),
-                Ok(None) | Err(_) => EdgeTransportAttempt::TransportDisconnected,
+                Ok(None) => {
+                    EdgeTransportAttempt::TransportDisconnected("terminal result not received")
+                }
+                Err(error) => {
+                    tracing::warn!(%error, request_id = %plan.dispatch_request_id(), "Edge dispatch observation failed");
+                    EdgeTransportAttempt::TransportDisconnected("durable result read failed")
+                }
             };
         }
         Ok(Some(astra_services::multi_agent::EdgeDirectDispatchAdmission::Terminal(
@@ -610,7 +595,8 @@ async fn try_edge_websocket(
         target: "astra_runtime::edge_dispatch_diag",
         tool = %request.tool_name,
         edge_agent_id = %edge.edge_agent_id,
-        got_result = edge_result.is_ok(),
+        request_id = %plan.dispatch_request_id(),
+        delivery_error = ?edge_result.as_ref().err(),
         "edge_dispatch: try_edge_websocket execute_tool_with_cancel returned"
     );
     let edge_result = match edge_result {
@@ -657,8 +643,10 @@ async fn try_edge_websocket(
             }
             return EdgeTransportAttempt::Delivered(result);
         }
-        Err(astra_server_types::edge_connection_pool::EdgeInvocationDeliveryError::Unknown(_)) => {
-            return EdgeTransportAttempt::TransportDisconnected;
+        Err(astra_server_types::edge_connection_pool::EdgeInvocationDeliveryError::Unknown(
+            reason,
+        )) => {
+            return EdgeTransportAttempt::TransportDisconnected(reason);
         }
     };
     // A concurrently cancelled caller must not discard an already received
@@ -941,7 +929,7 @@ async fn try_edge_dispatch(
             // An observation failure is not proof that the execution expired.
             // Preserve its durable result for replay or a later observer.
             tracing::warn!(%error, request_id = %request_id, "edge dispatch result observation failed");
-            return EdgeTransportAttempt::TransportDisconnected;
+            return EdgeTransportAttempt::TransportDisconnected("durable result read failed");
         }
     };
     let Some(result_json) = result_json else {
@@ -1007,7 +995,9 @@ async fn try_edge_dispatch(
                 request, binding, false,
             ));
         }
-        return EdgeTransportAttempt::TransportDisconnected;
+        return EdgeTransportAttempt::TransportDisconnected(
+            "terminal result unconfirmed at the dispatch deadline",
+        );
     };
     deliver(&result_json)
 }
@@ -1164,23 +1154,12 @@ fn edge_unavailable_result(
 
 fn edge_transport_failure_message(
     request: &ToolExecutionRequest,
-    outcome_may_be_unknown: bool,
     outcome_detail: Option<&str>,
 ) -> String {
     if let Some(detail) = outcome_detail {
         format!(
             "Error: the durable edge outcome for tool '{}' on executor '{}' could not be confirmed ({detail}). The request may have reached the edge; reconcile its durable invocation before any retry.",
             request.tool_name, request.executor.display_name
-        )
-    } else if outcome_may_be_unknown {
-        format!(
-            "Error: transport '{}' disconnected or timed out after dispatching tool '{}' to executor '{}'. The request may have reached the edge; reconcile its durable invocation before any retry. No alternate execution provider is available for this file environment.",
-            serde_json::to_value(request.executor.transport)
-                .ok()
-                .and_then(|value| value.as_str().map(ToString::to_string))
-                .unwrap_or_else(|| "edge transport".to_string()),
-            request.tool_name,
-            request.executor.display_name
         )
     } else {
         format!(
@@ -1232,14 +1211,14 @@ fn edge_transport_failure_result(
     request: &ToolExecutionRequest,
     binding: &astra_runtime_env::RunBinding,
     diagnostics: Vec<String>,
-    outcome_may_be_unknown: bool,
     outcome_detail: Option<&str>,
 ) -> astra_tools::ToolResult {
     let mut degraded_executor = request.executor.clone();
     degraded_executor.status = ExecutorStatus::Degraded;
     let mut metadata = binding_event_fields(&request.workspace, &degraded_executor);
     attach_runtime_policy_metadata(&mut metadata, binding);
-    let message = edge_transport_failure_message(request, outcome_may_be_unknown, outcome_detail);
+    let outcome_may_be_unknown = outcome_detail.is_some();
+    let message = edge_transport_failure_message(request, outcome_detail);
     let error = if outcome_may_be_unknown {
         astra_runtime_env::RuntimeError::transport_disconnected(&message)
     } else {

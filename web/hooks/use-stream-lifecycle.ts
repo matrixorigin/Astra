@@ -231,17 +231,12 @@ export function useStreamLifecycle(
   const autoAttachRetryTimerRef = useRef<number | undefined>(undefined);
   const autoAttachRetryCountsRef = useRef<Map<string, number>>(new Map());
   const reconcileTimerRef = useRef<number | undefined>(undefined);
-  const reconcileIntervalRef = useRef<number | undefined>(undefined);
-  const stopReconcileRef = useRef<() => void>(() => {
-    if (reconcileIntervalRef.current) {
-      window.clearInterval(reconcileIntervalRef.current);
-      reconcileIntervalRef.current = undefined;
-    }
-    if (reconcileTimerRef.current) {
+  const stopReconcile = useCallback(() => {
+    if (reconcileTimerRef.current !== undefined) {
       window.clearTimeout(reconcileTimerRef.current);
       reconcileTimerRef.current = undefined;
     }
-  });
+  }, []);
   const stopOperationRef = useRef<StopOperation | null>(null);
   const runControlMutationRef = useRef(false);
   const detailRef = useRef(detail);
@@ -739,7 +734,7 @@ export function useStreamLifecycle(
       if (handleProjectionFailure(error, assistantMessageId, assistantPatcher, updateDetail)) return;
       assistantPatcher.flushNow();
       try {
-        const refreshed = await getChat(chatId);
+        const refreshed = await getChat(chatId, signal);
         if (!canReceive()) return;
         updateDetail(refreshed);
       } catch { /* Keep admitted output when authoritative refresh is unavailable. */ }
@@ -863,38 +858,26 @@ export function useStreamLifecycle(
         setDetail: updateDetail,
         getAssistantId: () => currentAssistantId,
       });
-      let recoveredFromHydration = false;
-      const canReconcilePersistedTranscript = Boolean(pendingMessageId);
-      const stopReconcile = () => {
-        stopReconcileRef.current();
-        reconcileTimerRef.current = undefined;
-        reconcileIntervalRef.current = undefined;
-      };
-      const reconcilePersistedTranscript = async () => {
-        if (!canReceive() || !canReconcilePersistedTranscript || recoveredFromHydration) {
-          return;
-        }
-        const refreshed = await getChat(detail.chat.id).catch(() => null);
-        if (
-          !canReceive() || !refreshed ||
-          !hasCompletedAssistantAfterUser(refreshed, pendingMessageId!)
-        ) {
-          return;
-        }
-        recoveredFromHydration = true;
-        stopReconcile();
-        setStartingRun(false);
-        setStoppingRun(false);
-        updateDetail(refreshed);
-        controller.abort();
-      };
-      if (canReconcilePersistedTranscript) {
-        reconcileTimerRef.current = window.setTimeout(() => {
-          void reconcilePersistedTranscript();
-          reconcileIntervalRef.current = window.setInterval(() => {
-            void reconcilePersistedTranscript();
-          }, STREAM_RECONCILE_INTERVAL_MS);
-        }, STREAM_RECONCILE_INITIAL_DELAY_MS);
+      let pendingRead: Promise<ChatDetail> | undefined;
+      const readCurrentChat = () => pendingRead ??= getChat(detail.chat.id, signal)
+        .finally(() => { pendingRead = undefined; });
+      if (pendingMessageId) {
+        const reconcile = async () => {
+          if (!canReceive()) return;
+          const timer = reconcileTimerRef.current;
+          const refreshed = await readCurrentChat().catch(() => null);
+          if (!canReceive() || reconcileTimerRef.current !== timer) return;
+          if (refreshed && hasCompletedAssistantAfterUser(refreshed, pendingMessageId)) {
+            stopReconcile();
+            setStartingRun(false);
+            setStoppingRun(false);
+            updateDetail(refreshed);
+            controller.abort();
+          } else {
+            reconcileTimerRef.current = window.setTimeout(reconcile, STREAM_RECONCILE_INTERVAL_MS);
+          }
+        };
+        reconcileTimerRef.current = window.setTimeout(reconcile, STREAM_RECONCILE_INITIAL_DELAY_MS);
       }
 
       setStartingRun(true);
@@ -1141,9 +1124,10 @@ export function useStreamLifecycle(
         }
         if (error instanceof WebApiError && error.code === "stream_observation_interrupted") {
           assistantPatcher.flushNow();
+          stopReconcile();
           let observed = detailRef.current;
           try {
-            const refreshed = await getChat(detail.chat.id);
+            const refreshed = await readCurrentChat();
             if (!canReceive()) return;
             observed = refreshed;
             updateDetail(refreshed);
@@ -1209,6 +1193,7 @@ export function useStreamLifecycle(
       setStartingRun,
       setStoppingRun,
       setWorkSurface,
+      stopReconcile,
       workspaceSelection,
       workspaceSelectionExplicit,
       router,
@@ -1265,7 +1250,7 @@ export function useStreamLifecycle(
     const binding = chatRunBinding(detail);
     if (!binding || !canStopRun || runControlMutationRef.current) return;
     stopOperationRef.current?.retire();
-    stopReconcileRef.current();
+    stopReconcile();
     const previousRun = detail.activeRun!;
     const cancellingRun = { ...previousRun, status: "cancelling", waitingFor: "cancel_requested" };
     const previousMessage = detail.messages.find(message => message.id === binding.assistantMessageId && message.role === "assistant");
@@ -1367,8 +1352,7 @@ export function useStreamLifecycle(
         }
         const snapshot = detailRef.current;
         try {
-          const refreshed = await withClientTimeout(getChat(binding.chatId),
-            STOP_FAILURE_REFRESH_TIMEOUT_MS, "Timed out refreshing the active run after stop failed.");
+          const refreshed = await getChat(binding.chatId, AbortSignal.timeout(STOP_FAILURE_REFRESH_TIMEOUT_MS));
           if (!owns()) return;
           applyRefresh(refreshed, snapshot);
         } catch {
@@ -1397,7 +1381,7 @@ export function useStreamLifecycle(
       }
     })();
   }, [addToast, canStopRun, chatListHref, clearAttachedRun, detail,
-    hydrateWorkSurfaceForChat, setDetail, setStoppingRun, router]);
+    hydrateWorkSurfaceForChat, setDetail, setStoppingRun, stopReconcile, router]);
 
   // -- Resume active run --
   const resumeActiveRun = useCallback(async () => {
@@ -1545,7 +1529,6 @@ export function useStreamLifecycle(
 
   // -- Cleanup on unmount --
   useLayoutEffect(() => {
-    const stopReconcile = stopReconcileRef.current;
     const retryCounts = autoAttachRetryCountsRef.current;
     return () => {
       clearAttachedRun();
@@ -1554,17 +1537,13 @@ export function useStreamLifecycle(
       if (autoAttachRetryTimerRef.current) {
         window.clearTimeout(autoAttachRetryTimerRef.current);
       }
-      if (reconcileTimerRef.current) {
-        window.clearTimeout(reconcileTimerRef.current);
-      }
       stopReconcile();
       stopOperationRef.current?.retire();
     };
   }, [
     streamAbortRef,
     autoAttachRetryTimerRef,
-    reconcileTimerRef,
-    stopReconcileRef,
+    stopReconcile,
     clearAttachedRun,
   ]);
 

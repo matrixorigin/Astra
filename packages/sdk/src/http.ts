@@ -4,6 +4,7 @@ type AstraErrorBody = {
   message?: unknown;
   code?: unknown;
   error_code?: unknown;
+  request_id?: unknown;
   category?: unknown;
   retryable?: unknown;
   action_hints?: unknown;
@@ -12,6 +13,7 @@ type AstraErrorBody = {
 export type DecodedAstraError = {
   detail: string;
   code?: string;
+  requestId?: string;
   category?: string;
   retryable?: boolean;
   actionHints?: string[];
@@ -96,18 +98,21 @@ export async function readAstraError(response: Response): Promise<DecodedAstraEr
 
 export function decodeAstraError(response: Response, text: string): DecodedAstraError {
   const statusLine = `${response.status} ${response.statusText}`.trim();
+  const requestId = stringField(response.headers?.get('x-request-id'));
+  const transport = requestId ? { requestId } : {};
   if (!text.trim()) {
-    return { detail: statusLine };
+    return { detail: statusLine, ...transport };
   }
 
   try {
     const contentType = response.headers.get('content-type') ?? '';
     if (!contentType.includes('application/json')) {
-      return { detail: text.trim() };
+      return { detail: text.trim(), ...transport };
     }
 
     const body = JSON.parse(text) as AstraErrorBody;
     const code = stringField(body.code) ?? stringField(body.error_code);
+    const traceId = requestId ?? stringField(body.request_id);
     const actionHints = Array.isArray(body.action_hints)
       ? body.action_hints.filter((value): value is string => typeof value === 'string')
       : undefined;
@@ -119,12 +124,13 @@ export function decodeAstraError(response: Response, text: string): DecodedAstra
         code ??
         statusLine,
       ...(code ? { code } : {}),
+      ...(traceId ? { requestId: traceId } : {}),
       ...(stringField(body.category) ? { category: stringField(body.category) } : {}),
       ...(typeof body.retryable === 'boolean' ? { retryable: body.retryable } : {}),
       ...(actionHints ? { actionHints } : {}),
     };
   } catch {
-    return { detail: statusLine };
+    return { detail: statusLine, ...transport };
   }
 }
 

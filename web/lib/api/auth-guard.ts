@@ -2,9 +2,9 @@ import { NextResponse } from "next/server";
 import { authErrorResponse } from "@/lib/auth/http-error";
 import { currentUserContext } from "@/lib/auth/current-user";
 
-export async function requireRuntimeUser() {
+export async function requireRuntimeUser(signal?: AbortSignal) {
   try {
-    const context = await currentUserContext();
+    const context = await currentUserContext(signal);
     if (!context) {
       return {
         user: null,

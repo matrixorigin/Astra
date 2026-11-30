@@ -162,7 +162,7 @@ const SESSION_SYNC_PAGE_SIZE = 200;
 const RUN_SYNC_PAGE_SIZE = 200;
 const CHAT_HISTORY_LIMIT = 200;
 const WEB_CHAT_SOURCE = "web_v1";
-const WEB_SESSION_READ_TIMEOUT_MS = 15_000;
+export const WEB_SESSION_READ_TIMEOUT_MS = 15_000;
 const SIDEBAR_RECENT_LIMIT = 80;
 const SIDEBAR_ARCHIVED_LIMIT = 50;
 const MAX_DEFERRED_INPUT_CHARS = 20_000;
@@ -184,7 +184,7 @@ export class ModelOfferingSelectionError extends Error {
 }
 
 function runtimeOperationError(operation: string, error: unknown) {
-  return new Error(`${operation}: ${runtimeErrorDetail(error)}`);
+  return new Error(`${operation}: ${runtimeErrorDetail(error)}`, { cause: error });
 }
 
 export function requireSelectedOfferingId(model?: string | null): string {
@@ -772,8 +772,9 @@ export async function getChatHydrated(
   ownerUserId: string,
   chatId: string,
   client?: WebRuntimeClient,
+  signal?: AbortSignal,
 ): Promise<ChatDetail | null> {
-  const canonicalId = await syncBackendTranscript(ownerUserId, chatId, client);
+  const canonicalId = await syncBackendTranscript(ownerUserId, chatId, client, signal);
   return getChat(ownerUserId, canonicalId ?? chatId);
 }
 
@@ -2075,7 +2076,12 @@ function transcriptItemToMessage(
   };
 }
 
-async function syncBackendTranscript(ownerUserId: string, chatId: string, admittedClient?: WebRuntimeClient): Promise<string | undefined> {
+async function syncBackendTranscript(
+  ownerUserId: string,
+  chatId: string,
+  admittedClient?: WebRuntimeClient,
+  signal = AbortSignal.timeout(WEB_SESSION_READ_TIMEOUT_MS),
+): Promise<string | undefined> {
   const currentChat = () => getStore(ownerUserId).chats.find(item =>
     item.id === chatId || item.backendSessionId === chatId);
   const original = currentChat();
@@ -2102,7 +2108,7 @@ async function syncBackendTranscript(ownerUserId: string, chatId: string, admitt
     // suffice to reject ambiguous aliases, without loading the directory.
     const { sessions } = await client.sdk.listRuntimeSessions(
       { source: WEB_CHAT_SOURCE, webChatId: chatId, limit: 2 },
-      { signal: AbortSignal.timeout(WEB_SESSION_READ_TIMEOUT_MS) },
+      { signal },
     ).catch((error) => {
       throw runtimeOperationError("Cannot resolve the selected Web chat", error);
     });
@@ -2118,10 +2124,10 @@ async function syncBackendTranscript(ownerUserId: string, chatId: string, admitt
     const reusable = runId && publicActiveRun(original)?.nextEventIndex !== undefined;
     parsed = await client.sdk.getSessionConversation(backendSessionId, CHAT_HISTORY_LIMIT,
       reusable ? { runId, preserveTerminal: !isLocallyStoppedRun(original, runId, Date.now()) &&
-        !!original && hasContinuingStream(original) } : undefined);
+        !!original && hasContinuingStream(original) } : undefined, { signal });
   } catch (error) {
     if (!stillCurrent()) return currentChat()?.id;
-    if ((error instanceof AstraApiError || error instanceof RuntimeClientError) && error.status === 404) {
+    if (error instanceof AstraApiError && error.status === 404 && error.code === "session_not_found") {
       const missing = currentChat();
       if (missing?.backendSessionId === backendSessionId) {
         discardChatStreamProjection(missing);

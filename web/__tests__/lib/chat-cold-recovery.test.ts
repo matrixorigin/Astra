@@ -16,7 +16,13 @@ import ProjectChatPage from "@/app/(workspace)/projects/[projectId]/chats/[chatI
 import { DELETE as DELETEArchived } from "@/app/api/chats/route";
 import { POST as POSTMessage } from "@/app/api/chats/[chatId]/messages/route";
 import { GET, POST as POSTStream } from "@/app/api/chats/[chatId]/stream/route";
-import { AstraApiError, type RuntimeConversationResponse } from "@astra/sdk";
+import { AstraApiError, AstraClient, type RuntimeConversationResponse } from "@astra/sdk";
+import { createServer } from "node:http";
+
+function readChatDetail(signal?: AbortSignal) {
+  return GETDetail(new Request("http://web.test/api/chats/session", { signal }) as never,
+    { params: Promise.resolve({ chatId: "session" }) });
+}
 
 const session = { session_id: "session", created_at: "2026-10-25T03:00:00Z", status: "active", metadata: { source: "web_v1" } };
 function conversation(runId = "run", status = "running", content = "original request"): RuntimeConversationResponse {
@@ -185,11 +191,11 @@ it.each(["warm", "cold", "successor"])("preserves failed partial answers across 
     next.items.push({ kind: "raw", session_id: "session", item_seq: 3, run_id: "next", role: "assistant", content: "new complete answer", created_at:"2026-10-25T03:02:00Z" });
     runtime.sdk.getSessionConversation.mockResolvedValue(next);
   } else runtime.sdk.getSessionConversation.mockResolvedValue(persisted);
-  const detail = await GETDetail({} as never, { params: Promise.resolve({ chatId: "session" }) });
+  const detail = await readChatDetail();
   expect(detail.status).toBe(200);
   const body = await detail.json();
   expect(body.messages.find((message: {content: string}) => message.content.startsWith("Only the first half"))).toMatchObject({ content: "Only the first half\n\nProvider connection lost", status: "failed" });
-  const again = await GETDetail({} as never, { params: Promise.resolve({chatId: "session"}) });
+  const again = await readChatDetail();
   expect((await again.json()).messages).toEqual(body.messages);
   if (mode === "successor") expect(body.messages.at(-1)).toMatchObject({ content: "new complete answer", status: "complete" });
 });
@@ -263,7 +269,10 @@ it("reads one bounded projection on cold and warm details without enumerating Ru
   const second = await getChatHydrated("owner", "session");
   expect(first?.messages).toHaveLength(201);
   expect(second?.messages).toBe(first?.messages);
-  expect(runtime.sdk.getSessionConversation.mock.calls).toEqual([["session", 200, undefined], ["session", 200, { runId: "run", preserveTerminal: true }]]);
+  expect(runtime.sdk.getSessionConversation.mock.calls).toEqual([
+    ["session", 200, undefined, { signal: expect.any(AbortSignal) }],
+    ["session", 200, { runId: "run", preserveTerminal: true }, { signal: expect.any(AbortSignal) }],
+  ]);
   expect(runtime.sdk.listRuns).not.toHaveBeenCalled();
 });
 
@@ -368,10 +377,80 @@ it("expires a real cancelling continuation through the existing Stop rules", asy
 it("returns the existing Web 404 after a known persisted Session is deleted remotely", async () => {
   const runtime = setup();
   await getChatHydrated("owner", "session");
-  runtime.sdk.getSessionConversation.mockRejectedValue(new AstraApiError(404, "Session missing", "/sessions/session/transcript"));
-  const response = await GETDetail({} as never, { params: Promise.resolve({ chatId: "session" }) });
+  runtime.sdk.getSessionConversation.mockRejectedValue(new AstraApiError(
+    404, "Session missing", "/sessions/session/transcript", "session_not_found",
+  ));
+  const response = await readChatDetail();
   expect(response.status).toBe(404);
+  await expect(response.json()).resolves.toMatchObject({ code: "web_chat_not_found" });
   expect(getChat("owner", "session")).toBeNull();
+});
+
+it("keeps a Run and cursor when the conversation route returns a gateway 404", async () => {
+  const runtime = setup();
+  const first = await getChatHydrated("owner", "session");
+  const server = createServer((_request, response) => {
+    response.writeHead(404, { "Content-Type": "application/json", "x-request-id": "proxy-404" });
+    response.end(JSON.stringify({ error: "Proxy route missing", code: "route_missing" }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    const { port } = server.address() as { port: number };
+    const sdk = new AstraClient({ baseUrl: `http://127.0.0.1:${port}`, accessToken: "test-token" });
+    runtime.sdk.getSessionConversation.mockImplementation(sdk.getSessionConversation.bind(sdk));
+    const response = await readChatDetail();
+    expect(response.status).toBe(502);
+    const evidence = { code: "route_missing", http_status: 404, request_id: "proxy-404" };
+    await expect(response.json()).resolves.toMatchObject(evidence);
+    expect(warning).toHaveBeenCalledExactlyOnceWith("astra_web_chat_read_failed", { chat_id: "session", ...evidence });
+    expect(getChat("owner", "session")?.activeRun).toEqual(first?.activeRun);
+    expect(runtime.sdk.listRuntimeSessions).toHaveBeenCalledOnce();
+  } finally {
+    warning.mockRestore();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it("uses one expired deadline for authentication and both cold conversation reads", async () => {
+  const runtime = setup();
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+  let entered!: () => void;
+  let closed!: () => void;
+  const reading = new Promise<void>(resolve => { entered = resolve; });
+  const disconnected = new Promise<void>(resolve => { closed = resolve; });
+  const server = createServer((_request, response) => {
+    response.once("close", closed);
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.write('{"kind":"conversation"');
+    entered();
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    const { port } = server.address() as { port: number };
+    const sdk = new AstraClient({ baseUrl: `http://127.0.0.1:${port}`, accessToken: "test-token" });
+    runtime.sdk.getSessionConversation.mockImplementation(sdk.getSessionConversation.bind(sdk));
+    const pending = readChatDetail();
+    await reading;
+    const signal = runtime.sdk.getSessionConversation.mock.calls[0][3].signal;
+    expect(runtime.sdk.listRuntimeSessions.mock.calls[0][1].signal).toBe(signal);
+    expect(requireRuntimeUser).toHaveBeenLastCalledWith(signal);
+    deadline.abort(new DOMException("Test deadline", "TimeoutError"));
+    const response = await pending;
+    expect(response.status).toBe(504);
+    await expect(response.json()).resolves.toMatchObject({ code: "chat_read_timeout" });
+    await disconnected;
+    expect(runtime.sdk.getSessionConversation).toHaveBeenCalledOnce();
+    expect(getChat("owner", "session")).toBeNull();
+  } finally {
+    warning.mockRestore();
+    timeout.mockRestore();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });
 
 it("joins a competing cold lookup by Session identity", async () => {
@@ -408,7 +487,7 @@ it.each([false, true])("retains a synchronous message through a concurrent detai
   const sending = POSTMessage({ json: async () => ({ content: "new request" }) } as never,
     { params: Promise.resolve({ chatId: "session" }) });
   await reading;
-  const during = await (await GETDetail({} as never, { params: Promise.resolve({ chatId: "session" }) })).json();
+  const during = await (await readChatDetail()).json();
   const competing = await POSTMessage({ json: async () => ({ content: "duplicate request" }) } as never,
     { params: Promise.resolve({ chatId: "session" }) });
   release();
@@ -911,7 +990,7 @@ it("uses the admitted client throughout chat detail hydration", async () => {
   const runtime = setup();
   vi.mocked(getRuntimeClient).mockClear().mockRejectedValue(new Error("unexpected second authentication"));
   vi.mocked(requireRuntimeClient).mockClear().mockRejectedValue(new Error("unexpected second authentication"));
-  const response = await GETDetail({} as never, { params: Promise.resolve({ chatId: "session" }) });
+  const response = await readChatDetail();
   expect(response.status).toBe(200);
   expect((await response.json()).messages[0].content).toBe("original request");
   expect(runtime.sdk.getSessionConversation).toHaveBeenCalled();

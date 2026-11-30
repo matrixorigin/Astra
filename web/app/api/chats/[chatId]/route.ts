@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { AstraApiError } from '@astra/sdk';
 import { requireRuntimeUser } from '@/lib/api/auth-guard';
+import { WEB_CHAT_NOT_FOUND } from '@/lib/api/errors';
 import {
+  WEB_SESSION_READ_TIMEOUT_MS,
   archiveChat,
   deleteChat,
   getChat,
@@ -14,17 +17,32 @@ import { normalizeWorkspaceSelection } from '@/lib/workspace-authority';
 import { RuntimeClientError } from '@/lib/runtime-client';
 import { verifyLiveWorkspaceSelection } from '@/lib/workspace-selection-server';
 
-export async function GET(_request: NextRequest, context: { params: Promise<{ chatId: string }> }) {
-  const auth = await requireRuntimeUser();
+export async function GET(request: NextRequest, context: { params: Promise<{ chatId: string }> }) {
+  const deadline = AbortSignal.timeout(WEB_SESSION_READ_TIMEOUT_MS);
+  const signal = AbortSignal.any([request.signal, deadline]);
+  const auth = await requireRuntimeUser(signal);
   if (auth.response) {
     return auth.response;
   }
   const { chatId } = await context.params;
-  const detail = await getChatHydrated(auth.user.user_id, chatId, auth.client);
-  if (!detail) {
-    return NextResponse.json({ error: 'chat not found' }, { status: 404 });
+  try {
+    const detail = await getChatHydrated(auth.user.user_id, chatId, auth.client, signal);
+    return detail ? NextResponse.json(detail)
+      : NextResponse.json({ error: 'chat not found', code: WEB_CHAT_NOT_FOUND }, { status: 404 });
+  } catch (error) {
+    const cause = error instanceof Error ? error.cause ?? error : error;
+    const upstream = cause instanceof AstraApiError ? cause : undefined;
+    const timedOut = deadline.aborted;
+    const code = upstream?.code ?? (timedOut ? 'chat_read_timeout' : 'chat_read_unavailable');
+    const diagnostics = { code, http_status: upstream?.status, request_id: upstream?.requestId };
+    if (!request.signal.aborted) {
+      console.warn('astra_web_chat_read_failed', { chat_id: chatId, ...diagnostics });
+    }
+    return NextResponse.json({
+      error: timedOut ? 'Reading the chat timed out.' : 'Chat details could not be refreshed.',
+      ...diagnostics,
+    }, { status: timedOut ? 504 : 502 });
   }
-  return NextResponse.json(detail);
 }
 
 export async function PATCH(request: NextRequest, context: { params: Promise<{ chatId: string }> }) {

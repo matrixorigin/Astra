@@ -12,7 +12,9 @@
 //! git tools — shell out to native CLI for zero Rust-side connection overhead.
 
 use astra_core::{ErrorKind, ToolFailureEvidence};
-use astra_tools::execution_outcome::{insert_unknown_execution_fact, outcome_is_unknown};
+use astra_tools::execution_outcome::{
+    insert_not_executed_fact, insert_unknown_execution_fact, outcome_is_unknown,
+};
 pub(crate) use astra_turn_core::database_snapshots::{
     DatabaseSnapshotRollbackEntry, DatabaseSnapshotRollbackJournal,
 };
@@ -89,6 +91,21 @@ fn mo_mysql_cmd(database: Option<&str>) -> Result<Command, String> {
 const MYSQL_TIMEOUT: Duration = Duration::from_secs(120);
 const MYSQL_PREVIEW_BYTES: usize = 20_000;
 const MYSQL_STDERR_LIMIT: usize = 64 * 1024;
+
+fn mysql_error_identity(stderr: &str) -> Option<(u16, &str, bool)> {
+    stderr.lines().find_map(|line| {
+        let (code, tail) = line.strip_prefix("ERROR ")?.split_once(" (")?;
+        let (state, message) = tail.split_once(')')?;
+        if state.len() != 5
+            || !state
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        {
+            return None;
+        }
+        Some((code.parse().ok()?, state, message.starts_with(" at line ")))
+    })
+}
 
 fn mo_failure(output: String, kind: ErrorKind, outcome_unknown: bool) -> ToolExecutionOutcome {
     let mut evidence = ToolFailureEvidence::from_error_kind(if outcome_unknown {
@@ -192,25 +209,42 @@ fn mo_execute_sql(
             "Error: {}",
             astra_text_utils::str_preview::truncate_str(detail, MYSQL_PREVIEW_BYTES)
         );
-        // A lost result can follow effects even for SQL without a snapshot.
-        let connection_lost = detail.lines().any(|line| {
-            ["ERROR 2006 (", "ERROR 2013 (", "ERROR 2055 ("]
-                .iter()
-                .any(|prefix| line.starts_with(prefix))
-        });
-        let kind = if connection_lost {
-            ErrorKind::Network
-        } else {
-            match astra_core::classify_tool_output(&message) {
+        let identity = mysql_error_identity(&stderr);
+        let mysql_code = identity.map(|(code, _, _)| code);
+        // A SQL error reported at a statement line is not a connection setup failure.
+        let unreachable = matches!(identity, Some((2002 | 2003 | 2005, _, false)));
+        // Losing a connection after dispatch can hide effects even without a snapshot.
+        let unknown =
+            matches!(mysql_code, Some(2006 | 2013 | 2055)) || output.status.code().is_none();
+        let kind = match mysql_code {
+            _ if unreachable || matches!(mysql_code, Some(2006 | 2013 | 2055)) => {
+                ErrorKind::Network
+            }
+            Some(1045) => ErrorKind::Auth,
+            _ => match astra_core::classify_tool_output(&message) {
                 ErrorKind::Unknown => ErrorKind::DatabaseError,
                 kind => kind,
-            }
+            },
         };
-        return mo_failure(
-            message,
-            kind,
-            connection_lost || output.status.code().is_none(),
+        let mut failure = mo_failure(message, kind, unknown);
+        if let Some((code, state, _)) = identity {
+            let fields = failure.tool_result_fields.get_or_insert_default();
+            fields.insert("mysql_error_code".into(), Value::from(code));
+            fields.insert("mysql_sqlstate".into(), Value::from(state));
+            if unreachable && !unknown {
+                insert_not_executed_fact(fields);
+            }
+        }
+        tracing::warn!(
+            target: "astra.agent",
+            component = "mo_query",
+            error_kind = kind.as_str(),
+            mysql_error_code = mysql_code,
+            mysql_sqlstate = identity.map(|(_, state, _)| state),
+            outcome_unknown = unknown,
+            "MatrixOne client returned a query error"
         );
+        return failure;
     }
     if stdout.is_empty() {
         return ToolExecutionOutcome::ok("OK (no results)".to_string());
@@ -709,10 +743,27 @@ mod tests {
             &serde_json::json!({"sql": "SELECT missing_column FROM metrics"}),
         ));
         assert!(missing.output.contains("column does not exist"));
+        let failure = missing.tool_result_fields.unwrap();
+        assert_eq!(failure["mysql_error_code"], 1054);
+        assert_eq!(failure["mysql_sqlstate"], "42S22");
         let log = std::fs::read_to_string(fixture.path().join("sql.log")).unwrap();
         assert!(
             log.ends_with("SELECT missing_column FROM metrics\n"),
             "{log}"
+        );
+        let unavailable = runtime.block_on(executor.execute_with_metadata(
+            "mo_query",
+            &serde_json::json!({"sql": "SELECT connection_unavailable"}),
+        ));
+        assert!(unavailable.is_error);
+        let failure = unavailable.tool_result_fields.unwrap();
+        assert_eq!(failure["error_kind"], "network");
+        assert_eq!(failure["execution_fact"], "not_executed");
+        assert_eq!(failure["mysql_error_code"], 2003);
+        assert_eq!(failure["mysql_sqlstate"], "HY000");
+        assert_eq!(
+            std::fs::read_to_string(fixture.path().join("sql.log")).unwrap(),
+            format!("{log}SELECT connection_unavailable\n")
         );
 
         let cancelled = tokio_util::sync::CancellationToken::new();
@@ -750,6 +801,8 @@ mod tests {
             let metadata = uncertain.tool_result_fields.unwrap();
             assert!(uncertain.is_error);
             assert_eq!(metadata["error_kind"], "network");
+            assert_eq!(metadata["mysql_error_code"], 2013);
+            assert_eq!(metadata["mysql_sqlstate"], "HY000");
             assert_eq!(metadata["execution_fact"], "unknown");
             assert_ne!(
                 metadata.get("disposition").and_then(Value::as_str),

@@ -13,7 +13,7 @@ pub(crate) enum EdgeTransportAttempt {
     Delivered(astra_tools::ToolResult),
     AdmissionRejected(String),
     AdmissionOutcomeUnknown(String),
-    TransportDisconnected,
+    TransportDisconnected(&'static str),
     Unavailable(&'static str),
 }
 

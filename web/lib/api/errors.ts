@@ -16,6 +16,10 @@ export class WebApiError extends Error {
 
 export const WEB_CHAT_NOT_FOUND = "web_chat_not_found";
 
+export function readHttpErrorStatus(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 400 && value <= 599 ? value : undefined;
+}
+
 export function streamObservationInterrupted(diagnostic?: string, cause?: WebApiError) {
   if (cause?.code === "stream_observation_interrupted") return cause;
   return new WebApiError(502,

@@ -3,7 +3,7 @@ import type { StopRunRequest } from "@/lib/api/types";
 import { parseChatSseFrame, isReplayObservationEvent } from "@/lib/api/chat-sse-frame";
 import { pendingRunApproval, type PendingRunApproval } from "@/lib/api/run-approval";
 import { requestJson, toQuery } from "@/lib/api/request";
-import { WebApiError, streamObservationInterrupted } from "@/lib/api/errors";
+import { WebApiError, readHttpErrorStatus, streamObservationInterrupted } from "@/lib/api/errors";
 import type { StreamEventState } from "@/lib/api/stream-event-handler";
 import { isExplainAnalyzeEventV1, isArtifactPublicationV1, cancelledContextObservation, contextSaveWarning } from "@astra/sdk";
 import type { ExplainAnalyzeEventV1, ArtifactPublicationV1 } from "@astra/sdk";
@@ -62,8 +62,11 @@ export function createChat(payload: CreateChatRequest) {
   });
 }
 
-export function getChat(chatId: string) {
-  return requestJson<ChatDetail>(`/api/chats/${encodeURIComponent(chatId)}`);
+export function getChat(chatId: string, signal?: AbortSignal) {
+  const deadline = AbortSignal.timeout(20_000);
+  return requestJson<ChatDetail>(`/api/chats/${encodeURIComponent(chatId)}`, {
+    signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+  });
 }
 
 export function getChatWorkSurface(chatId: string) {
@@ -248,10 +251,6 @@ type ChatStreamState = {
   nextEventIndex?: number;
   artifacts?: NonNullable<ChatMessage["artifacts"]>;
 };
-
-function readHttpErrorStatus(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isInteger(value) && value >= 400 && value <= 599 ? value : undefined;
-}
 
 function streamFrameError(event: Record<string, unknown>, message: string, previous?: WebApiError) {
   const code = typeof event.code === "string" ? event.code : undefined;

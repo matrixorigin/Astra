@@ -1223,9 +1223,10 @@ impl SessionService for DatabaseSessionService {
             .fetch_session_for_user(&pool, &session_id, &user_id)
             .await?
             .ok_or_else(|| {
-                error_response(
+                error_response_coded(
                     StatusCode::NOT_FOUND,
                     format!("Session {session_id} 不存在"),
+                    "session_not_found",
                 )
             })?;
 

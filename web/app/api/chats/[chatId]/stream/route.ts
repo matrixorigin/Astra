@@ -372,7 +372,7 @@ function proxyRunStream(params: {
             ? undefined
             : await readAstraError(resolvedBackendResponse);
           const detail = upstreamError?.detail ?? "Astra stream response has no body.";
-          const requestId = resolvedBackendResponse.headers?.get("x-request-id") ?? undefined;
+          const requestId = upstreamError?.requestId ?? resolvedBackendResponse.headers?.get("x-request-id") ?? undefined;
           if (clientCancelled) return;
           if (!replayOnly && (projectionLease || status === 408 || status >= 500)) {
             if (state.lastStatus === "streaming" && state.runLifecycle === "running") {
