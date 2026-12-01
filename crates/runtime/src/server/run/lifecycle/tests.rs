@@ -20,6 +20,9 @@ mod provider_rejection_tests;
 
 #[path = "work_input_recovery_tests.rs"]
 mod work_input_recovery_tests;
+
+#[path = "interrupted_history_tests.rs"]
+mod interrupted_history_tests;
 use astra_services::runs::{RunStatusCasRequest, RunUsageOwnerUpdateRequest};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

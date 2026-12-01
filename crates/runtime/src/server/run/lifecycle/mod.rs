@@ -5982,6 +5982,10 @@ struct CanonicalTurnAdmission {
     authority: astra_services::session_context_coordinator::RunContextAuthority,
     opening_hash: Option<String>,
     prior_messages: Vec<Value>,
+    uncommitted_inputs: Vec<Value>,
+    recover_interrupted_inputs: bool,
+    omitted_inputs: bool,
+    _input_recovery_permit: Option<astra_services::WeightedAdmissionPermit>,
     authorized_session_ids: Option<HashSet<String>>,
     had_canonical_head: bool,
     _weighted_permit: astra_services::WeightedAdmissionPermit,
@@ -6525,6 +6529,10 @@ impl AgenticRunLifecycleService {
             authority,
             opening_hash: None,
             prior_messages: Vec::new(),
+            uncommitted_inputs: Vec::new(),
+            recover_interrupted_inputs: true,
+            omitted_inputs: false,
+            _input_recovery_permit: None,
             authorized_session_ids: None,
             _weighted_permit: weighted_permit,
         })
@@ -16440,6 +16448,47 @@ impl AgenticRunLifecycleService {
                 admission.prior_messages = materialized.messages;
                 admission.authorized_session_ids = Some(materialized.authorized_session_ids);
             }
+            if let Some(admission) = canonical_turn.as_mut()
+                && admission.recover_interrupted_inputs
+            {
+                let plan = admission
+                    .coordinator
+                    .plan_uncommitted_run_inputs(&admission.authority)
+                    .await
+                    .map_err(|error| canonical_turn_admission_error(&request, error))?;
+                if !plan.is_empty() {
+                    admission.omitted_inputs = plan.omitted_inputs;
+                    // Reserve the selected cold-body transfer and decode cost before
+                    // either happens. Only actual input bytes consume model context.
+                    admission._input_recovery_permit = Some(
+                        self.weighted_admission
+                            .try_admit(
+                                &user_id,
+                                astra_services::AdmissionWork {
+                                    resident_bytes: plan.stored_bytes.saturating_mul(2),
+                                    context_tokens: plan.input_bytes.saturating_add(3) / 4,
+                                    cpu_units: plan.stored_bytes,
+                                    io_bytes: plan.stored_bytes,
+                                    ..Default::default()
+                                },
+                            )
+                            .map_err(|error| {
+                                error_response_coded(
+                                    StatusCode::TOO_MANY_REQUESTS,
+                                    format!(
+                                        "weighted session admission rejected input recovery: {error}"
+                                    ),
+                                    "weighted_session_admission_rejected",
+                                )
+                            })?,
+                    );
+                    admission.uncommitted_inputs = admission
+                        .coordinator
+                        .materialize_uncommitted_run_inputs(&admission.authority, &plan)
+                        .await
+                        .map_err(|error| canonical_turn_admission_error(&request, error))?;
+                }
+            }
 
             // Provision explicit workspace bindings early so build_initial_state
             // and durable run_started metadata use the same execution boundary.
@@ -16653,10 +16702,27 @@ impl AgenticRunLifecycleService {
                 state.initialize_provider_canonical_wal_base(&admission.prior_messages);
             }
             if let Some(admission) = canonical_turn.as_ref()
-                && admission.had_canonical_head
+                && (admission.had_canonical_head
+                    || !admission.uncommitted_inputs.is_empty()
+                    || admission.omitted_inputs)
             {
                 let mut messages = admission.prior_messages.clone();
+                messages.extend(admission.uncommitted_inputs.iter().cloned());
                 messages.append(&mut state.messages);
+                if !admission.uncommitted_inputs.is_empty() || admission.omitted_inputs {
+                    let context =
+                        crate::turn::wire_assembly::interrupted_run_input_recovery_message(
+                            admission.omitted_inputs,
+                        )
+                        .map_err(|error| {
+                            error_response_coded(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                error.to_string(),
+                                "execution_reconstruction_required",
+                            )
+                        })?;
+                    messages.push(context);
+                }
                 state.messages = messages;
                 if let Some(base) = admission
                     .authority

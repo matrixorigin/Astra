@@ -111,9 +111,12 @@ requests from admission outcomes.
 Host turn responses carry the provider observation, timing and error only.
 Tool callbacks enter through admitted invocations and match exact provider
 request IDs. Tool-round indices, assistant messages and stall signatures come
-from those provider requests; callbacks do not create additional tool slots or
-replacement identities. A callback without a request ID cannot establish
-execution custody or recovery evidence.
+from those provider requests. The assistant message retains text emitted with
+its tool calls so the next inference can see progress already shared. The
+text remains intermediate output and does not establish turn completion.
+Callbacks do not create additional tool slots or replacement identities. A
+callback without a request ID cannot establish execution custody or recovery
+evidence.
 
 A successful declared check records the executed command and its successful
 exit. It does not prove that the workspace stayed unchanged or that a different
@@ -254,13 +257,44 @@ event counter or derived Session execution-slot row. The opening identity and
 hash bind commit-acknowledgement recovery to that transaction. Observation grants
 neither execution authority nor capacity.
 
-Immutable history preparation and process-local capacity admission happen before
-the transaction. Each attempt owns its RAII permit; a lost claim or rollback drops
+Current-request sizing happens before the transaction. Opening captures the exact
+Context base and reserves its process-local capacity without materializing history
+under the fence. After commit, immutable history preparation uses that captured
+base and permit. Each attempt owns its RAII permit; a lost claim or rollback drops
 only that permit. Canonical lifecycle/Session/Run locks arbitrate actual execution
 and effect custody. No workspace, provider or tool operation occurs inside the
 transaction. Execution starts only within the original committed owner lease
 window. Prior-history restoration excludes the current Run's opening input, which
 becomes history for subsequent Runs.
+
+Fresh root execution also restores exact immutable inputs from earlier interrupted
+roots admitted against the same unfinished Context turn. This includes a first
+Run with no canonical head and an executor fenced after tool rounds. Root identity,
+Session, branch and authority epochs remain checked; explicitly revoked Context is
+not reintroduced. The immutable Run admission stores an indexed recovery scope
+(turn and authority epochs) on the existing Run row. After the opening transaction
+releases its Session fence, recovery planning binds that captured scope directly
+to its index. The locked admission read performs only its existing occupancy and
+capture checks; it does not join historical Runs to a dynamically computed scope.
+A healthy root adds one body-free scoped metadata lookup, whose base-table reads
+are independent of retired history. Only a nonempty recovery plan reserves its
+transfer/decode and actual input-token cost and then loads complete, hash-validated
+openings in one query. Old turns and
+ineligible epochs are excluded before either budget applies. At most 200 recent
+inputs, 32 MiB of stored openings and 256 KiB of serialized input are recovered,
+in admission order. Inputs outside that window stay in their immutable openings;
+a required runtime observation explicitly reports incomplete accepted-request
+history and unknown external effects. The model must explain missing context and
+obtain the needed details before acting, rather than claim complete recall. This
+bounded recovery does not block the next Context commit or poison the Session.
+Recovered inputs are part of the new Run's delta, not its already-committed prefix;
+its normal atomic terminal commit
+advances the turn and prevents duplicate recovery. Idle compaction preserves the
+unfinished turn. This recovery remembers accepted requests; it does not recreate
+uncommitted assistant/tool messages, infer external effects, or adopt executable
+checkpoint custody. A required runtime observation exposes that execution history
+is unavailable and external effects are unknown, requiring verification before
+repeating actions. Tools must obtain fresh execution authority as usual.
 
 Selected Web detail reads use `GET /sessions/{id}/transcript?scope=conversation`.
 The transcript owner composes committed root/runless history and immutable root

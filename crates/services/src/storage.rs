@@ -106,7 +106,7 @@ pub const AGENT_ID_LEN: usize = 255;
 pub const AGENT_EVENT_ID_LEN: usize = 128;
 static CORE_SCHEMA_INIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 const CORE_SCHEMA_CONTRACT_COMPONENT: &str = "astra-core";
-pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-11-29-v134";
+pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-01-v135";
 
 /// Serialize text for durable storage without buffering beyond its byte budget.
 pub(crate) fn encode_bounded_json<T: serde::Serialize>(
@@ -212,6 +212,9 @@ const AGENT_RUNS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS agent_runs (
     start_request_fingerprint VARCHAR(64) NULL,
     opening_hash VARCHAR(64) NULL,
     context_admission_hash VARCHAR(64) NULL,
+    context_recovery_scope VARCHAR(96) NULL,
+    context_recovery_bytes BIGINT NULL,
+    context_input_bytes BIGINT NULL,
     terminal_receipt_json LONGTEXT NULL,
     terminal_at DATETIME(6) NULL,
     work_id VARCHAR(64) NULL,
@@ -247,6 +250,7 @@ const AGENT_RUNS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS agent_runs (
     INDEX idx_agent_runs_owner_retry_of (user_id, retry_of),
     INDEX idx_agent_runs_owner_lease (owner_pod_id, owner_lease_expires_at),
     INDEX idx_agent_runs_session_lease (user_id, session_id, owner_lease_expires_at),
+    INDEX idx_agent_runs_context_recovery (user_id, session_id, context_recovery_scope, created_at, run_id),
     INDEX idx_agent_runs_session_activity (user_id, session_id, status, waiting_for),
     INDEX idx_agent_runs_owner_work_branch_created (
         user_id, work_id, work_branch_id, created_at, run_id
@@ -262,6 +266,9 @@ const AGENT_RUNS_RUNTIME_AUTHORITY_COLUMNS: &[&str] = &[
     "start_request_fingerprint",
     "opening_hash",
     "context_admission_hash",
+    "context_recovery_scope",
+    "context_recovery_bytes",
+    "context_input_bytes",
     "terminal_receipt_json",
     "terminal_at",
 ];
@@ -2180,6 +2187,16 @@ async fn verify_agent_runs_canonical_schema(
 
     let expected_indexes: &[(&str, &[&str])] = &[
         ("PRIMARY", &["user_id", "run_id"]),
+        (
+            "idx_agent_runs_context_recovery",
+            &[
+                "user_id",
+                "session_id",
+                "context_recovery_scope",
+                "created_at",
+                "run_id",
+            ],
+        ),
         ("uq_agent_runs_run_id", &["run_id"]),
         (
             "idx_agent_runs_user_updated_run",

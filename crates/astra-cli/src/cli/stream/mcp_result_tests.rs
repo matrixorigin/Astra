@@ -208,6 +208,7 @@ async fn callback_through_pipeline(
         deferred_activations_by_call_id: &HashMap::new(),
         runtime_control_calls_by_id: &HashMap::new(),
         edge_tool_round: &edge_results,
+        assistant_content: "",
         reasoning_content: "",
         reasoning_signature: "",
         messages: &mut messages,

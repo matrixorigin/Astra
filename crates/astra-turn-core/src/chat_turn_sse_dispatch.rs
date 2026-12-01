@@ -3202,6 +3202,7 @@ mod tests {
             &accum.reasoning_content,
             &accum.reasoning_signature,
             true,
+            &accum.full_text,
         );
         assert_eq!(
             msg["reasoning_signature"].as_str(),

@@ -14781,7 +14781,28 @@ impl DatabaseRunStateStore {
         record: &DurableRunRecord,
         retry_scope: &str,
         null_shape: &[bool],
+        encoded_opening: Option<&EncodedRunOpening>,
     ) -> Result<sqlx::mysql::MySqlQueryResult, sqlx::Error> {
+        let recovery_scope = record
+            .opening
+            .loaded()
+            .map_err(sqlx::Error::Protocol)?
+            .and_then(DurableRunOpening::context_authority)
+            .map(crate::session_context_coordinator::RunContextAuthority::input_recovery_scope);
+        let recovery_bytes = recovery_scope.as_ref().and(encoded_opening).map(|opening| {
+            (opening.events_json.len() + opening.context_json.as_ref().map_or(0, String::len))
+                as i64
+        });
+        let input_bytes = record
+            .opening
+            .loaded()
+            .map_err(sqlx::Error::Protocol)?
+            .and_then(DurableRunOpening::input)
+            .filter(|input| input.context_authority.is_some())
+            .map(|input| astra_turn_types::json_serialized_len(&input.original_input))
+            .transpose()
+            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?
+            .map(|bytes| bytes as i64);
         let insert_sql = matrixone_statement_with_null_shape(
             "INSERT INTO agent_runs
              (run_id, user_id, session_id, parent_run_id, root_run_id, ancestor_path, depth,
@@ -14791,11 +14812,11 @@ impl DatabaseRunStateStore {
               total_prompt_tokens, total_completion_tokens, total_tool_calls,
               agent_binding_id, agent_binding_name, agent_binding_schema_version,
               model_offering_id, resolved_model_name,
-              runtime_profile, start_request_fingerprint, opening_hash, context_admission_hash,
+              runtime_profile, start_request_fingerprint, opening_hash, context_admission_hash, context_recovery_scope, context_recovery_bytes, context_input_bytes,
               work_id, work_branch_id, work_graph_revision,
               work_item_id, work_item_revision, work_item_attempt_id,
               created_at, updated_at, terminal_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(6), INTERVAL ? MICROSECOND), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(6), NOW(6), CASE WHEN CAST(? AS SIGNED) = 1 THEN NOW(6) ELSE NULL END)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(6), INTERVAL ? MICROSECOND), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(6), NOW(6), CASE WHEN CAST(? AS SIGNED) = 1 THEN NOW(6) ELSE NULL END)",
             null_shape.iter().copied(),
         );
         sqlx::query(insert_sql)
@@ -14844,6 +14865,9 @@ impl DatabaseRunStateStore {
             .bind(&record.start_request_fingerprint)
             .bind(&record.opening_hash)
             .bind(&record.context_admission_hash)
+            .bind(&recovery_scope)
+            .bind(recovery_bytes)
+            .bind(input_bytes)
             .bind(
                 record
                     .work_binding
@@ -16255,6 +16279,9 @@ impl DatabaseRunStateStore {
             record.start_request_fingerprint.is_some(),
             record.opening_hash.is_some(),
             record.context_admission_hash.is_some(),
+            record.context_admission_hash.is_some(),
+            record.context_admission_hash.is_some(),
+            record.context_admission_hash.is_some(),
             work_binding_present,
             work_binding_present,
             work_binding_present,
@@ -16270,7 +16297,13 @@ impl DatabaseRunStateStore {
         // Carry its original, conservative lease window out of the transaction.
         let authority = DurableRunStartAuthority::before_creation(&record, Some(self.lease_ttl))?;
         let insert_result = match self
-            .insert_run_row_tx(&mut tx, &record, &retry_scope, &run_insert_null_shape)
+            .insert_run_row_tx(
+                &mut tx,
+                &record,
+                &retry_scope,
+                &run_insert_null_shape,
+                encoded_opening.as_ref(),
+            )
             .await
         {
             Ok(result) => result,
