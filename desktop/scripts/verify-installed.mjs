@@ -109,9 +109,9 @@ try {
     button.focus()
     button.click()
   })()`)
-  await waitFor('Boolean(document.querySelector(".ant-drawer-open .settings-build-info"))', '设置抽屉未打开。')
-  await evaluate('document.querySelector(".settings-build-info").scrollIntoView({ block: "center" })')
-  const settingsText = await evaluate('document.querySelector(".settings-build-info").textContent')
+  await waitFor('Boolean(document.querySelector(".ant-drawer-open .settings-version-button"))', '设置抽屉未打开。')
+  await evaluate('document.querySelector(".settings-version-button").scrollIntoView({ block: "center" })')
+  const settingsText = await evaluate('document.querySelector(".settings-version-button").textContent')
   const expectedText = `桌面版 ${manifest.version} · ${manifest.commit.short}`
   if (!settingsText.includes(expectedText)) throw new Error(`设置页未显示预期构建信息：${expectedText}`)
   await screenshot('settings-1440', 1440, 900)
