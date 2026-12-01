@@ -317,11 +317,37 @@ fn path_resolution_failed(
     ToolResult::error(message)
 }
 
-fn resolve_existing_path_for_tool(
+/// Existing targets take the same direct lookup in both modes. A live invocation
+/// yields during recovery scans so its transport can deliver a stop on one worker.
+#[derive(Clone, Copy)]
+pub enum FileDiscovery<'a> {
+    Inline,
+    Cooperative(Option<&'a CancellationToken>),
+}
+
+impl FileDiscovery<'_> {
+    pub fn check_cancelled(self, tool: &str) -> Result<(), ToolResult> {
+        if let Self::Cooperative(Some(token)) = self
+            && token.is_cancelled()
+        {
+            return Err(crate::cancelled_tool_result(tool, false));
+        }
+        Ok(())
+    }
+}
+
+fn inline_lookup<T>(future: impl std::future::Future<Output = T>) -> T {
+    use futures::FutureExt;
+    future
+        .now_or_never()
+        .expect("inline file discovery does not suspend")
+}
+
+async fn resolve_existing_path_for_tool(
     workspace_root: &Path,
     path_str: &str,
     tool_name: &str,
-    cancel: Option<&CancellationToken>,
+    discovery: FileDiscovery<'_>,
 ) -> Result<PathBuf, ToolResult> {
     let path = resolve_path(workspace_root, path_str).map_err(ToolResult::error)?;
     if path.exists() {
@@ -336,16 +362,17 @@ fn resolve_existing_path_for_tool(
             path_str,
             tool_name,
             PATH_CANDIDATE_ENTRY_LIMIT,
-            cancel,
-        )?,
+            discovery,
+        )
+        .await?,
     ))
 }
 
-fn resolve_write_target_path(
+async fn resolve_write_target_path(
     workspace_root: &Path,
     path_str: &str,
     tool_name: &str,
-    cancel: Option<&CancellationToken>,
+    discovery: FileDiscovery<'_>,
 ) -> Result<PathBuf, ToolResult> {
     let path = resolve_path(workspace_root, path_str).map_err(ToolResult::error)?;
     let Some(parent) = path.parent() else {
@@ -359,8 +386,9 @@ fn resolve_write_target_path(
         path_str,
         tool_name,
         PATH_CANDIDATE_ENTRY_LIMIT,
-        cancel,
-    )?;
+        discovery,
+    )
+    .await?;
     if candidates.is_empty() {
         return Ok(path);
     }
@@ -372,12 +400,12 @@ fn resolve_write_target_path(
     ))
 }
 
-fn workspace_file_identity_candidates(
+async fn workspace_file_identity_candidates(
     workspace_root: &Path,
     requested: &str,
     tool_name: &str,
     entry_limit: usize,
-    cancel: Option<&CancellationToken>,
+    discovery: FileDiscovery<'_>,
 ) -> Result<Vec<String>, ToolResult> {
     let requested_path = Path::new(requested);
     if requested_path.is_absolute() {
@@ -392,14 +420,20 @@ fn workspace_file_identity_candidates(
     let mut best_suffix_len = 0usize;
     let mut candidates = Vec::new();
     let mut pending = vec![workspace_root.to_path_buf()];
-    let mut visited = 0;
+    let mut visited = 0usize;
     while let Some(dir) = pending.pop() {
-        check_path_candidate_budget(tool_name, deadline, cancel)?;
+        if visited > 0 && matches!(discovery, FileDiscovery::Cooperative(_)) {
+            tokio::task::yield_now().await;
+        }
+        check_path_candidate_budget(tool_name, deadline, discovery)?;
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
         for entry in entries {
-            check_path_candidate_budget(tool_name, deadline, cancel)?;
+            if visited.is_multiple_of(32) && matches!(discovery, FileDiscovery::Cooperative(_)) {
+                tokio::task::yield_now().await;
+            }
+            check_path_candidate_budget(tool_name, deadline, discovery)?;
             if visited >= entry_limit {
                 return Err(path_candidate_budget_exhausted(tool_name));
             }
@@ -439,7 +473,7 @@ fn workspace_file_identity_candidates(
             candidates.push(relative.to_string_lossy().into_owned());
         }
     }
-    check_path_candidate_budget(tool_name, deadline, cancel)?;
+    check_path_candidate_budget(tool_name, deadline, discovery)?;
     candidates.sort_unstable();
     candidates.dedup();
     candidates.truncate(8);
@@ -449,11 +483,9 @@ fn workspace_file_identity_candidates(
 fn check_path_candidate_budget(
     tool_name: &str,
     deadline: Instant,
-    cancel: Option<&CancellationToken>,
+    discovery: FileDiscovery<'_>,
 ) -> Result<(), ToolResult> {
-    if cancel.is_some_and(CancellationToken::is_cancelled) {
-        return Err(crate::cancelled_tool_result(tool_name, false));
-    }
+    discovery.check_cancelled(tool_name)?;
     if Instant::now() >= deadline {
         return Err(path_candidate_budget_exhausted(tool_name));
     }
@@ -492,21 +524,27 @@ fn should_skip_path_identity_dir(path: &Path) -> bool {
 }
 
 pub fn read_file(workspace_root: &Path, args: &Value) -> ToolResult {
-    read_file_with_cancel(workspace_root, args, None)
+    inline_lookup(read_file_with_discovery(
+        workspace_root,
+        args,
+        FileDiscovery::Inline,
+    ))
 }
 
-pub(crate) fn read_file_with_cancel(
+pub(crate) async fn read_file_with_discovery(
     workspace_root: &Path,
     args: &Value,
-    cancel: Option<&CancellationToken>,
+    discovery: FileDiscovery<'_>,
 ) -> ToolResult {
-    read_file_inner(workspace_root, args, cancel).with_native_recovery_model_projection()
+    read_file_inner(workspace_root, args, discovery)
+        .await
+        .with_native_recovery_model_projection()
 }
 
-fn read_file_inner(
+async fn read_file_inner(
     workspace_root: &Path,
     args: &Value,
-    cancel: Option<&CancellationToken>,
+    discovery: FileDiscovery<'_>,
 ) -> ToolResult {
     if let Err(error) = validate_read_file_args(args) {
         return caller_correctable_no_effect(
@@ -531,7 +569,14 @@ fn read_file_inner(
             crate::internal_artifacts::internal_tool_result_artifact_access_error("read_file"),
         );
     }
-    let path = match resolve_existing_path_for_tool(workspace_root, path_str, "read_file", cancel) {
+    let path = match resolve_existing_path_for_tool(
+        workspace_root,
+        path_str,
+        "read_file",
+        discovery,
+    )
+    .await
+    {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -1046,13 +1091,17 @@ pub fn prepare_write_file(
     workspace_root: &Path,
     args: &Value,
 ) -> Result<PreparedWriteFile, ToolResult> {
-    prepare_write_file_with_cancel(workspace_root, args, None)
+    inline_lookup(prepare_write_file_with_discovery(
+        workspace_root,
+        args,
+        FileDiscovery::Inline,
+    ))
 }
 
-fn prepare_write_file_with_cancel(
+pub async fn prepare_write_file_with_discovery(
     workspace_root: &Path,
     args: &Value,
-    cancel: Option<&CancellationToken>,
+    discovery: FileDiscovery<'_>,
 ) -> Result<PreparedWriteFile, ToolResult> {
     let Some(input) = args.as_object() else {
         return Err(ToolResult::error(
@@ -1082,7 +1131,7 @@ fn prepare_write_file_with_cancel(
             ));
         }
     };
-    let path = resolve_write_target_path(workspace_root, path_str, "write_file", cancel)?;
+    let path = resolve_write_target_path(workspace_root, path_str, "write_file", discovery).await?;
     // Content normalization is part of the invocation contract.  Base it on
     // the path spelling the caller supplied, not on a second canonical path
     // resolution.  The owner has already resolved and authorized `path`; a
@@ -1106,16 +1155,23 @@ fn prepare_write_file_with_cancel(
 }
 
 pub fn write_file(workspace_root: &Path, args: &Value) -> ToolResult {
-    write_file_with_cancel(workspace_root, args, None)
+    inline_lookup(write_file_with_discovery(
+        workspace_root,
+        args,
+        FileDiscovery::Inline,
+    ))
 }
 
-pub(crate) fn write_file_with_cancel(
+pub(crate) async fn write_file_with_discovery(
     workspace_root: &Path,
     args: &Value,
-    cancel: Option<&CancellationToken>,
+    discovery: FileDiscovery<'_>,
 ) -> ToolResult {
-    match prepare_write_file_with_cancel(workspace_root, args, cancel) {
-        Ok(prepared) => prepared.apply(),
+    match prepare_write_file_with_discovery(workspace_root, args, discovery).await {
+        Ok(prepared) => match discovery.check_cancelled("write_file") {
+            Ok(()) => prepared.apply(),
+            Err(error) => error,
+        },
         Err(error) => error,
     }
 }
@@ -1436,26 +1492,32 @@ pub fn prepare_str_replace(
     workspace_root: &Path,
     args: &Value,
 ) -> Result<PreparedStrReplace, ToolResult> {
-    prepare_str_replace_with_cancel(workspace_root, args, None)
+    inline_lookup(prepare_str_replace_with_discovery(
+        workspace_root,
+        args,
+        FileDiscovery::Inline,
+    ))
 }
 
-fn prepare_str_replace_with_cancel(
+pub async fn prepare_str_replace_with_discovery(
     workspace_root: &Path,
     args: &Value,
-    cancel: Option<&CancellationToken>,
+    discovery: FileDiscovery<'_>,
 ) -> Result<PreparedStrReplace, ToolResult> {
-    prepare_str_replace_inner(workspace_root, args, cancel)
+    prepare_str_replace_inner(workspace_root, args, discovery)
+        .await
         .map_err(ToolResult::with_workspace_mutation_not_applied)
 }
 
-fn prepare_str_replace_inner(
+async fn prepare_str_replace_inner(
     workspace_root: &Path,
     args: &Value,
-    cancel: Option<&CancellationToken>,
+    discovery: FileDiscovery<'_>,
 ) -> Result<PreparedStrReplace, ToolResult> {
     let args = validated_single_edit_args(args)?;
     let path_str = args["path"].as_str().expect("validated single-edit path");
-    let path = resolve_existing_path_for_tool(workspace_root, path_str, "str_replace", cancel)?;
+    let path =
+        resolve_existing_path_for_tool(workspace_root, path_str, "str_replace", discovery).await?;
     let content = std::fs::read_to_string(&path)
         .map_err(|error| ToolResult::error(format!("Error: Cannot read file: {error}")))?;
     PreparedStrReplace::from_authorized_preimage(path, content, &args)
@@ -1578,23 +1640,30 @@ impl PreparedStrReplace {
     }
 }
 pub fn str_replace(workspace_root: &Path, args: &Value) -> ToolResult {
-    str_replace_with_cancel(workspace_root, args, None)
+    inline_lookup(str_replace_with_discovery(
+        workspace_root,
+        args,
+        FileDiscovery::Inline,
+    ))
 }
 
-pub(crate) fn str_replace_with_cancel(
+pub(crate) async fn str_replace_with_discovery(
     workspace_root: &Path,
     args: &Value,
-    cancel: Option<&CancellationToken>,
+    discovery: FileDiscovery<'_>,
 ) -> ToolResult {
     let args = match normalize_str_replace_invocation_args(args) {
         Ok(args) => args,
         Err(error) => return error,
     };
     if args.get("edits").and_then(Value::as_array).is_some() {
-        return multi_path_edit(workspace_root, &args, cancel);
+        return multi_path_edit(workspace_root, &args, discovery).await;
     }
-    match prepare_str_replace_with_cancel(workspace_root, &args, cancel) {
-        Ok(prepared) => prepared.apply(),
+    match prepare_str_replace_with_discovery(workspace_root, &args, discovery).await {
+        Ok(prepared) => match discovery.check_cancelled("str_replace") {
+            Ok(()) => prepared.apply(),
+            Err(error) => error,
+        },
         Err(error) => error,
     }
 }
@@ -1658,19 +1727,24 @@ pub fn prepare_multi_edit(
     workspace_root: &Path,
     args: &Value,
 ) -> Result<PreparedMultiEdit, ToolResult> {
-    prepare_multi_edit_with_cancel(workspace_root, args, None)
+    inline_lookup(prepare_multi_edit_with_discovery(
+        workspace_root,
+        args,
+        FileDiscovery::Inline,
+    ))
 }
 
-fn prepare_multi_edit_with_cancel(
+pub async fn prepare_multi_edit_with_discovery(
     workspace_root: &Path,
     args: &Value,
-    cancel: Option<&CancellationToken>,
+    discovery: FileDiscovery<'_>,
 ) -> Result<PreparedMultiEdit, ToolResult> {
     // This phase only resolves and validates inputs and reads preimages. It
     // cannot mutate the workspace; its boundary is therefore the source of
     // the no-effect fact for every preparation failure, including failures
     // that do not have a caller-recovery classification.
-    prepare_multi_edit_inner(workspace_root, args, cancel)
+    prepare_multi_edit_inner(workspace_root, args, discovery)
+        .await
         .map_err(ToolResult::with_workspace_mutation_not_applied)
 }
 
@@ -1693,14 +1767,15 @@ fn batch_arguments(args: &Value) -> Result<(&str, &[Value]), ToolResult> {
     Ok((path_str, edits))
 }
 
-fn prepare_multi_edit_inner(
+async fn prepare_multi_edit_inner(
     workspace_root: &Path,
     args: &Value,
-    cancel: Option<&CancellationToken>,
+    discovery: FileDiscovery<'_>,
 ) -> Result<PreparedMultiEdit, ToolResult> {
     let args = normalize_str_replace_args(args).map_err(ToolResult::error)?;
     let path_str = batch_arguments(&args)?.0;
-    let path = resolve_existing_path_for_tool(workspace_root, path_str, "multi_edit", cancel)?;
+    let path =
+        resolve_existing_path_for_tool(workspace_root, path_str, "multi_edit", discovery).await?;
     let content = std::fs::read_to_string(&path)
         .map_err(|error| ToolResult::error(format!("Error: Cannot read file: {error}")))?;
     PreparedMultiEdit::from_authorized_preimage(path, content, &args)
@@ -1926,11 +2001,24 @@ pub fn prepare_delete_file(
     workspace_root: &Path,
     args: &Value,
 ) -> Result<PreparedDeleteFile, ToolResult> {
+    inline_lookup(prepare_delete_file_with_discovery(
+        workspace_root,
+        args,
+        FileDiscovery::Inline,
+    ))
+}
+
+pub async fn prepare_delete_file_with_discovery(
+    workspace_root: &Path,
+    args: &Value,
+    discovery: FileDiscovery<'_>,
+) -> Result<PreparedDeleteFile, ToolResult> {
     let path_str = match args.get("path").and_then(|v| v.as_str()) {
         Some(p) => p,
         None => return Err(ToolResult::error("Error: Missing 'path' parameter".into())),
     };
-    let path = resolve_existing_path_for_tool(workspace_root, path_str, "delete_file", None)?;
+    let path =
+        resolve_existing_path_for_tool(workspace_root, path_str, "delete_file", discovery).await?;
 
     if !path.exists() {
         return Err(ToolResult::error(format!(
@@ -1957,28 +2045,37 @@ pub fn prepare_delete_file(
 }
 
 pub fn delete_file(workspace_root: &Path, args: &Value) -> ToolResult {
-    delete_file_with_cancel(workspace_root, args, None)
+    inline_lookup(delete_file_with_discovery(
+        workspace_root,
+        args,
+        FileDiscovery::Inline,
+    ))
 }
 
-pub(crate) fn delete_file_with_cancel(
+pub(crate) async fn delete_file_with_discovery(
     workspace_root: &Path,
     args: &Value,
-    cancel: Option<&CancellationToken>,
+    discovery: FileDiscovery<'_>,
 ) -> ToolResult {
     let path_str = match args.get("path").and_then(|v| v.as_str()) {
         Some(p) => p,
         None => return ToolResult::error("Error: Missing 'path' parameter".into()),
     };
-    let path = match resolve_existing_path_for_tool(workspace_root, path_str, "delete_file", cancel)
-    {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
+    let path =
+        match resolve_existing_path_for_tool(workspace_root, path_str, "delete_file", discovery)
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
 
     if !path.exists() {
         return ToolResult::error(format!("Error: File not found: {path_str}"));
     }
 
+    if let Err(error) = discovery.check_cancelled("delete_file") {
+        return error;
+    }
     match std::fs::remove_file(&path) {
         Ok(()) => ToolResult::text(format!("Successfully deleted {path_str}"))
             .with_workspace_mutation_applied(),
@@ -2044,16 +2141,23 @@ pub fn list_dir(workspace_root: &Path, args: &Value) -> ToolResult {
 /// Each edit must have `old_str` and `new_str`. All edits are validated
 /// first (no partial application). `old_str` must match exactly once.
 pub fn multi_edit(workspace_root: &Path, args: &Value) -> ToolResult {
-    multi_edit_with_cancel(workspace_root, args, None)
+    inline_lookup(multi_edit_with_discovery(
+        workspace_root,
+        args,
+        FileDiscovery::Inline,
+    ))
 }
 
-pub(crate) fn multi_edit_with_cancel(
+pub(crate) async fn multi_edit_with_discovery(
     workspace_root: &Path,
     args: &Value,
-    cancel: Option<&CancellationToken>,
+    discovery: FileDiscovery<'_>,
 ) -> ToolResult {
-    match prepare_multi_edit_with_cancel(workspace_root, args, cancel) {
-        Ok(prepared) => prepared.apply(),
+    match prepare_multi_edit_with_discovery(workspace_root, args, discovery).await {
+        Ok(prepared) => match discovery.check_cancelled("multi_edit") {
+            Ok(()) => prepared.apply(),
+            Err(error) => error,
+        },
         Err(error) => error,
     }
 }
@@ -2212,13 +2316,16 @@ impl PreparedMultiPathEdit {
     }
 }
 
-fn multi_path_edit(
+async fn multi_path_edit(
     workspace_root: &Path,
     args: &Value,
-    cancel: Option<&CancellationToken>,
+    discovery: FileDiscovery<'_>,
 ) -> ToolResult {
-    match prepare_multi_path_edit_with_cancel(workspace_root, args, cancel) {
-        Ok(prepared) => prepared.apply(),
+    match prepare_multi_path_edit_with_discovery(workspace_root, args, discovery).await {
+        Ok(prepared) => match discovery.check_cancelled("str_replace") {
+            Ok(()) => prepared.apply(),
+            Err(error) => error,
+        },
         Err(error) => error,
     }
 }
@@ -2267,13 +2374,17 @@ pub fn prepare_multi_path_edit(
     workspace_root: &Path,
     args: &Value,
 ) -> Result<PreparedMultiPathEdit, ToolResult> {
-    prepare_multi_path_edit_with_cancel(workspace_root, args, None)
+    inline_lookup(prepare_multi_path_edit_with_discovery(
+        workspace_root,
+        args,
+        FileDiscovery::Inline,
+    ))
 }
 
-fn prepare_multi_path_edit_with_cancel(
+pub async fn prepare_multi_path_edit_with_discovery(
     workspace_root: &Path,
     args: &Value,
-    cancel: Option<&CancellationToken>,
+    discovery: FileDiscovery<'_>,
 ) -> Result<PreparedMultiPathEdit, ToolResult> {
     let args = normalize_str_replace_args(args).map_err(ToolResult::error)?;
     let top_path = args.get("path").and_then(Value::as_str);
@@ -2307,11 +2418,10 @@ fn prepare_multi_path_edit_with_cancel(
         if allow_structural_change {
             scoped.insert("allow_structural_change".to_string(), Value::Bool(true));
         }
-        prepared.push(prepare_multi_edit_with_cancel(
-            workspace_root,
-            &Value::Object(scoped),
-            cancel,
-        )?);
+        prepared.push(
+            prepare_multi_edit_with_discovery(workspace_root, &Value::Object(scoped), discovery)
+                .await?,
+        );
     }
 
     PreparedMultiPathEdit::from_authorized_edits(prepared)
@@ -5767,15 +5877,21 @@ mod tests {
         assert!(!tmp.path().join("del.txt").exists());
     }
 
-    #[test]
-    fn path_candidate_budget_counts_empty_directories() {
+    #[tokio::test]
+    async fn path_candidate_budget_counts_empty_directories() {
         let tmp = TempDir::new().unwrap();
         for index in 0..3 {
             std::fs::create_dir(tmp.path().join(format!("dir-{index}"))).unwrap();
         }
-        let error =
-            workspace_file_identity_candidates(tmp.path(), "missing.txt", "read_file", 2, None)
-                .unwrap_err();
+        let error = workspace_file_identity_candidates(
+            tmp.path(),
+            "missing.txt",
+            "read_file",
+            2,
+            FileDiscovery::Cooperative(None),
+        )
+        .await
+        .unwrap_err();
         assert!(
             error.output.contains("workspace path search limit"),
             "{}",
@@ -5788,15 +5904,27 @@ mod tests {
         assert_eq!(evidence.cause, astra_core::ToolFailureCause::ScopeTooBroad);
         assert_eq!(metadata["execution_started"], false);
         assert!(
-            workspace_file_identity_candidates(tmp.path(), "missing.txt", "read_file", 3, None)
-                .unwrap()
-                .is_empty()
+            workspace_file_identity_candidates(
+                tmp.path(),
+                "missing.txt",
+                "read_file",
+                3,
+                FileDiscovery::Cooperative(None)
+            )
+            .await
+            .unwrap()
+            .is_empty()
         );
     }
 
-    #[test]
-    fn path_candidate_traversal_checks_deadline_and_cancellation() {
-        let error = check_path_candidate_budget("read_file", Instant::now(), None).unwrap_err();
+    #[tokio::test]
+    async fn path_candidate_traversal_checks_deadline_and_cancellation() {
+        let error = check_path_candidate_budget(
+            "read_file",
+            Instant::now(),
+            FileDiscovery::Cooperative(None),
+        )
+        .unwrap_err();
         assert!(
             error.output.contains("workspace path search limit"),
             "{}",
@@ -5810,8 +5938,9 @@ mod tests {
             "missing.txt",
             "read_file",
             2,
-            Some(&cancel),
+            FileDiscovery::Cooperative(Some(&cancel)),
         )
+        .await
         .unwrap_err();
         assert!(
             error.output.to_lowercase().contains("cancel"),

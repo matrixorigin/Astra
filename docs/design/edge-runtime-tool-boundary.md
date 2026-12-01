@@ -258,8 +258,13 @@ redaction and session-owned artifact handling remain in force.
 The shared default file executor caps text inputs to `read_file` and `symbols`
 at 10 MiB. Range and outline reads through this executor use the complete bounded
 source for line numbering and redaction. For larger text files, use `grep` over
-a narrow scope or inspect a smaller source. Missing relative paths can trigger
-a candidate search. This search visits at most 20,000 directory entries, checks
+a narrow scope or inspect a smaller source. Content-mode grep keeps a bounded
+window around a match in a captured long line, after credential redaction.
+Missing relative paths can trigger
+a candidate search. An async invocation yields during enumeration so a transport
+sharing its worker can deliver cancellation. The Server checks the invocation
+token again before publishing a prepared file mutation and recording it in the
+journal. This search visits at most 20,000 directory entries, checks
 a two-second budget between filesystem operations, and observes the invocation
 cancellation token when supplied. An exhausted search returns an error before
 any file mutation.

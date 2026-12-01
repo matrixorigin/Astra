@@ -2304,8 +2304,21 @@ async fn grep_at_authorized_path_with_rg(
         }
     };
     sort_grep_result_lines(&mut lines, &request, sort_mode, &gitignored_paths);
+    let display_regex = std::cell::OnceCell::new();
     for line in &mut lines {
-        *line = compact_grep_output_line(&render_grep_result_line(line, output_mode));
+        let rendered = render_grep_result_line(line, output_mode);
+        *line = if output_mode == SearchOutputMode::Content
+            && rendered.chars().nth(GREP_MAX_RENDERED_LINE_CHARS).is_some()
+        {
+            let regex = display_regex.get_or_init(|| build_search_regex(&request, multiline).ok());
+            compact_matching_grep_line(
+                &rendered,
+                extract_search_result_path(line, output_mode).as_deref(),
+                regex.as_ref(),
+            )
+        } else {
+            compact_grep_output_line(&rendered)
+        };
     }
     if lines.is_empty() {
         return search_process_result(
@@ -3302,13 +3315,43 @@ fn normalize_grep_output_line(line: &str, output_mode: SearchOutputMode) -> Stri
     }
 }
 
+/// Both backends pass their capture through live redaction before rendering.
+fn compact_matching_grep_line(line: &str, path: Option<&str>, regex: Option<&Regex>) -> String {
+    let Some((prefix, contents)) = path.and_then(|path| {
+        let suffix = line.strip_prefix(path)?.strip_prefix(':')?;
+        let (line_number, contents) = suffix.split_once(':')?;
+        if !line_number.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        Some((&line[..line.len() - contents.len()], contents))
+    }) else {
+        return compact_grep_output_line(line);
+    };
+    let Some(found) = regex.and_then(|re| re.find(contents)) else {
+        return compact_grep_output_line(line);
+    };
+    let budget = GREP_MAX_RENDERED_LINE_CHARS.saturating_sub(prefix.chars().count() + 1);
+    if budget == 0 {
+        return compact_grep_output_line(line);
+    }
+    // Reserve most of the window for the match and its trailing record fields.
+    let start = contents[..found.start()]
+        .char_indices()
+        .rev()
+        .nth(budget / 4)
+        .map_or(0, |(offset, _)| offset);
+    let window: String = contents[start..].chars().take(budget).collect();
+    let omitted = if start > 0 { "…" } else { "" };
+    format!("{prefix}{omitted}{window}\n[grep line truncated around the match]")
+}
+
 pub fn compact_grep_output_line(line: &str) -> String {
     if line.chars().count() <= GREP_MAX_RENDERED_LINE_CHARS {
         return line.to_string();
     }
     let prefix: String = line.chars().take(GREP_MAX_RENDERED_LINE_CHARS).collect();
     format!(
-        "{prefix}\n[grep line truncated at {GREP_MAX_RENDERED_LINE_CHARS} chars — use read_file with a targeted range or parse structured JSON instead of returning the whole matching line]"
+        "{prefix}\n[grep line truncated at {GREP_MAX_RENDERED_LINE_CHARS} chars — narrow the search pattern to the detail you need]"
     )
 }
 
@@ -3658,7 +3701,7 @@ async fn run_grep_with_rg_program(
         .arg("--color")
         .arg("never")
         .arg("--max-columns")
-        .arg("500")
+        .arg(RAW_GREP_OUTPUT_LIMIT.to_string())
         .arg("--max-columns-preview");
 
     match request.output_mode {
@@ -5233,6 +5276,44 @@ mod tests {
         assert_eq!(fields["execution_fact"], "executed");
         assert_eq!(fields["side_effects_maybe"], false);
         assert!(!crate::execution_outcome::outcome_is_unknown(Some(&fields)));
+    }
+
+    #[tokio::test]
+    async fn oversized_log_match_after_long_prefix_is_visible_on_both_backends() {
+        use std::io::Write as _;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("large.log");
+        let mut file = std::fs::File::create(&path).unwrap();
+        let padding = "x".repeat(1023) + "\n";
+        for _ in 0..10 * 1024 {
+            file.write_all(padding.as_bytes()).unwrap();
+        }
+        let synthetic_token = format!("hf_{}", "A".repeat(34));
+        writeln!(
+            file,
+            "{} request-42 outcome=ok {synthetic_token}",
+            "界".repeat(1800)
+        )
+        .unwrap();
+        drop(file);
+        let ctx = crate::ToolContext::test(dir.path());
+        let args =
+            serde_json::json!({"path":"large.log","pattern":"request-42","output_mode":"content"});
+        for prefer_rg in [false, true] {
+            if prefer_rg && !ripgrep_available() {
+                continue;
+            }
+            let result = grep_at_authorized_path_with_rg(&ctx, &args, &path, "rg", prefer_rg).await;
+            assert!(!result.is_error, "{}", result.output);
+            assert!(result.output.contains("10241:"), "{}", result.output);
+            assert!(
+                result.output.contains("request-42 outcome=ok"),
+                "{}",
+                result.output
+            );
+            assert!(!result.output.contains(&synthetic_token));
+            assert!(result.output.chars().count() < 1500);
+        }
     }
 
     #[tokio::test]
