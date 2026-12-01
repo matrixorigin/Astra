@@ -11,8 +11,9 @@ use std::fs::{File, OpenOptions};
 #[cfg(test)]
 use std::future::Future;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::fd::FromRawFd;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -506,18 +507,17 @@ fn poll_fd(fd: i32, events: i16, timeout_ms: i32) -> io::Result<bool> {
 }
 
 fn readiness_channel() -> io::Result<(File, File)> {
-    use std::os::fd::OwnedFd;
     // A connected pair, not a pipe: the child writes readiness and then reads
     // the parent's acceptance. Both ends are close-on-exec until the child
     // end is passed across `exec`.
-    let (parent, child) = std::os::unix::net::UnixStream::pair()?;
+    let (parent, child) = UnixStream::pair()?;
     Ok((
         File::from(OwnedFd::from(parent)),
         File::from(OwnedFd::from(child)),
     ))
 }
 
-pub fn prepare_child() -> io::Result<()> {
+pub fn prepare_child() -> io::Result<String> {
     let dir = PathBuf::from(std::env::var(STATE_DIR_ENV).map_err(|_| {
         io::Error::new(
             ErrorKind::InvalidInput,
@@ -540,7 +540,18 @@ pub fn prepare_child() -> io::Result<()> {
         .map_err(|_| io::Error::other("runner instance lock poisoned"))? = Some(lock);
     let log = dir.join("edge.log");
     rotate_log(&log)?;
-    redirect_stdio(&log)
+    // stdin is a private socket from the starting command. Require its final
+    // delimiter so a parent that exits mid-write cannot publish a partial token.
+    let mut token = String::new();
+    io::stdin().read_to_string(&mut token)?;
+    if token.pop() != Some('\0') || token.is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "incomplete runner startup credential",
+        ));
+    }
+    redirect_stdio(&log)?;
+    Ok(token)
 }
 
 pub fn management_exit_code(args: &[String], root: &Path) -> Option<i32> {
@@ -565,6 +576,14 @@ pub fn supervise(executable: &Path, args: &[String], root: &Path) -> i32 {
             return 1;
         }
     };
+    let root = match std::path::absolute(root) {
+        Ok(root) => root,
+        Err(error) => {
+            eprintln!("Error: cannot resolve the runner state directory: {error}");
+            return 1;
+        }
+    };
+    let root = root.as_path();
     let dir = state_dir(root, &identity);
     // The registry lock covers directory creation and an uncontended
     // `start.lock` only. A start already in progress holds that per-runner
@@ -594,7 +613,7 @@ pub fn supervise(executable: &Path, args: &[String], root: &Path) -> i32 {
     }
     let token = option_value(args, "--token").unwrap_or("");
     match instance_is_locked(&dir) {
-        Ok(true) => return running_instance(&dir, &identity, token, executable),
+        Ok(true) => return running_instance(&dir, &identity, token, executable, root),
         Ok(false) => {}
         Err(error) => {
             eprintln!("Error: cannot inspect the existing runner: {error}");
@@ -615,11 +634,18 @@ pub fn supervise(executable: &Path, args: &[String], root: &Path) -> i32 {
         eprintln!("Error: cannot record runner state: {error}");
         return 1;
     }
-    match spawn_and_wait(executable, args, &dir, &identity.workspace, &mut || {
-        start_guard.take();
-    }) {
+    match spawn_and_wait(
+        executable,
+        args,
+        token,
+        &dir,
+        &identity.workspace,
+        &mut || {
+            start_guard.take();
+        },
+    ) {
         Ok(()) => {
-            print_connected(executable, &identity.edge_id, &identity.server_url);
+            print_connected(executable, root, &identity.edge_id, &identity.server_url);
             0
         }
         Err(error) => {
@@ -634,7 +660,13 @@ pub fn supervise(executable: &Path, args: &[String], root: &Path) -> i32 {
 /// runner's final authentication decision (`lock_credential_handoff`).
 /// Every connect command hands its credential over; the runner's
 /// `TokenManager` alone decides whether it differs from the one in use.
-fn running_instance(dir: &Path, identity: &Identity, token: &str, executable: &Path) -> i32 {
+fn running_instance(
+    dir: &Path,
+    identity: &Identity,
+    token: &str,
+    executable: &Path,
+    root: &Path,
+) -> i32 {
     let record = match read_metadata(dir) {
         Ok(record) => record,
         Err(error) => {
@@ -649,7 +681,13 @@ fn running_instance(dir: &Path, identity: &Identity, token: &str, executable: &P
         );
         eprintln!(
             "Stop it with: {}",
-            management_command(executable, "stop", &record.edge_id, &record.server_url)
+            management_command(
+                executable,
+                root,
+                "stop",
+                &record.edge_id,
+                &record.server_url
+            )
         );
         return 1;
     }
@@ -678,7 +716,7 @@ fn running_instance(dir: &Path, identity: &Identity, token: &str, executable: &P
     eprintln!(
         "It uses this command's credential from its next connection attempt; running work is not interrupted."
     );
-    print_actions(executable, &record.edge_id, &record.server_url);
+    print_actions(executable, root, &record.edge_id, &record.server_url);
     code
 }
 
@@ -848,21 +886,27 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
 fn spawn_and_wait(
     executable: &Path,
     args: &[String],
+    token: &str,
     dir: &Path,
     workspace: &Path,
     release_start: &mut dyn FnMut(),
 ) -> Result<(), String> {
     let startup = StartupCancel::arm().map_err(|error| error.to_string())?;
-    let args = command_with_workspace(args, workspace);
+    let args = managed_child_args(args, workspace);
     let (parent_fd, child_fd) = readiness_channel().map_err(|error| error.to_string())?;
     let child_raw = as_fd_raw(&child_fd);
+    let (mut credential, child_input) = UnixStream::pair().map_err(|error| error.to_string())?;
+    credential
+        .set_write_timeout(Some(READY_TIMEOUT))
+        .map_err(|error| error.to_string())?;
     let mut command = Command::new(executable);
     command
         .args(&args)
         .env(MANAGED_ENV, "1")
         .env(STATE_DIR_ENV, dir)
         .env(READY_FD_ENV, child_raw.to_string())
-        .stdin(Stdio::inherit())
+        .env_remove("ASTRA_TOKEN")
+        .stdin(Stdio::from(OwnedFd::from(child_input)))
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     unsafe {
@@ -871,7 +915,18 @@ fn spawn_and_wait(
     let mut child = command
         .spawn()
         .map_err(|error| format!("cannot start the background runner: {error}"))?;
+    drop(command);
     drop(child_fd);
+    let sent = credential
+        .write_all(token.as_bytes())
+        .and_then(|()| credential.write_all(&[0]));
+    drop(credential);
+    if let Err(error) = sent {
+        stop_unaccepted_child(&mut child)?;
+        return Err(format!(
+            "cannot pass the runner startup credential: {error}"
+        ));
+    }
     let mut channel = parent_fd;
     if let Err(error) = wait_for_ready_in(
         &mut child,
@@ -1405,10 +1460,7 @@ fn stop_unpublished(dir: &Path) -> i32 {
     }
     match instance_owner(dir) {
         Ok(Some(pid)) => stop_owner(dir, pid, start, true),
-        Ok(None) if dir.join("metadata.json").is_file() => {
-            eprintln!("Runner is already stopped.");
-            0
-        }
+        Ok(None) if dir.join("metadata.json").is_file() => already_stopped(dir, true),
         Ok(None) => {
             let removed = std::fs::remove_dir_all(dir);
             drop(start);
@@ -1500,12 +1552,7 @@ fn stop_instance_with(record: &Record, announce: bool) -> i32 {
         }
     };
     let pid = match instance_owner(&record.dir) {
-        Ok(None) => {
-            if announce {
-                eprintln!("Runner is already stopped.");
-            }
-            return 0;
-        }
+        Ok(None) => return already_stopped(&record.dir, announce),
         Ok(Some(pid)) => pid,
         Err(error) => {
             eprintln!("Error: cannot inspect the runner lock: {error}");
@@ -1515,12 +1562,30 @@ fn stop_instance_with(record: &Record, announce: bool) -> i32 {
     stop_owner(&record.dir, pid, start, announce)
 }
 
+// Called with start.lock held and no instance owner.
+fn already_stopped(dir: &Path, announce: bool) -> i32 {
+    if let Err(error) = discard_handoff(dir) {
+        eprintln!("Error: cannot clear the stopped runner's credential: {error}");
+        return 1;
+    }
+    if announce {
+        eprintln!("Runner is already stopped.");
+    }
+    0
+}
+
 /// Publish the stop request while holding `start.lock`. The instance
 /// owner observes it and cancels its connection. A later start clears
 /// the marker before spawning its process.
 fn stop_owner(dir: &Path, pid: u32, start: File, announce: bool) -> i32 {
     if let Err(error) = write_private(&stop_requested_path(dir), b"") {
         eprintln!("Error: cannot record the stop: {error}");
+        return 1;
+    }
+    // New handoffs are excluded by start.lock and then by the stop marker.
+    // Clean before releasing the lock so a replacement runner keeps its own handoffs.
+    if let Err(error) = discard_handoff(dir) {
+        eprintln!("Error: cannot clear the stopped runner's credential: {error}");
         return 1;
     }
     // The runner may need the lock to finish its final decision. The stop
@@ -1771,15 +1836,15 @@ fn workspace_from_args(args: &[String], workspace_env: Option<&str>) -> io::Resu
     std::fs::canonicalize(raw)
 }
 
-fn command_with_workspace(args: &[String], workspace: &Path) -> Vec<String> {
+fn managed_child_args(args: &[String], workspace: &Path) -> Vec<String> {
     let mut rewritten = Vec::with_capacity(args.len() + 2);
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
-        if arg == "--workspace-dir" {
+        if arg == "--workspace-dir" || arg == "--token" {
             let _ = rest.next();
             continue;
         }
-        if arg.starts_with("--workspace-dir=") {
+        if arg.starts_with("--workspace-dir=") || arg.starts_with("--token=") {
             continue;
         }
         rewritten.push(arg.clone());
@@ -1836,31 +1901,38 @@ fn identity_key(identity: &Identity) -> String {
         .collect()
 }
 
-fn print_connected(executable: &Path, edge_id: &str, server_url: &str) {
+fn print_connected(executable: &Path, root: &Path, edge_id: &str, server_url: &str) {
     eprintln!("Runner connected in the background.");
-    print_actions(executable, edge_id, server_url);
+    print_actions(executable, root, edge_id, server_url);
 }
 
-fn print_actions(executable: &Path, edge_id: &str, server_url: &str) {
+fn print_actions(executable: &Path, root: &Path, edge_id: &str, server_url: &str) {
     eprintln!("  edge-id: {edge_id}");
     eprintln!("  server: {server_url}");
     eprintln!(
         "  status: {}",
-        management_command(executable, "status", edge_id, server_url)
+        management_command(executable, root, "status", edge_id, server_url)
     );
     eprintln!(
         "  logs: {}",
-        management_command(executable, "logs", edge_id, server_url)
+        management_command(executable, root, "logs", edge_id, server_url)
     );
     eprintln!(
         "  stop: {}",
-        management_command(executable, "stop", edge_id, server_url)
+        management_command(executable, root, "stop", edge_id, server_url)
     );
 }
 
-fn management_command(executable: &Path, action: &str, edge_id: &str, server_url: &str) -> String {
+fn management_command(
+    executable: &Path,
+    root: &Path,
+    action: &str,
+    edge_id: &str,
+    server_url: &str,
+) -> String {
     format!(
-        "{} {action} --edge-id {} --server-url {}",
+        "ASTRA_LOCAL_STATE_ROOT={} {} {action} --edge-id {} --server-url {}",
+        shell_quote(&root.display().to_string()),
         shell_quote(&executable.display().to_string()),
         shell_quote(edge_id),
         shell_quote(server_url)
@@ -2318,6 +2390,8 @@ mod tests {
             "--reconnect=true",
         ]);
         let identity = user_runner_identity_with(&command, None).unwrap().unwrap();
+        let child_args = managed_child_args(&command, &identity.workspace);
+        assert!(!child_args.iter().any(|arg| arg.contains("secret-token")));
         let dir = state_dir(std::env::temp_dir().as_path(), &identity);
         assert!(!dir.display().to_string().contains("secret-token"));
         assert_eq!(identity_key(&identity).len(), 32);
@@ -2373,7 +2447,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(from_flag.workspace, std::fs::canonicalize("/tmp").unwrap());
-        let child = command_with_workspace(&flagged, &identity.workspace);
+        let child = managed_child_args(&flagged, &identity.workspace);
         assert_eq!(
             child
                 .iter()
@@ -2724,6 +2798,7 @@ mod tests {
         assert!(!same_destination("https://a.example", "https://b.example"));
         let command = management_command(
             Path::new("/opt/My Tools/astra-edge"),
+            Path::new("/test state/it's mine"),
             "stop",
             "runner-abc",
             &left.server_url,
@@ -2731,7 +2806,7 @@ mod tests {
         assert_eq!(
             command,
             format!(
-                "'/opt/My Tools/astra-edge' stop --edge-id 'runner-abc' --server-url {}",
+                "ASTRA_LOCAL_STATE_ROOT='/test state/it'\\''s mine' '/opt/My Tools/astra-edge' stop --edge-id 'runner-abc' --server-url {}",
                 shell_quote(&left.server_url)
             )
         );
@@ -2994,23 +3069,35 @@ mod tests {
             workspace: std::fs::canonicalize(".").unwrap(),
         };
         let exe = Path::new("astra-edge");
-        assert_eq!(running_instance(root.path(), &identity, "token", exe), 1);
+        assert_eq!(
+            running_instance(root.path(), &identity, "token", exe, root.path()),
+            1
+        );
         write_metadata(root.path(), &identity).unwrap();
 
         let disconnected = Holder::spawn(root.path(), false);
         write_private(&root.path().join("phase"), b"reconnecting").unwrap();
         assert_eq!(phase_label(root.path()).unwrap(), "reconnecting");
-        assert_eq!(running_instance(root.path(), &identity, "token", exe), 1);
+        assert_eq!(
+            running_instance(root.path(), &identity, "token", exe, root.path()),
+            1
+        );
         // A phase file that still says connected is not proof of a connection.
         write_private(&root.path().join("phase"), b"connected").unwrap();
         assert_eq!(phase_label(root.path()).unwrap(), "unknown");
-        assert_eq!(running_instance(root.path(), &identity, "token", exe), 1);
+        assert_eq!(
+            running_instance(root.path(), &identity, "token", exe, root.path()),
+            1
+        );
         drop(disconnected);
         wait_until_unlocked(root.path());
 
         let _connected = Holder::spawn(root.path(), true);
         assert_eq!(phase_label(root.path()).unwrap(), "connected");
-        assert_eq!(running_instance(root.path(), &identity, "token", exe), 0);
+        assert_eq!(
+            running_instance(root.path(), &identity, "token", exe, root.path()),
+            0
+        );
     }
 
     #[test]
@@ -3071,7 +3158,9 @@ mod tests {
 
         assert_eq!(instance_owner(&dir).unwrap(), Some(owner));
         let argv = std::fs::read_to_string(&argv_log).unwrap();
-        assert!(argv.contains("old-token"), "first runner did not start");
+        assert!(argv.contains("--edge-id"));
+        assert!(!argv.contains("old-token"));
+        assert!(!argv.contains("--token"));
         assert!(
             !argv.contains("fresh-token"),
             "a handoff started a second process"
@@ -3473,6 +3562,8 @@ mod tests {
         ensure_private_dir(&dir).unwrap();
         write_metadata(&dir, &identity).unwrap();
         let runner = Holder::spawn_ignoring_stop(&dir, true);
+        queue_pending_credential(&dir, "pending").unwrap();
+        write_private(&claimed_credential_path(&dir), b"claimed").unwrap();
         let stop_root = root.path().to_path_buf();
         let stop = std::thread::spawn(move || {
             management(
@@ -3495,12 +3586,19 @@ mod tests {
         assert!(stop_is_requested(&dir), "stop did not record its decision");
         assert_eq!(phase_label(&dir).unwrap(), "stopping");
         assert_eq!(
-            running_instance(&dir, &identity, "fresh-token", Path::new("astra-edge")),
+            running_instance(
+                &dir,
+                &identity,
+                "fresh-token",
+                Path::new("astra-edge"),
+                root.path()
+            ),
             1
         );
-        assert!(!pending_credential_path(&dir).exists());
         drop(runner);
         assert_eq!(stop.join().unwrap(), 0);
+        assert!(!pending_credential_path(&dir).exists());
+        assert!(!claimed_credential_path(&dir).exists());
     }
 
     #[test]
