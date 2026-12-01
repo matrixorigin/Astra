@@ -259,7 +259,9 @@ The shared default file executor caps text inputs to `read_file` and `symbols`
 at 10 MiB. Range and outline reads through this executor use the complete bounded
 source for line numbering and redaction. For larger text files, use `grep` over
 a narrow scope or inspect a smaller source. Content-mode grep keeps a bounded
-window around a match in a captured long line, after credential redaction.
+window around a match before applying the shared result budget. Both external
+backends preserve credential redaction across pipe reads and records. A record
+above 1 MiB reports its location and size limit so later matches remain visible.
 Missing relative paths can trigger
 a candidate search. An async invocation yields during enumeration so a transport
 sharing its worker can deliver cancellation. The Server checks the invocation

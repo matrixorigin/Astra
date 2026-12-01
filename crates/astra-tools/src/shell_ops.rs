@@ -398,7 +398,10 @@ enum StreamKind {
     Stderr,
 }
 
+mod grep_capture;
+
 struct StreamLimits<'a> {
+    grep_content: Option<grep_capture::GrepCapture>,
     stdout: usize,
     stderr: usize,
     shell_command: Option<&'a str>,
@@ -1662,6 +1665,7 @@ async fn execute_bash_inner(
         foreground_owner,
         timeout,
         StreamLimits {
+            grep_content: None,
             stdout: raw_stdout_limit,
             stderr: raw_stderr_limit,
             shell_command: Some(command),
@@ -3699,10 +3703,7 @@ async fn run_grep_with_rg_program(
         .arg("--no-context-separator")
         .arg("--no-ignore-vcs")
         .arg("--color")
-        .arg("never")
-        .arg("--max-columns")
-        .arg(RAW_GREP_OUTPUT_LIMIT.to_string())
-        .arg("--max-columns-preview");
+        .arg("never");
 
     match request.output_mode {
         SearchOutputMode::Content => {
@@ -3742,11 +3743,26 @@ async fn run_grep_with_rg_program(
         .arg("--")
         .arg(request.target);
 
-    run_readonly_command_with_partial(
-        &mut cmd,
-        GREP_TIMEOUT,
-        RAW_GREP_OUTPUT_LIMIT,
-        RAW_STDERR_OUTPUT_LIMIT,
+    run_grep_command(&mut cmd, request, GREP_TIMEOUT, cancel_token).await
+}
+
+async fn run_grep_command(
+    cmd: &mut Command,
+    request: &GrepRequest<'_>,
+    timeout: Duration,
+    cancel_token: Option<&CancellationToken>,
+) -> Result<ReadOnlyCommandOutput, String> {
+    run_command_with_partial(
+        cmd,
+        None,
+        timeout,
+        StreamLimits {
+            stdout: RAW_GREP_OUTPUT_LIMIT,
+            stderr: RAW_STDERR_OUTPUT_LIMIT,
+            shell_command: None,
+            grep_content: (request.output_mode == SearchOutputMode::Content)
+                .then(|| grep_capture::GrepCapture::new(build_search_regex(request, false).ok())),
+        },
         cancel_token,
         "search command",
     )
@@ -3875,15 +3891,7 @@ async fn run_grep_with_grep_program(
         let remaining = deadline
             .checked_duration_since(tokio::time::Instant::now())
             .unwrap_or_else(|| Duration::from_millis(1));
-        let chunk_output = run_readonly_command_with_partial(
-            &mut cmd,
-            remaining,
-            RAW_GREP_OUTPUT_LIMIT,
-            RAW_STDERR_OUTPUT_LIMIT,
-            cancel_token,
-            "search command",
-        )
-        .await?;
+        let chunk_output = run_grep_command(&mut cmd, request, remaining, cancel_token).await?;
 
         // Only an unfinished chunk can end in the middle of a grep record.
         // Filter and combine complete records after removing that partial tail.
@@ -4558,6 +4566,7 @@ async fn run_readonly_command_with_partial(
         None,
         timeout,
         StreamLimits {
+            grep_content: None,
             stdout: max_stdout_bytes,
             stderr: max_stderr_bytes,
             shell_command: None,
@@ -4596,6 +4605,7 @@ async fn run_command_with_partial(
     command_kind: &str,
 ) -> Result<ReadOnlyCommandOutput, String> {
     let StreamLimits {
+        grep_content,
         stdout: max_stdout_bytes,
         stderr: max_stderr_bytes,
         shell_command,
@@ -4661,8 +4671,13 @@ async fn run_command_with_partial(
         .ok_or_else(|| format!("Error: failed to capture {command_kind} stderr"))?;
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<(StreamKind, String)>(256);
-    let stdout_task = tokio::spawn(read_stream(stdout, StreamKind::Stdout, tx.clone()));
-    let stderr_task = tokio::spawn(read_stream(stderr, StreamKind::Stderr, tx));
+    let stdout_task = tokio::spawn(read_stream(
+        stdout,
+        StreamKind::Stdout,
+        tx.clone(),
+        grep_content,
+    ));
+    let stderr_task = tokio::spawn(read_stream(stderr, StreamKind::Stderr, tx, None));
 
     let deadline = tokio::time::Instant::now() + timeout;
     let mut stdout =
@@ -4913,6 +4928,7 @@ async fn read_stream<R>(
     mut stream: R,
     kind: StreamKind,
     tx: tokio::sync::mpsc::Sender<(StreamKind, String)>,
+    mut grep: Option<grep_capture::GrepCapture>,
 ) -> std::io::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -4923,6 +4939,10 @@ where
         match stream.read(&mut buffer).await {
             Ok(0) => {
                 let text = decode_stream_utf8(&mut utf8_pending, &[], true);
+                let text = match &mut grep {
+                    Some(capture) => capture.finish(&text),
+                    None => text,
+                };
                 if !text.is_empty() {
                     let _ = tx.send((kind, text)).await;
                 }
@@ -4930,6 +4950,10 @@ where
             }
             Ok(read) => {
                 let text = decode_stream_utf8(&mut utf8_pending, &buffer[..read], false);
+                let text = match &mut grep {
+                    Some(capture) => capture.push(&text),
+                    None => text,
+                };
                 if !text.is_empty() && tx.send((kind, text)).await.is_err() {
                     tracing::warn!(
                         stream_kind = ?kind,
@@ -5292,7 +5316,7 @@ mod tests {
         writeln!(
             file,
             "{} request-42 outcome=ok {synthetic_token}",
-            "界".repeat(1800)
+            "界".repeat(14_000)
         )
         .unwrap();
         drop(file);
@@ -5313,6 +5337,28 @@ mod tests {
             );
             assert!(!result.output.contains(&synthetic_token));
             assert!(result.output.chars().count() < 1500);
+        }
+    }
+
+    #[tokio::test]
+    async fn long_matching_records_leave_later_results_available_for_pagination() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("matches.log");
+        let mut data = format!("{} hit\n", "x".repeat(1640)).repeat(42);
+        data.push_str("hit sentinel\n");
+        std::fs::write(&path, data).unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        let args = serde_json::json!({"path":"matches.log", "pattern":"hit", "offset":42, "output_mode":"content"});
+        for prefer_rg in [false, true] {
+            if prefer_rg && !ripgrep_available() {
+                continue;
+            }
+            let result = grep_at_authorized_path_with_rg(&ctx, &args, &path, "rg", prefer_rg).await;
+            assert!(
+                result.output.contains("43:hit sentinel"),
+                "{}",
+                result.output
+            );
         }
     }
 
