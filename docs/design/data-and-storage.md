@@ -43,7 +43,9 @@ identity, payload digest and resulting branch revision for exact replay.
 
 ## Canonical storage for Work and server coordination
 
-The v134 fresh schema contains 71 table declarations, including 10 Work tables.
+The v135 fresh schema contains 72 table declarations, including 10 Work tables.
+Runner model publication receipts live in `runner_model_binding_publications`.
+The current inference socket's pool is recorded on its Edge registry entry.
 The Work root stores the initial goal. A terminal attempt stores the graph
 revision and control epoch it finalized, with one winner per branch graph.
 The establishment operation retains the exact trigger attempts for its

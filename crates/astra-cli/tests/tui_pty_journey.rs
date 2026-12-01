@@ -51,6 +51,19 @@ struct PtyAstra {
 
 impl PtyAstra {
     fn spawn(home: &std::path::Path, api_url: &str) -> Self {
+        // The gateway supplies the bearer, but interactive startup also needs
+        // an explicit account identity for this standalone profile.
+        astra_credentials::CredentialStore::with_path(home.join(".astra/credentials.json"))
+            .mutate(|credentials| {
+                credentials
+                    .profiles
+                    .entry("pty-journey".into())
+                    .or_insert_with(|| astra_credentials::Profile {
+                        account_id: Some("pty-owner".into()),
+                        ..Default::default()
+                    });
+            })
+            .expect("seed standalone PTY profile");
         Self::spawn_with_config(home, api_url, "mock-model", "pty-journey-token", &[])
     }
 

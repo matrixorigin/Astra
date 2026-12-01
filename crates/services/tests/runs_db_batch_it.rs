@@ -4405,7 +4405,9 @@ async fn control_batch_parent_hints_preserve_owner_positions_and_errors() {
             .bind(user).bind(&session).bind(run).bind(parent.unwrap_or(run)).bind(parent).bind(path)
             .execute(pool.get()).await.unwrap();
     }
-    sqlx::query("UPDATE agent_runs SET last_guidance_event_idx=0 WHERE user_id=? AND run_id=?")
+    // The corrupt parent is only used by keyed control reads. Keep it outside
+    // the active recovery scan, even if this test exits before cleanup.
+    sqlx::query("UPDATE agent_runs SET status='paused', last_guidance_event_idx=0 WHERE user_id=? AND run_id=?")
         .bind(&other)
         .bind(&bad_root)
         .execute(pool.get())

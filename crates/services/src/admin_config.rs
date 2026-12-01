@@ -306,6 +306,7 @@ mod tests {
             Self {
                 admitted: AdmittedModelExecution {
                     usage_attestation: None,
+                    device_binding: None,
                     responses_reasoning_history: None,
                     inference_protocol: None,
                     response_scope: None,
