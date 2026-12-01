@@ -60,7 +60,7 @@ import { DesktopNotificationCenter } from './notification-center'
 import { captureWorkspaceTree, createWorkspaceChangeSet, readWorkspaceChangeSetPatch, undoWorkspaceChangeSet, type WorkspaceTreeSnapshot } from './change-set'
 import { appendConversationCheckpoint, checkpointContinuationPrompt, checkpointHistory, isLatestConversationCheckpoint, readTaskCheckpointMessage, removeTaskCheckpointData, restoreWorkspaceCheckpoint, retainTaskCheckpointTrees, saveTaskCheckpointMessage } from './task-checkpoints'
 import { launchAstraWorkContinue, launchAstraWorkStart, showAstraWork } from './work'
-import { resolveTurnExecutionContext, scheduledTaskExecution, type TurnExecutionContext } from './turn-execution'
+import { markQuietTurns, resolveTurnExecutionContext, scheduledTaskExecution, TurnNotifications, type TurnExecutionContext } from './turn-execution'
 import { ScheduledTaskService } from './scheduled-task-service'
 import { VoiceInputService, openVoicePrivacySettings } from './speech-recognition'
 import { normalizeUpdateFeedUrl, UpdateService } from './update-service'
@@ -82,6 +82,7 @@ import type {
   ConversationMetadataPatch,
   DesktopApi,
   DesktopSnapshot,
+  MessageStreamDelta,
   DocumentsAccessStatus,
   FileAttachment,
   FileAttachmentInput,
@@ -141,6 +142,7 @@ interface ActiveTurn {
   turnId: string
   process: AstraProcess
   lastActivityAt: number
+  quiet: boolean
   runId?: string
   collaborationTaskId?: string
   changeBaseline?: WorkspaceTreeSnapshot
@@ -149,13 +151,13 @@ interface ActiveTurn {
   scheduledRunId?: string
 }
 const activeTurns = new Map<string, ActiveTurn>()
+let snapshotRevision = 0
 const workOperations = new Set<string>()
 const workProcesses = new Map<string, ChildProcessWithoutNullStreams>()
 const startingTurnBaselines = new Map<string, WorkspaceTreeSnapshot>()
 const interruptedTurns = new Set<string>()
 const startingTurns = new Set<string>()
 const queuedTurnDrains = new Set<string>()
-const recoveringTurns = new Set<string>()
 const workspaceRestoreLocks = new Map<string, string>()
 const oauthFlows = new Map<string, AbortController>()
 const TURN_STALL_TIMEOUT_MS = Number(process.env.ASTRA_DESKTOP_TURN_STALL_MS) || 5 * 60_000
@@ -376,6 +378,8 @@ async function snapshot(): Promise<DesktopSnapshot> {
     voice: voiceInputService?.snapshot() || { status: 'idle', locale: 'zh-CN', elapsedMs: 0 },
     update: updateService?.snapshot(),
     runningConversationIds: [...new Set([...activeTurns.keys(), ...startingTurns.keys()])],
+    quietConversationIds: [...activeTurns.values()].filter((turn) => turn.quiet).map((turn) => turn.conversationId),
+    revision: ++snapshotRevision,
     approvals: [...approvals.values()].map(({ approval }) => approval),
     notifications: notificationCenter.snapshot(),
     automation: currentAutomationState(),
@@ -390,9 +394,10 @@ async function broadcast(): Promise<void> {
   window.webContents.send('astra:snapshot', await snapshot())
 }
 
-function emitEvent(conversationId: string, method: string, params: Record<string, unknown>): void {
+function emitEvent(conversationId: string, method: string, params: Record<string, unknown>, messageDelta?: MessageStreamDelta): void {
   if (!window || window.isDestroyed()) return
   const event: AstraEvent = { conversationId, method, params }
+  if (messageDelta) event.messageDelta = { ...messageDelta, revision: ++snapshotRevision }
   window.webContents.send('astra:event', event)
 }
 
@@ -717,23 +722,27 @@ async function bindConversation(
   conversation: Conversation,
   freshRuntime = false,
   execution?: TurnExecutionContext,
-): Promise<{ current: AstraProcess; threadId: string; restartedRuntime: boolean }> {
+): Promise<{ current: AstraProcess; threadId: string; restartedRuntime: boolean; notifications: TurnNotifications }> {
   const workspace = workspaceForConversation(conversation)
   const current = await startProcess(workspace, conversation.id, execution)
-  current.events.on('notification', (method: string, params: Record<string, unknown>) => {
-    const handling = handleNotification(conversation.id, current, method, params)
-    if (method === 'turn/completed') trackTurnSettlement(handling)
-    else void handling
-  })
+  const notifications = new TurnNotifications(
+    (method, params) => handleNotification(conversation.id, current, method, params),
+    async () => {
+      if (activeTurns.get(conversation.id)?.process === current) {
+        await failTurn(conversation.id, 'Astra App Server stopped unexpectedly.')
+      }
+    },
+    trackTurnSettlement,
+    (error) => console.error('Could not process Astra turn notification:', error),
+  )
+  current.events.on('notification', (method: string, params: Record<string, unknown>) => notifications.receive(method, params))
   current.events.on('exit', () => {
     liveProcesses.delete(current)
     if (automationProcesses.get(conversation.id) === current) {
       automationProcesses.delete(conversation.id)
       desktopDriver?.releaseConversation(conversation.id)
     }
-    if (activeTurns.get(conversation.id)?.process === current) {
-      trackTurnSettlement(failTurn(conversation.id, 'Astra App Server stopped unexpectedly.'))
-    }
+    notifications.exit()
   })
   let threadId = conversation.runtimeId || conversation.id
   let restartedRuntime = false
@@ -764,7 +773,7 @@ async function bindConversation(
     throw error
   }
   conversation.resumeUnavailable = false
-  return { current, threadId, restartedRuntime }
+  return { current, threadId, restartedRuntime, notifications }
 }
 
 function streamingMessage(conversation: Conversation): ChatMessage {
@@ -962,26 +971,38 @@ async function handleNotification(conversationId: string, current: AstraProcess,
   const conversation = store.getCurrent().conversations.find((item) => item.id === conversationId)
   if (!conversation) return
   const active = activeTurns.get(conversationId)
-  if (method === 'turn/completed' && (!active || active.process !== current || (params.turn as { id?: string } | undefined)?.id !== active.turnId)) return
-  if ((active && active.process !== current) || (!active && !startingTurns.has(conversationId))) return
-  if (active) active.lastActivityAt = Date.now()
+  if (!active || active.process !== current) return
+  const resumedOutput = active.quiet
+  active.lastActivityAt = Date.now()
+  active.quiet = false
   const now = new Date().toISOString()
   conversation.updatedAt = now
+  let messageDelta: MessageStreamDelta | undefined
 
   if (method === 'item/agentMessage/delta') {
     const delta = params.delta
-    if (typeof delta !== 'string') return
+    if (typeof delta !== 'string' || !delta) return
     const message = streamingMessage(conversation)
     if (message.role !== 'assistant') return
-    if (!message.text) startMessageStep(messageSteps(message), now, crypto.randomUUID())
+    const offset = message.text.length
+    if (!offset) startMessageStep(messageSteps(message), now, crypto.randomUUID())
     message.text += delta
     message.status = 'streaming'
+    messageDelta = { messageId: message.id, updatedAt: now, offset, text: delta, ...(!offset && { steps: message.steps }) }
   } else if (method === 'item/reasoning/textDelta') {
     const message = streamingMessage(conversation)
     if (message.role !== 'assistant') return
     const delta = params.delta || params.text
-    if (typeof delta === 'string' && delta) updateThinkingStep(messageSteps(message), delta, now, crypto.randomUUID())
+    if (typeof delta !== 'string' || !delta) return
+    const steps = messageSteps(message)
+    const previous = [...steps].reverse().find((step) => step.kind === 'thinking' && step.status === 'running')
+    const offset = previous?.detail?.length || 0
+    const step = updateThinkingStep(steps, delta, now, previous?.id || crypto.randomUUID())
     message.status = 'streaming'
+    messageDelta = {
+      messageId: message.id, updatedAt: now, offset, text: (step.detail || '').slice(offset), stepId: step.id,
+      ...(!previous && { steps }),
+    }
   } else if (method === 'item/started') {
     const item = params.item as { type?: string; name?: string; tool?: string; arguments?: { description?: string }; input?: { description?: string } }
     if (item?.type === 'dynamicToolCall') {
@@ -1078,7 +1099,6 @@ async function handleNotification(conversationId: string, current: AstraProcess,
   } else if (method === 'turn/completed') {
     const status = String(params.status || 'failed')
     const interrupted = isIntentionalInterruption(status, interruptedTurns.has(conversationId))
-    const wasRecovering = recoveringTurns.has(conversationId)
     const message = [...conversation.messages].reverse().find((item) => item.role === 'assistant')
     let outcomeMessage = message
     if (message) {
@@ -1092,49 +1112,47 @@ async function handleNotification(conversationId: string, current: AstraProcess,
       outcomeMessage = {
         id: crypto.randomUUID(),
         role: 'system',
-        text: wasRecovering
-          ? 'Astra 长时间没有响应，任务已停止。请重试或发送插话继续。'
-          : interrupted
-            ? 'Task stopped.'
+        text: interrupted
+          ? 'Task stopped.'
           : detail?.message
             ? describeTurnError(detail.message)
-            : (status === 'interrupted' ? 'Task stopped.' : 'Astra task failed.'),
+            : 'Astra task failed.',
         createdAt: now,
         status: interrupted ? 'interrupted' : 'failed',
         tools: [],
       }
       conversation.messages.push(outcomeMessage)
     }
-    const collaborationError = status === 'completed'
+    const outcome = status === 'completed' ? 'completed' : interrupted ? 'interrupted' : 'failed'
+    const collaborationError = outcome === 'completed'
       ? undefined
       : String((params.error as { message?: string } | undefined)?.message || message?.text || 'Astra task failed.')
-    await finishCollaborationTask(
-      active?.collaborationTaskId,
-      status === 'completed' ? 'completed' : interrupted ? 'interrupted' : 'failed',
-      message?.text,
-      collaborationError,
-    )
-    notifyTurnResult(conversation, outcomeMessage, status === 'completed' ? 'completed' : interrupted ? 'interrupted' : 'failed', active?.collaborationTaskId)
-    await settleScheduledConversation(conversation, status === 'completed' ? 'completed' : interrupted ? 'interrupted' : 'failed', message || outcomeMessage, collaborationError)
-    if (store.getCurrent().settings.activeConversationId !== conversationId) conversation.unread = true
-    if (store.getCurrent().subagents.some((item) => item.parentId === conversationId)) {
-      await syncConversationSubagents(conversationId).catch(() => failRunningSubagents(conversationId, '无法读取子智能体最终状态。'))
-      if (hasRunningSubagents(conversationId)) {
-        await failRunningSubagents(conversationId, status === 'completed' ? '子智能体未返回最终状态。' : '主任务已停止。', status === 'completed' ? 'failed' : 'stopped')
+    try {
+      await finishCollaborationTask(active.collaborationTaskId, outcome, message?.text, collaborationError)
+      notifyTurnResult(conversation, outcomeMessage, outcome, active.collaborationTaskId)
+      await settleScheduledConversation(conversation, outcome, message || outcomeMessage, collaborationError)
+      if (store.getCurrent().settings.activeConversationId !== conversationId) conversation.unread = true
+      if (store.getCurrent().subagents.some((item) => item.parentId === conversationId)) {
+        await syncConversationSubagents(conversationId).catch(() => failRunningSubagents(conversationId, '无法读取子智能体最终状态。'))
+        if (hasRunningSubagents(conversationId)) {
+          await failRunningSubagents(conversationId, outcome === 'completed' ? '子智能体未返回最终状态。' : '主任务已停止。', outcome === 'completed' ? 'failed' : 'stopped')
+        }
       }
+      await attachWorkspaceChangeSet(conversation, message, active.changeBaseline || startingTurnBaselines.get(conversationId))
+      await finalizeTurnCheckpoint(conversation, active, outcome, message)
+      await persistConversationSnapshot(conversation)
+      await store.save()
+    } finally {
+      stopSubagentPolling(conversationId)
+      activeTurns.delete(conversationId)
+      interruptedTurns.delete(conversationId)
+      clearApprovals(conversationId)
+      setRunning()
+      await stopProcessInstance(current)
+      emitEvent(conversationId, method, params)
+      void broadcast()
     }
-    stopSubagentPolling(conversationId)
-    await attachWorkspaceChangeSet(conversation, message, active?.changeBaseline || startingTurnBaselines.get(conversationId))
-    await finalizeTurnCheckpoint(conversation, active, status === 'completed' ? 'completed' : interrupted ? 'interrupted' : 'failed', message)
-    activeTurns.delete(conversationId)
-    interruptedTurns.delete(conversationId)
-    recoveringTurns.delete(conversationId)
-    clearApprovals(conversationId)
-    setRunning()
-    await persistConversationSnapshot(conversation)
-    await store.save()
-    await stopProcessInstance(current)
-    if (status === 'completed') {
+    if (outcome === 'completed') {
       try {
         workspaceMemories().offerCandidates(conversation)
       } catch {
@@ -1143,6 +1161,7 @@ async function handleNotification(conversationId: string, current: AstraProcess,
       await delay(150)
       await drainQueuedMessages(conversationId).catch(() => undefined)
     }
+    return
   } else if (method === 'error') {
     const message = streamingMessage(conversation)
     const text = String(params.message || 'Astra reported an error.')
@@ -1164,8 +1183,8 @@ async function handleNotification(conversationId: string, current: AstraProcess,
       tools: [],
     })
   }
-  emitEvent(conversationId, method, params)
-  void broadcast()
+  emitEvent(conversationId, method, params, messageDelta)
+  if (!messageDelta || resumedOutput) void broadcast()
 }
 
 async function failTurn(conversationId: string, text: string, assistantMessageId?: string): Promise<void> {
@@ -1173,7 +1192,6 @@ async function failTurn(conversationId: string, text: string, assistantMessageId
   const changeBaseline = active?.changeBaseline || startingTurnBaselines.get(conversationId)
   const interrupted = interruptedTurns.delete(conversationId)
   activeTurns.delete(conversationId)
-  recoveringTurns.delete(conversationId)
   clearApprovals(conversationId)
   stopSubagentPolling(conversationId)
   await failRunningSubagents(conversationId, text, 'stopped')
@@ -1215,32 +1233,8 @@ async function failTurn(conversationId: string, text: string, assistantMessageId
   void broadcast()
 }
 
-async function recoverStalledTurn(active: ActiveTurn): Promise<void> {
-  if (recoveringTurns.has(active.conversationId)) return
-  if (Date.now() - active.lastActivityAt < TURN_STALL_TIMEOUT_MS) return
-  recoveringTurns.add(active.conversationId)
-  try {
-    await active.process.request('turn/interrupt', {
-      threadId: active.threadId,
-      turnId: active.turnId,
-    }, 10_000).catch(() => undefined)
-    await delay(10_000)
-  } finally {
-    if (activeTurns.get(active.conversationId) === active) {
-      activeTurns.delete(active.conversationId)
-      await stopProcessInstance(active.process)
-      await failTurn(active.conversationId, 'Astra 长时间没有响应，任务已停止。请重试或发送插话继续。')
-    }
-    recoveringTurns.delete(active.conversationId)
-  }
-}
-
 const turnStallWatchdog = setInterval(() => {
-  for (const active of activeTurns.values()) {
-    if (Date.now() - active.lastActivityAt >= TURN_STALL_TIMEOUT_MS) {
-      void recoverStalledTurn(active)
-    }
-  }
+  if (markQuietTurns(activeTurns.values(), Date.now(), TURN_STALL_TIMEOUT_MS)) void broadcast()
 }, TURN_STALL_CHECK_MS)
 turnStallWatchdog.unref()
 
@@ -1991,9 +1985,8 @@ async function startTurn(
     await store.save()
     await broadcast()
 
-    let turnId = ''
     let historyReseeded = false
-    await withActiveRunRetry(async () => {
+    const { turnId, notifications, current: acceptedProcess, threadId } = await withActiveRunRetry(async () => {
       if (current) {
         await stopProcessInstance(current)
         current = null
@@ -2022,16 +2015,17 @@ async function startTurn(
       }))
       const id = (result.turn as { id?: string })?.id
       if (!id) throw new Error('Astra did not return a task ID.')
-      turnId = id
+      return { ...bound, turnId: id }
     })
 
     activeTurns.set(conversationId, {
       conversationId,
       workspaceId: conversation.workspaceId,
-      threadId: conversation.runtimeId || conversation.id,
+      threadId,
       turnId,
-      process: current!,
+      process: acceptedProcess,
       lastActivityAt: Date.now(),
+      quiet: false,
       collaborationTaskId: queuedMessage?.collaborationTaskId,
       changeBaseline: changeBaseline || undefined,
       checkpointId: turnCheckpointId,
@@ -2049,9 +2043,12 @@ async function startTurn(
     }
     if (referenceSeed) conversation.referencesSeeded = true
     if (codexSeed || branchSeed || sideTaskParent || historyReseeded || workspaceSeed || referenceSeed) await store.save()
+    startingTurns.delete(conversationId)
     setRunning()
+    notifications.activate(turnId)
     void broadcast()
   } catch (error) {
+    startingTurns.delete(conversationId)
     await failTurn(conversationId, describeTurnError(error), assistantMessageId)
     await finishCollaborationTask(queuedMessage?.collaborationTaskId, 'failed', undefined, describeTurnError(error))
     if (current) await stopProcessInstance(current)

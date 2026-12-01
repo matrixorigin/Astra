@@ -829,6 +829,16 @@ export interface AstraEvent {
   conversationId: string
   method: string
   params: Record<string, unknown>
+  messageDelta?: MessageStreamDelta & { revision: number }
+}
+
+export interface MessageStreamDelta {
+  messageId: string
+  updatedAt: string
+  offset: number
+  text: string
+  stepId?: string
+  steps?: RunStep[]
 }
 
 export type DocumentsAccessStatus = 'unknown' | 'granted' | 'denied' | 'unavailable'
@@ -881,6 +891,8 @@ export interface DesktopSnapshot {
   voice?: VoiceInputState
   update?: UpdateSnapshot
   runningConversationIds: string[]
+  quietConversationIds?: string[]
+  revision?: number
   approvals: Approval[]
   notifications: DesktopNotificationSnapshot
   automation: AutomationState

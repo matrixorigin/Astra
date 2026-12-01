@@ -89,8 +89,6 @@
       ],
       "hardenedRuntime": false,
       "gatekeeperAssess": false,
-      "entitlements": "entitlements.mac.plist",
-      "entitlementsInherit": "entitlements.mac.plist",
       "extendInfo": {
         "NSDocumentsFolderUsageDescription": "Astra Desktop needs access to your project folders in Documents so you can open and edit project files.",
         "NSMicrophoneUsageDescription": "Astra Desktop records your voice when you start voice input so it can be transcribed locally.",

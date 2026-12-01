@@ -3,6 +3,7 @@ import { PassThrough, Writable } from 'node:stream'
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AstraProcess, serveArgs, turnParams } from '../src/main/astra-process'
+import { markQuietTurns, TurnNotifications } from '../src/main/turn-execution'
 
 class FakeChild extends EventEmitter {
   stdin = new Writable({
@@ -144,14 +145,73 @@ describe('AstraProcess', () => {
     await client.stop()
   })
 
-  it('rejects pending requests when the child exits', async () => {
-    const client = new AstraProcess('/test/astra', '/tmp', 'test-model', fakeLauncher)
+  it.each(['completed', 'failed'])('settles a %s turn from the same stdout chunk once', async (status) => {
+    const child = new ConcurrentChild()
+    const client = new AstraProcess('/test/astra', '/tmp', 'test-model', () => child as unknown as ChildProcessWithoutNullStreams)
+    const handle = vi.fn(async (_method: string, _params: Record<string, unknown>) => {})
+    const exit = vi.fn(async () => {})
+    const settlements: Promise<void>[] = []
+    const notifications = new TurnNotifications(handle, exit, (result) => settlements.push(result), vi.fn())
+    client.events.on('notification', (method, params) => notifications.receive(method, params))
     await client.start()
-    const child = (client as unknown as { child: FakeChild }).child
+    const response = client.request('turn/start', { threadId: 'thread-1' })
+    const terminal = (id: string) => ({ method: 'turn/completed', params: { turn: { id }, status } })
+    const delta = { method: 'item/agentMessage/delta', params: { turnId: 'turn-1', delta: 'hello' } }
+    child.stdout.write([
+      { id: child.requests[0].id, result: { turn: { id: 'turn-1' } } },
+      terminal('old-turn'), delta, terminal('turn-1'), terminal('turn-1'),
+    ].map((item) => JSON.stringify({ jsonrpc: '2.0', ...item })).join('\n') + '\n')
+    await expect(response).resolves.toEqual({ turn: { id: 'turn-1' } })
+    expect(handle).not.toHaveBeenCalled()
+    notifications.activate('turn-1')
+    notifications.exit()
+    await Promise.all(settlements)
+    expect(settlements).toHaveLength(1)
+    expect(handle.mock.calls).toEqual([
+      [delta.method, delta.params],
+      ['turn/completed', terminal('turn-1').params],
+    ])
+    expect(exit).not.toHaveBeenCalled()
+    const next = client.request('turn/start', { threadId: 'thread-1' })
+    child.respond(child.requests[1], { turn: { id: 'turn-2' } })
+    await expect(next).resolves.toEqual({ turn: { id: 'turn-2' } })
+    await client.stop()
+  })
+
+  it.each([false, true])('keeps a quiet turn running until the CLI completes it (approval=%s)', async (approval) => {
+    vi.useFakeTimers()
+    const handle = vi.fn(async (_method: string, _params: Record<string, unknown>) => {})
+    const exit = vi.fn(async () => {})
+    const settlements: Promise<void>[] = []
+    const notifications = new TurnNotifications(handle, exit, (result) => settlements.push(result), vi.fn())
+    const turn = { lastActivityAt: Date.now(), quiet: false }
+    notifications.activate('turn-1')
+    if (approval) notifications.receive('approval/requested', { approval: { turnId: 'turn-1' } })
+    await vi.advanceTimersByTimeAsync(301_000)
+    expect(markQuietTurns([turn], Date.now(), 300_000)).toBe(true)
+    expect(markQuietTurns([turn], Date.now(), 300_000)).toBe(false)
+    expect(settlements).toHaveLength(0)
+    notifications.receive('turn/completed', { turn: { id: 'turn-1' }, status: 'completed' })
+    await Promise.all(settlements)
+    expect(handle.mock.calls.map(([method]) => method)).toEqual([
+      ...(approval ? ['approval/requested'] : []), 'turn/completed',
+    ])
+    expect(exit).not.toHaveBeenCalled()
+  })
+
+  it('reads the final response before rejecting unanswered requests on close', async () => {
+    const child = new ConcurrentChild()
+    const client = new AstraProcess('/test/astra', '/tmp', 'test-model', () => child as unknown as ChildProcessWithoutNullStreams)
+    await client.start()
+    const answered = client.request('turn/start', { threadId: 'thread-1' })
     const pending = client.request('thread/resume', { threadId: 'missing' })
+    const rejection = expect(pending).rejects.toThrow('Astra exited with code 1')
     child.exitCode = 1
     child.emit('exit', 1)
-    await expect(pending).rejects.toThrow('Astra exited with code 1')
+    child.respond(child.requests[0], { turn: { id: 'turn-1' } })
+    child.emit('close', 1)
+    await expect(answered).resolves.toEqual({ turn: { id: 'turn-1' } })
+    await rejection
   })
 
   it('waits for exit and escalates when the child ignores SIGTERM', async () => {

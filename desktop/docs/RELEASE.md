@@ -4,8 +4,10 @@
 
 ## 一键同步到安装版
 
+预览构建通过 `ASTRA_DESKTOP_PREVIEW_SIGNING=1` 显式允许临时签名。正式构建使用有效的 Developer ID 签名并校验签名完整性。已有的正式签名会保留。
+
 ```sh
-pnpm release:sync
+ASTRA_DESKTOP_PREVIEW_SIGNING=1 pnpm release:sync
 ```
 
 默认流程：
@@ -24,13 +26,13 @@ pnpm release:sync
 只生成安装包、不替换正式应用：
 
 ```sh
-pnpm release:sync -- --no-install
+ASTRA_DESKTOP_PREVIEW_SIGNING=1 pnpm release:sync -- --no-install
 ```
 
 同时构建 Intel 与 Apple Silicon 的 DMG、更新 ZIP，并安装当前 Mac 架构：
 
 ```sh
-pnpm release:sync -- --all-archs
+ASTRA_DESKTOP_PREVIEW_SIGNING=1 pnpm release:sync -- --all-archs
 ```
 
 重复构建且已单独完成检查时，可使用 `--skip-checks`。`--allow-dirty` 只用于开发验收，不作为正式发布依据。

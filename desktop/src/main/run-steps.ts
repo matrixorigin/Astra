@@ -61,13 +61,14 @@ export function completeToolStep(
   if (step) finishStep(step, status, now, durationMs)
 }
 
-export function updateThinkingStep(steps: RunStep[], delta: string, now: string, id: string): void {
+export function updateThinkingStep(steps: RunStep[], delta: string, now: string, id: string): RunStep {
   let step = [...steps].reverse().find((item) => item.kind === 'thinking' && item.status === 'running')
   if (!step) {
     step = { id, kind: 'thinking', title: '思考', status: 'running', startedAt: now, detail: '' }
     steps.push(step)
   }
   step.detail = `${step.detail || ''}${delta}`.trim().slice(0, MAX_DETAIL_CHARS)
+  return step
 }
 
 export function startMessageStep(steps: RunStep[], now: string, id: string): void {

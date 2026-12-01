@@ -26,6 +26,46 @@ describe('DesktopStore conversation metadata', () => {
     await rm(root, { recursive: true, force: true })
   })
 
+  it.each(['{"workspaces":', '{"workspaces":[]}'])('preserves an invalid workspace index', async (contents) => {
+    const file = path.join(root, 'workspace.json')
+    await writeFile(file, contents)
+    const store = new DesktopStore()
+
+    await expect(store.load()).rejects.toThrow(/工作区索引.*原文件已保留/)
+    await expect(store.save()).rejects.toThrow(/工作区索引.*原文件已保留/)
+    expect(await readFile(file, 'utf8')).toBe(contents)
+    await expect(readFile(`${file}.tmp`)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('surfaces a read failure without replacing the workspace index', async () => {
+    const file = path.join(root, 'workspace.json')
+    await mkdir(file)
+    const store = new DesktopStore()
+
+    await expect(store.save()).rejects.toThrow(/无法读取工作区索引/)
+    await expect(readFile(file)).rejects.toMatchObject({ code: 'EISDIR' })
+  })
+
+  it('keeps subsequent saves in order after a temporary write failure', async () => {
+    const file = path.join(root, 'workspace.json')
+    const store = new DesktopStore()
+    const data = await store.load()
+    await store.save()
+    const original = await readFile(file, 'utf8')
+    await mkdir(`${file}.tmp`)
+    data.settings.model = 'failed-write'
+    await expect(store.save()).rejects.toMatchObject({ code: 'EISDIR' })
+    expect(await readFile(file, 'utf8')).toBe(original)
+
+    await rm(`${file}.tmp`, { recursive: true })
+    data.settings.model = 'first-retry'
+    const first = store.save()
+    await Promise.resolve()
+    data.settings.model = 'last-retry'
+    await Promise.all([first, store.save()])
+    expect(JSON.parse(await readFile(file, 'utf8')).settings.model).toBe('last-retry')
+  })
+
   it('defaults missing deletion tombstones to an empty list', async () => {
     await writeFile(path.join(root, 'workspace.json'), JSON.stringify({
       workspaces: [{ id: 'workspace', path: root, name: 'test' }],

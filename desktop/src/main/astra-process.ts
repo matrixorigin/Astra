@@ -18,16 +18,31 @@ export class AstraProcess {
   private buffer = ''
   private stderr = ''
   private starting: Promise<void> | null = null
+  readonly executable: string
+  readonly cwd: string
+  private readonly model: string
+  private readonly launcher: Launcher
+  private readonly additionalDirectories: readonly string[]
+  private readonly options: { instructionsEnabled?: boolean; environment?: Record<string, string> }
+  private readonly environment: Record<string, string>
 
   constructor(
-    readonly executable: string,
-    readonly cwd: string,
-    private readonly model: string,
-    private readonly launcher: Launcher = spawn,
-    private readonly additionalDirectories: readonly string[] = [],
-    private readonly options: { instructionsEnabled?: boolean; environment?: Record<string, string> } = {},
-    private readonly environment: Record<string, string> = {},
-  ) {}
+    executable: string,
+    cwd: string,
+    model: string,
+    launcher: Launcher = spawn,
+    additionalDirectories: readonly string[] = [],
+    options: { instructionsEnabled?: boolean; environment?: Record<string, string> } = {},
+    environment: Record<string, string> = {},
+  ) {
+    this.executable = executable
+    this.cwd = cwd
+    this.model = model
+    this.launcher = launcher
+    this.additionalDirectories = additionalDirectories
+    this.options = options
+    this.environment = environment
+  }
 
   async start(): Promise<void> {
     if (this.child) return
@@ -56,7 +71,7 @@ export class AstraProcess {
       this.stderr = (this.stderr + chunk).slice(-8_000)
     })
     child.on('error', (error) => this.failAll(error))
-    child.on('exit', (code) => {
+    child.on('close', (code) => {
       if (this.child !== child) return
       this.child = null
       this.failAll(new Error(`Astra exited${code === null ? '' : ` with code ${code}`}.`))

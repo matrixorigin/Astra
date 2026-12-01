@@ -990,6 +990,7 @@ crates/
   astra-sandbox/       Managed execution boundaries
 packages/sdk/          TypeScript and React SDK
 web/                   Next.js dashboard
+desktop/               macOS desktop client
 deployment/            Compose, Kubernetes, and cloud deployment examples
 docs/                  Design contracts, guides, reference, and testing docs
 ```

@@ -131,7 +131,7 @@ pnpm build
 ### 一键本地发布
 
 ```sh
-pnpm release:sync
+ASTRA_DESKTOP_PREVIEW_SIGNING=1 pnpm release:sync
 ```
 
 默认流程包括：
@@ -147,7 +147,7 @@ pnpm release:sync
 只打包、不替换正式应用：
 
 ```sh
-pnpm release:sync -- --no-install
+ASTRA_DESKTOP_PREVIEW_SIGNING=1 pnpm release:sync -- --no-install
 ```
 
 独立校验已有发布：
