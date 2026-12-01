@@ -1198,9 +1198,7 @@ pub struct RuntimeModelReasoningControl {
 }
 
 impl RuntimeModelReasoningControl {
-    fn supports_effort(effort: &str) -> bool {
-        matches!(effort, "low" | "medium" | "high" | "max")
-    }
+    const EFFORTS: [&'static str; 4] = ["low", "medium", "high", "max"];
 
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.protocol != ThinkingProtocol::ReasoningEffort || self.supported_efforts.is_empty() {
@@ -1209,7 +1207,9 @@ impl RuntimeModelReasoningControl {
             );
         }
         for (index, effort) in self.supported_efforts.iter().enumerate() {
-            if !Self::supports_effort(effort) || self.supported_efforts[..index].contains(effort) {
+            if !Self::EFFORTS.contains(&effort.as_str())
+                || self.supported_efforts[..index].contains(effort)
+            {
                 return Err(
                     "model gateway supported reasoning efforts must be unique low/medium/high/max values",
                 );
@@ -7446,6 +7446,17 @@ pub struct ModelListItemResponse {
     pub pricing: Option<ModelCatalogPricing>,
 }
 
+impl ModelListItemResponse {
+    /// Older Genesis pickers cannot retain the model default with an exact inventory.
+    pub fn omit_genesis_picker_controls(&mut self) {
+        if self.access_kind == ModelAccessKind::AstraCloud && self.access_id == "genesis" {
+            self.thinking_capability = None;
+            self.thinking_protocol = None;
+            self.supported_reasoning_efforts = None;
+        }
+    }
+}
+
 impl From<ModelRecord> for ModelResponse {
     fn from(r: ModelRecord) -> Self {
         Self {
@@ -7557,20 +7568,16 @@ pub struct ModelListItemResponseV2 {
 }
 
 impl From<ModelListItemResponse> for ModelListItemResponseV2 {
-    fn from(item: ModelListItemResponse) -> Self {
+    fn from(mut item: ModelListItemResponse) -> Self {
+        item.omit_genesis_picker_controls();
         // An Offering whose protocol the frozen enum cannot name stays
         // listed, but its thinking controls are conservatively hidden:
         // `null` means unknown/unexpressed here, never a differently meaning
         // published protocol. Full thinking options for such Offerings
         // require an explicitly negotiated newer catalog format.
-        // Genesis grants individual efforts. V2 has no inventory field and its
-        // picker would offer fixed levels, even for a medium-only model.
-        let genesis_efforts =
-            item.access_id == "genesis" && item.supported_reasoning_efforts.is_some();
-        let representable = !genesis_efforts
-            && item
-                .thinking_protocol
-                .is_none_or(thinking_protocol_is_catalog_v2_representable);
+        let representable = item
+            .thinking_protocol
+            .is_none_or(thinking_protocol_is_catalog_v2_representable);
         Self {
             thinking_protocol: if representable {
                 item.thinking_protocol

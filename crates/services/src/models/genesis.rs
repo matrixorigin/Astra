@@ -56,13 +56,12 @@ fn genesis_reasoning_control(
     value: Option<serde_json::Value>,
 ) -> Option<RuntimeModelReasoningControl> {
     let mut control: RuntimeModelReasoningControl = serde_json::from_value(value?).ok()?;
-    let mut supported = Vec::new();
-    for effort in control.supported_efforts {
-        if RuntimeModelReasoningControl::supports_effort(&effort) && !supported.contains(&effort) {
-            supported.push(effort);
-        }
-    }
-    control.supported_efforts = supported;
+    // The declared levels form a set, including for routing and resume hashes.
+    control.supported_efforts = RuntimeModelReasoningControl::EFFORTS
+        .into_iter()
+        .filter(|level| control.supported_efforts.iter().any(|value| value == level))
+        .map(str::to_owned)
+        .collect();
     control.validate().ok()?;
     Some(control)
 }
@@ -462,7 +461,7 @@ mod tests {
                 let (id, cursor) = if first { ("model-1", "next") } else { ("model-2", "") };
                 let mut item = serde_json::json!({"id":id,"name":format!("genesis-{id}"),"type": if first {"chat_text"} else {"chat_multimodal"}, "status":if failure == Some("disabled") {"disabled"} else {"enabled"}, "context_window":if failure == Some("context") || (first && failure == Some("first_context")) {0} else {32000}, "max_output_tokens":4096});
                 if first {
-                    item["reasoning_control"] = serde_json::json!({"protocol":"reasoning_effort","supported_efforts":["medium","high","future-level","medium"]});
+                    item["reasoning_control"] = serde_json::json!({"protocol":"reasoning_effort","supported_efforts":["high","medium","future-level","medium"]});
                 }
                 let items = if failure == Some("removed") { vec![] } else { vec![item] };
                 (StatusCode::OK, Json(serde_json::json!({"items":items, "next_page_token": if failure == Some("cycle") { "next" } else { cursor }})))
@@ -606,6 +605,19 @@ mod tests {
                 assert_eq!(item.supported_reasoning_efforts, None);
             }
         }
+    }
+
+    #[test]
+    fn genesis_effort_inventory_is_stable_across_reordering() {
+        let project = |efforts: &[&str]| {
+            genesis_reasoning_control(Some(serde_json::json!({
+                "protocol":"reasoning_effort", "supported_efforts":efforts
+            })))
+            .unwrap()
+        };
+        let first = project(&["medium", "high"]);
+        assert_eq!(first, project(&["high", "medium", "high"]));
+        assert_ne!(first, project(&["high"]));
     }
 
     #[test]

@@ -381,7 +381,11 @@ catalog API contract, not a promise that older CLI or Edge binaries support the
 current interaction protocol. Deploy matching current clients with the Server. A
 missing `x-astra-model-catalog-version` header and explicit `2` select the
 same frozen format; current thin-client and TypeScript SDK requests negotiate
-the current format `3` on every page.
+the current format `3` on every page. Within v3, clients that offer both
+Model default and exact Genesis reasoning levels send
+`x-astra-model-catalog-features: genesis-reasoning-efforts` on both endpoints.
+Without that opt-in, Genesis offerings retain their default-only projection.
+Older servers ignore the optional request header.
 Unknown, repeated, or malformed versions (including `1`) return
 `400 model_catalog_version_unsupported`. The response identifies its format
 in the same header and is not cached.

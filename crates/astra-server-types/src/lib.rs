@@ -62,6 +62,10 @@ pub const AGENT_INTERACTION_API_MAJOR: &str = "3";
 /// controls and pricing; `3` is the current production projection. This is
 /// not an execution or authorization capability.
 pub const MODEL_CATALOG_VERSION_HEADER: &str = "x-astra-model-catalog-version";
+/// Optional catalog capabilities understood by the requesting client.
+pub const MODEL_CATALOG_FEATURES_HEADER: &str = "x-astra-model-catalog-features";
+/// The client can keep Model default alongside an exact Genesis effort inventory.
+pub const GENESIS_REASONING_EFFORTS_FEATURE: &str = "genesis-reasoning-efforts";
 /// Frozen published 0.2.12 catalog format, also served to unversioned
 /// requests.
 pub const MODEL_CATALOG_VERSION_V2: &str = "2";
