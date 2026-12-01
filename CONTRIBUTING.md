@@ -80,6 +80,7 @@ CI routes required checks by the files changed in a pull request:
 | Rust crates | Workspace static checks plus affected offline shards; shared runtime paths also select online tests |
 | `packages/sdk/` | SDK and Web (the local SDK consumer) |
 | `web/` | Web |
+| `desktop/` | macOS desktop type checks, offline tests, and build |
 | Terminal-Bench harness scripts | Harness contracts |
 | CI routing, workflows, or an unavailable diff | All checks (fail-safe) |
 

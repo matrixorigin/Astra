@@ -545,6 +545,12 @@ Inside the TUI, type `/` to discover commands. Common entries include
 `/model`, `/session`, `/skill`, `/memory`, `/plan`, `/review`,
 `/explain`, and `/help`.
 
+### macOS desktop preview
+
+[Astra Desktop](desktop/README.md) provides a graphical workspace for the local
+Astra CLI. The desktop guide covers the preview download, CLI setup, and source
+build.
+
 ### Durable Work and inspection
 
 ```bash

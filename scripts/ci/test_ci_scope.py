@@ -288,6 +288,14 @@ class CiScopeTests(unittest.TestCase):
         self.assertTrue(scopes["online_integration"])
         self.assertFalse(scopes["online_core"])
 
+    def test_desktop_changes_only_select_desktop_checks(self) -> None:
+        enabled = {
+            scope
+            for scope, selected in classify(["desktop/package.json", "desktop/src/main/index.ts"]).items()
+            if selected
+        }
+        self.assertEqual(enabled, {"desktop"})
+
     def test_cli_source_only_selects_cli_tests(self) -> None:
         scopes = classify(["crates/astra-cli/src/main.rs"])
         self.assertTrue(scopes["rust"])

@@ -26,6 +26,7 @@ jobs:
       rust: ${{ steps.scope.outputs.rust }}
       sdk: ${{ steps.scope.outputs.sdk }}
       web: ${{ steps.scope.outputs.web }}
+      desktop: ${{ steps.scope.outputs.desktop }}
       harness: ${{ steps.scope.outputs.harness }}
       script_contracts: ${{ steps.scope.outputs.script_contracts }}
     steps:
@@ -64,7 +65,7 @@ jobs:
 
   check:
     # Preserve the existing required check name without serializing compilation.
-    needs: [scope, lint, docker-dependencies]
+    needs: [scope, lint, docker-dependencies, desktop]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -75,14 +76,20 @@ jobs:
           LINT_RESULT: ${{ needs.lint.result }}
           DOCKER_RESULT: ${{ needs.docker-dependencies.result }}
           DOCKER_REQUIRED: ${{ needs.scope.result != 'success' || needs.scope.outputs.rust == 'true' }}
+          DESKTOP_RESULT: ${{ needs.desktop.result }}
+          DESKTOP_REQUIRED: ${{ needs.scope.result != 'success' || needs.scope.outputs.desktop == 'true' }}
         run: |
           set -euo pipefail
+          require_gate() {
+            if [ "$1" = true ]; then
+              test "$2" = success
+            else
+              case "$2" in success|skipped) ;; *) return 1 ;; esac
+            fi
+          }
           test "${LINT_RESULT}" = success
-          if [ "${DOCKER_REQUIRED}" = true ]; then
-            test "${DOCKER_RESULT}" = success
-          else
-            case "${DOCKER_RESULT}" in success|skipped) ;; *) exit 1 ;; esac
-          fi
+          require_gate "${DOCKER_REQUIRED}" "${DOCKER_RESULT}"
+          require_gate "${DESKTOP_REQUIRED}" "${DESKTOP_RESULT}"
 
   lint:
     needs: scope
@@ -200,3 +207,30 @@ jobs:
         run: |
           npm ci
           npm run ci
+
+  desktop:
+    name: Desktop macOS checks
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.desktop == 'true') }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '26.11.1'
+      - name: Install dependencies
+        run: |
+          npm install --global pnpm@11.9.0
+          pnpm install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm typecheck
+      - name: Test
+        run: pnpm test
+      - name: Build
+        run: pnpm build

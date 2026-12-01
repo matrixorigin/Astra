@@ -1,0 +1,104 @@
+{
+  "name": "astra-desktop",
+  "version": "0.1.2",
+  "description": "A native macOS workspace for the local Astra agent CLI",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "main": "./out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "predev": "node scripts/build-desktop-input.mjs && node scripts/build-speech-helper.mjs",
+    "build": "electron-vite build && node scripts/build-desktop-input.mjs && node scripts/build-speech-helper.mjs",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.node.json",
+    "test": "vitest run",
+    "pack": "npm run build && electron-builder --dir",
+    "dist": "npm run build && electron-builder",
+    "postdist": "node scripts/release-manifest.mjs && node scripts/build-update-feed.mjs && node scripts/cleanup-release.mjs",
+    "update:feed": "node scripts/build-update-feed.mjs",
+    "release:sync": "node scripts/release-sync.mjs",
+    "release:verify": "node scripts/release-sync.mjs --verify"
+  },
+  "dependencies": {
+    "@ant-design/icons": "6.3.4",
+    "@iarna/toml": "2.2.5",
+    "antd": "6.7.2",
+    "electron-updater": "^6.8.11",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-markdown": "10.1.0",
+    "remark-gfm": "4.0.1"
+  },
+  "devDependencies": {
+    "@ant-design/cli": "6.7.2",
+    "@types/iarna__toml": "2.0.4",
+    "@types/node": "24.10.0",
+    "@types/react": "19.2.13",
+    "@types/react-dom": "19.2.3",
+    "@vitejs/plugin-react": "5.1.2",
+    "electron": "45.5.0",
+    "electron-builder": "26.18.0",
+    "electron-vite": "6.0.0",
+    "typescript": "5.9.3",
+    "vite": "8.3.8",
+    "vitest": "4.0.18"
+  },
+  "build": {
+    "appId": "local.matrixorigin.astra-desktop",
+    "productName": "Astra Desktop",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "app-update.yml",
+        "to": "app-update.yml"
+      }
+    ],
+    "publish": {
+      "provider": "generic",
+      "url": "https://updates.example.invalid/astra"
+    },
+    "asarUnpack": [
+      "out/main/desktop-input",
+      "out/main/astra-speech.app/**/*",
+      "out/main/update-restart.mjs"
+    ],
+    "afterSign": "scripts/adhoc-sign.cjs",
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "entitlements": "entitlements.mac.plist",
+      "entitlementsInherit": "entitlements.mac.plist",
+      "extendInfo": {
+        "NSDocumentsFolderUsageDescription": "Astra Desktop needs access to your project folders in Documents so you can open and edit project files.",
+        "NSMicrophoneUsageDescription": "Astra Desktop records your voice when you start voice input so it can be transcribed locally.",
+        "NSSpeechRecognitionUsageDescription": "Astra Desktop uses on-device speech recognition to transcribe voice input. Audio is not sent to a cloud speech service."
+      }
+    },
+    "dmg": {
+      "title": "Astra Desktop"
+    }
+  }
+}

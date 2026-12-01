@@ -63,6 +63,7 @@ SCOPES = (
     "rust",
     "sdk",
     "web",
+    "desktop",
     "harness",
     "script_contracts",
     "test_cli",
@@ -220,6 +221,9 @@ def classify(paths: list[str]) -> dict[str, bool]:
             continue
         if path.startswith("web/"):
             _enable(result, "web", "online_integration")
+            continue
+        if path.startswith("desktop/"):
+            _enable(result, "desktop")
             continue
         if path.startswith("scripts/tui-reflow/"):
             _enable(result, "test_cli")

@@ -1,0 +1,366 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { deflateSync } from 'node:zlib'
+import electron from 'electron'
+
+function pngChunk(type, data) {
+  const name = Buffer.from(type)
+  const length = Buffer.alloc(4)
+  length.writeUInt32BE(data.length)
+  const checksum = Buffer.alloc(4)
+  checksum.writeUInt32BE(crc32(Buffer.concat([name, data])))
+  return Buffer.concat([length, name, data, checksum])
+}
+
+function crc32(buffer) {
+  let crc = 0xffffffff
+  for (const byte of buffer) {
+    crc ^= byte
+    for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0)
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+function releaseStatusPng() {
+  const width = 320
+  const height = 180
+  const raw = Buffer.alloc((width * 3 + 1) * height)
+  for (let y = 0; y < height; y += 1) {
+    const row = y * (width * 3 + 1)
+    raw[row] = 0
+    for (let x = 0; x < width; x += 1) {
+      const panel = x >= 20 && x < 300 && y >= 20 && y < 160
+      const success = x >= 36 && x < 64 && y >= 40 && y < 140
+      const accent = x >= 82 && x < 210 && y >= 46 && y < 58
+      const line = x >= 82 && x < 270 && ((y >= 78 && y < 86) || (y >= 102 && y < 110) || (y >= 126 && y < 134))
+      const color = success ? [78, 128, 97] : accent ? [199, 100, 66] : line ? [149, 155, 149] : panel ? [255, 255, 255] : [239, 241, 238]
+      const offset = row + 1 + x * 3
+      raw[offset] = color[0]
+      raw[offset + 1] = color[1]
+      raw[offset + 2] = color[2]
+    }
+  }
+  const header = Buffer.alloc(13)
+  header.writeUInt32BE(width, 0)
+  header.writeUInt32BE(height, 4)
+  header[8] = 8
+  header[9] = 2
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk('IHDR', header),
+    pngChunk('IDAT', deflateSync(raw)),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ])
+}
+
+const root = fileURLToPath(new URL('..', import.meta.url))
+const temporary = await realpath(await mkdtemp(path.join(os.tmpdir(), 'astra-notifications-reading-')))
+if (process.env.QA_DEBUG) console.log(`Acceptance data: ${temporary}`)
+const userData = path.join(temporary, 'user-data')
+const stateRoot = path.join(temporary, 'astra-state')
+const evidence = path.join(root, 'test-evidence')
+const conversationRoot = path.join(userData, 'conversations', 'astra')
+const attachmentRoot = path.join(userData, 'attachments')
+await mkdir(conversationRoot, { recursive: true })
+await mkdir(attachmentRoot, { recursive: true })
+await mkdir(evidence, { recursive: true })
+
+const now = '2026-11-28T10:00:00.000Z'
+const steps = ['读取项目配置', '搜索发布脚本', '检查依赖版本', '运行类型检查', '核对文件改动'].map((title, index) => ({
+  id: `step-${index}`,
+  kind: index === 1 ? 'search' : index === 2 ? 'read' : index === 3 ? 'command' : index === 4 ? 'edit' : 'read',
+  title,
+  detail: `src/release/check-${index}.ts`,
+  status: 'completed',
+  startedAt: now,
+  completedAt: now,
+  durationMs: 120 + index,
+}))
+const history = Array.from({ length: 8 }, (_, index) => [
+  { id: `history-user-${index}`, role: 'user', text: `第 ${index + 1} 轮发布检查`, createdAt: now, status: 'completed', tools: [] },
+  { id: `history-assistant-${index}`, role: 'assistant', text: `第 ${index + 1} 轮检查已记录，包含完整的上下文与结果。`, createdAt: now, status: 'completed', tools: [] },
+]).flat()
+const messages = [
+  ...history,
+  {
+    id: 'image-message', role: 'user', text: '发布状态截图', createdAt: now, status: 'completed', tools: [],
+    attachments: [{ id: 'image', name: 'release-status.png', mimeType: 'image/png', size: 95, path: path.join(attachmentRoot, 'release.png'), kind: 'image', url: 'astra-attachment://image/release.png' }],
+  },
+  {
+    id: 'rich-response', role: 'assistant', createdAt: now, status: 'completed', tools: [], steps,
+    text: '发布检查已完成。\n\n```ts\nconst releaseReady = checks.every((check) => check.passed)\n```\n\n```diff\ndiff --git a/src/release.ts b/src/release.ts\n--- a/src/release.ts\n+++ b/src/release.ts\n@@ -1,3 +1,3 @@\n-const ready = false\n+const ready = true\n export { ready }\n```',
+  },
+]
+const origin = { id: 'reading-origin', workspaceId: 'workspace', title: '发布检查与智能通知', model: 'test-model', messages: [], createdAt: now, updatedAt: now, source: 'astra', sourcePath: path.join(conversationRoot, 'reading-origin.json') }
+const target = { id: 'collaboration-target', workspaceId: 'workspace', title: '协作目标任务', model: 'test-model', messages: [], createdAt: now, updatedAt: now, source: 'astra', sourcePath: path.join(conversationRoot, 'collaboration-target.json') }
+await writeFile(origin.sourcePath, JSON.stringify({ version: 1, source: 'astra', id: origin.id, title: origin.title, model: origin.model, createdAt: now, updatedAt: now, messages }))
+await writeFile(target.sourcePath, JSON.stringify({ version: 1, source: 'astra', id: target.id, title: target.title, model: target.model, createdAt: now, updatedAt: now, messages: [{ id: 'target-ready', role: 'assistant', text: '协作目标已就绪。', createdAt: now, status: 'completed', tools: [] }] }))
+await writeFile(path.join(attachmentRoot, 'release.png'), releaseStatusPng())
+await writeFile(path.join(userData, 'workspace.json'), JSON.stringify({
+  workspaces: [{ id: 'workspace', path: root, name: 'Astra acceptance', available: true }],
+  conversations: [origin, target],
+  collaborationTasks: [], subagents: [], codexImport: null, fileAccessGuideCompleted: true,
+  restrictWorkspaces: false, deletedConversationIds: [],
+  settings: {
+    model: 'test-model', permissionMode: 'prompt', themePreset: 'terracotta', themeMode: 'light',
+    notificationsEnabled: true, notificationDoNotDisturb: true,
+    activeWorkspaceId: 'workspace', activeConversationId: origin.id,
+  },
+}))
+
+const portServer = createServer()
+portServer.listen(0, '127.0.0.1')
+await once(portServer, 'listening')
+const address = portServer.address()
+assert(address && typeof address === 'object')
+const port = address.port
+await new Promise((resolve) => portServer.close(resolve))
+const child = spawn(electron, ['.', `--remote-debugging-port=${port}`, `--user-data-dir=${userData}`], {
+  cwd: root,
+  env: { ...process.env, ASTRA_DESKTOP_BIN: path.join(root, 'tests', 'fixtures', 'fake-notifications-astra.mjs'), ASTRA_LOCAL_STATE_ROOT: stateRoot },
+  stdio: ['ignore', 'pipe', 'pipe'],
+})
+let processOutput = ''
+child.stdout.on('data', (chunk) => { processOutput = `${processOutput}${chunk}`.slice(-16_000) })
+child.stderr.on('data', (chunk) => { processOutput = `${processOutput}${chunk}`.slice(-16_000) })
+
+let socket
+try {
+  let page
+  for (let attempt = 0; attempt < 150 && !page; attempt += 1) {
+    try {
+      const targets = await fetch(`http://127.0.0.1:${port}/json/list`).then((response) => response.json())
+      page = targets.find((item) => item.type === 'page' && item.title === 'Astra Desktop')
+    } catch {
+      // Electron may still be starting.
+    }
+    if (!page) await new Promise((resolve) => setTimeout(resolve, 200))
+  }
+  assert(page, `Astra Desktop did not start.\n${processOutput}`)
+  socket = new WebSocket(page.webSocketDebuggerUrl)
+  await new Promise((resolve, reject) => {
+    socket.addEventListener('open', resolve, { once: true })
+    socket.addEventListener('error', reject, { once: true })
+  })
+  let nextId = 1
+  const pending = new Map()
+  const errors = []
+  let notificationMenuCaptured = false
+  socket.addEventListener('message', (event) => {
+    const frame = JSON.parse(String(event.data))
+    if (frame.id && pending.has(frame.id)) {
+      const { resolve, reject } = pending.get(frame.id)
+      pending.delete(frame.id)
+      frame.error ? reject(new Error(JSON.stringify(frame.error))) : resolve(frame.result)
+    }
+    if (frame.method === 'Runtime.exceptionThrown') errors.push(frame.params)
+    if (frame.method === 'Runtime.consoleAPICalled' && frame.params.type === 'error') errors.push(frame.params)
+  })
+  const send = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = nextId++
+    pending.set(id, { resolve, reject })
+    socket.send(JSON.stringify({ id, method, params }))
+  })
+  const evaluate = async (expression) => {
+    const result = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+    if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails))
+    return result.result.value
+  }
+  const waitFor = async (expression, timeout = 30_000) => {
+    const deadline = Date.now() + timeout
+    while (Date.now() < deadline) {
+      if (await evaluate(expression)) return
+      await new Promise((resolve) => setTimeout(resolve, 150))
+    }
+    throw new Error(`Timed out waiting for ${expression}\n${processOutput}`)
+  }
+  const screenshot = async (name, width = 1440, height = 900) => {
+    await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false })
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    const result = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false })
+    await writeFile(path.join(evidence, `${name}.png`), Buffer.from(result.data, 'base64'))
+  }
+  const key = async (value, code, keyCode) => {
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: value, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode })
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: value, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode })
+  }
+  const sendPrompt = async (text) => {
+    await evaluate(`(() => {
+      const input = document.querySelector('.composer-input');
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, ${JSON.stringify(text)});
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('.composer-send').click();
+    })()`)
+  }
+  const waitForNotification = async (kind) => {
+    await waitFor(`window.astraDesktop.getSnapshot().then((snapshot) => snapshot.notifications.items.some((item) => item.kind === ${JSON.stringify(kind)}))`)
+    return evaluate(`window.astraDesktop.getSnapshot().then((snapshot) => snapshot.notifications.items.find((item) => item.kind === ${JSON.stringify(kind)}))`)
+  }
+  const openNotification = async (item) => {
+    await evaluate(`(() => {
+      const scroller = document.querySelector('.chat-scroll');
+      scroller.scrollTop = 0;
+      scroller.dispatchEvent(new Event('scroll'));
+      document.querySelector('.header-notification-badge button').click();
+    })()`)
+    await waitFor('Boolean(document.querySelector(".notification-menu-overlay .notification-menu-item"))')
+    if (!notificationMenuCaptured) {
+      notificationMenuCaptured = true
+      await screenshot('notifications-reading-menu-1440')
+    }
+    await evaluate('document.querySelector(".notification-menu-overlay .notification-menu-item").closest("li").click()')
+    await waitFor(`window.astraDesktop.getSnapshot().then((snapshot) => snapshot.settings.activeConversationId === ${JSON.stringify(item.conversationId)} && !snapshot.notifications.items.some((entry) => entry.id === ${JSON.stringify(item.id)}))`)
+    const selector = item.approvalId ? `#approval-${item.approvalId}` : `#message-${item.messageId}`
+    await waitFor(`(() => {
+      const element = document.querySelector(${JSON.stringify(selector)});
+      if (!element) return false;
+      const rect = element.getBoundingClientRect();
+      return rect.top >= 0 && rect.bottom <= innerHeight;
+    })()`)
+  }
+
+  await send('Runtime.enable')
+  await send('Page.enable')
+  await waitFor('Boolean(document.querySelector(".desktop-shell") && window.astraDesktop)')
+  if (process.env.QA_DEBUG_INITIAL) {
+    await new Promise((resolve) => setTimeout(resolve, 1_000))
+    console.log(JSON.stringify(await evaluate(`(async () => ({ body: document.body.innerText, snapshot: await window.astraDesktop.getSnapshot() }))()`), null, 2))
+  }
+  await waitFor('Boolean(document.querySelector("#message-rich-response"))')
+  await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+
+  assert.equal(await evaluate('document.querySelector(".run-steps-header").getAttribute("aria-expanded")'), 'false')
+  await evaluate('document.querySelector(".run-steps-header").click()')
+  await waitFor('Boolean(document.querySelector(".run-tool-group-header"))')
+  assert.equal(await evaluate('document.querySelector(".run-tool-group-header").getAttribute("aria-expanded")'), 'false')
+  await evaluate('document.querySelector(".run-tool-group-header").click()')
+  assert.equal(await evaluate('document.querySelectorAll(".run-tool-group-body .run-step").length'), 5)
+  await screenshot('notifications-reading-tools-1440')
+  await evaluate('document.querySelector(".run-tool-group-header").click(); document.querySelector(".run-steps-header").click()')
+
+  assert.equal(await evaluate('document.querySelectorAll(".code-block").length'), 2)
+  assert.equal(await evaluate('document.querySelectorAll(".diff-addition").length'), 1)
+  assert.equal(await evaluate('document.querySelectorAll(".diff-deletion").length'), 1)
+  await evaluate(`document.querySelector('.code-block.is-diff button[aria-label="复制代码"]').click()`)
+  await waitFor(`Boolean(document.querySelector('.code-block.is-diff button[aria-label="代码已复制"]'))`)
+  await evaluate('document.querySelector(".code-block.is-diff").scrollIntoView({ block: "center" })')
+  await screenshot('notifications-reading-diff-1440')
+
+  await waitFor('document.querySelector(".message-image-preview img").naturalWidth > 0')
+  await evaluate('document.querySelector(".message-image-preview img").click()')
+  await waitFor('Boolean(document.querySelector(".ant-image-preview-mask:not(.ant-image-preview-mask-hidden)"))')
+  await waitFor('document.querySelector(".ant-image-preview-img")?.naturalWidth > 0')
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  await screenshot('notifications-reading-lightbox-1440')
+  await key('Escape', 'Escape', 27)
+  await waitFor('!document.querySelector(".ant-image-preview")')
+
+  await evaluate(`(() => {
+    const scroller = document.querySelector('.chat-scroll');
+    scroller.scrollTop = 0;
+    scroller.dispatchEvent(new Event('scroll'));
+  })()`)
+  await waitFor('Boolean(document.querySelector(".jump-to-latest"))')
+  await screenshot('notifications-reading-jump-1440')
+  await evaluate('document.querySelector(".jump-to-latest").click()')
+  await waitFor('(() => { const element = document.querySelector(".chat-scroll"); return element.scrollHeight - element.scrollTop - element.clientHeight <= 80 })()')
+  await screenshot('notifications-reading-390', 390, 844)
+  assert.equal(await evaluate('document.body.scrollWidth'), 390)
+  await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+
+  await evaluate('document.querySelector(\'button[aria-label="设置"]\').click()')
+  await waitFor('Boolean(document.querySelector(".ant-drawer-open .notification-settings"))')
+  assert.equal(await evaluate('document.querySelector(\'button[aria-label="免打扰"]\').getAttribute("aria-checked")'), 'true')
+  await evaluate('document.querySelector(\'button[aria-label="免打扰"]\').click()')
+  await waitFor('window.astraDesktop.getSnapshot().then((snapshot) => snapshot.settings.notificationDoNotDisturb === false)')
+  await waitFor('document.querySelector(\'button[aria-label="免打扰"]\').getAttribute("aria-checked") === "false"')
+  if (process.env.QA_DEBUG) console.log('After disabling do not disturb:', await evaluate('window.astraDesktop.getSnapshot().then((snapshot) => snapshot.settings)'))
+  await evaluate('document.querySelector(\'button[aria-label="免打扰"]\').click()')
+  if (process.env.QA_DEBUG) {
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    console.log('After second do not disturb click:', await evaluate(`(async () => ({ settings: await window.astraDesktop.getSnapshot().then((snapshot) => snapshot.settings), body: document.body.innerText.slice(-1500), switch: document.querySelector('button[aria-label="免打扰"]')?.outerHTML }))()`))
+  }
+  await waitFor('window.astraDesktop.getSnapshot().then((snapshot) => snapshot.settings.notificationDoNotDisturb === true)')
+  await screenshot('notifications-reading-settings-1440')
+  await evaluate('window.astraDesktop.updateSettings({ themeMode: "dark" })')
+  await waitFor('document.documentElement.dataset.themeMode === "dark"')
+  await screenshot('notifications-reading-settings-dark-1440')
+  await key('Escape', 'Escape', 27)
+  await waitFor('!document.querySelector(".ant-drawer-open")')
+  await evaluate('document.querySelector(".code-block.is-diff").scrollIntoView({ block: "center" })')
+  await screenshot('notifications-reading-dark-1440')
+  await evaluate('window.astraDesktop.updateSettings({ themeMode: "light" })')
+  await waitFor('document.documentElement.dataset.themeMode === "light"')
+
+  const notificationKinds = []
+  await sendPrompt('普通完成任务')
+  const completed = await waitForNotification('completed')
+  notificationKinds.push(completed.kind)
+  await openNotification(completed)
+
+  await sendPrompt('触发失败任务')
+  const failed = await waitForNotification('failed')
+  notificationKinds.push(failed.kind)
+  await openNotification(failed)
+
+  await sendPrompt('需要审批任务')
+  const approval = await waitForNotification('approval')
+  notificationKinds.push(approval.kind)
+  await openNotification(approval)
+  await evaluate(`(() => {
+    const button = [...document.querySelectorAll('.approval-actions button')].find((item) => item.textContent.includes('仅允许本次'));
+    button.click();
+  })()`)
+  const approved = await waitForNotification('completed')
+  await openNotification(approved)
+
+  await evaluate(`window.astraDesktop.dispatchConversationInstruction(${JSON.stringify(origin.id)}, ${JSON.stringify(target.id)}, '协作回归并返回结果')`)
+  const collaboration = await waitForNotification('collaboration')
+  notificationKinds.push(collaboration.kind)
+  assert.equal(await evaluate('window.astraDesktop.getSnapshot().then((snapshot) => snapshot.notifications.unreadCount)'), 1)
+  await openNotification(collaboration)
+
+  await evaluate('window.astraDesktop.updateSettings({ notificationsEnabled: false })')
+  await sendPrompt('关闭通知后完成任务')
+  await waitFor(`window.astraDesktop.getSnapshot().then((snapshot) => {
+    const conversation = snapshot.conversations.find((item) => item.id === ${JSON.stringify(origin.id)});
+    return !snapshot.runningConversationIds.includes(${JSON.stringify(origin.id)}) && conversation.messages.at(-1)?.status === 'completed';
+  })`)
+  assert.equal(await evaluate('window.astraDesktop.getSnapshot().then((snapshot) => snapshot.notifications.unreadCount)'), 0)
+  await evaluate('window.astraDesktop.updateSettings({ notificationsEnabled: true })')
+  await screenshot('notifications-reading-final-1440')
+
+  assert.deepEqual(notificationKinds, ['completed', 'failed', 'approval', 'collaboration'])
+  assert.equal(errors.length, 0, JSON.stringify(errors))
+  const result = {
+    notificationKinds,
+    doNotDisturbPersisted: true,
+    disabledNotifications: true,
+    directMessageNavigation: true,
+    toolGrouping: true,
+    codeCopy: true,
+    diffHighlighting: true,
+    imageLightbox: true,
+    jumpToLatest: true,
+    narrowViewportOverflow: false,
+    screenshots: ['notifications-reading-tools-1440.png', 'notifications-reading-diff-1440.png', 'notifications-reading-lightbox-1440.png', 'notifications-reading-390.png'],
+    errors,
+  }
+  await writeFile(path.join(evidence, 'notifications-reading-result.json'), `${JSON.stringify(result, null, 2)}\n`)
+  console.log(JSON.stringify(result, null, 2))
+} finally {
+  socket?.close()
+  if (child.exitCode === null) {
+    const exited = once(child, 'exit')
+    child.kill('SIGTERM')
+    await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 5_000))])
+    if (child.exitCode === null) child.kill('SIGKILL')
+  }
+  if (!process.env.QA_KEEP) await rm(temporary, { recursive: true, force: true })
+}
