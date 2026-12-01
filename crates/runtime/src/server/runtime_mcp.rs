@@ -3009,6 +3009,7 @@ mod tests {
                 ),
                 reasoning_content: "",
                 reasoning_signature: "",
+                assistant_content: "",
                 messages: &mut messages,
                 tool_results: &mut results,
                 valid_tool_names: &valid,
