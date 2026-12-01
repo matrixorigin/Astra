@@ -12959,7 +12959,7 @@ mod tests {
             false,
         );
 
-        let (wire_tx, wire_rx) = tokio::sync::mpsc::channel(4);
+        let (wire_tx, wire_rx) = tokio::sync::mpsc::channel(1);
         let mut chunks = Box::pin(futures_util::stream::unfold(wire_rx, |mut rx| async move {
             rx.recv().await.map(|chunk| (Ok::<_, String>(chunk), rx))
         }));
@@ -12995,15 +12995,19 @@ mod tests {
                     .unwrap(),
             );
             assert!(!old.response_tx.is_closed());
+            // Hold the exact receipt behind an already occupied transport slot.
+            // Its successor travels in a separate frame after capacity returns.
             wire_tx
-                .send(
-                    format!(
-                        "data: {}\n\ndata: {}\n\n",
-                        receipt("run", "old"),
-                        approval("next")
-                    )
-                    .into_bytes(),
-                )
+                .try_send(b"data: {\"type\":\"text_delta\",\"content\":\"progress\"}\n\n".to_vec())
+                .unwrap();
+            let exact = format!("data: {}\n\n", receipt("run", "old")).into_bytes();
+            let Err(tokio::sync::mpsc::error::TrySendError::Full(exact)) = wire_tx.try_send(exact)
+            else {
+                panic!("transport must be full before projecting the receipt");
+            };
+            wire_tx.send(exact).await.unwrap();
+            wire_tx
+                .send(format!("data: {}\n\n", approval("next")).into_bytes())
                 .await
                 .unwrap();
             let next = approval_rx.recv().await.unwrap();

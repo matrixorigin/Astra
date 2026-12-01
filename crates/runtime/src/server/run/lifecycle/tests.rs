@@ -27736,6 +27736,26 @@ async fn assert_runtime_guidance_applied(
     );
 }
 
+#[tokio::test]
+async fn deferred_root_projection_keeps_fifo_order_and_unblocks_on_detach() {
+    let delivery = RootApprovalDelivery::default();
+    let (sender, mut receiver) = mpsc::channel(1);
+    sender.try_send(json!("prompt")).unwrap();
+    for frame in ["resolution", "resume"] {
+        assert!(delivery.project(&sender, json!(frame)));
+    }
+    for frame in ["prompt", "resolution", "resume"] {
+        assert_eq!(receiver.recv().await, Some(json!(frame)));
+    }
+    sender.try_send(json!("busy")).unwrap();
+    assert!(delivery.project(&sender, json!("receipt")));
+    drop(receiver);
+    tokio::time::timeout(Duration::from_secs(2), delivery.flush())
+        .await
+        .unwrap();
+    assert!(!delivery.project(&sender, json!("detached")));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn superseded_server_approval_releases_wait_without_cancelling_or_allowing_tool() {
     let svc = test_service();
@@ -27746,7 +27766,7 @@ async fn superseded_server_approval_releases_wait_without_cancelling_or_allowing
         .unwrap();
     let cancellation = Arc::new(CancellationToken::new());
     let (tx, mut rx) = mpsc::channel(1);
-    let gap = server_loop_host::HostEventGapTracker::default();
+    let delivery = RootApprovalDelivery::default();
     let gate = DurableRunApprovalGate::new(
         "user-1".into(),
         "approval-session".into(),
@@ -27757,7 +27777,7 @@ async fn superseded_server_approval_releases_wait_without_cancelling_or_allowing
         None,
         Some(tx.clone()),
     )
-    .with_root_stream_gap(Some(gap.clone()))
+    .with_root_approval_delivery(Some(delivery))
     .with_cancel_token(cancellation.clone())
     .with_timeout(Duration::from_secs(2));
     let waiting = tokio::spawn(async move {
@@ -27800,27 +27820,14 @@ async fn superseded_server_approval_releases_wait_without_cancelling_or_allowing
     assert!(!cancellation.is_cancelled());
     let wait = rx.try_recv().unwrap();
     assert_eq!(wait["type"], "approval_required");
-    assert!(flush_host_event_gap_recovery(&tx, &gap, "approval-guidance").await);
-    assert_eq!(rx.try_recv().unwrap()["type"], "stream_gap");
-    let replay = svc
-        .run_engine
-        .load_run_event_delta(
-            "user-1",
-            "approval-guidance",
-            wait["index"].as_i64().unwrap(),
-        )
+    let receipt = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .unwrap()
         .unwrap();
-    let frames =
-        run_handlers::transform_stream_run_events_for_client("approval-guidance", replay.events);
-    assert!(
-        frames
-            .iter()
-            .any(|frame| frame["type"] == "approval_resolved"
-                && frame["request_id"] == "approval-request"
-                && frame["run_id"] == "approval-guidance")
-    );
+    assert_eq!(receipt["type"], "approval_resolved");
+    assert_eq!(receipt["disposition"], "superseded");
+    assert_eq!(receipt["request_id"], "approval-request");
+    assert_eq!(receipt["run_id"], "approval-guidance");
     assert_runtime_guidance_applied(
         &svc,
         "approval-session",
@@ -40023,9 +40030,9 @@ async fn queued_edge_approval_projects_only_its_final_disposition() {
         let engine = RunEngine::new(Arc::new(InMemoryRunStateStore::new()));
         engine.start_run("run", "user", "session").await.unwrap();
         let (event_tx, mut events) = mpsc::channel(4);
-        let gap = server_loop_host::HostEventGapTracker::default();
+        let delivery = RootApprovalDelivery::default();
         let sink = DurableHostInteractionSink {
-            repair: Some(ApprovalStreamRepair::Root(gap.clone())),
+            repair: Some(ApprovalStreamRepair::Root(delivery)),
             run_engine: engine.clone(),
             user_id: "user".into(),
             run_id: "run".into(),
@@ -40092,24 +40099,27 @@ async fn queued_edge_approval_projects_only_its_final_disposition() {
         }
         let frontier = sink.begin_edge_approval_wait("req", -1, 0).await;
         assert_eq!(frontier.is_err(), superseded);
-        let receipt = if stalled {
+        // A later physical callback must stay behind the exact receipt even
+        // when it starts before the saturated ingress has begun to drain.
+        let next = tokio::spawn(async move {
+            sink.deliver_committed_tool_request(json!({
+                "type":"tool_request", "request_id":"next",
+                (HOST_INTERACTION_COMMITTED_FIELD):true
+            }))
+            .await
+            .unwrap();
+        });
+        if stalled {
             for _ in 0..event_tx.max_capacity() {
-                events.try_recv().unwrap();
+                assert_eq!(events.try_recv().unwrap()["type"], "text_delta");
             }
-            assert!(flush_host_event_gap_recovery(&event_tx, &gap, "run").await);
-            assert_eq!(events.try_recv().unwrap()["type"], "stream_gap");
-            let replay = engine
-                .load_run_event_delta("user", "run", -1)
-                .await
-                .unwrap()
-                .unwrap();
-            run_handlers::transform_stream_run_events_for_client("run", replay.events)
-                .into_iter()
-                .find(|event| event["type"] == "approval_resolved")
-                .expect("exact durable receipt")
-        } else {
-            events.try_recv().unwrap()
-        };
+        }
+        let receipt = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        next.await.unwrap();
+        assert_eq!(events.recv().await.unwrap()["request_id"], "next");
         assert_eq!(receipt["type"], "approval_resolved");
         assert_eq!(receipt["run_id"], "run");
         assert_eq!(receipt["request_id"], "req");

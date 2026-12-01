@@ -223,10 +223,11 @@ decision into a local grant. An HTTP acknowledgement with `queued: true`
 records receipt of the response while the execution frontier is still closed.
 The CLI waits for the matching `approval_resolved` fact before applying
 remembered permissions or a plan-review selection. If the attached root stream
-is full after settlement, the Server signals a stream gap through its existing
-repair bridge. Replay from the last observed cursor includes the exact receipt.
-The Server projects only
-the run and request identity, decision, and durable disposition. A superseded
+is full after settlement, the approval gate releases execution and the Server
+forwards the exact receipt when queue capacity returns. Subsequent approval
+prompts, dependent Edge dispatches, and the terminal flush wait for these
+receipts to enter the ordered stream. Detached clients can replay from their
+last observed cursor. The Server projects only the run and request identity, decision, and durable disposition. A superseded
 resolution drops the pending local choice and retains its notice when the TUI
 queue is full. If the matching prompt is still open, the CLI dismisses it immediately
 without posting a choice. An interrupted success or conflict response body is

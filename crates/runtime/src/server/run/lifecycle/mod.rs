@@ -1342,8 +1342,44 @@ fn permission_mode_applied_projection_has_one_durable_owner() {
 }
 
 enum ApprovalStreamRepair {
-    Root(server_loop_host::HostEventGapTracker),
+    Root(RootApprovalDelivery),
     Child((SharedAgentLiveEventSink, String)),
+}
+
+/// Serialize root approval receipts with later live work. Polling the send once
+/// registers its place in Tokio's FIFO mutex before the gate releases the tool.
+/// Only a backpressured send needs a task; the gate never waits for the observer.
+#[derive(Clone, Default)]
+struct RootApprovalDelivery(Arc<TokioMutex<()>>);
+
+impl RootApprovalDelivery {
+    fn project(&self, sender: &mpsc::Sender<Value>, event: Value) -> bool {
+        if sender.is_closed() {
+            return false;
+        }
+        let order = self.0.clone();
+        let sender = sender.clone();
+        let mut send = Box::pin(async move {
+            let _guard = order.lock().await;
+            let _ = sender.send(event).await;
+        });
+        if send.as_mut().now_or_never().is_none() {
+            spawn_observed(send, "root_approval_delivery");
+        }
+        true
+    }
+
+    async fn flush(&self) {
+        drop(self.0.lock().await);
+    }
+}
+
+impl ApprovalStreamRepair {
+    async fn flush_root(repair: Option<&Self>) {
+        if let Some(Self::Root(delivery)) = repair {
+            delivery.flush().await;
+        }
+    }
 }
 
 /// A durable receipt stays replayable even when an attached observer is full.
@@ -1353,16 +1389,15 @@ fn send_committed_interaction(
     run_id: &str,
     repair: Option<&ApprovalStreamRepair>,
 ) -> bool {
+    if let Some(ApprovalStreamRepair::Root(delivery)) = repair {
+        return delivery.project(sender, event);
+    }
     match sender.try_send(event) {
         Ok(()) => true,
         Err(mpsc::error::TrySendError::Closed(_)) => false,
         Err(mpsc::error::TrySendError::Full(_)) => {
-            match repair {
-                Some(ApprovalStreamRepair::Root(gap)) => gap.record_drop(),
-                Some(ApprovalStreamRepair::Child(child)) => {
-                    record_child_interaction_gap(Some(child), run_id)
-                }
-                None => {}
+            if let Some(ApprovalStreamRepair::Child(child)) = repair {
+                record_child_interaction_gap(Some(child), run_id);
             }
             false
         }
@@ -1647,6 +1682,7 @@ impl server_loop_host::HostInteractionSink for DurableHostInteractionSink {
                 HOST_INTERACTION_COMMITTED_FIELD.to_string(),
                 Value::Bool(true),
             );
+        ApprovalStreamRepair::flush_root(self.repair.as_ref()).await;
         if let Some(event_tx) = &self.event_tx
             && event_tx.send(event).await.is_err()
         {
@@ -1827,6 +1863,7 @@ impl server_loop_host::HostInteractionSink for DurableHostInteractionSink {
                 "only a previously committed tool request may be projected to Edge".to_string(),
             );
         }
+        ApprovalStreamRepair::flush_root(self.repair.as_ref()).await;
         if let Some(event_tx) = &self.event_tx
             && event_tx.send(event).await.is_err()
         {
@@ -2005,7 +2042,7 @@ async fn wait_for_shared_run_interaction(
 struct InteractionStream<'a> {
     sender: &'a mpsc::Sender<Value>,
     child: bool,
-    root_gap: Option<&'a ApprovalStreamRepair>,
+    root_delivery: Option<&'a ApprovalStreamRepair>,
     repair: Option<&'a (SharedAgentLiveEventSink, String)>,
 }
 
@@ -2014,7 +2051,7 @@ impl<'a> InteractionStream<'a> {
         Self {
             sender,
             child: false,
-            root_gap: None,
+            root_delivery: None,
             repair: None,
         }
     }
@@ -2085,7 +2122,7 @@ async fn project_shared_run_interaction_resolution(
             let sent = if stream.child {
                 stream.sender.send(event).await.is_ok()
             } else {
-                send_committed_interaction(stream.sender, event, run_id, stream.root_gap)
+                send_committed_interaction(stream.sender, event, run_id, stream.root_delivery)
             };
             if !sent {
                 if stream.child {
@@ -2471,7 +2508,7 @@ struct DurableRunApprovalGate {
     /// currently attached client immediate confirmation instead of making it
     /// discover the wait on its next poll/reconnect.
     stream_event_tx: Option<mpsc::Sender<Value>>,
-    root_stream_gap: Option<ApprovalStreamRepair>,
+    root_approval_delivery: Option<ApprovalStreamRepair>,
     child_live_repair: Option<(SharedAgentLiveEventSink, String)>,
     /// Cancellation is a real execution boundary, not an approval timeout.
     /// The durable interaction remains replayable, but a cancelled run must stop waiting
@@ -2539,7 +2576,7 @@ impl DurableRunApprovalGate {
             runs,
             approval_request_tx,
             stream_event_tx,
-            root_stream_gap: None,
+            root_approval_delivery: None,
             child_live_repair: None,
             cancel_token: None,
             timeout: Self::DEFAULT_TIMEOUT,
@@ -2558,8 +2595,8 @@ impl DurableRunApprovalGate {
         self
     }
 
-    fn with_root_stream_gap(mut self, gap: Option<server_loop_host::HostEventGapTracker>) -> Self {
-        self.root_stream_gap = gap.map(ApprovalStreamRepair::Root);
+    fn with_root_approval_delivery(mut self, delivery: Option<RootApprovalDelivery>) -> Self {
+        self.root_approval_delivery = delivery.map(ApprovalStreamRepair::Root);
         self
     }
 
@@ -2578,7 +2615,7 @@ impl DurableRunApprovalGate {
             .map(|sender| InteractionStream {
                 sender,
                 child: self.inherited_permissions,
-                root_gap: self.root_stream_gap.as_ref(),
+                root_delivery: self.root_approval_delivery.as_ref(),
                 repair: self.child_live_repair.as_ref(),
             })
     }
@@ -2723,6 +2760,7 @@ impl DurableRunApprovalGate {
                 }
             }
         };
+        ApprovalStreamRepair::flush_root(self.root_approval_delivery.as_ref()).await;
         if let Some(stream_event_tx) = &self.stream_event_tx {
             for event in &client_events {
                 let mut event = event.clone();
@@ -5411,6 +5449,7 @@ struct OwnedStreamDelivery {
     emitted_tool_terminals: EmittedToolTerminalTracker,
     host_event_bridge: tokio::task::JoinHandle<()>,
     host_event_gap: server_loop_host::HostEventGapTracker,
+    root_approval_delivery: RootApprovalDelivery,
     progress_bridge: AgentProgressStreamBridge,
     agent_live_gap_tracker: WorkSurfaceAgentLiveGapTracker,
 }
@@ -14522,6 +14561,9 @@ impl AgenticRunLifecycleService {
             descendant_spawner,
             delivery,
         } = execution;
+        let root_approval_delivery = delivery
+            .as_ref()
+            .map(|stream| stream.root_approval_delivery.clone());
         let (
             event_tx,
             fanout_control_tx,
@@ -15119,6 +15161,9 @@ impl AgenticRunLifecycleService {
                         }
                     }
                     if live_events_flushed {
+                        if let Some(delivery) = &root_approval_delivery {
+                            delivery.flush().await;
+                        }
                         let (flush_ack_tx, flush_ack_rx) = oneshot::channel();
                         live_events_flushed = fanout_control_tx
                             .as_ref()
@@ -16725,7 +16770,7 @@ impl AgenticRunLifecycleService {
                 Arc::new(DurableHostInteractionSink {
                     repair: delivery
                         .as_ref()
-                        .map(|d| ApprovalStreamRepair::Root(d.host_event_gap.clone())),
+                        .map(|d| ApprovalStreamRepair::Root(d.root_approval_delivery.clone())),
                     run_engine: self.run_engine.clone(),
                     user_id: user_id.clone(),
                     run_id: run_id.clone(),
@@ -17094,7 +17139,9 @@ impl AgenticRunLifecycleService {
                         Some(approval_tx),
                         event_tx.clone(),
                     )
-                    .with_root_stream_gap(delivery.as_ref().map(|d| d.host_event_gap.clone()))
+                    .with_root_approval_delivery(
+                        delivery.as_ref().map(|d| d.root_approval_delivery.clone()),
+                    )
                     .with_interaction_mode(Self::effective_requested_interaction_mode(&request))
                     .with_cancel_token(llm_cancel_token.clone());
                     executor.set_approval_gate(std::sync::Arc::new(approval_gate));
@@ -17146,7 +17193,9 @@ impl AgenticRunLifecycleService {
                             None,
                             event_tx.clone(),
                         )
-                        .with_root_stream_gap(delivery.as_ref().map(|d| d.host_event_gap.clone()))
+                        .with_root_approval_delivery(
+                            delivery.as_ref().map(|d| d.root_approval_delivery.clone()),
+                        )
                         .with_cancel_token(llm_cancel_token.clone()),
                     ));
                     let user_prompt_gate = std::sync::Arc::new(
