@@ -426,8 +426,7 @@ On Unix, process SIGINT follows the TUI shutdown path and ends local
 observation. Raw-mode keyboard Ctrl+C requests an explicit stop through the
 active turn's token. When an explicit stop and a response failure are both
 ready, the CLI settles cancellation only if the response has yet to establish
-a terminal or pre-admission outcome. An owner-stamped root cancellation
-receipt is sufficient to preserve the Server's outcome without a second
+a terminal or pre-admission outcome. An owner-stamped cancellation or classified failure of the root Run is sufficient to preserve the Server's outcome without a second
 cancellation request. This remains true while local cleanup is pending. A clean
 one-shot interrupt or wall deadline can still return its observed partial output
 after exact-run settlement and local cleanup.

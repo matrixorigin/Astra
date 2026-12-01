@@ -362,9 +362,13 @@ async fn await_stream_with_interrupts(
         source = &mut cancel_request => (source, None),
     };
 
-    let server_cancelled_before_stop = prepared.incremental_state.observed_root_cancellation();
-    prepared.run_control.request_cancel_for_user();
-    prepared.cancel_token.cancel();
+    let terminal_before_stop = prepared
+        .incremental_state
+        .observed_unsuccessful_root_terminal();
+    if !terminal_before_stop {
+        prepared.run_control.request_cancel_for_user();
+        prepared.cancel_token.cancel();
+    }
     let drain_timeout = crate::cli::stream::streaming_types::INTERACTIVE_CANCEL_TIMEOUT;
     if prepared.tui_cancel_token.is_none() {
         eprintln!("\n{}", format!(
@@ -391,7 +395,7 @@ async fn await_stream_with_interrupts(
     )
     .await;
     // A receipt produced in response to our DELETE is still a user stop.
-    (drained, !server_cancelled_before_stop)
+    (drained, !terminal_before_stop)
 }
 
 fn apply_stream_failure_local_cancellation(
@@ -496,9 +500,9 @@ where
         !cfg!(unix) || matches!(source, InteractiveCancelSource::ProcessInterrupt);
     let source = source.label();
     let deadline = tokio::time::Instant::now() + timeout;
-    let already_cancelled = incremental_state.observed_root_cancellation();
+    let terminal_before_drain = incremental_state.observed_unsuccessful_root_terminal();
     let settle = async {
-        if already_cancelled {
+        if terminal_before_drain {
             let result =
                 drain_after_cancel(stream_fut, timeout, source, incremental_state.clone()).await;
             return (result, Ok(None));
@@ -524,6 +528,7 @@ where
             .run_id
             .filter(|id| !id.trim().is_empty());
         let settled = match run_id {
+            _ if incremental_state.observed_unsuccessful_root_terminal() => Ok(None),
             Some(ref id)
                 if result.as_ref().is_err_and(|f| {
                     f.observed_root_cancellation() && f.partial.run_id.as_ref() == Some(id)
@@ -564,7 +569,8 @@ where
         pair = settle => pair,
     };
     let snapshot = incremental_state.snapshot();
-    if already_cancelled
+    if terminal_before_drain
+        || (incremental_state.observed_unsuccessful_root_terminal() && settled.is_err())
         || (result
             .as_ref()
             .is_err_and(|f| f.observed_root_cancellation() && f.partial.run_id == snapshot.run_id)
@@ -982,13 +988,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interactive_stop_preserves_a_simultaneous_server_cancelled_terminal() {
+    async fn interactive_stop_preserves_a_simultaneous_unsuccessful_root_terminal() {
         for pending_cleanup in [false, true] {
-            assert_server_cancelled_terminal_is_preserved(pending_cleanup).await;
+            for status in ["failed", "cancelled"] {
+                assert_unsuccessful_terminal_is_preserved(status, pending_cleanup).await;
+            }
         }
     }
 
-    async fn assert_server_cancelled_terminal_is_preserved(pending_cleanup: bool) {
+    async fn assert_unsuccessful_terminal_is_preserved(status: &str, pending_cleanup: bool) {
         use crate::cli::permission_manager::PermissionMode;
         use crate::cli::stream::stream_render::RenderPolicy;
         use astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus;
@@ -1001,10 +1009,17 @@ mod tests {
         let bound = serde_json::json!({
             "type": "session_info", "session_id": session_id, "run_id": "run-owned",
         });
-        let cancelled = serde_json::json!({
+        let mut receipt = serde_json::json!({
             "type": "run_finished", "run_id": "run-owned",
-            "status": "cancelled", "owner_generation": 1,
+            "status": status, "owner_generation": 1,
         });
+        let expected_kind = if status == "failed" {
+            receipt["error_kind"] = "server_error".into();
+            receipt["error"] = "failed upstream".into();
+            astra_core::ErrorKind::ServerError
+        } else {
+            astra_core::ErrorKind::Cancelled
+        };
         Mock::given(method("GET"))
             .and(path("/models"))
             .respond_with(
@@ -1022,7 +1037,7 @@ mod tests {
                         astra_server_types::AGENT_INTERACTION_API_MAJOR,
                     )
                     .set_body_raw(
-                        format!("data: {bound}\n\ndata: {cancelled}\n\n"),
+                        format!("data: {bound}\n\ndata: {receipt}\n\n"),
                         "text/event-stream",
                     ),
             )
@@ -1075,19 +1090,23 @@ mod tests {
         assert!(failure.partial.remote_cancel_run_id.is_none());
         assert_eq!(
             failure.partial.failure_kind,
-            Some(astra_core::ErrorKind::Cancelled),
+            Some(expected_kind),
             "{}",
             failure.error
         );
-        assert!(
+        assert_eq!(
             failure.is_clean_local_cancel(),
+            status == "cancelled",
             "one-shot interrupts and deadlines can recover the observed prefix"
         );
         let terminal = failure
             .partial
             .observed_run_terminal
             .expect("Server cancellation receipt");
-        assert_eq!(terminal.status, DurableRunTerminalStatus::Cancelled);
+        assert_eq!(
+            Some(terminal.status),
+            DurableRunTerminalStatus::from_wire(status)
+        );
         assert_eq!(terminal.run_id, "run-owned");
         assert_eq!(terminal.owner_generation, Some(1));
         server.verify().await;
