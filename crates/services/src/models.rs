@@ -1198,6 +1198,10 @@ pub struct RuntimeModelReasoningControl {
 }
 
 impl RuntimeModelReasoningControl {
+    fn supports_effort(effort: &str) -> bool {
+        matches!(effort, "low" | "medium" | "high" | "max")
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.protocol != ThinkingProtocol::ReasoningEffort || self.supported_efforts.is_empty() {
             return Err(
@@ -1205,9 +1209,7 @@ impl RuntimeModelReasoningControl {
             );
         }
         for (index, effort) in self.supported_efforts.iter().enumerate() {
-            if !matches!(effort.as_str(), "low" | "medium" | "high" | "max")
-                || self.supported_efforts[..index].contains(effort)
-            {
+            if !Self::supports_effort(effort) || self.supported_efforts[..index].contains(effort) {
                 return Err(
                     "model gateway supported reasoning efforts must be unique low/medium/high/max values",
                 );
@@ -7561,9 +7563,14 @@ impl From<ModelListItemResponse> for ModelListItemResponseV2 {
         // `null` means unknown/unexpressed here, never a differently meaning
         // published protocol. Full thinking options for such Offerings
         // require an explicitly negotiated newer catalog format.
-        let representable = item
-            .thinking_protocol
-            .is_none_or(thinking_protocol_is_catalog_v2_representable);
+        // Genesis grants individual efforts. V2 has no inventory field and its
+        // picker would offer fixed levels, even for a medium-only model.
+        let genesis_efforts =
+            item.access_id == "genesis" && item.supported_reasoning_efforts.is_some();
+        let representable = !genesis_efforts
+            && item
+                .thinking_protocol
+                .is_none_or(thinking_protocol_is_catalog_v2_representable);
         Self {
             thinking_protocol: if representable {
                 item.thinking_protocol

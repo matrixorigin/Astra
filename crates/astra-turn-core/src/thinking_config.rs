@@ -587,10 +587,25 @@ pub fn thinking_options(
     thinking_capability: Option<&str>,
     protocol: astra_core::model_wire::thinking::ThinkingProtocol,
 ) -> Vec<ThinkingOption> {
+    catalog_thinking_options(provider, thinking_capability, protocol, None)
+}
+
+/// Use a declared Chat Completions effort inventory when present. Other
+/// capability and protocol combinations retain their probed choices.
+pub fn catalog_thinking_options(
+    provider: Option<&str>,
+    thinking_capability: Option<&str>,
+    protocol: astra_core::model_wire::thinking::ThinkingProtocol,
+    supported_efforts: Option<&[String]>,
+) -> Vec<ThinkingOption> {
     let options = match thinking_capability {
         Some("both" | "effort_only")
             if protocol
-                == astra_core::model_wire::thinking::ThinkingProtocol::ResponsesReasoning =>
+                == astra_core::model_wire::thinking::ThinkingProtocol::ResponsesReasoning
+                || (thinking_capability == Some("effort_only")
+                    && protocol
+                        == astra_core::model_wire::thinking::ThinkingProtocol::ReasoningEffort
+                    && supported_efforts.is_some()) =>
         {
             let mut options = vec![ThinkingOption {
                 label: "Model default",
@@ -661,6 +676,7 @@ pub fn thinking_options(
                 protocol,
             )
         })
+        .filter(|option| option.config.is_within_declared_efforts(supported_efforts))
         .collect()
 }
 
@@ -772,6 +788,27 @@ pub fn strip_think_tags(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn declared_chat_efforts_offer_default_and_only_supported_depths() {
+        let allowed = vec!["medium".to_owned(), "max".to_owned()];
+        let protocol = astra_core::model_wire::thinking::ThinkingProtocol::ReasoningEffort;
+        let options = super::catalog_thinking_options(
+            Some("openai"),
+            Some("effort_only"),
+            protocol,
+            Some(&allowed),
+        );
+        let labels: Vec<_> = options.iter().map(|option| option.label).collect();
+        assert_eq!(labels, ["Model default", "Medium", "Max"]);
+        for (option, expected) in options.iter().zip([None, Some("medium"), Some("max")]) {
+            let mut body = serde_json::json!({});
+            option.config.apply_openai_protocol(&mut body, protocol);
+            assert_eq!(
+                body.get("reasoning_effort").map(|v| v.as_str().unwrap()),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn shared_reasoning_requirement_preserves_every_model_control() {
