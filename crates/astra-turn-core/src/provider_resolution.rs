@@ -191,8 +191,11 @@ impl ResolvedProviderPolicyIndex {
                     .flatten(),
                     descriptor: descriptor_ref.clone(),
                     effect: semantics.effect,
-                    parallelizable: semantics.concurrency
-                        == ResolvedConcurrencyBaseline::ParallelReadOnly,
+                    parallelizable: matches!(
+                        semantics.concurrency,
+                        ResolvedConcurrencyBaseline::ParallelReadOnly
+                            | ResolvedConcurrencyBaseline::Parallel
+                    ),
                     approval: if semantics.effect == ResolvedToolEffect::ReadOnly {
                         ProviderApprovalBaseline::NoAdditionalApproval
                     } else {
@@ -417,6 +420,7 @@ fn resolve_claims(
         destructive: resolve_claim(claims.destructive.as_ref(), trust_policy),
         idempotent: resolve_claim(claims.idempotent.as_ref(), trust_policy),
         open_world: resolve_claim(claims.open_world.as_ref(), trust_policy),
+        parallelizable: resolve_claim(claims.parallelizable.as_ref(), trust_policy),
         semantic_cache: resolve_claim(claims.semantic_cache.as_ref(), trust_policy),
     }
 }
@@ -514,10 +518,13 @@ fn resolve_semantics(claims: &ResolvedProviderToolClaims) -> ResolvedToolSemanti
     ResolvedToolSemantics {
         effect,
         idempotency,
-        concurrency: if effect == ResolvedToolEffect::ReadOnly {
-            ResolvedConcurrencyBaseline::ParallelReadOnly
-        } else {
-            ResolvedConcurrencyBaseline::Serial
+        concurrency: match trusted_value(claims.parallelizable.as_ref()) {
+            Some(true) => ResolvedConcurrencyBaseline::Parallel,
+            Some(false) => ResolvedConcurrencyBaseline::Serial,
+            None if effect == ResolvedToolEffect::ReadOnly => {
+                ResolvedConcurrencyBaseline::ParallelReadOnly
+            }
+            None => ResolvedConcurrencyBaseline::Serial,
         },
         // Eligibility never substitutes for the per-invocation revision fact.
         semantic_cache,
@@ -634,6 +641,62 @@ mod tests {
         ProviderClaimTrustPolicy {
             standard_protocols: BTreeMap::from([("mcp".to_string(), ProviderClaimTrust::Trusted)]),
             ..ProviderClaimTrustPolicy::default()
+        }
+    }
+
+    #[test]
+    fn parallelizable_claim_requires_trust_and_preserves_other_policy() {
+        for trust in [
+            ProviderClaimTrust::Trusted,
+            ProviderClaimTrust::Advisory,
+            ProviderClaimTrust::Untrusted,
+        ] {
+            for (read_only, parallelizable) in [(false, true), (true, false)] {
+                let base_claims = ProviderToolClaims {
+                    read_only: Some(protocol_claim(read_only, "readOnlyHint")),
+                    ..Default::default()
+                };
+                let baseline = resolve_provider_snapshot(
+                    &discovery(vec![declaration("operation", base_claims.clone())]),
+                    &trusted_mcp(),
+                    &aliases(&["operation"]),
+                )
+                .unwrap();
+                let mut claims = base_claims;
+                claims.parallelizable = Some(ProviderClaim::new(
+                    parallelizable,
+                    ProviderClaimSource::ProviderExtension {
+                        namespace: "example.concurrency".into(),
+                        field: "parallelizable".into(),
+                    },
+                ));
+                let mut trust_policy = trusted_mcp();
+                trust_policy
+                    .provider_extensions
+                    .insert("example.concurrency".into(), trust);
+                let resolved = resolve_provider_snapshot(
+                    &discovery(vec![declaration("operation", claims)]),
+                    &trust_policy,
+                    &aliases(&["operation"]),
+                )
+                .unwrap();
+                let baseline = ResolvedProviderPolicyIndex::from_snapshots(&[baseline]).unwrap();
+                let resolved = ResolvedProviderPolicyIndex::from_snapshots(&[resolved]).unwrap();
+                let before = baseline.resolve("provider__operation").unwrap();
+                let after = resolved.resolve("provider__operation").unwrap();
+                assert_eq!(
+                    after.parallelizable,
+                    if trust == ProviderClaimTrust::Trusted {
+                        parallelizable
+                    } else {
+                        before.parallelizable
+                    }
+                );
+                assert_eq!(after.effect, before.effect);
+                assert_eq!(after.approval, before.approval);
+                assert_eq!(after.idempotency, before.idempotency);
+                assert_eq!(after.semantic_cache, before.semantic_cache);
+            }
         }
     }
 

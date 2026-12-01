@@ -334,6 +334,7 @@ struct ProviderToolClaims {
     destructive: Option<ProviderClaim<bool>>,
     idempotent: Option<ProviderClaim<bool>>,
     open_world: Option<ProviderClaim<bool>>,
+    parallelizable: Option<ProviderClaim<bool>>,
 }
 ```
 
@@ -428,6 +429,24 @@ struct ResolvedInvocationPolicy {
     result_projection: ResultProjectionPolicy,
 }
 ```
+
+A trusted optional `parallelizable` claim controls scheduling independently of
+effect, approval, idempotency and caching. `true` admits concurrent dispatch;
+`false` requires serial dispatch. Absence or insufficient trust preserves the
+existing effect-derived baseline (trusted read-only tools parallel, others
+serial). Existing `parallel_read_only` snapshots keep their identity and meaning;
+explicit opt-in resolves to `parallel` without relabeling a mutating tool.
+
+Agent Binding MCP carries this capability in the existing tool
+`metadata.parallelizable` boolean. Invalid values, including explicit null, are
+rejected at discovery. Only the host-authorized binding resolver trusts this
+metadata; ordinary MCP hints cannot grant scheduling authority. The same resolver
+handles initial inventory and lazy capability descriptions. Older Astra versions
+ignore the new metadata and retain their existing serial scheduling for writes.
+The runtime's parallel record describes a permitted concurrent dispatch batch,
+not a guarantee of simultaneous progress inside a provider or across resource
+limits. Several calls in one model round do not establish parallel execution and
+do not justify coaching the model that parallel execution occurred.
 
 Batching, permission, retry, semantic caching, execution, and recording consume
 this one object. Derived booleans such as `is_read_only`, `parallelizable`, and

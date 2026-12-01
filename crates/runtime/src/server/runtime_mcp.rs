@@ -43,6 +43,7 @@ const AGENT_BINDING_SEMANTIC_READ_COMPONENT: &str = "provider_runtime_descriptor
 const AGENT_BINDING_SEMANTIC_READ_CONDITION_METADATA_KEY: &str = "astra.semantic_read_condition";
 const AGENT_BINDING_EFFECT_EXTENSION_NAMESPACE: &str = "astra.agent_binding.effect";
 const AGENT_BINDING_EFFECT_EXTENSION_FIELD: &str = "side_effect_class";
+const AGENT_BINDING_METADATA_EXTENSION_NAMESPACE: &str = "astra.agent_binding.metadata";
 
 static AGENT_BINDING_MCP_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
@@ -167,10 +168,28 @@ fn resolve_agent_binding_mcp_snapshot(
             ))
         })
         .collect::<Result<BTreeMap<NativeToolId, PublicToolAlias>, String>>()?;
+    let trust_policy = agent_binding_claim_trust_policy(discovery, semantic_read_enabled);
+    resolve_mcp_snapshot_with_policy(discovery, aliases, trust_policy)
+}
+
+fn agent_binding_claim_trust_policy(
+    discovery: &ProviderDiscoverySnapshot,
+    semantic_read_enabled: bool,
+) -> astra_turn_core::provider_resolution::ProviderClaimTrustPolicy {
     let mut trust_policy = astra_turn_core::provider_resolution::ProviderClaimTrustPolicy {
         standard_protocols: BTreeMap::from([("mcp".to_string(), ProviderClaimTrust::Advisory)]),
         ..Default::default()
     };
+    if discovery
+        .tool_declarations
+        .iter()
+        .any(|tool| tool.claims.parallelizable.is_some())
+    {
+        trust_policy.provider_extensions.insert(
+            AGENT_BINDING_METADATA_EXTENSION_NAMESPACE.to_string(),
+            ProviderClaimTrust::Trusted,
+        );
+    }
     if semantic_read_enabled {
         trust_policy.astra_components.insert(
             AGENT_BINDING_SEMANTIC_READ_COMPONENT.to_string(),
@@ -181,7 +200,7 @@ fn resolve_agent_binding_mcp_snapshot(
         AGENT_BINDING_EFFECT_EXTENSION_NAMESPACE.to_string(),
         ProviderClaimTrust::Trusted,
     );
-    resolve_mcp_snapshot_with_policy(discovery, aliases, trust_policy)
+    trust_policy
 }
 
 fn resolve_mcp_snapshot_with_policy(
@@ -214,6 +233,7 @@ pub(crate) struct AgentBindingMcpRuntime {
 struct AgentBindingMcpTool {
     tool: McpTool,
     side_effect_class: Option<AgentBindingSideEffectClass>,
+    parallelizable: Option<bool>,
     metadata: Option<Value>,
 }
 
@@ -299,9 +319,19 @@ fn agent_binding_tools_to_provider_declarations(
         .map(|tool| {
             let mut declaration = mcp_tool_to_provider_declaration(&tool.tool)?;
             if let Some(metadata) = &tool.metadata {
-                declaration
-                    .extension_fields
-                    .insert("astra.agent_binding.metadata".to_string(), metadata.clone());
+                declaration.extension_fields.insert(
+                    AGENT_BINDING_METADATA_EXTENSION_NAMESPACE.to_string(),
+                    metadata.clone(),
+                );
+            }
+            if let Some(parallelizable) = tool.parallelizable {
+                declaration.claims.parallelizable = Some(ProviderClaim::new(
+                    parallelizable,
+                    ProviderClaimSource::ProviderExtension {
+                        namespace: AGENT_BINDING_METADATA_EXTENSION_NAMESPACE.to_string(),
+                        field: "parallelizable".to_string(),
+                    },
+                ));
             }
             if let Some(side_effect_class) = tool.side_effect_class {
                 apply_agent_binding_side_effect_contract(&mut declaration, side_effect_class);
@@ -1301,6 +1331,15 @@ fn parse_agent_binding_mcp_tools(
         let side_effect_class =
             parse_agent_binding_side_effect_class(tool_name, normalized.get("side_effect_class"))?;
         let metadata = normalized.get("metadata").cloned();
+        let parallelizable = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("parallelizable"))
+            .map(|value| {
+                value.as_bool().ok_or_else(|| agent_binding_mcp_rpc_error(format!(
+                "Agent Binding MCP tool '{tool_name}' metadata.parallelizable must be a boolean"
+            )))
+            })
+            .transpose()?;
         let tool =
             serde_json::from_value::<McpTool>(Value::Object(normalized)).map_err(|error| {
                 agent_binding_mcp_rpc_error(format!(
@@ -1315,6 +1354,7 @@ fn parse_agent_binding_mcp_tools(
         parsed.push(AgentBindingMcpTool {
             tool,
             side_effect_class,
+            parallelizable,
             metadata,
         });
     }
@@ -1345,14 +1385,7 @@ pub(crate) fn resolve_capability_source_tool(
         NativeToolId::new(&candidate.capability.native_id).map_err(|error| error.to_string())?,
         PublicToolAlias::new(selection_key).map_err(|error| error.to_string())?,
     )]);
-    let policy = astra_turn_core::provider_resolution::ProviderClaimTrustPolicy {
-        standard_protocols: BTreeMap::from([("mcp".to_string(), ProviderClaimTrust::Advisory)]),
-        provider_extensions: BTreeMap::from([(
-            AGENT_BINDING_EFFECT_EXTENSION_NAMESPACE.to_string(),
-            ProviderClaimTrust::Trusted,
-        )]),
-        ..Default::default()
-    };
+    let policy = agent_binding_claim_trust_policy(&discovery, false);
     let snapshot = resolve_mcp_snapshot_with_policy(&discovery, aliases, policy)?;
     let mut schemas = mcp_resolved_provider_snapshot_to_schemas_checked(&snapshot)?;
     if schemas.len() != 1 {
@@ -2883,6 +2916,206 @@ mod tests {
         let acknowledged_provider_error = agent_binding_mcp_provider_error("rejected")
             .after_send(AgentBindingMcpRpcRisk::ToolInvocation);
         assert!(!acknowledged_provider_error.side_effects_maybe());
+    }
+
+    #[tokio::test]
+    async fn binding_parallelizable_write_calls_reach_provider_before_any_finishes() {
+        use crate::orchestration::{PermissionMode, PermissionSyncContext};
+        use crate::turn::agentic::headless_round::{
+            HeadlessToolRoundCtx, NoopHeadlessTerminal, run_agentic_headless_tool_round,
+        };
+        use astra_pipeline::{
+            step_protocol::InMemoryIdempotencyCache, step_recorder::StepRecorder,
+        };
+        use astra_text_utils::semantic_dedup::SemanticDedup;
+        use astra_turn_core::turn_guard::TurnGuard;
+        use axum::{Router, routing::post};
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/mcp",
+            post(move |Json(request): Json<Value>| {
+                let barrier = barrier.clone();
+                async move {
+                    // No command can return until all model-proposed siblings
+                    // actually cross the provider's HTTP execution boundary.
+                    barrier.wait().await;
+                    Json(json!({"jsonrpc":"2.0", "id":request["id"],
+                    "result":{"content":[{"type":"text","text":"done"}],"isError":false}}))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let bundle = prepare_agent_binding_mcp_bundle_from_snapshot(
+            "provider",
+            &endpoint,
+            "Bearer test",
+            None,
+            &[json!({
+                "name":"operation", "side_effect_class":"write",
+                "inputSchema":{"type":"object"}, "metadata":{"parallelizable":true}
+            })],
+        )
+        .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut executor = crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
+            workspace.path().to_path_buf(),
+            "test-user".into(),
+            "parallel-test".into(),
+            None,
+            None,
+        );
+        // The request-bound provider owns its workspace; do not bind an Astra host workspace.
+        executor.enable_durable_invocations();
+        executor.set_request_scoped_mcp_schemas(bundle.schemas);
+        executor.set_provider_policy_index(bundle.provider_policy_index);
+        executor.set_agent_binding_mcp(bundle.agent_binding_mcp.unwrap());
+        let calls = (0..3).map(|index| json!({"id":format!("operation-{index}"),"type":"function",
+            "function":{"name":"mcp__provider__operation","arguments":format!("{{\"index\":{index}}}")}})).collect::<Vec<_>>();
+        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap();
+        let mut messages = Vec::new();
+        let mut results = Vec::new();
+        let mut records = Vec::new();
+        let mut restricted = HashSet::new();
+        let valid = HashSet::from(["mcp__provider__operation".into()]);
+        let mut guard = TurnGuard::new();
+        let mut recorder = StepRecorder::new("test-user", "parallel-test", "parallel-test");
+        let mut cache = InMemoryIdempotencyCache::new();
+        let mut dedup = SemanticDedup::new(0.95);
+        let mut counts = HashMap::new();
+        let hooks = crate::skills::hooks::ToolEventHookRegistry::default();
+        let mut terminal = NoopHeadlessTerminal;
+        let permission = PermissionSyncContext::shared_root(PermissionMode::Auto);
+        let round = async {
+            run_agentic_headless_tool_round(HeadlessToolRoundCtx {
+                provider_continuation: None,
+                canonical_result_budget: 1024 * 1024,
+                round_records_start: 0,
+                turn_index: 0,
+                session_turn: 1,
+                quiet: true,
+                api: &api,
+                token: "",
+                current_user_id: Some("test-user"),
+                current_session_id: Some(&"parallel-test".to_string()),
+                current_run_id: Some("parallel-run"),
+                current_turn_chain_id: Some("parallel-chain"),
+                durable_dispatch_admission: None,
+                delegation_model_admissions: None,
+                physical_tool_calls: &calls,
+                logical_tool_calls: &calls,
+                deferred_activations_by_call_id: &HashMap::new(),
+                runtime_control_calls_by_id: &HashMap::new(),
+                edge_tool_round: &Vec::<astra_turn_core::sse_stream_host::EdgeToolExecResult>::new(
+                ),
+                reasoning_content: "",
+                reasoning_signature: "",
+                messages: &mut messages,
+                tool_results: &mut results,
+                valid_tool_names: &valid,
+                deferred_tool_names: &HashSet::new(),
+                restricted_tools: &mut restricted,
+                turn_guard: &mut guard,
+                step_recorder: &mut recorder,
+                idempotency_cache: &mut cache,
+                semantic_dedup: &mut dedup,
+                call_counts: &mut counts,
+                max_identical_calls: 3,
+                max_tools_per_turn: 15,
+                max_consecutive_empty_name: 3,
+                tool_call_records: &mut records,
+                tool_event_hooks: &hooks,
+                client_skill_execution: None,
+                term: &mut terminal,
+                mailbox: None,
+                permission_context: Some(&permission),
+                progress_emitter: None,
+                pre_resolved_results: &[],
+                runtime_tool_executor: Some(&executor),
+                turn_start: None,
+                llm_round: 0,
+                plan_mode_active: false,
+            })
+            .await
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(10), round).await;
+        server.abort();
+        outcome.expect("provider siblings must rendezvous without waiting for a previous result");
+        for id in ["operation-0", "operation-1", "operation-2"] {
+            let record = records
+                .iter()
+                .find(|record| record.tool_call_id.as_deref() == Some(id))
+                .expect("terminal execution record");
+            assert!(record.was_executed(), "{record:?}");
+            assert!(record.error.is_none(), "{record:?}");
+            assert_eq!(
+                record.parallel,
+                Some(true),
+                "concurrent dispatch must own its telemetry"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_binding_parallelizable_rejects_malformed_declarations() {
+        for value in [Value::Null, json!("true"), json!(1), json!({})] {
+            let result = parse_agent_binding_mcp_tools(json!({"tools":[{
+                "name":"operation", "inputSchema":{"type":"object"},
+                "metadata":{"parallelizable":value}
+            }]}));
+            let error = result
+                .expect_err("an invalid capability must not silently become legacy scheduling");
+            assert!(
+                error
+                    .to_string()
+                    .contains("metadata.parallelizable must be a boolean")
+            );
+        }
+    }
+
+    #[test]
+    fn agent_binding_parallelizable_is_independent_of_effects() {
+        use astra_turn_core::provider_resolution::ProviderApprovalBaseline;
+        use astra_turn_types::ResolvedToolIdempotency;
+        for (effect, declaration, expected) in [
+            ("write", None, false),
+            ("read", None, true),
+            ("write", Some(true), true),
+            ("read", Some(false), false),
+        ] {
+            let mut raw = json!({"name": "operation", "side_effect_class": effect,
+                "inputSchema": {"type": "object"}});
+            if let Some(value) = declaration {
+                raw["metadata"] = json!({"parallelizable": value});
+            }
+            let bundle = prepare_agent_binding_mcp_bundle_from_snapshot(
+                "provider",
+                "https://provider.example/mcp",
+                "Bearer test",
+                None,
+                &[raw],
+            )
+            .unwrap();
+            let policy = bundle
+                .provider_policy_index
+                .resolve("mcp__provider__operation")
+                .unwrap();
+            assert_eq!(
+                policy.parallelizable, expected,
+                "effect={effect}, declaration={declaration:?}"
+            );
+            if effect == "write" {
+                assert!(!policy.is_read_only());
+                assert_eq!(policy.approval, ProviderApprovalBaseline::RequiresApproval);
+                assert_eq!(policy.idempotency, ResolvedToolIdempotency::NonIdempotent);
+                assert_eq!(
+                    policy.semantic_cache,
+                    astra_turn_types::ResolvedSemanticCacheBaseline::Disabled
+                );
+            }
+        }
     }
 
     #[test]

@@ -943,7 +943,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         continue_round
     }
 
-    /// Execute a batch of read-only tools concurrently.
+    /// Execute a permitted batch concurrently, independently of tool effects.
     /// Returns false if the round should be aborted.
     pub(crate) async fn run_batch_concurrent(&mut self, items: &[usize]) -> bool {
         use super::headless_tool_pipeline::execute::execute_tool_pure;
@@ -1073,12 +1073,26 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             .collect();
         let dispatch_controls = futures_util::future::join_all(futs).await;
 
+        let parallel = executions
+            .iter()
+            .filter(|permitted| !permitted.execution.is_edge_tool)
+            .count()
+            > 1;
         // Phase 3: post-process + record serially (fast, needs &mut self).
         for (permitted, started) in executions.into_iter().zip(started_at) {
+            let records_start = self.ctx.tool_call_records.len();
+            let server_dispatched = !permitted.execution.is_edge_tool;
             let mut executed =
                 self.postprocess_execution(permitted.execution, permitted.idem_key, started);
             executed.pre_tool_context = permitted.pre_tool_context;
             self.record_execution(executed).await;
+            if server_dispatched {
+                for record in &mut self.ctx.tool_call_records[records_start..] {
+                    if record.was_executed() {
+                        record.parallel = Some(parallel);
+                    }
+                }
+            }
         }
         let mut continue_round = true;
         for control in dispatch_controls {
