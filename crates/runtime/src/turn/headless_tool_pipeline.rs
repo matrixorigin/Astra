@@ -944,7 +944,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         continue_round
     }
 
-    /// Execute a batch of read-only tools concurrently.
+    /// Execute a permitted batch concurrently, independently of tool effects.
     /// Returns false if the round should be aborted.
     pub(crate) async fn run_batch_concurrent(&mut self, items: &[usize]) -> bool {
         use crate::server::runtime_tool_executor::ConcurrentToolDispatch;

@@ -2620,6 +2620,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_model_round_does_not_label_serial_calls_parallel() {
+        use super::super::host::tests::{edge_runtime_environment_fields, edge_tool_result};
+        let results = ["one", "two"]
+            .into_iter()
+            .map(|id| EdgeToolExecResult {
+                work_attribution: None,
+                execution_completion: None,
+                request_id: id.into(),
+                tool: "write_file".into(),
+                args: json!({"path":format!("{id}.txt"), "content":id}),
+                output: "written".into(),
+                tool_result_fields: Some(edge_runtime_environment_fields()),
+                status: "completed".into(),
+                duration_ms: 1,
+            })
+            .collect();
+        let mut host = MockHost::new(vec![
+            edge_tool_result(results, 1, 1, None),
+            text_result("done", 1, 1, None),
+        ]);
+        host.valid_tools.insert("write_file".into());
+        let mut state = make_state();
+        super::super::host::run_agentic_loop_with_host(&mut host, &mut state)
+            .await
+            .unwrap();
+        for id in ["one", "two"] {
+            let record = state
+                .stall
+                .tool_call_records
+                .iter()
+                .find(|record| record.tool_call_id.as_deref() == Some(id))
+                .expect("write result");
+            assert!(record.was_executed(), "{record:?}");
+            assert_ne!(
+                record.parallel,
+                Some(true),
+                "a model batch must not invent concurrency"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn oversized_provider_group_is_rejected_before_tool_admission() {
         let mut response = text_result("", 1, 1, None);
         response.accum.has_tool_calls = true;
