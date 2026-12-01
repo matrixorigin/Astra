@@ -34,6 +34,9 @@ pub enum ThinClientError {
     InvalidInput(String),
     #[error("invalid provider interaction response: {0}")]
     InvalidProviderInteractionResponse(String),
+    /// The answer POST may have committed despite a gateway error or a lost receipt.
+    #[error("interaction answer remains unconfirmed: {0}")]
+    UnconfirmedInteractionAnswer(#[source] Box<ThinClientError>),
     #[error("HTTP response exceeded the {limit} byte capture limit")]
     ResponseTooLarge { limit: usize },
     #[error("Server admission deadline expired before request dispatch")]

@@ -2067,6 +2067,9 @@ impl RuntimeToolExecutor {
                                 true,
                             ));
                         }
+                        ProviderInteractionDecision::DeliveryFailed(failure) => {
+                            return mcp_interaction_error_result(failure.to_string());
+                        }
                         ProviderInteractionDecision::Error(error) => {
                             return mcp_interaction_error_result(format!(
                                 "Provider interaction failed: {error}"

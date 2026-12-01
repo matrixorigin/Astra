@@ -18384,6 +18384,9 @@ impl RunLifecycleService for AgenticRunLifecycleService {
             }
             ProviderInteractionDecision::Cancelled => (ProviderInteractionOutcome::Cancelled, None),
             ProviderInteractionDecision::Timeout => (ProviderInteractionOutcome::TimedOut, None),
+            ProviderInteractionDecision::DeliveryFailed(failure) => {
+                return Err(error_response(StatusCode::CONFLICT, failure.to_string()));
+            }
             ProviderInteractionDecision::Error(error) => {
                 return Err(error_response(StatusCode::CONFLICT, error));
             }

@@ -4336,6 +4336,7 @@ impl GuidanceSubmissionError {
             astra_thin_client::ThinClientError::Http(_)
             | astra_thin_client::ThinClientError::CallbackDeadlineExpired
             | astra_thin_client::ThinClientError::CallbackAuthRefreshUnconfirmed(_)
+            | astra_thin_client::ThinClientError::UnconfirmedInteractionAnswer(_)
             | astra_thin_client::ThinClientError::CallbackRetryAuthFailed { .. }
             | astra_thin_client::ThinClientError::CallbackOwnerUnconfirmed
             | astra_thin_client::ThinClientError::CallbackOwnerUnconfirmedAfterAttempt(_)

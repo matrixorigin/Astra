@@ -1791,6 +1791,17 @@ struct EdgeCallbackTarget {
     status_reported: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
+impl astra_thin_client::client::InteractionHeaders for &mut CliSseEdgeHost<'_> {
+    async fn headers(
+        &mut self,
+    ) -> Result<reqwest::header::HeaderMap, astra_thin_client::ThinClientError> {
+        if !self.resolve_edge_owner_bearer().await {
+            return Err(astra_thin_client::ThinClientError::CallbackOwnerUnconfirmed);
+        }
+        astra_thin_client::ThinClient::bearer_headers(&self.token)
+    }
+}
+
 type ParallelCallbackOutcome = (
     Result<Value, astra_thin_client::ThinClientError>,
     Option<String>,
@@ -3687,14 +3698,11 @@ impl CliSseEdgeHost<'_> {
         &mut self,
         body: &astra_thin_client::ApprovalRespondRequest,
     ) -> Result<ApprovalAcknowledgement, PostApprovalError> {
-        if !self.resolve_edge_owner_bearer().await {
-            self.mark_edge_auth_failure(&body.run_id);
-            return Err(PostApprovalError::AuthRefreshFailed);
-        }
-        // Detach any inherited bearer provider so the explicitly admitted owner
-        // token is the only credential source for owned callback posts.
-        let api = self.api.clone().without_bearer_provider();
-        let error = match api.post_approval(Some(self.token.as_str()), body).await {
+        let error = match self.api.post_approval_with_headers(body, &mut *self).await {
+            Err(astra_thin_client::ThinClientError::CallbackOwnerUnconfirmed) => {
+                self.mark_edge_auth_failure(&body.run_id);
+                return Err(PostApprovalError::AuthRefreshFailed);
+            }
             Ok(response) => return Ok(ApprovalAcknowledgement::from_response(&response)),
             Err(error) => error,
         };
@@ -3724,7 +3732,7 @@ impl CliSseEdgeHost<'_> {
             });
         }
 
-        let retry = match api.post_approval(Some(self.token.as_str()), body).await {
+        let retry = match self.api.post_approval_with_headers(body, &mut *self).await {
             Ok(response) => return Ok(ApprovalAcknowledgement::from_response(&response)),
             Err(retry) => retry,
         };
@@ -19800,6 +19808,7 @@ mod tests {
         edge_tool_result_401_refresh_acknowledges_once(None, "owner_during_refresh", true).await;
         edge_tool_result_401_refresh_acknowledges_once(None, "retry_unauthorized", true).await;
         edge_tool_result_401_refresh_acknowledges_once(None, "retry_superseded", true).await;
+        edge_tool_result_401_refresh_acknowledges_once(None, "rotation_before_replay", true).await;
         for transition in [
             "current_profile",
             "replacement",
@@ -19850,10 +19859,12 @@ mod tests {
         } else {
             astra_thin_client::paths::TOOLS_RESULT
         };
-        let should_post = matches!(
-            transition,
-            "unchanged" | "current_profile" | "retry_superseded"
-        );
+        let rotate_before_replay = transition == "rotation_before_replay";
+        let should_post = rotate_before_replay
+            || matches!(
+                transition,
+                "unchanged" | "current_profile" | "retry_superseded"
+            );
         let should_send_initial = should_post
             || matches!(
                 transition,
@@ -19864,13 +19875,21 @@ mod tests {
             )
             || (!approval && transition == "proactive_refresh_failure");
         let refresh_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let initial_post = std::sync::Arc::new(tokio::sync::Notify::new());
+        let received = initial_post.clone();
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path(callback_path))
             .and(header("authorization", format!("Bearer {initial_token}")))
-            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
-                "error": "expired"
-            })))
+            .respond_with(move |_: &wiremock::Request| {
+                if rotate_before_replay {
+                    received.notify_one();
+                    ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(90))
+                } else {
+                    ResponseTemplate::new(401)
+                        .set_body_json(serde_json::json!({"error": "expired"}))
+                }
+            })
             .expect(if should_send_initial { 1 } else { 0 })
             .mount(&server)
             .await;
@@ -19996,8 +20015,26 @@ mod tests {
                 approval_kind: None,
             };
             let result = {
+                let owner = host.owner_auth_snapshot.clone().unwrap();
                 let post = host.post_approval_with_auth_retry(&approval_body);
                 tokio::pin!(post);
+                if rotate_before_replay {
+                    tokio::select! {
+                        _ = initial_post.notified() => {},
+                        result = &mut post => panic!("approval ended before credential rotation: {result:?}"),
+                    }
+                    let token = crate::cli::session::session_runtime::owner_access_token(
+                        &api,
+                        &owner,
+                        Some(initial_token),
+                    )
+                    .await;
+                    assert_eq!(token.as_deref(), Some("fresh-token"));
+                    // Lose the first receipt after the new credential is available.
+                    tokio::time::pause();
+                    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+                    tokio::time::resume();
+                }
                 if transition == "owner_during_refresh" {
                     tokio::select! {
                         _ = refresh_started.notified() => {},
