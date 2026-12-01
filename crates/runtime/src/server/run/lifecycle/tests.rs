@@ -27745,6 +27745,8 @@ async fn superseded_server_approval_releases_wait_without_cancelling_or_allowing
         .await
         .unwrap();
     let cancellation = Arc::new(CancellationToken::new());
+    let (tx, mut rx) = mpsc::channel(1);
+    let gap = server_loop_host::HostEventGapTracker::default();
     let gate = DurableRunApprovalGate::new(
         "user-1".into(),
         "approval-session".into(),
@@ -27753,8 +27755,9 @@ async fn superseded_server_approval_releases_wait_without_cancelling_or_allowing
         svc.run_engine.clone(),
         svc.runs_handle(),
         None,
-        None,
+        Some(tx.clone()),
     )
+    .with_root_stream_gap(Some(gap.clone()))
     .with_cancel_token(cancellation.clone())
     .with_timeout(Duration::from_secs(2));
     let waiting = tokio::spawn(async move {
@@ -27795,6 +27798,29 @@ async fn superseded_server_approval_releases_wait_without_cancelling_or_allowing
         astra_tools::ApprovalDecision::Denied { .. }
     ));
     assert!(!cancellation.is_cancelled());
+    let wait = rx.try_recv().unwrap();
+    assert_eq!(wait["type"], "approval_required");
+    assert!(flush_host_event_gap_recovery(&tx, &gap, "approval-guidance").await);
+    assert_eq!(rx.try_recv().unwrap()["type"], "stream_gap");
+    let replay = svc
+        .run_engine
+        .load_run_event_delta(
+            "user-1",
+            "approval-guidance",
+            wait["index"].as_i64().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let frames =
+        run_handlers::transform_stream_run_events_for_client("approval-guidance", replay.events);
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["type"] == "approval_resolved"
+                && frame["request_id"] == "approval-request"
+                && frame["run_id"] == "approval-guidance")
+    );
     assert_runtime_guidance_applied(
         &svc,
         "approval-session",
@@ -29403,6 +29429,7 @@ async fn durable_edge_host_sink_linearizes_serial_tool_requests_with_guidance() 
         .await
         .unwrap();
     let sink = DurableHostInteractionSink {
+        repair: None,
         run_engine: svc.run_engine.clone(),
         user_id: "user-1".to_string(),
         run_id: "edge-serial-guidance".to_string(),
@@ -29498,6 +29525,7 @@ async fn durable_edge_host_sink_closes_guidance_superseded_approval_wait() {
         .await
         .unwrap();
     let sink = DurableHostInteractionSink {
+        repair: None,
         run_engine: svc.run_engine.clone(),
         user_id: "user-1".to_string(),
         run_id: "edge-approval-guidance".to_string(),
@@ -29599,6 +29627,7 @@ async fn serial_edge_approvals_each_own_a_complete_wait_resume_lifecycle() {
         .await
         .unwrap();
     let sink = DurableHostInteractionSink {
+        repair: None,
         run_engine: svc.run_engine.clone(),
         user_id: "user-1".to_string(),
         run_id: "edge-serial-approvals".to_string(),
@@ -29692,6 +29721,7 @@ async fn durable_edge_approval_timeout_is_not_recorded_as_denial() {
         .await
         .unwrap();
     let sink = DurableHostInteractionSink {
+        repair: None,
         run_engine: svc.run_engine.clone(),
         user_id: "user-1".to_string(),
         run_id: "edge-approval-timeout".to_string(),
@@ -39989,17 +40019,19 @@ async fn queued_edge_approval_projects_only_its_final_disposition() {
     use astra_services::runs::{DurableRunInteractionKind, DurableRunInteractionResolveOutcome};
     use server_loop_host::HostInteractionSink;
 
-    for superseded in [false, true] {
+    for (superseded, stalled) in [(false, false), (true, false), (false, true), (true, true)] {
         let engine = RunEngine::new(Arc::new(InMemoryRunStateStore::new()));
         engine.start_run("run", "user", "session").await.unwrap();
         let (event_tx, mut events) = mpsc::channel(4);
+        let gap = server_loop_host::HostEventGapTracker::default();
         let sink = DurableHostInteractionSink {
+            repair: Some(ApprovalStreamRepair::Root(gap.clone())),
             run_engine: engine.clone(),
             user_id: "user".into(),
             run_id: "run".into(),
             session_id: "session".into(),
             agent_id: None,
-            event_tx: Some(event_tx),
+            event_tx: Some(event_tx.clone()),
         };
         sink.commit_approval_batch_and_deliver(
             json!({
@@ -40053,9 +40085,31 @@ async fn queued_edge_approval_projects_only_its_final_disposition() {
                 .await
                 .unwrap();
         }
+        if stalled {
+            for _ in 0..event_tx.max_capacity() {
+                event_tx.try_send(json!({"type":"text_delta"})).unwrap();
+            }
+        }
         let frontier = sink.begin_edge_approval_wait("req", -1, 0).await;
         assert_eq!(frontier.is_err(), superseded);
-        let receipt = events.try_recv().unwrap();
+        let receipt = if stalled {
+            for _ in 0..event_tx.max_capacity() {
+                events.try_recv().unwrap();
+            }
+            assert!(flush_host_event_gap_recovery(&event_tx, &gap, "run").await);
+            assert_eq!(events.try_recv().unwrap()["type"], "stream_gap");
+            let replay = engine
+                .load_run_event_delta("user", "run", -1)
+                .await
+                .unwrap()
+                .unwrap();
+            run_handlers::transform_stream_run_events_for_client("run", replay.events)
+                .into_iter()
+                .find(|event| event["type"] == "approval_resolved")
+                .expect("exact durable receipt")
+        } else {
+            events.try_recv().unwrap()
+        };
         assert_eq!(receipt["type"], "approval_resolved");
         assert_eq!(receipt["run_id"], "run");
         assert_eq!(receipt["request_id"], "req");
@@ -40080,6 +40134,7 @@ async fn full_live_queue_cannot_hide_or_precede_durable_approval_truth() {
         .await
         .unwrap();
     let sink = DurableHostInteractionSink {
+        repair: None,
         run_engine: engine.clone(),
         user_id: "user-1".to_string(),
         run_id: "run-approval".to_string(),
@@ -40137,6 +40192,7 @@ async fn detached_observer_does_not_revoke_committed_interaction() {
     let (event_tx, event_rx) = mpsc::channel(1);
     drop(event_rx);
     let sink = DurableHostInteractionSink {
+        repair: None,
         run_engine: engine.clone(),
         user_id: "user-1".to_string(),
         run_id: "run-detached-approval".to_string(),

@@ -222,7 +222,10 @@ discards any queued tool request for that approval. It cannot turn the obsolete
 decision into a local grant. An HTTP acknowledgement with `queued: true`
 records receipt of the response while the execution frontier is still closed.
 The CLI waits for the matching `approval_resolved` fact before applying
-remembered permissions or a plan-review selection. The Server projects only
+remembered permissions or a plan-review selection. If the attached root stream
+is full after settlement, the Server signals a stream gap through its existing
+repair bridge. Replay from the last observed cursor includes the exact receipt.
+The Server projects only
 the run and request identity, decision, and durable disposition. A superseded
 resolution drops the pending local choice and retains its notice when the TUI
 queue is full. If the matching prompt is still open, the CLI dismisses it immediately
