@@ -464,10 +464,20 @@ fn load_or_create_materialization_id_with_resolver(
             seed.as_str(),
             "The Linux UUID API is unavailable, so this checkout must still match its original \
              device and inode. A changed mount or directory cannot be verified. Restore the \
-             original checkout or use a UUID-capable OS/filesystem; do not clear login credentials.",
+             original checkout or use a UUID-capable OS/filesystem; keep device.id and your existing sign-in.",
         ))
     } else {
         None
+    };
+    // Without UUID evidence the canonical owner is the binding witness: its
+    // device/inode mismatch is the same workspace binding problem as a UUID
+    // witness mismatch and keeps that code. Alias/cache conflicts and I/O
+    // failures stay uncoded.
+    let canonical_owner_error = |error: IdentityFileError| match error {
+        IdentityFileError::Mismatch(message) if legacy_validation.is_some() => {
+            MaterializationIdError::checkout_binding_mismatch(message)
+        }
+        other => MaterializationIdError::from(other),
     };
     // Older clients keyed their default-state file by the caller's path, even
     // though the ID used its canonical root. An alias is only a mirror once
@@ -488,12 +498,15 @@ fn load_or_create_materialization_id_with_resolver(
          keep the canonical .id/.checkout, device.id and login credentials.";
     let existing_canonical_id = if previous_exists {
         match fs::symlink_metadata(&canonical_path) {
-            Ok(_) => Some(load_or_create_identity_file(
-                &canonical_path,
-                legacy_validation,
-                || seed.clone(),
-                "workspace materialization identity",
-            )?),
+            Ok(_) => Some(
+                load_or_create_identity_file(
+                    &canonical_path,
+                    legacy_validation,
+                    || seed.clone(),
+                    "workspace materialization identity",
+                )
+                .map_err(canonical_owner_error)?,
+            ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
                 return Err(
@@ -562,7 +575,8 @@ fn load_or_create_materialization_id_with_resolver(
             legacy_validation,
             || previous_id.as_ref().unwrap_or(&seed).clone(),
             "workspace materialization identity",
-        )?,
+        )
+        .map_err(canonical_owner_error)?,
     };
     if previous_id.is_some() {
         load_or_create_identity_file(
@@ -726,19 +740,32 @@ mod tests {
                 .message()
                 .contains("must still match its original device and inode")
         );
+        // The legacy owner mismatch is the same workspace binding problem as
+        // the UUID-backed one: keep the producer code so callers never fall
+        // back to text classification (which would report `[auth]`).
+        assert_eq!(error.code(), Some(WORKSPACE_CHECKOUT_BINDING_MISMATCH));
+        assert_ne!(
+            astra_core::ClassifiedError::from(error.message().to_owned()).kind,
+            astra_core::ErrorKind::Auth,
+            "the recovery hint must not read as an authentication failure"
+        );
         assert_eq!(fs::read_to_string(&owner).unwrap(), original);
         let old_inode = workspace.metadata().unwrap().ino();
         fs::rename(&workspace, parent.path().join("previous-checkout")).unwrap();
         fs::create_dir(&workspace).unwrap();
         assert_ne!(workspace.metadata().unwrap().ino(), old_inode);
+        let error = load_or_create_materialization_id_with_resolver(
+            &workspace,
+            cache.path(),
+            device.path(),
+            legacy_checkout_identity,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), Some(WORKSPACE_CHECKOUT_BINDING_MISMATCH));
         assert!(
-            load_or_create_materialization_id_with_resolver(
-                &workspace,
-                cache.path(),
-                device.path(),
-                legacy_checkout_identity,
-            )
-            .is_err()
+            error
+                .message()
+                .contains("must still match its original device and inode")
         );
         assert_eq!(fs::read_to_string(&owner).unwrap(), original);
         assert!(!owner.with_extension("checkout").exists());

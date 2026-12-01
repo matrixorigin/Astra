@@ -29,7 +29,7 @@ pub(crate) fn try_edge_executor_instance_id_classified()
     try_edge_executor_instance_id_typed().map_err(classify_materialization_error)
 }
 
-fn try_edge_executor_instance_id_typed()
+pub(crate) fn try_edge_executor_instance_id_typed()
 -> Result<&'static str, &'static astra_runtime_env::MaterializationIdError> {
     match EDGE_EXECUTOR_INSTANCE_ID.get_or_init(resolve_edge_executor_instance_id) {
         Ok(id) => Ok(id.as_str()),
