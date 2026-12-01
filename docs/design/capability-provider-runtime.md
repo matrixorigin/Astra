@@ -436,6 +436,9 @@ effect, approval, idempotency and caching. `true` admits concurrent dispatch;
 existing effect-derived baseline (trusted read-only tools parallel, others
 serial). Existing `parallel_read_only` snapshots keep their identity and meaning;
 explicit opt-in resolves to `parallel` without relabeling a mutating tool.
+Enable opt-in declarations only after all resolved-snapshot consumers support
+`parallel`; older readers do not recognize that new enum value. Snapshots without
+the claim retain their existing wire representation.
 
 Agent Binding MCP carries this capability in the existing tool
 `metadata.parallelizable` boolean. Invalid values, including explicit null, are
