@@ -263,10 +263,10 @@ window around a match before applying the shared result budget. Both external
 backends preserve credential redaction across pipe reads and records. A record
 above 1 MiB includes an excerpt of its retained redacted prefix and a clipping
 notice. If the display matcher cannot locate a native match, grep keeps the
-normal display prefix. For paginated content searches, preceding records keep
-their locations without spending the capture budget on their bodies. Directory
-pagination ranks locations with the existing ignore and sort rules before
-capturing the page, under the same search deadline.
+normal display prefix and marks any omitted suffix with an ellipsis. A directory
+search that fits the capture budget serves any page in one scan. If the capture
+overflows, grep ranks compact locations with the existing ignore and sort rules
+and retains bodies only for the requested page, under the original deadline.
 Missing relative paths can trigger
 a candidate search. An async invocation yields during enumeration so a transport
 sharing its worker can deliver cancellation. The Server checks the invocation

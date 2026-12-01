@@ -2171,13 +2171,23 @@ async fn grep_at_authorized_path_with_rg(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    let effective_limit = match head_limit {
+        Some(0) => None,
+        Some(value) => Some(value),
+        None => Some(GREP_DEFAULT_HEAD_LIMIT),
+    };
+    let page_size = effective_limit.unwrap_or(usize::MAX);
+    let directory_content =
+        !multiline && output_mode == SearchOutputMode::Content && resolved.is_dir();
     let mut request = GrepRequest {
-        projection: if offset == 0 || multiline || output_mode != SearchOutputMode::Content {
-            grep_capture::Projection::Full
-        } else if resolved.is_file() {
+        projection: if offset > 0
+            && !multiline
+            && output_mode == SearchOutputMode::Content
+            && resolved.is_file()
+        {
             grep_capture::Projection::SkipFirst(offset)
         } else {
-            grep_capture::Projection::Locations
+            grep_capture::Projection::Full
         },
         deadline: tokio::time::Instant::now() + GREP_TIMEOUT,
         workspace_root,
@@ -2195,44 +2205,73 @@ async fn grep_at_authorized_path_with_rg(
         multiline,
     };
 
+    let mut expected_page: Vec<String> = Vec::new();
+    let mut index_capped = false;
     let (mut lines, command_output, effective_exit_code) = loop {
         let (rows, output, code) =
             match sorted_grep_records(ctx, program, &request, prefer_rg, sort_mode).await {
                 Ok(result) => result,
                 Err(error) => return error,
             };
-        if !matches!(request.projection, grep_capture::Projection::Locations)
-            || rows.len() <= offset
-        {
-            break (rows, output, code);
+        match &request.projection {
+            grep_capture::Projection::Full
+                if directory_content
+                    && output.stdout_capped
+                    && !output.cancelled
+                    && !output.timed_out =>
+            {
+                // Complete captures already contain everything needed for any page.
+                // Only an overflowing directory search needs to rank compact locations.
+                request.projection = grep_capture::Projection::Locations;
+            }
+            grep_capture::Projection::Locations if rows.len() > offset => {
+                if output.cancelled || output.timed_out {
+                    return search_process_result(
+                        "grep stopped while locating the requested page".into(),
+                        output.exit_code,
+                        output.timed_out,
+                        output.cancelled,
+                    );
+                }
+                index_capped = output.stdout_capped;
+                expected_page = rows.into_iter().skip(offset).take(page_size).collect();
+                request.projection = grep_capture::Projection::PageLocations(
+                    expected_page
+                        .iter()
+                        .cloned()
+                        .collect::<std::collections::HashSet<_>>()
+                        .into(),
+                );
+            }
+            grep_capture::Projection::PageLocations(_) => {
+                // Recheck order as well as membership in case inputs changed between passes.
+                let mut expected = expected_page.iter();
+                let partial = output.stdout_capped || output.cancelled || output.timed_out;
+                for row in rows.iter().skip(offset).take(page_size) {
+                    if expected.next().map(String::as_str)
+                        != Some(grep_capture::content_prefix(row).unwrap_or(row))
+                    {
+                        if partial || index_capped {
+                            return search_process_result(
+                                "grep could not capture the requested sorted page. Narrow the search scope.".into(),
+                                output.exit_code, output.timed_out, output.cancelled,
+                            );
+                        }
+                        return ToolResult::error(
+                            "Search results changed during pagination. Retry the search.".into(),
+                        );
+                    }
+                }
+                if !partial && expected.next().is_some() {
+                    return ToolResult::error(
+                        "Search results changed during pagination. Retry the search.".into(),
+                    );
+                }
+                break (rows, output, code);
+            }
+            _ => break (rows, output, code),
         }
-        if output.cancelled || output.timed_out {
-            return search_process_result(
-                "grep stopped while locating the requested page".into(),
-                output.exit_code,
-                output.timed_out,
-                output.cancelled,
-            );
-        }
-        // Backend arrival order need not match the requested file ordering.
-        // First rank compact locations, then retain bodies on the requested page.
-        // Ignored paths stay compact until filtering. Both passes use the same deadline.
-        request.projection = grep_capture::Projection::PageLocations(
-            rows.into_iter()
-                .skip(offset)
-                .collect::<std::collections::HashSet<_>>()
-                .into(),
-        );
     };
-    if lines
-        .iter()
-        .skip(offset)
-        .any(|line| request.projection.skips_location(line))
-    {
-        return ToolResult::error(
-            "Search results changed during pagination. Retry the search.".into(),
-        );
-    }
     let ReadOnlyCommandOutput {
         stderr,
         exit_code,
@@ -2241,6 +2280,7 @@ async fn grep_at_authorized_path_with_rg(
         stdout_capped,
         ..
     } = command_output;
+    let stdout_capped = stdout_capped || index_capped;
     let display_regex = std::cell::OnceCell::new();
     for line in &mut lines {
         let rendered = render_grep_result_line(line, output_mode);
@@ -2292,11 +2332,6 @@ async fn grep_at_authorized_path_with_rg(
         lines.as_slice()
     };
 
-    let effective_limit = match head_limit {
-        Some(0) => None,
-        Some(value) => Some(value),
-        None => Some(GREP_DEFAULT_HEAD_LIMIT),
-    };
     let (visible_lines, was_truncated_by_limit) = if let Some(limit) = effective_limit {
         if paged_lines.len() > limit {
             (&paged_lines[..limit], true)
@@ -3417,13 +3452,21 @@ fn compact_matching_grep_line(line: &str, path: Option<&str>, regex: Option<&Reg
 // keep an ordinary excerpt small enough to page through multiple matches,
 // expanding it when necessary to present the complete native match.
 fn grep_match_excerpt(content: &str, regex: Option<&Regex>, limit: usize) -> String {
+    if limit == 0 {
+        return String::new();
+    }
+    let Some(found) = regex.and_then(|re| re.find(content)) else {
+        if let Some((last, ch)) = content.char_indices().nth(limit - 1)
+            && last + ch.len_utf8() < content.len()
+        {
+            return format!("{}…", &content[..last]);
+        }
+        return content.to_owned();
+    };
     let budget = limit.saturating_sub(2);
     if budget == 0 {
         return "…".into();
     }
-    let Some(found) = regex.and_then(|re| re.find(content)) else {
-        return content.chars().take(limit).collect();
-    };
     let (before, matched) = (&content[..found.start()], found.as_str());
     let match_len = matched.chars().take(budget + 1).count();
     if match_len > budget {
@@ -5561,15 +5604,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overflowing_directory_pages_use_mtime_order_before_spending_body_budget() {
+        let dir = tempdir().unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        for (i, name) in ["a", "b", "c", "d"].iter().enumerate() {
+            let path = dir.path().join(format!("{name}.log"));
+            let row = format!("hit {name} {} END\n", "x".repeat(930));
+            std::fs::write(&path, row.repeat(13)).unwrap();
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000 + i as u64))
+                .unwrap();
+        }
+        for prefer_rg in [false, true] {
+            if prefer_rg && !ripgrep_available() {
+                continue;
+            }
+            for (offset, expected) in [
+                (0, "d.log:1:hit d"),
+                (1, "d.log:2:hit d"),
+                (13, "c.log:1:hit c"),
+            ] {
+                let args = serde_json::json!({"path":".","pattern":"hit","output_mode":"content","sort_by":"mtime","head_limit":1,"offset":offset});
+                let result =
+                    grep_at_authorized_path_with_rg(&ctx, &args, dir.path(), "rg", prefer_rg).await;
+                let first = result.output.lines().next().unwrap_or_default();
+                assert!(
+                    first.starts_with(expected) && first.ends_with(" END"),
+                    "{offset}: {}",
+                    result.output
+                );
+                assert!(result.output.contains("Results limited to 1 lines"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn small_directory_serves_later_page_in_one_native_scan() {
+        if !ripgrep_available() {
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let bin = tempdir().unwrap();
+        let rg = write_fake_rg_script(
+            bin.path(),
+            r#"echo scan >> "$0.calls"
+exec rg "$@""#,
+        );
+        std::fs::write(dir.path().join("sample.log"), "hit first\nhit second\n").unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        let args = serde_json::json!({"path":".","pattern":"hit","output_mode":"content","head_limit":1,"offset":1});
+        let result =
+            grep_at_authorized_path_with_rg(&ctx, &args, dir.path(), rg.to_str().unwrap(), true)
+                .await;
+        assert_eq!(result.output.trim(), "sample.log:2:hit second");
+        assert_eq!(
+            std::fs::read_to_string(rg.with_extension("calls")).unwrap(),
+            "scan\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn long_context_without_a_display_match_marks_the_clipped_prefix() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("context.log");
+        std::fs::write(&path, format!("{}\nhit\n", "界".repeat(1700))).unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        let args = serde_json::json!({"path":"context.log","pattern":"hit","output_mode":"content","before_context_lines":1});
+        for prefer_rg in [false, true] {
+            if prefer_rg && !ripgrep_available() {
+                continue;
+            }
+            let result = grep_at_authorized_path_with_rg(&ctx, &args, &path, "rg", prefer_rg).await;
+            let row = result.output.lines().next().unwrap_or_default();
+            assert!(
+                row.starts_with("context.log-1-界") && row.ends_with('…'),
+                "{}",
+                result.output
+            );
+            assert_eq!(row.chars().count(), GREP_MAX_RENDERED_LINE_CHARS);
+            assert!(result.output.contains("context.log:2:hit"));
+        }
+    }
+
+    #[tokio::test]
     async fn fallback_preserves_native_backreference_inside_the_display_prefix() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("native.log");
         std::fs::write(
             &path,
             format!(
-                "{} VALID-VALID outcome=ok {}\n",
+                "{} VALID-VALID outcome=ok {}\n{} VALID-VALID\n",
                 "x".repeat(710),
-                "y".repeat(750)
+                "y".repeat(750),
+                "x".repeat(1650)
             ),
         )
         .unwrap();
@@ -5581,6 +5710,12 @@ mod tests {
             "{}",
             result.output
         );
+        let row = result
+            .output
+            .lines()
+            .find(|row| row.starts_with("native.log:2:"))
+            .unwrap();
+        assert!(row.ends_with('…') && row.chars().count() == GREP_MAX_RENDERED_LINE_CHARS);
     }
 
     #[tokio::test]

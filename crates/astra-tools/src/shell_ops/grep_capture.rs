@@ -21,7 +21,7 @@ pub(super) enum Projection {
     PageLocations(std::sync::Arc<std::collections::HashSet<String>>),
 }
 
-fn content_prefix(line: &str) -> Option<&str> {
+pub(super) fn content_prefix(line: &str) -> Option<&str> {
     let path = extract_search_result_path(line, SearchOutputMode::Content)?;
     let rest = line.get(path.len() + 1..)?;
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
@@ -32,7 +32,7 @@ fn content_prefix(line: &str) -> Option<&str> {
 }
 
 impl Projection {
-    pub(super) fn skips_location(&self, line: &str) -> bool {
+    fn skips_location(&self, line: &str) -> bool {
         matches!(self, Self::PageLocations(keys) if content_prefix(line).is_some_and(|prefix| !keys.contains(prefix.strip_prefix("./").unwrap_or(prefix))))
     }
 }
