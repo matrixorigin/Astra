@@ -2,16 +2,6 @@ import path from 'node:path'
 import type { Conversation, DesktopSnapshot, Workspace } from '@shared/types'
 import { orderWorkspaces } from './workspace-metadata'
 
-export const DESKTOP_WORKSPACES = [
-  { name: 'matirxflow', directory: 'matirxflow' },
-  { name: 'cocos dashboard', directory: 'cocos dashboard' },
-  { name: 'sci', directory: 'sci' },
-  { name: 'myyyywork', directory: 'mywork' },
-  { name: 'autotest', directory: 'autotest' },
-  { name: 'OpenMausBot test', directory: 'OpenMausBot test' },
-  { name: 'A to A', directory: 'A to A' },
-] as const
-
 interface WorkspaceState {
   workspaces: Workspace[]
   conversations: Conversation[]
@@ -25,17 +15,9 @@ export interface WorkspacePolicyResult extends WorkspaceState {
   workspaceIdMap: Map<string, string>
 }
 
-function preferredWorkspaceDefinition(workspacePath: string) {
-  const directory = path.basename(path.resolve(workspacePath))
-  return DESKTOP_WORKSPACES.find((item) => item.directory === directory)
-}
-
-export function workspaceDefinition(workspacePath: string) {
+export function workspaceName(workspacePath: string): string {
   const resolved = path.resolve(workspacePath)
-  const preferred = preferredWorkspaceDefinition(resolved)
-  if (preferred) return preferred
-  const name = path.basename(resolved) || resolved
-  return { name, directory: name }
+  return path.basename(resolved) || resolved
 }
 
 export function isAllowedWorkspacePath(workspacePath: string): boolean {
@@ -43,18 +25,9 @@ export function isAllowedWorkspacePath(workspacePath: string): boolean {
   return resolved !== path.parse(resolved).root
 }
 
-function definitionForWorkspace(workspace: Workspace) {
-  return DESKTOP_WORKSPACES.find((item) => item.name === workspace.name || item.directory === path.basename(workspace.path))
-}
-
 function workspaceSource(workspace: Workspace): string {
   const resolved = path.resolve(workspace.codexSourcePath || workspace.path)
   return process.platform === 'darwin' && resolved.startsWith('/private/') ? resolved.slice('/private'.length) : resolved
-}
-
-function definitionIndex(workspace: Workspace): number {
-  const definition = preferredWorkspaceDefinition(workspaceSource(workspace)) || definitionForWorkspace(workspace)
-  return definition ? DESKTOP_WORKSPACES.indexOf(definition) : DESKTOP_WORKSPACES.length
 }
 
 export function selectDesktopWorkspaces(workspaces: Workspace[], conversations: Conversation[] = []): Workspace[] {
@@ -72,9 +45,8 @@ export function selectDesktopWorkspaces(workspaces: Workspace[], conversations: 
     groups.set(source, group)
   }
 
-  const preferred: Array<{ workspace: Workspace; index: number }> = []
+  const selected: Workspace[] = []
   for (const [source, group] of groups) {
-    const definition = workspaceDefinition(source)
     const managed = group
       .filter((workspace) => workspace.managed && ((activeCounts.get(workspace.id) || 0) > 0 || !workspace.codexSourcePath || workspace.retainEmpty))
       .sort((a, b) => Number(b.available !== false) - Number(a.available !== false)
@@ -82,13 +54,14 @@ export function selectDesktopWorkspaces(workspaces: Workspace[], conversations: 
     const native = group.filter((workspace) => !workspace.managed)
     const canonical = managed[0] || native[0]
     if (!canonical) continue
-    const workspace = !canonical.nameCustomized && canonical.name !== definition.name
-      ? { ...canonical, name: definition.name }
+    const name = workspaceName(source)
+    const workspace = !canonical.nameCustomized && canonical.name !== name
+      ? { ...canonical, name }
       : canonical
-    preferred.push({ workspace, index: definitionIndex(canonical) })
+    selected.push(workspace)
   }
 
-  return orderWorkspaces(preferred.sort((a, b) => a.index - b.index).map((entry) => entry.workspace))
+  return orderWorkspaces(selected)
 }
 
 export function applyWorkspacePolicy(data: WorkspaceState): WorkspacePolicyResult {

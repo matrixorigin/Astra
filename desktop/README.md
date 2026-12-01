@@ -6,11 +6,11 @@ Astra Desktop 是一个运行在 macOS 上的本地 Agent 工作台。它通过 
 
 ## 下载与安装
 
-可从 [Astra Desktop 发布页](https://github.com/matrixorigin/astra-desktop/releases/tag/v0.1.2)下载预览安装包。
+可从 [独立桌面项目的 0.1.2 发布页](https://github.com/matrixorigin/astra-desktop/releases/tag/v0.1.2)下载已有预览安装包。要体验本仓库当前的桌面代码，可以按下方说明构建本地预览包。
 
 1. 在发布页的 **Assets** 中选择对应的 macOS DMG。M 系列芯片选择 **Apple Silicon（arm64）**，Intel 芯片选择 **Intel（x86_64）**。
 2. 打开 DMG，将 **Astra Desktop** 拖到「应用程序」，再从「应用程序」打开。
-3. 使用对话功能前，请安装 Astra CLI，并配置可用的模型账号或供应商。应用会尝试自动发现 Astra CLI。[运行要求](#运行要求)
+3. 安装并登录 Astra CLI 0.2.15 或更新版本。打开桌面应用，在「设置 → 连接」确认 CLI 版本和登录状态，再选择工作区并新建对话。[运行要求](#运行要求)
 
 0.1.2 的安装包使用临时签名，未通过 Apple 公证。首次打开时，macOS 可能拦截。确认安装包来自上方发布页后，可按 [Apple 的说明](https://support.apple.com/zh-cn/102445)在「系统设置 → 隐私与安全性」中允许打开。
 
@@ -91,9 +91,11 @@ Astra Desktop 是一个运行在 macOS 上的本地 Agent 工作台。它通过 
 - macOS。当前真实安装与验收环境为 Apple Silicon（arm64）。
 - 从源码构建需要 Node.js 26、pnpm 11 和 Xcode 命令行工具。
 - Git。
-- 可执行的 Astra CLI，以及可用的模型账号或供应商配置。
+- 可执行的 Astra CLI 0.2.15 或更新版本，以及可用的模型账号或供应商配置。
 
-本机验证了 Astra CLI 0.2.15 的连接和会话创建。应用会自动搜索 CLI，也支持显式指定路径：
+使用 MOI 托管版时，使用部署提供的 Astra / MOI 安装程序，然后运行 `astra --version` 和 `astra login` 检查版本并登录。已有安装可用 `astra update check` 检查更新。安装方式见 [MOI CLI 文档](https://github.com/matrixorigin/moi-cli#requirements-and-installation)。
+
+应用会自动搜索 CLI，也支持显式指定路径。找不到 CLI 或版本过低时，「设置 → 连接」会显示安装或配置提示：
 
 ```sh
 export ASTRA_DESKTOP_BIN=/absolute/path/to/astra
@@ -115,6 +117,8 @@ pnpm dev
 ```
 
 Electron 使用 `electron-vite` 构建，React 渲染进程通过 preload 暴露受控 IPC API；主进程负责 Astra CLI、文件、Git、MCP、自动化和本地数据。
+
+CLI 的 stdio 回执决定会话绑定和任务结果。桌面只保存本地对话视图、工作区和文件交互状态。主进程的通信、会话持久化和 IPC 分别位于 `src/main/turn-execution.ts`、`src/main/conversation-persistence.ts` 和 `src/main/desktop-ipc.ts`。
 
 ## 检查与测试
 

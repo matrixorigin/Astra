@@ -175,7 +175,7 @@ jobs:
           node-version: '26.11.1'
       - name: Verify desktop stdio against the release CLI
         if: ${{ matrix.suffix == 'linux-amd64' && hashFiles('desktop/scripts/verify-stdio.mjs') != '' }}
-        run: node desktop/scripts/verify-stdio.mjs "target/${{ matrix.target }}/release/astra" --expect-server-session
+        run: node desktop/scripts/verify-stdio.mjs "target/${{ matrix.target }}/release/astra"
 
       - name: Package client archive
         shell: bash

@@ -1,7 +1,26 @@
 import { describe, expect, it, vi } from 'vitest'
-import { isProfileLoginError, startThreadWithAuthRecovery } from '../src/main/cli'
+import { findExecutable, isProfileLoginError, requireSupportedVersion, startThreadWithAuthRecovery } from '../src/main/cli'
 
 const profileError = "profile 'moi-environment-ext_account' is not logged in"
+
+describe('CLI compatibility', () => {
+  it.each(['astra 0.2.15', 'astra 0.2.16', 'astra 0.3.0'])('accepts %s', (output) => {
+    expect(requireSupportedVersion(output)).toBe(output.slice(6))
+  })
+
+  it.each(['astra 0.1.99', 'astra 0.2.4', 'unknown version'])('provides installation guidance for %s', (output) => {
+    expect(() => requireSupportedVersion(output)).toThrow(/0\.2\.15.*ASTRA_DESKTOP_BIN/)
+  })
+
+  it('reports an invalid configured executable instead of silently falling back to PATH', async () => {
+    vi.stubEnv('ASTRA_DESKTOP_BIN', '/dev/null/not-an-astra-executable')
+    try {
+      await expect(findExecutable()).rejects.toThrow('ASTRA_DESKTOP_BIN 指向的 Astra CLI 不可执行')
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+})
 
 describe('startThreadWithAuthRecovery', () => {
   it('waits for credential refresh and retries a rejected thread start once', async () => {

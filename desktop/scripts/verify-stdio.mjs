@@ -7,17 +7,15 @@ import os from 'node:os'
 import path from 'node:path'
 import { AstraProcess, turnParams } from '../src/main/astra-process.ts'
 
-const [binary, sessionMode] = process.argv.slice(2)
+const [binary] = process.argv.slice(2)
 assert(binary, 'Pass the path to the Astra CLI binary.')
 const root = await mkdtemp(path.join(os.tmpdir(), 'astra-stdio-'))
 const accountId = '70a430e2-1517-4ce5-94de-9e90accf62bf'
 const sessionId = '3a0f0ac1-0cc5-45c9-89b2-e0af9ed1a01c'
-if (sessionMode === '--expect-server-session') {
-  await writeFile(path.join(root, 'credentials.json'), JSON.stringify({
-    current_profile: 'desktop-stdio-check',
-    profiles: { 'desktop-stdio-check': { username: 'stdio-check', account_id: accountId, access_token: 'fixture-bearer' } },
-  }), { mode: 0o600 })
-}
+await writeFile(path.join(root, 'credentials.json'), JSON.stringify({
+  current_profile: 'desktop-stdio-check',
+  profiles: { 'desktop-stdio-check': { username: 'stdio-check', account_id: accountId, access_token: 'fixture-bearer' } },
+}), { mode: 0o600 })
 
 const requests = []
 const server = createServer((req, res) => {
@@ -61,10 +59,8 @@ try {
   assert.equal(serverInfo?.name, 'astra-cli')
   const { thread } = await client.request('thread/start', {}, 10_000)
   assert(thread?.id, 'The CLI did not yield a session ID.')
-  if (sessionMode === '--expect-server-session') {
-    assert(requests.some(([method, url]) => method === 'POST' && url.startsWith('/sessions')))
-    assert.equal(thread.id, sessionId)
-  }
+  assert(requests.some(([method, url]) => method === 'POST' && url.startsWith('/sessions')))
+  assert.equal(thread.id, sessionId)
   // Install the terminal listener before turn/start: a CLI may emit during the same stdout read.
   const frames = on(client.events, 'notification', { signal: AbortSignal.timeout(20_000) })
   try {

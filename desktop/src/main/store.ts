@@ -5,7 +5,7 @@ import type { CodexImportSummary, CollaborationTask, Conversation, DesktopSnapsh
 import { VISIBLE_PERMISSION_MODES } from '@shared/types'
 import { DEFAULT_APPEARANCE, normalizeAppearance } from '@shared/appearance'
 import { DEFAULT_NOTIFICATION_PREFERENCES, normalizeNotificationPreferences } from '@shared/notifications'
-import { applyWorkspacePolicy, workspaceDefinition } from './workspace-policy'
+import { applyWorkspacePolicy, workspaceName } from './workspace-policy'
 
 interface Store {
   workspaces: Workspace[]
@@ -24,12 +24,12 @@ interface Store {
 
 async function defaultWorkspace(): Promise<Workspace> {
   const home = app.getPath('home')
-  const definition = workspaceDefinition(home)
+  const name = workspaceName(home)
   try {
     await access(home)
-    return { id: crypto.randomUUID(), path: home, name: definition.name, available: true }
+    return { id: crypto.randomUUID(), path: home, name, available: true }
   } catch {
-    return { id: crypto.randomUUID(), path: home, name: definition.name, available: false }
+    return { id: crypto.randomUUID(), path: home, name, available: false }
   }
 }
 

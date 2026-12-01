@@ -16,7 +16,7 @@ const userData = path.join(temporary, 'user-data')
 const localState = path.join(temporary, 'local-state')
 const turnLog = path.join(temporary, 'turns.jsonl')
 const codexHome = path.join(temporary, 'codex-home')
-const selectedSource = path.join(temporary, 'source', 'matirxflow')
+const selectedSource = path.join(temporary, 'source', 'sample-app')
 const otherSource = path.join(temporary, 'source', 'other-project')
 const evidence = path.join(root, 'test-evidence')
 await mkdir(localState, { recursive: true })
@@ -140,7 +140,7 @@ try {
   await clickText('.codex-selection-workspace-tools button', '清空')
   await evaluate(`(() => {
     const input = document.querySelector('input[aria-label="搜索 Codex 工作区"]');
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'matirxflow');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'sample-app');
     input.dispatchEvent(new Event('input', { bubbles: true }));
   })()`)
   await waitFor('document.querySelectorAll(".codex-selection-workspace-item").length === 1')
@@ -216,7 +216,7 @@ try {
   assert(progressEvents.every((event, index) => index === 0 || event.current >= progressEvents[index - 1].current), 'Overall import progress moved backwards.')
   await evaluate('window.__codexImportUnsubscribe()')
   const imported = await evaluate('window.astraDesktop.getSnapshot()')
-  const selectedWorkspace = imported.workspaces.find((workspace) => workspace.name === 'matirxflow')
+  const selectedWorkspace = imported.workspaces.find((workspace) => workspace.name === 'sample-app')
   assert.equal(selectedWorkspace.path, await realpath(selectedSource))
   assert.equal(selectedWorkspace.codexWorkspaceMode, 'local')
   assert.equal(imported.conversations.filter((conversation) => conversation.workspaceId === selectedWorkspace.id).length, 800)

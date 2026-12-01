@@ -206,6 +206,7 @@ def classify(paths: list[str]) -> dict[str, bool]:
             "desktop/scripts/verify-stdio.mjs",
             "desktop/scripts/verify-stdio-release.sh",
             "desktop/src/main/astra-process.ts",
+            "desktop/src/main/cli.ts",
             "desktop/src/main/index.ts",
             "desktop/src/main/turn-execution.ts",
         }:

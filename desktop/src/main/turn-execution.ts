@@ -1,4 +1,26 @@
-import type { DesktopSnapshot, PermissionMode, ScheduledTask } from '@shared/types'
+import type { Conversation, DesktopSnapshot, PermissionMode, ScheduledTask } from '@shared/types'
+import type { AstraProcess } from './astra-process'
+import { canRestartUnrestorableThread } from './conversation-context'
+
+export async function bindConversationThread(
+  process: Pick<AstraProcess, 'request'>,
+  conversation: Pick<Conversation, 'id' | 'runtimeId' | 'source' | 'branchSeed' | 'contextSeeded'>,
+  startThread: () => Promise<string>,
+  freshRuntime: boolean,
+): Promise<{ threadId: string; created: boolean; restartedRuntime: boolean }> {
+  if (freshRuntime || (!conversation.runtimeId
+    && (conversation.source === 'codex' || (conversation.branchSeed && !conversation.contextSeeded)))) {
+    return { threadId: await startThread(), created: true, restartedRuntime: false }
+  }
+  const threadId = conversation.runtimeId || conversation.id
+  try {
+    await process.request('thread/resume', { threadId })
+    return { threadId, created: false, restartedRuntime: false }
+  } catch (error) {
+    if (!canRestartUnrestorableThread(error instanceof Error ? error.message : String(error))) throw error
+    return { threadId: await startThread(), created: true, restartedRuntime: true }
+  }
+}
 
 export interface TurnExecutionContext {
   model: string
@@ -47,6 +69,14 @@ export class TurnNotifications {
     private readonly trackSettlement: (settlement: Promise<void>) => void,
     private readonly onError: (error: unknown) => void,
   ) {}
+
+  attach(process: Pick<AstraProcess, 'events'>, release: () => void): void {
+    process.events.on('notification', (method: string, params: Record<string, unknown>) => this.receive(method, params))
+    process.events.once('exit', () => {
+      release()
+      this.exit()
+    })
+  }
 
   activate(turnId: string): void {
     this.turnId = turnId

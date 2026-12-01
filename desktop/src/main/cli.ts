@@ -1,8 +1,13 @@
 import { execFile } from 'node:child_process'
+import { constants } from 'node:fs'
+import { access } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import { promisify } from 'node:util'
 import type { AuthInfo, ModelInfo } from '@shared/types'
 
 const execute = promisify(execFile)
+export const MINIMUM_ASTRA_CLI_VERSION = '0.2.15'
 
 export interface CliResult {
   stdout: string
@@ -15,6 +20,55 @@ interface ThreadProcess {
 
 export function runCli(executable: string, args: string[], cwd?: string, timeout = 15_000): Promise<CliResult> {
   return execute(executable, args, { cwd, timeout, maxBuffer: 4 * 1024 * 1024 })
+}
+
+export async function findExecutable(): Promise<string> {
+  const configured = process.env.ASTRA_DESKTOP_BIN?.trim()
+  if (configured) {
+    const executable = path.resolve(configured)
+    try {
+      await access(executable, constants.X_OK)
+      return executable
+    } catch (error) {
+      throw new Error('ASTRA_DESKTOP_BIN 指向的 Astra CLI 不可执行。请检查路径和执行权限。', { cause: error })
+    }
+  }
+  const home = os.homedir()
+  const candidates = [
+    ...(process.env.PATH || '').split(path.delimiter).filter(Boolean).map((directory) => path.join(directory, 'astra')),
+    path.join(home, '.local/bin/astra'),
+    path.join(home, '.local/share/moi/client/bin/astra'),
+    '/usr/local/bin/astra',
+    '/opt/homebrew/bin/astra',
+  ]
+  for (const candidate of new Set(candidates)) {
+    try {
+      await access(candidate, constants.X_OK)
+      return candidate
+    } catch {
+      continue
+    }
+  }
+  throw new Error('找不到 Astra CLI。请先安装 Astra CLI，或设置 ASTRA_DESKTOP_BIN 指向可执行文件。')
+}
+
+export function requireSupportedVersion(output: string): string {
+  const version = output.trim().replace(/^astra\s+/i, '')
+  const parts = /^(\d+)\.(\d+)\.(\d+)(?:[-+][\w.+-]+)?$/.exec(version)
+  if (parts) {
+    const current = parts.slice(1).map(Number)
+    const minimum = MINIMUM_ASTRA_CLI_VERSION.split('.').map(Number)
+    const difference = current.findIndex((part, index) => part !== minimum[index])
+    if (difference < 0 || current[difference] > minimum[difference]) return version
+  }
+  throw new Error(`Astra CLI 版本不兼容（${parts ? version : '无法识别'}）。请安装 ${MINIMUM_ASTRA_CLI_VERSION} 或更新版本，并确认 ASTRA_DESKTOP_BIN 指向该版本。`)
+}
+
+export async function readSupportedVersion(executable: string): Promise<string> {
+  const result = await runCli(executable, ['--version']).catch((error) => {
+    throw new Error('无法读取 Astra CLI 版本。请确认 ASTRA_DESKTOP_BIN 指向可执行的 Astra CLI。', { cause: error })
+  })
+  return requireSupportedVersion(result.stdout)
 }
 
 export function cliError(error: unknown): Error {
@@ -56,7 +110,7 @@ export async function startThreadWithAuthRecovery(
 export async function readAuth(executable: string): Promise<AuthInfo> {
   try {
     const { stdout } = await runCli(executable, ['auth', 'status'])
-    const signedIn = /signed in/i.test(stdout)
+    const signedIn = /signed in/i.test(stdout) && !/not signed in|expired/i.test(stdout)
     const summary = stdout.split('\n').filter((line) => /signed in|not signed|expired|login/i.test(line)).join(' · ')
     return { signedIn, summary: summary || (signedIn ? 'Signed in to MOI.' : 'Sign-in status unavailable.') }
   } catch (error) {

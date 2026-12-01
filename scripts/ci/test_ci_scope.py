@@ -294,6 +294,7 @@ class CiScopeTests(unittest.TestCase):
             (["desktop/src/renderer/App.tsx"], {"desktop"}),
             (["desktop/pnpm-lock.yaml"], {"desktop"}),
             (["desktop/src/main/astra-process.ts"], {"desktop", "desktop_stdio"}),
+            (["desktop/src/main/cli.ts"], {"desktop", "desktop_stdio"}),
             (["desktop/src/main/index.ts"], {"desktop", "desktop_stdio"}),
             (["desktop/docs/RELEASE.md", "web/app/page.tsx"], {"web", "online_integration"}),
             (["desktop/src/main/turn-execution.ts", "web/app/page.tsx"], {"desktop", "desktop_stdio", "web", "online_integration"}),

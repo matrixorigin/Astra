@@ -152,7 +152,7 @@ describe('AstraProcess', () => {
     const exit = vi.fn(async () => {})
     const settlements: Promise<void>[] = []
     const notifications = new TurnNotifications(handle, exit, (result) => settlements.push(result), vi.fn())
-    client.events.on('notification', (method, params) => notifications.receive(method, params))
+    notifications.attach(client, vi.fn())
     await client.start()
     const response = client.request('turn/start', { threadId: 'thread-1' })
     const terminal = (id: string) => ({ method: 'turn/completed', params: { turn: { id }, status } })
@@ -176,6 +176,29 @@ describe('AstraProcess', () => {
     child.respond(child.requests[1], { turn: { id: 'turn-2' } })
     await expect(next).resolves.toEqual({ turn: { id: 'turn-2' } })
     await client.stop()
+  })
+
+  it('reports a disconnect once when no terminal result was received', async () => {
+    const child = new ConcurrentChild()
+    const client = new AstraProcess('/test/astra', '/tmp', 'test-model', () => child as unknown as ChildProcessWithoutNullStreams)
+    const handle = vi.fn(async () => {})
+    const exit = vi.fn(async () => {})
+    const release = vi.fn()
+    const settlements: Promise<void>[] = []
+    const notifications = new TurnNotifications(handle, exit, (result) => settlements.push(result), vi.fn())
+    notifications.attach(client, release)
+    await client.start()
+    const response = client.request('turn/start', { threadId: 'thread-1' })
+    child.respond(child.requests[0], { turn: { id: 'turn-1' } })
+    child.emit('close', 1)
+    await expect(response).resolves.toEqual({ turn: { id: 'turn-1' } })
+    expect(exit).not.toHaveBeenCalled()
+    notifications.activate('turn-1')
+    await Promise.all(settlements)
+    expect(settlements).toHaveLength(1)
+    expect(release).toHaveBeenCalledTimes(1)
+    expect(exit).toHaveBeenCalledTimes(1)
+    expect(handle).not.toHaveBeenCalled()
   })
 
   it.each([false, true])('keeps a quiet turn running until the CLI completes it (approval=%s)', async (approval) => {

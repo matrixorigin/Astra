@@ -6,7 +6,7 @@ import readline from 'node:readline'
 
 const args = process.argv.slice(2)
 if (args.includes('--version')) {
-  console.log('astra 0.0.0-test')
+  console.log('astra 0.2.15-test')
   process.exit(0)
 }
 if (args[0] === 'auth' && args[1] === 'status') {

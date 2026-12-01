@@ -53,7 +53,7 @@ export function sideTaskContinuationPrompt(parent: Conversation, prompt: string)
 }
 
 export function canRestartUnrestorableThread(error: string): boolean {
-  return /no restorable canonical state|could not be restored|resume authentication failed|session.*not found|cannot be resumed.*does not exist/i.test(error)
+  return /no restorable canonical state|\bsession not found\b|cannot be resumed: the server reports it does not exist/i.test(error)
 }
 
 export function findEmptyConversation(

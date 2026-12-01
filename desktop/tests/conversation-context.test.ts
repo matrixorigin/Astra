@@ -28,12 +28,13 @@ describe('Unrestorable thread recovery', () => {
     expect(canRestartUnrestorableThread('Explicit session missing cannot be resumed: the server reports it does not exist.')).toBe(true)
   })
 
-  it('recognizes other recoverable session restoration failures', () => {
-    expect(canRestartUnrestorableThread('The session could not be restored.')).toBe(true)
-    expect(canRestartUnrestorableThread('resume authentication failed')).toBe(true)
+  it('recognizes a missing session from older supported CLIs', () => {
+    expect(canRestartUnrestorableThread('Session not found')).toBe(true)
   })
 
-  it('does not restart for unrelated errors', () => {
+  it('does not restart for authentication or ambiguous restore failures', () => {
+    expect(canRestartUnrestorableThread('The session could not be restored.')).toBe(false)
+    expect(canRestartUnrestorableThread('resume authentication failed')).toBe(false)
     expect(canRestartUnrestorableThread('permission denied')).toBe(false)
   })
 })

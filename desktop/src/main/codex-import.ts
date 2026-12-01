@@ -10,7 +10,7 @@ import type { ChatMessage, CodexDetection, CodexImportOptions, CodexImportProgre
 import { parseCodexJournal } from './codex-journal'
 import { readCodexHistoryFingerprint, readCodexHistoryThread } from './codex-history'
 import { isCodexWorkspace, prepareCodexWorkspace, removeAllCodexWorkspaces } from './codex-workspace'
-import { applyWorkspacePolicy, isAllowedWorkspacePath, workspaceDefinition } from './workspace-policy'
+import { applyWorkspacePolicy, isAllowedWorkspacePath, workspaceName } from './workspace-policy'
 import { activateImportedResources, importCodexWorkspaceSkills } from './imported-resources'
 
 interface CodexThread {
@@ -233,7 +233,7 @@ export async function detectCodexResources(restrictWorkspaces = true, includeArc
     unavailableWorkspaces: workspacePaths.filter((workspacePath, index) => (!restrictWorkspaces || isAllowedWorkspacePath(workspacePath)) && !availability[index]).length,
     workspaceItems: workspacePaths.map((workspacePath, index) => ({
       path: workspacePath,
-      name: workspaceDefinition(workspacePath).name,
+      name: workspaceName(workspacePath),
       conversations: workspaceConversationCounts.get(workspacePath) || 0,
       available: availability[index],
     })),
@@ -818,7 +818,7 @@ async function ensureCodexWorkspace(data: CodexImportData, sourcePath: string, o
   const created: Workspace = {
     id: crypto.randomUUID(),
     path: prepared.path,
-    name: workspaceDefinition(prepared.sourcePath).name,
+    name: workspaceName(prepared.sourcePath),
     available,
     managed: true,
     codexSourcePath: prepared.sourcePath,

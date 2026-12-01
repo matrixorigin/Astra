@@ -86,11 +86,11 @@ describe('DesktopStore conversation metadata', () => {
   })
 
   it('defaults the legacy restriction flag while preserving machine-specific workspaces', async () => {
-    const allowed = path.join(root, 'matirxflow')
+    const allowed = path.join(root, 'sample-app')
     const other = path.join(root, 'other-project')
     await writeFile(path.join(root, 'workspace.json'), JSON.stringify({
       workspaces: [
-        { id: 'allowed', path: allowed, name: 'matirxflow' },
+        { id: 'allowed', path: allowed, name: 'sample-app' },
         { id: 'other', path: other, name: 'other-project' },
       ],
       conversations: [
@@ -109,11 +109,11 @@ describe('DesktopStore conversation metadata', () => {
   })
 
   it('re-enables the workspace policy for legacy Codex imports even when the flag was false', async () => {
-    const allowed = path.join(root, 'matirxflow')
+    const allowed = path.join(root, 'sample-app')
     const other = path.join(root, 'test1127')
     await writeFile(path.join(root, 'workspace.json'), JSON.stringify({
       workspaces: [
-        { id: 'allowed', path: allowed, name: 'matirxflow' },
+        { id: 'allowed', path: allowed, name: 'sample-app' },
         { id: 'other', path: other, name: 'test1127', managed: true, codexSourcePath: other },
       ],
       conversations: [],
@@ -128,13 +128,13 @@ describe('DesktopStore conversation metadata', () => {
   })
 
   it('remaps related records when duplicate workspaces are merged', async () => {
-    const source = path.join(root, 'A to A')
+    const source = path.join(root, 'Sample Project')
     const copy = path.join(root, 'workspaces', 'codex', 'copy')
     const now = new Date().toISOString()
     await writeFile(path.join(root, 'workspace.json'), JSON.stringify({
       workspaces: [
-        { id: 'native', path: source, name: 'A to A' },
-        { id: 'copy', path: copy, name: 'A to A（Codex 快照）', managed: true, codexSourcePath: source },
+        { id: 'native', path: source, name: 'Sample Project' },
+        { id: 'copy', path: copy, name: 'Sample Project（Codex 快照）', managed: true, codexSourcePath: source },
       ],
       conversations: [
         { id: 'native-chat', workspaceId: 'native', title: 'Native', model: 'test', messages: [], createdAt: now, updatedAt: now },
@@ -161,11 +161,11 @@ describe('DesktopStore conversation metadata', () => {
   })
 
   it('keeps dynamically discovered workspaces when the legacy policy is enabled', async () => {
-    const allowed = path.join(root, 'matirxflow')
+    const allowed = path.join(root, 'sample-app')
     const other = path.join(root, 'other-project')
     await writeFile(path.join(root, 'workspace.json'), JSON.stringify({
       workspaces: [
-        { id: 'allowed', path: allowed, name: 'matirxflow' },
+        { id: 'allowed', path: allowed, name: 'sample-app' },
         { id: 'other', path: other, name: 'other-project' },
       ],
       conversations: [
@@ -208,7 +208,7 @@ describe('DesktopStore conversation metadata', () => {
   })
 
   it('starts fresh installs outside Documents and shows the file access guide', async () => {
-    await mkdir(path.join(state.home, 'Documents', 'ChatGPT', 'A to A'), { recursive: true })
+    await mkdir(path.join(state.home, 'Documents', 'ChatGPT', 'Sample Project'), { recursive: true })
     const store = new DesktopStore()
     const data = await store.load()
     expect(data.workspaces[0].path).toBe(state.home)
