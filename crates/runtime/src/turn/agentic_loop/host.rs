@@ -9136,9 +9136,12 @@ pub(crate) mod tests {
             .as_deref()
             .expect("verifier batch identity");
         assert!(!batch_id.is_empty());
-        assert!(verifier_records.iter().all(|record| {
-            record.batch_id.as_deref() == Some(batch_id) && record.parallel == Some(true)
-        }));
+        assert!(
+            verifier_records.iter().all(|record| {
+                record.batch_id.as_deref() == Some(batch_id) && record.parallel.is_none()
+            }),
+            "the mock admits one verifier batch without observing concurrent execution"
+        );
         assert_eq!(host.text_only_turns, vec![false, false]);
         assert_eq!(
             state.final_text,
