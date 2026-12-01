@@ -419,8 +419,8 @@ impl PtyAstra {
 impl Drop for PtyAstra {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
-            // Give the ordinary shutdown path a bounded opportunity to cancel
-            // active execution before forcing cleanup of this owned process.
+            // Give the ordinary shutdown path time for local teardown before
+            // forcing cleanup of this owned process.
             let _ = nix::sys::signal::kill(
                 nix::unistd::Pid::from_raw(self.child.id() as i32),
                 nix::sys::signal::Signal::SIGHUP,
@@ -2279,20 +2279,20 @@ async fn sighup_while_idle_converges_through_tui_shutdown() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sighup_during_an_active_turn_converges_through_tui_shutdown() {
+async fn sighup_during_an_active_turn_detaches_without_cancelling_the_run() {
     let _journey = pty_journey_lock().lock().await;
     let mock = astra_cli::cli::mock_llm::MockLlmServer::start(
-        astra_cli::cli::mock_llm::MockScenario::Slow,
+        astra_cli::cli::mock_llm::MockScenario::ToolThenComplete,
     )
     .await
-    .expect("start scripted slow LLM server");
+    .expect("start scripted tool LLM server");
     let home = tempfile::tempdir().expect("temporary isolated Astra home");
     seed_trusted_workspace(home.path());
     let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
 
     astra.wait_for("Message Astra", Duration::from_secs(15));
-    astra.paste_and_submit("keep_this_turn_active_until_shutdown");
-    astra.wait_for("Sending", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("request_a_write_and_wait_for_my_approval");
+    astra.wait_for("Approval · Write File", UI_TRANSITION_TIMEOUT);
 
     astra.signal(nix::sys::signal::Signal::SIGHUP);
     let status = astra.wait_for_exit(Duration::from_secs(10));
@@ -2300,6 +2300,7 @@ async fn sighup_during_an_active_turn_converges_through_tui_shutdown() {
         status.success(),
         "SIGHUP must request graceful TUI convergence, got {status}"
     );
+    assert!(mock.cancellation_requests().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

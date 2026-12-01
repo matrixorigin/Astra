@@ -79,8 +79,8 @@ command in the foreground. Containers, sandbox processes, and non-interactive
 starts stay in the foreground.
 
 The command prints `status`, `logs`, and `stop` with the installed executable
-path and shell quoting. Run those printed commands; a later shell does not need
-`astra-edge` on `PATH`. Running the connect command again leaves the background
+path and the state directory used at startup. The printed commands also work
+from a new terminal when the installer selected a custom state directory. Running the connect command again leaves the background
 runner in place and hands it the command's credential, which is used from its
 next connection attempt, including an attempt whose old credential was just
 rejected; work already admitted keeps running. If a new credential cannot
@@ -94,7 +94,9 @@ command accepts a connection that is still up. Closing the terminal, or losing
 that command before it accepts, cancels the startup, including while the runner
 is still trying to reach the server. Work the runner has already started is
 cancelled and its result is kept for the next connection. The token is not
-written to the runner metadata. Each background runner keeps the credential it
+written to the runner metadata. The starting command passes its credential to
+the background process over a private socket. Stopping the runner clears pending
+credential handoffs. Each background runner keeps the credential it
 last authenticated for its own identity, and the execution record for its own
 server, so another runner in the same workspace does not replace either.
 
