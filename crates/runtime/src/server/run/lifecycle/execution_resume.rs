@@ -630,6 +630,7 @@ impl AgenticRunLifecycleService {
         host.restore_handoff_contracts(&handoff);
         let interaction_sink: Arc<dyn server_loop_host::HostInteractionSink> =
             Arc::new(DurableHostInteractionSink {
+                repair: None,
                 run_engine: self.run_engine.clone(),
                 user_id: run.user_id.clone(),
                 run_id: run.run_id.clone(),

@@ -388,6 +388,42 @@ describe('streamChatMessage cancellation semantics', () => {
     expect(onRunUpdated.mock.calls.every(([run]) => run.nextEventIndex == null || run.nextEventIndex <= 6)).toBe(true);
   });
 
+  it.each(["root", "child"])("settles a superseded approval from %s while preserving other approvals", async (producer) => {
+    const approvals = new Set<string>();
+    const pending = (runId: string) => ({
+      type: "approval_required", run_id: runId, session_id: "session",
+      request_id: "shared", tool: "bash", approval_kind: "standard",
+    });
+    const other = producer === "root" ? "child" : "root";
+    const events = [
+      { type: "run_started", run_id: "root", index: 4 },
+      pending(producer),
+      pending(other),
+      { type: "approval_resolved", run_id: producer, request_id: "shared",
+        decision: "allow", disposition: "superseded" },
+      { type: "text_delta", content: "continued" },
+      { type: "run_finished", run_id: "root", status: "completed", owner_generation: 4 },
+      { type: "turn_complete", continuation_owner: "server" },
+    ];
+    (globalThis.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ok: true,
+      body: sseBody(events.map(event => `data: ${JSON.stringify(event)}\n\n`)),
+    });
+    const onRunUpdated = vi.fn();
+    const onText = vi.fn((text: string) => {
+      if (text === "continued") expect([...approvals]).toEqual([`${other}:shared`]);
+    });
+    await streamChatMessage("chat-123", defaultPayload, {
+      onApprovalRequired: ({ runId, requestId }) => { approvals.add(`${runId}:${requestId}`); },
+      onInteractionResolved: (runId, requestId) => { approvals.delete(`${runId}:${requestId}`); },
+      onRunUpdated,
+      onText,
+    });
+    expect(onText).toHaveBeenCalledWith("continued");
+    expect(onRunUpdated.mock.calls.every(([run]) => run.runId === "root")).toBe(true);
+    expect(onRunUpdated.mock.calls.filter(([run]) => run.status === "running")).toHaveLength(1);
+  });
+
   it("clears a child's approvals only for an exact resume or owned terminal", async () => {
     const onInteractionResolved = vi.fn();
     (globalThis.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({

@@ -262,6 +262,8 @@ pub enum StreamEvent {
     },
     /// Visible, non-terminal advisory; preserved independently of assistant text.
     SystemWarning(String),
+    /// Informational notice about a settled interaction.
+    SystemInfo(String),
     /// Disposable live observation for the currently bound root run.
     RuntimeWait {
         waiting: bool,

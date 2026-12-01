@@ -416,6 +416,13 @@ function applyStreamEvent(
     event.run_id !== state.runId) {
     throw new WebApiError(500, "Runtime changed the stream's root run identity.", "contract_violation");
   }
+  if (type === "approval_resolved") {
+    if (typeof event.run_id === "string" && event.run_id.trim() &&
+      typeof event.request_id === "string" && event.request_id.trim()) {
+      handlers.onInteractionResolved?.(event.run_id, event.request_id);
+    }
+    return;
+  }
   if (isForeignRunLifecycleEvent(event, state.runId)) {
     if (isOwnedRunFinishedEvent(event) && ["completed", "failed", "cancelled"].includes(event.status)) {
       handlers.onInteractionResolved?.(event.run_id, null);

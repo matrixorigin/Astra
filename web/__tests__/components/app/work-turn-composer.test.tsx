@@ -702,6 +702,44 @@ test("a delayed resume cannot clear a newer approval from the same child", async
   expect(screen.getByText("New approval")).toBeInTheDocument();
 });
 
+test("a superseded approval is cleared immediately and cannot be restored by an older poll", async () => {
+  const approval = {
+    schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "child",
+    request_id: "approval-a", kind: "approval", tool: "bash", approval_kind: "standard",
+    display_label: "Superseded approval",
+  };
+  const receipt = {
+    type: "approval_resolved", run_id: approval.run_id, request_id: approval.request_id,
+    decision: "allow", disposition: "superseded",
+  } as const;
+  let deliver!: (value: unknown) => void;
+  refreshInteractions.mockImplementationOnce(() => new Promise(resolve => { deliver = resolve; }));
+  render(<WorkTurnComposer workId="work-1" branchId="branch-1" attachmentId="attachment-1" />);
+  fireEvent.change(screen.getByRole("textbox", { name: "Guide this Work" }), { target: { value: "Start" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
+  const { onEvent } = streamHarness.instances[0]!.options;
+  act(() => {
+    onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
+    onEvent({
+      type: "approval_required", run_id: approval.run_id, request_id: approval.request_id,
+      tool: approval.tool, approval_kind: approval.approval_kind, display_label: approval.display_label,
+    });
+    onEvent({ ...receipt, run_id: "other-child" });
+    onEvent({ ...receipt, request_id: "another-approval" });
+  });
+  expect(screen.getByText(approval.display_label)).toBeInTheDocument();
+
+  act(() => document.dispatchEvent(new Event("visibilitychange")));
+  await waitFor(() => expect(refreshInteractions).toHaveBeenCalledOnce());
+  act(() => onEvent(receipt));
+  expect(screen.queryByText(approval.display_label)).not.toBeInTheDocument();
+  await act(async () => deliver({
+    ok: true,
+    page: { schema_version: 1, work_id: "work-1", branch_id: "branch-1", interactions: [approval] },
+  }));
+  expect(screen.queryByText(approval.display_label)).not.toBeInTheDocument();
+});
+
 test("a poll started before a new approval cannot erase that approval", async () => {
   let deliver!: (value: unknown) => void;
   refreshInteractions.mockImplementationOnce(() => new Promise(resolve => { deliver = resolve; }));

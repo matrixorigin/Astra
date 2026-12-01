@@ -1023,6 +1023,7 @@ impl super::AgenticRunLifecycleService {
                 emitted_tool_terminals,
                 host_event_bridge,
                 host_event_gap,
+                root_approval_delivery: Default::default(),
                 progress_bridge,
                 agent_live_gap_tracker,
             },

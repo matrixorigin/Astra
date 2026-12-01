@@ -397,6 +397,26 @@ impl ThinClient {
         Ok(serde_json::from_str(&text)?)
     }
 
+    async fn bounded_response_body(
+        resp: &mut Response,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ThinClientError> {
+        if resp
+            .content_length()
+            .is_some_and(|length| length > max_bytes as u64)
+        {
+            return Err(ThinClientError::ResponseTooLarge { limit: max_bytes });
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+                return Err(ThinClientError::ResponseTooLarge { limit: max_bytes });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
     /// Callback handlers commit the decision before replying and callers do
     /// not consume a response payload. A successful status is therefore the
     /// acknowledgement boundary; waiting for an optional JSON body can turn
@@ -1570,20 +1590,8 @@ impl ThinClient {
             .timeout(authed_text_request_timeout())
             .send()
             .await?;
-        if resp
-            .content_length()
-            .is_some_and(|length| length > max_bytes as u64)
-        {
-            return Err(ThinClientError::ResponseTooLarge { limit: max_bytes });
-        }
         let status = resp.status();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
-            if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
-                return Err(ThinClientError::ResponseTooLarge { limit: max_bytes });
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = Self::bounded_response_body(&mut resp, max_bytes).await?;
         if !status.is_success() {
             return Err(ThinClientError::Api {
                 status,
@@ -2756,6 +2764,35 @@ impl ThinClient {
                 .send()
                 .await
             {
+                Ok(mut resp)
+                    if resp.status().is_success()
+                        || resp.status() == reqwest::StatusCode::CONFLICT =>
+                {
+                    let status = resp.status();
+                    // Approval success can carry a queued receipt. An empty
+                    // acknowledgement remains valid for older servers.
+                    let body =
+                        match Self::bounded_response_body(&mut resp, CALLBACK_ERROR_BODY_LIMIT)
+                            .await
+                        {
+                            Ok(body) => body,
+                            // A disconnected body read leaves the receipt unknown.
+                            // Replay the same idempotent decision within this budget.
+                            Err(ThinClientError::Http(_)) if attempt + 1 < attempts => continue,
+                            Err(error) => return Err(error),
+                        };
+                    if status == reqwest::StatusCode::CONFLICT {
+                        return Err(ThinClientError::Api {
+                            status,
+                            body: String::from_utf8_lossy(&body).into_owned(),
+                        });
+                    }
+                    return if body.is_empty() {
+                        Ok(Value::Null)
+                    } else {
+                        serde_json::from_slice(&body).map_err(Into::into)
+                    };
+                }
                 Ok(resp) => return Self::callback_ack_or_error(resp, false).await,
                 Err(error)
                     if attempt + 1 < attempts
@@ -5656,7 +5693,80 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approval_callback_success_does_not_wait_for_optional_response_body() {
+    async fn approval_callback_retries_a_truncated_receipt() {
+        for (status, receipt) in [
+            ("200 OK", r#"{"queued":true}"#),
+            (
+                "409 Conflict",
+                r#"{"error_code":"run_interaction_superseded"}"#,
+            ),
+        ] {
+            assert_truncated_approval_retry(status, receipt).await;
+        }
+    }
+
+    async fn assert_truncated_approval_retry(status: &'static str, receipt: &'static str) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for response_body in [&receipt[..4], receipt] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    headers.push(socket.read_u8().await.unwrap());
+                    assert!(headers.len() < 4096);
+                }
+                let length = String::from_utf8(headers)
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let mut request_body = vec![0; length];
+                socket.read_exact(&mut request_body).await.unwrap();
+                requests.push(request_body);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response_body}",
+                    receipt.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            assert_eq!(requests[0], requests[1]);
+        });
+        let client = ThinClient::new(&format!("http://{address}"), None).unwrap();
+        let body = ApprovalRespondRequest {
+            request_id: "approval-truncated".into(),
+            decision: crate::protocol::ApprovalDecision::AllowSession,
+            reason: None,
+            session_id: "session-1".into(),
+            run_id: "run-1".into(),
+            tool_name: Some("bash".into()),
+            approval_kind: Some(crate::protocol::ApprovalKind::Standard),
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.post_approval(Some("tok"), &body),
+        )
+        .await
+        .unwrap();
+        if status == "200 OK" {
+            assert_eq!(result.unwrap(), serde_json::json!({"queued": true}));
+        } else {
+            assert!(
+                matches!(result, Err(ThinClientError::Api { status, body }) if status == reqwest::StatusCode::CONFLICT && body == receipt)
+            );
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn approval_callback_does_not_confirm_a_stalled_receipt() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5705,14 +5815,14 @@ mod tests {
         };
 
         let result = tokio::time::timeout(
-            Duration::from_millis(500),
-            client.post_approval_with_policy(Some("tok"), &body, Duration::from_secs(2), 2),
+            Duration::from_secs(1),
+            client.post_approval_with_policy(Some("tok"), &body, Duration::from_millis(150), 2),
         )
         .await
-        .expect("successful callback status must not wait for a response body")
-        .unwrap();
+        .expect("approval receipt read must observe the HTTP deadline")
+        .expect_err("status alone cannot confirm an incomplete receipt");
 
-        assert!(result.is_null());
+        assert!(result.is_transport());
         server.abort();
     }
 

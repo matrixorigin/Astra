@@ -1326,12 +1326,15 @@ async fn plan_review_keep_permissions_only_exits_an_explicit_plan_mode() {
                 .send(PlanReviewDecision::Approve { mode: None })
                 .unwrap();
         });
-        assert!(
-            executor
-                .resolve_remote_plan_review(Some("plan"))
-                .await
-                .unwrap()
-        );
+        let (approved, selected_mode) = executor
+            .resolve_exit_plan_mode_via_overlay(Some("plan"))
+            .await
+            .unwrap();
+        assert!(approved);
+        assert_eq!(executor.take_pending_permission_mode_change(), None);
+        executor
+            .apply_remote_plan_review(approved, selected_mode)
+            .await;
         reviewer.await.unwrap();
         assert_eq!(executor.take_pending_permission_mode_change(), expected);
     }

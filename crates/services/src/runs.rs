@@ -27819,6 +27819,7 @@ const EXTERNAL_CLIENT_ALLOWLIST: &[&str] = &[
     "tool_request",
     "approval_required",
     "approval_batch_required",
+    "approval_resolved",
     "user_prompt_required",
     "provider_interaction_required",
     "provider_interaction_resolved",
@@ -28500,6 +28501,23 @@ pub fn transform_run_event_for_client(event: serde_json::Value) -> serde_json::V
                 }
             }
             out
+        }
+        "approval_resolved" => {
+            let (Some(request_id), Some(decision), Some(disposition)) = (
+                data.get("request_id").and_then(serde_json::Value::as_str),
+                data.get("decision").and_then(serde_json::Value::as_str),
+                data.get("_durable_resolution")
+                    .and_then(|receipt| receipt.get("disposition"))
+                    .and_then(serde_json::Value::as_str),
+            ) else {
+                return serde_json::Value::Null;
+            };
+            serde_json::json!({
+                "type": "approval_resolved",
+                "request_id": request_id,
+                "decision": decision,
+                "disposition": disposition,
+            })
         }
         "provider_interaction_required" | "provider_interaction_resolved" => {
             let mut out = serde_json::json!({ "type": event_type });
