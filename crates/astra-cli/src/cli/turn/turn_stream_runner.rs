@@ -331,6 +331,7 @@ async fn await_stream_with_interrupts(
                 !failure.partial.server_admission_not_dispatched
                     && !failure.partial.admission_rejected
                     && failure.partial.observed_run_terminal.is_none()
+                    && !prepared.incremental_state.observed_settled_root_terminal()
             }) && let Some(source) = cancel_request.as_mut().now_or_never()
             {
                 (source, Some(Box::new(result)))
@@ -362,9 +363,7 @@ async fn await_stream_with_interrupts(
         source = &mut cancel_request => (source, None),
     };
 
-    let terminal_before_stop = prepared
-        .incremental_state
-        .observed_unsuccessful_root_terminal();
+    let terminal_before_stop = prepared.incremental_state.observed_settled_root_terminal();
     if !terminal_before_stop {
         prepared.run_control.request_cancel_for_user();
         prepared.cancel_token.cancel();
@@ -500,7 +499,7 @@ where
         !cfg!(unix) || matches!(source, InteractiveCancelSource::ProcessInterrupt);
     let source = source.label();
     let deadline = tokio::time::Instant::now() + timeout;
-    let terminal_before_drain = incremental_state.observed_unsuccessful_root_terminal();
+    let terminal_before_drain = incremental_state.observed_settled_root_terminal();
     let settle = async {
         if terminal_before_drain {
             let result =
@@ -528,7 +527,7 @@ where
             .run_id
             .filter(|id| !id.trim().is_empty());
         let settled = match run_id {
-            _ if incremental_state.observed_unsuccessful_root_terminal() => Ok(None),
+            _ if incremental_state.observed_settled_root_terminal() => Ok(None),
             Some(ref id)
                 if result.as_ref().is_err_and(|f| {
                     f.observed_root_cancellation() && f.partial.run_id.as_ref() == Some(id)
@@ -570,7 +569,7 @@ where
     };
     let snapshot = incremental_state.snapshot();
     if terminal_before_drain
-        || (incremental_state.observed_unsuccessful_root_terminal() && settled.is_err())
+        || (incremental_state.observed_settled_root_terminal() && settled.is_err())
         || (result
             .as_ref()
             .is_err_and(|f| f.observed_root_cancellation() && f.partial.run_id == snapshot.run_id)
@@ -988,15 +987,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interactive_stop_preserves_a_simultaneous_unsuccessful_root_terminal() {
+    async fn interactive_stop_preserves_a_simultaneous_settled_root_terminal() {
         for pending_cleanup in [false, true] {
-            for status in ["failed", "cancelled"] {
-                assert_unsuccessful_terminal_is_preserved(status, pending_cleanup).await;
+            for status in ["failed", "cancelled", "completed", "render_failure"] {
+                assert_root_terminal_is_preserved(status, pending_cleanup).await;
             }
         }
     }
 
-    async fn assert_unsuccessful_terminal_is_preserved(status: &str, pending_cleanup: bool) {
+    async fn assert_root_terminal_is_preserved(status: &str, pending_cleanup: bool) {
         use crate::cli::permission_manager::PermissionMode;
         use crate::cli::stream::stream_render::RenderPolicy;
         use astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus;
@@ -1037,7 +1036,11 @@ mod tests {
                         astra_server_types::AGENT_INTERACTION_API_MAJOR,
                     )
                     .set_body_raw(
-                        format!("data: {bound}\n\ndata: {receipt}\n\n"),
+                        if matches!(status, "render_failure" | "completed") {
+                            crate::tests::chat_stream_tests::sse_text_response("done", &session_id)
+                        } else {
+                            format!("data: {bound}\n\ndata: {receipt}\n\n")
+                        },
                         "text/event-stream",
                     ),
             )
@@ -1080,12 +1083,32 @@ mod tests {
                 // Hold local finalization for one poll after the real receipt.
                 tokio::task::yield_now().await;
             }
+            if status == "render_failure" {
+                return Err(crate::TurnFailure {
+                    error: "could not flush local output".into(),
+                    partial: crate::PartialTurnData {
+                        run_id: result.unwrap().run_id,
+                        ..Default::default()
+                    },
+                });
+            }
             result
         };
         let (result, interrupted) =
             super::await_stream_with_interrupts(stream, &prepared, &api, input.token, None).await;
-        let failure = result.unwrap_err();
         assert!(!interrupted);
+        if status == "completed" {
+            assert_eq!(result.unwrap().run_id, Some(format!("run-{session_id}")));
+            server.verify().await;
+            return;
+        }
+        let failure = result.unwrap_err();
+        if status == "render_failure" {
+            assert_eq!(failure.error, "could not flush local output");
+            assert!(!failure.is_clean_local_cancel());
+            server.verify().await;
+            return;
+        }
         assert!(!failure.partial.remote_cancel_required);
         assert!(failure.partial.remote_cancel_run_id.is_none());
         assert_eq!(

@@ -89,7 +89,7 @@ pub struct IncrementalTurnState {
     pub session_id: Mutex<Option<String>>,
     /// Run id from the first response event.
     pub run_id: Mutex<Option<String>>,
-    observed_unsuccessful_root_terminal: AtomicBool,
+    observed_settled_root_terminal: AtomicBool,
 }
 
 impl Default for IncrementalTurnState {
@@ -108,7 +108,7 @@ impl Default for IncrementalTurnState {
             tools_used: Mutex::new(Vec::new()),
             session_id: Mutex::new(None),
             run_id: Mutex::new(None),
-            observed_unsuccessful_root_terminal: AtomicBool::new(false),
+            observed_settled_root_terminal: AtomicBool::new(false),
         }
     }
 }
@@ -369,25 +369,26 @@ impl IncrementalTurnState {
         }
     }
 
-    /// Publish only a classified failure or validated cancellation of the first-bound physical run.
-    pub fn observe_unsuccessful_root_terminal(
+    /// Once the first-bound physical run has closed, local finalization cannot cancel it.
+    pub fn observe_settled_root_terminal(
         &self,
         accum: &crate::chat_turn_sse_dispatch::ChatTurnSseAccum,
     ) {
+        use crate::chat_turn_sse_dispatch::DurableRunTerminalStatus;
         if let Some(terminal) = accum.observed_root_terminal()
-            && (terminal.status
-                == crate::chat_turn_sse_dispatch::DurableRunTerminalStatus::Cancelled
-                || accum.has_authoritative_failed_terminal())
+            && (matches!(
+                terminal.status,
+                DurableRunTerminalStatus::Cancelled | DurableRunTerminalStatus::Completed
+            ) || accum.has_authoritative_failed_terminal())
             && unwrap_lock(&self.run_id).as_deref() == Some(terminal.run_id.as_str())
         {
-            self.observed_unsuccessful_root_terminal
+            self.observed_settled_root_terminal
                 .store(true, Ordering::Release);
         }
     }
 
-    pub fn observed_unsuccessful_root_terminal(&self) -> bool {
-        self.observed_unsuccessful_root_terminal
-            .load(Ordering::Acquire)
+    pub fn observed_settled_root_terminal(&self) -> bool {
+        self.observed_settled_root_terminal.load(Ordering::Acquire)
     }
 
     /// Take a snapshot of the current state without consuming self.

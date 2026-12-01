@@ -4517,7 +4517,7 @@ fn sync_incremental_accum_state(
     if let Some(run_id) = accum.run_id.as_deref().filter(|rid| !rid.is_empty()) {
         incremental_state.set_run_id(run_id.to_string());
     }
-    incremental_state.observe_unsuccessful_root_terminal(accum);
+    incremental_state.observe_settled_root_terminal(accum);
     incremental_state.update_text(&accum.full_text);
     if let Some(summary) = accum.server_execution_summary.as_ref() {
         incremental_state.set_llm_rounds(summary.llm_rounds);
