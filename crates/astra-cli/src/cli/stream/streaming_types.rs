@@ -565,10 +565,18 @@ pub(crate) struct TurnFailure {
 }
 
 impl TurnFailure {
+    pub(crate) fn observed_root_cancellation(&self) -> bool {
+        self.partial.observed_run_terminal.as_ref().is_some_and(|terminal| {
+            terminal.owner_generation.is_some()
+                && terminal.status == astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus::Cancelled
+                && self.partial.run_id.as_deref() == Some(terminal.run_id.as_str())
+        })
+    }
+
     /// A local cancellation may recover its observed prefix only when no
     /// harder admission, callback, output or remote-cleanup failure survived.
     pub(crate) fn is_clean_local_cancel(&self) -> bool {
-        self.partial.observed_run_terminal.is_none()
+        (self.partial.observed_run_terminal.is_none() || self.observed_root_cancellation())
             && self.partial.failure_kind == Some(astra_core::ErrorKind::Cancelled)
             && self.partial.error_code.is_none()
             && !self.partial.remote_cancel_required

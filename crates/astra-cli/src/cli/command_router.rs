@@ -5804,6 +5804,48 @@ mod exit_code_tests {
     }
 
     #[test]
+    fn one_shot_user_interrupt_and_wall_deadline_preserve_prefix_for_the_cancelled_root() {
+        use astra_turn_core::chat_turn_sse_dispatch::durable_run_terminal_from_event;
+
+        let state = astra_turn_core::turn_event_sink::IncrementalTurnState::default();
+        state.set_run_id("root".into());
+        state.append_text("observed prefix");
+        for (receipt_run, callback_failed, recover) in [
+            ("root", false, true),
+            ("other", false, false),
+            ("root", true, false),
+        ] {
+            for user_interrupt in [true, false] {
+                let mut failure = one_shot_cleanup_test_failure(astra_core::ErrorKind::Cancelled);
+                failure.partial.run_id = Some("root".into());
+                failure.partial.callback_client_detached = callback_failed;
+                failure.partial.observed_run_terminal =
+                    durable_run_terminal_from_event(&serde_json::json!({
+                        "type": "run_finished", "status": "cancelled",
+                        "run_id": receipt_run, "owner_generation": 1,
+                    }))
+                    .unwrap();
+                let result = if user_interrupt {
+                    super::settle_one_shot_user_interrupt_result(
+                        Err(failure),
+                        None,
+                        None,
+                        true,
+                        &state,
+                    )
+                } else {
+                    super::recover_wall_deadline_clean_cancel(Err(failure), true, &state)
+                };
+                if recover {
+                    assert_eq!(result.unwrap().full_text, "observed prefix");
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wall_deadline_drain_keeps_callback_and_other_hard_failures() {
         let state = astra_turn_core::turn_event_sink::IncrementalTurnState::default();
         let mut callback = one_shot_cleanup_test_failure(astra_core::ErrorKind::Cancelled);
