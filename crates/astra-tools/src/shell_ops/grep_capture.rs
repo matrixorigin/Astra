@@ -1,5 +1,8 @@
 //! Compact complete content records before the shared subprocess output budget.
 //! Keep the native filename/line delimiter for subsequent ignore checks and paging.
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
 use astra_text_utils::live_redaction::LiveRedactor;
 use regex::Regex;
 
@@ -16,9 +19,24 @@ const MAX_RECORD_BYTES: usize = 1024 * 1024;
 pub(super) enum Projection {
     #[default]
     Full,
-    Locations,
+    Index(Arc<Mutex<BodyCache>>),
     SkipFirst(usize),
-    PageLocations(std::sync::Arc<std::collections::HashSet<String>>),
+    PageLocations(Arc<PageLocations>),
+}
+
+pub(super) struct PageLocations {
+    keys: HashSet<String>,
+    pub(super) paths: BTreeSet<String>,
+}
+
+impl From<HashSet<String>> for PageLocations {
+    fn from(keys: HashSet<String>) -> Self {
+        let paths = keys
+            .iter()
+            .filter_map(|key| extract_search_result_path(key, SearchOutputMode::Content))
+            .collect();
+        Self { keys, paths }
+    }
 }
 
 pub(super) fn content_prefix(line: &str) -> Option<&str> {
@@ -31,9 +49,21 @@ pub(super) fn content_prefix(line: &str) -> Option<&str> {
     line.get(..path.len() + digits + 2)
 }
 
-impl Projection {
-    fn skips_location(&self, line: &str) -> bool {
-        matches!(self, Self::PageLocations(keys) if content_prefix(line).is_some_and(|prefix| !keys.contains(prefix.strip_prefix("./").unwrap_or(prefix))))
+/// Keep a bounded sample of already-redacted bodies while the independent,
+/// bounded location stream goes through normal path filtering and sorting.
+#[derive(Default)]
+pub(super) struct BodyCache {
+    bytes: usize,
+    pub(super) rows: HashMap<String, String>,
+}
+
+impl BodyCache {
+    fn insert(&mut self, key: &str, row: &str) {
+        let cost = key.len() + row.len() + 1;
+        if self.bytes + cost <= RAW_GREP_OUTPUT_LIMIT && !self.rows.contains_key(key) {
+            self.bytes += cost;
+            self.rows.insert(key.to_owned(), row.to_owned());
+        }
     }
 }
 
@@ -74,8 +104,10 @@ impl GrepCapture {
             let mut safe = self.redactor.append_committed(b"\n");
             safe.push_str(&self.redactor.snapshot().text);
             output.push_str(&self.collect(safe.strip_suffix('\n').unwrap_or(&safe)));
-            if !self.record.is_empty() {
-                output.push_str(&self.project());
+            if !self.record.is_empty()
+                && let Some(row) = self.project()
+            {
+                output.push_str(&row);
             }
         }
         output
@@ -95,10 +127,11 @@ impl GrepCapture {
                 self.oversized |= keep < body.len();
             }
             if part.ends_with('\n') {
-                let projected = self.project();
-                output.push_str(&projected);
-                output.push('\n');
-                self.remaining = self.remaining.saturating_sub(projected.len() + 1);
+                if let Some(projected) = self.project() {
+                    output.push_str(&projected);
+                    output.push('\n');
+                    self.remaining = self.remaining.saturating_sub(projected.len() + 1);
+                }
                 self.record.clear();
                 self.oversized = false;
                 if self.remaining == 0 {
@@ -109,42 +142,67 @@ impl GrepCapture {
         output
     }
 
-    fn project(&mut self) -> String {
+    fn project(&mut self) -> Option<String> {
         let line = &self.record;
         if matches!(self.projection, Projection::Full | Projection::SkipFirst(0))
             && !self.oversized
             && line.chars().nth(GREP_MAX_RENDERED_LINE_CHARS).is_none()
         {
-            return line.clone();
+            return Some(line.clone());
         }
-        let skip = match &mut self.projection {
-            Projection::SkipFirst(remaining) if *remaining > 0 => {
-                *remaining -= 1;
-                true
-            }
-            Projection::Locations => true,
-            _ => self.projection.skips_location(line),
+        let skip = if let Projection::SkipFirst(left) = &mut self.projection
+            && *left > 0
+        {
+            *left -= 1;
+            true
+        } else {
+            false
         };
         let Some(prefix) = content_prefix(line) else {
-            return line.chars().take(GREP_MAX_RENDERED_LINE_CHARS).collect();
+            if line == "--" && matches!(self.projection, Projection::PageLocations(_)) {
+                // Context separators are already represented in the sorted index.
+                return None;
+            }
+            // Preserve invalid native framing for the existing parser to reject.
+            return Some(line.chars().take(GREP_MAX_RENDERED_LINE_CHARS).collect());
         };
+        let key = prefix.strip_prefix("./").unwrap_or(prefix);
         if skip {
-            return prefix.to_owned();
+            return Some(prefix.to_owned());
         }
-        if !self.oversized && line.chars().nth(GREP_MAX_RENDERED_LINE_CHARS).is_none() {
-            return line.clone();
+        if let Projection::PageLocations(selected) = &self.projection
+            && !selected.keys.contains(key)
+        {
+            return None;
         }
-        let notice = if self.oversized {
-            format!(" [matching record exceeds {MAX_RECORD_BYTES} bytes]")
+        let row = if !self.oversized && line.chars().nth(GREP_MAX_RENDERED_LINE_CHARS).is_none() {
+            line.clone()
         } else {
-            String::new()
+            let notice = if self.oversized {
+                format!(" [matching record exceeds {MAX_RECORD_BYTES} bytes]")
+            } else {
+                String::new()
+            };
+            let excerpt = grep_match_excerpt(
+                &line[prefix.len()..],
+                self.regex.as_ref(),
+                GREP_MAX_RENDERED_LINE_CHARS.saturating_sub(prefix.chars().count() + notice.len()),
+            );
+            format!("{prefix}{excerpt}{notice}")
         };
-        let excerpt = grep_match_excerpt(
-            &line[prefix.len()..],
-            self.regex.as_ref(),
-            GREP_MAX_RENDERED_LINE_CHARS.saturating_sub(prefix.chars().count() + notice.len()),
-        );
-        format!("{prefix}{excerpt}{notice}")
+        if let Projection::Index(cache) = &self.projection {
+            let normalized = row.strip_prefix("./").unwrap_or(&row);
+            cache
+                .lock()
+                .expect("grep cache lock")
+                .insert(key, normalized);
+            // Charge the native framing too, including its record terminator.
+            return Some(format!("{prefix}{}", normalized.len() + 1));
+        }
+        if matches!(self.projection, Projection::PageLocations(_)) && row.starts_with("./") {
+            return Some(row[2..].to_owned());
+        }
+        Some(row)
     }
 }
 

@@ -263,10 +263,14 @@ window around a match before applying the shared result budget. Both external
 backends preserve credential redaction across pipe reads and records. A record
 above 1 MiB includes an excerpt of its retained redacted prefix and a clipping
 notice. If the display matcher cannot locate a native match, grep keeps the
-normal display prefix and marks any omitted suffix with an ellipsis. A directory
-search that fits the capture budget serves any page in one scan. If the capture
-overflows, grep ranks compact locations with the existing ignore and sort rules
-and retains bodies only for the requested page, under the original deadline.
+normal display prefix and marks any omitted suffix with an ellipsis. Directory
+searches rank a bounded index of locations after ignore filtering. The first
+scan caches redacted bodies and limits native matches per file to the requested
+page end plus one when a page limit applies. Missing bodies on the selected
+page are fetched from matching files under the same deadline. If the byte
+budget fills, grep returns the sorted prefix with a truncation notice. An
+incomplete location index yields a resource-limit error with a narrower-scope
+recovery action.
 Missing relative paths can trigger
 a candidate search. An async invocation yields during enumeration so a transport
 sharing its worker can deliver cancellation. The Server checks the invocation

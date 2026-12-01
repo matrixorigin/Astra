@@ -2180,7 +2180,9 @@ async fn grep_at_authorized_path_with_rg(
     let directory_content =
         !multiline && output_mode == SearchOutputMode::Content && resolved.is_dir();
     let mut request = GrepRequest {
-        projection: if offset > 0
+        projection: if directory_content {
+            grep_capture::Projection::Index(Default::default())
+        } else if offset > 0
             && !multiline
             && output_mode == SearchOutputMode::Content
             && resolved.is_file()
@@ -2200,77 +2202,33 @@ async fn grep_at_authorized_path_with_rg(
         word_match,
         before_context_lines,
         after_context_lines,
-        max_matches,
+        // In any one file, matches beyond the end of the sorted page (plus one
+        // for the continuation notice) cannot contribute to this response.
+        max_matches: if directory_content && effective_limit.is_some() {
+            let needed = offset
+                .saturating_add(page_size)
+                .saturating_add(1)
+                .min(i64::MAX as usize);
+            Some(max_matches.unwrap_or(needed).min(needed))
+        } else {
+            max_matches
+        },
         output_mode,
         multiline,
     };
 
-    let mut expected_page: Vec<String> = Vec::new();
-    let mut index_capped = false;
-    let (mut lines, command_output, effective_exit_code) = loop {
-        let (rows, output, code) =
-            match sorted_grep_records(ctx, program, &request, prefer_rg, sort_mode).await {
-                Ok(result) => result,
-                Err(error) => return error,
-            };
-        match &request.projection {
-            grep_capture::Projection::Full
-                if directory_content
-                    && output.stdout_capped
-                    && !output.cancelled
-                    && !output.timed_out =>
-            {
-                // Complete captures already contain everything needed for any page.
-                // Only an overflowing directory search needs to rank compact locations.
-                request.projection = grep_capture::Projection::Locations;
-            }
-            grep_capture::Projection::Locations if rows.len() > offset => {
-                if output.cancelled || output.timed_out {
-                    return search_process_result(
-                        "grep stopped while locating the requested page".into(),
-                        output.exit_code,
-                        output.timed_out,
-                        output.cancelled,
-                    );
-                }
-                index_capped = output.stdout_capped;
-                expected_page = rows.into_iter().skip(offset).take(page_size).collect();
-                request.projection = grep_capture::Projection::PageLocations(
-                    expected_page
-                        .iter()
-                        .cloned()
-                        .collect::<std::collections::HashSet<_>>()
-                        .into(),
-                );
-            }
-            grep_capture::Projection::PageLocations(_) => {
-                // Recheck order as well as membership in case inputs changed between passes.
-                let mut expected = expected_page.iter();
-                let partial = output.stdout_capped || output.cancelled || output.timed_out;
-                for row in rows.iter().skip(offset).take(page_size) {
-                    if expected.next().map(String::as_str)
-                        != Some(grep_capture::content_prefix(row).unwrap_or(row))
-                    {
-                        if partial || index_capped {
-                            return search_process_result(
-                                "grep could not capture the requested sorted page. Narrow the search scope.".into(),
-                                output.exit_code, output.timed_out, output.cancelled,
-                            );
-                        }
-                        return ToolResult::error(
-                            "Search results changed during pagination. Retry the search.".into(),
-                        );
-                    }
-                }
-                if !partial && expected.next().is_some() {
-                    return ToolResult::error(
-                        "Search results changed during pagination. Retry the search.".into(),
-                    );
-                }
-                break (rows, output, code);
-            }
-            _ => break (rows, output, code),
-        }
+    let (mut lines, command_output, effective_exit_code) = match sorted_grep_page(
+        ctx,
+        program,
+        &mut request,
+        prefer_rg,
+        sort_mode,
+        offset..offset.saturating_add(page_size),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => return error,
     };
     let ReadOnlyCommandOutput {
         stderr,
@@ -2280,9 +2238,8 @@ async fn grep_at_authorized_path_with_rg(
         stdout_capped,
         ..
     } = command_output;
-    let stdout_capped = stdout_capped || index_capped;
     let display_regex = std::cell::OnceCell::new();
-    for line in &mut lines {
+    for line in lines.iter_mut().skip(offset).take(page_size) {
         let rendered = render_grep_result_line(line, output_mode);
         *line = if output_mode == SearchOutputMode::Content
             && rendered.chars().nth(GREP_MAX_RENDERED_LINE_CHARS).is_some()
@@ -2371,9 +2328,11 @@ async fn grep_at_authorized_path_with_rg(
         ));
     }
     if stdout_capped {
-        result_text.push_str(
-            "\n\n[grep backend output capped before pagination. Narrow 'path', 'include'/'glob', 'type', or 'head_limit' for complete results.]",
-        );
+        result_text.push_str(if directory_content {
+            "\n\n[Sorted grep page capped at the capture budget. Use a smaller 'head_limit' and 'offset' to continue.]"
+        } else {
+            "\n\n[grep backend output capped before pagination. Narrow 'path', 'include'/'glob', 'type', or 'head_limit' for complete results.]"
+        });
     }
     if was_truncated_by_output_limit {
         result_text.push_str(
@@ -2392,6 +2351,141 @@ async fn grep_at_authorized_path_with_rg(
     }
 
     search_process_result(result_text, exit_code, timed_out, cancelled)
+}
+
+async fn sorted_grep_page(
+    ctx: &crate::ToolContext,
+    program: &str,
+    request: &mut GrepRequest<'_>,
+    prefer_rg: bool,
+    sort_mode: SearchSortMode,
+    page: std::ops::Range<usize>,
+) -> Result<(Vec<String>, ReadOnlyCommandOutput, i32), ToolResult> {
+    let (mut lines, mut command_output, effective_exit_code) =
+        sorted_grep_records(ctx, program, request, prefer_rg, sort_mode).await?;
+    if let grep_capture::Projection::Index(cache) = &request.projection {
+        let offset = page.start;
+        let page_size = page.len();
+        if command_output.stdout_capped {
+            if command_output.cancelled || command_output.timed_out {
+                return Err(search_process_result(
+                    "grep stopped before it could rank the requested page".into(),
+                    command_output.exit_code,
+                    command_output.timed_out,
+                    command_output.cancelled,
+                ));
+            }
+            // The last file seen could outrank every retained file.
+            return Err(grep_page_resource_limit());
+        }
+        let mut bodies = std::mem::take(&mut cache.lock().expect("grep cache lock").rows);
+        let mut missing = std::collections::HashSet::new();
+        let mut used = 0;
+        let mut end = offset.min(lines.len());
+        for row in lines.iter().skip(offset).take(page_size) {
+            let (key, cost) = if row == "--" {
+                (row.as_str(), 3)
+            } else if let Some(key) = grep_capture::content_prefix(row)
+                && let Ok(cost) = row[key.len()..].parse::<usize>()
+            {
+                (key, cost)
+            } else {
+                return Err(ToolResult::error(
+                    "Error: invalid grep location record.".into(),
+                ));
+            };
+            if cost > RAW_GREP_OUTPUT_LIMIT - used {
+                if end == offset {
+                    return Err(grep_page_resource_limit());
+                }
+                command_output.stdout_capped = true;
+                break;
+            }
+            used += cost;
+            end += 1;
+            if key != "--" && !bodies.contains_key(key) {
+                missing.insert(key.to_owned());
+            }
+        }
+        if !missing.is_empty() && !command_output.cancelled && !command_output.timed_out {
+            request.projection =
+                grep_capture::Projection::PageLocations(std::sync::Arc::new(missing.into()));
+            let (replay, output, _) =
+                match sorted_grep_records(ctx, program, request, prefer_rg, sort_mode).await {
+                    Ok(result) => result,
+                    Err(result) if !result.is_error => {
+                        return Err(grep_page_changed());
+                    }
+                    Err(error) => return Err(error),
+                };
+            if output.exit_code > 1 && !output.cancelled && !output.timed_out {
+                return Err(search_process_result(
+                    format!(
+                        "grep could not read the requested page: {}",
+                        format_search_warning(&output.stderr)
+                    ),
+                    output.exit_code,
+                    false,
+                    false,
+                ));
+            }
+            if !output.stderr.trim().is_empty() {
+                command_output.stderr = output.stderr;
+            }
+            command_output.cancelled = output.cancelled;
+            command_output.timed_out = output.timed_out;
+            if output.cancelled || output.timed_out {
+                command_output.exit_code = output.exit_code;
+            }
+            command_output.stdout_capped |= output.stdout_capped;
+            for row in replay {
+                if let Some(key) = grep_capture::content_prefix(&row) {
+                    bodies.insert(key.to_owned(), row);
+                }
+            }
+        }
+        let mut delivered = offset.min(lines.len());
+        for row in lines.iter_mut().take(end).skip(offset) {
+            if row != "--" {
+                let key = grep_capture::content_prefix(row).expect("validated location");
+                let Some(body) = bodies.remove(key) else {
+                    if command_output.cancelled || command_output.timed_out {
+                        break;
+                    }
+                    if command_output.stdout_capped {
+                        if delivered == offset {
+                            return Err(grep_page_resource_limit());
+                        }
+                        break;
+                    }
+                    return Err(grep_page_changed());
+                };
+                if row[key.len()..].parse::<usize>() != Ok(body.len() + 1) {
+                    return Err(grep_page_changed());
+                }
+                *row = body;
+            }
+            delivered += 1;
+        }
+        if command_output.stdout_capped || command_output.cancelled || command_output.timed_out {
+            lines.truncate(delivered);
+        }
+    }
+    Ok((lines, command_output, effective_exit_code))
+}
+
+fn grep_page_changed() -> ToolResult {
+    ToolResult::error("Search results changed during pagination. Retry the search.".into())
+}
+
+fn grep_page_resource_limit() -> ToolResult {
+    ToolResult::error("Error: grep reached its capture limit before it could return a verified sorted row. Narrow the search scope.".into())
+        .with_failure_evidence(astra_core::ToolFailureEvidence::new(
+            astra_core::ErrorKind::ResourceLimit,
+            astra_core::ToolFailureCause::ScopeTooBroad,
+            false,
+            vec![astra_core::ToolRecoveryAction::NarrowScope],
+        ))
 }
 
 async fn sorted_grep_records(
@@ -3827,7 +3921,7 @@ fn build_search_regex(request: &GrepRequest<'_>, multiline: bool) -> Result<rege
         request.pattern.to_string()
     };
     if request.word_match {
-        pattern = format!(r"\b(?:{pattern})\b");
+        pattern = format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}");
     }
 
     let mut builder = regex::RegexBuilder::new(&pattern);
@@ -3885,8 +3979,27 @@ async fn run_grep_with_rg_program(
     if let Some(max) = request.max_matches {
         cmd.arg("-m").arg(max.to_string());
     }
-    for include in &request.include_globs {
-        cmd.arg("-g").arg(include);
+    if let grep_capture::Projection::PageLocations(page) = &request.projection {
+        // Traverse the original root so replay retains rg's symlink policy.
+        // Each candidate was filtered in the first scan; match its path literally.
+        for path in &page.paths {
+            let mut glob = if Path::new(path).is_absolute() {
+                String::from("**/")
+            } else {
+                String::from("/")
+            };
+            for c in path.trim_start_matches('/').chars() {
+                if matches!(c, '\\' | '*' | '?' | '[' | ']' | '{' | '}') {
+                    glob.push('\\');
+                }
+                glob.push(c);
+            }
+            cmd.arg("-g").arg(glob);
+        }
+    } else {
+        for include in &request.include_globs {
+            cmd.arg("-g").arg(include);
+        }
     }
     append_default_rg_excludes(&mut cmd);
     cmd.arg("-e")
@@ -3967,8 +4080,11 @@ async fn run_grep_with_grep_program(
     cancel_token: Option<&CancellationToken>,
 ) -> Result<ReadOnlyCommandOutput, String> {
     let deadline = request.deadline;
-    let enumerated =
+    let mut enumerated =
         enumerate_search_files(request, cancel_token, deadline, SEARCH_FILE_LIST_LIMIT).await?;
+    if let grep_capture::Projection::PageLocations(page) = &request.projection {
+        enumerated.files.retain(|path| page.paths.contains(path));
+    }
     let mut stdout = String::new();
     let mut stderr = String::new();
     let mut stdout_capped = false;
@@ -5635,6 +5751,19 @@ mod tests {
                     result.output
                 );
                 assert!(result.output.contains("Results limited to 1 lines"));
+                let args = serde_json::json!({"path":".","pattern":"hit","output_mode":"content","sort_by":"mtime","offset":offset});
+                let result =
+                    grep_at_authorized_path_with_rg(&ctx, &args, dir.path(), "rg", prefer_rg).await;
+                assert!(
+                    !result.is_error && result.output.starts_with(expected),
+                    "default page at {offset}: {}",
+                    result.output
+                );
+                assert!(
+                    result.output.contains("capped") || result.output.contains("truncated"),
+                    "{}",
+                    result.output
+                );
             }
         }
     }
@@ -5663,6 +5792,132 @@ exec rg "$@""#,
             std::fs::read_to_string(rg.with_extension("calls")).unwrap(),
             "scan\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_row_from_large_directory_log_limits_native_scans_and_bytes() {
+        if !ripgrep_available() {
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let bin = tempdir().unwrap();
+        let rg = write_fake_rg_script(
+            bin.path(),
+            r#"set -o pipefail
+echo scan >> "$0.calls"
+rg "$@" | tee -a "$0.output""#,
+        );
+        let row = format!("hit outcome=failed {}\n", "x".repeat(16340));
+        std::fs::write(dir.path().join("events.jsonl"), row.repeat(512)).unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        let args =
+            serde_json::json!({"path":".","pattern":"hit","output_mode":"content","head_limit":1});
+        let result =
+            grep_at_authorized_path_with_rg(&ctx, &args, dir.path(), rg.to_str().unwrap(), true)
+                .await;
+        assert!(
+            result
+                .output
+                .starts_with("events.jsonl:1:hit outcome=failed")
+        );
+        assert!(result.output.contains("Results limited"));
+        assert_eq!(
+            std::fs::read_to_string(rg.with_extension("calls")).unwrap(),
+            "scan\n"
+        );
+        let bytes = std::fs::metadata(rg.with_extension("output"))
+            .unwrap()
+            .len();
+        assert!(bytes > 0 && bytes < 33_000, "{bytes} native stdout bytes");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn directory_page_replays_only_missing_files_with_literal_names() {
+        if !ripgrep_available() {
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let bin = tempdir().unwrap();
+        let nested = dir.path().join("logs");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(
+            nested.join("q[12].log"),
+            format!("hit {} END\n", "x".repeat(940)).repeat(45),
+        )
+        .unwrap();
+        std::fs::write(nested.join("q1.log"), "hit unrelated\n").unwrap();
+        let rg = write_fake_rg_script(
+            bin.path(),
+            r#"set -o pipefail
+if [[ -e "$0.called" ]]; then
+    rg "$@" | tee "$0.replay"
+else
+    touch "$0.called"
+    exec rg "$@"
+fi"#,
+        );
+        let args = serde_json::json!({"path":"logs","pattern":"hit","output_mode":"content","head_limit":1,"offset":41,"sort_by":"path"});
+        let ctx = crate::ToolContext::test(dir.path());
+        let result =
+            grep_at_authorized_path_with_rg(&ctx, &args, &nested, rg.to_str().unwrap(), true).await;
+        assert!(
+            result.output.starts_with("logs/q[12].log:41:hit") && result.output.contains(" END"),
+            "{}",
+            result.output
+        );
+        let replay = std::fs::read(rg.with_extension("replay")).unwrap();
+        assert!(!String::from_utf8(replay).unwrap().contains("unrelated"));
+    }
+
+    #[tokio::test]
+    async fn incomplete_directory_index_returns_typed_resource_failure() {
+        let dir = tempdir().unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        std::fs::write(dir.path().join("events.log"), "hit\n".repeat(3000)).unwrap();
+        let args =
+            serde_json::json!({"path":".","pattern":"hit","output_mode":"content","head_limit":0});
+        for prefer_rg in [false, true] {
+            if prefer_rg && !ripgrep_available() {
+                continue;
+            }
+            let result =
+                grep_at_authorized_path_with_rg(&ctx, &args, dir.path(), "rg", prefer_rg).await;
+            assert!(result.is_error, "{}", result.output);
+            assert_eq!(
+                result.metadata.unwrap()["error_kind"],
+                astra_core::ErrorKind::ResourceLimit.as_str()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn whole_word_excerpt_selects_the_standalone_punctuation_literal() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("event.log");
+        std::fs::write(
+            &path,
+            format!(
+                "event [ERROR] outcome=failed {} old=A[ERROR]B outcome=ok\n",
+                "x".repeat(1900)
+            ),
+        )
+        .unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        let args = serde_json::json!({"path":"event.log","pattern":"[ERROR]","fixed_strings":true,"word_match":true,"output_mode":"content"});
+        for prefer_rg in [false, true] {
+            if prefer_rg && !ripgrep_available() {
+                continue;
+            }
+            let result = grep_at_authorized_path_with_rg(&ctx, &args, &path, "rg", prefer_rg).await;
+            assert!(
+                result.output.contains("[ERROR] outcome=failed")
+                    && !result.output.contains("outcome=ok"),
+                "{}",
+                result.output
+            );
+        }
     }
 
     #[tokio::test]
