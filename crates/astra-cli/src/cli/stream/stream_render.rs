@@ -1152,6 +1152,9 @@ struct CliSseShared<'a> {
     request_session_execution_lease: Option<
         std::sync::Arc<crate::cli::session::session_execution_lease::RequestSessionExecutionLease>,
     >,
+    // Receipts accepted by the observer but not yet consumed by ordered Edge work.
+    pending_approval_supersessions:
+        tokio::sync::watch::Sender<std::collections::HashSet<(String, String)>>,
     pending_superseded_approval_notice: Arc<Mutex<bool>>,
     strict_stream_json: bool,
     has_permission_owner: bool,
@@ -2386,6 +2389,7 @@ impl<'a> CliSseStreamHost<'a> {
                 stream_event_sink: ctx.stream_event_sink,
                 incremental_state: ctx.incremental_state,
                 request_session_execution_lease: ctx.request_session_execution_lease,
+                pending_approval_supersessions: tokio::sync::watch::Sender::default(),
                 pending_superseded_approval_notice: Arc::new(Mutex::new(false)),
                 strict_stream_json: false,
                 has_permission_owner: ctx.perm_manager.is_some(),
@@ -3647,12 +3651,14 @@ impl CliSseEdgeHost<'_> {
     async fn reconcile_queued_approval(&mut self, receipt: CloudApprovalResolution) {
         use astra_thin_client::ApprovalDecision;
         let key = (receipt.run_id, receipt.request_id);
-        let Some(queued) = self.queued_approvals.remove(&key) else {
-            return;
-        };
+        let queued = self.queued_approvals.remove(&key);
         if receipt.disposition == "superseded" {
             self.record_superseded_approval(&key.0, &key.1);
-        } else if receipt.disposition == "resumed"
+            self.shared
+                .pending_approval_supersessions
+                .send_if_modified(|pending| pending.remove(&key));
+        } else if let Some(queued) = queued
+            && receipt.disposition == "resumed"
             && matches!(
                 (&queued.approval.decision, receipt.decision.as_str()),
                 (ApprovalDecision::Allow, "allow")
@@ -5001,10 +5007,17 @@ impl SseStreamObserver for CliSseObserver<'_> {
     ) -> Result<Option<Self::Control>, String> {
         self.shared.try_flush_superseded_approval_notice();
         let mut control = None;
-        if event.get("type").and_then(Value::as_str) == Some("approval_resolved") {
-            control = serde_json::from_value::<CloudApprovalResolution>(event.clone())
-                .ok()
-                .map(CliSseControl::Approval);
+        if event.get("type").and_then(Value::as_str) == Some("approval_resolved")
+            && let Ok(receipt) = serde_json::from_value::<CloudApprovalResolution>(event.clone())
+        {
+            if receipt.disposition == "superseded" {
+                self.shared
+                    .pending_approval_supersessions
+                    .send_if_modified(|pending| {
+                        pending.insert((receipt.run_id.clone(), receipt.request_id.clone()))
+                    });
+            }
+            control = Some(CliSseControl::Approval(receipt));
         }
         if event.get("type").and_then(Value::as_str) == Some("run_model_outcome") {
             let run_id = event
@@ -5646,7 +5659,13 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
     }
 
     fn tool_approval_was_superseded(&self, request: &ToolBatchRequest) -> bool {
-        self.approval_was_superseded(&request.run_id, &request.request_id)
+        if self.approval_was_superseded(&request.run_id, &request.request_id) {
+            return true;
+        }
+        // An accepted receipt can still be waiting behind this Edge work batch.
+        let pending = self.shared.pending_approval_supersessions.borrow();
+        !pending.is_empty()
+            && pending.contains(&(request.run_id.clone(), request.request_id.clone()))
     }
 
     fn should_abort_edge_work(&self) -> bool {
@@ -6368,11 +6387,25 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
         self.render().stop_tool_stderr_running();
         self.render().stop_tool_stdout_anim();
         self.render().stop_thinking();
-        let decision = if self.perm_manager.is_some() {
-            self.resolve_cloud_approval_via_tui(tool, detail, display_label, approval_kind)
-                .await
-        } else {
-            Ok(astra_thin_client::ApprovalDecision::Deny.into())
+        let mut receipts = self.shared.pending_approval_supersessions.subscribe();
+        let key = (run_id.to_owned(), request_id.to_owned());
+        let decision = tokio::select! {
+            biased;
+            _ = receipts.wait_for(|pending| pending.contains(&key)) => {
+                self.record_superseded_approval(run_id, request_id);
+                return EdgeApprovalResult {
+                    request_id: key.1,
+                    decision: "deny".into(),
+                    reason: Some(SUPERSEDED_APPROVAL_NOTICE.into()),
+                };
+            }
+            choice = async {
+                if self.perm_manager.is_some() {
+                    self.resolve_cloud_approval_via_tui(tool, detail, display_label, approval_kind).await
+                } else {
+                    Ok(astra_thin_client::ApprovalDecision::Deny.into())
+                }
+            } => choice,
         };
         let (approval, observer_reason) = match decision {
             Ok(decision) => (decision, None),
@@ -12660,6 +12693,7 @@ mod tests {
         let (_sessions, _guard) = crate::tests::isolated_sessions_dir();
         for (batch, queued) in [(false, false), (true, false), (true, true)] {
             let server = MockServer::start().await;
+            let posted = std::sync::Arc::new(tokio::sync::Notify::new());
             let approval_response = if queued {
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"ok":true,"queued":true}))
@@ -12673,7 +12707,13 @@ mod tests {
                 .and(body_partial_json(serde_json::json!({
                     "request_id":"obsolete","decision":"allow_session"
                 })))
-                .respond_with(approval_response)
+                .respond_with({
+                    let posted = posted.clone();
+                    move |_: &wiremock::Request| {
+                        posted.notify_one();
+                        approval_response.clone()
+                    }
+                })
                 .expect(1)
                 .mount(&server)
                 .await;
@@ -12745,11 +12785,15 @@ mod tests {
                 ""
             };
             let wire = format!(
-                "data: {{\"type\":\"session_info\",\"session_id\":\"session\",\"run_id\":\"run\"}}\n\ndata: {approval}\n\n{receipt}data: {obsolete_tool}\n\n"
+                "data: {{\"type\":\"session_info\",\"session_id\":\"session\",\"run_id\":\"run\"}}\n\ndata: {approval}\n\n"
             );
             let notice_pending = host.shared.pending_superseded_approval_notice.clone();
             let mut chunks = Box::pin(
-                futures_util::stream::iter([Ok::<_, String>(wire.into_bytes())]).chain(
+                futures_util::stream::iter([Ok::<_, String>(wire.into_bytes())])
+                .chain(futures_util::stream::once(async {
+                    posted.notified().await;
+                    Ok(format!("{receipt}data: {obsolete_tool}\n\n").into_bytes())
+                })).chain(
                     futures_util::stream::once(async {
                         while !*astra_core::sync_poison::recover_mutex_lock(&notice_pending) {
                             tokio::task::yield_now().await;
@@ -12835,6 +12879,162 @@ mod tests {
                 1 + usize::from(batch)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn accepted_supersession_fences_its_tool_before_ordered_edge_control() {
+        let (fixture, _) = ParallelBatchFixture::new().await;
+        let workspace = tempdir().unwrap();
+        let mut host = fixture.host(workspace.path(), None);
+        let request = parallel_batch_request("owner", "old", "list_dir", serde_json::json!({}));
+        let other = parallel_batch_request("owner", "next", "list_dir", serde_json::json!({}));
+        let receipt = serde_json::json!({"type":"approval_resolved","run_id":request.run_id,
+            "request_id":request.request_id,"decision":"allow","disposition":"superseded"});
+        let control = host
+            .observer
+            .on_accepted_sse_event(&receipt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(host.edge.tool_approval_was_superseded(&request));
+        assert!(!host.edge.tool_approval_was_superseded(&other));
+        host.edge.apply_control(control).await;
+        assert!(host.edge.tool_approval_was_superseded(&request));
+    }
+
+    #[tokio::test]
+    async fn superseded_receipt_releases_only_the_matching_live_prompt() {
+        use wiremock::matchers::body_partial_json;
+        let (_sessions, _guard) = crate::tests::isolated_sessions_dir();
+        let server = MockServer::start().await;
+        let posted = std::sync::Arc::new(tokio::sync::Notify::new());
+        Mock::given(method("POST"))
+            .and(path("/approval/respond"))
+            .and(body_partial_json(
+                serde_json::json!({"run_id":"run","request_id":"next","decision":"allow"}),
+            ))
+            .respond_with({
+                let posted = posted.clone();
+                move |_: &wiremock::Request| {
+                    posted.notify_one();
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({}))
+                }
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let workspace = tempdir().unwrap();
+
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut manager = crate::cli::permission_manager::PermissionManager::with_project(
+            false,
+            workspace.path(),
+        );
+        manager.set_mode(crate::cli::permission_manager::PermissionMode::Prompt);
+        let (approval_tx, mut approval_rx) = tokio::sync::mpsc::channel(4);
+        let (event_tx, _events) = tokio::sync::mpsc::channel(32);
+
+        let mut host = CliSseStreamHost::from_edge_ctx(
+            EdgeSseContext {
+                api: &api,
+                token: "test-token",
+                executor_id: "edge-test",
+                executor: std::sync::Arc::new(crate::edge_tools::ToolExecutor::new(
+                    workspace.path(),
+                )),
+                render_policy: RenderPolicy::Silent,
+                perm_manager: Some(&mut manager),
+                cancel_token: Some(&cancel),
+                stream_event_tx: Some(event_tx),
+                stream_event_sink: None,
+                approval_request_tx: Some(approval_tx),
+                ask_user_request_tx: None,
+                skill_resolver: None,
+                compensate_non_file_on_failure: false,
+                incremental_state: None,
+                request_session_execution_lease: None,
+            },
+            80,
+            false,
+        );
+
+        let (wire_tx, wire_rx) = tokio::sync::mpsc::channel(4);
+        let mut chunks = Box::pin(futures_util::stream::unfold(wire_rx, |mut rx| async move {
+            rx.recv().await.map(|chunk| (Ok::<_, String>(chunk), rx))
+        }));
+        let mut receipts = host.shared.pending_approval_supersessions.subscribe();
+        let approval = |id| serde_json::json!({"type":"approval_required","session_id":"session","run_id":"run","request_id":id,"tool":"write_file","detail":"src/file.rs"});
+        let receipt = |run, id| serde_json::json!({"type":"approval_resolved","run_id":run,"request_id":id,"decision":"allow","disposition":"superseded"});
+        let feed = async {
+            let bound =
+                serde_json::json!({"type":"session_info","session_id":"session","run_id":"run"});
+            wire_tx
+                .send(format!("data: {bound}\n\ndata: {}\n\n", approval("old")).into_bytes())
+                .await
+                .unwrap();
+            let old = approval_rx.recv().await.unwrap();
+            wire_tx
+                .send(
+                    format!(
+                        "data: {}\n\ndata: {}\n\n",
+                        receipt("other-run", "old"),
+                        receipt("run", "other")
+                    )
+                    .into_bytes(),
+                )
+                .await
+                .unwrap();
+            drop(
+                receipts
+                    .wait_for(|seen| {
+                        seen.contains(&("other-run".into(), "old".into()))
+                            && seen.contains(&("run".into(), "other".into()))
+                    })
+                    .await
+                    .unwrap(),
+            );
+            assert!(!old.response_tx.is_closed());
+            wire_tx
+                .send(
+                    format!(
+                        "data: {}\n\ndata: {}\n\n",
+                        receipt("run", "old"),
+                        approval("next")
+                    )
+                    .into_bytes(),
+                )
+                .await
+                .unwrap();
+            let next = approval_rx.recv().await.unwrap();
+            assert!(old.response_tx.is_closed());
+            next.response_tx
+                .send(chat_stream::ApprovalResponse::AllowOnce)
+                .unwrap();
+            posted.notified().await;
+            wire_tx.send(b"data: [DONE]\n\n".to_vec()).await.unwrap();
+        };
+        let ((outcome, abort), ()) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(
+                    super::consume_sse_stream_cancellable(
+                        &mut chunks,
+                        &mut host,
+                        std::time::Duration::from_secs(3),
+                        Some(&cancel),
+                        None
+                    ),
+                    feed
+                )
+            })
+            .await
+            .expect("receipt must dismiss the live prompt and admit its successor");
+        assert_eq!(abort, None);
+        assert_eq!(outcome.approval_results.len(), 2);
+        assert_eq!(outcome.approval_results[0].decision, "deny");
+        assert_eq!(outcome.approval_results[1].decision, "allow");
+        assert!(host.callback_failure.is_none());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[test]
