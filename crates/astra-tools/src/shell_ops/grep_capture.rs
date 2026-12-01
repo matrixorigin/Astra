@@ -3,9 +3,11 @@
 use astra_text_utils::live_redaction::LiveRedactor;
 use regex::Regex;
 
-use super::{RAW_GREP_OUTPUT_LIMIT, SearchOutputMode, extract_search_result_path};
+use super::{
+    GREP_MAX_RENDERED_LINE_CHARS, RAW_GREP_OUTPUT_LIMIT, SearchOutputMode,
+    extract_search_result_path, grep_match_excerpt,
+};
 
-const WINDOW_BYTES: usize = 500;
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 
 pub(super) struct GrepCapture {
@@ -78,12 +80,12 @@ impl GrepCapture {
 
     fn project(&self) -> String {
         let line = &self.record;
-        if line.len() <= WINDOW_BYTES && !self.oversized {
+        if !self.oversized && line.chars().nth(GREP_MAX_RENDERED_LINE_CHARS).is_none() {
             return line.clone();
         }
         let Some(path) = extract_search_result_path(line, SearchOutputMode::Content) else {
             // Keep malformed framing visible to the native parser.
-            return line[..line.floor_char_boundary(WINDOW_BYTES)].to_owned();
+            return line.chars().take(GREP_MAX_RENDERED_LINE_CHARS).collect();
         };
         let metadata = &line[path.len()..];
         let Some(suffix) = metadata.get(1..) else {
@@ -97,18 +99,9 @@ impl GrepCapture {
         if self.oversized {
             return format!("{prefix}[matching record exceeds {MAX_RECORD_BYTES} bytes]");
         }
-        let offset = self
-            .regex
-            .as_ref()
-            .and_then(|re| re.find(content))
-            .map_or(0, |m| m.start());
-        let start = content.floor_char_boundary(offset.saturating_sub(WINDOW_BYTES / 4));
-        let end = content.floor_char_boundary((start + WINDOW_BYTES).min(content.len()));
         format!(
-            "{prefix}{}{}{}",
-            if start > 0 { "…" } else { "" },
-            &content[start..end],
-            if end < content.len() { "…" } else { "" }
+            "{prefix}{}",
+            grep_match_excerpt(prefix, content, self.regex.as_ref())
         )
     }
 }

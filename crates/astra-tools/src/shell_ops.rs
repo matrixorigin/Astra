@@ -3331,22 +3331,55 @@ fn compact_matching_grep_line(line: &str, path: Option<&str>, regex: Option<&Reg
     }) else {
         return compact_grep_output_line(line);
     };
-    let Some(found) = regex.and_then(|re| re.find(contents)) else {
-        return compact_grep_output_line(line);
-    };
-    let budget = GREP_MAX_RENDERED_LINE_CHARS.saturating_sub(prefix.chars().count() + 1);
+    format!(
+        "{prefix}{}\n[grep line truncated around the match]",
+        grep_match_excerpt(prefix, contents, regex)
+    )
+}
+
+// Leave short records intact before calling this function. For long records,
+// keep an ordinary excerpt small enough to page through multiple matches,
+// expanding it when necessary to present the complete native match.
+fn grep_match_excerpt(prefix: &str, content: &str, regex: Option<&Regex>) -> String {
+    let budget = GREP_MAX_RENDERED_LINE_CHARS.saturating_sub(prefix.chars().count() + 2);
     if budget == 0 {
-        return compact_grep_output_line(line);
+        return "…".into();
     }
-    // Reserve most of the window for the match and its trailing record fields.
-    let start = contents[..found.start()]
+    let found = regex.and_then(|re| re.find(content));
+    let (before, matched) = match found {
+        Some(m) => (&content[..m.start()], m.as_str()),
+        None => ("", ""),
+    };
+    let match_len = matched.chars().take(budget + 1).count();
+    if match_len > budget {
+        let half = budget / 2;
+        let left: String = matched.chars().take(half).collect();
+        let right_start = matched
+            .char_indices()
+            .rev()
+            .nth(half.saturating_sub(1))
+            .map_or(matched.len(), |(i, _)| i);
+        return format!("{left}…{}", &matched[right_start..]);
+    }
+    let window = budget.min(500usize.max(match_len));
+    let leading = (window - match_len).min(window / 4);
+    let start = before
         .char_indices()
         .rev()
-        .nth(budget / 4)
-        .map_or(0, |(offset, _)| offset);
-    let window: String = contents[start..].chars().take(budget).collect();
-    let omitted = if start > 0 { "…" } else { "" };
-    format!("{prefix}{omitted}{window}\n[grep line truncated around the match]")
+        .nth(leading.saturating_sub(1))
+        .filter(|_| leading > 0)
+        .map_or(before.len(), |(i, _)| i);
+    let snippet = &content[start..];
+    let end = snippet
+        .char_indices()
+        .nth(window)
+        .map_or(snippet.len(), |(i, _)| i);
+    format!(
+        "{}{}{}",
+        if start > 0 { "…" } else { "" },
+        &snippet[..end],
+        if end < snippet.len() { "…" } else { "" }
+    )
 }
 
 pub fn compact_grep_output_line(line: &str) -> String {
@@ -5300,6 +5333,41 @@ mod tests {
         assert_eq!(fields["execution_fact"], "executed");
         assert_eq!(fields["side_effects_maybe"], false);
         assert!(!crate::execution_outcome::outcome_is_unknown(Some(&fields)));
+    }
+
+    #[tokio::test]
+    async fn content_grep_preserves_the_complete_display_sized_native_match() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ordinary.log");
+        let record = format!(
+            "request_id=abc {} status=failed error=E42",
+            "界".repeat(700)
+        );
+        std::fs::write(&path, format!("{record}\n")).unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        let args = serde_json::json!({"path":"ordinary.log", "pattern":"request_id=abc.*status=failed", "output_mode":"content"});
+        for prefer_rg in [false, true] {
+            if prefer_rg && !ripgrep_available() {
+                continue;
+            }
+            let result = grep_at_authorized_path_with_rg(&ctx, &args, &path, "rg", prefer_rg).await;
+            assert!(result.output.contains(&record), "{}", result.output);
+        }
+    }
+
+    #[test]
+    fn wide_grep_match_keeps_both_ends_within_the_display_budget() {
+        let record = format!(
+            "{}BEGIN{}END{}",
+            "x".repeat(700),
+            "界".repeat(1600),
+            "y".repeat(700)
+        );
+        let regex = Regex::new("BEGIN.*END").unwrap();
+        let excerpt = grep_match_excerpt("file:12:", &record, Some(&regex));
+        assert!(excerpt.starts_with("BEGIN"));
+        assert!(excerpt.ends_with("END"));
+        assert!(excerpt.chars().count() + "file:12:".len() <= GREP_MAX_RENDERED_LINE_CHARS);
     }
 
     #[tokio::test]
