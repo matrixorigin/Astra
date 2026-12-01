@@ -106,7 +106,7 @@ pub const AGENT_ID_LEN: usize = 255;
 pub const AGENT_EVENT_ID_LEN: usize = 128;
 static CORE_SCHEMA_INIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 const CORE_SCHEMA_CONTRACT_COMPONENT: &str = "astra-core";
-pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-11-29-v134";
+pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-01-v135";
 
 /// Serialize text for durable storage without buffering beyond its byte budget.
 pub(crate) fn encode_bounded_json<T: serde::Serialize>(
@@ -212,6 +212,9 @@ const AGENT_RUNS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS agent_runs (
     start_request_fingerprint VARCHAR(64) NULL,
     opening_hash VARCHAR(64) NULL,
     context_admission_hash VARCHAR(64) NULL,
+    context_recovery_scope VARCHAR(96) NULL,
+    context_recovery_bytes BIGINT NULL,
+    context_input_bytes BIGINT NULL,
     terminal_receipt_json LONGTEXT NULL,
     terminal_at DATETIME(6) NULL,
     work_id VARCHAR(64) NULL,
@@ -247,6 +250,7 @@ const AGENT_RUNS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS agent_runs (
     INDEX idx_agent_runs_owner_retry_of (user_id, retry_of),
     INDEX idx_agent_runs_owner_lease (owner_pod_id, owner_lease_expires_at),
     INDEX idx_agent_runs_session_lease (user_id, session_id, owner_lease_expires_at),
+    INDEX idx_agent_runs_context_recovery (user_id, session_id, context_recovery_scope, created_at, run_id),
     INDEX idx_agent_runs_session_activity (user_id, session_id, status, waiting_for),
     INDEX idx_agent_runs_owner_work_branch_created (
         user_id, work_id, work_branch_id, created_at, run_id
@@ -262,6 +266,9 @@ const AGENT_RUNS_RUNTIME_AUTHORITY_COLUMNS: &[&str] = &[
     "start_request_fingerprint",
     "opening_hash",
     "context_admission_hash",
+    "context_recovery_scope",
+    "context_recovery_bytes",
+    "context_input_bytes",
     "terminal_receipt_json",
     "terminal_at",
 ];
@@ -1194,7 +1201,7 @@ impl SessionExecutionActivity {
 }
 
 pub(crate) enum IndependentRunSessionAdmission {
-    Active(Option<bool>),
+    Active(Option<bool>, bool),
     Busy,
     Inactive,
 }
@@ -1228,11 +1235,20 @@ where
          ELSE NULL END AS SIGNED) AS full_llm_capture_override, ",
     );
     push_session_active_runs(&mut query, user_id, session_id, Some(run_id));
-    query
-        .push(" FROM agent_sessions session WHERE session.user_id = ")
-        .push_bind(user_id)
-        .push(" AND session.session_id = ")
-        .push_bind(session_id)
+    // A join retains the scope predicate before LIMIT on MatrixOne. A
+    // correlated EXISTS/LIMIT can choose an old epoch before decorrelation.
+    query.push(", CAST(recovery.run_id IS NOT NULL AS SIGNED) AS input_recovery_needed
+            FROM agent_sessions session LEFT JOIN session_context_heads recovery_head
+            ON recovery_head.isolation_domain = 'server' AND recovery_head.branch_id = 'main'
+            AND recovery_head.owner_user_id = session.user_id AND recovery_head.session_id = session.session_id
+            LEFT JOIN agent_runs recovery ON recovery.user_id = ")
+        .push_bind(user_id).push(" AND recovery.session_id = ").push_bind(session_id)
+        .push(" AND recovery.context_recovery_scope = CONCAT(CAST(COALESCE(recovery_head.completed_turn, 0) + 1 AS CHAR), ':', CAST(COALESCE(recovery_head.authorization_epoch, 0) AS CHAR), ':', CAST(COALESCE(recovery_head.device_trust_epoch, 0) AS CHAR), ':', CAST(COALESCE(recovery_head.permission_epoch, 0) AS CHAR))
+            AND recovery.parent_run_id IS NULL AND recovery.depth = 0
+            AND (recovery.status IN ('failed', 'cancelled') OR (recovery.status = 'paused' AND recovery.owner_pod_id IS NULL))
+            AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(recovery.terminal_receipt_json, '$.receipt.context.disposition')), '') NOT IN ('advanced', 'revoked')
+            WHERE session.user_id = ")
+        .push_bind(user_id).push(" AND session.session_id = ").push_bind(session_id)
         .push(" LIMIT 1 FOR UPDATE");
     let row = query
         .build()
@@ -1260,7 +1276,10 @@ where
             ));
         }
     };
-    Ok(IndependentRunSessionAdmission::Active(capture))
+    Ok(IndependentRunSessionAdmission::Active(
+        capture,
+        row.try_get::<i64, _>("input_recovery_needed")? != 0,
+    ))
 }
 
 /// Read live Run owners under an existing Session fence. Old unknown tool
@@ -2180,6 +2199,16 @@ async fn verify_agent_runs_canonical_schema(
 
     let expected_indexes: &[(&str, &[&str])] = &[
         ("PRIMARY", &["user_id", "run_id"]),
+        (
+            "idx_agent_runs_context_recovery",
+            &[
+                "user_id",
+                "session_id",
+                "context_recovery_scope",
+                "created_at",
+                "run_id",
+            ],
+        ),
         ("uq_agent_runs_run_id", &["run_id"]),
         (
             "idx_agent_runs_user_updated_run",

@@ -1,10 +1,6 @@
 use super::*;
 
-/// Exercise the real database admission and provider request boundary. The
-/// interrupted executor never gets to publish a terminal Context delta.
-#[tokio::test]
-#[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
-async fn db_interrupted_input_reaches_next_provider_and_is_committed_once() {
+async fn capturing_history_provider() -> (TerminalTestLlm, Arc<TokioMutex<Vec<Value>>>) {
     use axum::{Router, extract::State, routing::post};
 
     async fn respond(
@@ -19,7 +15,6 @@ async fn db_interrupted_input_reaches_next_provider_and_is_committed_once() {
         )
     }
 
-    let pool = setup_lifecycle_run_db_it().await;
     let requests = Arc::new(TokioMutex::new(Vec::new()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -34,11 +29,23 @@ async fn db_interrupted_input_reaches_next_provider_and_is_committed_once() {
         .await
         .unwrap();
     });
-    let _provider = TerminalTestLlm {
+    let provider = TerminalTestLlm {
         base_url: base_url.clone(),
         requests: Arc::new(AtomicUsize::new(0)),
         server,
     };
+
+    (provider, requests)
+}
+
+/// Exercise the real database admission and provider request boundary. The
+/// interrupted executor never gets to publish a terminal Context delta.
+#[tokio::test]
+#[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
+async fn db_interrupted_input_reaches_next_provider_and_is_committed_once() {
+    let pool = setup_lifecycle_run_db_it().await;
+    let (_provider, requests) = capturing_history_provider().await;
+    let base_url = _provider.base_url.clone();
 
     for warm_history in [false, true] {
         let owner = Uuid::new_v4().to_string();
@@ -373,5 +380,319 @@ async fn db_lost_executor_after_tool_rounds_retains_original_request() {
         .find(|content| content.contains("interrupted_run_input_recovery.v1"))
         .expect("provider receives explicit uncertainty about the interrupted execution");
     assert!(recovery_context.contains("not_restored") && recovery_context.contains("unknown"));
+    crate::server::run::cleanup_run_session_fixture(&pool, &owner, &session).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
+async fn db_interrupted_history_count_limit_keeps_same_session_usable() {
+    let pool = setup_lifecycle_run_db_it().await;
+    let (llm, requests) = capturing_history_provider().await;
+    let owner = Uuid::new_v4().to_string();
+    let session = Uuid::new_v4().to_string();
+    crate::server::run::insert_active_run_session_fixture(&pool, &owner, &session).await;
+    let service = db_backed_test_service(&pool, "history-limit-pod")
+        .with_model_service(Arc::new(ActiveTestModelService::new(llm.base_url.clone())));
+    for i in 0..201 {
+        abandon_input(&service, &owner, &session, &format!("accepted request {i}")).await;
+    }
+    run_and_settle(
+        &service,
+        &owner,
+        &session,
+        "Continue with the report",
+        false,
+    )
+    .await;
+    {
+        let captured = requests.lock().await;
+        let messages = captured.last().unwrap()["messages"].as_array().unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m["content"] == "accepted request 200")
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|m| m["content"] == "accepted request 0")
+        );
+        assert_recovery_is_explicit_and_non_executable(messages);
+    }
+    run_and_settle(
+        &service,
+        &owner,
+        &session,
+        "Is the same session usable?",
+        true,
+    )
+    .await;
+    crate::server::run::cleanup_run_session_fixture(&pool, &owner, &session).await;
+}
+
+async fn abandon_input(
+    service: &AgenticRunLifecycleService,
+    owner: &str,
+    session: &str,
+    original: &str,
+) -> (String, bool) {
+    let old_run = Uuid::new_v4().to_string();
+    let request = prepared_test_request(original);
+    let mut participant = RootTurnStartParticipant {
+        service,
+        user_id: owner,
+        session_id: session,
+        run_id: &old_run,
+        request: &request,
+        admission: None,
+        prepared: None,
+        rejection: None,
+        full_llm_capture: None,
+    };
+    assert!(matches!(
+        service
+            .run_engine
+            .admit_run_with_context(
+                &old_run,
+                owner,
+                session,
+                Some(session),
+                RunStartContext {
+                    original_input: Some(original.into()),
+                    ..Default::default()
+                },
+                true,
+                &mut participant,
+            )
+            .await
+            .unwrap(),
+        DurableRunStartClaim::Started { .. }
+    ));
+    let generation = participant.admission.as_ref().unwrap().authority.generation;
+    let recovery_needed = participant
+        .admission
+        .as_ref()
+        .unwrap()
+        .input_recovery_needed;
+    // Same durable state as fencing an executor before its terminal Context
+    // commit: accepted opening remains, conversation head has not advanced.
+    assert!(
+        AgenticRunLifecycleService::fail_started_run_before_spawn_with_handles(
+            &service.run_engine,
+            &service.runs,
+            owner,
+            session,
+            &old_run,
+            generation,
+            "execution owner lost before Context settlement",
+            PreSpawnFailureCode::RunAdmissionTimeout,
+            empty_pre_admission_terminal(),
+        )
+        .await
+        .is_some()
+    );
+    drop(participant);
+    assert!(
+        service
+            .run_engine
+            .store()
+            .release_owner_lease(owner, session, &old_run, generation)
+            .await
+            .unwrap()
+    );
+    (old_run, recovery_needed)
+}
+
+fn assert_recovery_is_explicit_and_non_executable(messages: &[Value]) {
+    assert!(
+        messages
+            .iter()
+            .all(|message| message.get("tool_calls").is_none())
+    );
+    let context = messages
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .find(|content| content.contains("interrupted_run_input_recovery.v1"))
+        .expect("an incomplete recovery must reach the provider as an observation");
+    assert!(context.contains("partially_restored"));
+    assert!(context.contains("unknown"));
+    assert!(context.contains("omitted_accepted_requests"));
+}
+
+#[tokio::test]
+#[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
+async fn db_interrupted_history_byte_limit_keeps_same_session_usable() {
+    let pool = setup_lifecycle_run_db_it().await;
+    let (llm, requests) = capturing_history_provider().await;
+    let owner = Uuid::new_v4().to_string();
+    let session = Uuid::new_v4().to_string();
+    crate::server::run::insert_active_run_session_fixture(&pool, &owner, &session).await;
+    let service = db_backed_test_service(&pool, "history-byte-pod")
+        .with_model_service(Arc::new(ActiveTestModelService::new(llm.base_url.clone())));
+    let huge = "x".repeat(2 * 1024 * 1024);
+    for _ in 0..9 {
+        abandon_input(&service, &owner, &session, &huge).await;
+    }
+    run_and_settle(&service, &owner, &session, "Please continue", false).await;
+    {
+        let captured = requests.lock().await;
+        let messages = captured.last().unwrap()["messages"].as_array().unwrap();
+        assert!(!messages.iter().any(|m| m["content"] == huge));
+        assert_recovery_is_explicit_and_non_executable(messages);
+    }
+    run_and_settle(
+        &service,
+        &owner,
+        &session,
+        "Continue in this session",
+        false,
+    )
+    .await;
+    crate::server::run::cleanup_run_session_fixture(&pool, &owner, &session).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
+async fn db_interrupted_history_obsolete_epochs_do_not_consume_recovery_budget() {
+    let pool = setup_lifecycle_run_db_it().await;
+    let (llm, requests) = capturing_history_provider().await;
+    let owner = Uuid::new_v4().to_string();
+    let session = Uuid::new_v4().to_string();
+    crate::server::run::insert_active_run_session_fixture(&pool, &owner, &session).await;
+    let service = db_backed_test_service(&pool, "history-epoch-pod")
+        .with_model_service(Arc::new(ActiveTestModelService::new(llm.base_url.clone())));
+    run_and_settle(
+        &service,
+        &owner,
+        &session,
+        "A committed earlier conversation",
+        false,
+    )
+    .await;
+    for _ in 0..201 {
+        abandon_input(&service, &owner, &session, "obsolete input").await;
+    }
+    sqlx::query("UPDATE session_context_heads SET permission_epoch = permission_epoch + 1 WHERE owner_user_id = ? AND session_id = ?")
+        .bind(&owner).bind(&session).execute(pool.get()).await.unwrap();
+    abandon_input(&service, &owner, &session, "current authorized input").await;
+    run_and_settle(&service, &owner, &session, "Continue", false).await;
+    let captured = requests.lock().await;
+    let messages = captured.last().unwrap()["messages"].as_array().unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m["content"] == "current authorized input")
+    );
+    assert!(!messages.iter().any(|m| m["content"] == "obsolete input"));
+    assert!(
+        !messages
+            .iter()
+            .filter_map(|m| m["content"].as_str())
+            .any(|content| content.contains("partially_restored"))
+    );
+    crate::server::run::cleanup_run_session_fixture(&pool, &owner, &session).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
+async fn db_healthy_long_session_does_not_admit_old_opening_recovery() {
+    let pool = setup_lifecycle_run_db_it().await;
+    let (llm, requests) = capturing_history_provider().await;
+    let owner = Uuid::new_v4().to_string();
+    let session = Uuid::new_v4().to_string();
+    crate::server::run::insert_active_run_session_fixture(&pool, &owner, &session).await;
+    let service = db_backed_test_service(&pool, "healthy-history-pod")
+        .with_model_service(Arc::new(ActiveTestModelService::new(llm.base_url.clone())));
+    let (seed, _) = abandon_input(&service, &owner, &session, "original accepted input").await;
+    run_and_settle(&service, &owner, &session, "Complete the first turn", false).await;
+    let row = sqlx::query("SELECT context_recovery_scope, opening_hash, context_admission_hash FROM agent_runs WHERE user_id = ? AND run_id = ?")
+        .bind(&owner).bind(&seed).fetch_one(pool.get()).await.unwrap();
+    let scope: String = row.get("context_recovery_scope");
+    let opening_hash: String = row.get("opening_hash");
+    let admission_hash: String = row.get("context_admission_hash");
+    // The opening bodies remain cold, including stale historical identities.
+    // Retired turns cannot become recovery work for a healthy current turn.
+    let ids: Vec<_> = (0..5_000).map(|i| format!("old-root-{i}")).collect();
+    let mut insert = sqlx::QueryBuilder::<sqlx::MySql>::new(
+        "INSERT INTO agent_runs (user_id, session_id, run_id, root_run_id, ancestor_path, status, retry_scope, context_recovery_scope, opening_hash, context_admission_hash) ",
+    );
+    insert.push_values(&ids, |mut row, id| {
+        row.push_bind(&owner)
+            .push_bind(&session)
+            .push_bind(id)
+            .push_bind(id)
+            .push_bind(id)
+            .push_bind("failed")
+            .push_bind("node")
+            .push_bind(&scope)
+            .push_bind(&opening_hash)
+            .push_bind(&admission_hash);
+    });
+    insert.build().execute(pool.get()).await.unwrap();
+    sqlx::query("INSERT INTO agent_run_openings (user_id, run_id, session_id, opening_events_json, opening_context_json) SELECT r.user_id, r.run_id, r.session_id, o.opening_events_json, o.opening_context_json FROM agent_runs r JOIN agent_run_openings o ON o.user_id = r.user_id AND o.run_id = ? WHERE r.user_id = ? AND r.session_id = ? AND r.run_id LIKE 'old-root-%'")
+        .bind(&seed).bind(&owner).bind(&session).execute(pool.get()).await.unwrap();
+    let start = std::time::Instant::now();
+    run_and_settle(&service, &owner, &session, "A healthy next request", false).await;
+    eprintln!(
+        "healthy admission and settlement with 5,000 retired openings: {:?}",
+        start.elapsed()
+    );
+    let (_, recovery_needed) =
+        abandon_input(&service, &owner, &session, "next admission probe").await;
+    assert!(
+        !recovery_needed,
+        "the existing locked admission fact must exclude retired turns"
+    );
+    let captured = requests.lock().await;
+    let messages = captured.last().unwrap()["messages"].as_array().unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m["content"] == "A healthy next request")
+    );
+    assert!(
+        !messages
+            .iter()
+            .filter_map(|m| m["content"].as_str())
+            .any(|content| content.contains("interrupted_run_input_recovery.v1"))
+    );
+    crate::server::run::cleanup_run_session_fixture(&pool, &owner, &session).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
+async fn db_input_recovery_reserves_capacity_before_decoding_openings() {
+    let pool = setup_lifecycle_run_db_it().await;
+    let owner = Uuid::new_v4().to_string();
+    let session = Uuid::new_v4().to_string();
+    crate::server::run::insert_active_run_session_fixture(&pool, &owner, &session).await;
+    let service = db_backed_test_service(&pool, "capacity-history-pod");
+    let (source, _) = abandon_input(&service, &owner, &session, &"x".repeat(32 * 1024)).await;
+    // Invalid JSON is a body-decode failure; admission must reject capacity first.
+    sqlx::query("UPDATE agent_run_openings SET opening_events_json = CONCAT(opening_events_json, '!') WHERE user_id = ? AND run_id = ?")
+        .bind(&owner).bind(&source).execute(pool.get()).await.unwrap();
+    let capacity = astra_services::AdmissionWork {
+        resident_bytes: 550_000,
+        context_tokens: u64::MAX,
+        provider_slots: 1,
+        cpu_units: u64::MAX,
+        io_bytes: u64::MAX,
+    };
+    let service = service.with_admission_limits(astra_services::WeightedAdmissionLimits {
+        global: capacity,
+        per_owner: capacity,
+    });
+    let mut request = test_request("Continue");
+    request.session_id = Some(session.clone());
+    let (status, Json(error)) = service
+        .create_run(owner.clone(), request)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        error.error_code.as_deref(),
+        Some("weighted_session_admission_rejected")
+    );
     crate::server::run::cleanup_run_session_fixture(&pool, &owner, &session).await;
 }

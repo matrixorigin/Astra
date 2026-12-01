@@ -269,10 +269,21 @@ Fresh root execution also restores exact immutable inputs from earlier interrupt
 roots admitted against the same unfinished Context turn. This includes a first
 Run with no canonical head and an executor fenced after tool rounds. Root identity,
 Session, branch and authority epochs remain checked; explicitly revoked Context is
-not reintroduced. Inputs are read in admission order in one bounded batch, without
-per-historical-Run queries or recovery writes. Oversized recovery fails explicitly
-rather than silently dropping accepted input. Recovered inputs are part of the new
-Run's delta, not its already-committed prefix; its normal atomic terminal commit
+not reintroduced. The immutable Run admission stores an indexed recovery scope
+(turn and authority epochs) on the existing Run row. The existing locked Session
+admission read determines whether current-scope interrupted inputs exist; healthy
+admission performs no opening-body recovery query. Only that cold path plans a
+bounded metadata batch, reserves its transfer/decode and actual input-token cost,
+and then loads complete, hash-validated openings in one query. Old turns and
+ineligible epochs are excluded before either budget applies. At most 200 recent
+inputs, 32 MiB of stored openings and 256 KiB of serialized input are recovered,
+in admission order. Inputs outside that window stay in their immutable openings;
+a required runtime observation explicitly reports incomplete accepted-request
+history and unknown external effects. The model must explain missing context and
+obtain the needed details before acting, rather than claim complete recall. This
+bounded recovery does not block the next Context commit or poison the Session.
+Recovered inputs are part of the new Run's delta, not its already-committed prefix;
+its normal atomic terminal commit
 advances the turn and prevents duplicate recovery. Idle compaction preserves the
 unfinished turn. This recovery remembers accepted requests; it does not recreate
 uncommitted assistant/tool messages, infer external effects, or adopt executable

@@ -1187,14 +1187,16 @@ pub(crate) fn required_append_only_runtime_authority_message(
         .transpose()
 }
 
-pub(crate) fn interrupted_run_input_recovery_message()
--> Result<Value, AppendOnlyRuntimeAuthorityError> {
+pub(crate) fn interrupted_run_input_recovery_message(
+    omitted_inputs: bool,
+) -> Result<Value, AppendOnlyRuntimeAuthorityError> {
     let observation = serde_json::json!({
         "schema": "interrupted_run_input_recovery.v1",
-        "accepted_requests": "restored",
+        "accepted_requests": if omitted_inputs { "partially_restored" } else { "restored" },
+        "omitted_accepted_requests": omitted_inputs,
         "uncommitted_execution_history": "not_restored",
         "external_effects": "unknown",
-        "boundary_instruction": "Earlier accepted requests were recovered after execution stopped before its conversation state was committed. This does not prove that their tools did not run. Verify persisted results and relevant external state before repeating actions; do not infer completion or replay saved tool calls."
+        "boundary_instruction": "Earlier accepted requests were recovered after execution stopped before its conversation state was committed. This does not prove that their tools did not run. Verify persisted results and relevant external state before repeating actions; do not infer completion or replay saved tool calls. If omitted_accepted_requests is true, earlier accepted input exceeded this bounded recovery window and is not fully available. Explain this missing context and request the needed details before acting; do not claim complete recall or invent the omitted requests."
     });
     required_append_only_runtime_authority_message(
         &observation.to_string(),
