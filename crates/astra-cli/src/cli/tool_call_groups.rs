@@ -15,7 +15,7 @@ pub(super) fn observed_outcome(call: &ToolCallRecord) -> Option<bool> {
 pub(crate) struct ToolCallGroup<'a> {
     pub round: Option<u32>,
     pub batch_id: Option<&'a str>,
-    pub parallel: bool,
+    pub parallel: Option<bool>,
     pub calls: Vec<&'a ToolCallRecord>,
 }
 
@@ -49,7 +49,9 @@ pub(crate) fn group_tool_calls(calls: &[ToolCallRecord]) -> Vec<ToolCallGroup<'_
 
         if can_append {
             let group = groups.last_mut().expect("group exists when appending");
-            group.parallel = group.parallel || call.parallel.unwrap_or(false);
+            if group.parallel != call.parallel {
+                group.parallel = None;
+            }
             group.calls.push(call);
             continue;
         }
@@ -57,15 +59,9 @@ pub(crate) fn group_tool_calls(calls: &[ToolCallRecord]) -> Vec<ToolCallGroup<'_
         groups.push(ToolCallGroup {
             round: call.round,
             batch_id: call.batch_id.as_deref(),
-            parallel: call.parallel.unwrap_or(false),
+            parallel: call.parallel,
             calls: vec![call],
         });
-    }
-
-    for group in &mut groups {
-        if group.calls.len() > 1 {
-            group.parallel = true;
-        }
     }
 
     groups
@@ -101,7 +97,7 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].round, Some(0));
         assert_eq!(groups[0].batch_id, Some("b-0-0"));
-        assert!(groups[0].parallel);
+        assert_eq!(groups[0].parallel, Some(true));
         assert_eq!(groups[0].calls.len(), 2);
     }
 

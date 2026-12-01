@@ -334,7 +334,7 @@ pub struct ToolGroupRow {
     pub round: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_id: Option<String>,
-    pub parallel: bool,
+    pub parallel: Option<bool>,
     pub call_count: usize,
     pub ok_count: usize,
     pub fail_count: usize,
@@ -3327,9 +3327,14 @@ pub fn print_text(d: &JournalDigest) {
                 if let Some(batch_id) = group.batch_id.as_deref() {
                     scope.push_str(&format!(" · {batch_id}"));
                 }
-                if group.parallel || group.call_count > 1 {
+                if group.call_count > 1 {
                     scope.push_str(&format!(" · {} calls", group.call_count));
                 }
+                scope.push_str(match group.parallel {
+                    Some(true) => " · parallel",
+                    Some(false) => " · serial",
+                    None => " · concurrency unknown",
+                });
                 let mut status = if group.fail_count > 0 {
                     format!("{} ok / {} fail", group.ok_count, group.fail_count)
                 } else {
@@ -3746,7 +3751,7 @@ mod tests {
         assert_eq!(d.turns.len(), 1);
         assert_eq!(d.turns[0].tool_groups.len(), 2);
         assert_eq!(d.turns[0].tool_groups[0].batch_id.as_deref(), Some("b-0-0"));
-        assert!(d.turns[0].tool_groups[0].parallel);
+        assert_eq!(d.turns[0].tool_groups[0].parallel, Some(true));
         assert_eq!(d.turns[0].tool_groups[0].call_count, 2);
         assert_eq!(d.turns[0].tool_groups[1].round, Some(1));
         assert_eq!(d.turns[0].tool_groups[1].fail_count, 1);
@@ -3826,7 +3831,7 @@ mod tests {
         assert!(
             turn.tool_groups.iter().any(|group| {
                 group.round == Some(2)
-                    && group.parallel
+                    && group.parallel == Some(true)
                     && group.call_count == 4
                     && group
                         .tools

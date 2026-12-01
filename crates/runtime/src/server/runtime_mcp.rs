@@ -2918,8 +2918,12 @@ mod tests {
         assert!(!acknowledged_provider_error.side_effects_maybe());
     }
 
-    #[tokio::test]
-    async fn binding_parallelizable_write_calls_reach_provider_before_any_finishes() {
+    async fn binding_batch_fixture(
+        parallelizable: bool,
+        max_tools: u32,
+        calls: Vec<Value>,
+        app: axum::Router,
+    ) -> Vec<astra_services::session_journal::ToolCallRecord> {
         use crate::orchestration::{PermissionMode, PermissionSyncContext};
         use crate::turn::agentic::headless_round::{
             HeadlessToolRoundCtx, NoopHeadlessTerminal, run_agentic_headless_tool_round,
@@ -2929,34 +2933,25 @@ mod tests {
         };
         use astra_text_utils::semantic_dedup::SemanticDedup;
         use astra_turn_core::turn_guard::TurnGuard;
-        use axum::{Router, routing::post};
 
-        let barrier = Arc::new(tokio::sync::Barrier::new(3));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let app = Router::new().route(
-            "/mcp",
-            post(move |Json(request): Json<Value>| {
-                let barrier = barrier.clone();
-                async move {
-                    // No command can return until all model-proposed siblings
-                    // actually cross the provider's HTTP execution boundary.
-                    barrier.wait().await;
-                    Json(json!({"jsonrpc":"2.0", "id":request["id"],
-                    "result":{"content":[{"type":"text","text":"done"}],"isError":false}}))
-                }
-            }),
-        );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let bundle = prepare_agent_binding_mcp_bundle_from_snapshot(
             "provider",
             &endpoint,
             "Bearer test",
             None,
-            &[json!({
-                "name":"operation", "side_effect_class":"write",
-                "inputSchema":{"type":"object"}, "metadata":{"parallelizable":true}
-            })],
+            &[
+                json!({
+                    "name":"operation", "side_effect_class":"write",
+                    "inputSchema":{"type":"object"}, "metadata":{"parallelizable":parallelizable}
+                }),
+                json!({
+                    "name":"barrier", "side_effect_class":"write",
+                    "inputSchema":{"type":"object"}, "metadata":{"parallelizable":false}
+                }),
+            ],
         )
         .unwrap();
         let workspace = tempfile::tempdir().unwrap();
@@ -2972,14 +2967,15 @@ mod tests {
         executor.set_request_scoped_mcp_schemas(bundle.schemas);
         executor.set_provider_policy_index(bundle.provider_policy_index);
         executor.set_agent_binding_mcp(bundle.agent_binding_mcp.unwrap());
-        let calls = (0..3).map(|index| json!({"id":format!("operation-{index}"),"type":"function",
-            "function":{"name":"mcp__provider__operation","arguments":format!("{{\"index\":{index}}}")}})).collect::<Vec<_>>();
         let api = astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap();
         let mut messages = Vec::new();
         let mut results = Vec::new();
         let mut records = Vec::new();
         let mut restricted = HashSet::new();
-        let valid = HashSet::from(["mcp__provider__operation".into()]);
+        let valid = HashSet::from([
+            "mcp__provider__operation".into(),
+            "mcp__provider__barrier".into(),
+        ]);
         let mut guard = TurnGuard::new();
         let mut recorder = StepRecorder::new("test-user", "parallel-test", "parallel-test");
         let mut cache = InMemoryIdempotencyCache::new();
@@ -3024,7 +3020,7 @@ mod tests {
                 semantic_dedup: &mut dedup,
                 call_counts: &mut counts,
                 max_identical_calls: 3,
-                max_tools_per_turn: 15,
+                max_tools_per_turn: max_tools,
                 max_consecutive_empty_name: 3,
                 tool_call_records: &mut records,
                 tool_event_hooks: &hooks,
@@ -3044,18 +3040,162 @@ mod tests {
         let outcome = tokio::time::timeout(Duration::from_secs(10), round).await;
         server.abort();
         outcome.expect("provider siblings must rendezvous without waiting for a previous result");
+        records
+    }
+
+    fn binding_calls(count: u32) -> Vec<Value> {
+        (0..count).map(|index| json!({"id":format!("operation-{index}"),"type":"function",
+            "function":{"name":"mcp__provider__operation","arguments":format!("{{\"index\":{index}}}")}})).collect()
+    }
+
+    #[tokio::test]
+    async fn binding_parallelizable_write_calls_reach_provider_before_any_finishes() {
+        use axum::{Router, routing::post};
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let app = Router::new().route(
+            "/mcp",
+            post(move |Json(request): Json<Value>| {
+                let barrier = barrier.clone();
+                async move {
+                    barrier.wait().await;
+                    Json(json!({"jsonrpc":"2.0", "id":request["id"],
+                    "result":{"content":[{"type":"text","text":"done"}],"isError":false}}))
+                }
+            }),
+        );
+        let records = binding_batch_fixture(true, 15, binding_calls(3), app).await;
         for id in ["operation-0", "operation-1", "operation-2"] {
             let record = records
                 .iter()
-                .find(|record| record.tool_call_id.as_deref() == Some(id))
-                .expect("terminal execution record");
+                .find(|r| r.tool_call_id.as_deref() == Some(id))
+                .unwrap();
             assert!(record.was_executed(), "{record:?}");
             assert!(record.error.is_none(), "{record:?}");
-            assert_eq!(
-                record.parallel,
-                Some(true),
-                "concurrent dispatch must own its telemetry"
-            );
+            assert_eq!(record.parallel, Some(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn binding_parallelizable_batch_ids_follow_dispatch_boundaries() {
+        use axum::{Router, routing::post};
+        let rendezvous = Arc::new(tokio::sync::Barrier::new(2));
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = Router::new().route(
+            "/mcp",
+            post(move |Json(request): Json<Value>| {
+                let rendezvous = rendezvous.clone();
+                let observed = observed.clone();
+                async move {
+                    let index = request["params"]["arguments"]["index"].as_u64().unwrap();
+                    if index < 2 {
+                        rendezvous.wait().await;
+                    }
+                    let mut received = observed.lock().unwrap();
+                    if index == 2 {
+                        received.sort_unstable();
+                        assert_eq!(*received, vec![0, 1]);
+                    }
+                    received.push(index);
+                    Json(json!({"jsonrpc":"2.0", "id":request["id"],
+                    "result":{"content":[{"type":"text","text":"done"}],"isError":false}}))
+                }
+            }),
+        );
+        let mut calls = binding_calls(3);
+        calls[2]["function"]["name"] = json!("mcp__provider__barrier");
+        let records = binding_batch_fixture(true, 3, calls, app).await;
+        let first = records
+            .iter()
+            .find(|r| r.tool_call_id.as_deref() == Some("operation-0"))
+            .unwrap();
+        let second = records
+            .iter()
+            .find(|r| r.tool_call_id.as_deref() == Some("operation-1"))
+            .unwrap();
+        let barrier = records
+            .iter()
+            .find(|r| r.tool_call_id.as_deref() == Some("operation-2"))
+            .unwrap();
+        assert_eq!(first.parallel, Some(true));
+        assert_eq!(second.parallel, Some(true));
+        assert!(first.batch_id.is_some());
+        assert_eq!(first.batch_id, second.batch_id);
+        assert!(barrier.was_executed());
+        assert_eq!(barrier.parallel, Some(false));
+        assert!(barrier.batch_id.is_some());
+        assert_ne!(barrier.batch_id, first.batch_id);
+    }
+
+    #[tokio::test]
+    async fn binding_parallelizable_writes_preserve_turn_budget() {
+        use axum::{Router, routing::post};
+        for parallelizable in [false, true] {
+            for (budget, reject_first) in [(5, false), (6, false), (5, true)] {
+                let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let observed = received.clone();
+                let app = Router::new().route(
+                    "/mcp",
+                    post(move |Json(request): Json<Value>| {
+                        observed
+                            .lock()
+                            .unwrap()
+                            .push(request["params"]["arguments"]["index"].as_u64().unwrap());
+                        async move {
+                            Json(json!({"jsonrpc":"2.0", "id":request["id"],
+                        "result":{"content":[{"type":"text","text":"done"}],"isError":false}}))
+                        }
+                    }),
+                );
+                let mut calls = binding_calls(if reject_first { 7 } else { 6 });
+                if reject_first {
+                    calls[0]["function"]["name"] = json!("mcp__provider__missing");
+                }
+                let records = binding_batch_fixture(parallelizable, budget, calls, app).await;
+                let mut actual = received.lock().unwrap().clone();
+                actual.sort_unstable();
+                let first = u64::from(reject_first);
+                assert_eq!(
+                    actual,
+                    (first..first + u64::from(budget)).collect::<Vec<_>>(),
+                    "parallel={parallelizable}, budget={budget}, reject_first={reject_first}"
+                );
+                for index in first..first + u64::from(budget) {
+                    let id = format!("operation-{index}");
+                    assert!(
+                        records
+                            .iter()
+                            .find(|r| r.tool_call_id.as_deref() == Some(&id))
+                            .unwrap()
+                            .was_executed()
+                    );
+                }
+                if !parallelizable {
+                    let executed: Vec<_> = records.iter().filter(|r| r.was_executed()).collect();
+                    for record in &executed {
+                        assert_eq!(record.parallel, Some(false));
+                        assert!(record.batch_id.is_some());
+                    }
+                    for pair in executed.windows(2) {
+                        assert_ne!(pair[0].batch_id, pair[1].batch_id);
+                    }
+                }
+                if budget == 5 {
+                    let id = format!("operation-{}", if reject_first { 6 } else { 5 });
+                    let skipped = records
+                        .iter()
+                        .find(|r| r.tool_call_id.as_deref() == Some(&id))
+                        .unwrap();
+                    assert!(!skipped.was_executed(), "{skipped:?}");
+                    assert!(
+                        skipped
+                            .result_full
+                            .as_deref()
+                            .unwrap_or("")
+                            .contains("budget"),
+                        "{skipped:?}"
+                    );
+                }
+            }
         }
     }
 

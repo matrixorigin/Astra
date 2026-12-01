@@ -1992,21 +1992,6 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 if rec.round.is_none() {
                     rec.round = Some(obs_llm_round);
                 }
-                if rec.start_offset_ms.is_none() {
-                    rec.start_offset_ms = Some(tool_record_turn_start.elapsed().as_millis() as u64);
-                }
-            }
-            if !new_records.is_empty() && turn_result.accum.tool_calls.len() > 1 {
-                let batch_id = state
-                    .turn_event_buffer
-                    .as_mut()
-                    .map(|b| b.next_batch_id())
-                    .or_else(|| Some(format!("b-{obs_llm_round}-0")));
-                for rec in &mut state.stall.tool_call_records[new_records_start..] {
-                    if rec.was_executed() {
-                        rec.batch_id = batch_id.clone();
-                    }
-                }
             }
             state.stall.tool_call_records[new_records_start..].to_vec()
         };

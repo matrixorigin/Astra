@@ -9131,16 +9131,14 @@ pub(crate) mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let batch_id = verifier_records[0]
-            .batch_id
-            .as_deref()
-            .expect("verifier batch identity");
-        assert!(!batch_id.is_empty());
+        let round = verifier_records[0].round.expect("verifier model round");
         assert!(
             verifier_records.iter().all(|record| {
-                record.batch_id.as_deref() == Some(batch_id) && record.parallel.is_none()
+                record.round == Some(round)
+                    && record.batch_id.is_none()
+                    && record.parallel.is_none()
             }),
-            "the mock admits one verifier batch without observing concurrent execution"
+            "pre-observed Edge receipts do not establish execution overlap"
         );
         assert_eq!(host.text_only_turns, vec![false, false]);
         assert_eq!(
