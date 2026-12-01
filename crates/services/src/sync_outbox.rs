@@ -774,8 +774,9 @@ impl SyncOutboxStore {
         limit: usize,
         serialized_byte_budget: usize,
     ) -> std::io::Result<Vec<SyncOutboxRecord>> {
-        let now = unix_ms()?;
         self.with_state(|state| {
+            // A competing claim made while we waited for the lock is not a clock rollback.
+            let now = unix_ms()?;
             if state
                 .delivery_retry_after_unix_ms
                 .is_some_and(|deadline| deadline > now)

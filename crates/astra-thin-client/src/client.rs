@@ -43,10 +43,32 @@ const AUTHED_TEXT_REQUEST_TIMEOUT_SECS: u64 = 30;
 /// transaction; 10 seconds was short enough for the client to disconnect before
 /// the acknowledgement returned. Server handlers are idempotent for an
 /// identical request, so retrying delivery does not repeat tool execution.
-const CONTROL_CALLBACK_TIMEOUT_SECS: u64 = 30;
+const CONTROL_CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_CALLBACK_ATTEMPTS: usize = 2;
 const CALLBACK_ERROR_BODY_LIMIT: usize = 8 * 1024;
 const HEALTH_REQUEST_TIMEOUT_SECS: u64 = 10;
+
+#[derive(Clone, Copy)]
+enum InteractionReceipt {
+    Native(tokio::time::Instant),
+    Status,
+    Json,
+}
+
+/// Supplies the authenticated headers for one interaction send.
+pub trait InteractionHeaders {
+    fn headers(&mut self) -> impl Future<Output = Result<HeaderMap, ThinClientError>> + Send;
+}
+
+impl<F, R> InteractionHeaders for F
+where
+    F: FnMut() -> R,
+    R: Future<Output = Result<HeaderMap, ThinClientError>> + Send,
+{
+    fn headers(&mut self) -> impl Future<Output = Result<HeaderMap, ThinClientError>> + Send {
+        self()
+    }
+}
 
 /// Scoped authority and budget for delivery of an already executed result.
 pub struct ToolResultDelivery<'a> {
@@ -417,28 +439,19 @@ impl ThinClient {
         Ok(bytes)
     }
 
-    /// Callback handlers commit the decision before replying and callers do
-    /// not consume a response payload. A successful status is therefore the
-    /// acknowledgement boundary; waiting for an optional JSON body can turn
-    /// an already-committed callback into a false failure when that body is
-    /// delayed or dropped.
-    async fn callback_ack_or_error(
+    fn callback_diagnostic(bytes: &[u8]) -> String {
+        let mut body = String::from_utf8_lossy(bytes).into_owned();
+        body.truncate(body.floor_char_boundary(CALLBACK_ERROR_BODY_LIMIT));
+        body
+    }
+
+    /// Retain the received HTTP status even when its diagnostic is slow or incomplete.
+    async fn bounded_api_error(
         mut resp: Response,
-        bound_error_capture: bool,
-    ) -> Result<Value, ThinClientError> {
+        deadline: tokio::time::Instant,
+    ) -> ThinClientError {
         let status = resp.status();
-        if status.is_success() {
-            return Ok(Value::Null);
-        }
-        if !bound_error_capture {
-            return Err(ThinClientError::Api {
-                status,
-                body: resp.text().await.unwrap_or_default(),
-            });
-        }
-        // A proxy may stream an error forever. Keep both the diagnostic and
-        // the connection bounded so one bad callback cannot starve a batch.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(1));
         let mut body = Vec::new();
         while body.len() < CALLBACK_ERROR_BODY_LIMIT {
             match tokio::time::timeout_at(deadline, resp.chunk()).await {
@@ -449,10 +462,10 @@ impl ThinClient {
                 _ => break,
             }
         }
-        Err(ThinClientError::Api {
+        ThinClientError::Api {
             status,
-            body: String::from_utf8_lossy(&body).into_owned(),
-        })
+            body: Self::callback_diagnostic(&body),
+        }
     }
 
     async fn typed_json_or_error<T: DeserializeOwned>(
@@ -2583,7 +2596,7 @@ impl ThinClient {
             bearer_override,
             edge_executor_id,
             body,
-            Duration::from_secs(CONTROL_CALLBACK_TIMEOUT_SECS),
+            CONTROL_CALLBACK_TIMEOUT,
             Duration::from_secs(5),
             delivery,
         )
@@ -2684,16 +2697,16 @@ impl ThinClient {
             let (error, retry_after) = match response {
                 Ok(resp) => {
                     let status = resp.status();
+                    if status.is_success() {
+                        return Ok(Value::Null);
+                    }
                     let retry_after =
                         parse_retry_after(resp.headers(), std::time::SystemTime::now());
-                    let result = Self::callback_ack_or_error(resp, true).await;
+                    let error = Self::bounded_api_error(resp, deadline).await;
                     if !matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504) {
-                        return result;
+                        return Err(error);
                     }
-                    (
-                        result.expect_err("retryable HTTP status is not successful"),
-                        retry_after,
-                    )
+                    (error, retry_after)
                 }
                 Err(error) => {
                     let error = ThinClientError::from(error);
@@ -2736,71 +2749,25 @@ impl ThinClient {
         bearer_override: Option<&str>,
         body: &ApprovalRespondRequest,
     ) -> Result<Value, ThinClientError> {
-        self.post_approval_with_policy(
-            bearer_override,
-            body,
-            Duration::from_secs(CONTROL_CALLBACK_TIMEOUT_SECS),
-            CONTROL_CALLBACK_ATTEMPTS,
-        )
-        .await
+        self.post_approval_with_headers(body, || self.auth_headers_for(bearer_override))
+            .await
     }
 
-    async fn post_approval_with_policy(
+    /// Resolve the admitted caller's headers for every send, including receipt replay.
+    pub async fn post_approval_with_headers(
         &self,
-        bearer_override: Option<&str>,
         body: &ApprovalRespondRequest,
-        timeout: Duration,
-        attempts: usize,
+        headers: impl InteractionHeaders,
     ) -> Result<Value, ThinClientError> {
-        let url = self.url(paths::APPROVAL_RESPOND)?;
-        let attempts = attempts.max(1);
-        for attempt in 0..attempts {
-            match self
-                .http
-                .post(url.clone())
-                .headers(self.auth_headers_for(bearer_override).await?)
-                .timeout(timeout)
-                .json(body)
-                .send()
-                .await
-            {
-                Ok(mut resp)
-                    if resp.status().is_success()
-                        || resp.status() == reqwest::StatusCode::CONFLICT =>
-                {
-                    let status = resp.status();
-                    // Approval success can carry a queued receipt. An empty
-                    // acknowledgement remains valid for older servers.
-                    let body =
-                        match Self::bounded_response_body(&mut resp, CALLBACK_ERROR_BODY_LIMIT)
-                            .await
-                        {
-                            Ok(body) => body,
-                            // A disconnected body read leaves the receipt unknown.
-                            // Replay the same idempotent decision within this budget.
-                            Err(ThinClientError::Http(_)) if attempt + 1 < attempts => continue,
-                            Err(error) => return Err(error),
-                        };
-                    if status == reqwest::StatusCode::CONFLICT {
-                        return Err(ThinClientError::Api {
-                            status,
-                            body: String::from_utf8_lossy(&body).into_owned(),
-                        });
-                    }
-                    return if body.is_empty() {
-                        Ok(Value::Null)
-                    } else {
-                        serde_json::from_slice(&body).map_err(Into::into)
-                    };
-                }
-                Ok(resp) => return Self::callback_ack_or_error(resp, false).await,
-                Err(error)
-                    if attempt + 1 < attempts
-                        && (error.is_connect() || error.is_timeout() || error.is_request()) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        unreachable!("at least one callback attempt is required")
+        self.post_interaction_response(
+            headers,
+            paths::APPROVAL_RESPOND,
+            &body.request_id,
+            body,
+            InteractionReceipt::Json,
+            CONTROL_CALLBACK_TIMEOUT,
+        )
+        .await
     }
 
     /// Submit a response to a durable `ask_user` interaction.
@@ -2809,42 +2776,203 @@ impl ThinClient {
         bearer_override: Option<&str>,
         body: &UserPromptRespondRequest,
     ) -> Result<Value, ThinClientError> {
-        self.post_user_prompt_response_with_policy(
-            bearer_override,
+        self.post_interaction_response(
+            || self.auth_headers_for(bearer_override),
+            paths::USER_PROMPT_RESPOND,
+            &body.request_id,
             body,
-            Duration::from_secs(CONTROL_CALLBACK_TIMEOUT_SECS),
-            CONTROL_CALLBACK_ATTEMPTS,
+            InteractionReceipt::Status,
+            CONTROL_CALLBACK_TIMEOUT,
         )
         .await
     }
 
-    async fn post_user_prompt_response_with_policy(
+    async fn post_interaction_response(
         &self,
-        bearer_override: Option<&str>,
-        body: &UserPromptRespondRequest,
+        mut resolve_headers: impl InteractionHeaders,
+        path: &str,
+        request_id: &str,
+        body: &impl serde::Serialize,
+        receipt: InteractionReceipt,
         timeout: Duration,
-        attempts: usize,
     ) -> Result<Value, ThinClientError> {
-        let url = self.url(paths::USER_PROMPT_RESPOND)?;
-        let attempts = attempts.max(1);
-        for attempt in 0..attempts {
-            match self
+        let url = self.url(path)?;
+        let mut replay_after_conflict = false;
+        for attempt in 1..=CONTROL_CALLBACK_ATTEMPTS {
+            // A gateway may replace a committed POST's receipt. Likewise a rejected
+            // replay cannot settle an earlier POST whose headers were lost.
+            let delivery_error = |error, status| {
+                if let InteractionReceipt::Native(end) = receipt
+                    && (matches!(
+                        status,
+                        Some(
+                            reqwest::StatusCode::BAD_GATEWAY | reqwest::StatusCode::GATEWAY_TIMEOUT
+                        )
+                    ) || (attempt > 1
+                        && !replay_after_conflict
+                        && tokio::time::Instant::now() < end))
+                {
+                    ThinClientError::UnconfirmedInteractionAnswer(Box::new(error))
+                } else {
+                    error
+                }
+            };
+            let now = tokio::time::Instant::now();
+            let deadline = match receipt {
+                InteractionReceipt::Native(end) => end.min(now + timeout),
+                _ => now + timeout,
+            };
+            let headers = if now < deadline {
+                tokio::time::timeout_at(deadline, resolve_headers.headers())
+                    .await
+                    .unwrap_or(Err(ThinClientError::CallbackDeadlineExpired))
+            } else {
+                Err(ThinClientError::CallbackDeadlineExpired)
+            };
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let headers = match headers {
+                Ok(headers) if !remaining.is_zero() => headers,
+                _ if replay_after_conflict => {
+                    return Err(Self::unconfirmed_interaction_conflict(
+                        "Replay could not obtain credentials before sending",
+                    ));
+                }
+                Err(error) => return Err(delivery_error(error, None)),
+                Ok(_) => {
+                    return Err(delivery_error(
+                        ThinClientError::CallbackDeadlineExpired,
+                        None,
+                    ));
+                }
+            };
+            let response = self
                 .http
                 .post(url.clone())
-                .headers(self.auth_headers_for(bearer_override).await?)
-                .timeout(timeout)
+                .headers(headers)
                 .json(body)
+                .timeout(remaining)
                 .send()
-                .await
-            {
-                Ok(resp) => return Self::callback_ack_or_error(resp, false).await,
-                Err(error)
-                    if attempt + 1 < attempts
-                        && (error.is_connect() || error.is_timeout() || error.is_request()) => {}
-                Err(error) => return Err(error.into()),
+                .await;
+            let status = response.as_ref().ok().map(Response::status);
+            let close_delimited = response.as_ref().is_ok_and(|r| {
+                (r.status() == reqwest::StatusCode::CONFLICT
+                    || matches!(receipt, InteractionReceipt::Json))
+                    && matches!(
+                        r.version(),
+                        reqwest::Version::HTTP_10 | reqwest::Version::HTTP_11
+                    )
+                    && !r.headers().contains_key(header::CONTENT_LENGTH)
+                    && !r.headers().contains_key(header::TRANSFER_ENCODING)
+            });
+            let result = match response {
+                Ok(response) => {
+                    Self::interaction_receipt(response, receipt, deadline, close_delimited).await
+                }
+                Err(_) if replay_after_conflict => {
+                    return Err(Self::unconfirmed_interaction_conflict(
+                        "Replay ended before receiving response headers",
+                    ));
+                }
+                Err(error) => Err(error.into()),
+            };
+            let conflict = status == Some(reqwest::StatusCode::CONFLICT);
+            let interrupted = match &result {
+                Err(ThinClientError::Http(error)) => {
+                    error.is_connect()
+                        || error.is_timeout()
+                        || error.is_request()
+                        || error.is_body()
+                        || error.is_decode()
+                }
+                Err(ThinClientError::Json(error)) => close_delimited && error.is_eof(),
+                Err(ThinClientError::CallbackDeadlineExpired) => true,
+                _ => false,
+            };
+            if interrupted && attempt < CONTROL_CALLBACK_ATTEMPTS {
+                replay_after_conflict = conflict;
+                tracing::debug!(
+                    path,
+                    request_id,
+                    attempt,
+                    http_status = status.map(|value| value.as_u16()),
+                    "retrying interrupted interaction response"
+                );
+                continue;
             }
+            return match &result {
+                _ if conflict && interrupted => Err(Self::unconfirmed_interaction_conflict(
+                    "Conflict receipt interrupted",
+                )),
+                Err(ThinClientError::ResponseTooLarge { limit }) if conflict => {
+                    Err(Self::unconfirmed_interaction_conflict(&format!(
+                        "Conflict receipt exceeded the {limit} byte limit"
+                    )))
+                }
+                _ => result,
+            }
+            .map_err(|error| delivery_error(error, status));
         }
-        unreachable!("at least one callback attempt is required")
+        unreachable!("the last attempt returns its result")
+    }
+
+    fn unconfirmed_interaction_conflict(reason: &str) -> ThinClientError {
+        ThinClientError::Api {
+            status: reqwest::StatusCode::CONFLICT,
+            body: format!("{reason}. The outcome is unconfirmed."),
+        }
+    }
+
+    async fn interaction_receipt(
+        mut response: Response,
+        receipt: InteractionReceipt,
+        deadline: tokio::time::Instant,
+        close_delimited: bool,
+    ) -> Result<Value, ThinClientError> {
+        let status = response.status();
+        if status.is_success() && !matches!(receipt, InteractionReceipt::Json) {
+            return Ok(Value::Null);
+        }
+        if !status.is_success() && status != reqwest::StatusCode::CONFLICT {
+            if matches!(receipt, InteractionReceipt::Native(_)) {
+                return Err(ThinClientError::Api {
+                    status,
+                    body: String::new(),
+                });
+            }
+            return Err(Self::bounded_api_error(response, deadline).await);
+        }
+        // In HTTP/1 a clean close can end either a complete JSON document or a prefix.
+        let bytes = tokio::time::timeout_at(
+            deadline,
+            Self::bounded_response_body(&mut response, CALLBACK_ERROR_BODY_LIMIT),
+        )
+        .await
+        .map_err(|_| ThinClientError::CallbackDeadlineExpired)??;
+        let content = bytes.trim_ascii_start();
+        if !status.is_success() {
+            if close_delimited
+                && (content.is_empty()
+                    || content.starts_with(b"{")
+                    || response
+                        .headers()
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.split(';').next())
+                        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json")))
+                && let Err(error) = serde_json::from_slice::<serde::de::IgnoredAny>(&bytes)
+                && error.is_eof()
+            {
+                return Err(error.into());
+            }
+            return Err(ThinClientError::Api {
+                status,
+                body: Self::callback_diagnostic(&bytes),
+            });
+        }
+        if content.is_empty() && !(close_delimited && status == reqwest::StatusCode::OK) {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     /// Register and await a native question through its canonical invocation.
@@ -2868,7 +2996,7 @@ impl ThinClient {
                 .post(self.url(paths::TOOL_INTERACTION_REQUEST)?)
                 .headers(self.auth_headers_for(bearer_override).await?)
                 .header(ASTRA_EDGE_ID_HEADER, edge_transport_id)
-                .timeout(timeout)
+                .timeout(deadline.saturating_duration_since(tokio::time::Instant::now()))
                 .json(body)
                 .send()
                 .await
@@ -2877,7 +3005,7 @@ impl ThinClient {
         .await
         .map_err(|_| ThinClientError::AdmissionDeadlineExpired)??;
         if !response.status().is_success() {
-            return Self::typed_json_or_error(response).await;
+            return Err(Self::bounded_api_error(response, deadline).await);
         }
         let receive = async {
             let mut events = sse_response_events(response, Some(256 * 1024));
@@ -2983,21 +3111,44 @@ impl ThinClient {
             .map_err(|_| ThinClientError::AdmissionDeadlineExpired)?
     }
 
+    /// Answer a native question whose terminal result arrives on the open interaction stream.
+    /// Resolve the admitted session's credential on each send, including a replay.
+    pub async fn post_tool_interaction_answer<F>(
+        &self,
+        body: &ProviderInteractionRespondRequest,
+        deadline: std::time::Instant,
+        session_token: impl Fn() -> F + Sync,
+    ) -> Result<(), ThinClientError>
+    where
+        F: Future<Output = Result<String, ThinClientError>> + Send,
+    {
+        self.post_interaction_response(
+            || async { Self::bearer_headers(&session_token().await?) },
+            paths::PROVIDER_INTERACTION_RESPOND,
+            &body.request_id,
+            body,
+            InteractionReceipt::Native(deadline.into()),
+            CONTROL_CALLBACK_TIMEOUT,
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Submit a response to a durable provider interaction.
     pub async fn post_provider_interaction_response(
         &self,
         bearer_override: Option<&str>,
         body: &ProviderInteractionRespondRequest,
     ) -> Result<Value, ThinClientError> {
-        let url = self.url(paths::PROVIDER_INTERACTION_RESPOND)?;
-        let resp = self
-            .http
-            .post(url)
-            .headers(self.auth_headers_for(bearer_override).await?)
-            .json(body)
-            .send()
-            .await?;
-        Self::json_or_error(resp).await
+        self.post_interaction_response(
+            || self.auth_headers_for(bearer_override),
+            paths::PROVIDER_INTERACTION_RESPOND,
+            &body.request_id,
+            body,
+            InteractionReceipt::Json,
+            CONTROL_CALLBACK_TIMEOUT,
+        )
+        .await
     }
 
     /// `POST /agents/edge` — persist edge registry row (JWT). `edge_transport_id` → [`ASTRA_EDGE_ID_HEADER`]
@@ -3076,11 +3227,8 @@ mod tests {
     use wiremock::matchers::{body_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    #[tokio::test]
-    async fn tool_interaction_response_preserves_identity_and_rejects_mismatch() {
-        let server = MockServer::start().await;
-        let client = ThinClient::new(&server.uri(), None).unwrap();
-        let body = ToolInteractionRequest {
+    fn tool_interaction_request() -> ToolInteractionRequest {
+        ToolInteractionRequest {
             identity: astra_turn_types::ToolInvocationIdentity::new(
                 "user", "session", "run", "chain", "call",
             )
@@ -3092,7 +3240,66 @@ mod tests {
                 payload: serde_json::json!({"question": "Choose a direction"}),
                 timeout_ms: Some(10_000),
             },
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn opening_interaction_errors_preserve_status_and_bound_diagnostics() {
+        use tokio::io::AsyncWriteExt;
+
+        let request = tool_interaction_request();
+        let limit = CALLBACK_ERROR_BODY_LIMIT;
+        for (status, body, advertised, expected) in [
+            (403, vec![b'{'], 6, "{".to_owned()),
+            (503, vec![b'x'; limit + 1], limit + 1, "x".repeat(limit)),
+            (502, vec![0xff; limit], limit, "\u{fffd}".repeat(limit / 3)),
+            (401, Vec::new(), 6, String::new()),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let peer = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_callback_body(&mut stream).await;
+                let head =
+                    format!("HTTP/1.1 {status} Rejected\r\nContent-Length: {advertised}\r\n\r\n");
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+                if body.is_empty() {
+                    std::future::pending::<()>().await;
+                }
+            }));
+            let client = ThinClient::new(&format!("http://{address}"), None).unwrap();
+            let (tx, _) = tokio::sync::mpsc::channel(1);
+            let result = tokio::time::timeout(
+                Duration::from_millis(800),
+                client.post_tool_interaction_request(
+                    None,
+                    "edge",
+                    &request,
+                    Duration::from_millis(300),
+                    tx,
+                ),
+            )
+            .await
+            .expect("diagnostic read must respect the shorter question deadline");
+            let Err(ThinClientError::Api {
+                status: received,
+                body,
+            }) = result
+            else {
+                panic!("lost HTTP status: {result:?}")
+            };
+            assert_eq!(received.as_u16(), status);
+            assert_eq!(body, expected);
+            drop(peer);
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_interaction_response_preserves_identity_and_rejects_mismatch() {
+        let server = MockServer::start().await;
+        let client = ThinClient::new(&server.uri(), None).unwrap();
+        let body = tool_interaction_request();
         for (case, terminal_id, required_run, expected_ok) in [
             ("resolved", Some("question"), None, true),
             ("wrong-final", Some("other-question"), None, false),
@@ -5617,10 +5824,211 @@ mod tests {
         assert!(buckets.iter().all(|count| *count < 200), "{buckets:?}");
     }
 
+    async fn read_callback_body(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let mut length = None;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((key, value)) = line.split_once(':')
+                && key.eq_ignore_ascii_case("content-length")
+            {
+                length = Some(value.trim().parse().unwrap());
+            }
+        }
+        let mut body = vec![0; length.expect("JSON POST has a content length")];
+        reader.read_exact(&mut body).await.unwrap();
+        body
+    }
+
+    #[tokio::test]
+    async fn interrupted_interaction_responses_replay_the_identical_answer() {
+        use tokio::io::AsyncWriteExt;
+
+        let conflict = r#"{"error_code":"run_interaction_superseded"}"#;
+        let queued = serde_json::json!({"ok":true,"queued":true,"request_id":"q"});
+        let reply = |status: &str, body: &str, length: usize| {
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            )
+        };
+        let partial_conflict = reply("409 Conflict", &conflict[..5], conflict.len());
+        let full_conflict = reply("409 Conflict", conflict, conflict.len());
+        let json = queued.to_string();
+        let partial_json = reply("200 OK", &json[..5], json.len());
+        let full_json = reply("200 OK", &json, json.len());
+        let forbidden = reply("403 Forbidden", "denied", 6);
+        let close_delimited_json = |status: &str, prefix: &str| {
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{prefix}"
+            )
+        };
+        let short_409 = close_delimited_json("409 Conflict", &conflict[..5]);
+        let unlabelled_409 = short_409.replace("Content-Type: application/json\r\n", "");
+        let short_200 = close_delimited_json("200 OK", &json[..5]);
+        let empty_200 = close_delimited_json("200 OK", "");
+        let unlabelled = |status: &str, prefix: &str| {
+            format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n{prefix}")
+        };
+        let blank_200 = unlabelled("200 OK", " \n");
+        let empty_409 = unlabelled("409 Conflict", "");
+        let approval = paths::APPROVAL_RESPOND;
+        let prompt = paths::USER_PROMPT_RESPOND;
+        let provider = paths::PROVIDER_INTERACTION_RESPOND;
+        let recorded = Err((409, conflict));
+        let incomplete = Err((
+            409,
+            "Conflict receipt interrupted. The outcome is unconfirmed.",
+        ));
+        let no_headers = Err((
+            409,
+            "Replay ended before receiving response headers. The outcome is unconfirmed.",
+        ));
+        for (endpoint, first, second, expected) in [
+            (
+                approval,
+                &partial_conflict,
+                full_conflict.as_str(),
+                recorded,
+            ),
+            (prompt, &partial_conflict, &full_conflict, recorded),
+            (approval, &partial_json, &full_json, Ok(&queued)),
+            (provider, &partial_json, &full_json, Ok(&queued)),
+            (provider, &short_200, &full_json, Ok(&queued)),
+            (provider, &empty_200, &full_json, Ok(&queued)),
+            (provider, &blank_200, &full_json, Ok(&queued)),
+            (approval, &empty_409, &full_conflict, recorded),
+            (approval, &short_409, &full_conflict, recorded),
+            (approval, &unlabelled_409, &full_conflict, recorded),
+            (approval, &short_409, &short_409, incomplete),
+            (approval, &short_409, "", no_headers),
+            (approval, &partial_conflict, &partial_conflict, incomplete),
+            (approval, &partial_conflict, "", no_headers),
+            (provider, &partial_conflict, &full_json, Ok(&queued)),
+            (
+                approval,
+                &partial_conflict,
+                &forbidden,
+                Err((403, "denied")),
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client =
+                ThinClient::new(&format!("http://{}", listener.local_addr().unwrap()), None)
+                    .unwrap();
+            let replies = [first.clone(), second.to_owned()];
+            let server = tokio::spawn(async move {
+                let mut requests = Vec::new();
+                for reply in replies {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    requests.push(read_callback_body(&mut stream).await);
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                }
+                assert_eq!(requests[0], requests[1]);
+            });
+            let mut body = serde_json::json!({"session_id":"s","run_id":"r","request_id":"q"});
+            let result = match endpoint {
+                paths::APPROVAL_RESPOND => {
+                    body["decision"] = "deny".into();
+                    client
+                        .post_approval(Some("token"), &serde_json::from_value(body).unwrap())
+                        .await
+                }
+                paths::USER_PROMPT_RESPOND => {
+                    body["answers"] = serde_json::json!({"choice":"later"});
+                    client
+                        .post_user_prompt_response(
+                            Some("token"),
+                            &serde_json::from_value(body).unwrap(),
+                        )
+                        .await
+                }
+                _ => {
+                    body["payload"] = serde_json::json!({"choice":"later"});
+                    client
+                        .post_provider_interaction_response(
+                            Some("token"),
+                            &serde_json::from_value(body).unwrap(),
+                        )
+                        .await
+                }
+            };
+            let actual = result.as_ref().map_err(|error| match error {
+                ThinClientError::Api { status, body } => (status.as_u16(), body.as_str()),
+                other => panic!("{endpoint} lost the response status: {other}"),
+            });
+            assert_eq!(actual, expected, "{endpoint}");
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("expected an identical second POST")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_interaction_errors_are_not_replayed() {
+        let request = ProviderInteractionRespondRequest {
+            request_id: "question".into(),
+            session_id: "session".into(),
+            run_id: "run".into(),
+            cancelled: true,
+            payload: None,
+        };
+        for (status, body) in [
+            (409, "already settled".to_owned()),
+            (409, "x".repeat(CALLBACK_ERROR_BODY_LIMIT)),
+            (409, "x".repeat(CALLBACK_ERROR_BODY_LIMIT + 1)),
+            (200, "{".to_owned()),
+            (200, "x".repeat(CALLBACK_ERROR_BODY_LIMIT + 1)),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(paths::PROVIDER_INTERACTION_RESPOND))
+                .respond_with(ResponseTemplate::new(status).set_body_string(&body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = ThinClient::new(&server.uri(), None).unwrap();
+            let error = client
+                .post_provider_interaction_response(Some("token"), &request)
+                .await
+                .unwrap_err();
+            match error {
+                ThinClientError::Api {
+                    status: received,
+                    body: diagnostic,
+                } if status == 409 => {
+                    assert_eq!(received, reqwest::StatusCode::CONFLICT);
+                    if body.len() > CALLBACK_ERROR_BODY_LIMIT {
+                        assert_eq!(
+                            diagnostic,
+                            format!(
+                                "Conflict receipt exceeded the {CALLBACK_ERROR_BODY_LIMIT} byte limit. The outcome is unconfirmed."
+                            )
+                        );
+                    } else {
+                        assert_eq!(diagnostic, body);
+                    }
+                }
+                ThinClientError::Json(_) => assert_eq!(body, "{"),
+                ThinClientError::ResponseTooLarge { limit } if status == 200 => {
+                    assert!(body.len() > limit)
+                }
+                other => panic!("unexpected callback error: {other:?}"),
+            }
+            server.verify().await;
+        }
+    }
+
     #[tokio::test]
     async fn approval_callback_timeout_is_bounded_and_retries_identical_request() {
-        use tokio::io::AsyncReadExt as _;
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -5629,35 +6037,8 @@ mod tests {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let request_tx = request_tx.clone();
                 tokio::spawn(async move {
-                    let mut bytes = Vec::new();
-                    let mut chunk = [0_u8; 1024];
-                    loop {
-                        let read = stream.read(&mut chunk).await.unwrap();
-                        if read == 0 {
-                            return;
-                        }
-                        bytes.extend_from_slice(&chunk[..read]);
-                        let Some(headers_end) = bytes.windows(4).position(|w| w == b"\r\n\r\n")
-                        else {
-                            continue;
-                        };
-                        let headers_end = headers_end + 4;
-                        let headers = String::from_utf8_lossy(&bytes[..headers_end]);
-                        let content_length = headers
-                            .lines()
-                            .find_map(|line| {
-                                line.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .and_then(|value| value.trim().parse::<usize>().ok())
-                            })
-                            .unwrap_or(0);
-                        if bytes.len() >= headers_end + content_length {
-                            let _ = request_tx
-                                .send(bytes[headers_end..headers_end + content_length].to_vec());
-                            tokio::time::sleep(Duration::from_secs(5)).await;
-                            return;
-                        }
-                    }
+                    let _ = request_tx.send(read_callback_body(&mut stream).await);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
                 });
             }
         });
@@ -5674,7 +6055,14 @@ mod tests {
         let started = std::time::Instant::now();
 
         let error = client
-            .post_approval_with_policy(Some("tok"), &body, Duration::from_millis(250), 2)
+            .post_interaction_response(
+                || client.auth_headers_for(Some("tok")),
+                paths::APPROVAL_RESPOND,
+                &body.request_id,
+                &body,
+                InteractionReceipt::Json,
+                Duration::from_millis(250),
+            )
             .await
             .expect_err("both response-header waits should time out");
 
@@ -5693,115 +6081,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approval_callback_retries_a_truncated_receipt() {
-        for (status, receipt) in [
-            ("200 OK", r#"{"queued":true}"#),
-            (
-                "409 Conflict",
-                r#"{"error_code":"run_interaction_superseded"}"#,
-            ),
-        ] {
-            assert_truncated_approval_retry(status, receipt).await;
-        }
-    }
-
-    async fn assert_truncated_approval_retry(status: &'static str, receipt: &'static str) {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let mut requests = Vec::new();
-            for response_body in [&receipt[..4], receipt] {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut headers = Vec::new();
-                while !headers.ends_with(b"\r\n\r\n") {
-                    headers.push(socket.read_u8().await.unwrap());
-                    assert!(headers.len() < 4096);
-                }
-                let length = String::from_utf8(headers)
-                    .unwrap()
-                    .to_ascii_lowercase()
-                    .lines()
-                    .find_map(|line| line.strip_prefix("content-length:"))
-                    .unwrap()
-                    .trim()
-                    .parse()
-                    .unwrap();
-                let mut request_body = vec![0; length];
-                socket.read_exact(&mut request_body).await.unwrap();
-                requests.push(request_body);
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response_body}",
-                    receipt.len()
-                );
-                socket.write_all(response.as_bytes()).await.unwrap();
-            }
-            assert_eq!(requests[0], requests[1]);
-        });
-        let client = ThinClient::new(&format!("http://{address}"), None).unwrap();
-        let body = ApprovalRespondRequest {
-            request_id: "approval-truncated".into(),
-            decision: crate::protocol::ApprovalDecision::AllowSession,
-            reason: None,
-            session_id: "session-1".into(),
-            run_id: "run-1".into(),
-            tool_name: Some("bash".into()),
-            approval_kind: Some(crate::protocol::ApprovalKind::Standard),
-        };
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            client.post_approval(Some("tok"), &body),
-        )
-        .await
-        .unwrap();
-        if status == "200 OK" {
-            assert_eq!(result.unwrap(), serde_json::json!({"queued": true}));
-        } else {
-            assert!(
-                matches!(result, Err(ThinClientError::Api { status, body }) if status == reqwest::StatusCode::CONFLICT && body == receipt)
-            );
-        }
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
     async fn approval_callback_does_not_confirm_a_stalled_receipt() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::io::AsyncWriteExt as _;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            let mut chunk = [0_u8; 1024];
-            loop {
-                let read = stream.read(&mut chunk).await.unwrap();
-                bytes.extend_from_slice(&chunk[..read]);
-                let Some(headers_end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
-                    continue;
-                };
-                let headers_end = headers_end + 4;
-                let headers = String::from_utf8_lossy(&bytes[..headers_end]);
-                let content_length = headers
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .and_then(|value| value.trim().parse::<usize>().ok())
-                    })
-                    .unwrap_or(0);
-                if bytes.len() >= headers_end + content_length {
-                    stream
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n",
-                        )
-                        .await
-                        .unwrap();
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    return;
-                }
-            }
+            read_callback_body(&mut stream).await;
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n").await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
         });
         let client = ThinClient::new(&format!("http://{address}"), None).unwrap();
         let body = ApprovalRespondRequest {
@@ -5816,13 +6105,22 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            client.post_approval_with_policy(Some("tok"), &body, Duration::from_millis(150), 2),
+            client.post_interaction_response(
+                || client.auth_headers_for(Some("tok")),
+                paths::APPROVAL_RESPOND,
+                &body.request_id,
+                &body,
+                InteractionReceipt::Json,
+                Duration::from_millis(150),
+            ),
         )
         .await
         .expect("approval receipt read must observe the HTTP deadline")
         .expect_err("status alone cannot confirm an incomplete receipt");
 
-        assert!(result.is_transport());
+        assert!(
+            result.is_transport() || matches!(result, ThinClientError::CallbackDeadlineExpired)
+        );
         server.abort();
     }
 

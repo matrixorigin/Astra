@@ -908,11 +908,41 @@ pub trait AskUserGate: Send + Sync {
 
 // ─── Provider interaction gate ───────────────────────────────────────────────
 
+/// Evidence available from the answer POST when no terminal outcome was observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteractionAnswerReceipt {
+    Unconfirmed,
+    Accepted,
+}
+
+/// A public diagnostic. The reason is a fixed label, never an upstream error or response body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InteractionDeliveryFailure {
+    pub reason: &'static str,
+    pub http_status: Option<u16>,
+    pub answer_receipt: Option<InteractionAnswerReceipt>,
+}
+
+impl std::fmt::Display for InteractionDeliveryFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "native interaction {}", self.reason)?;
+        if let Some(status) = self.http_status {
+            write!(f, " (HTTP {status})")?;
+        }
+        match self.answer_receipt {
+            Some(InteractionAnswerReceipt::Unconfirmed) => f.write_str(". The original answer may already have been recorded."),
+            Some(InteractionAnswerReceipt::Accepted) => f.write_str(". The server accepted the answer, but the final interaction result is unavailable."),
+            None => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderInteractionDecision {
     Submitted(Value),
     Cancelled,
     Timeout,
+    DeliveryFailed(InteractionDeliveryFailure),
     Error(String),
 }
 

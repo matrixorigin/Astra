@@ -13,7 +13,7 @@ async fn submit_stage_input(
     output_limit: usize,
     ack_sender: tokio::sync::oneshot::Sender<ProviderStageInputAck>,
     input_rx: &mut Option<tokio::sync::mpsc::Receiver<EdgeInvocationInput>>,
-) -> Result<(), &'static str> {
+) -> Result<(), String> {
     let pending = start_stage_input(
         input,
         evidence,
@@ -1998,7 +1998,7 @@ SessionStart = [{{ hooks = [{{ type = "command", command = {}, timeout = 2 }}] }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }
-            Ok::<(), &'static str>(())
+            Ok::<(), String>(())
         };
         let proof = tokio::time::timeout(Duration::from_secs(10), proof).await;
         drop(input);
@@ -4352,15 +4352,15 @@ for line in sys.stdin: pass
         );
     }
 
-    struct ApprovalReplyGate(Value);
+    struct FixedInteractionGate(ProviderInteractionDecision);
 
     #[async_trait::async_trait]
-    impl ProviderInteractionGate for ApprovalReplyGate {
+    impl ProviderInteractionGate for FixedInteractionGate {
         async fn request_interaction(
             &self,
             _: &ProviderInteractionRequest,
         ) -> ProviderInteractionDecision {
-            ProviderInteractionDecision::Submitted(self.0.clone())
+            self.0.clone()
         }
     }
 
@@ -4432,7 +4432,9 @@ for line in sys.stdin: pass
                 &sandbox,
                 &mut evidence,
                 OUTPUT_BYTES,
-                Some(&ApprovalReplyGate(payload)),
+                Some(&FixedInteractionGate(
+                    ProviderInteractionDecision::Submitted(payload),
+                )),
                 &token,
             )
             .await;
@@ -4444,6 +4446,53 @@ for line in sys.stdin: pass
                 "forbidden reply reached native wire"
             );
             assert!(outcome.settlement.unwrap().ownership.is_authoritative());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_turn_reports_public_delivery_failures_and_hides_arbitrary_gate_errors() {
+        let script = format!(
+            "{PREFIX}{}",
+            r#"
+emit({'id':3,'result':{'turn':{'id':'turn','status':'inProgress'}}})
+emit({'id':'approval','method':'item/commandExecution/requestApproval','params':{'threadId':'thread','turnId':'turn','itemId':'item'}})
+for line in sys.stdin: pass
+"#
+        );
+        for (decision, expected) in [
+            (
+                ProviderInteractionDecision::DeliveryFailed(
+                    astra_tools::InteractionDeliveryFailure {
+                        reason: "authentication",
+                        http_status: Some(401),
+                        answer_receipt: Some(astra_tools::InteractionAnswerReceipt::Unconfirmed),
+                    },
+                ),
+                "native interaction authentication (HTTP 401). The original answer may already have been recorded.",
+            ),
+            (
+                ProviderInteractionDecision::Error("private upstream detail".into()),
+                "native interaction failed",
+            ),
+        ] {
+            let token = CancellationToken::new();
+            let mut process = process(&script, token.clone()).await;
+            let mut evidence = Evidence::default();
+            let error = drive(
+                &mut process,
+                &stage(),
+                "/workspace",
+                &test_profile(),
+                &mut evidence,
+                OUTPUT_BYTES,
+                Some(&FixedInteractionGate(decision)),
+                &token,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error, expected);
+            assert_eq!(evidence.turn.as_deref(), Some("turn"));
+            process.cancel_and_wait().await.unwrap();
         }
     }
 
