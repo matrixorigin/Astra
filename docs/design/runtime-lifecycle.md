@@ -257,8 +257,10 @@ event counter or derived Session execution-slot row. The opening identity and
 hash bind commit-acknowledgement recovery to that transaction. Observation grants
 neither execution authority nor capacity.
 
-Immutable history preparation and process-local capacity admission happen before
-the transaction. Each attempt owns its RAII permit; a lost claim or rollback drops
+Current-request sizing happens before the transaction. Opening captures the exact
+Context base and reserves its process-local capacity without materializing history
+under the fence. After commit, immutable history preparation uses that captured
+base and permit. Each attempt owns its RAII permit; a lost claim or rollback drops
 only that permit. Canonical lifecycle/Session/Run locks arbitrate actual execution
 and effect custody. No workspace, provider or tool operation occurs inside the
 transaction. Execution starts only within the original committed owner lease
@@ -270,11 +272,14 @@ roots admitted against the same unfinished Context turn. This includes a first
 Run with no canonical head and an executor fenced after tool rounds. Root identity,
 Session, branch and authority epochs remain checked; explicitly revoked Context is
 not reintroduced. The immutable Run admission stores an indexed recovery scope
-(turn and authority epochs) on the existing Run row. The existing locked Session
-admission read determines whether current-scope interrupted inputs exist; healthy
-admission performs no opening-body recovery query. Only that cold path plans a
-bounded metadata batch, reserves its transfer/decode and actual input-token cost,
-and then loads complete, hash-validated openings in one query. Old turns and
+(turn and authority epochs) on the existing Run row. After the opening transaction
+releases its Session fence, recovery planning binds that captured scope directly
+to its index. The locked admission read performs only its existing occupancy and
+capture checks; it does not join historical Runs to a dynamically computed scope.
+A healthy root adds one body-free scoped metadata lookup, whose base-table reads
+are independent of retired history. Only a nonempty recovery plan reserves its
+transfer/decode and actual input-token cost and then loads complete, hash-validated
+openings in one query. Old turns and
 ineligible epochs are excluded before either budget applies. At most 200 recent
 inputs, 32 MiB of stored openings and 256 KiB of serialized input are recovered,
 in admission order. Inputs outside that window stay in their immutable openings;

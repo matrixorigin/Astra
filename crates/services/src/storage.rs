@@ -1201,7 +1201,7 @@ impl SessionExecutionActivity {
 }
 
 pub(crate) enum IndependentRunSessionAdmission {
-    Active(Option<bool>, bool),
+    Active(Option<bool>),
     Busy,
     Inactive,
 }
@@ -1235,20 +1235,11 @@ where
          ELSE NULL END AS SIGNED) AS full_llm_capture_override, ",
     );
     push_session_active_runs(&mut query, user_id, session_id, Some(run_id));
-    // A join retains the scope predicate before LIMIT on MatrixOne. A
-    // correlated EXISTS/LIMIT can choose an old epoch before decorrelation.
-    query.push(", CAST(recovery.run_id IS NOT NULL AS SIGNED) AS input_recovery_needed
-            FROM agent_sessions session LEFT JOIN session_context_heads recovery_head
-            ON recovery_head.isolation_domain = 'server' AND recovery_head.branch_id = 'main'
-            AND recovery_head.owner_user_id = session.user_id AND recovery_head.session_id = session.session_id
-            LEFT JOIN agent_runs recovery ON recovery.user_id = ")
-        .push_bind(user_id).push(" AND recovery.session_id = ").push_bind(session_id)
-        .push(" AND recovery.context_recovery_scope = CONCAT(CAST(COALESCE(recovery_head.completed_turn, 0) + 1 AS CHAR), ':', CAST(COALESCE(recovery_head.authorization_epoch, 0) AS CHAR), ':', CAST(COALESCE(recovery_head.device_trust_epoch, 0) AS CHAR), ':', CAST(COALESCE(recovery_head.permission_epoch, 0) AS CHAR))
-            AND recovery.parent_run_id IS NULL AND recovery.depth = 0
-            AND (recovery.status IN ('failed', 'cancelled') OR (recovery.status = 'paused' AND recovery.owner_pod_id IS NULL))
-            AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(recovery.terminal_receipt_json, '$.receipt.context.disposition')), '') NOT IN ('advanced', 'revoked')
-            WHERE session.user_id = ")
-        .push_bind(user_id).push(" AND session.session_id = ").push_bind(session_id)
+    query
+        .push(" FROM agent_sessions session WHERE session.user_id = ")
+        .push_bind(user_id)
+        .push(" AND session.session_id = ")
+        .push_bind(session_id)
         .push(" LIMIT 1 FOR UPDATE");
     let row = query
         .build()
@@ -1276,10 +1267,7 @@ where
             ));
         }
     };
-    Ok(IndependentRunSessionAdmission::Active(
-        capture,
-        row.try_get::<i64, _>("input_recovery_needed")? != 0,
-    ))
+    Ok(IndependentRunSessionAdmission::Active(capture))
 }
 
 /// Read live Run owners under an existing Session fence. Old unknown tool

@@ -186,9 +186,11 @@ immutable Context opening (turn and authority epochs), in the same Run INSERT;
 exact serialized input and stored-opening byte costs are captured there without another write. Recovery planning reads only these
 bounded scalar facts before reserving capacity and loading any opening body.
 The scope is a selection index, never execution or authorization authority. Complete
-opening hashes and Context identity are validated before reuse. The existing
-locked Session admission read uses this index to distinguish cold input recovery
-without reading historical opening bodies. No new table, recovery cursor,
+opening hashes and Context identity are validated before reuse. Recovery binds
+the already captured Context scope to this index after the opening transaction,
+without a historical Run join under the Session fence. Healthy roots perform one
+body-free metadata lookup. Real execution-plan tests bound its base-table reads
+independently of retired history. No new table, recovery cursor,
 additional admission write or process cache is introduced. This follows the
 existing fresh-schema contract: earlier schemas are rejected, not migrated or
 silently backfilled. Existing deployments require an explicit database cutover;

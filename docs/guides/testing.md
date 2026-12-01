@@ -695,6 +695,10 @@ MatrixOne database and captured loopback provider requests. It covers a first
 interrupted root, warm committed history, loss after tool rounds, the 201-input
 boundary, oversized inputs, obsolete authority epochs, a healthy Session with
 5,000 retired openings, and capacity rejection before cold-body decoding.
+The healthy-history journey diagnoses the emitted production recovery
+SQL with MatrixOne `EXPLAIN ANALYZE`, at both small and long histories.
+It bounds actual base-table input rows, not returned rows or a wall-clock sample,
+so a dynamic-scope join that enumerates retired Runs fails the regression.
 Count/byte overflow must permit subsequent turns in the same Session, expose
 incomplete context and unknown effects, and never reconstruct saved tool calls.
 The count-cap regression fails on the prior implementation with a 503 history

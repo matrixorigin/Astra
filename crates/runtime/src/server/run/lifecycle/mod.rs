@@ -5983,7 +5983,7 @@ struct CanonicalTurnAdmission {
     opening_hash: Option<String>,
     prior_messages: Vec<Value>,
     uncommitted_inputs: Vec<Value>,
-    input_recovery_needed: bool,
+    recover_interrupted_inputs: bool,
     omitted_inputs: bool,
     _input_recovery_permit: Option<astra_services::WeightedAdmissionPermit>,
     authorized_session_ids: Option<HashSet<String>>,
@@ -6530,7 +6530,7 @@ impl AgenticRunLifecycleService {
             opening_hash: None,
             prior_messages: Vec::new(),
             uncommitted_inputs: Vec::new(),
-            input_recovery_needed: run_admission.session_input_recovery_needed(),
+            recover_interrupted_inputs: true,
             omitted_inputs: false,
             _input_recovery_permit: None,
             authorized_session_ids: None,
@@ -16449,43 +16449,45 @@ impl AgenticRunLifecycleService {
                 admission.authorized_session_ids = Some(materialized.authorized_session_ids);
             }
             if let Some(admission) = canonical_turn.as_mut()
-                && admission.input_recovery_needed
+                && admission.recover_interrupted_inputs
             {
                 let plan = admission
                     .coordinator
                     .plan_uncommitted_run_inputs(&admission.authority)
                     .await
                     .map_err(|error| canonical_turn_admission_error(&request, error))?;
-                admission.omitted_inputs = plan.omitted_inputs;
-                // Reserve the selected cold-body transfer and decode cost before
-                // either happens. Only actual input bytes consume model context.
-                admission._input_recovery_permit = Some(
-                    self.weighted_admission
-                        .try_admit(
-                            &user_id,
-                            astra_services::AdmissionWork {
-                                resident_bytes: plan.stored_bytes.saturating_mul(2),
-                                context_tokens: plan.input_bytes.saturating_add(3) / 4,
-                                cpu_units: plan.stored_bytes,
-                                io_bytes: plan.stored_bytes,
-                                ..Default::default()
-                            },
-                        )
-                        .map_err(|error| {
-                            error_response_coded(
-                                StatusCode::TOO_MANY_REQUESTS,
-                                format!(
-                                    "weighted session admission rejected input recovery: {error}"
-                                ),
-                                "weighted_session_admission_rejected",
+                if !plan.is_empty() {
+                    admission.omitted_inputs = plan.omitted_inputs;
+                    // Reserve the selected cold-body transfer and decode cost before
+                    // either happens. Only actual input bytes consume model context.
+                    admission._input_recovery_permit = Some(
+                        self.weighted_admission
+                            .try_admit(
+                                &user_id,
+                                astra_services::AdmissionWork {
+                                    resident_bytes: plan.stored_bytes.saturating_mul(2),
+                                    context_tokens: plan.input_bytes.saturating_add(3) / 4,
+                                    cpu_units: plan.stored_bytes,
+                                    io_bytes: plan.stored_bytes,
+                                    ..Default::default()
+                                },
                             )
-                        })?,
-                );
-                admission.uncommitted_inputs = admission
-                    .coordinator
-                    .materialize_uncommitted_run_inputs(&admission.authority, &plan)
-                    .await
-                    .map_err(|error| canonical_turn_admission_error(&request, error))?;
+                            .map_err(|error| {
+                                error_response_coded(
+                                    StatusCode::TOO_MANY_REQUESTS,
+                                    format!(
+                                        "weighted session admission rejected input recovery: {error}"
+                                    ),
+                                    "weighted_session_admission_rejected",
+                                )
+                            })?,
+                    );
+                    admission.uncommitted_inputs = admission
+                        .coordinator
+                        .materialize_uncommitted_run_inputs(&admission.authority, &plan)
+                        .await
+                        .map_err(|error| canonical_turn_admission_error(&request, error))?;
+                }
             }
 
             // Provision explicit workspace bindings early so build_initial_state

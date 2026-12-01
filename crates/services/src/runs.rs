@@ -6083,7 +6083,6 @@ pub struct RunMutationAdmission {
     context_admission_hash: Option<String>,
     operation: RunMutationOperation,
     session_capture_override: Option<Option<bool>>,
-    session_input_recovery_needed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -6104,12 +6103,7 @@ impl RunMutationAdmission {
             context_admission_hash: run.context_admission_hash.clone(),
             operation,
             session_capture_override: None,
-            session_input_recovery_needed: false,
         }
-    }
-
-    pub fn session_input_recovery_needed(&self) -> bool {
-        self.session_input_recovery_needed
     }
 
     pub fn generation(&self) -> u64 {
@@ -16136,7 +16130,7 @@ impl DatabaseRunStateStore {
                 &record.user_id,
             )
             .await
-            .map(|()| IndependentRunSessionAdmission::Active(None, false))
+            .map(|()| IndependentRunSessionAdmission::Active(None))
         }
         .map_err(|source| {
             if matches!(source, sqlx::Error::RowNotFound) {
@@ -16145,8 +16139,8 @@ impl DatabaseRunStateStore {
                 db_error("insert_run_session_admission", &record.run_id, source).into()
             }
         })?;
-        let (session_capture_override, session_input_recovery_needed) = match session_admission {
-            IndependentRunSessionAdmission::Active(capture, recovery) => (capture, recovery),
+        let session_capture_override = match session_admission {
+            IndependentRunSessionAdmission::Active(capture) => capture,
             IndependentRunSessionAdmission::Busy => return Err(RunAdmissionError::SessionBusy),
             IndependentRunSessionAdmission::Inactive => {
                 return Err(RunAdmissionError::SessionInactive);
@@ -16223,7 +16217,6 @@ impl DatabaseRunStateStore {
                 RunMutationAdmission::from_record(&record, RunMutationOperation::Opening);
             if independent {
                 admission.session_capture_override = Some(session_capture_override);
-                admission.session_input_recovery_needed = session_input_recovery_needed;
             }
             participant
                 .stage(&mut tx, &admission, record.opening.loaded_mut()?)

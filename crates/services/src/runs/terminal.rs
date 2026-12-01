@@ -742,7 +742,6 @@ impl DatabaseRunStateStore {
             context_admission_hash: receipt.context_admission_hash.clone(),
             operation: RunMutationOperation::Terminal,
             session_capture_override: None,
-            session_input_recovery_needed: false,
         }))
     }
 

@@ -719,6 +719,12 @@ pub struct UncommittedRunInputPlan {
     pub omitted_inputs: bool,
 }
 
+impl UncommittedRunInputPlan {
+    pub fn is_empty(&self) -> bool {
+        self.run_ids.is_empty() && !self.omitted_inputs
+    }
+}
+
 impl RunContextAuthority {
     /// Indexed immutable admission scope; never an execution or authorization grant.
     pub(crate) fn input_recovery_scope(&self) -> String {
@@ -991,12 +997,17 @@ impl DatabaseSessionContextCoordinator {
         authority: &RunContextAuthority,
     ) -> Result<UncommittedRunInputPlan, SessionContextCoordinatorError> {
         authority.validate()?;
+        // Bind the captured scope directly after opening admission commits.
+        // A dynamic head/Run join scans retired history on MatrixOne 4.2.9;
+        // keep that work outside the lifecycle fence and retain the measured
+        // index range independently of the Session's retired Run population.
         let rows = sqlx::query(
             "SELECT r.run_id, r.context_recovery_bytes AS stored_bytes,
                 r.context_input_bytes AS input_bytes
-             FROM agent_runs r
-             JOIN agent_runs current_run ON current_run.user_id = r.user_id
-                AND current_run.session_id = r.session_id AND current_run.run_id = ?
+             FROM agent_runs r FORCE INDEX (idx_agent_runs_context_recovery)
+             JOIN agent_runs current_run FORCE INDEX (PRIMARY)
+                ON current_run.user_id = ? AND current_run.run_id = ?
+                AND current_run.session_id = ?
              WHERE r.user_id = ? AND r.session_id = ? AND r.context_recovery_scope = ?
                 AND r.parent_run_id IS NULL AND r.depth = 0
                 AND r.run_id <> current_run.run_id AND r.created_at <= current_run.created_at
@@ -1006,7 +1017,9 @@ impl DatabaseSessionContextCoordinator {
                     '$.receipt.context.disposition')), '') NOT IN ('advanced', 'revoked')
              ORDER BY r.created_at DESC, r.run_id DESC LIMIT 201",
         )
+        .bind(&authority.key.owner_user_id)
         .bind(&authority.run_id)
+        .bind(&authority.key.session_id)
         .bind(&authority.key.owner_user_id)
         .bind(&authority.key.session_id)
         .bind(authority.input_recovery_scope())

@@ -1,5 +1,79 @@
 use super::*;
 
+#[derive(Clone, Default)]
+struct RecoverySql(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RecoverySql {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Statement(String);
+        impl tracing::field::Visit for Statement {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "db.statement" {
+                    self.0 = value.to_owned();
+                }
+            }
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+        if event.metadata().target() == "sqlx::query" {
+            let mut statement = Statement(String::new());
+            event.record(&mut statement);
+            if !statement.0.is_empty() {
+                self.0.lock().unwrap().push(statement.0);
+            }
+        }
+    }
+}
+
+async fn recovery_scan_rows(
+    pool: &astra_core::SharedPool,
+    sql: &str,
+    arguments: &[&str],
+) -> (u64, u64) {
+    let mut explain = format!("EXPLAIN ANALYZE {sql}");
+    for argument in arguments {
+        if !explain.contains('?') {
+            break;
+        }
+        explain = explain.replacen('?', &format!("'{}'", argument.replace('\'', "''")), 1);
+    }
+    // Inspect the emitted production statement and its real base-table reads,
+    // rather than returned rows, wall-clock thresholds or an assumed index.
+    let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(explain))
+        .fetch_all(pool.get())
+        .await
+        .unwrap();
+    let plan: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
+    let table = format!("Table Scan on {}.agent_runs", pool.settings().database);
+    let scan_rows = |index: bool| {
+        plan.windows(2)
+            .filter(|lines| {
+                if index {
+                    lines[0].contains("Index Table Scan on agent_runs.")
+                } else {
+                    lines[0].contains(&table)
+                }
+            })
+            .map(|lines| {
+                lines[1]
+                    .split("inputRows=")
+                    .nth(1)
+                    .expect("scan reports its input rows")
+                    .split_ascii_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+            })
+            .sum::<u64>()
+    };
+    assert!(
+        plan.iter().any(|line| line.contains(&table)),
+        "missing Run scan counters: {plan:?}"
+    );
+    eprintln!("recovery scan plan:\n{}", plan.join("\n"));
+    (scan_rows(false), scan_rows(true))
+}
+
 async fn capturing_history_provider() -> (TerminalTestLlm, Arc<TokioMutex<Vec<Value>>>) {
     use axum::{Router, extract::State, routing::post};
 
@@ -435,7 +509,10 @@ async fn abandon_input(
     owner: &str,
     session: &str,
     original: &str,
-) -> (String, bool) {
+) -> (
+    String,
+    astra_services::session_context_coordinator::RunContextAuthority,
+) {
     let old_run = Uuid::new_v4().to_string();
     let request = prepared_test_request(original);
     let mut participant = RootTurnStartParticipant {
@@ -468,12 +545,8 @@ async fn abandon_input(
             .unwrap(),
         DurableRunStartClaim::Started { .. }
     ));
-    let generation = participant.admission.as_ref().unwrap().authority.generation;
-    let recovery_needed = participant
-        .admission
-        .as_ref()
-        .unwrap()
-        .input_recovery_needed;
+    let authority = participant.admission.as_ref().unwrap().authority.clone();
+    let generation = authority.generation;
     // Same durable state as fencing an executor before its terminal Context
     // commit: accepted opening remains, conversation head has not advanced.
     assert!(
@@ -500,7 +573,7 @@ async fn abandon_input(
             .await
             .unwrap()
     );
-    (old_run, recovery_needed)
+    (old_run, authority)
 }
 
 fn assert_recovery_is_explicit_and_non_executable(messages: &[Value]) {
@@ -596,67 +669,114 @@ async fn db_interrupted_history_obsolete_epochs_do_not_consume_recovery_budget()
 #[tokio::test]
 #[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
 async fn db_healthy_long_session_does_not_admit_old_opening_recovery() {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
     let pool = setup_lifecycle_run_db_it().await;
     let (llm, requests) = capturing_history_provider().await;
-    let owner = Uuid::new_v4().to_string();
-    let session = Uuid::new_v4().to_string();
-    crate::server::run::insert_active_run_session_fixture(&pool, &owner, &session).await;
-    let service = db_backed_test_service(&pool, "healthy-history-pod")
-        .with_model_service(Arc::new(ActiveTestModelService::new(llm.base_url.clone())));
-    let (seed, _) = abandon_input(&service, &owner, &session, "original accepted input").await;
-    run_and_settle(&service, &owner, &session, "Complete the first turn", false).await;
-    let row = sqlx::query("SELECT context_recovery_scope, opening_hash, context_admission_hash FROM agent_runs WHERE user_id = ? AND run_id = ?")
+    for history in [0, 5_000] {
+        let owner = Uuid::new_v4().to_string();
+        let session = Uuid::new_v4().to_string();
+        crate::server::run::insert_active_run_session_fixture(&pool, &owner, &session).await;
+        let service = db_backed_test_service(&pool, "healthy-history-pod")
+            .with_model_service(Arc::new(ActiveTestModelService::new(llm.base_url.clone())));
+        let (seed, _) = abandon_input(&service, &owner, &session, "original accepted input").await;
+        run_and_settle(&service, &owner, &session, "Complete the first turn", false).await;
+        let row = sqlx::query("SELECT context_recovery_scope, opening_hash, context_admission_hash FROM agent_runs WHERE user_id = ? AND run_id = ?")
         .bind(&owner).bind(&seed).fetch_one(pool.get()).await.unwrap();
-    let scope: String = row.get("context_recovery_scope");
-    let opening_hash: String = row.get("opening_hash");
-    let admission_hash: String = row.get("context_admission_hash");
-    // The opening bodies remain cold, including stale historical identities.
-    // Retired turns cannot become recovery work for a healthy current turn.
-    let ids: Vec<_> = (0..5_000).map(|i| format!("old-root-{i}")).collect();
-    let mut insert = sqlx::QueryBuilder::<sqlx::MySql>::new(
-        "INSERT INTO agent_runs (user_id, session_id, run_id, root_run_id, ancestor_path, status, retry_scope, context_recovery_scope, opening_hash, context_admission_hash) ",
-    );
-    insert.push_values(&ids, |mut row, id| {
-        row.push_bind(&owner)
-            .push_bind(&session)
-            .push_bind(id)
-            .push_bind(id)
-            .push_bind(id)
-            .push_bind("failed")
-            .push_bind("node")
-            .push_bind(&scope)
-            .push_bind(&opening_hash)
-            .push_bind(&admission_hash);
-    });
-    insert.build().execute(pool.get()).await.unwrap();
-    sqlx::query("INSERT INTO agent_run_openings (user_id, run_id, session_id, opening_events_json, opening_context_json) SELECT r.user_id, r.run_id, r.session_id, o.opening_events_json, o.opening_context_json FROM agent_runs r JOIN agent_run_openings o ON o.user_id = r.user_id AND o.run_id = ? WHERE r.user_id = ? AND r.session_id = ? AND r.run_id LIKE 'old-root-%'")
+        let scope: String = row.get("context_recovery_scope");
+        let opening_hash: String = row.get("opening_hash");
+        let admission_hash: String = row.get("context_admission_hash");
+        // The opening bodies remain cold, including stale historical identities.
+        // Retired turns cannot become recovery work for a healthy current turn.
+        let ids: Vec<_> = (0..history).map(|i| format!("old-root-{i}")).collect();
+        if !ids.is_empty() {
+            let mut insert = sqlx::QueryBuilder::<sqlx::MySql>::new(
+                "INSERT INTO agent_runs (user_id, session_id, run_id, root_run_id, ancestor_path, status, retry_scope, context_recovery_scope, opening_hash, context_admission_hash) ",
+            );
+            insert.push_values(&ids, |mut row, id| {
+                row.push_bind(&owner)
+                    .push_bind(&session)
+                    .push_bind(id)
+                    .push_bind(id)
+                    .push_bind(id)
+                    .push_bind("failed")
+                    .push_bind("node")
+                    .push_bind(&scope)
+                    .push_bind(&opening_hash)
+                    .push_bind(&admission_hash);
+            });
+            insert.build().execute(pool.get()).await.unwrap();
+        }
+        sqlx::query("INSERT INTO agent_run_openings (user_id, run_id, session_id, opening_events_json, opening_context_json) SELECT r.user_id, r.run_id, r.session_id, o.opening_events_json, o.opening_context_json FROM agent_runs r JOIN agent_run_openings o ON o.user_id = r.user_id AND o.run_id = ? WHERE r.user_id = ? AND r.session_id = ? AND r.run_id LIKE 'old-root-%'")
         .bind(&seed).bind(&owner).bind(&session).execute(pool.get()).await.unwrap();
-    let start = std::time::Instant::now();
-    run_and_settle(&service, &owner, &session, "A healthy next request", false).await;
-    eprintln!(
-        "healthy admission and settlement with 5,000 retired openings: {:?}",
-        start.elapsed()
-    );
-    let (_, recovery_needed) =
-        abandon_input(&service, &owner, &session, "next admission probe").await;
-    assert!(
-        !recovery_needed,
-        "the existing locked admission fact must exclude retired turns"
-    );
-    let captured = requests.lock().await;
-    let messages = captured.last().unwrap()["messages"].as_array().unwrap();
-    assert!(
-        messages
+        let start = std::time::Instant::now();
+        run_and_settle(&service, &owner, &session, "A healthy next request", false).await;
+        eprintln!(
+            "healthy admission and settlement with {history} retired openings: {:?}",
+            start.elapsed()
+        );
+        let (probe, authority) =
+            abandon_input(&service, &owner, &session, "next admission probe").await;
+        let scope: String = sqlx::query_scalar(
+            "SELECT context_recovery_scope FROM agent_runs WHERE user_id = ? AND run_id = ?",
+        )
+        .bind(&owner)
+        .bind(&probe)
+        .fetch_one(pool.get())
+        .await
+        .unwrap();
+        let coordinator = astra_services::DatabaseSessionContextCoordinator::new(pool.clone());
+        let queries = RecoverySql::default();
+        let subscriber =
+            tracing::Dispatch::new(tracing_subscriber::registry().with(queries.clone()));
+        let plan = coordinator
+            .plan_uncommitted_run_inputs(&authority)
+            .with_subscriber(subscriber)
+            .await
+            .unwrap();
+        assert!(
+            plan.is_empty(),
+            "retired history must not become input recovery"
+        );
+        let sql = queries
+            .0
+            .lock()
+            .unwrap()
             .iter()
-            .any(|m| m["content"] == "A healthy next request")
-    );
-    assert!(
-        !messages
-            .iter()
-            .filter_map(|m| m["content"].as_str())
-            .any(|content| content.contains("interrupted_run_input_recovery.v1"))
-    );
-    crate::server::run::cleanup_run_session_fixture(&pool, &owner, &session).await;
+            .find(|sql| sql.contains("AS stored_bytes"))
+            .expect("capture the actual recovery metadata read")
+            .clone();
+        let (base_rows, index_rows) = recovery_scan_rows(
+            &pool,
+            &sql,
+            &[&owner, &probe, &session, &owner, &session, &scope],
+        )
+        .await;
+        // Only this admitted Run can match the unfinished-turn scope: one index
+        // entry, its base row and the exact current-Run point lookup. Retired Run
+        // bodies and their index entries must not feed this query at either size.
+        assert!(
+            base_rows <= 2 && index_rows <= 1,
+            "history={history}: recovery scanned base={base_rows}, index={index_rows}"
+        );
+        eprintln!(
+            "retired={history} recovery_base_rows={base_rows} recovery_index_rows={index_rows}"
+        );
+        let captured = requests.lock().await;
+        let messages = captured.last().unwrap()["messages"].as_array().unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m["content"] == "A healthy next request")
+        );
+        assert!(
+            !messages
+                .iter()
+                .filter_map(|m| m["content"].as_str())
+                .any(|content| content.contains("interrupted_run_input_recovery.v1"))
+        );
+        crate::server::run::cleanup_run_session_fixture(&pool, &owner, &session).await;
+    }
 }
 
 #[tokio::test]
