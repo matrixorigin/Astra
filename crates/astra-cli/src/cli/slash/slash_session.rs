@@ -50,10 +50,10 @@ fn format_tool_calls_md(calls: &[session_journal::ToolCallRecord]) -> String {
         if let Some(batch_id) = group.batch_id {
             header.push_str(&format!(" · batch {batch_id}"));
         }
-        if group.parallel == Some(true) {
-            header.push_str(&format!(" · {} parallel calls", group.calls.len()));
-        } else if group.calls.len() > 1 {
-            header.push_str(&format!(" · {} calls", group.calls.len()));
+        match group.parallel {
+            Some(true) => header.push_str(&format!(" · {} parallel calls", group.calls.len())),
+            Some(false) => header.push_str(" · serial"),
+            None => header.push_str(" · concurrency unknown"),
         }
         out.push_str(&format!("- **{header}**\n"));
         for tc in &group.calls {
@@ -460,6 +460,23 @@ mod export_tests {
         assert!(block.contains("Round 0 · batch b-0-0 · 2 parallel calls"));
         assert!(block.contains("`Reading: src/lib.rs` ✓ (11ms)"));
         assert!(block.contains("`Grep: SessionState` ✓ (7ms)"));
+    }
+
+    #[test]
+    fn format_tool_calls_md_does_not_infer_parallelism_from_group_size() {
+        for (parallel, expected) in [(None, "concurrency unknown"), (Some(false), "serial")] {
+            let calls = ["write_file", "bash"].map(|name| ToolCallRecord {
+                name: name.into(),
+                ok: true,
+                round: Some(0),
+                batch_id: Some("legacy-round-group".into()),
+                parallel,
+                ..Default::default()
+            });
+            let rendered = format_tool_calls_md(&calls);
+            assert!(rendered.contains(expected), "{rendered}");
+            assert!(!rendered.contains("parallel calls"), "{rendered}");
+        }
     }
 
     // ── /export edge case tests ──

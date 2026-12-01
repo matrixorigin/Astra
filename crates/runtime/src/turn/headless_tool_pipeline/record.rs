@@ -816,15 +816,7 @@ fn truncate_tool_error(result_str: &str) -> String {
 }
 
 impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
-    pub(super) async fn record_execution(&mut self, executed: ExecutedExecution) {
-        self.record_execution_in_batch(executed, None).await;
-    }
-
-    pub(super) async fn record_execution_in_batch(
-        &mut self,
-        mut executed: ExecutedExecution,
-        batch_id: Option<&str>,
-    ) {
+    pub(super) async fn record_execution(&mut self, mut executed: ExecutedExecution) {
         // Preserve the accepted transport fact before presentation/governance
         // can rewrite or fail this tool's displayed result.
         self.observe_execution_terminal_owner(&mut executed.execution);
@@ -836,6 +828,9 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             mut is_err,
             error_kind: source_error_kind,
             executed_ms,
+            start_offset_ms,
+            batch_id,
+            parallel,
         } = executed;
         let tool_search_produced =
             (execution.name == "tool_search").then(|| execution.result_str.clone());
@@ -1354,13 +1349,12 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                             .collect()
                     });
             }
-            if let Some(start) = self.ctx.turn_start {
-                rec.start_offset_ms =
-                    Some((start.elapsed().as_millis() as u64).saturating_sub(executed_ms));
+            if rec.was_executed() {
+                rec.start_offset_ms = start_offset_ms;
+                rec.batch_id = batch_id;
+                rec.parallel = parallel;
             }
             rec.round = Some(self.ctx.llm_round);
-            rec.batch_id = batch_id.map(str::to_owned);
-            rec.parallel = batch_id.map(|_| true);
         }
 
         // Emit a ToolCallError journal event when a tool fails.

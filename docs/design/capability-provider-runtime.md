@@ -451,6 +451,18 @@ not a guarantee of simultaneous progress inside a provider or across resource
 limits. Several calls in one model round do not establish parallel execution and
 do not justify coaching the model that parallel execution occurred.
 
+The dispatcher counts permitted, pending Server calls against the remaining
+turn budget before executing a batch. Preparation-stage validation and permission
+rejections do not reserve a slot; observed Edge results retain their historical facts.
+Execution groups reuse the dispatch action identity: concurrent Server siblings
+share a `batch_id`, while serial dispatch boundaries have distinct identities.
+`round` groups model proposals independently of execution ordering. Edge overlap
+without execution evidence remains unknown and cannot establish verification
+precedence over a same-round workspace mutation. CLI exports and digest JSON
+preserve that uncertainty (`parallel: null`) rather than inferring concurrency
+from group size. Start offsets and durations are captured around each provider
+future, before waiting for siblings or recording results.
+
 Batching, permission, retry, semantic caching, execution, and recording consume
 this one object. Derived booleans such as `is_read_only`, `parallelizable`, and
 `cacheable` must not be independently recomputed downstream.

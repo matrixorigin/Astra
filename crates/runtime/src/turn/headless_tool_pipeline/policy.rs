@@ -366,6 +366,14 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         &mut self,
         item: usize,
     ) -> HeadlessPipelineStage<ValidatedExecution> {
+        self.validate_slot_with_pending_budget(item, 0)
+    }
+
+    pub(super) fn validate_slot_with_pending_budget(
+        &mut self,
+        item: usize,
+        pending: u32,
+    ) -> HeadlessPipelineStage<ValidatedExecution> {
         let slot = self.resolve_slot(item);
         if self.ctx.pre_resolved_ids.contains(slot.id.as_str()) {
             return HeadlessPipelineStage::ShortCircuit;
@@ -379,7 +387,9 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             .exact_edge_callback_index(&slot)
             .is_some_and(|index| !self.consumed_edge[index]);
 
-        if !has_exact_edge_result && self.executed_this_turn >= self.ctx.max_tools_per_turn {
+        if !has_exact_edge_result
+            && self.executed_this_turn.saturating_add(pending) >= self.ctx.max_tools_per_turn
+        {
             self.emit_turn_budget_stub(&slot);
             return HeadlessPipelineStage::ShortCircuit;
         }

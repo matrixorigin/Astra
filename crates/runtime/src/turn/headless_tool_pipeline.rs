@@ -319,6 +319,9 @@ pub(crate) struct ExecutedExecution {
     pub is_err: bool,
     pub error_kind: Option<astra_core::ErrorKind>,
     pub executed_ms: u64,
+    pub start_offset_ms: Option<u64>,
+    pub batch_id: Option<String>,
+    pub parallel: Option<bool>,
 }
 
 /// The single lifecycle table for one provider-facing tool-call id.
@@ -917,7 +920,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             HeadlessPipelineStage::AbortRound => return false,
         };
 
-        if !permitted.execution.is_edge_tool {
+        let batch_id = if !permitted.execution.is_edge_tool {
             let action_id = format!(
                 "turn:{}:round:{}:serial:{}",
                 self.ctx.session_turn, self.ctx.llm_round, permitted.execution.id
@@ -925,11 +928,16 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             if !self.authorize_action(&action_id).await {
                 return false;
             }
-        }
+            Some(action_id)
+        } else {
+            None
+        };
 
-        let (executed, dispatch_control) = self
+        let (mut executed, dispatch_control) = self
             .execute_execution_with_dispatch_control(permitted)
             .await;
+        executed.parallel = batch_id.as_ref().map(|_| false);
+        executed.batch_id = batch_id;
         let is_work_establishment = executed.execution.name == "start_work";
         self.record_execution(executed).await;
         let continue_round = self.observe_runtime_dispatch_control(dispatch_control);
@@ -952,8 +960,9 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
 
         // Phase 1: validate + permit serially (fast, needs &mut self).
         let mut permitted_batch: Vec<PermittedExecution> = Vec::with_capacity(items.len());
+        let mut pending_server = 0;
         for &item in items {
-            let validated = match self.validate_slot(item) {
+            let validated = match self.validate_slot_with_pending_budget(item, pending_server) {
                 HeadlessPipelineStage::Continue(v) => v,
                 HeadlessPipelineStage::ShortCircuit => {
                     self.observe_policy_short_circuit(item);
@@ -966,7 +975,12 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                 }
             };
             match self.permit_execution(validated).await {
-                HeadlessPipelineStage::Continue(p) => permitted_batch.push(p),
+                HeadlessPipelineStage::Continue(p) => {
+                    if !p.execution.is_edge_tool {
+                        pending_server += 1;
+                    }
+                    permitted_batch.push(p);
+                }
                 HeadlessPipelineStage::ShortCircuit => {
                     self.observe_policy_short_circuit(item);
                     continue;
@@ -989,7 +1003,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             .map(|permitted| permitted.execution.id.as_str())
             .collect::<Vec<_>>()
             .join("\u{1f}");
-        if !batch_members.is_empty() {
+        let batch_id = if !batch_members.is_empty() {
             use sha2::{Digest, Sha256};
             let batch_digest = format!("{:x}", Sha256::digest(batch_members.as_bytes()));
             let action_id = format!(
@@ -1000,7 +1014,10 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                 self.defer_permitted_edge_batch(permitted_batch);
                 return false;
             }
-        }
+            Some(action_id)
+        } else {
+            None
+        };
 
         // Phase 2: execute all concurrently (no &mut self needed).
         let mut executions = permitted_batch;
@@ -1018,13 +1035,9 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         let session_turn = self.ctx.session_turn;
         let edge_round_present = !self.ctx.edge_tool_round.is_empty();
 
-        let started_at: Vec<Instant> = executions
-            .iter()
-            .map(|permitted| {
-                self.begin_execution_trace(&permitted.execution, permitted.idem_key.as_ref());
-                Instant::now()
-            })
-            .collect();
+        for permitted in &executions {
+            self.begin_execution_trace(&permitted.execution, permitted.idem_key.as_ref());
+        }
 
         let futs: Vec<_> = executions
             .iter_mut()
@@ -1034,7 +1047,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                 let mut batch = ConcurrentToolDispatch::new(step_deadline);
                 let delegation_model_admission =
                     delegation_model_admissions.and_then(|admissions| admissions.get(&exec.id));
-                let control = execute_tool_pure(
+                let (control, started, finished) = execute::measure_execution(execute_tool_pure(
                     exec,
                     server_executor,
                     api,
@@ -1050,35 +1063,35 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                     edge_round_present,
                     runtime_control_kind,
                     Some(&mut batch),
-                )
+                ))
                 .await;
-                (control, batch.dispatched())
+                (control, started, finished, batch.dispatched())
             })
             .collect();
         let dispatches = futures_util::future::join_all(futs).await;
 
-        let batch_id = (dispatches
+        let parallel = dispatches
             .iter()
-            .filter(|(_, dispatched)| *dispatched)
+            .filter(|(_, _, _, dispatched)| *dispatched)
             .take(2)
             .count()
-            == 2)
-            .then(|| {
-                format!(
-                    "b-{}-{}",
-                    self.ctx.llm_round,
-                    self.ctx.tool_call_records.len()
-                )
-            });
+            == 2;
         let mut continue_round = true;
-        for ((permitted, started), (control, dispatched)) in
-            executions.into_iter().zip(started_at).zip(dispatches)
+        for (permitted, (control, started, finished, dispatched)) in
+            executions.into_iter().zip(dispatches)
         {
-            let mut executed =
-                self.postprocess_execution(permitted.execution, permitted.idem_key, started);
+            let mut executed = self.postprocess_execution(
+                permitted.execution,
+                permitted.idem_key,
+                started,
+                finished,
+            );
             executed.pre_tool_context = permitted.pre_tool_context;
-            let batch_id = batch_id.as_deref().filter(|_| dispatched);
-            self.record_execution_in_batch(executed, batch_id).await;
+            if dispatched {
+                executed.batch_id = batch_id.clone();
+                executed.parallel = Some(parallel);
+            }
+            self.record_execution(executed).await;
             if !self.observe_runtime_dispatch_control(control) {
                 continue_round = false;
             }
@@ -3080,6 +3093,9 @@ mod tests {
                 is_err: false,
                 error_kind: None,
                 executed_ms: 1,
+                start_offset_ms: None,
+                batch_id: None,
+                parallel: None,
             })
             .await;
         drop(pipeline);
@@ -3137,6 +3153,9 @@ mod tests {
                     is_err: true,
                     error_kind: None,
                     executed_ms: 1,
+                    start_offset_ms: None,
+                    batch_id: None,
+                    parallel: None,
                 })
                 .await;
             drop(pipeline);
@@ -3219,6 +3238,9 @@ mod tests {
                     is_err: false,
                     error_kind: None,
                     executed_ms: 1,
+                    start_offset_ms: None,
+                    batch_id: None,
+                    parallel: None,
                 })
                 .await;
         }
@@ -3521,6 +3543,9 @@ mod tests {
                     is_err: false,
                     error_kind: None,
                     executed_ms: 1,
+                    start_offset_ms: None,
+                    batch_id: None,
+                    parallel: None,
                 })
                 .await;
             drop(pipeline);
@@ -4149,6 +4174,9 @@ mod tests {
             is_err: false,
             error_kind: None,
             executed_ms: 1,
+            start_offset_ms: None,
+            batch_id: None,
+            parallel: None,
         };
         (page, executed)
     }
@@ -4215,6 +4243,9 @@ mod tests {
             is_err: false,
             error_kind: None,
             executed_ms: 1,
+            start_offset_ms: None,
+            batch_id: None,
+            parallel: None,
         };
         harness.session_id = format!("work-receipt-{}", uuid::Uuid::new_v4());
         let executor = server_executor_for_test_workspace(workspace.path(), &harness.session_id);
@@ -5557,6 +5588,9 @@ mod tests {
                 is_err: result.is_error,
                 error_kind: None,
                 executed_ms: 1,
+                start_offset_ms: None,
+                batch_id: None,
+                parallel: None,
             })
             .await;
         drop(pipeline);
@@ -5574,6 +5608,29 @@ mod tests {
             astra_turn_core::evaluation::unresolved_tool_outcome_facts(&[fact]).is_empty(),
             "a pre-dispatch duplicate must not become an unresolved execution failure"
         );
+    }
+
+    #[test]
+    fn postprocess_uses_observed_parallel_call_timing() {
+        let mut harness = PipelineHarness::new();
+        let mut pipeline = harness.pipeline();
+        let (mut execution, _) = resolve_headless_tool_execution(
+            HeadlessResolvedToolSlot {
+                id: "timed-call".into(),
+                name: "read_file".into(),
+                args: json!({"path":"evidence.txt"}),
+            },
+            &Vec::<EdgeToolExecResult>::new(),
+            &mut [],
+        );
+        execution.is_edge_tool = false;
+        execution.result_str = "evidence".into();
+        let started = Instant::now();
+        pipeline.ctx.turn_start = Some(started - std::time::Duration::from_secs(1));
+        let completed = started + std::time::Duration::from_millis(2);
+        let result = pipeline.postprocess_execution(execution, None, started, completed);
+        assert_eq!(result.executed_ms, 2);
+        assert_eq!(result.start_offset_ms, Some(1000));
     }
 
     #[test]
@@ -5607,7 +5664,12 @@ mod tests {
                         astra_core::ErrorKind::Unknown,
                     )),
             );
-            let result = pipeline.postprocess_execution(execution, None, std::time::Instant::now());
+            let result = pipeline.postprocess_execution(
+                execution,
+                None,
+                std::time::Instant::now(),
+                std::time::Instant::now(),
+            );
             assert!(result.is_err);
             assert_eq!(
                 result.execution.tool_result_fields.as_ref().unwrap()["exit_code"],
@@ -5633,7 +5695,12 @@ mod tests {
         );
         let sig =
             astra_turn_core::tool_result_semantics::tool_health_identity("bash", &execution.args);
-        let result = pipeline.postprocess_execution(execution, None, std::time::Instant::now());
+        let result = pipeline.postprocess_execution(
+            execution,
+            None,
+            std::time::Instant::now(),
+            std::time::Instant::now(),
+        );
         assert!(result.is_err);
         assert_eq!(pipeline.ctx.turn_guard.errors.recent_error_pressure(), 1);
         assert!(
