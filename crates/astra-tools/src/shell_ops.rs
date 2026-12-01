@@ -3366,8 +3366,8 @@ fn grep_match_excerpt(prefix: &str, content: &str, regex: Option<&Regex>) -> Str
     let start = before
         .char_indices()
         .rev()
-        .nth(leading.saturating_sub(1))
-        .filter(|_| leading > 0)
+        .take(leading)
+        .last()
         .map_or(before.len(), |(i, _)| i);
     let snippet = &content[start..];
     let end = snippet
@@ -5368,6 +5368,10 @@ mod tests {
         assert!(excerpt.starts_with("BEGIN"));
         assert!(excerpt.ends_with("END"));
         assert!(excerpt.chars().count() + "file:12:".len() <= GREP_MAX_RENDERED_LINE_CHARS);
+
+        let near_start = format!("source=abc BEGIN END {}", "y".repeat(1600));
+        let excerpt = grep_match_excerpt("file:13:", &near_start, Some(&regex));
+        assert!(excerpt.starts_with("source=abc BEGIN END "));
     }
 
     #[tokio::test]
