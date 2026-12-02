@@ -483,14 +483,18 @@ async fn try_edge_websocket(
             let wait = dispatch.wait_result(&dispatch_identity, plan.wait_timeout());
             let result = if let Some(token) = cancel_token.as_ref() {
                 tokio::select! {
+                    biased;
+                    result = wait => result,
                     _ = token.cancelled() => {
-                        // Observing does not own the physical dispatch claim.
-                        // Stop this wait without cancelling another owner.
-                        return EdgeTransportAttempt::Delivered(edge_cancellation_result(
+                        // An observer must not cancel another owner's dispatch.
+                        let result = recover_interrupted_edge_completion(
+                            dispatch.as_ref(), &dispatch_identity, &edge.edge_agent_id, plan,
+                            ToolTransportKind::EdgeWs,
+                        ).await.unwrap_or_else(|| edge_cancellation_result(
                             request, binding, ToolTransportKind::EdgeWs, false,
                         ));
+                        return EdgeTransportAttempt::Delivered(result);
                     }
-                    result = wait => result,
                 }
             } else {
                 wait.await
@@ -914,6 +918,8 @@ async fn try_edge_dispatch(
     let wait_result = dispatch.wait_result(&identity, plan.wait_timeout());
     let result_json = if let Some(token) = cancel_token.as_ref() {
         tokio::select! {
+            biased;
+            result = wait_result => result,
             _ = token.cancelled() => {
                 let cancelled_before_claim = match dispatch
                     .fail_dispatch(&identity, &agent.edge_agent_id, EDGE_DISPATCH_CANCELLED_REASON)
@@ -925,11 +931,17 @@ async fn try_edge_dispatch(
                         false
                     }
                 };
+                if !cancelled_before_claim
+                    && let Some(result) = recover_interrupted_edge_completion(
+                        dispatch.as_ref(), &identity, &agent.edge_agent_id, plan, ToolTransportKind::EdgeLedger,
+                    ).await
+                {
+                    return EdgeTransportAttempt::Delivered(result);
+                }
                 return EdgeTransportAttempt::Delivered(edge_cancellation_result(
                     request, binding, ToolTransportKind::EdgeLedger, cancelled_before_claim,
                 ));
             }
-            result = wait_result => result,
         }
     } else {
         wait_result.await
@@ -1065,6 +1077,36 @@ fn unclaimed_relay_result(
         exit_semantics: None,
     }
     .with_execution_outcome_unknown()
+}
+
+/// An interrupted waiter can lose the notification for an already committed
+/// result. Inspect this exact invocation once, with the existing read limit.
+async fn recover_interrupted_edge_completion(
+    dispatch: &dyn EdgeDispatchService,
+    identity: &astra_services::multi_agent::EdgeDispatchIdentity,
+    edge_agent_id: &str,
+    plan: &EdgeBoundExecutionPlan,
+    transport: ToolTransportKind,
+) -> Option<astra_tools::ToolResult> {
+    let _permit = EDGE_EXACT_RESULT_READS.try_acquire().ok()?;
+    let body = tokio::time::timeout(
+        Duration::from_secs(1),
+        dispatch.wait_result(identity, Some(Duration::ZERO)),
+    )
+    .await
+    .ok()?
+    .ok()??;
+    let result =
+        super::tool_execution_service::canonical_edge_completion(identity, edge_agent_id, &body)
+            .ok()?;
+    let is_error = astra_thin_client::tool_result_status_is_error(&result.status)
+        .expect("canonical result has a known status");
+    Some(plan.delivered_result_with_fields(
+        result.output,
+        is_error,
+        transport,
+        result.tool_result_fields,
+    ))
 }
 
 fn edge_cancellation_result(

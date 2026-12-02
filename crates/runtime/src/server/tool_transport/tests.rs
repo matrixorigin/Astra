@@ -128,6 +128,7 @@ struct StaticEdgeDispatch {
     admission_error: Option<astra_services::multi_agent::EdgeDispatchAdmissionError>,
     wait_error: bool,
     cancel_on_empty_wait: Option<Arc<CancellationToken>>,
+    cancel_before_wait_receipt: Option<Arc<CancellationToken>>,
     expire_hangs: bool,
     completed_after_timeout: bool,
     inspection_reads: AtomicUsize,
@@ -155,6 +156,7 @@ impl Default for StaticEdgeDispatch {
             admission_error: None,
             wait_error: false,
             cancel_on_empty_wait: None,
+            cancel_before_wait_receipt: None,
             expire_hangs: false,
             completed_after_timeout: false,
             inspection_reads: AtomicUsize::new(0),
@@ -407,8 +409,14 @@ impl astra_services::multi_agent::EdgeDispatchService for StaticEdgeDispatch {
     async fn wait_result(
         &self,
         identity: &EdgeDispatchIdentity,
-        _timeout: Option<std::time::Duration>,
+        timeout: Option<std::time::Duration>,
     ) -> Result<Option<String>, String> {
+        if let Some(cancel) = &self.cancel_before_wait_receipt
+            && !timeout.is_some_and(|timeout| timeout.is_zero())
+        {
+            cancel.cancel();
+            return std::future::pending().await;
+        }
         if self.wait_error {
             return Err("database observation failed".into());
         }
@@ -4685,6 +4693,58 @@ async fn edge_dispatch_timeout_racing_cancellation_still_expires_the_pending_rel
     assert!(result.is_error);
     assert_eq!(dispatch.failed_dispatches.lock().unwrap()[0].1, "expired");
     assert_eq!(local.calls(), 0);
+}
+
+#[tokio::test]
+async fn relay_cancellation_keeps_an_exact_result_committed_before_wake() {
+    for return_result in [true, false] {
+        let cancel = Arc::new(CancellationToken::new());
+        let dispatch = Arc::new(StaticEdgeDispatch {
+            return_result,
+            fail_result: Ok(false),
+            cancel_before_wait_receipt: Some(cancel.clone()),
+            ..Default::default()
+        });
+        let service = ToolExecutionService::builder()
+            .edge_dispatch_service(dispatch.clone())
+            .edge_registry_service(Arc::new(StaticEdgeRegistry {
+                agents: vec![edge_agent_record("edge-selected")],
+            }))
+            .build();
+        let local = CountingLocalTransport::new();
+        let result = service
+            .execute_with_cancel(
+                request(
+                    "list_dir",
+                    WorkspaceBinding::edge_workspace(
+                        "MacBook Pro",
+                        "/Users/test/project",
+                        WorkspaceAuthority::ReadWrite,
+                    ),
+                    ExecutorBinding::edge_agent(
+                        "edge-selected",
+                        "MacBook Pro",
+                        ToolTransportKind::EdgeWs,
+                        ExecutorStatus::Online,
+                    ),
+                ),
+                &local,
+                Some(cancel),
+            )
+            .await;
+
+        assert_eq!(dispatch.failed_dispatches.lock().unwrap().len(), 1);
+        assert_eq!(local.calls(), 0);
+        assert_eq!(result.is_error, !return_result, "{result:?}");
+        if return_result {
+            assert_eq!(result.output, "ledger-result");
+        } else {
+            let fields = result.metadata.unwrap();
+            assert_eq!(fields["error_kind"], "cancelled");
+            assert_eq!(fields["execution_fact"], "unknown");
+            assert_eq!(fields["side_effects_maybe"], false);
+        }
+    }
 }
 
 #[tokio::test]

@@ -947,8 +947,8 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
     /// Execute a batch of read-only tools concurrently.
     /// Returns false if the round should be aborted.
     pub(crate) async fn run_batch_concurrent(&mut self, items: &[usize]) -> bool {
-        use astra_turn_core::parallel_tool_exec::{acquire_tool_permit, shared_tool_semaphore};
-        use execute::{apply_runtime_tool_result, capacity_wait_failure, execute_tool_pure};
+        use crate::server::runtime_tool_executor::ConcurrentToolDispatch;
+        use execute::execute_tool_pure;
 
         // Phase 1: validate + permit serially (fast, needs &mut self).
         let mut permitted_batch: Vec<PermittedExecution> = Vec::with_capacity(items.len());
@@ -1006,9 +1006,6 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         let mut executions = permitted_batch;
 
         let server_executor = self.ctx.runtime_tool_executor;
-        let cancel = server_executor.and_then(
-            crate::server::runtime_tool_executor::RuntimeToolExecutor::cancellation_token,
-        );
         let step_deadline = self.ctx.step_deadline;
         let api = self.ctx.api;
         let token = self.ctx.token;
@@ -1034,24 +1031,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             .map(|permitted| async move {
                 let exec = &mut permitted.execution;
                 let runtime_control_kind = runtime_control_calls.get(&exec.id).copied();
-                let permit = if exec.edge_result_missing {
-                    let run_cutoff = server_executor
-                        .and_then(|executor| executor.invocation_deadline(runtime_control_kind))
-                        .filter(|cutoff| step_deadline.is_none_or(|step| *cutoff <= step.into_std()));
-                    let deadline = run_cutoff.map(tokio::time::Instant::from_std).or(step_deadline);
-                    match acquire_tool_permit(shared_tool_semaphore(), cancel, deadline).await {
-                        Ok(permit) => Some(permit),
-                        Err(error) => {
-                            apply_runtime_tool_result(
-                                exec, capacity_wait_failure(&exec.name, error, run_cutoff),
-                            );
-                            return (crate::server::runtime_tool_executor::RuntimeToolDispatchControl::Continue, false);
-                        }
-                    }
-                } else {
-                    // An Edge callback is already settled by its execution owner.
-                    None
-                };
+                let mut batch = ConcurrentToolDispatch::new(step_deadline);
                 let delegation_model_admission =
                     delegation_model_admissions.and_then(|admissions| admissions.get(&exec.id));
                 let control = execute_tool_pure(
@@ -1069,9 +1049,13 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                     session_turn,
                     edge_round_present,
                     runtime_control_kind,
+                    Some(&mut batch),
                 )
                 .await;
-                (control, permit.is_some())
+                (
+                    control,
+                    batch.admitted() && exec.pending_runtime_completion.is_some(),
+                )
             })
             .collect();
         let dispatches = futures_util::future::join_all(futs).await;
@@ -6424,7 +6408,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolved_provider_read_policy_reaches_permission_and_batching_unchanged() {
+    async fn concurrent_provider_read_replays_receipt_after_cutoff_without_capacity() {
+        use crate::server::tool_invocation_runtime::{
+            InvocationBeginDisposition, RuntimeToolInvocationLedger,
+        };
+        use astra_turn_core::parallel_tool_exec::{
+            max_concurrent_tool_executions, shared_tool_semaphore,
+        };
+        use astra_turn_types::{
+            DurableToolReference, ToolInvocationDecision, ToolInvocationFingerprint,
+            ToolInvocationIdentity, ToolInvocationState,
+        };
+
         let mut harness = PipelineHarness::new();
         harness.tool_calls.clear();
         harness.edge_tool_round.clear();
@@ -6486,7 +6481,8 @@ mod tests {
             astra_mcp::mcp_resolved_provider_snapshot_to_schemas_checked(&resolved).unwrap();
 
         let workspace = tempfile::tempdir().unwrap();
-        let mut executor = server_executor_for_test_workspace(workspace.path(), "resolved-policy");
+        let mut executor =
+            server_executor_for_test_workspace(workspace.path(), &harness.session_id);
         executor.set_request_scoped_mcp_schemas(schemas);
         executor.set_provider_policy_index(index);
         executor.set_agent_binding_mcp(std::sync::Arc::new(
@@ -6496,39 +6492,99 @@ mod tests {
             ),
         ));
 
-        let mut pipeline = harness.pipeline_with_server_executor(0, Some(&executor));
-        let validated = match pipeline.validate_slot(0) {
-            HeadlessPipelineStage::Continue(validated) => validated,
-            _ => panic!("resolved provider read should validate"),
-        };
-        let permitted = pipeline.permit_execution(validated).await;
-        let (carried_descriptor, carried_grant) = match permitted {
-            HeadlessPipelineStage::Continue(permitted) => (
-                permitted
-                    .resolved_provider_policy
-                    .expect("permission must carry the exact provider policy")
-                    .descriptor,
-                permitted
-                    .permission_grant
-                    .expect("permission must carry its grant provenance"),
-            ),
-            _ => panic!(
-                "resolved provider read should be permitted: {}",
-                serde_json::to_string(&harness.tool_results).unwrap()
-            ),
-        };
-        drop(pipeline);
-        assert_eq!(carried_descriptor, resolved.descriptors[0].descriptor_ref());
-        assert!(matches!(
-            carried_grant.source,
-            crate::server::tool_execution_binding::ToolPermissionGrantSource::Policy
-                | crate::server::tool_execution_binding::ToolPermissionGrantSource::ImplicitPolicy
-        ));
         assert!(matches!(
             executor.provider_policy_lookup("mcp__weather"),
             crate::server::runtime_tool_executor::ProviderPolicyLookup::Resolved(policy)
                 if policy.parallelizable && !policy.requires_approval()
         ));
+
+        let identity = ToolInvocationIdentity::new(
+            "test-user",
+            &harness.session_id,
+            &harness.run_id,
+            &harness.turn_chain_id,
+            harness.tool_calls[0]["id"].as_str().unwrap(),
+        )
+        .unwrap();
+        let decision =
+            ToolInvocationDecision::new(&json!({"test": "already acknowledged"})).unwrap();
+        let fingerprint = ToolInvocationFingerprint::new(
+            DurableToolReference::Provider {
+                descriptor: resolved.descriptors[0].descriptor_ref(),
+            },
+            &json!({}),
+            &decision.decision_id,
+        )
+        .unwrap();
+        let ledger = RuntimeToolInvocationLedger::new(None);
+        ledger
+            .prepare(&identity, &fingerprint, &decision)
+            .await
+            .unwrap();
+        let InvocationBeginDisposition::Execute { owner_id, .. } =
+            ledger.dispatch_prepared(&identity).await.unwrap()
+        else {
+            panic!("claim existing provider invocation");
+        };
+        let original = ledger
+            .finish(
+                &identity,
+                &owner_id,
+                astra_tools::ToolResult::text("retained weather".into()),
+            )
+            .await
+            .record
+            .unwrap();
+        assert_eq!(original.state, ToolInvocationState::Succeeded);
+        executor.set_invocation_ledger(ledger.clone());
+        let deadline = astra_services::runs::ExecutionDeadlineAuthority::from_budget_at(
+            astra_services::runs::ExecutionTimeBudget {
+                remaining_seconds: 0,
+            },
+            0,
+        )
+        .unwrap();
+        let executor = executor.with_admitted_execution_deadline(Some(deadline));
+        push_unknown_server_tool_call(&mut harness, "mcp__weather");
+        harness.tool_calls[1]["function"]["arguments"] =
+            Value::String(json!({"target": "other"}).to_string());
+        let fresh_identity = ToolInvocationIdentity::new(
+            "test-user",
+            &harness.session_id,
+            &harness.run_id,
+            &harness.turn_chain_id,
+            harness.tool_calls[1]["id"].as_str().unwrap(),
+        )
+        .unwrap();
+
+        let _held = shared_tool_semaphore()
+            .acquire_many_owned(max_concurrent_tool_executions().try_into().unwrap())
+            .await
+            .unwrap();
+        let mut pipeline = harness.durable_pipeline_with_server_executor(&executor);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                pipeline.run_batch_concurrent(&[0, 1])
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            pipeline.ctx.tool_results[0]["result"]
+                .as_str()
+                .unwrap()
+                .contains("retained weather")
+        );
+        let records = pipeline.ctx.tool_call_records.as_slice();
+        assert!(records[0].ok);
+        assert_eq!(
+            records[1].error_kind,
+            Some(astra_core::ErrorKind::BudgetExhausted)
+        );
+        assert!(records.iter().all(|record| record.batch_id.is_none()));
+        assert_eq!(ledger.get(&identity).await.unwrap(), Some(original));
+        assert!(ledger.get(&fresh_identity).await.unwrap().is_none());
     }
 
     #[tokio::test]

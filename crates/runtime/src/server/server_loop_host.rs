@@ -25431,6 +25431,7 @@ mod tests {
                         admission.admitted[0].runtime_control_kind(),
                         false,
                         None,
+                        None,
                     )
                     .await;
                 let governed = crate::server::runtime_tool_executor::govern_runtime_tool_result(

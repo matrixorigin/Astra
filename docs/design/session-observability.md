@@ -311,7 +311,10 @@ execution failure counts.
 CLI and headless tool batches use a cancellation-aware wait for shared
 execution capacity. Headless admission uses the earlier of the step and run
 cutoffs. An expired or cancelled admission settles without dispatch, even
-when a permit is available. A terminal Edge callback needs no execution permit.
+when a permit is available. Known invocation receipts and terminal Edge callbacks
+do not wait for execution capacity. A denied admission can still recover an
+archived receipt. When cancellation interrupts a remote wait, a bounded read can
+recover an already committed callback for the same invocation.
 
 A tool's concurrent batch identity comes from the scheduler that dispatched
 it. Multiple calls in one model round can span several independent batches or
