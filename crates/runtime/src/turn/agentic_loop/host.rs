@@ -9292,6 +9292,42 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn next_inference_sees_tool_round_progress_without_turning_it_into_an_answer() {
+        let progress = "I found the customer and will reconcile the ledger.";
+        let call = json!({
+            "id": "progress-check",
+            "type": "function",
+            "function": {"name": "bash", "arguments": "{}"}
+        });
+        let mut tool = make_edge_tool("bash", "All entries reconcile.");
+        tool.request_id = "progress-check".into();
+        let mut host = MockHost::new(vec![
+            tool_preamble_result(progress, vec![call], vec![tool], 10, 5, None),
+            text_result("The ledger is reconciled.", 10, 5, None),
+        ])
+        .with_valid_tools(&["bash"]);
+        let mut state = make_state();
+
+        let outcome = run_agentic_loop_with_host(&mut host, &mut state).await;
+        assert!(matches!(outcome, Ok(AgenticLoopOutcome::Completed)));
+
+        let history = &host.executed_messages[1];
+        let assistant = history
+            .iter()
+            .position(|message| message["tool_calls"][0]["id"] == "progress-check")
+            .expect("the tool call reaches the next inference");
+        assert_eq!(history[assistant]["content"], progress);
+        let tool_result = &history[assistant + 1];
+        assert_eq!(tool_result["tool_call_id"], "progress-check");
+        assert!(
+            tool_result["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("All entries reconcile."))
+        );
+        assert_eq!(host.rendered_final_text, vec!["The ledger is reconciled."]);
+    }
+
+    #[tokio::test]
     async fn replay_tool_churn_preserves_bounded_evidence_then_completes_with_synthesis() {
         let journal_dir = tempfile::tempdir().unwrap();
         let _journal = astra_services::session_journal::JournalDirGuard::new(journal_dir.path());

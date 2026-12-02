@@ -85,6 +85,7 @@ export type ChatStreamInitialization = {
   type: "chat_stream_init";
   assistant_message_id: string;
   session_id: string;
+  projection_reset?: true;
   state: Pick<StreamEventState, "assistantRawText" | "assistantText" | "reasoningText" |
     "reasoningFromThinkingTags" | "lastStatus" | "runLifecycle" | "runId" |
     "nextEventIndex" | "lastFailureMessage" | "errorCode" | "terminalStatus" |
@@ -95,6 +96,7 @@ export function isChatStreamInitialization(event: Record<string, unknown>): even
   const s = event.state;
   if (event.type !== "chat_stream_init" || typeof event.assistant_message_id !== "string" ||
     !event.assistant_message_id.trim() || typeof event.session_id !== "string" || !event.session_id.trim() ||
+    (event.projection_reset !== undefined && event.projection_reset !== true) ||
     !s || typeof s !== "object" || Array.isArray(s)) return false;
   const state = s as Record<string, unknown>;
   return ["assistantRawText", "assistantText", "reasoningText"].every(key => typeof state[key] === "string") &&

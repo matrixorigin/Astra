@@ -1,4 +1,4 @@
-import { AstraApiError, readAstraErrorDetail } from '@astra/sdk';
+import { AstraApiError, readAstraError, readAstraErrorDetail } from '@astra/sdk';
 
 export type RuntimeErrorContext = {
   operation: string;
@@ -32,6 +32,14 @@ export class RuntimeClientError extends Error {
 }
 
 export const readRuntimeErrorDetail = readAstraErrorDetail;
+
+export async function runtimeHttpError(response: Response, operation: string, path: string): Promise<RuntimeClientError> {
+  const { detail, code, category, retryable, actionHints, requestId } = await readAstraError(response);
+  return new RuntimeClientError({
+    operation, path, status: response.status, detail, code,
+    cause: new AstraApiError(response.status, detail, path, code, category, retryable, actionHints, requestId),
+  });
+}
 
 export function runtimeErrorDetail(error: unknown, fallback = 'Astra runtime request failed.'): string {
   if (error instanceof RuntimeClientError) {

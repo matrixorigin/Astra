@@ -131,10 +131,38 @@ reinterpreted as verified sync receipts. A lost response remains retryable until
 an owner-scoped reconciliation proves the result. Only authoritative permanent
 record-level rejections are quarantined; request-level failures leave records
 pending. An HTTP 413 splits a batch in order until the records fit, or leaves an
-oversized singleton pending for the deployment to be corrected. Newly terminal
-sync failures are reported to an active TUI after they are persisted. Local
-outbox I/O failures also produce a warning and remain eligible for bounded
-background retry.
+oversized singleton pending for the deployment to be corrected. The active TUI
+reports newly persisted permanent rejections and skipped journal records to
+their owner. Its bounded in-process notice snapshot coalesces unread warnings
+and retains permanent loss counts while the TUI is busy. Retryable delivery
+and local I/O warnings are shown only if the same incident is still active
+when displayed. A confirmed recovery re-arms the next incident. If another process
+settles the last outstanding record, the next successful outbox status read
+retires the stale settlement warning, including one already queued for display.
+This includes the scheduling read that decides no further drain is due. Its
+result can clear only an incident already present when that read began. The
+final read also cancels a failed local settlement and its retry delay if a
+peer has already confirmed the entire batch. Missing-token and rejected-access
+notices expire when their authentication binding or access incident is replaced. A
+successful local read retires its read warning even if the drain then needs sign-in.
+A new observer starts at the current count. Subsequent startup checks and
+drains leave those historical records in `astra doctor`. Retryable delivery
+failures warn once while pending, including after login. A successful delivery
+of unrelated records does not clear that warning while failed items remain.
+A post-login journal projection that fails after the login prompt returns still
+notifies the current owner. A durable marker is confirmed once its source
+cursor reaches the end of the append, including when another process advanced
+it. An uncertain append has no such boundary. Its warning remains until a
+replacement login marker in that journal is successfully appended and projected,
+including by a background worker. A coalesced journal warning remains visible
+while any incident first reported in that update is still active. Browser and password login
+share a background sync operation. If projection and delivery take longer than
+the login notice window, or the drain finds unconfirmed work, that operation
+reports the outcome once while synchronization continues. At display time the
+TUI discards a queued pending notice if the login has settled, and a queued
+projection warning if its failed journals have reconciled. Only a status read that starts
+after the login projected its records can confirm their delivery.
+Local outbox I/O failures remain eligible for bounded background retry.
 
 A projected event must fit the 4 MiB encoded singleton request, including the
 envelope, JSON escaping and reserved space for the final sequence number.
@@ -154,7 +182,19 @@ Delivery uses the same envelope and packs multiple records within the encoded
 batch limit.
 HTTP 401/403 pause background delivery for the current login;
 the TUI reports the access problem, and records remain pending and immediately
-claimable after a new login. This pause is process-local: restart probes once
+claimable after a new login. A delayed token lookup cannot undo a confirmed
+access rejection for the same login. Pausing delivery also retires any queued
+automatic-retry warning. A new retryable failure after sign-in can warn again.
+A missing token also retires the automatic-retry warning. A later wake can
+probe for credentials again. Observing zero pending and zero in-flight
+records clears the missing-token warning even if a peer delivered them. A token
+lookup based on an earlier backlog cannot reopen it. Restoring credentials for
+the same profile and account clears this warning when a lookup obtains a usable
+credential, even with outstanding peer leases. Overlapping lookups publish
+their results as they resolve. A later miss on outstanding work can warn again.
+Healthy reads and lookups without a warning transition do not wake the UI.
+These presentation checks never grant access to deliver under a different binding.
+The HTTP access pause is process-local: restart probes once
 again, while changes made by another process or silent permission changes do
 not wake an already-running client. A token rotation within the same login also
 needs an explicit sign-in to resume a blocked sync. Payment, request-timeout, locking, and
@@ -204,7 +244,13 @@ The UI and CLI should expose:
 - `degraded` when retries or dropped/poisoned records exist;
 - `action_needed` when user repair or reconnect is required.
 
-The user should not have to infer safety from logs.
+The TUI startup check reports an unreadable outbox. Retained failures are
+available on demand in `astra doctor`, which shows the local delivery queue
+and the last confirmed delivery separately from historical failures. The last
+confirmation describes an observed delivery, while a device with no recorded
+confirmation reports cloud delivery as unverified. Queue compaction preserves the
+latest observed confirmation time. Claiming a record for another attempt
+preserves its last failure time until the attempt has a new outcome.
 
 ## Required operations
 

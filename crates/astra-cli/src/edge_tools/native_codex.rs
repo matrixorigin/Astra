@@ -1744,7 +1744,7 @@ async fn drive_active_turn(
     output_limit: usize,
     mut input_rx: Option<tokio::sync::mpsc::Receiver<EdgeInvocationInput>>,
     mut pending_ack: Option<PendingStageInputAck>,
-) -> Result<(), &'static str> {
+) -> Result<(), String> {
     type Decision<'a> = std::pin::Pin<
         Box<dyn std::future::Future<Output = ProviderInteractionDecision> + Send + 'a>,
     >;
@@ -1752,7 +1752,7 @@ async fn drive_active_turn(
     loop {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err("native invocation cancelled"),
+            _ = cancel.cancelled() => return Err("native invocation cancelled".into()),
             decision = async {
                 match interaction.as_mut() {
                     Some((_, decision)) => decision.as_mut().await,
@@ -1765,13 +1765,14 @@ async fn drive_active_turn(
                         validate_interaction_response(envelope["method"].as_str().unwrap(), &envelope["params"], &payload)?;
                         if let Err(error) = send(input, json!({"id": envelope["id"], "result": payload})).await {
                             mark_transport_failure(evidence, Some(cancel));
-                            return Err(error);
+                            return Err(error.into());
                         }
                     }
-                    ProviderInteractionDecision::Submitted(_) => return Err("invalid native interaction response"),
-                    ProviderInteractionDecision::Cancelled => return Err("native interaction cancelled"),
-                    ProviderInteractionDecision::Timeout => return Err("native interaction timed out"),
-                    ProviderInteractionDecision::Error(_) => return Err("native interaction failed"),
+                    ProviderInteractionDecision::Submitted(_) => return Err("invalid native interaction response".into()),
+                    ProviderInteractionDecision::Cancelled => return Err("native interaction cancelled".into()),
+                    ProviderInteractionDecision::Timeout => return Err("native interaction timed out".into()),
+                    ProviderInteractionDecision::DeliveryFailed(failure) => return Err(failure.to_string()),
+                    ProviderInteractionDecision::Error(_) => return Err("native interaction failed".into()),
                 }
             }
             event = next_envelope(process, evidence) => {
@@ -1779,7 +1780,7 @@ async fn drive_active_turn(
                 if event.get("method").is_none() {
                     let ack = pending_ack.as_mut().ok_or("unexpected native response")?;
                     if event["id"] != ack.request_id {
-                        return Err("native acknowledgement request ID mismatch");
+                        return Err("native acknowledgement request ID mismatch".into());
                     }
                     let was_pending = ack.sender.is_some();
                     ack.resolve(&event, evidence)?;
@@ -1792,7 +1793,7 @@ async fn drive_active_turn(
                     }
                 } else if event.get("id").is_some() {
                     if interaction.is_some() {
-                        return Err("native concurrent interaction exceeds invocation bound");
+                        return Err("native concurrent interaction exceeds invocation bound".into());
                     }
                     let gate = gate.ok_or("native interaction gate is not connected")?;
                     let request = interaction_request(&event, evidence)?;
@@ -2568,7 +2569,6 @@ async fn drive_with_cached_catalog(
         None,
     )
     .await
-    .map_err(str::to_owned)
 }
 
 fn failure(reason: &'static str) -> ToolResult {

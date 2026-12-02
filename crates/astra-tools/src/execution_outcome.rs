@@ -58,11 +58,13 @@ impl ToolExecutionOutcome {
     pub fn after_prior_execution(mut self) -> Self {
         if self.is_error {
             let fields = self.tool_result_fields.get_or_insert_with(Default::default);
-            fields.insert("disposition".into(), Value::String("executed".into()));
+            insert_started_execution_fact(fields);
             fields.insert("process_started".into(), Value::Bool(true));
-            if let Some(evidence) = fields
-                .get_mut("recovery_evidence")
-                .and_then(Value::as_object_mut)
+            fields.insert("retryable".into(), Value::Bool(false));
+            if !outcome_is_unknown(Some(fields))
+                && let Some(evidence) = fields
+                    .get_mut("recovery_evidence")
+                    .and_then(Value::as_object_mut)
             {
                 evidence.insert("retryable".into(), Value::Bool(false));
                 evidence.insert(

@@ -164,6 +164,36 @@ slow, each read gets its own one-second timeout, so the batch can wait
 proportionally longer. In local-only mode, the bounded replay cache can evict
 an already consumed receipt before its HTTP retry arrives under load.
 
+The Rust client sends approval, user-prompt, and provider-interaction answers
+with their original request IDs. If the connection breaks before a required
+receipt is complete, the client can replay the same answer once. This includes
+an HTTP/1 response framed by connection close when the required JSON is
+partial or wholly missing, even without a media type. A complete conflict receipt within 8 KiB preserves the Server's error code. If that body
+exceeds the limit or the replay ends before new headers arrive, the client
+reports the observed HTTP 409 and explains why the disposition is unknown.
+A response to the replay takes precedence. Approvals read the bounded receipt
+so a queued decision waits for its durable outcome. User-prompt success uses
+the response status. The native CLI also acknowledges success at the
+headers and surfaces definitive rejections such as HTTP 403 immediately. A
+typed 409 uses the remaining question budget and retains its status if the
+receipt stays incomplete. The CLI waits on the already-open stream for the terminal
+answer within the original question deadline. After losing the first POST's
+headers, even a replay rejection leaves the first submission unconfirmed. An
+HTTP 502 or 504 on the answer POST also leaves acceptance unknown. The
+CLI gives the same stream up to 500 ms of the remaining budget to confirm it,
+then reports the failure category, HTTP status when available, and that the
+original answer may already have been recorded. These safe details reach the
+native tool result and the warning log. If the stream
+ends abnormally after the user answers, the same bound lets an in-flight POST
+supply its receipt. If the Server accepted the answer but the stream closed or
+timed out before a terminal event, the CLI reports both facts. A terminal
+stream event settles immediately. Opening the stream preserves an HTTP rejection and
+captures up to 8 KiB of its diagnostic within one second or the remaining
+question budget, whichever is shorter. The CLI resolves the admitted session’s
+current credential for every approval and native answer POST, including replays.
+Provider API callers can still read the
+bounded JSON receipt, including its queued disposition.
+
 If delivery cannot be confirmed, the Server retains run authority; a client
 disconnect does not establish that an outstanding tool stopped. When multiple
 callback deliveries fail, the existing interruption reports their scoped run

@@ -511,7 +511,7 @@ describe('queueDeferredRunInput', () => {
       { signal: expect.any(AbortSignal) },
     );
     expect(listRuns).not.toHaveBeenCalled();
-    expect(getSessionConversation).toHaveBeenCalledWith('chat-open', 200, undefined);
+    expect(getSessionConversation).toHaveBeenCalledWith('chat-open', 200, undefined, { signal: expect.any(AbortSignal) });
     expect(result?.chat.id).toBe('chat-open');
     expect(result?.chat.model).toBe('sonnet-4.6-adaptive');
     expect(result?.activeRun).toMatchObject({

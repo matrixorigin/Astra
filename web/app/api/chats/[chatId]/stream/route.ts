@@ -2,14 +2,18 @@ import { parseChatSseFrame, isReplayConnectionError } from "@/lib/api/chat-sse-f
 import { NextRequest, NextResponse } from "next/server";
 import {
   AstraApiError,
+  ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
   ASTRA_AGENT_INTERACTION_API_MAJOR,
   ASTRA_AGENT_INTERACTION_API_MAJOR_HEADER,
   PATH_CHAT_STREAM,
   buildQueryString,
   chatRunStreamPath,
+  readAstraError,
+  startSseIdleTimeout,
 } from "@astra/sdk";
 import { requireRuntimeUser } from "@/lib/api/auth-guard";
-import { WebApiError, streamObservationInterrupted } from "@/lib/api/errors";
+import { beginChatRead } from "@/lib/api/chat-read";
+import { WEB_CHAT_NOT_FOUND, WebApiError, streamObservationInterrupted } from "@/lib/api/errors";
 import {
   beginStreamingMessage,
   claimChatStreamProjection,
@@ -21,6 +25,7 @@ import {
   type ChatStreamProjectionLease,
   ensureChatBackendSession,
   getChat,
+  getChatHydrated,
   resolveModelOfferingSelection,
   requireSelectedOfferingId,
   setChatActiveRun as setStoredActiveRun,
@@ -37,12 +42,13 @@ import {
 import {
   RuntimeClientError,
   WebRuntimeClient,
-  readRuntimeErrorDetail,
   runtimeErrorDetail,
 } from "@/lib/runtime-client";
+import type { RuntimeRequestInit } from "@/lib/runtime-client/server";
 import type {
   ChatArtifactRef,
   SendMessageRequest,
+  SettledChatRun,
 } from "@/lib/api/types";
 import {
   normalizeWorkspaceSelection,
@@ -53,6 +59,7 @@ import {
 import { verifyLiveWorkspaceSelection } from "@/lib/workspace-selection-server";
 
 const encoder = new TextEncoder();
+const UPSTREAM_ERROR_BODY_TIMEOUT_MS = 5_000;
 
 function sseFrame(event: unknown) {
   return encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
@@ -61,7 +68,7 @@ function sseFrame(event: unknown) {
 async function readSendMessageRequest(
   request: NextRequest,
   chat: ReturnType<typeof getChat>,
-) {
+): Promise<SendMessageRequest | null> {
   const rawBody = await request.text();
   if (rawBody.trim()) {
     try {
@@ -78,11 +85,7 @@ async function readSendMessageRequest(
     options: chat.pendingTurn.options,
     pendingMessageId: chat.pendingTurn.messageId,
     ...(chat.workspaceSelection ? { workspace: chat.workspaceSelection } : {}),
-  } satisfies SendMessageRequest;
-}
-
-async function readErrorDetail(response: Response) {
-  return readRuntimeErrorDetail(response);
+  };
 }
 
 function hasMessagesBeforePendingTurn(
@@ -148,17 +151,19 @@ function applyBackendStreamEvent(
 }
 
 function proxyRunStream(params: {
-  backendResponse:
-    | Response
-    | ((emit: (event: unknown) => void) => Promise<Response>);
+  prepareBackendRequest: (
+    emit: (event: unknown) => void,
+    signal: AbortSignal,
+    captureArtifactBaseline: () => Promise<void>,
+  ) => Promise<[path: string, init: RuntimeRequestInit]>;
   backendAbortController: AbortController;
   ownerUserId: string;
   chatId: string;
   sessionId: string | (() => string);
-  runtime: WebRuntimeClient | (() => Promise<WebRuntimeClient>);
+  runtime: WebRuntimeClient;
   assistantMessageId: string;
   projectionLease?: ChatStreamProjectionLease;
-  knownArtifactIds: Set<string>;
+  projectionReset?: boolean;
   replayOnly?: boolean;
   replayFromOrigin?: boolean;
   localMessages?: {
@@ -169,7 +174,7 @@ function proxyRunStream(params: {
   const interactionProtocolHeader = ASTRA_AGENT_INTERACTION_API_MAJOR_HEADER;
   const expectedInteractionProtocol = ASTRA_AGENT_INTERACTION_API_MAJOR;
   const {
-    backendResponse,
+    prepareBackendRequest,
     backendAbortController,
     ownerUserId,
     chatId,
@@ -177,16 +182,13 @@ function proxyRunStream(params: {
     runtime,
     assistantMessageId,
     projectionLease,
-    knownArtifactIds,
+    projectionReset,
     replayOnly = false,
     replayFromOrigin = false,
     localMessages,
   } = params;
   const currentSessionId =
     typeof sessionId === "function" ? sessionId : () => sessionId;
-  const currentRuntime =
-    typeof runtime === "function" ? runtime : () => Promise.resolve(runtime);
-
   let lease = projectionLease;
   if (!replayOnly && !lease) {
     try {
@@ -211,9 +213,31 @@ function proxyRunStream(params: {
 
   let backendReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   let clientCancelled = false;
+  let knownArtifactIds: Set<string> | undefined = new Set();
 
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
+      // The deadline stops transport I/O. The projection still owns the
+      // interruption frame and its last accepted cursor until cleanup.
+      const idleController = new AbortController();
+      const upstreamSignal = AbortSignal.any([backendAbortController.signal, idleController.signal]);
+      let upstreamStatus: number | undefined;
+      let phase = "prepare";
+      const onIdle = () => {
+        if (clientCancelled || backendAbortController.signal.aborted) return;
+        console.warn("astra_web_stream_idle", {
+          chat_id: chatId,
+          run_id: lease?.projection.state.runId,
+          next_event_index: lease?.projection.state.nextEventIndex,
+          replay_only: replayOnly,
+          phase,
+          upstream_status: upstreamStatus,
+        });
+        idleController.abort(streamObservationInterrupted(
+          "The upstream stream made no progress before its idle deadline.",
+        ));
+      };
+      let idle = startSseIdleTimeout(ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, onIdle);
       const enqueueFrame = (event: unknown) => {
         if (clientCancelled || !mutate(() => {})) return false;
         try {
@@ -225,9 +249,42 @@ function proxyRunStream(params: {
           return false;
         }
       };
-      const interruptObservation = () => {
-        const error = streamObservationInterrupted();
-        enqueueFrame({ type: "error", message: error.detail, status: error.status, code: error.code });
+      const warnAttachmentsUnavailable = (error: unknown) => {
+        const typed = error instanceof RuntimeClientError || error instanceof AstraApiError ? error : undefined;
+        const context = [typed?.status && `HTTP ${typed.status}`, typed?.code,
+          error instanceof AstraApiError && error.category].filter(Boolean).join(", ");
+        console.warn("astra_web_stream_attachments_unavailable", {
+          chat_id: chatId,
+          run_id: lease?.projection.state.runId,
+          phase,
+          upstream_status: typed?.status,
+          code: typed?.code,
+          error_name: error instanceof Error ? error.name : undefined,
+        });
+        enqueueFrame({ type: "warning",
+          message: `Additional attachments could not be loaded${context ? ` (${context})` : ""}: ${runtimeErrorDetail(error).slice(0, 1024)}` });
+      };
+      const captureArtifactBaseline = async () => {
+        phase = "attachment_baseline";
+        try {
+          const artifacts = await fetchSessionArtifacts(runtime, currentSessionId(), upstreamSignal);
+          knownArtifactIds = new Set(artifacts.map(artifact => artifact.id));
+        } catch (error) {
+          // Without a baseline, don't attach older Session files to this answer.
+          knownArtifactIds = undefined;
+          if (!upstreamSignal.aborted) warnAttachmentsUnavailable(error);
+        } finally {
+          phase = "prepare";
+        }
+      };
+      const observationError = (detail?: string) => {
+        const reason: unknown = idleController.signal.reason;
+        return reason instanceof WebApiError ? reason : streamObservationInterrupted(detail);
+      };
+      const interruptObservation = (detail?: string, upstream?: Partial<Pick<WebApiError, "status" | "code" | "requestId">>) => {
+        const error = observationError(detail);
+        enqueueFrame({ type: "error", message: error.detail, status: error.status, code: error.code,
+          http_status: upstream?.status, error_code: upstream?.code, request_id: upstream?.requestId });
       };
       const closeController = () => {
         if (clientCancelled) {
@@ -259,18 +316,25 @@ function proxyRunStream(params: {
             runId, nextEventIndex, lastStatus, runLifecycle, lastFailureMessage, errorCode, terminalStatus,
             terminalCancellationOrigin, waitingFor } = state;
           if (!enqueueFrame({ type: "chat_stream_init", assistant_message_id: assistantMessageId,
+            projection_reset: projectionReset || undefined,
             session_id: currentSessionId(), state: { assistantRawText, assistantText, reasoningText,
               reasoningFromThinkingTags, runId, nextEventIndex, lastStatus, runLifecycle,
               lastFailureMessage, errorCode, terminalStatus, terminalCancellationOrigin, waitingFor } })) return;
         }
         let resolvedBackendResponse: Response;
         try {
-          resolvedBackendResponse =
-            typeof backendResponse === "function"
-              ? await backendResponse((event) => {
-                  enqueueFrame(event);
-                })
-              : backendResponse;
+          const request = await prepareBackendRequest(enqueueFrame, upstreamSignal, captureArtifactBaseline);
+          upstreamSignal.throwIfAborted();
+          phase = "response_headers";
+          resolvedBackendResponse = await runtime.fetchResponse(...request);
+          upstreamStatus = resolvedBackendResponse.status;
+          phase = resolvedBackendResponse.ok ? "stream" : "http_error_body";
+          if (resolvedBackendResponse.ok) {
+            idle.progress();
+          } else {
+            idle.dispose();
+            idle = startSseIdleTimeout(UPSTREAM_ERROR_BODY_TIMEOUT_MS, onIdle);
+          }
           mutate(() => {
             if (!lease) return;
             const sessionId = currentSessionId();
@@ -283,17 +347,13 @@ function proxyRunStream(params: {
           if (clientCancelled) {
             return;
           }
-          const message =
-            error instanceof Error ? error.message : "Astra stream failed.";
-          const status =
-            error instanceof RuntimeClientError ? error.status : undefined;
-          const code =
-            error instanceof RuntimeClientError ? error.code : undefined;
-          if (!replayOnly && projectionLease) {
+          const message = error instanceof Error ? error.message : "Astra stream failed.";
+          const rejection = error instanceof RuntimeClientError ? error : undefined;
+          if (idleController.signal.aborted ||
+              !replayOnly && (projectionLease || phase === "response_headers" && !rejection)) {
             if (state.lastStatus === "streaming" && state.runLifecycle === "running") {
-              interruptObservation();
+              interruptObservation(message, rejection);
             }
-            closeController();
             return;
           }
           if (!replayOnly) {
@@ -308,22 +368,23 @@ function proxyRunStream(params: {
             );
             setChatActiveRun(ownerUserId, chatId, undefined);
           }
-          enqueueFrame({ type: "error", message, status, code });
-          closeController();
+          enqueueFrame({ type: "error", message, status: rejection?.status, code: rejection?.code });
           return;
         }
-        if (clientCancelled || !mutate(() => {})) { closeController(); return; }
+        if (clientCancelled || !mutate(() => {})) return;
         if (!resolvedBackendResponse.ok || !resolvedBackendResponse.body) {
-          if (!replayOnly && projectionLease) {
+          const status = resolvedBackendResponse.status;
+          const upstreamError = resolvedBackendResponse.ok
+            ? undefined
+            : await readAstraError(resolvedBackendResponse);
+          const detail = upstreamError?.detail ?? "Astra stream response has no body.";
+          const requestId = upstreamError?.requestId ?? resolvedBackendResponse.headers?.get("x-request-id") ?? undefined;
+          if (clientCancelled) return;
+          if (!replayOnly && (projectionLease || status === 408 || status >= 500)) {
             if (state.lastStatus === "streaming" && state.runLifecycle === "running") {
-              interruptObservation();
+              interruptObservation(detail, upstreamError && { status, code: upstreamError.code, requestId });
             }
             backendAbortController.abort();
-            closeController();
-            return;
-          }
-          const detail = await readErrorDetail(resolvedBackendResponse);
-          if (clientCancelled) {
             return;
           }
           if (!replayOnly) {
@@ -338,8 +399,9 @@ function proxyRunStream(params: {
             );
             setChatActiveRun(ownerUserId, chatId, undefined);
           }
-          enqueueFrame({ type: "error", message: detail });
-          closeController();
+          enqueueFrame({ type: "error", message: detail, request_id: requestId, ...(upstreamError
+            ? { http_status: status, error_code: upstreamError.code }
+            : { upstream_status: status }) });
           return;
         }
         const actualInteractionProtocol = resolvedBackendResponse.headers.get(
@@ -365,19 +427,10 @@ function proxyRunStream(params: {
             message,
           });
           backendAbortController.abort();
-          closeController();
           return;
         }
 
         const reader = resolvedBackendResponse.body.getReader();
-        if (!reader) {
-          enqueueFrame({
-            type: "error",
-            message: "Astra stream body is unavailable.",
-          });
-          closeController();
-          return;
-        }
         backendReader = reader;
 
         const decoder = new TextDecoder();
@@ -405,6 +458,7 @@ function proxyRunStream(params: {
           const parsed = parseChatSseFrame(frame, replayOnly);
           if (parsed === "[DONE]") return "[DONE]";
           const event = parsed as import("@astra/sdk").StreamEvent | null;
+          if (event) idle.progress();
           if ((event as { type?: string } | null)?.type === "chat_stream_init") {
             mutate(() => { throw new Error("Runtime supplied a reserved Web initialization frame."); });
           }
@@ -423,6 +477,7 @@ function proxyRunStream(params: {
         };
 
         let upstreamDone = false;
+        let sawCompletion = false;
         try {
           readLoop: for (;;) {
             let chunk: ReadableStreamReadResult<Uint8Array>;
@@ -435,7 +490,8 @@ function proxyRunStream(params: {
                 buffer = "";
                 break;
               }
-              if (replayOnly) throw error;
+              if (replayOnly) throw idleController.signal.aborted
+                ? observationError() : error;
               interruptObservation();
               return;
             }
@@ -455,8 +511,9 @@ function proxyRunStream(params: {
               const result = forwardFrame(frame);
               if (result === "[DONE]") {
                 buffer = "";
-                await Promise.resolve(reader.cancel()).catch(() => undefined);
+                sawCompletion = true;
                 upstreamDone = true;
+                void Promise.resolve(reader.cancel()).catch(() => undefined);
                 break readLoop;
               }
               if (!result) return;
@@ -468,11 +525,18 @@ function proxyRunStream(params: {
             if (tail) {
               buffer += tail;
             }
-            if (buffer.trim() && !forwardFrame(buffer)) return;
+            if (buffer.trim()) {
+              const result = forwardFrame(buffer);
+              if (!result) return;
+              sawCompletion = result === "[DONE]";
+            }
           }
 
           if (clientCancelled) {
             return;
+          }
+          if (replayOnly && !sawCompletion && !replayFailed) {
+            throw streamObservationInterrupted("Durable replay ended before its completion marker.");
           }
 
           if (repairToken && sawExplainFact && !replayFailed) {
@@ -485,24 +549,19 @@ function proxyRunStream(params: {
             return;
           }
 
-          if (!replayOnly && state.lastStatus === "complete") {
+          const baseline = knownArtifactIds;
+          if (!replayOnly && state.lastStatus === "complete" && baseline) {
             if (clientCancelled || !mutate(() => {})) return;
             let loadedArtifacts: ChatArtifactRef[] = [];
             try {
-              const runtimeClient = await currentRuntime();
-              if (clientCancelled || !mutate(() => {})) return;
-              loadedArtifacts = await fetchSessionArtifacts(runtimeClient, currentSessionId());
+              phase = "attachments";
+              loadedArtifacts = await fetchSessionArtifacts(runtime, currentSessionId(), upstreamSignal);
             } catch (error) {
               if (clientCancelled || !mutate(() => {})) return;
-              const context = error instanceof RuntimeClientError || error instanceof AstraApiError
-                ? [error.status && `HTTP ${error.status}`, error.code,
-                  error instanceof AstraApiError && error.category].filter(Boolean).join(", ")
-                : "";
-              enqueueFrame({ type: "warning",
-                message: `Additional attachments could not be loaded${context ? ` (${context})` : ""}: ${runtimeErrorDetail(error).slice(0, 1024)}` });
+              warnAttachmentsUnavailable(error);
             }
             if (clientCancelled || !mutate(() => {})) return;
-            const artifacts = loadedArtifacts.filter((artifact) => !knownArtifactIds.has(artifact.id));
+            const artifacts = loadedArtifacts.filter((artifact) => !baseline.has(artifact.id));
             if (artifacts.length > 0) {
               updateStreamingAssistantMessage(
                 ownerUserId,
@@ -542,22 +601,22 @@ function proxyRunStream(params: {
         } finally {
           if (!upstreamDone) {
             backendAbortController.abort();
-            await Promise.resolve(reader.cancel()).catch(() => undefined);
+            void Promise.resolve(reader.cancel()).catch(() => undefined);
           }
-          if (lease) releaseChatStreamProjection(lease);
           backendReader = null;
           reader.releaseLock();
-          if (!clientCancelled) {
-            closeController();
-          }
         }
       };
-      void runProxy().finally(() => { if (lease) releaseChatStreamProjection(lease); });
+      void runProxy().finally(() => {
+        idle.dispose();
+        if (lease) releaseChatStreamProjection(lease);
+        closeController();
+      });
     },
-    async cancel() {
+    cancel() {
       clientCancelled = true;
       backendAbortController.abort();
-      await backendReader?.cancel();
+      void Promise.resolve(backendReader?.cancel()).catch(() => undefined);
     },
   });
 
@@ -582,7 +641,7 @@ export async function POST(
   const { chatId } = await context.params;
   const chat = getChat(ownerUserId, chatId);
   if (!chat) {
-    return NextResponse.json({ error: "chat not found" }, { status: 404 });
+    return NextResponse.json({ error: "chat not found", code: WEB_CHAT_NOT_FOUND }, { status: 404 });
   }
   if (chat.chat.archivedAt) {
     return NextResponse.json(
@@ -607,7 +666,7 @@ export async function POST(
     body.options?.activeTools,
     body.options?.webSearch,
   );
-  const getStreamRuntime = async () => auth.client;
+  const runtime = auth.client;
   const hasRequestedWorkspace = Object.prototype.hasOwnProperty.call(
     body,
     "workspace",
@@ -657,17 +716,16 @@ export async function POST(
     return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
   }
   if (!started) {
-    return NextResponse.json({ error: "chat not found" }, { status: 404 });
+    return NextResponse.json({ error: "chat not found", code: WEB_CHAT_NOT_FOUND }, { status: 404 });
   }
   const backendAbortController = new AbortController();
-  const knownArtifactIds = new Set<string>();
 
   return proxyRunStream({
-    backendResponse: async (emit) => {
-      const runtime = await getStreamRuntime();
+    prepareBackendRequest: async (emit, signal, captureArtifactBaseline) => {
       const liveWorkspaceSelection = await verifyLiveWorkspaceSelection(
         workspaceSelection,
         runtime,
+        signal,
       );
       if (
         liveWorkspaceSelection &&
@@ -678,6 +736,7 @@ export async function POST(
           chatId,
           liveWorkspaceSelection,
           auth.client,
+          signal,
         );
         if (!updated) {
           throw new Error("chat not found");
@@ -695,6 +754,7 @@ export async function POST(
         ensureChatBackendSession(ownerUserId, chatId, {
           model: requestedModel,
           runtime,
+          signal,
         }),
         resolveModelOfferingSelection(runtime, requestedModel),
       ]);
@@ -704,21 +764,13 @@ export async function POST(
         chat_id: chatId,
         session_id: runtimeSessionId,
       });
-      if (hasPriorMessages) {
-        const existingArtifacts = await fetchSessionArtifacts(
-          runtime,
-          runtimeSessionId,
-        );
-        for (const artifact of existingArtifacts) {
-          knownArtifactIds.add(artifact.id);
-        }
-      }
-      return runtime.fetchResponse(PATH_CHAT_STREAM, {
+      if (hasPriorMessages) await captureArtifactBaseline();
+      return [PATH_CHAT_STREAM, {
         method: "POST",
         auth: "required",
         retryUnauthorized: true,
         operation: "stream web chat turn",
-        signal: backendAbortController.signal,
+        signal,
         json: {
           message: body.content,
           parts: [],
@@ -730,6 +782,7 @@ export async function POST(
           workspace_binding: workspaceBindings.workspaceBinding,
           executor_binding: workspaceBindings.executorBinding,
           context: {
+            client_message_id: body.clientMessageId ?? started.userMessage.id,
             source: "web_v1",
             transport: "next_sse_proxy",
             edge_profile:
@@ -751,15 +804,14 @@ export async function POST(
               : { mode: "off" },
           },
         },
-      });
+      }];
     },
     backendAbortController,
     ownerUserId,
     chatId,
     sessionId: () => runtimeSessionId,
-    runtime: getStreamRuntime,
+    runtime,
     assistantMessageId: started.assistantMessage.id,
-    knownArtifactIds,
     localMessages: {
       userMessage: started.userMessage,
       assistantMessage: started.assistantMessage,
@@ -771,66 +823,85 @@ export async function GET(
   request: NextRequest,
   context: { params: Promise<{ chatId: string }> },
 ) {
-  const auth = await requireRuntimeUser();
+  const { chatId } = await context.params;
+  const runId = request.nextUrl.searchParams.get("runId")?.trim();
+  const expectedSessionId = request.nextUrl.searchParams.get("sessionId")?.trim();
+  const { signal, failure } = beginChatRead(request.signal, chatId, { runId, sessionId: expectedSessionId });
+  const auth = await requireRuntimeUser({ signal, onError: error => failure("authentication", error) });
   if (auth.response) {
     return auth.response;
   }
   const ownerUserId = auth.user.user_id;
-  const { chatId } = await context.params;
-  const runId = request.nextUrl.searchParams.get("runId")?.trim();
   if (!runId) {
     return NextResponse.json({ error: "runId is required" }, { status: 400 });
   }
 
-  const chat = getChat(ownerUserId, chatId);
-  if (!chat) {
-    return NextResponse.json({ error: "chat not found" }, { status: 404 });
-  }
-
   const replayOnly = request.nextUrl.searchParams.get("replay_only") === "true";
   const requestedAssistantMessageId = request.nextUrl.searchParams.get("assistantMessageId");
-  const activeRunAssistantMessageId = chat.activeRun?.runId === runId
-    ? chat.activeRun.assistantMessageId : null;
-  const assistantMessageId = requestedAssistantMessageId !== null
-    ? assistantMessageBelongsToChat(chat.messages, requestedAssistantMessageId.trim())
-    : assistantMessageBelongsToChat(chat.messages, activeRunAssistantMessageId) ??
-      (replayOnly ? lastAssistantMessageId(chat.messages) : null);
-  if (!assistantMessageId) {
-    const error = new ChatStreamProjectionError("stream_continuation_unavailable");
-    return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
-  }
-
   const runtime = auth.client;
-
-  const sessionId = chat.session?.backendSessionId ?? chatId;
-  const knownArtifactIds = new Set<string>();
-  if (!replayOnly) {
-    try {
-      const existingArtifacts = await fetchSessionArtifacts(runtime, sessionId);
-      for (const artifact of existingArtifacts) {
-        knownArtifactIds.add(artifact.id);
-      }
-    } catch (error) {
-      const message =
-        error instanceof Error ? error.message : "Failed to load artifacts.";
-      return NextResponse.json({ error: message }, { status: 502 });
-    }
-  }
-
   const backendAbortController = new AbortController();
-  const lastIndex = normalizedLastIndex(
-    request.nextUrl.searchParams.get("last_index"),
-  );
+  const lastIndex = normalizedLastIndex(request.nextUrl.searchParams.get("last_index"));
+  const conflict = (error = new ChatStreamProjectionError("stream_continuation_unavailable")) =>
+    NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
+  const missing = () => NextResponse.json({ error: "chat not found", code: WEB_CHAT_NOT_FOUND }, { status: 404 });
+  const claim = (selected: NonNullable<ReturnType<typeof getChat>>, assistantId: string, cursor: number) =>
+    claimChatStreamProjection(ownerUserId, selected.chat.id, assistantId, backendAbortController, {
+      sessionId: selected.session?.backendSessionId ?? selected.chat.id,
+      runId,
+      nextEventIndex: cursor,
+    });
+
+  let chat = getChat(ownerUserId, chatId);
+  const mayRecover = !replayOnly && !!expectedSessionId;
+  if (expectedSessionId && chat?.session?.backendSessionId && chat.session.backendSessionId !== expectedSessionId) {
+    return conflict();
+  }
+  let assistantMessageId = chat && (requestedAssistantMessageId !== null
+    ? assistantMessageBelongsToChat(chat.messages, requestedAssistantMessageId.trim())
+    : assistantMessageBelongsToChat(chat.messages, chat.activeRun?.runId === runId ? chat.activeRun.assistantMessageId : null) ??
+      (replayOnly ? lastAssistantMessageId(chat.messages) : null));
   let projectionLease: ChatStreamProjectionLease | undefined;
-  if (!replayOnly) {
+  if (!replayOnly && chat && assistantMessageId &&
+      (!expectedSessionId || chat.session?.backendSessionId === expectedSessionId)) {
     try {
-      projectionLease = claimChatStreamProjection(ownerUserId, chatId, assistantMessageId,
-        backendAbortController, { sessionId, runId, nextEventIndex: lastIndex ?? 0 });
+      projectionLease = claim(chat, assistantMessageId, lastIndex ?? 0);
     } catch (error) {
       if (!(error instanceof ChatStreamProjectionError)) throw error;
-      return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
+      if (!mayRecover || error.code === "stream_projection_busy") return conflict(error);
     }
   }
+
+  let projectionReset = false;
+  if (!projectionLease && mayRecover) {
+    // A different Web instance may already have a usable projection.
+    if (chat?.activeRun?.runId !== runId || chat.activeRun.nextEventIndex == null) {
+      try {
+        chat = await getChatHydrated(ownerUserId, chatId, runtime, signal);
+        signal.throwIfAborted();
+      } catch (error) {
+        return failure("conversation", error);
+      }
+    }
+    if (!chat) return missing();
+    if (chat.session?.backendSessionId !== expectedSessionId) return conflict();
+    if (chat.settledRun?.runId === runId && !chat.activeRun && !chat.pendingTurn) {
+      return NextResponse.json({ type: "chat_run_settled", runId, chat } satisfies SettledChatRun);
+    }
+    const active = chat.activeRun;
+    if (active?.runId !== runId || !active.assistantMessageId || active.nextEventIndex == null) return conflict();
+    assistantMessageId = active.assistantMessageId;
+    try {
+      projectionLease = claim(chat, assistantMessageId, active.nextEventIndex);
+      projectionReset = true;
+    } catch (error) {
+      if (!(error instanceof ChatStreamProjectionError)) throw error;
+      return conflict(error);
+    }
+  }
+  if (!chat) return missing();
+  if (!assistantMessageId || (!replayOnly && !projectionLease)) return conflict();
+
+  const sessionId = chat.session?.backendSessionId ?? chat.chat.id;
   const resumeIndex = projectionLease?.projection.state.nextEventIndex ?? lastIndex;
   const backendStreamPath = `${chatRunStreamPath(runId)}${buildQueryString({
     ...(resumeIndex === null ? {} : { last_index: resumeIndex }),
@@ -838,22 +909,24 @@ export async function GET(
   })}`;
 
   return proxyRunStream({
-    backendResponse: () =>
-      runtime.fetchResponse(backendStreamPath, {
+    prepareBackendRequest: async (_emit, signal, captureArtifactBaseline) => {
+      if (!replayOnly) await captureArtifactBaseline();
+      return [backendStreamPath, {
         method: "GET",
         auth: "required",
         operation: `stream existing web run ${runId}`,
-        signal: backendAbortController.signal,
-      }),
+        signal,
+      }];
+    },
     backendAbortController,
     ownerUserId,
-    chatId,
+    chatId: chat.chat.id,
     sessionId,
     runtime,
     assistantMessageId,
-    knownArtifactIds,
     replayOnly,
     replayFromOrigin: lastIndex === null || lastIndex === 0,
     projectionLease,
+    projectionReset,
   });
 }

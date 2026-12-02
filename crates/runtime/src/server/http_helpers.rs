@@ -149,6 +149,7 @@ pub(super) fn sse_error_event(
         "type": "error",
         "message": error.detail,
         "code": status_to_chat_sse_error_code(status),
+        "http_status": status.as_u16(),
         "retryable": status_to_sse_retryable(status),
     });
     // Every structured HTTP failure crossing the SSE boundary carries the
@@ -669,6 +670,7 @@ mod tests {
         let text = String::from_utf8(body.to_vec()).expect("utf8");
         let event = first_sse_json(&text);
         assert_eq!(event["code"], "CONFLICT");
+        assert_eq!(event["http_status"], 409);
         assert_eq!(event["retryable"], false);
     }
 

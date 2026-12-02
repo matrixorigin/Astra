@@ -4475,6 +4475,55 @@ async fn start_direct_edge_call(
     .await
 }
 
+#[tokio::test]
+async fn direct_edge_cancellation_after_delivery_retains_uncertainty_and_reason() {
+    let dispatch = Arc::new(TestEdgeDispatch::default());
+    let (addr, state, server) = spawn_test_server_with_dispatch(Some(dispatch.clone())).await;
+    let edge = "edge-cancel-after-delivery";
+    let hostname = "cancel-after-delivery";
+    let mut socket = ws_auth(addr, edge, hostname).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !state.edge_connection_pool.has_connected_edge("test-user-1") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let service = ToolExecutionService::builder()
+        .edge_connection_pool(state.edge_connection_pool.clone())
+        .edge_dispatch_service(dispatch)
+        .build();
+    let request = edge_call_request(edge, hostname, ToolPolicySnapshot::default());
+    let token = Arc::new(tokio_util::sync::CancellationToken::new());
+    let caller = tokio::spawn({
+        let token = token.clone();
+        async move {
+            service
+                .execute_with_cancel(request, &NoLocalExecution, Some(token))
+                .await
+        }
+    });
+    assert_eq!(
+        next_edge_message(&mut socket).await["type"],
+        "edge_tool_request"
+    );
+    token.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(2), caller)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        result.is_error && result.output.contains("cancelled after enqueue"),
+        "{result:?}"
+    );
+    let fields = result.metadata.unwrap();
+    assert_eq!(fields["execution_fact"], "unknown");
+    assert_eq!(fields["outcome_certainty"], "unknown");
+    assert!(fields.get("execution_started").is_none());
+    server.abort();
+}
+
 async fn start_direct_edge_call_with_policy(
     state: &AppState,
     dispatch: Arc<TestEdgeDispatch>,

@@ -11,11 +11,14 @@
 //! Uses the `mysql` CLI client (MySQL protocol compatible), same pattern as
 //! git tools — shell out to native CLI for zero Rust-side connection overhead.
 
+use astra_core::{ErrorKind, ToolFailureEvidence};
+use astra_tools::execution_outcome::{insert_not_executed_fact, insert_unknown_execution_fact};
 pub(crate) use astra_turn_core::database_snapshots::{
     DatabaseSnapshotRollbackEntry, DatabaseSnapshotRollbackJournal,
 };
 use astra_turn_core::safety_middleware::sql_requires_pre_state_snapshot as mo_query_requires_pre_state_snapshot;
-use std::process::Command;
+use std::{process::Command, sync::OnceLock, time::Duration};
+use tokio_util::sync::CancellationToken;
 
 use super::{ToolExecutionOutcome, ToolExecutor};
 use crate::tool_safety_guard::check_sql_safety;
@@ -24,53 +27,25 @@ use uuid::Uuid;
 
 // ─── MatrixOne connection helper ────────────────────────────────────────────
 
-/// Cached account name — queried once via `SELECT current_account_name()`.
-///
-/// Only successful (non-empty) resolutions are cached. If MatrixOne is
-/// unreachable at first call, the fallback "sys" is NOT cached — each
-/// subsequent call retries the query so snapshot ops recover once MO comes
-/// back, rather than permanently targeting the wrong account.
-fn mo_current_account() -> &'static str {
-    use std::sync::Mutex;
-
-    // Leaked on success so we can hand out a &'static str without lifetime
-    // gymnastics; process-lifetime cache, exactly one allocation per process.
-    static ACCOUNT: Mutex<Option<&'static str>> = Mutex::new(None);
-
-    if let Ok(guard) = ACCOUNT.lock() {
-        if let Some(cached) = *guard {
-            return cached;
-        }
+/// A failed lookup must leave the account eligible for a later retry.
+fn mo_current_account() -> Result<&'static str, String> {
+    static ACCOUNT: OnceLock<String> = OnceLock::new();
+    if let Some(account) = ACCOUNT.get() {
+        return Ok(account);
     }
-
-    let out = mo_execute_sql("SELECT current_account_name() AS name", None).unwrap_or_else(|e| e);
-    // Parse the value from mysql --table output.
-    let parsed = out
+    let result = mo_execute_sql("SELECT current_account_name() AS name", None, None);
+    if result.is_error {
+        return Err(result.output);
+    }
+    let account = result
+        .output
         .lines()
-        .filter(|l| !l.starts_with('+') && !l.contains("name"))
-        .find_map(|l| {
-            let trimmed = l.trim().trim_matches('|').trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        });
-
-    match parsed {
-        Some(account) if !account.is_empty() && !is_mo_error(&out) => {
-            // Cache only verified successes.
-            let leaked: &'static str = Box::leak(account.into_boxed_str());
-            if let Ok(mut guard) = ACCOUNT.lock() {
-                if guard.is_none() {
-                    *guard = Some(leaked);
-                }
-            }
-            leaked
-        }
-        // Query failed or empty — do NOT cache the fallback; next call retries.
-        _ => "sys",
-    }
+        .filter_map(|line| line.strip_prefix('|')?.strip_suffix('|'))
+        .nth(1)
+        .map(str::trim)
+        .filter(|account| !account.is_empty())
+        .ok_or_else(|| "Error: MatrixOne did not return the current account name.".to_string())?;
+    Ok(ACCOUNT.get_or_init(|| account.to_string()))
 }
 
 fn mo_database() -> &'static str {
@@ -91,20 +66,18 @@ fn mo_create_snapshot_sql(name: &str, database: Option<&str>) -> String {
     astra_services::snapshot_sql::create_snapshot_for_db_sql(name, &resolved_mo_database(database))
 }
 
-fn mo_restore_snapshot_sql(name: &str, database: Option<&str>) -> String {
-    astra_services::snapshot_sql::restore_database_from_snapshot_sql(
-        name,
-        mo_current_account(),
-        &resolved_mo_database(database),
+fn mo_restore_snapshot_sql(name: &str, database: Option<&str>) -> Result<String, String> {
+    Ok(
+        astra_services::snapshot_sql::restore_database_from_snapshot_sql(
+            name,
+            mo_current_account()?,
+            &resolved_mo_database(database),
+        ),
     )
 }
 
 fn mo_pre_state_snapshot_name() -> String {
     format!("moq_{}", Uuid::now_v7().simple())
-}
-
-fn is_mo_error(output: &str) -> bool {
-    output.trim_start().starts_with("Error:")
 }
 
 fn mo_mysql_cmd(database: Option<&str>) -> Result<Command, String> {
@@ -113,103 +86,192 @@ fn mo_mysql_cmd(database: Option<&str>) -> Result<Command, String> {
     Ok(settings.mysql_cmd(database))
 }
 
-/// Execute a SQL statement against MatrixOne via the mysql CLI.
-///
-/// Returns `Err` with an explanatory message when `MATRIXONE_PASSWORD` is unset.
-/// Tool callers that need a `String` output should use `.unwrap_or_else(|e| e)`.
-fn mo_execute_sql(sql: &str, database: Option<&str>) -> Result<String, String> {
-    let mut cmd = mo_mysql_cmd(database)?;
-    cmd.arg("-e").arg(sql);
+const MYSQL_TIMEOUT: Duration = Duration::from_secs(120);
+const MYSQL_PREVIEW_BYTES: usize = 20_000;
+const MYSQL_STDERR_LIMIT: usize = 64 * 1024;
 
-    match cmd.output() {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if !out.status.success() {
-                let err = if stderr.is_empty() {
-                    stdout.to_string()
-                } else {
-                    stderr.to_string()
-                };
-                let trimmed = err.trim();
-                let mut msg = format!("Error: {trimmed}");
-                // Schema enrichment: on column/table not found, auto-append schema info
-                // so the agent can self-correct without an extra round-trip.
-                let lower = trimmed.to_lowercase();
-                if let Some(hint) = schema_hint_for_error(&lower, sql, database) {
-                    msg.push_str("\n--- auto-fetched schema ---\n");
-                    msg.push_str(&hint);
-                }
-                Ok(msg)
-            } else if stdout.is_empty() {
-                Ok("OK (no results)".to_string())
-            } else {
-                let result = stdout.to_string();
-                if result.len() > 20_000 {
-                    let rows_shown = result[..20_000].matches('\n').count();
-                    let total_rows = result.matches('\n').count();
-                    let mut t = result[..20_000].to_string();
-                    t.push_str(&format!(
-                        "\n[truncated at 20KB: showing ~{} of {} rows. Use LIMIT to narrow results.]",
-                        rows_shown, total_rows
-                    ));
-                    Ok(t)
-                } else {
-                    Ok(result)
-                }
-            }
-        }
-        Err(e) => {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                Ok("Error: mysql client not found. Install mysql-client or mariadb-client to use MatrixOne tools.\nHint: apt install mariadb-client OR brew install mysql-client".to_string())
-            } else {
-                Ok(format!("Error: failed to execute mysql: {e}"))
-            }
-        }
-    }
+fn mysql_result_lost(code: u16) -> bool {
+    matches!(code, 2006 | 2013 | 2055)
 }
 
-/// Extract a table name from SQL (best-effort, handles common patterns).
-fn extract_table_from_sql(sql: &str) -> Option<String> {
-    let upper = sql.to_uppercase();
-    // FROM table, FROM db.table, INTO table, UPDATE table, DESCRIBE table
-    for kw in &["FROM ", "INTO ", "UPDATE ", "DESCRIBE ", "TABLE "] {
-        if let Some(pos) = upper.find(kw) {
-            let rest = &sql[pos + kw.len()..];
-            let token: String = rest
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.' || *c == '`')
-                .collect();
-            let clean = token.trim_matches('`');
-            if !clean.is_empty() {
-                return Some(clean.to_string());
-            }
+fn mysql_error_identity(stderr: &str) -> Option<(u16, &str, bool)> {
+    let mut diagnostics = stderr.lines().filter_map(|line| {
+        let (code, tail) = line.strip_prefix("ERROR ")?.split_once(" (")?;
+        let (state, message) = tail.split_once(')')?;
+        let at_statement = message.starts_with(" at line ");
+        if state.len() != 5
+            || !state
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+            || !(message.starts_with(':') || at_statement)
+        {
+            return None;
         }
-    }
-    None
+        Some((code.parse().ok()?, state, at_statement))
+    });
+    let first = diagnostics.next()?;
+    // A later connection loss can hide effects regardless of the first error.
+    Some(if mysql_result_lost(first.0) {
+        first
+    } else {
+        diagnostics
+            .find(|(code, _, _)| mysql_result_lost(*code))
+            .unwrap_or(first)
+    })
 }
 
-/// On column/table-not-found errors, auto-fetch schema so the agent can self-correct.
-fn schema_hint_for_error(lower_err: &str, sql: &str, database: Option<&str>) -> Option<String> {
-    if lower_err.contains("column") && lower_err.contains("does not exist") {
-        // Column not found → DESCRIBE the table
-        if let Some(table) = extract_table_from_sql(sql) {
-            return mo_execute_sql(&format!("DESCRIBE {table}"), database)
-                .ok()
-                .filter(|desc| !desc.starts_with("Error:"));
-        }
-    } else if lower_err.contains("table") && lower_err.contains("does not exist") {
-        // Table not found → SHOW TABLES in the database
-        let db = database
-            .map(String::from)
-            .unwrap_or_else(|| astra_core::resolve_database_name(&|k| std::env::var(k).ok()));
-        if !db.is_empty() {
-            return mo_execute_sql(&format!("SHOW TABLES IN `{db}`"), None)
-                .ok()
-                .filter(|t| !t.starts_with("Error:"));
-        }
+fn mo_failure(output: String, kind: ErrorKind, outcome_unknown: bool) -> ToolExecutionOutcome {
+    let mut evidence = ToolFailureEvidence::from_error_kind(if outcome_unknown {
+        ErrorKind::ToolOutcomeUnknown
+    } else {
+        kind
+    });
+    evidence.kind = kind;
+    let mut outcome = ToolExecutionOutcome::error_with_evidence(output, evidence);
+    if outcome_unknown && let Some(fields) = outcome.tool_result_fields.as_mut() {
+        insert_unknown_execution_fact(fields);
     }
-    None
+    outcome
+}
+
+/// Execute one mysql client command with the shared subprocess owner.
+fn mo_execute_sql(
+    sql: &str,
+    database: Option<&str>,
+    cancel: Option<&CancellationToken>,
+) -> ToolExecutionOutcome {
+    let configured = match mo_mysql_cmd(database) {
+        Ok(command) => command,
+        Err(error) => return mo_failure(error, ErrorKind::ToolBinding, false),
+    };
+    let mut args = configured
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    args.extend(["--skip-reconnect".into(), "-e".into(), sql.into()]);
+
+    // Extra bytes let a character crossing the preview boundary decode intact.
+    let mut stdout = Vec::new();
+    let mut newline_count = 0;
+    let mut truncated = false;
+    let result = astra_sandbox::run_sync_process_with_stdout(
+        "mysql",
+        &args,
+        MYSQL_TIMEOUT,
+        MYSQL_STDERR_LIMIT,
+        cancel,
+        |command, _| {
+            for (key, value) in configured.get_envs() {
+                if let Some(value) = value {
+                    command.env(key, value);
+                }
+            }
+            Ok(())
+        },
+        Some(&mut |chunk| {
+            newline_count += chunk.iter().filter(|&&byte| byte == b'\n').count();
+            let take = chunk.len().min(MYSQL_PREVIEW_BYTES + 3 - stdout.len());
+            stdout.extend_from_slice(&chunk[..take]);
+            truncated |= take < chunk.len();
+        }),
+    );
+    let output = match result {
+        Ok(result) => result.output,
+        Err(error) => {
+            let kind = match error.phase {
+                "cancellation" => {
+                    let mut outcome =
+                        super::cancelled_tool_execution_outcome("mo_query", error.started);
+                    if error.started
+                        && let Some(fields) = outcome.tool_result_fields.as_mut()
+                    {
+                        insert_unknown_execution_fact(fields);
+                    }
+                    return outcome;
+                }
+                "timeout" => ErrorKind::ToolTimeout,
+                "output limit" => ErrorKind::ResourceLimit,
+                "spawn" => ErrorKind::ToolUnavailable,
+                _ => ErrorKind::DatabaseError,
+            };
+            tracing::warn!(
+                target: "astra.agent",
+                component = "mo_query",
+                phase = error.phase,
+                process_started = error.started,
+                error_kind = kind.as_str(),
+                "MatrixOne client stopped without a query result"
+            );
+            let mut message = format!("Error: mysql {error}");
+            if error.phase == "spawn" {
+                message.push_str(". Check that mysql or mariadb-client is installed.");
+            }
+            return mo_failure(message, kind, error.started);
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&stdout);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        let message = format!(
+            "Error: {}",
+            astra_text_utils::str_preview::truncate_str(detail, MYSQL_PREVIEW_BYTES)
+        );
+        let identity = mysql_error_identity(&stderr);
+        let mysql_code = identity.map(|(code, _, _)| code);
+        // A SQL error reported at a statement line is not a connection setup failure.
+        let unreachable = matches!(identity, Some((2002 | 2003 | 2005, _, false)));
+        // Losing a connection after dispatch can hide effects even without a snapshot.
+        let lost = mysql_code.is_some_and(mysql_result_lost);
+        let unknown = lost || output.status.code().is_none();
+        let kind = match mysql_code {
+            _ if unreachable || lost => ErrorKind::Network,
+            Some(1045) => ErrorKind::Auth,
+            _ => match astra_core::classify_tool_output(&message) {
+                ErrorKind::Unknown => ErrorKind::DatabaseError,
+                kind => kind,
+            },
+        };
+        let mut failure = mo_failure(message, kind, unknown);
+        if let Some((code, state, _)) = identity {
+            let fields = failure.tool_result_fields.get_or_insert_default();
+            fields.insert("mysql_error_code".into(), Value::from(code));
+            fields.insert("mysql_sqlstate".into(), Value::from(state));
+            if unreachable && !unknown {
+                insert_not_executed_fact(fields);
+            }
+        }
+        tracing::warn!(
+            target: "astra.agent",
+            component = "mo_query",
+            error_kind = kind.as_str(),
+            mysql_error_code = mysql_code,
+            mysql_sqlstate = identity.map(|(_, state, _)| state),
+            outcome_unknown = unknown,
+            "MatrixOne client returned a query error"
+        );
+        return failure;
+    }
+    if stdout.is_empty() {
+        return ToolExecutionOutcome::ok("OK (no results)".to_string());
+    }
+    let boundary = stdout.floor_char_boundary(MYSQL_PREVIEW_BYTES);
+    let preview = &stdout[..boundary];
+    let output = if truncated || boundary < stdout.len() {
+        format!(
+            "{preview}\n[truncated at 20KB: showing ~{} of {} rows. Use LIMIT to narrow results.]",
+            preview.matches('\n').count(),
+            newline_count,
+        )
+    } else {
+        stdout.into_owned()
+    };
+    ToolExecutionOutcome::ok(output)
 }
 
 // ─── Tool implementations ───────────────────────────────────────────────────
@@ -240,15 +302,15 @@ impl ToolExecutor {
         use astra_turn_core::database_snapshots::SnapshotRollbackOperation;
         let sql = match operation {
             SnapshotRollbackOperation::Restore => {
-                mo_restore_snapshot_sql(&entry.snapshot_id, entry.database.as_deref())
+                mo_restore_snapshot_sql(&entry.snapshot_id, entry.database.as_deref())?
             }
             SnapshotRollbackOperation::Drop => {
                 astra_services::snapshot_sql::drop_snapshot_sql(&entry.snapshot_id)
             }
         };
-        let output = mo_execute_sql(&sql, None)?;
-        if is_mo_error(&output) {
-            Err(output)
+        let result = mo_execute_sql(&sql, None, None);
+        if result.is_error {
+            Err(result.output)
         } else {
             Ok(())
         }
@@ -260,7 +322,7 @@ impl ToolExecutor {
     /// unless the caller explicitly passes `"allow_destructive": true`.
     /// Mutating queries capture a pre-state snapshot before execution so the
     /// runtime can surface a concrete rollback hint on staged mutations.
-    pub(crate) fn mo_query_with_metadata(
+    pub(crate) async fn mo_query_with_metadata(
         &self,
         args: &Value,
         cancel_token: Option<&tokio_util::sync::CancellationToken>,
@@ -286,64 +348,59 @@ impl ToolExecutor {
             ));
         }
 
-        if !mo_query_requires_pre_state_snapshot(sql, allow_destructive) {
-            let output = mo_execute_sql(sql, args.get("database").and_then(Value::as_str))
-                .unwrap_or_else(|error| error);
-            return ToolExecutionOutcome {
-                sandbox_approval_scope: None,
-                is_error: is_mo_error(&output),
-                output,
-                tool_result_fields: None,
-            };
-        }
-        astra_turn_core::database_snapshots::with_journal_mut(
-            &self.database_snapshot_journal,
-            "execute_mo_query",
-            |journal| {
-                if cancel_token.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-                    return super::cancelled_tool_execution_outcome("mo_query", false);
-                }
-                let database = args.get("database").and_then(Value::as_str);
-                let resolved_database = resolved_mo_database(database);
-                let mut tool_result_fields = None;
-                if mo_query_requires_pre_state_snapshot(sql, allow_destructive) {
+        let needs_snapshot = mo_query_requires_pre_state_snapshot(sql, allow_destructive);
+        let sql = sql.to_owned();
+        let database = args
+            .get("database")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let journal = self.database_snapshot_journal.clone();
+        let turn = self
+            .journal_turn_index
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let cancel = cancel_token
+            .map(CancellationToken::child_token)
+            .unwrap_or_default();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        match tokio::task::spawn_blocking(move || {
+            let database = database.as_deref();
+            if !needs_snapshot {
+                return mo_execute_sql(&sql, database, Some(&cancel));
+            }
+            astra_turn_core::database_snapshots::with_journal_mut(
+                &journal,
+                "execute_mo_query",
+                |journal| {
                     let snapshot_id = mo_pre_state_snapshot_name();
-                    let snapshot_output =
-                        mo_execute_sql(&mo_create_snapshot_sql(&snapshot_id, database), None)
-                            .unwrap_or_else(|e| e);
-                    if is_mo_error(&snapshot_output) {
-                        return ToolExecutionOutcome::error(format!(
-                            "Error: failed to capture pre-state snapshot `{snapshot_id}` before executing query.\n{snapshot_output}"
-                        ));
-                    }
-                    journal.record(
-                        snapshot_id.clone(),
-                        Some(resolved_database.clone()),
-                        self.journal_turn_index
-                            .load(std::sync::atomic::Ordering::Relaxed),
+                    let resolved_database = resolved_mo_database(database);
+                    let mut snapshot = mo_execute_sql(
+                        &mo_create_snapshot_sql(&snapshot_id, database), None, Some(&cancel),
                     );
-                    tool_result_fields = Some(serde_json::Map::from_iter([
-                        (
-                            "pre_state_snapshot_id".to_string(),
-                            Value::String(snapshot_id),
-                        ),
-                        (
-                            "pre_state_snapshot_database".to_string(),
-                            Value::String(resolved_database),
-                        ),
-                    ]));
-                }
-
-                let output = mo_execute_sql(sql, database).unwrap_or_else(|e| e);
-                let is_error = is_mo_error(&output);
-                ToolExecutionOutcome {
-                    sandbox_approval_scope: None,
-                    output,
-                    tool_result_fields,
-                    is_error,
-                }
-            },
-        )
+                    if snapshot.is_error {
+                        snapshot.output = format!(
+                            "Error: failed to capture pre-state snapshot {snapshot_id} before executing query.\n{}",
+                            snapshot.output,
+                        );
+                        return snapshot;
+                    }
+                    journal.record(snapshot_id.clone(), Some(resolved_database.clone()), turn);
+                    let mut outcome = mo_execute_sql(&sql, database, Some(&cancel)).after_prior_execution();
+                    let fields = outcome.tool_result_fields.get_or_insert_with(Default::default);
+                    fields.insert("pre_state_snapshot_id".into(), Value::String(snapshot_id));
+                    fields.insert("pre_state_snapshot_database".into(), Value::String(resolved_database));
+                    outcome
+                },
+            )
+        })
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => mo_failure(
+                format!("Error: MatrixOne worker did not return an outcome: {error}"),
+                ErrorKind::ToolOutcomeUnknown,
+                true,
+            ),
+        }
     }
 
     pub(crate) fn rollback_database_snapshots(&self, args: &Value) -> String {
@@ -364,9 +421,8 @@ impl ToolExecutor {
 mod tests {
     use super::super::ToolExecutor;
     use super::{
-        DatabaseSnapshotRollbackJournal, extract_table_from_sql, mo_create_snapshot_sql,
-        mo_execute_sql, mo_mysql_cmd, mo_pre_state_snapshot_name,
-        mo_query_requires_pre_state_snapshot,
+        DatabaseSnapshotRollbackJournal, mo_create_snapshot_sql, mo_execute_sql, mo_mysql_cmd,
+        mo_pre_state_snapshot_name, mo_query_requires_pre_state_snapshot,
     };
     use crate::tool_safety_guard::check_sql_safety;
     use astra_turn_core::database_snapshots::is_valid_snapshot_name;
@@ -668,34 +724,163 @@ mod tests {
                 .list()
                 .is_empty()
         );
-        // Recheck cancellation in the synchronous handler after public preflight.
+        // Recheck cancellation at the process boundary after public preflight.
         assert!(
-            executor
-                .mo_query_with_metadata(&serde_json::json!({"sql": query}), Some(&token))
+            runtime
+                .block_on(
+                    executor
+                        .mo_query_with_metadata(&serde_json::json!({"sql": query}), Some(&token),)
+                )
                 .is_error
         );
         assert_eq!(
             std::fs::read_to_string(fixture.path().join("sql.log")).unwrap(),
             before_cancel
         );
+        let large =
+            runtime.block_on(executor.execute_with_metadata(
+                "mo_query",
+                &serde_json::json!({"sql": "SELECT large_utf8"}),
+            ));
+        assert!(!large.is_error, "{}", large.output);
+        assert!(large.output.contains("truncated at 20KB"));
+        assert!(!large.output.contains('\u{fffd}'));
+
+        let missing = runtime.block_on(executor.execute_with_metadata(
+            "mo_query",
+            &serde_json::json!({"sql": "SELECT missing_column FROM metrics"}),
+        ));
+        assert!(missing.output.contains("column does not exist"));
+        let failure = missing.tool_result_fields.unwrap();
+        assert_eq!(failure["mysql_error_code"], 1054);
+        assert_eq!(failure["mysql_sqlstate"], "42S22");
+        let log = std::fs::read_to_string(fixture.path().join("sql.log")).unwrap();
+        assert!(
+            log.ends_with("SELECT missing_column FROM metrics\n"),
+            "{log}"
+        );
+        let unavailable = runtime.block_on(executor.execute_with_metadata(
+            "mo_query",
+            &serde_json::json!({"sql": "SELECT connection_unavailable"}),
+        ));
+        assert!(unavailable.is_error);
+        let failure = unavailable.tool_result_fields.unwrap();
+        assert_eq!(failure["error_kind"], "network");
+        assert_eq!(failure["execution_fact"], "not_executed");
+        assert_eq!(failure["mysql_error_code"], 2003);
+        assert_eq!(failure["mysql_sqlstate"], "HY000");
+        assert_eq!(
+            std::fs::read_to_string(fixture.path().join("sql.log")).unwrap(),
+            format!("{log}SELECT connection_unavailable\n")
+        );
+
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        let slow = serde_json::json!({"sql": "SELECT slow_query"});
+        let (outcome, ()) = runtime.block_on(async {
+            tokio::join!(
+                executor.execute_with_metadata_cancelable("mo_query", &slow, Some(&cancelled)),
+                async {
+                    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                        while !fixture.path().join("query_started").exists() {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .expect("the mysql process must start");
+                    cancelled.cancel();
+                }
+            )
+        });
+        assert!(outcome.is_error);
+        let metadata = outcome.tool_result_fields.unwrap();
+        assert_eq!(metadata["error_kind"], "cancelled");
+        assert_eq!(metadata["execution_fact"], "unknown");
+
+        std::fs::remove_file(fixture.path().join("fail_capture")).unwrap();
+        use astra_services::session_journal::ToolCallDisposition;
+        for (statement, needs_snapshot, lost_result) in [
+            ("CALL record_count()", false, true),
+            ("SELECT multiple_diagnostics", false, true),
+            ("UPDATE metrics SET value = 42", true, true),
+            ("UPDATE metrics SET value = 43", true, false),
+        ] {
+            let before = std::fs::read_to_string(fixture.path().join("sql.log")).unwrap();
+            let failure = runtime.block_on(executor.execute_with_metadata(
+                "mo_query",
+                &serde_json::json!({"sql": statement, "allow_destructive": needs_snapshot}),
+            ));
+            let metadata = failure.tool_result_fields.unwrap();
+            assert!(failure.is_error);
+            assert_eq!(metadata["error_kind"], "network");
+            assert_eq!(
+                metadata["mysql_error_code"],
+                if lost_result { 2013 } else { 2003 }
+            );
+            assert_eq!(metadata["mysql_sqlstate"], "HY000");
+            assert_eq!(
+                metadata["execution_fact"],
+                if lost_result { "unknown" } else { "executed" }
+            );
+            let started = metadata.get("execution_started").and_then(Value::as_bool);
+            assert_eq!(started, needs_snapshot.then_some(true));
+            let disposition = ToolCallDisposition::from_execution_metadata(
+                metadata.get("disposition"),
+                started,
+                lost_result,
+                ToolCallDisposition::Executed,
+            );
+            assert_eq!(
+                disposition,
+                if needs_snapshot {
+                    ToolCallDisposition::Executed
+                } else {
+                    ToolCallDisposition::Unknown
+                }
+            );
+            assert_eq!(metadata["retryable"], false);
+            assert_eq!(metadata["recovery_evidence"]["retryable"], false);
+            assert_eq!(
+                metadata["recovery_evidence"]["cause"],
+                if lost_result {
+                    "outcome_unknown"
+                } else {
+                    "transient_transport"
+                }
+            );
+            assert_eq!(
+                metadata
+                    .get("pre_state_snapshot_id")
+                    .is_some_and(Value::is_string),
+                needs_snapshot
+            );
+            let log = std::fs::read_to_string(fixture.path().join("sql.log")).unwrap();
+            let mut submitted = log.strip_prefix(&before).unwrap().lines();
+            if needs_snapshot {
+                assert!(submitted.next().unwrap().starts_with("CREATE SNAPSHOT "));
+            }
+            assert_eq!(submitted.next(), Some(statement));
+            assert_eq!(submitted.next(), None);
+        }
     }
 
     // ── Parameter validation ──
 
-    #[test]
-    fn mo_query_missing_sql() {
+    #[tokio::test]
+    async fn mo_query_missing_sql() {
         let executor = ToolExecutor::new(std::env::temp_dir());
         let result = executor
             .mo_query_with_metadata(&serde_json::json!({}), None)
+            .await
             .output;
         assert!(result.contains("Error"), "should error: {result}");
     }
 
-    #[test]
-    fn mo_query_empty_sql() {
+    #[tokio::test]
+    async fn mo_query_empty_sql() {
         let executor = ToolExecutor::new(std::env::temp_dir());
         let result = executor
             .mo_query_with_metadata(&serde_json::json!({"sql": ""}), None)
+            .await
             .output;
         assert!(result.contains("Error"), "should error on empty: {result}");
     }
@@ -726,7 +911,7 @@ mod tests {
             std::env::set_var("MATRIXONE_PORT", "6001");
             std::env::set_var("MATRIXONE_PASSWORD", "test-pw");
         }
-        let result = mo_execute_sql("SELECT 1", None).expect("password set, should be Ok");
+        let result = mo_execute_sql("SELECT 1", None, None).output;
         assert!(
             result.contains("Error") || result.contains("error") || result.contains("not found"),
             "should handle missing mysql gracefully: {result}"
@@ -744,12 +929,12 @@ mod tests {
         unsafe {
             std::env::remove_var("MATRIXONE_PASSWORD");
         }
-        let result = mo_execute_sql("SELECT 1", None);
+        let result = mo_execute_sql("SELECT 1", None, None);
         assert!(
-            result.is_err(),
+            result.is_error,
             "should error when MATRIXONE_PASSWORD is unset"
         );
-        let msg = result.unwrap_err();
+        let msg = result.output;
         assert!(
             msg.contains("MATRIXONE_PASSWORD"),
             "error should mention the missing var: {msg}"
@@ -902,11 +1087,12 @@ mod tests {
         assert_eq!(check_sql_safety("-- safe comment\nSELECT 1"), None);
     }
 
-    #[test]
-    fn mo_query_blocks_destructive_by_default() {
+    #[tokio::test]
+    async fn mo_query_blocks_destructive_by_default() {
         let executor = ToolExecutor::new(std::env::temp_dir());
         let result = executor
             .mo_query_with_metadata(&serde_json::json!({"sql": "DROP TABLE users"}), None)
+            .await
             .output;
         assert!(result.contains("blocked"), "should block DROP: {result}");
         assert!(
@@ -924,10 +1110,16 @@ mod tests {
         }
         let executor = ToolExecutor::new(std::env::temp_dir());
         // This will fail at the mysql connection level, but NOT at the safety check
-        let result = executor.mo_query_with_metadata(
-            &serde_json::json!({"sql": "DROP TABLE IF EXISTS _test_table", "allow_destructive": true}),
-            None,
-        ).output;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime
+            .block_on(executor.mo_query_with_metadata(
+                &serde_json::json!({"sql": "DROP TABLE IF EXISTS _test_table", "allow_destructive": true}),
+                None,
+            ))
+            .output;
         // Should NOT contain "blocked" — it should attempt execution
         assert!(
             !result.contains("blocked"),
@@ -973,22 +1165,5 @@ mod tests {
             check_sql_safety("-- safe\nSELECT 1; /* comment */ ALTER TABLE t ADD c INT"),
             Some("ALTER")
         );
-    }
-
-    #[test]
-    fn extract_table_from_common_sql() {
-        assert_eq!(
-            extract_table_from_sql("SELECT * FROM astra_runtime.agent_events WHERE id = 1"),
-            Some("astra_runtime.agent_events".into())
-        );
-        assert_eq!(
-            extract_table_from_sql("SELECT col FROM `my_table` LIMIT 5"),
-            Some("my_table".into())
-        );
-        assert_eq!(
-            extract_table_from_sql("DESCRIBE works"),
-            Some("works".into())
-        );
-        assert_eq!(extract_table_from_sql("SHOW DATABASES"), None);
     }
 }

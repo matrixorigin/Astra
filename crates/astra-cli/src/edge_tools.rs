@@ -3144,7 +3144,7 @@ impl ToolExecutor {
     /// channel is missing (headless context) or the prompt is
     /// cancelled — in that case the model sees the message as the
     /// tool result and stays in plan mode.
-    async fn resolve_exit_plan_mode_via_overlay(
+    pub(crate) async fn resolve_exit_plan_mode_via_overlay(
         &self,
         plan_markdown: Option<&str>,
     ) -> Result<(bool, Option<crate::cli::permission_manager::PermissionMode>), String> {
@@ -3185,17 +3185,12 @@ impl ToolExecutor {
         }
     }
 
-    /// Resolve a server-owned `exit_plan_mode` interaction through the same
-    /// trusted plan-review surface used by local execution. The server owns
-    /// durable plan state; the CLI owns only the user's review choice and the
-    /// permission mode selected for the following turn.
-    pub(crate) async fn resolve_remote_plan_review(
+    /// Apply the local projection of an acknowledged server-owned plan review.
+    pub(crate) async fn apply_remote_plan_review(
         &self,
-        plan_markdown: Option<&str>,
-    ) -> Result<bool, String> {
-        let (approved, follow_up_mode) = self
-            .resolve_exit_plan_mode_via_overlay(plan_markdown)
-            .await?;
+        approved: bool,
+        follow_up_mode: Option<crate::cli::permission_manager::PermissionMode>,
+    ) {
         self.set_plan_mode_authoring_cache_for_active_session(!approved)
             .await;
         if approved {
@@ -3207,7 +3202,6 @@ impl ToolExecutor {
                 "str_replace",
             ]);
         }
-        Ok(approved)
     }
 
     async fn task_list_bg(&self) -> String {
@@ -5869,7 +5863,7 @@ impl ToolExecutor {
                 "hover_info" => self.hover_info(args),
                 "symbol_search" => self.symbol_search(args),
                 "mo_query" => {
-                    let outcome = self.mo_query_with_metadata(args, cancel_token);
+                    let outcome = self.mo_query_with_metadata(args, cancel_token).await;
                     *source_is_error = Some(outcome.is_error);
                     *tool_result_fields = outcome.tool_result_fields;
                     outcome.output

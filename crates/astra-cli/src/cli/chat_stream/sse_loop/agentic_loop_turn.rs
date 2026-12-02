@@ -54,7 +54,7 @@ use crate::{
 };
 
 use crate::cli::chat_stream::edge_executor::{
-    edge_executor_instance_id, try_edge_executor_instance_id,
+    edge_executor_instance_id, try_edge_executor_instance_id_classified,
 };
 
 /// Plan-mode escape hatches must remain callable while that policy overlay is
@@ -1520,7 +1520,7 @@ async fn chat_turn_post_payload_after_prepare(
     // Resolve the executor identity before building or sending the admission
     // request. A missing persisted materialization is an actionable local
     // setup error; never silently replace it with a process-scoped identity.
-    try_edge_executor_instance_id()?;
+    try_edge_executor_instance_id_classified()?;
     let (current_session_id, session_turn) = (prepare.current_session_id, prepare.session_turn);
     let server_message = prepare.message.to_string();
     let server_explain = prepare.explain.explain_on || prepare.explain.explain_verbose;
@@ -1783,7 +1783,7 @@ pub(crate) async fn fetch_chat_turn_sse(
     let edge_ctx = EdgeSseContext {
         api,
         token,
-        executor_id: try_edge_executor_instance_id()?,
+        executor_id: try_edge_executor_instance_id_classified()?,
         executor,
         render_policy,
         perm_manager: Some(perm_manager),

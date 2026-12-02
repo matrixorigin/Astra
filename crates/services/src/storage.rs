@@ -106,7 +106,7 @@ pub const AGENT_ID_LEN: usize = 255;
 pub const AGENT_EVENT_ID_LEN: usize = 128;
 static CORE_SCHEMA_INIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 const CORE_SCHEMA_CONTRACT_COMPONENT: &str = "astra-core";
-pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-11-29-v134";
+pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-01-v135";
 
 /// Serialize text for durable storage without buffering beyond its byte budget.
 pub(crate) fn encode_bounded_json<T: serde::Serialize>(
@@ -212,6 +212,9 @@ const AGENT_RUNS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS agent_runs (
     start_request_fingerprint VARCHAR(64) NULL,
     opening_hash VARCHAR(64) NULL,
     context_admission_hash VARCHAR(64) NULL,
+    context_recovery_scope VARCHAR(96) NULL,
+    context_recovery_bytes BIGINT NULL,
+    context_input_bytes BIGINT NULL,
     terminal_receipt_json LONGTEXT NULL,
     terminal_at DATETIME(6) NULL,
     work_id VARCHAR(64) NULL,
@@ -247,6 +250,7 @@ const AGENT_RUNS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS agent_runs (
     INDEX idx_agent_runs_owner_retry_of (user_id, retry_of),
     INDEX idx_agent_runs_owner_lease (owner_pod_id, owner_lease_expires_at),
     INDEX idx_agent_runs_session_lease (user_id, session_id, owner_lease_expires_at),
+    INDEX idx_agent_runs_context_recovery (user_id, session_id, context_recovery_scope, created_at, run_id),
     INDEX idx_agent_runs_session_activity (user_id, session_id, status, waiting_for),
     INDEX idx_agent_runs_owner_work_branch_created (
         user_id, work_id, work_branch_id, created_at, run_id
@@ -262,6 +266,9 @@ const AGENT_RUNS_RUNTIME_AUTHORITY_COLUMNS: &[&str] = &[
     "start_request_fingerprint",
     "opening_hash",
     "context_admission_hash",
+    "context_recovery_scope",
+    "context_recovery_bytes",
+    "context_input_bytes",
     "terminal_receipt_json",
     "terminal_at",
 ];
@@ -1609,32 +1616,48 @@ pub async fn lock_agent_session_write_fence_state<T>(
 where
     T: TransactionConnection,
 {
+    Ok(acquire_agent_session_write_fence(tx, session_id, user_id)
+        .await?
+        .0)
+}
+
+/// Return the locked state and whether this transaction inserted the fence.
+/// Session creation uses the insertion fact to skip looking up an existing receipt
+/// on the first write.
+pub(crate) async fn acquire_agent_session_write_fence<T>(
+    tx: &mut T,
+    session_id: &str,
+    user_id: &str,
+) -> Result<(AgentSessionWriteFenceState, bool), sqlx::Error>
+where
+    T: TransactionConnection,
+{
     // Session creation establishes the fence before normal child
     // writes. Fast-path the common case so every manifest/event write does not
     // pay an INSERT IGNORE round trip. If this transaction inserted the fence,
     // the inserted row is already write-locked until commit and its nullable
     // deletion fields are known to be clear. Only the duplicate-key path needs
     // a second read to inspect a fence owned by an earlier transaction.
-    let state = match lock_existing_agent_session_write_fence(tx, session_id, user_id).await? {
-        AgentSessionWriteFenceState::Missing => {
-            let result = query(
-                "INSERT IGNORE INTO agent_session_lifecycle_fences \
-                 (session_id, user_id, created_at, updated_at) \
-                 VALUES (?, ?, NOW(6), NOW(6))",
-            )
-            .bind(session_id)
-            .bind(user_id)
-            .execute(&mut **tx)
-            .await?;
-            if result.rows_affected() > 0 {
-                AgentSessionWriteFenceState::Writable
-            } else {
-                lock_existing_agent_session_write_fence(tx, session_id, user_id).await?
-            }
-        }
-        state => state,
-    };
-    Ok(state)
+    let state = lock_existing_agent_session_write_fence(tx, session_id, user_id).await?;
+    if state != AgentSessionWriteFenceState::Missing {
+        return Ok((state, false));
+    }
+    let result = query(
+        "INSERT IGNORE INTO agent_session_lifecycle_fences \
+         (session_id, user_id, created_at, updated_at) \
+         VALUES (?, ?, NOW(6), NOW(6))",
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await?;
+    if result.rows_affected() > 0 {
+        return Ok((AgentSessionWriteFenceState::Writable, true));
+    }
+    Ok((
+        lock_existing_agent_session_write_fence(tx, session_id, user_id).await?,
+        false,
+    ))
 }
 
 pub async fn add_agent_session_event_count_or_create<T>(
@@ -2226,6 +2249,16 @@ async fn verify_agent_runs_canonical_schema(
 
     let expected_indexes: &[(&str, &[&str])] = &[
         ("PRIMARY", &["user_id", "run_id"]),
+        (
+            "idx_agent_runs_context_recovery",
+            &[
+                "user_id",
+                "session_id",
+                "context_recovery_scope",
+                "created_at",
+                "run_id",
+            ],
+        ),
         ("uq_agent_runs_run_id", &["run_id"]),
         (
             "idx_agent_runs_user_updated_run",

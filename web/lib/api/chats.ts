@@ -1,9 +1,9 @@
-import { isOwnedRunFinishedEvent, isRunFinalizationHint, requiresRunCompletionProjection } from "@astra/sdk";
+import { ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, isOwnedRunFinishedEvent, isRunFinalizationHint, requiresRunCompletionProjection, startSseIdleTimeout } from "@astra/sdk";
 import type { StopRunRequest } from "@/lib/api/types";
 import { parseChatSseFrame, isReplayObservationEvent } from "@/lib/api/chat-sse-frame";
 import { pendingRunApproval, type PendingRunApproval } from "@/lib/api/run-approval";
-import { requestJson, toQuery } from "@/lib/api/request";
-import { WebApiError, streamObservationInterrupted } from "@/lib/api/errors";
+import { readWebResponseError, requestJson, toQuery } from "@/lib/api/request";
+import { WebApiError, readHttpErrorStatus, streamObservationInterrupted } from "@/lib/api/errors";
 import type { StreamEventState } from "@/lib/api/stream-event-handler";
 import { isExplainAnalyzeEventV1, isArtifactPublicationV1, cancelledContextObservation, contextSaveWarning } from "@astra/sdk";
 import type { ExplainAnalyzeEventV1, ArtifactPublicationV1 } from "@astra/sdk";
@@ -22,6 +22,7 @@ import {
   isForeignRunLifecycleEvent,
   isResumableRunLifecycle,
   rootRunFinishedStatus,
+  type ChatStreamInitialization,
 } from "@/lib/api/stream-event-helpers";
 import type {
   ChatDetail,
@@ -32,6 +33,7 @@ import type {
   QueueRunInputResponse,
   SendMessageRequest,
   SendMessageResponse,
+  SettledChatRun,
   ActiveRunMutationResponse,
   WorkSurfaceRunResponse,
   ChatInsightsResponse,
@@ -62,8 +64,11 @@ export function createChat(payload: CreateChatRequest) {
   });
 }
 
-export function getChat(chatId: string) {
-  return requestJson<ChatDetail>(`/api/chats/${encodeURIComponent(chatId)}`);
+export function getChat(chatId: string, signal?: AbortSignal) {
+  const deadline = AbortSignal.timeout(20_000);
+  return requestJson<ChatDetail>(`/api/chats/${encodeURIComponent(chatId)}`, {
+    signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+  });
 }
 
 export function getChatWorkSurface(chatId: string) {
@@ -193,6 +198,9 @@ export function respondChatRunApproval(
 
 export type ChatStreamHandlers = {
   signal?: AbortSignal;
+  onChatSettled?: (chat: ChatDetail) => boolean;
+  onProjectionReset?: (initialization: ChatStreamInitialization) => boolean;
+  onStreamCursor?: (nextEventIndex: number) => void;
   onLocalMessages?: (messages: {
     userMessage: ChatMessage;
     assistantMessage: ChatMessage;
@@ -229,10 +237,15 @@ export type ChatStreamHandlers = {
   onDone?: (text: string) => void;
 };
 
+type ExpectedStreamBinding = {
+  runId: string;
+  assistantMessageId?: string | null;
+  sessionId?: string;
+};
+
 type ChatStreamState = {
   sessionId?: string;
-  expectedRunId?: string;
-  expectedAssistantMessageId?: string | null;
+  expectedBinding?: ExpectedStreamBinding;
   initialized?: boolean;
   seenUpstreamEvent?: boolean;
   runId?: string;
@@ -244,12 +257,25 @@ type ChatStreamState = {
   terminalStatus?: string;
   terminalCancellationOrigin?: string;
   waitingFor?: string;
-  error?: string;
-  errorCode?: string;
-  errorStatus?: number;
+  error?: WebApiError;
   nextEventIndex?: number;
   artifacts?: NonNullable<ChatMessage["artifacts"]>;
 };
+
+function streamFrameError(event: Record<string, unknown>, message: string, previous?: WebApiError) {
+  const code = typeof event.code === "string" ? event.code : undefined;
+  const domainCode = typeof event.error_code === "string" ? event.error_code : undefined;
+  const requestId = typeof event.request_id === "string" ? event.request_id : undefined;
+  const httpStatus = readHttpErrorStatus(event.http_status);
+  const status = readHttpErrorStatus(event.status);
+  if (code !== "stream_observation_interrupted") {
+    return new WebApiError(httpStatus ?? status ?? 500, message, domainCode ?? code, { requestId });
+  }
+  const cause = httpStatus !== undefined || domainCode
+    ? new WebApiError(httpStatus ?? 502, message, domainCode, { requestId }) : previous;
+  const detail = previous?.detail ? `${previous.detail}\n${message}` : message;
+  return new WebApiError(status ?? 502, detail, code, { cause, requestId: requestId ?? cause?.requestId });
+}
 
 function normalizeEventIndex(value: unknown): number | null {
   if (value === undefined || value === null) {
@@ -345,9 +371,13 @@ function applyStreamEvent(
 ) {
   const type = typeof event.type === "string" ? event.type : "";
   if (type === "chat_stream_init") {
+    const expected = state.expectedBinding;
     if (state.initialized || state.seenUpstreamEvent || !isChatStreamInitialization(event) ||
-      state.expectedRunId && event.state.runId !== state.expectedRunId ||
-      state.expectedAssistantMessageId && event.assistant_message_id !== state.expectedAssistantMessageId) {
+      expected && event.state.runId !== expected.runId ||
+      expected?.sessionId && event.session_id !== expected.sessionId ||
+      (event.projection_reset
+        ? !expected?.sessionId || !handlers.onProjectionReset?.(event)
+        : expected?.assistantMessageId && event.assistant_message_id !== expected.assistantMessageId)) {
       throw new WebApiError(500, "Invalid Web stream initialization.", "contract_violation");
     }
     const initial = event.state;
@@ -359,14 +389,16 @@ function applyStreamEvent(
     state.text = initial.assistantText;
     state.reasoning = initial.reasoningText;
     state.reasoningFromThinkingTags = initial.reasoningFromThinkingTags;
-    state.error = initial.lastStatus === "failed" ? initial.lastFailureMessage ?? "Astra run failed." : undefined;
-    state.errorCode = initial.errorCode;
+    const failure = initial.lastStatus === "failed" ? initial.lastFailureMessage ?? "Astra run failed." : "";
+    state.error = failure || initial.errorCode ? new WebApiError(500, failure, initial.errorCode) : undefined;
     state.terminalStatus = initial.terminalStatus;
     state.terminalCancellationOrigin = initial.terminalCancellationOrigin;
     state.waitingFor = initial.waitingFor;
     state.runLifecycle = initial.runLifecycle;
-    handlers.onText?.(state.text);
-    handlers.onReasoning?.(state.reasoning);
+    handlers.onStreamCursor?.(state.nextEventIndex);
+    // An empty origin frame announces the replay before it delivers output.
+    if (state.nextEventIndex > 0 || state.text) handlers.onText?.(state.text);
+    if (state.nextEventIndex > 0 || state.reasoning) handlers.onReasoning?.(state.reasoning);
     return;
   }
   state.seenUpstreamEvent = true;
@@ -377,11 +409,19 @@ function applyStreamEvent(
   const eventIndex = normalizeEventIndex(event.index);
   if (eventIndex !== null) {
     state.nextEventIndex = Math.max(state.nextEventIndex ?? 0, eventIndex + 1);
+    handlers.onStreamCursor?.(state.nextEventIndex);
   }
 
   if (type === "session_info" && state.runId && typeof event.run_id === "string" &&
     event.run_id !== state.runId) {
     throw new WebApiError(500, "Runtime changed the stream's root run identity.", "contract_violation");
+  }
+  if (type === "approval_resolved") {
+    if (typeof event.run_id === "string" && event.run_id.trim() &&
+      typeof event.request_id === "string" && event.request_id.trim()) {
+      handlers.onInteractionResolved?.(event.run_id, event.request_id);
+    }
+    return;
   }
   if (isForeignRunLifecycleEvent(event, state.runId)) {
     if (isOwnedRunFinishedEvent(event) && ["completed", "failed", "cancelled"].includes(event.status)) {
@@ -396,7 +436,7 @@ function applyStreamEvent(
     typeof event.run_id === "string" && event.run_id.trim()) {
     state.runId = event.run_id;
   }
-  if (state.error && state.runLifecycle === "finished" && isRunLifecycleEvent(type) &&
+  if (state.error?.detail && state.runLifecycle === "finished" && isRunLifecycleEvent(type) &&
     type !== "run_error" && type !== "run_finished") {
     forwardWorkSurfaceEvent(event, handlers);
     return;
@@ -485,7 +525,7 @@ function applyStreamEvent(
 
   if (type === "run_started" && typeof event.run_id === "string") {
     forwardWorkSurfaceEvent(event, handlers);
-    if (state.error) return;
+    if (state.error?.detail) return;
     state.runLifecycle = "running";
     handlers.onRunStarted?.(event.run_id);
     handlers.onRunUpdated?.(
@@ -597,7 +637,7 @@ function applyStreamEvent(
 
   if (type === "run_paused" && typeof event.run_id === "string") {
     forwardWorkSurfaceEvent(event, handlers);
-    if (state.error) return;
+    if (state.error?.detail) return;
     state.runLifecycle = "paused";
     handlers.onRunUpdated?.(
       runUpdate(state, {
@@ -611,7 +651,7 @@ function applyStreamEvent(
 
   if (type === "run_resumed" && typeof event.run_id === "string") {
     forwardWorkSurfaceEvent(event, handlers);
-    if (state.error) return;
+    if (state.error?.detail) return;
     state.runLifecycle = "running";
     state.terminalStatus = undefined;
     state.terminalCancellationOrigin = undefined;
@@ -631,9 +671,8 @@ function applyStreamEvent(
 
   if (type === "run_error") {
     forwardWorkSurfaceEvent(event, handlers);
-    if (state.errorCode === "canonical_persistence_failed") return;
-    state.error = eventMessage(event, "The run reported an error.");
-    state.errorCode = typeof event.error_code === "string" ? event.error_code : undefined;
+    if (state.error?.code === "canonical_persistence_failed") return;
+    state.error = streamFrameError(event, eventMessage(event, "The run reported an error."));
     return;
   }
 
@@ -689,29 +728,18 @@ function applyStreamEvent(
   }
 
   if (type === "error") {
-    if (state.errorCode === "canonical_persistence_failed") return;
+    if (state.error?.code === "canonical_persistence_failed") return;
     const message = typeof event.message === "string" ? event.message : "Astra stream failed.";
-    state.error = event.code === "stream_observation_interrupted" && state.error
-      ? state.error + "\n" + message : message;
-    state.errorCode = typeof event.code === "string" ? event.code : undefined;
-    state.errorStatus =
-      typeof event.status === "number" &&
-      Number.isFinite(event.status) &&
-      event.status >= 400
-        ? Math.trunc(event.status)
-        : undefined;
+    state.error = streamFrameError(event, message, state.error);
     return;
   }
 
   if (type === "run_finished") {
     forwardWorkSurfaceEvent(event, handlers);
     const status = rootRunFinishedStatus(event, state.runId);
-    if (state.errorCode === "canonical_persistence_failed" && status !== "failed" && status !== "cancelled") return;
+    if (state.error?.code === "canonical_persistence_failed" && status !== "failed" && status !== "cancelled") return;
     const diagnostic = state.error;
-    const diagnosticCode = state.errorCode;
     state.error = undefined;
-    state.errorCode = undefined;
-    state.errorStatus = undefined;
     state.terminalStatus = status;
     state.terminalCancellationOrigin = typeof event.cancellation_origin === "string" ? event.cancellation_origin : undefined;
     state.waitingFor = status === "paused" && typeof event.waiting_for === "string" ? event.waiting_for : undefined;
@@ -740,9 +768,11 @@ function applyStreamEvent(
     }
     if (status === "failed") {
       handlers.onRunUpdated?.(runUpdate(state, { runId: state.runId!, status: "failed", waitingFor: null }));
-      if (typeof event.error === "string" && event.error.trim()) state.error = event.error;
-      else state.error = diagnostic || "Astra run failed.";
-      state.errorCode = typeof event.error_code === "string" ? event.error_code : diagnosticCode;
+      const detail = typeof event.error === "string" && event.error.trim()
+        ? event.error : diagnostic?.detail || "Astra run failed.";
+      const code = typeof event.error_code === "string" ? event.error_code : diagnostic?.code;
+      state.error = new WebApiError(diagnostic?.status ?? 500, detail, code,
+        diagnostic && { cause: diagnostic.cause, requestId: diagnostic.requestId });
     }
     state.runLifecycle = requiresRunCompletionProjection(event) ? "running" : "finished";
   }
@@ -751,25 +781,22 @@ function applyStreamEvent(
 async function consumeChatStream(
   response: Response,
   handlers: ChatStreamHandlers,
+  recordProgress: () => void,
   initialNextEventIndex = 0,
   replayOnly = false,
-  expectedBinding?: { runId: string; assistantMessageId?: string | null },
+  expectedBinding?: ExpectedStreamBinding,
 ) {
-  if (!response.ok) {
-    let detail = `${response.status} ${response.statusText}`;
-    let code: string | undefined;
-    try {
-      const body = (await response.json()) as {
-        error?: string;
-        detail?: string;
-        code?: string;
-      };
-      detail = body.error ?? body.detail ?? detail;
-      code = typeof body.code === "string" ? body.code : undefined;
-    } catch {
-      // Preserve the HTTP status.
+  if (!response.ok) throw await readWebResponseError(response);
+  if (expectedBinding?.sessionId && !replayOnly && response.headers?.get("content-type")?.includes("application/json")) {
+    const settled = await response.json().catch(() => null) as Partial<SettledChatRun> | null;
+    handlers.signal?.throwIfAborted();
+    const chat = settled?.chat;
+    if (settled?.type !== "chat_run_settled" || settled.runId !== expectedBinding.runId ||
+        chat?.session?.backendSessionId !== expectedBinding.sessionId || chat.activeRun || chat.pendingTurn ||
+        !Array.isArray(chat.messages) || !handlers.onChatSettled?.(chat)) {
+      throw new WebApiError(500, "Invalid settled Chat response.", "contract_violation");
     }
-    throw new WebApiError(response.status, detail, code);
+    return chat.messages.findLast(message => message?.role === "assistant" && message.runId === settled.runId)?.content ?? "";
   }
 
   if (!response.body) {
@@ -785,22 +812,21 @@ async function consumeChatStream(
     runLifecycle: "running",
     nextEventIndex: initialNextEventIndex,
     runId: expectedBinding?.runId,
-    expectedRunId: expectedBinding?.runId,
-    expectedAssistantMessageId: expectedBinding?.assistantMessageId,
+    expectedBinding,
   };
   let buffer = "";
-  let abortListener: (() => void) | undefined;
+  let sawCompletion = false;
+  let readerCancelled = false;
+  const cancelReader = () => {
+    if (readerCancelled) return;
+    readerCancelled = true;
+    void Promise.resolve(reader.cancel()).catch(() => undefined);
+  };
 
   try {
-    if (handlers.signal) {
-      abortListener = () => {
-        void reader.cancel();
-      };
-      handlers.signal.addEventListener("abort", abortListener, { once: true });
-    }
+    handlers.signal?.addEventListener("abort", cancelReader, { once: true });
     readLoop: for (;;) {
       if (handlers.signal?.aborted) {
-        await reader.cancel();
         throw new DOMException("The chat stream was aborted.", "AbortError");
       }
       let chunk: ReadableStreamReadResult<Uint8Array>;
@@ -812,11 +838,11 @@ async function consumeChatStream(
         }
         // A trailing socket failure cannot replace the canonical failure the
         // runtime already reported. Callback/protocol exceptions stay outside.
-        if (!replayOnly && (state.errorCode === "canonical_persistence_failed" || state.runLifecycle !== "running")) {
+        if (!replayOnly && (state.error?.code === "canonical_persistence_failed" || state.runLifecycle !== "running")) {
           buffer = "";
           break;
         }
-        throw replayOnly ? error : streamObservationInterrupted(state.error);
+        throw replayOnly ? error : streamObservationInterrupted(state.error?.detail, state.error);
       }
       const { value, done } = chunk;
       if (handlers.signal?.aborted) {
@@ -832,10 +858,11 @@ async function consumeChatStream(
         const event = parseChatSseFrame(frame, replayOnly);
         if (event === "[DONE]") {
           buffer = "";
-          await Promise.resolve(reader.cancel()).catch(() => undefined);
+          sawCompletion = true;
           break readLoop;
         }
         if (event) {
+          recordProgress();
           if (!replayOnly || isReplayObservationEvent(event)) {
             applyStreamEvent(event, state, handlers);
           }
@@ -849,25 +876,29 @@ async function consumeChatStream(
     }
     if (buffer.trim()) {
       const event = parseChatSseFrame(buffer, replayOnly);
-      if (event && event !== "[DONE]") {
+      if (event === "[DONE]") {
+        sawCompletion = true;
+      } else if (event) {
         if (!replayOnly || isReplayObservationEvent(event)) {
           applyStreamEvent(event, state, handlers);
         }
       }
     }
   } finally {
-    if (handlers.signal && abortListener) {
-      handlers.signal.removeEventListener("abort", abortListener);
-    }
+    handlers.signal?.removeEventListener("abort", cancelReader);
+    cancelReader();
     reader.releaseLock();
   }
 
-  if (state.error) {
+  if (state.error?.detail) {
     if (!replayOnly && state.runId && state.runLifecycle === "running"
-      && state.errorCode !== "canonical_persistence_failed") throw streamObservationInterrupted(state.error);
-    throw new WebApiError(state.errorStatus ?? 500, state.error, state.errorCode);
+      && state.error.code !== "canonical_persistence_failed") throw streamObservationInterrupted(state.error.detail, state.error);
+    throw state.error;
   }
-  if (replayOnly) return state.text;
+  if (replayOnly) {
+    if (!sawCompletion) throw streamObservationInterrupted("Durable replay ended before its completion marker.");
+    return state.text;
+  }
   if (state.terminalStatus === "cancelled") {
     handlers.onCancelled?.(state.text);
     return state.text;
@@ -884,21 +915,56 @@ async function consumeChatStream(
   return state.text;
 }
 
+async function fetchChatStream(
+  url: string,
+  request: RequestInit,
+  handlers: ChatStreamHandlers,
+  nextEventIndex?: number,
+  replayOnly?: boolean,
+  expectedBinding?: ExpectedStreamBinding,
+) {
+  const idle = new AbortController();
+  const timer = startSseIdleTimeout(ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, () => {
+    idle.abort(streamObservationInterrupted("The stream made no progress before its idle deadline."));
+  });
+  const cancel = () => idle.abort(handlers.signal?.reason);
+  handlers.signal?.addEventListener("abort", cancel, { once: true });
+  if (handlers.signal?.aborted) cancel();
+  let response: Response | undefined;
+  try {
+    response = await fetch(url, { ...request, signal: idle.signal });
+    timer.progress();
+    return await consumeChatStream(response, handlers, timer.progress, nextEventIndex, replayOnly, expectedBinding);
+  } catch (error) {
+    if (idle.signal.aborted && !handlers.signal?.aborted &&
+        (!(error instanceof WebApiError) ||
+          error.code === "stream_observation_interrupted" && !error.cause && !error.requestId)) {
+      throw idle.signal.reason;
+    }
+    if (!response && !handlers.signal?.aborted) {
+      throw streamObservationInterrupted(error instanceof Error ? error.message : undefined);
+    }
+    throw error;
+  } finally {
+    handlers.signal?.removeEventListener("abort", cancel);
+    timer.dispose();
+  }
+}
+
 export async function streamChatMessage(
   chatId: string,
   payload: SendMessageRequest,
   handlers: ChatStreamHandlers,
 ) {
-  const response = await fetch(
+  return fetchChatStream(
     `/api/chats/${encodeURIComponent(chatId)}/stream`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-      signal: handlers.signal,
     },
+    handlers,
   );
-  return consumeChatStream(response, handlers);
 }
 
 export async function streamExistingChatRun(
@@ -908,6 +974,7 @@ export async function streamExistingChatRun(
   options?: {
     nextEventIndex?: number | null;
     assistantMessageId?: string | null;
+    sessionId?: string;
     replayOnly?: boolean;
   },
 ) {
@@ -919,14 +986,18 @@ export async function streamExistingChatRun(
   if (options?.assistantMessageId?.trim()) {
     params.set("assistantMessageId", options.assistantMessageId.trim());
   }
+  if (options?.sessionId) params.set("sessionId", options.sessionId);
   if (options?.replayOnly) {
     params.set("replay_only", "true");
   }
-  const response = await fetch(
+  return fetchChatStream(
     `/api/chats/${encodeURIComponent(chatId)}/stream?${params.toString()}`,
-    { method: "GET", signal: handlers.signal },
+    { method: "GET" },
+    handlers,
+    nextEventIndex ?? 0,
+    options?.replayOnly,
+    { runId, assistantMessageId: options?.assistantMessageId, sessionId: options?.sessionId },
   );
-  return consumeChatStream(response, handlers, nextEventIndex ?? 0, options?.replayOnly, { runId, assistantMessageId: options?.assistantMessageId });
 }
 
 export function updateChatProject(chatId: string, projectId: string | null) {

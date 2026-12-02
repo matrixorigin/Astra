@@ -1099,26 +1099,29 @@ fn main() {
     if let Some(code) = managed_background::management_exit_code(&args, &state_root) {
         std::process::exit(code);
     }
-    if managed_background::is_managed_child() {
-        if let Err(error) = managed_background::prepare_child() {
-            eprintln!("Error: {error}");
-            std::process::exit(1);
-        }
-    } else if managed_background::should_detach(
-        &args,
-        std::io::IsTerminal::is_terminal(&std::io::stdin()),
-    ) {
+    if managed_background::should_detach(&args, std::io::IsTerminal::is_terminal(&std::io::stdin()))
+    {
         std::process::exit(managed_background::supervise(
             &executable,
             &args,
             &state_root,
         ));
     }
-    runtime();
+    let mut args = Args::parse();
+    if managed_background::is_managed_child() {
+        match managed_background::prepare_child() {
+            Ok(token) => args.token = Some(token),
+            Err(error) => {
+                eprintln!("Error: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
+    runtime(args);
 }
 
 #[tokio::main]
-async fn runtime() {
+async fn runtime(args: Args) {
     // The release builds CLI and Edge together, unifying ring and aws-lc
     // features. Select the Edge provider before constructing any TLS client.
     rustls::crypto::ring::default_provider()
@@ -1153,7 +1156,6 @@ async fn runtime() {
         astra_logging::LogInitConfig::new("info").with_service_name("astra-edge"),
     );
 
-    let args = Args::parse();
     let config = match resolve_config(args) {
         Ok(config) => config,
         Err(error) => {

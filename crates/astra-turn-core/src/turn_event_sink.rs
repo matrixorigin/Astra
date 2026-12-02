@@ -16,7 +16,7 @@ use astra_core::canonical_names::{append_unique_names, normalize_name_list};
 use astra_services::session_journal::ToolCallRecord;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Backpressure cap: oldest records are evicted when this is exceeded.
 const MAX_TOOL_RECORDS: usize = 200;
@@ -89,6 +89,7 @@ pub struct IncrementalTurnState {
     pub session_id: Mutex<Option<String>>,
     /// Run id from the first response event.
     pub run_id: Mutex<Option<String>>,
+    observed_settled_root_terminal: AtomicBool,
 }
 
 impl Default for IncrementalTurnState {
@@ -107,6 +108,7 @@ impl Default for IncrementalTurnState {
             tools_used: Mutex::new(Vec::new()),
             session_id: Mutex::new(None),
             run_id: Mutex::new(None),
+            observed_settled_root_terminal: AtomicBool::new(false),
         }
     }
 }
@@ -365,6 +367,28 @@ impl IncrementalTurnState {
         if guard.is_none() {
             *guard = Some(rid);
         }
+    }
+
+    /// Once the first-bound physical run has closed, local finalization cannot cancel it.
+    pub fn observe_settled_root_terminal(
+        &self,
+        accum: &crate::chat_turn_sse_dispatch::ChatTurnSseAccum,
+    ) {
+        use crate::chat_turn_sse_dispatch::DurableRunTerminalStatus;
+        if let Some(terminal) = accum.observed_root_terminal()
+            && (matches!(
+                terminal.status,
+                DurableRunTerminalStatus::Cancelled | DurableRunTerminalStatus::Completed
+            ) || accum.has_authoritative_failed_terminal())
+            && unwrap_lock(&self.run_id).as_deref() == Some(terminal.run_id.as_str())
+        {
+            self.observed_settled_root_terminal
+                .store(true, Ordering::Release);
+        }
+    }
+
+    pub fn observed_settled_root_terminal(&self) -> bool {
+        self.observed_settled_root_terminal.load(Ordering::Acquire)
     }
 
     /// Take a snapshot of the current state without consuming self.

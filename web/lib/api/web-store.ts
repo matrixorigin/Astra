@@ -1,3 +1,4 @@
+import { WebApiError } from "@/lib/api/errors";
 import type { StreamEventState } from "@/lib/api/stream-event-handler";
 import { appendRunFailure, resumeStreamProjection } from "@/lib/api/stream-event-helpers";
 import { AstraApiError, isArtifactPublicationV1 } from "@astra/sdk";
@@ -59,6 +60,7 @@ import {
   type ChatActiveRunRecord,
 } from "@/lib/api/active-run-merge";
 import { settleRuntimeCancel } from "@/lib/api/runtime-cancel-settlement";
+import { WEB_SESSION_READ_TIMEOUT_MS } from "@/lib/api/chat-read";
 
 type ChatRecord = ChatSummary & {
   createdAt: string;
@@ -68,6 +70,9 @@ type ChatRecord = ChatSummary & {
   streamProjection?: ChatStreamProjection;
   workspaceSelection?: WorkspaceSelection;
   activeRun?: ChatActiveRunRecord;
+  settledRun?: ChatDetail["settledRun"];
+  // An acknowledged local metadata edit fences older Session-missing reads, including A-B-A.
+  metadataRevision?: number;
   locallyStoppedRuns?: Record<string, string>;
   pendingTurn?: {
     messageId: string;
@@ -152,6 +157,7 @@ type Store = {
   projects: ProjectRecord[];
   chats: ChatRecord[];
   files: Record<string, KnowledgeFile[]>;
+  pendingSessionCreations?: Map<string, Promise<string>>;
 };
 
 const LOCAL_ACTIVE_RUN_GRACE_MS = 30_000;
@@ -161,7 +167,6 @@ const SESSION_SYNC_PAGE_SIZE = 200;
 const RUN_SYNC_PAGE_SIZE = 200;
 const CHAT_HISTORY_LIMIT = 200;
 const WEB_CHAT_SOURCE = "web_v1";
-const WEB_SESSION_READ_TIMEOUT_MS = 15_000;
 const SIDEBAR_RECENT_LIMIT = 80;
 const SIDEBAR_ARCHIVED_LIMIT = 50;
 const MAX_DEFERRED_INPUT_CHARS = 20_000;
@@ -183,7 +188,7 @@ export class ModelOfferingSelectionError extends Error {
 }
 
 function runtimeOperationError(operation: string, error: unknown) {
-  return new Error(`${operation}: ${runtimeErrorDetail(error)}`);
+  return new Error(`${operation}: ${runtimeErrorDetail(error)}`, { cause: error });
 }
 
 export function requireSelectedOfferingId(model?: string | null): string {
@@ -441,6 +446,7 @@ function publicActiveRun(
     ? normalizeNextEventIndex(projection.state.nextEventIndex) : null;
   return {
     runId: activeRun.runId,
+    clientMessageId: activeRun.clientMessageId,
     status: activeRun.status,
     waitingFor: activeRun.waitingFor ?? null,
     ...(assistant ? { assistantMessageId: assistant.id } : {}),
@@ -736,9 +742,10 @@ export function getChat(
 ): ChatDetail | null {
   const store = getStore(ownerUserId);
   const chat = store.chats.find((item) => item.id === chatId);
-  if (!chat) {
-    return null;
-  }
+  return chat ? chatDetail(store, chat) : null;
+}
+
+function chatDetail(store: Store, chat: ChatRecord): ChatDetail {
   const project = chat.projectId
     ? store.projects.find((item) => item.id === chat.projectId)
     : undefined;
@@ -753,6 +760,7 @@ export function getChat(
       model: chat.model ?? null,
     },
     messages: chat.messages,
+    settledRun: chat.settledRun,
     session: {
       chatId: chat.id,
       backendSessionId: chat.backendSessionId ?? null,
@@ -771,8 +779,9 @@ export async function getChatHydrated(
   ownerUserId: string,
   chatId: string,
   client?: WebRuntimeClient,
+  signal?: AbortSignal,
 ): Promise<ChatDetail | null> {
-  const canonicalId = await syncBackendTranscript(ownerUserId, chatId, client);
+  const canonicalId = await syncBackendTranscript(ownerUserId, chatId, client, signal);
   return getChat(ownerUserId, canonicalId ?? chatId);
 }
 
@@ -891,10 +900,10 @@ export function beginStreamingMessage(
     { sessionId: chat.backendSessionId ?? "", nextEventIndex: 0 });
 
   if (pendingUserMessage) {
-    chat.messages.push(assistantMessage);
+    chat.messages = [...chat.messages, assistantMessage];
     chat.pendingTurn = undefined;
   } else {
-    chat.messages.push(userMessage, assistantMessage);
+    chat.messages = [...chat.messages, userMessage, assistantMessage];
   }
   chat.lastMessageAt = timestamp;
   chat.lastMessagePreview = payload.content;
@@ -940,34 +949,7 @@ export function setChatActiveRun(
   return chat.activeRun;
 }
 
-/**
- * Merge a stream run update into an existing activeRun record, preserving
- * nextEventIndex for event replay continuity. Used by both store and React
- * hooks to ensure consistent activeRun state across layers.
- */
-export function mergeStreamRunUpdate(
-  run: {
-    runId: string;
-    status: string;
-    waitingFor?: string | null;
-    assistantMessageId?: string | null;
-    nextEventIndex?: number | null;
-  },
-  existingActiveRun: ChatDetail["activeRun"] | undefined,
-): NonNullable<ChatDetail["activeRun"]> {
-  const base = makeActiveRunRecord(
-    {
-      runId: run.runId,
-      status: run.status,
-      assistantMessageId: run.assistantMessageId,
-      nextEventIndex: run.nextEventIndex,
-      waitingFor: run.waitingFor,
-    },
-    "stream",
-  );
-
-  return mergeRunStreamBinding(base, existingActiveRun);
-}
+export { mergeStreamRunUpdate } from "@/lib/api/active-run-merge";
 
 function deferredRunInputIdempotencyKey(runId: string, userMessageId: string) {
   return `web-deferred:${runId}:${userMessageId}`;
@@ -975,6 +957,7 @@ function deferredRunInputIdempotencyKey(runId: string, userMessageId: string) {
 
 function streamingAssistantMessage(chat: ChatRecord, id: string, createdAt: string,
   binding: { sessionId: string; runId?: string; nextEventIndex: number }): ChatMessage {
+  chat.settledRun = undefined;
   discardChatStreamProjection(chat);
   chat.streamProjection = { assistantMessageId: id, sessionId: binding.sessionId, state: {
     assistantText: "", assistantRawText: "", reasoningText: "", lastStatus: "streaming",
@@ -1431,9 +1414,8 @@ export function updateStreamingAssistantMessage(
   return message;
 }
 
-// Metadata commits replace only the shell. In-flight readers can then reject
-// their old snapshot without another revision or cache; live Run/parser owners
-// retain their existing references. Async writers rebind after acknowledgement.
+// Metadata commits replace only the shell. In-flight readers keep the newer
+// metadata while live Run/parser owners retain their existing references.
 function commitChatMetadata(
   ownerUserId: string,
   original: Pick<ChatRecord, "id" | "backendSessionId">,
@@ -1443,7 +1425,8 @@ function commitChatMetadata(
   const index = store.chats.findIndex(chat => chat.id === original.id &&
     chat.backendSessionId === original.backendSessionId);
   if (index < 0) return false;
-  store.chats[index] = { ...store.chats[index], ...patch };
+  const current = store.chats[index];
+  store.chats[index] = { ...current, ...patch, metadataRevision: (current.metadataRevision ?? 0) + 1 };
   return true;
 }
 
@@ -1473,6 +1456,7 @@ export async function updateChatWorkspaceSelection(
   chatId: string,
   selection: WorkspaceSelection | null,
   client?: WebRuntimeClient,
+  signal?: AbortSignal,
 ) {
   const normalized: WorkspaceSelection | null =
     selection === null
@@ -1490,7 +1474,7 @@ export async function updateChatWorkspaceSelection(
   }
   const binding = { id: chat.id, backendSessionId: chat.backendSessionId };
   if (chat.backendSessionId) {
-    await updateBackendSessionWorkspaceSelection(chat, normalized, client);
+    await updateBackendSessionWorkspaceSelection(chat, normalized, client, signal);
   }
   if (!commitChatMetadata(ownerUserId, binding, { workspaceSelection: normalized ?? undefined })) return null;
   return getChat(ownerUserId, chatId);
@@ -1659,8 +1643,11 @@ export async function ensureChatBackendSession(
   params: {
     model?: string | null;
     runtime?: WebRuntimeClient;
+    signal?: AbortSignal;
   } = {},
 ): Promise<string> {
+  const { signal } = params;
+  signal?.throwIfAborted();
   const store = getStore(ownerUserId);
   const chat = store.chats.find((item) => item.id === chatId);
   if (!chat) {
@@ -1672,20 +1659,41 @@ export async function ensureChatBackendSession(
     return chat.backendSessionId;
   }
 
-  const binding = { id: chat.id, backendSessionId: chat.backendSessionId };
-  const model = requireSelectedOfferingId(params.model ?? chat.model);
-  const session = await createBackendSession({
-    chatId: chat.id,
-    title: chat.title,
-    projectId: chat.projectId,
-    model,
-    workspaceSelection: chat.workspaceSelection,
-    runtime: params.runtime,
-  });
-  if (!commitChatMetadata(ownerUserId, binding, { backendSessionId: session.sessionId })) {
-    throw new Error("The chat was deleted or rebound while its Session was being created.");
+  // A first turn can lose its observer while the Session insert is settling.
+  // All callers for this chat share the write and its eventual binding.
+  const pending = store.pendingSessionCreations ??= new Map();
+  let creation = pending.get(chatId);
+  if (!creation) {
+    const binding = { id: chat.id, backendSessionId: chat.backendSessionId };
+    creation = createBackendSession({
+      chatId: chat.id,
+      title: chat.title,
+      projectId: chat.projectId,
+      model: requireSelectedOfferingId(params.model ?? chat.model),
+      workspaceSelection: chat.workspaceSelection,
+      runtime: params.runtime,
+    }).then(({ sessionId }) => {
+      if (!commitChatMetadata(ownerUserId, binding, { backendSessionId: sessionId }) &&
+        !store.chats.some(current => current.id === chatId && current.backendSessionId === sessionId)) {
+        throw new Error("The chat was deleted or rebound while its Session was being created.");
+      }
+      return sessionId;
+    }).finally(() => pending.delete(chatId));
+    pending.set(chatId, creation);
   }
-  return session.sessionId;
+  if (!signal) return creation;
+
+  let detach!: () => void;
+  const detached = new Promise<never>((_, reject) => {
+    detach = () => reject(signal.reason);
+    signal.addEventListener("abort", detach, { once: true });
+    if (signal.aborted) detach();
+  });
+  try {
+    return await Promise.race([creation, detached]);
+  } finally {
+    signal.removeEventListener("abort", detach);
+  }
 }
 
 export function searchData(ownerUserId: string, query: string): SearchResponse {
@@ -1801,6 +1809,8 @@ function chatRecordFromBackendSession(
     streamProjection: existing?.streamProjection,
     workspaceSelection,
     activeRun: existing?.activeRun,
+    settledRun: existing?.backendSessionId === session.session_id ? existing.settledRun : undefined,
+    metadataRevision: existing?.metadataRevision,
     locallyStoppedRuns: existing?.locallyStoppedRuns,
     pendingTurn: existing?.pendingTurn,
   };
@@ -1965,6 +1975,7 @@ async function syncBackendSessions(
       backend: backendRun,
       backendRunStatuses,
     });
+    if (record.activeRun) record.settledRun = undefined;
     if (record.streamProjection?.state.runId && record.activeRun &&
       record.streamProjection.state.runId !== record.activeRun.runId) {
       discardChatStreamProjection(record);
@@ -2049,26 +2060,38 @@ function transcriptItemToMessage(
   };
 }
 
-async function syncBackendTranscript(ownerUserId: string, chatId: string, admittedClient?: WebRuntimeClient): Promise<string | undefined> {
+async function syncBackendTranscript(
+  ownerUserId: string,
+  chatId: string,
+  admittedClient?: WebRuntimeClient,
+  signal = AbortSignal.timeout(WEB_SESSION_READ_TIMEOUT_MS),
+): Promise<string | undefined> {
   const currentChat = () => getStore(ownerUserId).chats.find(item =>
     item.id === chatId || item.backendSessionId === chatId);
   const original = currentChat();
   const sessionId = original?.backendSessionId;
-  const runId = original?.activeRun?.runId;
-  const assistantId = original?.activeRun?.assistantMessageId;
+  const { runId, assistantMessageId, status, waitingFor, source } = original?.activeRun ?? {};
   const projection = original?.streamProjection;
   const messages = original?.messages;
   const pendingTurn = original?.pendingTurn;
-  // A detail read may overlap POST admission, a terminal, or another reader.
-  // Compare the entire existing continuation before publishing success/errors.
-  const stillCurrent = () => {
-    const current = currentChat();
-    return current === original && current?.backendSessionId === sessionId && current?.activeRun?.runId === runId &&
-      current?.activeRun?.assistantMessageId === assistantId && current?.streamProjection === projection &&
-      current?.messages === messages && current?.pendingTurn === pendingTurn;
-  };
+  // Directory refreshes can replace the shell while the conversation is unchanged.
+  const sameProjection = (current: ChatRecord | undefined) =>
+    current?.id === original?.id && current?.backendSessionId === sessionId &&
+    current?.activeRun?.runId === runId && current?.activeRun?.assistantMessageId === assistantMessageId &&
+    current?.activeRun?.status === status && current?.activeRun?.waitingFor === waitingFor &&
+    current?.activeRun?.source === source &&
+    current?.streamProjection === projection && current?.messages === messages && current?.pendingTurn === pendingTurn;
+  // A directory hint has no conversation or local Run control to displace.
+  const directoryOnly = (current: ChatRecord | undefined, resolvedSessionId = sessionId) =>
+    !!current?.backendSessionId && (!resolvedSessionId || current.backendSessionId === resolvedSessionId) &&
+    !projection && !pendingTurn && (!source || source === "backend_poll") &&
+    !current.streamProjection && !current.pendingTurn &&
+    (!current.activeRun || current.activeRun.source === "backend_poll" && !current.activeRun.assistantMessageId) &&
+    (original ? current.id === original.id && current.messages === messages :
+      current.messages.length === 0 && !current.settledRun);
   const client = admittedClient ?? await getRuntimeClient({ auth: "required", operation: "read selected conversation" });
-  if (!client || !stillCurrent()) return currentChat()?.id;
+  let current = currentChat();
+  if (!client || (!sameProjection(current) && !directoryOnly(current))) return current?.id;
 
   let backendSessionId = sessionId;
   if (!backendSessionId) {
@@ -2076,59 +2099,79 @@ async function syncBackendTranscript(ownerUserId: string, chatId: string, admitt
     // suffice to reject ambiguous aliases, without loading the directory.
     const { sessions } = await client.sdk.listRuntimeSessions(
       { source: WEB_CHAT_SOURCE, webChatId: chatId, limit: 2 },
-      { signal: AbortSignal.timeout(WEB_SESSION_READ_TIMEOUT_MS) },
+      { signal },
     ).catch((error) => {
       throw runtimeOperationError("Cannot resolve the selected Web chat", error);
     });
-    if (!stillCurrent()) return currentChat()?.id;
     const exact = sessions.find(session => session.session_id === chatId && isWebSession(session));
     const alias = sessions.length === 1 && isWebSession(sessions[0]) &&
       metadataString(sessions[0].metadata, "web_chat_id") === chatId ? sessions[0] : undefined;
     backendSessionId = (exact ?? alias)?.session_id;
+    current = currentChat();
+    if (!sameProjection(current) && (!backendSessionId || !directoryOnly(current, backendSessionId))) return current?.id;
     if (!backendSessionId) return;
   }
   let parsed;
   try {
-    const reusable = runId && publicActiveRun(original)?.nextEventIndex !== undefined;
+    const reusable = original && runId && publicActiveRun(original)?.nextEventIndex !== undefined;
     parsed = await client.sdk.getSessionConversation(backendSessionId, CHAT_HISTORY_LIMIT,
       reusable ? { runId, preserveTerminal: !isLocallyStoppedRun(original, runId, Date.now()) &&
-        !!original && hasContinuingStream(original) } : undefined);
+        hasContinuingStream(original) } : undefined, { signal });
   } catch (error) {
-    if (!stillCurrent()) return currentChat()?.id;
-    if ((error instanceof AstraApiError || error instanceof RuntimeClientError) && error.status === 404) {
-      const missing = currentChat();
-      if (missing?.backendSessionId === backendSessionId) {
-        discardChatStreamProjection(missing);
+    signal.throwIfAborted();
+    current = currentChat();
+    const projectionUnchanged = sameProjection(current);
+    if (!projectionUnchanged && !directoryOnly(current, backendSessionId)) return current?.id;
+    if (error instanceof AstraApiError && error.status === 404 && error.code === "session_not_found") {
+      if (current?.metadataRevision !== original?.metadataRevision) return current?.id;
+      if (current?.backendSessionId === backendSessionId) {
+        discardChatStreamProjection(current);
         const store = getStore(ownerUserId);
-        store.chats = store.chats.filter(item => item !== missing);
+        store.chats = store.chats.filter(item => item !== current);
       }
       return;
     }
     throw runtimeOperationError(`Cannot sync persisted transcript for session ${backendSessionId}`, error);
   }
-  if (!stillCurrent()) return currentChat()?.id;
+  signal.throwIfAborted();
+  const existing = currentChat();
+  const projectionUnchanged = sameProjection(existing);
+  if (!projectionUnchanged && !directoryOnly(existing, backendSessionId)) return existing?.id;
   if (parsed.session.session_id !== backendSessionId) {
     throw new Error("Conversation response does not match the selected Session.");
   }
-  const existing = currentChat();
+  if (!isWebSession(parsed.session)) return;
+  const root = parsed.selected_root;
+  const terminal = !!root && isTerminalChatRunStatus(root.status);
+  if (!projectionUnchanged) {
+    const listedRunId = existing?.activeRun?.runId;
+    const expectedRunId = listedRunId ?? runId;
+    if (expectedRunId && (root?.run_id !== expectedRunId || (!listedRunId && !terminal))) {
+      // The two reads overlap. Keep the published hint until a fresh conversation resolves their order.
+      throw new WebApiError(409, "The chat list changed during conversation recovery. Retry the read.", "stream_projection_busy");
+    }
+  }
   // A newly started POST has a parser before its Run identity arrives.
   const livePost = existing?.streamProjection;
   if (livePost?.writer && !livePost.writer.signal.aborted &&
-    !livePost.state.runId && !livePost.state.protocolError) return existing!.id;
-  const root = parsed.selected_root;
+    !livePost.state.runId && !livePost.state.protocolError) return existing?.id;
   const stopped = root && isLocallyStoppedRun(existing, root.run_id, Date.now());
   const continuing = existing && hasContinuingStream(existing);
   const warm = existing && root && root.run_id === runId && publicActiveRun(existing)?.nextEventIndex !== undefined &&
-    (!isTerminalChatRunStatus(root.status) || !stopped && continuing);
+    (!terminal || !stopped && continuing);
   // An omitted history is only valid for the exact reusable continuation.
   // Never turn it into an empty cold transcript after a local Stop/expiry.
   if (!parsed.history_loaded && !warm) return existing?.id;
   if (existing && !warm) discardChatStreamProjection(existing);
-  const record = chatRecordFromBackendSession(parsed.session, existing);
+  // A newer shell supplies metadata when the same conversation read completes.
+  const record = existing && existing !== original
+    ? { ...existing, backendSessionId }
+    : chatRecordFromBackendSession(parsed.session, existing);
   if (!record) return;
-  if (root && isTerminalChatRunStatus(root.status)) forgetLocallyStoppedRun(record, root.run_id);
+  if (root && terminal) forgetLocallyStoppedRun(record, root.run_id);
   const active = root && runBlocksChatTurn(root.status) && !stopped
-    ? makeActiveRunRecord({ runId: root.run_id, status: root.status, waitingFor: root.waiting_for }, "backend_poll")
+    ? makeActiveRunRecord({ runId: root.run_id, clientMessageId: root.client_message_id,
+        status: root.status, waitingFor: root.waiting_for }, "backend_poll")
     : undefined;
   const reconciled = mergeActiveRunRecord({
     existing: root?.run_id === existing?.activeRun?.runId ? existing?.activeRun : undefined,
@@ -2137,7 +2180,7 @@ async function syncBackendTranscript(ownerUserId: string, chatId: string, admitt
   if (warm) {
     // Stream terminal owns an unstopped continuation; cancellation keeps its
     // existing expiry rules even while the parser remains reusable.
-    record.activeRun = isTerminalChatRunStatus(root!.status) && !stopped && continuing
+    record.activeRun = terminal && !stopped && continuing
       ? existing.activeRun : reconciled;
     if (!record.activeRun) discardChatStreamProjection(record);
   } else {
@@ -2170,6 +2213,8 @@ async function syncBackendTranscript(ownerUserId: string, chatId: string, admitt
     record.lastMessageAt = latest?.createdAt ?? record.lastMessageAt;
     record.lastMessagePreview = latest?.content || record.lastMessagePreview;
   }
+  record.settledRun = terminal && !record.activeRun && !record.pendingTurn
+    ? { runId: root.run_id, clientMessageId: root.client_message_id } : undefined;
   const store = getStore(ownerUserId);
   const index = store.chats.findIndex(item => item.id === chatId || item.backendSessionId === backendSessionId);
   if (index < 0) store.chats.push(record);
@@ -2287,6 +2332,7 @@ async function updateBackendSessionWorkspaceSelection(
   chat: ChatRecord,
   selection: WorkspaceSelection | null,
   admittedClient?: WebRuntimeClient,
+  signal?: AbortSignal,
 ): Promise<void> {
   const sessionId = backendSessionIdForChat(chat);
   const client = admittedClient ?? await requireRuntimeClient({
@@ -2300,7 +2346,7 @@ async function updateBackendSessionWorkspaceSelection(
           ? workspaceSelectionMetadata(selection)
           : null,
       },
-    });
+    }, { signal });
   } catch (error) {
     throw runtimeOperationError(
       `Cannot update persisted session ${sessionId} workspace selection`,

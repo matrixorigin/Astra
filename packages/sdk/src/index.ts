@@ -81,6 +81,7 @@ export type {
   AgentInterruptedEvent,
   ToolApprovalRequestEvent,
   ApprovalRequiredEvent,
+  ApprovalResolvedEvent,
   UserPromptRequiredEvent,
   ToolExecutionStartedEvent,
   ToolOutputDeltaEvent,
@@ -461,12 +462,14 @@ export {
   isOwnedRunFinishedEvent, isRunTerminalStatus, requiresRunCompletionProjection, isRunFinalizationHint,
   parseSseDataEvents,
   readHttpErrorMessage,
+  startSseIdleTimeout,
 } from "./sse-client";
 export {
   extractJwtSubject,
   headersInitToRecord,
   isHeadersLike,
   methodCanHaveJson,
+  readAstraError,
   readAstraErrorDetail,
   utf8HeaderByteString,
 } from "./http";

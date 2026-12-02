@@ -134,6 +134,8 @@ pub struct HeadlessToolRoundCtx<'a, E: EdgeToolRoundRow> {
     /// never by adding their deferred names to the provider-visible allowlist.
     pub runtime_control_calls_by_id: &'a HashMap<String, RuntimeControlInvocationKind>,
     pub edge_tool_round: &'a [E],
+    /// Provider text emitted alongside these tool calls.
+    pub assistant_content: &'a str,
     pub reasoning_content: &'a str,
     pub reasoning_signature: &'a str,
     pub provider_continuation: Option<&'a Value>,
@@ -201,6 +203,7 @@ async fn prepare_headless_tool_round<'a, E: EdgeToolRoundRow>(
     physical_tool_calls: &'a [Value],
     logical_tool_calls: &'a [Value],
     edge_tool_round: &'a [E],
+    assistant_content: &str,
     reasoning_content: &str,
     reasoning_signature: &str,
     provider_continuation: Option<&Value>,
@@ -221,6 +224,7 @@ async fn prepare_headless_tool_round<'a, E: EdgeToolRoundRow>(
         reasoning_content,
         reasoning_signature,
         force_reasoning,
+        assistant_content,
     );
     if let Some(continuation) = provider_continuation {
         opening.assistant_message[astra_core::model_wire::responses::CONTINUATION_KEY] =
@@ -313,6 +317,7 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
         deferred_activations_by_call_id,
         runtime_control_calls_by_id,
         edge_tool_round,
+        assistant_content,
         reasoning_content,
         reasoning_signature,
         provider_continuation,
@@ -439,6 +444,7 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
         physical_tool_calls,
         logical_tool_calls,
         edge_tool_round,
+        assistant_content,
         reasoning_content,
         reasoning_signature,
         provider_continuation,
@@ -1430,6 +1436,7 @@ mod tests {
                 &prepared.edge_tool_round,
                 "",
                 "",
+                "",
                 Some(&continuation),
                 &prepared.pre_resolved_results,
                 &mut messages,
@@ -1733,6 +1740,7 @@ mod tests {
             &tool_calls,
             &tool_calls,
             &edge_tool_round,
+            "",
             "",
             "",
             Some(&continuation),
