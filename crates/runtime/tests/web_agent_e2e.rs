@@ -993,7 +993,7 @@ fn provider_gateway_reasoning_payload(
 }
 
 #[tokio::test]
-async fn primary_recovery_preserves_model_default_and_explicit_effort_on_the_wire() {
+async fn web_agent_primary_recovery_preserves_model_default_and_explicit_effort_on_the_wire() {
     init_env();
     for effort in [None, Some("medium")] {
         let question = "Calculate 2 + 3.";
