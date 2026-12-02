@@ -5963,7 +5963,10 @@ exec rg "$@""#,
                 format!("hit {}\n", "x".repeat(970)).repeat(32),
             )
             .unwrap();
-            let rg = write_fake_rg_script(Path::new(&bin), "rg -nH --null hit ignored.log\nexit 2");
+            let rg = write_fake_rg_script(
+                Path::new(&bin),
+                "rg --no-config -nH --null hit ignored.log\nexit 2",
+            );
             let ctx = crate::ToolContext::test(dir.path());
             let args = serde_json::json!({"pattern":"hit","output_mode":"content"});
             let result = grep_at_authorized_path_with_rg(
