@@ -1,5 +1,6 @@
 use astra_runtime_env::{
-    load_or_create_materialization_id_in_roots, materialization_id_path_in_state,
+    WORKSPACE_CHECKOUT_BINDING_MISMATCH, load_or_create_materialization_id_in_roots,
+    load_or_create_materialization_id_in_roots_classified, materialization_id_path_in_state,
 };
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -77,6 +78,17 @@ fn an_isolated_cache_cannot_replace_the_canonical_identity() {
         .unwrap_err();
     assert!(error.contains("does not match its canonical identity"));
     assert!(error.contains("cache is not the identity owner"));
+    // Only the checkout binding owner reports the rebind code.
+    assert_eq!(
+        load_or_create_materialization_id_in_roots_classified(
+            &workspace,
+            cache.path(),
+            device.path()
+        )
+        .unwrap_err()
+        .code(),
+        None
+    );
     assert!(error.contains("only this conflicting cache .id"));
     assert_eq!(
         fs::read_to_string(materialization_id_path_in_state(&workspace, device.path())).unwrap(),
@@ -149,7 +161,22 @@ fn a_replacement_directory_at_the_same_path_cannot_reuse_the_identity() {
                     .to_string()
             )
         );
-        assert!(error.contains("Keep device.id and login credentials"));
+        assert!(error.contains("Keep device.id; your existing sign-in is preserved"));
+        // #1341: a stale checkout binding is a local workspace problem. Text
+        // fallbacks (standalone Edge, lifecycle) must not label it as auth.
+        assert_ne!(
+            astra_core::classify_tool_output(&error),
+            astra_core::ErrorKind::Auth,
+            "{error}"
+        );
+        let typed = load_or_create_materialization_id_in_roots_classified(
+            &workspace,
+            cache.path(),
+            device.path(),
+        )
+        .unwrap_err();
+        assert_eq!(typed.code(), Some(WORKSPACE_CHECKOUT_BINDING_MISMATCH));
+        assert_eq!(typed.message(), error);
         assert_eq!(fs::read(&canonical_path).unwrap(), original_bytes);
         assert_eq!(
             fs::read_to_string(materialization_id_path_in_state(&workspace, cache.path())).unwrap(),
@@ -210,6 +237,21 @@ fn a_different_volume_with_the_same_inode_cannot_reuse_the_identity() {
     let error = load_or_create_materialization_id_in_roots(&workspace, cache.path(), device.path())
         .unwrap_err();
     assert!(error.contains("differs from its saved binding"));
+    assert_ne!(
+        astra_core::classify_tool_output(&error),
+        astra_core::ErrorKind::Auth,
+        "{error}"
+    );
+    assert_eq!(
+        load_or_create_materialization_id_in_roots_classified(
+            &workspace,
+            cache.path(),
+            device.path()
+        )
+        .unwrap_err()
+        .code(),
+        Some(WORKSPACE_CHECKOUT_BINDING_MISMATCH)
+    );
     assert_eq!(fs::read_to_string(binding_path).unwrap(), prior_binding);
     assert_eq!(fs::read_to_string(canonical_path).unwrap(), original);
 }
