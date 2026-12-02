@@ -1053,12 +1053,8 @@ fn unclaimed_relay_result(
     .with_execution_outcome_unknown()
 }
 
-fn edge_cancellation_result(
-    request: &ToolExecutionRequest,
-    binding: &astra_runtime_env::RunBinding,
-    cancelled_before_claim: bool,
-) -> astra_tools::ToolResult {
-    let side_effects_maybe = request
+fn edge_tool_may_have_side_effects(request: &ToolExecutionRequest) -> bool {
+    request
         .policy
         .resolved_provider_policy
         .as_ref()
@@ -1068,7 +1064,15 @@ fn edge_cancellation_result(
                     .is_read_only_for_recovery(&request.tool_name, Some(&request.args))
             },
             |policy| !policy.is_read_only(),
-        );
+        )
+}
+
+fn edge_cancellation_result(
+    request: &ToolExecutionRequest,
+    binding: &astra_runtime_env::RunBinding,
+    cancelled_before_claim: bool,
+) -> astra_tools::ToolResult {
+    let side_effects_maybe = edge_tool_may_have_side_effects(request);
     let (detail, next_action) = if side_effects_maybe {
         (
             "The tool may have changed state. Inspect the outcome before retrying.",
@@ -1276,6 +1280,10 @@ fn edge_transport_failure_result(
         metadata.remove("execution_started");
         metadata.remove("runtime_error");
         astra_tools::execution_outcome::insert_unknown_execution_fact(&mut metadata);
+        metadata.insert(
+            "side_effects_maybe".into(),
+            Value::Bool(edge_tool_may_have_side_effects(request)),
+        );
         metadata.insert(
             "outcome_certainty".to_string(),
             Value::String("unknown".to_string()),

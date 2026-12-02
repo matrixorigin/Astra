@@ -3912,6 +3912,80 @@ async fn edge_ws_result_preserves_tool_result_fields() {
 }
 
 #[tokio::test]
+async fn edge_ws_cancel_after_enqueue_reports_effect_risk_separately_from_execution() {
+    for (tool_name, args, side_effects_maybe) in [
+        ("list_dir", json!({"path": "."}), false),
+        ("bash", json!({"command": "touch file"}), true),
+    ] {
+        let pool = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        pool.register_with_capabilities(
+            "user-1",
+            "edge-selected",
+            Some("MacBook Pro".into()),
+            Some("/Users/test/project".into()),
+            Some(edge_runtime_environment_advertisement("edge-selected")),
+            None,
+            tx,
+        );
+        let service = ToolExecutionService::builder()
+            .edge_connection_pool(pool)
+            .edge_dispatch_service(Arc::new(StaticEdgeDispatch::no_result()))
+            .build();
+        let mut request = request(
+            tool_name,
+            WorkspaceBinding::edge_workspace(
+                "MacBook Pro",
+                "/Users/test/project",
+                WorkspaceAuthority::ReadWrite,
+            ),
+            ExecutorBinding::edge_agent(
+                "edge-selected",
+                "MacBook Pro",
+                ToolTransportKind::EdgeWs,
+                ExecutorStatus::Online,
+            ),
+        );
+        request.args = args;
+        let cancel = Arc::new(CancellationToken::new());
+        let cancel_for_task = cancel.clone();
+        let handle = tokio::spawn(async move {
+            service
+                .execute_with_cancel(
+                    request,
+                    &CountingLocalTransport::new(),
+                    Some(cancel_for_task),
+                )
+                .await
+        });
+
+        let mut queued = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("direct delivery should queue the admitted request")
+            .expect("Edge connection should remain live");
+        queued.mark_attempted();
+        cancel.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("cancelled delivery should resolve")
+            .unwrap();
+        assert!(result.is_error, "{result:?}");
+        assert!(
+            result.output.contains("cancelled after enqueue"),
+            "{result:?}"
+        );
+        let metadata = result.metadata.expect("uncertain delivery metadata");
+        assert_eq!(metadata["execution_fact"], "unknown");
+        assert_eq!(
+            metadata["side_effects_maybe"], side_effects_maybe,
+            "{tool_name}"
+        );
+        assert_eq!(metadata["retryable"], false);
+        assert!(!metadata.contains_key("execution_started"));
+    }
+}
+
+#[tokio::test]
 async fn dropped_unattempted_direct_request_records_nonexecution_receipt() {
     for receipt_result in [Ok(true), Ok(false), Err("receipt response lost")] {
         dropped_unattempted_direct_request_case(receipt_result).await;
