@@ -90,15 +90,17 @@ async fn await_tool_dispatch(
     cancel: Option<&CancellationToken>,
     dispatch: impl std::future::Future<Output = ToolResult>,
 ) -> ToolResult {
-    let mut started = false;
     let timed_dispatch = tokio::time::timeout(TOOL_TIMEOUT, async {
-        started = true;
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return crate::cancelled_tool_result(name, false);
+        }
         dispatch.await
     });
     let result = if let Some(token) = cancel {
         tokio::select! {
-            _ = token.cancelled() => None,
+            biased;
             result = timed_dispatch => Some(result),
+            _ = token.cancelled() => None,
         }
     } else {
         Some(timed_dispatch.await)
@@ -107,7 +109,6 @@ async fn await_tool_dispatch(
         || !astra_turn_types::classify_tool_idempotency(name, Some(args)).is_pure_read();
     match result {
         Some(Ok(result)) => result,
-        None if !started => crate::cancelled_tool_result(name, false),
         None => crate::cancelled_tool_result_without_receipt(
             format!("Tool '{name}' cancelled before completion"),
             side_effects_maybe(),
@@ -2055,6 +2056,33 @@ mod tests {
         assert_eq!(value["status"], "cancelled");
         assert_eq!(value["error_kind"], "cancelled");
         assert_eq!(value["retryable"], false);
+    }
+
+    #[tokio::test]
+    async fn dispatch_preserves_cancellation_before_start_and_a_ready_receipt_after_start() {
+        let args = serde_json::json!({});
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        for _ in 0..32 {
+            let result = await_tool_dispatch("write_file", &args, Some(&pre_cancelled), async {
+                panic!("pre-cancelled dispatch must not be polled");
+            })
+            .await;
+            assert_eq!(result.metadata.unwrap()["execution_fact"], "not_executed");
+        }
+
+        let cancel = CancellationToken::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let result = await_tool_dispatch("write_file", &args, Some(&cancel), async {
+            rx.await.expect("terminal receipt")
+        });
+        tokio::pin!(result);
+        assert!(futures::poll!(result.as_mut()).is_pending());
+        tx.send(ToolResult::text("written".into())).unwrap();
+        cancel.cancel();
+        let result = result.await;
+        assert!(!result.is_error);
+        assert_eq!(result.output, "written");
     }
 
     #[tokio::test]

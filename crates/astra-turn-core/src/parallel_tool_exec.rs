@@ -108,6 +108,15 @@ pub async fn acquire_tool_permit(
     deadline: Option<tokio::time::Instant>,
 ) -> Result<OwnedSemaphorePermit, ToolPermitError> {
     let start = Instant::now();
+    let interruption = || {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            Err(ToolPermitError::Cancelled)
+        } else if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            Err(ToolPermitError::DeadlineExceeded)
+        } else {
+            Ok(())
+        }
+    };
     let cancelled = async {
         match cancel {
             Some(token) => token.cancelled().await,
@@ -120,11 +129,17 @@ pub async fn acquire_tool_permit(
             None => std::future::pending().await,
         }
     };
-    let result = tokio::select! {
-        biased;
-        _ = cancelled => Err(ToolPermitError::Cancelled),
-        _ = expired => Err(ToolPermitError::DeadlineExceeded),
-        permit = semaphore.acquire_owned() => permit.map_err(|_| ToolPermitError::AdmissionClosed),
+    let result = match interruption() {
+        Err(error) => Err(error),
+        Ok(()) => tokio::select! {
+            biased;
+            _ = cancelled => Err(ToolPermitError::Cancelled),
+            _ = expired => Err(ToolPermitError::DeadlineExceeded),
+            // The timer can wake after the actual cutoff.
+            permit = semaphore.acquire_owned() => permit
+                .map_err(|_| ToolPermitError::AdmissionClosed)
+                .and_then(|permit| interruption().map(|()| permit)),
+        },
     };
     let outcome = match &result {
         Ok(_) => "acquired",
@@ -254,6 +269,23 @@ mod tests {
             "astra_tool_execution_attempts_total{outcome=\"closed\"}",
         );
         assert!(closed >= 1.0, "{rendered}");
+    }
+
+    #[test]
+    fn tool_admission_rejects_an_expired_deadline_before_the_timer_ticks() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let semaphore = Arc::new(Semaphore::new(1));
+            let past = tokio::time::Instant::now() - Duration::from_micros(1);
+            assert!(matches!(
+                acquire_tool_permit(semaphore.clone(), None, Some(past)).await,
+                Err(ToolPermitError::DeadlineExceeded)
+            ));
+            assert_eq!(semaphore.available_permits(), 1);
+        });
     }
 
     #[test]

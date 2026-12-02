@@ -41,6 +41,7 @@ use astra_turn_core::capability::Capability;
 use astra_turn_core::sync_utils::{
     rwlock_read_clone_or_default, rwlock_read_project_or_default, rwlock_write_reset_on_poison,
 };
+use astra_turn_core::tool::deferred_activation::RuntimeControlInvocationKind;
 use astra_turn_core::tool::schema::{
     prompt_schema_conflicting_tool_names, retain_tool_schemas_by_names, tool_schema_name,
 };
@@ -3235,6 +3236,19 @@ impl RuntimeToolExecutor {
         self.cancel_token.as_deref()
     }
 
+    pub(crate) fn invocation_deadline(
+        &self,
+        control: Option<RuntimeControlInvocationKind>,
+    ) -> Option<std::time::Instant> {
+        self.admitted_execution_deadline.map(|deadline| {
+            if control == Some(RuntimeControlInvocationKind::WorkSettlement) {
+                deadline.monotonic_deadline()
+            } else {
+                deadline.monotonic_work_deadline()
+            }
+        })
+    }
+
     pub fn with_admitted_execution_deadline(
         mut self,
         deadline: Option<astra_services::runs::ExecutionDeadlineAuthority>,
@@ -3641,9 +3655,7 @@ impl RuntimeToolExecutor {
             name,
             args,
         );
-        request.policy.admission_deadline = self
-            .admitted_execution_deadline
-            .map(|deadline| deadline.monotonic_work_deadline());
+        request.policy.admission_deadline = self.invocation_deadline(None);
         request.policy.execution_deadline_unix_ms = self
             .admitted_execution_deadline
             .map(|deadline| deadline.work_deadline_unix_ms);
@@ -3697,9 +3709,7 @@ impl RuntimeToolExecutor {
         let mut request = self
             .execution_binding
             .tool_execution_request_for_invocation(identity, name, args);
-        request.policy.admission_deadline = self
-            .admitted_execution_deadline
-            .map(|deadline| deadline.monotonic_work_deadline());
+        request.policy.admission_deadline = self.invocation_deadline(None);
         request.policy.execution_deadline_unix_ms = self
             .admitted_execution_deadline
             .map(|deadline| deadline.work_deadline_unix_ms);
@@ -4017,13 +4027,7 @@ impl RuntimeToolExecutor {
             // Edge execution ceiling; no later policy may widen it.
             request.workspace.authority = WorkspaceAuthority::ReadOnly;
         }
-        if runtime_control_kind
-            == Some(astra_turn_core::tool::deferred_activation::RuntimeControlInvocationKind::WorkSettlement)
-        {
-            request.policy.admission_deadline = self
-                .admitted_execution_deadline
-                .map(|deadline| deadline.monotonic_deadline());
-        }
+        request.policy.admission_deadline = self.invocation_deadline(runtime_control_kind);
         // This path owns the full durable admission/route state machine. Keep
         // that large future out of the caller future's inline state: server
         // SSE runs on a bounded Tokio worker stack, and embedding all route

@@ -153,13 +153,19 @@ pub(super) fn apply_runtime_tool_result(
 pub(super) fn capacity_wait_failure(
     name: &str,
     error: astra_turn_core::parallel_tool_exec::ToolPermitError,
+    run_deadline: Option<std::time::Instant>,
 ) -> astra_tools::ToolResult {
     use astra_core::ErrorKind;
     use astra_turn_core::parallel_tool_exec::ToolPermitError;
 
     let (kind, retryable) = match error {
         ToolPermitError::Cancelled => return astra_tools::cancelled_tool_result(name, false),
-        ToolPermitError::DeadlineExceeded => (ErrorKind::ToolTimeout, false),
+        ToolPermitError::DeadlineExceeded => {
+            if let Some(result) = astra_tools::dispatch_deadline_result(run_deadline, false) {
+                return result.with_execution_not_started();
+            }
+            (ErrorKind::ToolTimeout, false)
+        }
         ToolPermitError::AdmissionClosed => (ErrorKind::ResourceLimit, true),
     };
     let mut fields = Map::from_iter([

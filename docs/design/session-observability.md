@@ -309,8 +309,9 @@ remains unknown. Undispatched and unknown executions stay outside ledger
 execution failure counts.
 
 CLI and headless tool batches use a cancellation-aware wait for shared
-execution capacity. A call that expires or is cancelled while waiting settles
-without dispatch. A terminal Edge callback does not need a new execution permit.
+execution capacity. Headless admission uses the earlier of the step and run
+cutoffs. An expired or cancelled admission settles without dispatch, even
+when a permit is available. A terminal Edge callback needs no execution permit.
 
 A tool's concurrent batch identity comes from the scheduler that dispatched
 it. Multiple calls in one model round can span several independent batches or
