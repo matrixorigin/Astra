@@ -4082,19 +4082,24 @@ impl GrepBackend<'_> {
 
 async fn run_grep_with_preferred_backend_program<'a>(
     program: &'a str,
-    request: &GrepRequest<'_>,
+    request: &mut GrepRequest<'_>,
     cancel_token: Option<&CancellationToken>,
     prefer_rg: bool,
 ) -> Result<(ReadOnlyCommandOutput, GrepBackend<'a>), String> {
     let backend = if request.multiline {
         GrepBackend::LocalMultiline
     } else {
-        let rg = GrepBackend::Ripgrep(program);
-        if prefer_rg
-            && let Ok(output) = rg.run(request, cancel_token).await
-            && !should_fallback_from_rg_grep_output(&output)
-        {
-            return Ok((output, rg));
+        if prefer_rg {
+            let rg = GrepBackend::Ripgrep(program);
+            if let Ok(output) = rg.run(request, cancel_token).await
+                && !should_fallback_from_rg_grep_output(&output)
+            {
+                return Ok((output, rg));
+            }
+            if let grep_capture::Projection::Index(cache) = &mut request.projection {
+                // Discard bodies and byte charges together with the failed scan's index.
+                *cache = Default::default();
+            }
         }
         GrepBackend::SystemGrep
     };
@@ -5946,6 +5951,69 @@ exec rg "$@""#,
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn fallback_serves_a_cacheable_page_in_one_grep_scan() {
+        const FIXTURE: &str = "ASTRA_TEST_GREP_FALLBACK_BIN";
+        if let Some(bin) = std::env::var_os(FIXTURE) {
+            let dir = tempdir().unwrap();
+            let row = format!("hit {}", "v".repeat(800));
+            std::fs::write(dir.path().join("visible.log"), format!("{row}\n").repeat(2)).unwrap();
+            std::fs::write(dir.path().join(".astraignore"), "ignored.log\n").unwrap();
+            std::fs::write(
+                dir.path().join("ignored.log"),
+                format!("hit {}\n", "x".repeat(970)).repeat(32),
+            )
+            .unwrap();
+            let rg = write_fake_rg_script(Path::new(&bin), "rg -nH --null hit ignored.log\nexit 2");
+            let ctx = crate::ToolContext::test(dir.path());
+            let args = serde_json::json!({"pattern":"hit","output_mode":"content"});
+            let result = grep_at_authorized_path_with_rg(
+                &ctx,
+                &args,
+                dir.path(),
+                rg.to_str().unwrap(),
+                true,
+            )
+            .await;
+            assert!(!result.is_error, "{}", result.output);
+            assert_eq!(
+                result.output.trim(),
+                format!("visible.log:1:{row}\nvisible.log:2:{row}")
+            );
+            return;
+        }
+
+        if !ripgrep_available() {
+            return;
+        }
+        // Only the child search should see the instrumented system grep.
+        let bin = tempdir().unwrap();
+        let wrapper = write_fake_rg_script(
+            bin.path(),
+            r#"echo scan >> "$0.calls"
+command -p grep "$@""#,
+        );
+        std::fs::rename(wrapper, bin.path().join("grep")).unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        let search_path =
+            std::iter::once(bin.path().to_owned()).chain(std::env::split_paths(&path));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "shell_ops::tests::fallback_serves_a_cacheable_page_in_one_grep_scan",
+            ])
+            .env(FIXTURE, bin.path())
+            .env("PATH", std::env::join_paths(search_path).unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            std::fs::read_to_string(bin.path().join("grep.calls")).unwrap(),
+            "scan\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn directory_page_uses_one_revision_of_a_replayed_file() {
         if !ripgrep_available() {
             return;
@@ -6474,7 +6542,7 @@ printf 'probe.txt\0%s\n' '1:needle'
         );
         let workspace = tempdir().unwrap();
         std::fs::write(workspace.path().join("sample.txt"), "needle\n").unwrap();
-        let request = GrepRequest {
+        let mut request = GrepRequest {
             projection: Default::default(),
             deadline: tokio::time::Instant::now() + GREP_TIMEOUT,
             workspace_root: workspace.path(),
@@ -6494,7 +6562,7 @@ printf 'probe.txt\0%s\n' '1:needle'
 
         let (output, backend) = run_grep_with_preferred_backend_program(
             fake_rg.to_str().unwrap(),
-            &request,
+            &mut request,
             None,
             true,
         )
@@ -7364,7 +7432,7 @@ exec sleep 15
         std::fs::write(external.join("visible.txt"), "scope-evidence\n").unwrap();
         std::fs::write(external.join("node_modules/hidden.txt"), "scope-evidence\n").unwrap();
         let target = external.to_str().unwrap();
-        let request = GrepRequest {
+        let mut request = GrepRequest {
             projection: Default::default(),
             deadline: tokio::time::Instant::now() + GREP_TIMEOUT,
             workspace_root: &workspace,
@@ -7385,7 +7453,7 @@ exec sleep 15
         let missing_rg = missing_rg.to_str().unwrap();
         for (program, prefer_rg) in [("rg", true), ("rg", false), (missing_rg, true)] {
             let (output, backend) =
-                run_grep_with_preferred_backend_program(program, &request, None, prefer_rg)
+                run_grep_with_preferred_backend_program(program, &mut request, None, prefer_rg)
                     .await
                     .unwrap();
             assert_eq!(output.exit_code, 0, "{}", output.stderr);
