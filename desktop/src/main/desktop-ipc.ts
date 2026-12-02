@@ -13,18 +13,16 @@ export class DesktopIpc {
     this.registerCommands('astra:browser.', browser)
   }
 
-  nextRevision(): number {
-    return ++this.revision
-  }
-
-  async publishSnapshot(read: () => Promise<DesktopSnapshot>): Promise<void> {
-    if (!this.availableWindow()) return
-    this.send('astra:snapshot', await read())
+  versionSnapshot(snapshot: Omit<DesktopSnapshot, 'revision'>, publish: boolean): DesktopSnapshot {
+    // Build and send in the same turn so a newer delta cannot overtake this snapshot.
+    const versioned = { ...snapshot, revision: ++this.revision }
+    if (publish) this.send('astra:snapshot', versioned)
+    return versioned
   }
 
   publishAstraEvent(conversationId: string, method: string, params: Record<string, unknown>, delta?: MessageStreamDelta): void {
     const event: AstraEvent = { conversationId, method, params }
-    if (delta) event.messageDelta = { ...delta, revision: this.nextRevision() }
+    if (delta) event.messageDelta = { ...delta, revision: ++this.revision }
     this.send('astra:event', event)
   }
 

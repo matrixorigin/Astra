@@ -3,6 +3,7 @@ import type { DesktopApi } from '@shared/types'
 
 const api: DesktopApi = {
   getSnapshot: () => ipcRenderer.invoke('astra:getSnapshot'),
+  refreshSnapshot: () => ipcRenderer.invoke('astra:refreshSnapshot'),
   requestDocumentsAccess: () => ipcRenderer.invoke('astra:requestDocumentsAccess'),
   openFileAccessSettings: () => ipcRenderer.invoke('astra:openFileAccessSettings'),
   dismissFileAccessGuide: () => ipcRenderer.invoke('astra:dismissFileAccessGuide'),

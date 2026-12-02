@@ -1,6 +1,10 @@
-import { describe, expect, it } from 'vitest'
-import type { AstraEvent, Conversation, DesktopSnapshot, MessageStreamDelta } from '../src/shared/types'
+import type { BrowserWindow } from 'electron'
+import { describe, expect, it, vi } from 'vitest'
+import type { Approval, AstraEvent, Conversation, DesktopSnapshot, MessageStreamDelta } from '../src/shared/types'
+import { DesktopIpc } from '../src/main/desktop-ipc'
 import { acceptSnapshot, applyMessageDelta } from '../src/renderer/streamed-messages'
+
+vi.mock('electron', () => ({ ipcMain: {} }))
 
 const now = '2026-12-01T10:00:00.000Z'
 
@@ -31,6 +35,38 @@ function event(delta: Partial<MessageStreamDelta> & { revision: number }): Astra
 }
 
 describe('desktop message deltas', () => {
+  it('publishes an approval snapshot before a concurrent text delta can supersede it', async () => {
+    let current = snapshot()
+    const delivery: string[] = []
+    const window = {
+      isDestroyed: () => false,
+      webContents: {
+        send(channel: string, payload: DesktopSnapshot | AstraEvent) {
+          delivery.push(channel)
+          current = channel === 'astra:snapshot'
+            ? acceptSnapshot(current, payload as DesktopSnapshot)
+            : applyMessageDelta(current, payload as AstraEvent)!
+        },
+      },
+    } as unknown as BrowserWindow
+    const ipc = new DesktopIpc(() => window)
+    current = ipc.versionSnapshot(current, false)
+    const approval = { id: 'approval', conversationId: 'chat' } as Approval
+
+    const publish = (async () => {
+      await Promise.resolve()
+      ipc.versionSnapshot({ ...snapshot(), approvals: [approval] }, true)
+    })()
+    queueMicrotask(() => ipc.publishAstraEvent('chat', 'item/agentMessage/delta', {}, {
+      messageId: 'response', updatedAt: now, offset: 0, text: 'Hello',
+    }))
+    await publish
+
+    expect(delivery).toEqual(['astra:snapshot', 'astra:event'])
+    expect(current.approvals).toEqual([approval])
+    expect(current.conversations[0].messages[1].text).toBe('Hello')
+  })
+
   it('renders a long response without refreshing the history between increments', () => {
     const initial = snapshot()
     let current: DesktopSnapshot | null = initial

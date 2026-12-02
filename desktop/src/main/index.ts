@@ -260,7 +260,7 @@ function activeConversation(): Conversation | null {
   return data.conversations.find((item) => item.id === id) || null
 }
 
-async function snapshot(): Promise<DesktopSnapshot> {
+async function snapshot(publish = false): Promise<DesktopSnapshot> {
   const data = await store.load()
   await conversationPersistence.recoverImportedWorkspaces()
   await conversationPersistence.hydrate()
@@ -282,7 +282,7 @@ async function snapshot(): Promise<DesktopSnapshot> {
       : work)
     await store.save()
   }
-  return {
+  return desktopIpc.versionSnapshot({
     auth,
     collaborationTasks: data.collaborationTasks,
     build: { commit: buildInfo.commit, time: buildInfo.time, appVersion: app.getVersion() },
@@ -299,18 +299,17 @@ async function snapshot(): Promise<DesktopSnapshot> {
     update: updateService?.snapshot(),
     runningConversationIds: runningConversationIds(),
     quietConversationIds: [...activeTurns.values()].filter((turn) => turn.quiet).map((turn) => turn.conversationId),
-    revision: desktopIpc.nextRevision(),
     approvals: [...approvals.values()].map(({ approval }) => approval),
     notifications: notificationCenter.snapshot(),
     automation: currentAutomationState(),
     codexImport: data.codexImport || null,
     fileAccess: currentFileAccess(data.fileAccessGuideCompleted),
     settings: data.settings,
-  }
+  }, publish)
 }
 
-function broadcast(): Promise<void> {
-  return desktopIpc.publishSnapshot(snapshot)
+async function broadcast(): Promise<void> {
+  if (window && !window.isDestroyed()) await snapshot(true)
 }
 
 function setRunning(): void {
@@ -2612,7 +2611,8 @@ function desktopCommands(): DesktopCommands {
     resize: (bounds) => browser().resize(bounds),
   }
   return {
-    getSnapshot: snapshot,
+    getSnapshot: () => snapshot(),
+    refreshSnapshot: broadcast,
     requestDocumentsAccess,
     openFileAccessSettings: async () => {
       if (process.platform === 'darwin') await openFilesAndFoldersSettings((url) => shell.openExternal(url))

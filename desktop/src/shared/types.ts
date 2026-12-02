@@ -914,6 +914,7 @@ export interface DesktopSnapshot {
 
 export type DesktopApi = {
   getSnapshot(): Promise<DesktopSnapshot>
+  refreshSnapshot(): Promise<void>
   requestDocumentsAccess(): Promise<FileAccessSnapshot>
   openFileAccessSettings(): Promise<void>
   dismissFileAccessGuide(): Promise<FileAccessSnapshot>

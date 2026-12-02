@@ -877,9 +877,7 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange }: WorkspaceAppProps) {
 
   const refresh = useCallback(async () => {
     try {
-      const next = await window.astraDesktop.getSnapshot()
-      setSnapshot((current) => acceptSnapshot(current, next))
-      setAutomation(next.automation)
+      await window.astraDesktop.refreshSnapshot()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     }
@@ -1817,7 +1815,7 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange }: WorkspaceAppProps) {
           <UsageDashboard
             snapshot={snapshot}
             onBack={() => setView('chat')}
-            onRefresh={() => window.astraDesktop.getSnapshot().then(setSnapshot)}
+            onRefresh={refresh}
             onSelectConversation={(id) => {
               setView('chat')
               void execute(() => window.astraDesktop.selectConversation(id))

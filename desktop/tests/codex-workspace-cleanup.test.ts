@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -22,7 +22,8 @@ function legacyGitCopy(root: string, name: string) {
   git(source, 'config', 'user.email', 'test@example.invalid')
   git(source, 'add', '.')
   git(source, 'commit', '--quiet', '-m', 'Initial')
-  cpSync(source, copy, { recursive: true, dereference: true })
+  mkdirSync(container, { recursive: true })
+  git(source, 'clone', '--quiet', '--no-local', source, copy)
   writeFileSync(path.join(container, 'import.json'), `${JSON.stringify({
     version: 1,
     sourcePath: source,
