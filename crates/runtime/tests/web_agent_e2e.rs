@@ -993,6 +993,55 @@ fn provider_gateway_reasoning_payload(
 }
 
 #[tokio::test]
+async fn web_agent_primary_recovery_preserves_model_default_and_explicit_effort_on_the_wire() {
+    init_env();
+    for effort in [None, Some("medium")] {
+        let question = "Calculate 2 + 3.";
+        let (app, gateway, _inference) = build_native_test_state(vec![ProviderScript::new(
+            "recover after provisional reasoning without a delivered answer",
+            move |request| primary_request_for(request, question),
+            vec![
+                ProviderResponse::Stream {
+                    content_type: "text/event-stream",
+                    chunks: vec![b"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Thinking\"}}]}\n\n".to_vec()],
+                    release_before_chunk: None,
+                },
+                ProviderResponse::OpenAi(json!({
+                    "choices": [{"index":0,"message":{"role":"assistant","content":"5"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":20,"completion_tokens":1,"total_tokens":21}
+                })),
+            ],
+        )]).await;
+        let mut payload = provider_gateway_reasoning_payload(
+            &gateway.base_url,
+            question,
+            effort,
+            Some(json!({"protocol":"reasoning_effort","supported_efforts":["low","medium"]})),
+        );
+        if effort.is_none() {
+            payload["context"] = json!({"thinking":{"mode":"model_default"}});
+        }
+        let events = provider_sessionless_stream_collect(&app, payload).await;
+        assert!(
+            find_events(&events, "turn_complete")
+                .iter()
+                .any(|event| event["assistant_text"] == "5"),
+            "{events:?}"
+        );
+        let requests = gateway.requests.lock().await;
+        let fields: Vec<_> = requests
+            .iter()
+            .filter(|request| primary_request_for(request, question))
+            .map(|request| request.body.get("reasoning_effort"))
+            .collect();
+        let expected = effort.map(|level| json!(level));
+        assert_eq!(fields, [expected.as_ref(), expected.as_ref()]);
+        drop(requests);
+        gateway.assert_complete();
+    }
+}
+
+#[tokio::test]
 async fn provider_gateway_reasoning_efforts_reach_model_and_complete() {
     init_env();
     let scripts = ["low", "high", "max"].map(|effort| {

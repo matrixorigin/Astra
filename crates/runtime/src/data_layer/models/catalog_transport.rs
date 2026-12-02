@@ -5,11 +5,12 @@
 
 use astra_core::{ErrorResponse, error_response_coded};
 use astra_server_types::{
-    MODEL_CATALOG_VERSION, MODEL_CATALOG_VERSION_HEADER, MODEL_CATALOG_VERSION_V2,
+    GENESIS_REASONING_EFFORTS_FEATURE, MODEL_CATALOG_FEATURES_HEADER, MODEL_CATALOG_VERSION,
+    MODEL_CATALOG_VERSION_HEADER, MODEL_CATALOG_VERSION_V2,
 };
 use astra_services::models::{
-    ModelAccessProjectionResponse, ModelAccessProjectionResponseV2, ModelListPageResponse,
-    ModelListPageResponseV2,
+    ModelAccessProjectionResponse, ModelAccessProjectionResponseV2, ModelListItemResponse,
+    ModelListPageResponse, ModelListPageResponseV2,
 };
 use axum::{
     Json,
@@ -24,7 +25,7 @@ use serde::Serialize;
 #[derive(Clone, Copy)]
 pub(super) enum CatalogVersion {
     V2,
-    V3,
+    V3 { genesis_efforts: bool },
 }
 
 impl CatalogVersion {
@@ -39,7 +40,15 @@ impl CatalogVersion {
                 Some(value) if value == MODEL_CATALOG_VERSION_V2.as_bytes() => {
                     return Ok(Self::V2);
                 }
-                Some(value) if value == MODEL_CATALOG_VERSION.as_bytes() => return Ok(Self::V3),
+                Some(value) if value == MODEL_CATALOG_VERSION.as_bytes() => {
+                    let genesis_efforts = headers
+                        .get_all(MODEL_CATALOG_FEATURES_HEADER)
+                        .iter()
+                        .filter_map(|value| value.to_str().ok())
+                        .flat_map(|features| features.split(','))
+                        .any(|feature| feature.trim() == GENESIS_REASONING_EFFORTS_FEATURE);
+                    return Ok(Self::V3 { genesis_efforts });
+                }
                 _ => {}
             }
         }
@@ -62,26 +71,44 @@ impl CatalogVersion {
             header::VARY,
             HeaderValue::from_static(MODEL_CATALOG_VERSION_HEADER),
         );
+        headers.append(
+            header::VARY,
+            HeaderValue::from_static(MODEL_CATALOG_FEATURES_HEADER),
+        );
         response
     }
 
-    pub(super) fn models(self, page: ModelListPageResponse) -> Response {
+    fn project_v3_items(items: &mut [ModelListItemResponse], genesis_efforts: bool) {
+        if !genesis_efforts {
+            for item in items {
+                item.omit_genesis_picker_controls();
+            }
+        }
+    }
+
+    pub(super) fn models(self, mut page: ModelListPageResponse) -> Response {
         match self {
             Self::V2 => self.response(
                 MODEL_CATALOG_VERSION_V2,
                 ModelListPageResponseV2::from(page),
             ),
-            Self::V3 => self.response(MODEL_CATALOG_VERSION, page),
+            Self::V3 { genesis_efforts } => {
+                Self::project_v3_items(&mut page.items, genesis_efforts);
+                self.response(MODEL_CATALOG_VERSION, page)
+            }
         }
     }
 
-    pub(super) fn access(self, page: ModelAccessProjectionResponse) -> Response {
+    pub(super) fn access(self, mut page: ModelAccessProjectionResponse) -> Response {
         match self {
             Self::V2 => self.response(
                 MODEL_CATALOG_VERSION_V2,
                 ModelAccessProjectionResponseV2::from(page),
             ),
-            Self::V3 => self.response(MODEL_CATALOG_VERSION, page),
+            Self::V3 { genesis_efforts } => {
+                Self::project_v3_items(&mut page.offerings, genesis_efforts);
+                self.response(MODEL_CATALOG_VERSION, page)
+            }
         }
     }
 }

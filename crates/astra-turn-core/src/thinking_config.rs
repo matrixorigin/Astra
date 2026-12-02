@@ -575,22 +575,22 @@ pub struct ThinkingOption {
     pub is_default: bool,
 }
 
-/// Returns thinking options for a model based on its probed `thinking_capability`.
-///
-/// - `"both"` → Normal / Thinking picker (provider-appropriate format).
-/// - `"effort_only"` → Low / High / Max effort without Normal.
-/// - `"native_only"` → no picker (always thinks, no control).
-/// - `"none"` → no picker (doesn't think).
-/// - `None` (unprobed) → no picker (safe default until probed).
+/// Return the selectable controls for the observed capability and protocol,
+/// restricted to the offering's declared efforts when present.
 pub fn thinking_options(
     provider: Option<&str>,
     thinking_capability: Option<&str>,
     protocol: astra_core::model_wire::thinking::ThinkingProtocol,
+    supported_efforts: Option<&[String]>,
 ) -> Vec<ThinkingOption> {
     let options = match thinking_capability {
         Some("both" | "effort_only")
             if protocol
-                == astra_core::model_wire::thinking::ThinkingProtocol::ResponsesReasoning =>
+                == astra_core::model_wire::thinking::ThinkingProtocol::ResponsesReasoning
+                || (thinking_capability == Some("effort_only")
+                    && protocol
+                        == astra_core::model_wire::thinking::ThinkingProtocol::ReasoningEffort
+                    && supported_efforts.is_some()) =>
         {
             let mut options = vec![ThinkingOption {
                 label: "Model default",
@@ -661,6 +661,7 @@ pub fn thinking_options(
                 protocol,
             )
         })
+        .filter(|option| option.config.is_within_declared_efforts(supported_efforts))
         .collect()
 }
 
@@ -772,6 +773,27 @@ pub fn strip_think_tags(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn declared_chat_efforts_offer_default_and_only_supported_depths() {
+        let allowed = vec!["medium".to_owned(), "max".to_owned()];
+        let protocol = astra_core::model_wire::thinking::ThinkingProtocol::ReasoningEffort;
+        let options = super::thinking_options(
+            Some("openai"),
+            Some("effort_only"),
+            protocol,
+            Some(&allowed),
+        );
+        let labels: Vec<_> = options.iter().map(|option| option.label).collect();
+        assert_eq!(labels, ["Model default", "Medium", "Max"]);
+        for (option, expected) in options.iter().zip([None, Some("medium"), Some("max")]) {
+            let mut body = serde_json::json!({});
+            option.config.apply_openai_protocol(&mut body, protocol);
+            assert_eq!(
+                body.get("reasoning_effort").map(|v| v.as_str().unwrap()),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn shared_reasoning_requirement_preserves_every_model_control() {
@@ -817,10 +839,8 @@ mod tests {
             Some("chatgpt"),
             Some("effort_only"),
             ThinkingProtocol::ResponsesReasoning,
-        )
-        .into_iter()
-        .filter(|option| option.config.is_within_declared_efforts(Some(&allowed)))
-        .collect();
+            Some(&allowed),
+        );
         assert_eq!(
             options.iter().map(|o| o.config.clone()).collect::<Vec<_>>(),
             vec![
@@ -838,9 +858,9 @@ mod tests {
             Some("openai"),
             Some("both"),
             ThinkingProtocol::ResponsesReasoning,
+            Some(&allowed),
         )
         .into_iter()
-        .filter(|option| option.config.is_within_declared_efforts(Some(&allowed)))
         .map(|option| option.config)
         .collect();
         assert_eq!(
@@ -1184,7 +1204,7 @@ mod tests {
             ),
             ("openai", None, ThinkingProtocol::ReasoningEffort, vec![]),
         ] {
-            let options = thinking_options(Some(provider), capability, protocol);
+            let options = thinking_options(Some(provider), capability, protocol, None);
             assert_eq!(
                 options
                     .into_iter()
@@ -1314,7 +1334,7 @@ mod tests {
     fn binary_on_preserves_exact_wire_and_rejects_effort() {
         use astra_core::model_wire::thinking::ThinkingProtocol;
         for protocol in [ThinkingProtocol::EnableThinking, ThinkingProtocol::Moonshot] {
-            let options = thinking_options(Some("openai"), Some("both"), protocol);
+            let options = thinking_options(Some("openai"), Some("both"), protocol, None);
             assert_eq!(
                 options
                     .iter()
