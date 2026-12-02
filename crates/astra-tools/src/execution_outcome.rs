@@ -131,6 +131,13 @@ pub fn insert_producer_execution_fact(
 /// Preserve known startup, but never let a stale rejection claim that an
 /// invocation with an unknown outcome definitely did not start.
 pub fn insert_unknown_execution_fact(metadata: &mut serde_json::Map<String, Value>) {
+    // Re-normalizing an unresolved producer result must retain its independent
+    // effect evidence. A stale pre-dispatch rejection cannot supply that fact.
+    let known_no_effects = metadata.get("execution_fact").and_then(Value::as_str)
+        == Some("unknown")
+        && metadata.get("side_effects_maybe").and_then(Value::as_bool) == Some(false)
+        && metadata.get("execution_started").and_then(Value::as_bool) != Some(false)
+        && metadata.get("disposition").and_then(Value::as_str) != Some("rejected");
     if metadata.get("execution_started").and_then(Value::as_bool) == Some(false) {
         metadata.remove("execution_started");
     }
@@ -153,7 +160,7 @@ pub fn insert_unknown_execution_fact(metadata: &mut serde_json::Map<String, Valu
         metadata.remove("runtime_error");
     }
     metadata.insert("execution_fact".into(), Value::String("unknown".into()));
-    metadata.insert("side_effects_maybe".into(), Value::Bool(true));
+    metadata.insert("side_effects_maybe".into(), Value::Bool(!known_no_effects));
     metadata.insert("retryable".into(), Value::Bool(false));
 }
 
@@ -280,4 +287,31 @@ fn parse_execution_error_kind_tag(tag: &str) -> Option<astra_core::ErrorKind> {
         "transport_unavailable" => Some(astra_core::ErrorKind::ToolUnavailable),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_execution_preserves_effect_evidence_only_on_an_unresolved_receipt() {
+        for (execution_fact, execution_started, expected_effects) in [
+            ("unknown", Value::Null, false),
+            ("not_executed", Value::Bool(false), true),
+        ] {
+            let mut fields = Map::from_iter([
+                (
+                    "execution_fact".into(),
+                    Value::String(execution_fact.into()),
+                ),
+                ("execution_started".into(), execution_started),
+                ("side_effects_maybe".into(), Value::Bool(false)),
+            ]);
+            insert_unknown_execution_fact(&mut fields);
+            assert!(outcome_is_unknown(Some(&fields)));
+            assert!(!execution_was_not_started(Some(&fields)));
+            assert_eq!(fields["side_effects_maybe"], expected_effects);
+            assert_eq!(fields["retryable"], false);
+        }
+    }
 }

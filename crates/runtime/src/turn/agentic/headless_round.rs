@@ -854,6 +854,7 @@ fn tool_outcome_advisory(record: &ToolCallRecord, result: Option<&Value>) -> Opt
                 serde_json::from_value::<astra_core::ToolFailureEvidence>(value.clone()).ok()
             })
     });
+    let side_effects_maybe = field("side_effects_maybe").and_then(Value::as_bool);
     let mut facts = serde_json::json!({
         "disposition": disposition,
         "execution": execution,
@@ -861,9 +862,10 @@ fn tool_outcome_advisory(record: &ToolCallRecord, result: Option<&Value>) -> Opt
         "error_kind": record.error_kind.map(|kind| kind.as_str()),
         "detail": detail,
         "retryable": field("retryable").and_then(Value::as_bool),
+        "side_effects_maybe": side_effects_maybe,
         "recovery_evidence": evidence,
     });
-    if execution == "unknown" {
+    if execution == "unknown" && side_effects_maybe != Some(false) {
         // The invocation ledger prevents automatic redelivery, but only the
         // model can use operation-specific evidence to decide what happened.
         facts["guidance"] = serde_json::json!(
@@ -1233,6 +1235,16 @@ mod tests {
         let facts: Value =
             serde_json::from_str(advisory.strip_prefix("Tool outcome: ").unwrap()).unwrap();
         assert_eq!(facts["execution"], "unknown");
+        let advisory = tool_outcome_advisory(
+            &record,
+            Some(&json!({"execution_fact": "unknown", "side_effects_maybe": false})),
+        )
+        .unwrap();
+        let facts: Value =
+            serde_json::from_str(advisory.strip_prefix("Tool outcome: ").unwrap()).unwrap();
+        assert_eq!(facts["execution"], "unknown");
+        assert_eq!(facts["side_effects_maybe"], false);
+        assert!(facts.get("guidance").is_none());
         let ok = ToolCallRecord {
             disposition: Some(Disposition::Executed),
             ok: true,

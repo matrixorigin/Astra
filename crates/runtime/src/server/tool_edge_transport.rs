@@ -1058,16 +1058,39 @@ fn edge_cancellation_result(
     binding: &astra_runtime_env::RunBinding,
     cancelled_before_claim: bool,
 ) -> astra_tools::ToolResult {
+    let side_effects_maybe = request
+        .policy
+        .resolved_provider_policy
+        .as_ref()
+        .map_or_else(
+            || {
+                !astra_turn_core::tool::categories::registry()
+                    .is_read_only_for_recovery(&request.tool_name, Some(&request.args))
+            },
+            |policy| !policy.is_read_only(),
+        );
+    let (detail, next_action) = if side_effects_maybe {
+        (
+            "The tool may have changed state. Inspect the outcome before retrying.",
+            "inspect_effects_before_retry",
+        )
+    } else {
+        (
+            "The tool is read-only and may still be running.",
+            "stop_or_resume_parent_turn",
+        )
+    };
     let mut result =
-        cancelled_runtime_tool_result(request, binding, ToolTransportKind::EdgeLedger, false);
+        cancelled_runtime_tool_result(request, binding, ToolTransportKind::EdgeLedger, false)
+            .with_execution_outcome_unknown();
     let message = if cancelled_before_claim {
         format!(
-            "Tool '{}' was cancelled before this Edge relay request was claimed. Execution through another delivery path has not been ruled out; inspect its effects before retrying.",
+            "Tool '{}' was cancelled before this Edge relay request was claimed. Execution through another delivery path has not been ruled out. {detail}",
             request.tool_name
         )
     } else {
         format!(
-            "Cancellation was requested for tool '{}', but whether it started or caused effects is unknown. Inspect the outcome before retrying.",
+            "Cancellation was requested for tool '{}', but whether it started is unknown. {detail}",
             request.tool_name
         )
     };
@@ -1075,20 +1098,20 @@ fn edge_cancellation_result(
         "status": "cancelled",
         "error_kind": TOOL_ERROR_KIND_CANCELLED,
         "error": message,
+        "executed": null,
+        "side_effects_maybe": side_effects_maybe,
         "retryable": false,
-        "next_action": "inspect_effects_before_retry",
+        "next_action": next_action,
     })
     .to_string();
     if let Some(fields) = result.metadata.as_mut() {
         if cancelled_before_claim {
             fields.insert("dispatch_fact".into(), "cancelled_before_claim".into());
         }
-        fields.insert(
-            "next_action".into(),
-            Value::String("inspect_effects_before_retry".into()),
-        );
+        fields.insert("side_effects_maybe".into(), Value::Bool(side_effects_maybe));
+        fields.insert("next_action".into(), Value::String(next_action.into()));
     }
-    result.with_execution_outcome_unknown()
+    result
 }
 
 fn delivered_dispatch_result(

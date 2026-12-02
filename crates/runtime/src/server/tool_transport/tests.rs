@@ -5505,11 +5505,16 @@ async fn request_scoped_mcp_cancel_reports_mcp_binding() {
 #[tokio::test]
 async fn edge_dispatch_cancel_during_wait_preserves_confirmed_dispatch_fact() {
     for result in [Ok(true), Ok(false), Err("cancellation update failed")] {
-        check_edge_dispatch_cancel_during_wait(result).await;
+        check_edge_dispatch_cancel_during_wait("bash", result, true).await;
     }
+    check_edge_dispatch_cancel_during_wait("list_dir", Ok(false), false).await;
 }
 
-async fn check_edge_dispatch_cancel_during_wait(cancellation_result: Result<bool, &'static str>) {
+async fn check_edge_dispatch_cancel_during_wait(
+    tool_name: &str,
+    cancellation_result: Result<bool, &'static str>,
+    side_effects_maybe: bool,
+) {
     let cancellation_applied = cancellation_result == Ok(true);
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let dispatch = Arc::new(PendingEdgeDispatch::new(started_tx, cancellation_result));
@@ -5521,8 +5526,8 @@ async fn check_edge_dispatch_cancel_during_wait(cancellation_result: Result<bool
         .build();
     let cancel = Arc::new(CancellationToken::new());
     let cancel_for_task = cancel.clone();
-    let request = request(
-        "bash",
+    let mut request = request(
+        tool_name,
         WorkspaceBinding::edge_workspace(
             "MacBook Pro",
             "/Users/test/project",
@@ -5535,6 +5540,10 @@ async fn check_edge_dispatch_cancel_during_wait(cancellation_result: Result<bool
             ExecutorStatus::Online,
         ),
     );
+
+    if tool_name == "list_dir" {
+        request.args = json!({"path": "."});
+    }
 
     let handle = tokio::spawn(async move {
         let local = CountingLocalTransport::new();
@@ -5590,8 +5599,15 @@ async fn check_edge_dispatch_cancel_during_wait(cancellation_result: Result<bool
     assert_eq!(metadata["execution_fact"], "unknown");
     assert!(!metadata.contains_key("blocked"));
     assert!(!metadata.contains_key("execution_started"));
-    assert_eq!(metadata["side_effects_maybe"], true);
-    assert_eq!(metadata["next_action"], "inspect_effects_before_retry");
+    assert_eq!(metadata["side_effects_maybe"], side_effects_maybe);
+    assert_eq!(output["side_effects_maybe"], side_effects_maybe);
+    assert_eq!(output["executed"], Value::Null);
+    let next_action = if side_effects_maybe {
+        "inspect_effects_before_retry"
+    } else {
+        "stop_or_resume_parent_turn"
+    };
+    assert_eq!(metadata["next_action"], next_action);
     assert_eq!(metadata["transport"], "edge_ledger");
     assert_eq!(metadata["executor"]["kind"], "edge_agent");
     assert_eq!(metadata["runtime"]["session_manager"], "host_process");

@@ -334,7 +334,7 @@ pub struct ToolGroupRow {
     pub round: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_id: Option<String>,
-    pub parallel: bool,
+    pub parallel: Option<bool>,
     pub call_count: usize,
     pub ok_count: usize,
     pub fail_count: usize,
@@ -3331,7 +3331,7 @@ pub fn print_text(d: &JournalDigest) {
                 if let Some(batch_id) = group.batch_id.as_deref() {
                     scope.push_str(&format!(" · {batch_id}"));
                 }
-                if group.parallel || group.call_count > 1 {
+                if group.parallel == Some(true) || group.call_count > 1 {
                     scope.push_str(&format!(" · {} calls", group.call_count));
                 }
                 let mut status = if group.fail_count > 0 {
@@ -3741,19 +3741,24 @@ mod tests {
 
         let sid = "test-digest-groups-00000000-0000-0000-0000-000000000003";
         write_test_journal(journal_path_for_test(sid),
-            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"read_file","ok":true,"ms":10,"args_preview":"src/lib.rs","batch_id":"b-0-0","parallel":true,"round":0},{"name":"grep","ok":true,"ms":11,"args_preview":"SessionState","batch_id":"b-0-0","parallel":true,"round":0},{"name":"bash","ok":false,"ms":20,"round":1,"error":"boom"}]}
+            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"read_file","ok":true,"ms":10,"args_preview":"src/lib.rs","batch_id":"b-0-0","parallel":true,"round":0},{"name":"grep","ok":true,"ms":11,"args_preview":"SessionState","batch_id":"b-0-0","parallel":true,"round":0},{"name":"bash","ok":false,"ms":20,"parallel":false,"round":1,"error":"boom"},{"name":"list_dir","ok":true,"ms":5}]}
 "#,
         )
         .expect("write journal");
 
         let d = build_digest(sid, DigestFocus::All).expect("digest");
         assert_eq!(d.turns.len(), 1);
-        assert_eq!(d.turns[0].tool_groups.len(), 2);
+        assert_eq!(d.turns[0].tool_groups.len(), 3);
         assert_eq!(d.turns[0].tool_groups[0].batch_id.as_deref(), Some("b-0-0"));
-        assert!(d.turns[0].tool_groups[0].parallel);
+        assert_eq!(d.turns[0].tool_groups[0].parallel, Some(true));
         assert_eq!(d.turns[0].tool_groups[0].call_count, 2);
         assert_eq!(d.turns[0].tool_groups[1].round, Some(1));
         assert_eq!(d.turns[0].tool_groups[1].fail_count, 1);
+        let digest = serde_json::to_value(&d).unwrap();
+        let groups = digest["turns"][0]["tool_groups"].as_array().unwrap();
+        assert_eq!(groups[0]["parallel"], true);
+        assert_eq!(groups[1]["parallel"], false);
+        assert_eq!(groups[2].get("parallel"), Some(&serde_json::Value::Null));
     }
 
     #[test]
@@ -3830,7 +3835,7 @@ mod tests {
         assert!(
             turn.tool_groups.iter().any(|group| {
                 group.round == Some(2)
-                    && group.parallel
+                    && group.parallel == Some(true)
                     && group.call_count == 4
                     && group
                         .tools

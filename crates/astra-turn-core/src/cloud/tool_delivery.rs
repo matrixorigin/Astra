@@ -263,9 +263,9 @@ pub struct EdgeDeliveredToolResult {
 fn structured_tool_result(
     tool_call_id: &str,
     ledger_entry: Option<&Value>,
-    timed_out: bool,
+    timeout_side_effects_maybe: Option<bool>,
 ) -> EdgeDeliveredToolResult {
-    if timed_out {
+    if let Some(side_effects_maybe) = timeout_side_effects_maybe {
         return EdgeDeliveredToolResult {
             execution_completion: None,
             tool_call_id: tool_call_id.to_string(),
@@ -284,7 +284,10 @@ fn structured_tool_result(
                     "execution_fact".to_string(),
                     Value::String("unknown".to_string()),
                 ),
-                ("side_effects_maybe".to_string(), Value::Bool(true)),
+                (
+                    "side_effects_maybe".to_string(),
+                    Value::Bool(side_effects_maybe),
+                ),
                 ("retryable".to_string(), Value::Bool(false)),
             ])),
         };
@@ -706,6 +709,16 @@ pub async fn wait_tool_result_ledger_for_tool_with_cancel(
     } else {
         take_ledger_entry(ledger, &t_key, ledger_wait).await
     };
+    let side_effects_maybe = tr_entry.is_none()
+        && !crate::tool::categories::registry().is_read_only_for_recovery(
+            tool_name,
+            Some(&normalize_llm_function_arguments(&raw_tool_arguments(tc))),
+        );
+    let missing_result_detail = if side_effects_maybe {
+        "The tool may still be running or have changed state. Inspect the outcome before retrying."
+    } else {
+        "The tool is read-only and may still be running."
+    };
     let cancelled_entry = (cancelled && tr_entry.is_none()).then(|| {
         json!({
             "kind": "tool_result",
@@ -714,8 +727,9 @@ pub async fn wait_tool_result_ledger_for_tool_with_cancel(
                 "output": json!({
                     "status": "cancelled",
                     "error_kind": "cancelled",
-                    "error": format!("Tool '{tool_name}' was cancelled, but its final outcome is unknown. It may have changed state or still be running; inspect the current state before retrying."),
+                    "error": format!("Cancellation was requested for tool '{tool_name}', but its final outcome is unknown. {missing_result_detail}"),
                     "executed": null,
+                    "side_effects_maybe": side_effects_maybe,
                     "retryable": false,
                     "next_action": "stop_or_resume_parent_turn",
                 }).to_string(),
@@ -723,7 +737,7 @@ pub async fn wait_tool_result_ledger_for_tool_with_cancel(
                 "cancelled": true,
                 "executed": null,
                 "execution_fact": "unknown",
-                "side_effects_maybe": true,
+                "side_effects_maybe": side_effects_maybe,
                 "retryable": false,
             }
         })
@@ -734,7 +748,7 @@ pub async fn wait_tool_result_ledger_for_tool_with_cancel(
         .as_ref()
         .map(tool_content_from_ledger_entry)
         .or_else(|| cancelled_entry.as_ref().map(tool_content_from_ledger_entry))
-        .unwrap_or_else(|| format!("{MSG_TOOL_LEDGER_TIMEOUT}. The tool's final outcome is unknown; it may have changed state or still be running. Inspect the current state before retrying."));
+        .unwrap_or_else(|| format!("{MSG_TOOL_LEDGER_TIMEOUT}. The tool's final outcome is unknown. {missing_result_detail}"));
     let raw_output = effective_entry
         .and_then(|entry| entry.get("body").or(Some(entry)))
         .and_then(|body| body.get("output"))
@@ -788,6 +802,9 @@ pub async fn wait_tool_result_ledger_for_tool_with_cancel(
         "result".to_string(),
         Value::String(redacted_content.clone()),
     );
+    if tr_entry.is_none() {
+        end.insert("side_effects_maybe".into(), Value::Bool(side_effects_maybe));
+    }
     out.sse_maps.push(end);
     if let Some(mut persisted) =
         persist_value_for_ledger_tool_result(tc, sanitized_effective_entry.as_ref(), timed_out)
@@ -797,7 +814,11 @@ pub async fn wait_tool_result_ledger_for_tool_with_cancel(
         }
         out.persist_tool_results.push(persisted);
     }
-    let mut structured = structured_tool_result(id, sanitized_effective_entry.as_ref(), timed_out);
+    let mut structured = structured_tool_result(
+        id,
+        sanitized_effective_entry.as_ref(),
+        timed_out.then_some(side_effects_maybe),
+    );
     if timed_out {
         structured
             .tool_result_fields
@@ -856,7 +877,7 @@ pub fn local_tool_execution_delivery(
             false,
         ));
     out.tool_results
-        .push(structured_tool_result(id, Some(&synthetic), false));
+        .push(structured_tool_result(id, Some(&synthetic), None));
     out
 }
 
@@ -1266,38 +1287,53 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_run_without_a_callback_reports_unknown_execution() {
-        let ledger = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        let tc = read_tool("c_cancel_unknown");
-        let identity = test_identity("u_cancel_unknown", "c_cancel_unknown");
         let cancel = tokio_util::sync::CancellationToken::new();
         cancel.cancel();
-        let delivery = tokio::time::timeout(
-            Duration::from_millis(100),
-            super::wait_tool_result_ledger_for_tool_with_cancel(
-                &ledger,
-                TEST_EDGE_AGENT_ID,
-                &identity,
-                &tc,
-                Duration::from_secs(300),
-                Some(&cancel),
-            ),
-        )
-        .await
-        .expect("cancellation stays bounded");
-        assert_eq!(delivery.tool_results[0].status, "cancelled");
-        let fields = delivery.tool_results[0]
-            .tool_result_fields
-            .as_ref()
-            .unwrap();
-        assert_eq!(fields["execution_fact"], "unknown");
-        assert_eq!(fields["retryable"], false);
-        assert_eq!(delivery.sse_maps[0].get("executed"), Some(&Value::Null));
-        assert!(
-            delivery.tool_messages[0]["content"]
-                .as_str()
-                .unwrap()
-                .contains("final outcome is unknown")
-        );
+        for (tool_name, arguments, side_effects_maybe) in [
+            ("list_dir", json!({"path":"."}), false),
+            ("write_file", json!({"path":"b.rs","content":"x"}), true),
+            ("mcp__provider__inspect", json!({"read_only":true}), true),
+        ] {
+            let ledger = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+            let identity = test_identity("u_cancel_unknown", "c_cancel_unknown");
+            let tc = json!({
+                "id": "c_cancel_unknown",
+                "type": "function",
+                "function": {"name": tool_name, "arguments": arguments.to_string()},
+            });
+            let delivery = tokio::time::timeout(
+                Duration::from_millis(100),
+                super::wait_tool_result_ledger_for_tool_with_cancel(
+                    &ledger,
+                    TEST_EDGE_AGENT_ID,
+                    &identity,
+                    &tc,
+                    Duration::from_secs(300),
+                    Some(&cancel),
+                ),
+            )
+            .await
+            .expect("cancellation stays bounded");
+            assert_eq!(delivery.tool_results[0].status, "cancelled");
+            let fields = delivery.tool_results[0]
+                .tool_result_fields
+                .as_ref()
+                .unwrap();
+            assert_eq!(fields["execution_fact"], "unknown");
+            assert_eq!(
+                fields["side_effects_maybe"], side_effects_maybe,
+                "{tool_name}"
+            );
+            assert_eq!(fields["retryable"], false);
+            assert_eq!(delivery.sse_maps[0].get("executed"), Some(&Value::Null));
+            assert_eq!(
+                delivery.sse_maps[0]["side_effects_maybe"],
+                side_effects_maybe
+            );
+            let content = delivery.tool_messages[0]["content"].as_str().unwrap();
+            assert!(content.contains("final outcome is unknown"));
+            assert_eq!(content.contains("changed state"), side_effects_maybe);
+        }
     }
 
     #[tokio::test]
@@ -1358,6 +1394,7 @@ mod tests {
                 .unwrap()["execution_fact"],
             "unknown"
         );
+        assert_eq!(user_a_delivery.sse_maps[0]["side_effects_maybe"], false);
         assert_eq!(user_a_delivery.sse_maps[0]["success"], false);
         assert_eq!(
             user_a_delivery.sse_maps[0].get("executed"),
@@ -1417,18 +1454,18 @@ mod tests {
         let body = json!({"status": "completed", "execution_completion": reference, "tool_result_fields": {"execution_completion": reference}});
         let local_only = json!({"kind": "tool_result", "body": body});
         assert!(
-            structured_tool_result("call", Some(&local_only), false)
+            structured_tool_result("call", Some(&local_only), None)
                 .execution_completion
                 .is_none()
         );
         let durable =
             json!({"kind": "tool_result", "body": body, "execution_completion": reference});
         assert_eq!(
-            structured_tool_result("call", Some(&durable), false).execution_completion,
+            structured_tool_result("call", Some(&durable), None).execution_completion,
             Some(reference)
         );
         assert!(
-            structured_tool_result("call", Some(&durable), true)
+            structured_tool_result("call", Some(&durable), Some(true))
                 .execution_completion
                 .is_none(),
             "a timeout cannot inherit a completed callback receipt"
@@ -1437,7 +1474,7 @@ mod tests {
 
     #[test]
     fn structured_tool_result_missing_ledger_fails_closed_instead_of_panicking() {
-        let result = structured_tool_result("missing-call", None, false);
+        let result = structured_tool_result("missing-call", None, None);
 
         assert_eq!(result.tool_call_id, "missing-call");
         assert_eq!(result.status, "missing_ledger");

@@ -50,8 +50,10 @@ fn format_tool_calls_md(calls: &[session_journal::ToolCallRecord]) -> String {
         if let Some(batch_id) = group.batch_id {
             header.push_str(&format!(" · batch {batch_id}"));
         }
-        if group.parallel || group.calls.len() > 1 {
+        if group.parallel == Some(true) {
             header.push_str(&format!(" · {} parallel calls", group.calls.len()));
+        } else if group.calls.len() > 1 {
+            header.push_str(&format!(" · {} calls", group.calls.len()));
         }
         out.push_str(&format!("- **{header}**\n"));
         for tc in &group.calls {

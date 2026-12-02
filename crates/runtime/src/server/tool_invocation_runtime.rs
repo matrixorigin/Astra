@@ -1219,7 +1219,14 @@ impl RuntimeToolInvocationLedger {
         mut result: astra_tools::ToolResult,
     ) -> FinishedToolInvocation {
         if result_outcome_unknown(&result) {
-            let notice = "The tool's final outcome is unknown. It may have changed state or may still be running. This invocation will not be automatically repeated; inspect the current state before deciding what to do next.";
+            let notice = if result.metadata.as_ref().is_some_and(|fields| {
+                astra_tools::execution_outcome::outcome_is_unknown(Some(fields))
+                    && fields.get("side_effects_maybe").and_then(Value::as_bool) == Some(false)
+            }) {
+                "The tool's final outcome is unknown. It may still be running. This invocation will not be automatically repeated."
+            } else {
+                "The tool's final outcome is unknown. It may have changed state or may still be running. This invocation will not be automatically repeated; inspect the current state before deciding what to do next."
+            };
             // Structured producer receipts must remain intact for their
             // consumers; the typed fact also reaches the model advisory path.
             if serde_json::from_str::<Value>(&result.output).is_err() {
