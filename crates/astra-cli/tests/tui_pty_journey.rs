@@ -2478,6 +2478,43 @@ async fn config_save_updates_composer_tips_in_the_current_terminal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_reasoning_keeps_the_streamed_sentence_together_in_a_real_pty() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start_with_held_orchestration(MockScenario::AgentThenComplete)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.resize(48, 100);
+    astra.paste_and_submit("Start the review.");
+    astra.wait_for("Parent acknowledged", UI_TRANSITION_TIMEOUT);
+
+    let send = |kind: &str, content: &str| {
+        mock.send_held_stream_event(serde_json::json!({
+            "type": kind, "content": content, "model_item_id": "model-attempt-A"
+        }));
+    };
+    send("text_delta", "Can I help");
+    astra.wait_for("Can I help", UI_TRANSITION_TIMEOUT);
+    send("reasoning_delta", "brief detail");
+    send("reasoning_done", "");
+    send("text_delta", "?");
+    astra.wait_for_screen("one continuous reply", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.contains("Can I help?")
+    });
+    mock.release_held_response();
+    astra.wait_for_screen("settled reply", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.contains(" total") && screen.contains("Can I help?")
+    });
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settled_explain_report_expands_evidence_and_prepares_a_follow_up() {
     let _journey = pty_journey_lock().lock().await;
     let mock =
