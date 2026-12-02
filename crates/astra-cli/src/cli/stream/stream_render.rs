@@ -15129,10 +15129,11 @@ mod tests {
                 !deadline,
                 "server deadline cancels child invocations, not the parent"
             );
+            let expected_status = if deadline { "rejected" } else { "cancelled" };
             assert!(
                 results
                     .iter()
-                    .all(|result| result.status == "rejected" && result.duration_ms == 0)
+                    .all(|result| { result.status == expected_status && result.duration_ms == 0 })
             );
             assert!(results.iter().all(|result| {
                 !astra_turn_core::headless_tool_journal::journal_record_edge_tool_result(result)
@@ -15144,7 +15145,12 @@ mod tests {
                     if deadline {
                         result.output.contains("deadline") && result.output.contains("not started")
                     } else {
-                        result.output.contains("Cancelled")
+                        result.tool_result_fields.as_ref().is_some_and(|fields| {
+                            fields.get("error_kind").and_then(Value::as_str) == Some("cancelled")
+                                && astra_tools::execution_outcome::execution_was_not_started(Some(
+                                    fields,
+                                ))
+                        })
                     }
                 }),
                 "deadline and caller cancellation must remain distinguishable: {results:?}"
