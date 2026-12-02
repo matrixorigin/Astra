@@ -374,10 +374,15 @@ Close, memory-status and finalize retain request-bound HMAC verification of
 method/path/body and the Session's provider scope. Each lifecycle operation
 requires a fresh signature. Edge tokens retain their own owner namespace and
 cannot control an HMAC-created Session merely by sharing its IAM subject.
+Explicit MOI finalization verifies conversation and memory proofs in the same
+Session lookup, then requires a current read/write grant before enqueue. The
+worker resolves authority again at execution.
 The memory proxy retains its user-token authentication contract. Store and
 retrieve bind the supplied Session to the verified MOI token workspace.
 Workspace-wide proxy operations without a Session use the verified token's
-workspace and still check current IAM grants. Reflection needs both grants,
+workspace and still check current IAM grants. This includes the Edge pre-mutation
+snapshot. A subsequent correction or purge checks authority again. An upstream
+HTTP 202 correction remains pending through the proxy, including an empty receipt. Reflection needs both grants,
 and write-only responses expose bounded receipts. The legacy Session update
 route also verifies the workspace before closing a memory-bound Session.
 For a fresh independent Run in an existing MOI Edge Session, chat preflight
@@ -400,8 +405,9 @@ and the Memoria request has a separate 30-second deadline.
 
 After the owning Server settles a Run, it can send one best-effort observation
 using bounded public conversation evidence. A new Run can retain the
-verified adjacent public exchange from its Session to preserve the meaning of
-a reply. If a tool, a history rewrite or the byte limit makes the adjacent
+verified adjacent public exchange from its Session. The observer encodes the
+previous user message, assistant question and current reply as one ordered
+dialogue so raw storage retains the referent. If a tool, a history rewrite or the byte limit makes the adjacent
 exchange unusable, the new Run sends only its current user input to
 `POST /v1/observe/standalone`. The extractor can retain an independent
 preference and discard a confirmation whose referent is missing. Consecutive

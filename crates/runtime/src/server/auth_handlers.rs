@@ -369,13 +369,7 @@ async fn memory_proxy_call_for_user(
         .as_ref()
         .map(|_| strict_session_recall_limit(&body));
 
-    let write_only = matches!(
-        &authority,
-        MemoriaUserAuthority::Scoped {
-            access: astra_services::auth::memoria::MemoryAccess::WriteOnly,
-            ..
-        }
-    );
+    let write_only = authority.write_only();
     let receipt_args = write_only.then(|| body.clone());
     let (status, mut response) =
         forward_memoria_with_authority(state, &authority, method, endpoint, body)
@@ -396,10 +390,10 @@ async fn memory_proxy_call_for_user(
                 );
                 map_memoria_forward_error(MemoriaForwardError::Backend(error))
             })?;
-    if let Some(args) = receipt_args.as_ref() {
+    if write_only || (operation == MemoryAction::Update && status == StatusCode::ACCEPTED) {
         let receipt = astra_tools::memoria::memory_write_receipt(
             operation.as_str(),
-            args,
+            receipt_args.as_ref().unwrap_or(&serde_json::Value::Null),
             status,
             &response.to_string(),
         )
@@ -526,6 +520,16 @@ enum MemoriaUserAuthority {
 }
 
 impl MemoriaUserAuthority {
+    fn write_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Scoped {
+                access: astra_services::auth::memoria::MemoryAccess::WriteOnly,
+                ..
+            }
+        )
+    }
+
     fn owner(&self) -> &str {
         match self {
             Self::Override { owner } | Self::Scoped { owner, .. } | Self::SelfHosted { owner } => {
@@ -592,7 +596,10 @@ async fn resolve_memoria_user_authority(
     requires_read: bool,
     requires_write: bool,
 ) -> Result<MemoriaUserAuthority, MemoriaForwardError> {
-    if state.memoria_forwarder_is_override && !user_id.starts_with("external_authorized:moi:") {
+    if state.memoria_forwarder_is_override
+        && !user_id.starts_with("external_authorized:moi:")
+        && !user_id.starts_with("provider_authorized:moi:")
+    {
         return Ok(MemoriaUserAuthority::Override {
             owner: user_id.to_string(),
         });
@@ -658,9 +665,8 @@ async fn forward_memoria_with_authority(
         );
         return state
             .memoria_forwarder
-            .forward(method, endpoint, body)
-            .await
-            .map(|response| (StatusCode::OK, response));
+            .forward_with_status(method, endpoint, body)
+            .await;
     }
     let MemoriaUserAuthority::Scoped {
         base_url,
@@ -1182,14 +1188,39 @@ pub(super) async fn memoria_proxy_snapshot_create_handler(
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    memoria_management_proxy_call(
+    let principal = state.auth_service.current_principal(&headers).await?;
+    let authority = resolve_memoria_user_authority(
         &state,
-        &headers,
-        reqwest::Method::POST,
-        "/v1/snapshots",
-        Some(body),
+        &principal.user.user_id,
+        Some((&principal, None)),
+        false,
+        true,
     )
     .await
+    .map_err(map_memoria_forward_error)?;
+    let (_, response) = forward_memoria_with_authority(
+        &state,
+        &authority,
+        reqwest::Method::POST,
+        "/v1/snapshots",
+        body,
+    )
+    .await
+    .map_err(|error| {
+        if authority.write_only() {
+            error_response(
+                parse_memoria_forward_status(&error).unwrap_or(StatusCode::BAD_GATEWAY),
+                "Memory service rejected the snapshot",
+            )
+        } else {
+            map_memoria_forward_error(MemoriaForwardError::Backend(error))
+        }
+    })?;
+    Ok(Json(if authority.write_only() {
+        serde_json::json!({"status":"created"})
+    } else {
+        response
+    }))
 }
 
 pub(super) async fn memoria_proxy_snapshots_list_handler(

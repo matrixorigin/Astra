@@ -41,7 +41,7 @@ use crate::MatrixOneSettings;
 use crate::server::run::engine::{RunOwnerLeaseTerminalAuthority, RunOwnerLeaseTerminalOperation};
 use crate::turn::agentic_loop::host::AgenticLoopState;
 use crate::turn::agentic_loop::observer_guidance::{
-    OBSERVER_DIALOGUE_BYTES, OBSERVER_EXCHANGE_BYTES, OBSERVER_MESSAGE_CHARS,
+    OBSERVER_DIALOGUE_BYTES, OBSERVER_EXCHANGE_BYTES, OBSERVER_MESSAGE_CHARS, observer_dialogue,
 };
 #[cfg(test)]
 use crate::{DatabaseEventService, EventCreateRequestData, EventService};
@@ -2497,7 +2497,7 @@ fn build_server_loop_observer_request(
         return None;
     }
 
-    let content = if applied.is_empty() {
+    let mut content = if applied.is_empty() {
         if user_message.len() > OBSERVER_DIALOGUE_BYTES || user_message.trim().is_empty() {
             return None;
         }
@@ -2516,15 +2516,16 @@ fn build_server_loop_observer_request(
         .observer_guidance
         .as_ref()
         .is_some_and(|w| w.standalone);
-    let mut messages = Vec::with_capacity(4);
-    let mut evidence_bytes = "[user]: \n".len() + content.len();
+    let mut messages = Vec::with_capacity(2);
     if applied.is_empty() {
         match observer_preceding_exchange(state, session_id, user_message) {
             Ok(Some((opening, reply))) => {
-                evidence_bytes += "[user]: \n[assistant]: \n".len() + opening.len() + reply.len();
-                if evidence_bytes <= OBSERVER_EXCHANGE_BYTES {
-                    messages.push(message("user", opening.to_owned()));
-                    messages.push(message("assistant", reply.to_owned()));
+                if let Some(dialogue) = observer_dialogue(&[
+                    ("user", opening),
+                    ("assistant", reply),
+                    ("user", &content),
+                ]) {
+                    content = dialogue;
                 } else {
                     standalone_guidance = true;
                 }
@@ -2537,7 +2538,8 @@ fn build_server_loop_observer_request(
     // Never send omitted history or the current answer as substitute evidence.
     if standalone_guidance
         || answer.trim().is_empty()
-        || evidence_bytes + "[assistant]: \n".len() + answer.len() > OBSERVER_EXCHANGE_BYTES
+        || content.len() + "[user]: \n[assistant]: \n".len() + answer.len()
+            > OBSERVER_EXCHANGE_BYTES
     {
         answer = "";
     }
@@ -3398,19 +3400,26 @@ mod tests {
             build_server_loop_observer_request("owner", "session", "Yes.", state)
         };
         let request = build(&state).unwrap();
-        let dialogue = request
-            .messages
-            .iter()
-            .map(|message| message["content"].as_str().unwrap())
-            .collect::<Vec<_>>();
+        let stored_user_record = |request: &TurnObserverRequest| {
+            assert_eq!(request.messages.len(), 2);
+            assert_eq!(request.messages[0]["role"], "user");
+            assert_eq!(request.messages[1]["content"], "Okay.");
+            serde_json::from_str::<serde_json::Value>(
+                request.messages[0]["content"].as_str().unwrap(),
+            )
+            .unwrap()
+        };
         assert_eq!(
-            dialogue,
-            ["I prefer Rust.", "Use Go instead?", "Yes.", "Okay."]
+            stored_user_record(&request),
+            json!([
+                ["user", "I prefer Rust."],
+                ["assistant", "Use Go instead?"],
+                ["user", "Yes."]
+            ])
         );
         state.messages[1]["content"] = json!("Use Go instead? Reply yes or no.");
-        let request = build(&state).unwrap();
         assert_eq!(
-            request.messages[1]["content"],
+            stored_user_record(&build(&state).unwrap())[1][1],
             "Use Go instead? Reply yes or no."
         );
         state
@@ -3422,6 +3431,77 @@ mod tests {
             json!(isolated.messages),
             json!([{"role":"user","content":"Yes."}])
         );
+    }
+
+    #[cfg(feature = "live-provider-tests")]
+    #[tokio::test]
+    #[ignore = "requires a dedicated loopback Memoria 0.5.3+ with extraction disabled"]
+    async fn live_memoria_preserves_cross_run_confirmation_in_raw_storage() {
+        mod local_observer {
+            include!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/support/local_observer.rs"
+            ));
+        }
+        use crate::turn::cloud::memoria_compact::HttpMemoriaPort;
+        let (base, key) = local_observer::local_observer_config();
+        let worker = crate::DatabaseTurnObserverWorker::new(Some(Arc::new(
+            HttpMemoriaPort::self_hosted(base.clone(), key.clone()),
+        )));
+        let owner = format!("astra_obs_{}", Uuid::new_v4().simple());
+        let session = Uuid::new_v4().to_string();
+        let mut state = observer_test_state();
+        let opening = "Help me choose a language for schema migrations.";
+        let question = "Use Go for schema migrations?";
+        state.messages = vec![
+            json!({"role":"user","content":opening}),
+            json!({"role":"assistant","content":question}),
+        ];
+        state.final_text = question.into();
+        let first = build_server_loop_observer_request(&owner, &session, opening, &state).unwrap();
+        assert_eq!(
+            worker.run(first).await.unwrap(),
+            TurnObserverOutcome::Observed
+        );
+        state.session_turn += 1;
+        state.messages.push(json!({"role":"user","content":"Yes."}));
+        state.final_text.clear();
+        let confirmation =
+            build_server_loop_observer_request(&owner, &session, "Yes.", &state).unwrap();
+        assert_eq!(
+            worker.run(confirmation).await.unwrap(),
+            TurnObserverOutcome::Observed
+        );
+
+        let body: Value = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap()
+            .get(format!("{base}/v1/memories"))
+            .header("Authorization", format!("Memoria-Owner {key}"))
+            .header("X-User-Id", &owner)
+            .query(&[("session_id", session.as_str()), ("limit", "100")])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let items = body["items"].as_array().unwrap();
+        assert!(items.iter().all(|item| item["content"] != "Yes."));
+        let expected = json!([["user", opening], ["assistant", question], ["user", "Yes."]]);
+        assert!(items.iter().any(|item| {
+            item["session_id"] == session
+                && item["content"]
+                    .as_str()
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                    .as_ref()
+                    == Some(&expected)
+        }));
     }
 
     #[test]
@@ -3463,9 +3543,15 @@ mod tests {
     fn observer_gives_the_full_extraction_budget_to_required_evidence() {
         let mut state = observer_test_state();
         let input = "Yes.";
-        let available = OBSERVER_EXCHANGE_BYTES - "[user]: x\n[assistant]: \n[user]: Yes.\n".len();
-        for (length, fits) in [(available, true), (available + 1, false)] {
-            let reply = "x".repeat(length);
+        let available = OBSERVER_DIALOGUE_BYTES
+            - observer_dialogue(&[("user", "x"), ("assistant", ""), ("user", input)])
+                .unwrap()
+                .len();
+        for (reply, fits) in [
+            ("x".repeat(available), true),
+            ("x".repeat(available + 1), false),
+            ("\"".repeat(available), false),
+        ] {
             state.messages = vec![
                 json!({"role":"user","content":"x"}),
                 json!({"role":"assistant","content":reply}),
@@ -3474,9 +3560,14 @@ mod tests {
             let request = build_server_loop_observer_request("u", "s", input, &state).unwrap();
             assert_eq!(request.standalone_guidance, !fits);
             if fits {
-                assert_eq!(request.messages.len(), 3);
-                assert_eq!(request.messages[1]["content"], reply);
-                assert_eq!(request.messages[2]["content"], input);
+                assert_eq!(request.messages.len(), 1);
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(
+                        request.messages[0]["content"].as_str().unwrap()
+                    )
+                    .unwrap(),
+                    json!([["user", "x"], ["assistant", reply], ["user", input]])
+                );
             } else {
                 assert_eq!(
                     json!(request.messages),

@@ -1900,6 +1900,8 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     let calls = identity_calls.clone();
     let reflect_calls = reflection_calls.clone();
     let model_endpoint = fixture.moi.model_endpoint.clone().unwrap();
+    let (snapshot_owner, mut snapshot_owners) = tokio::sync::mpsc::unbounded_channel();
+    let (correction_owner, mut correction_owners) = tokio::sync::mpsc::unbounded_channel();
     let bridge = Router::new()
         .route("/callback", route_post(move |headers: HeaderMap, Json(body): Json<Value>| {
             let issuer = callback_issuer.clone(); let grant = grant.clone(); let write_grant = write_grant.clone();
@@ -1929,6 +1931,17 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
         }))
         .route("/api/v1/uc/internal/users/{subject}/status", axum::routing::get(|| async {
             Json(json!({"code":"OK","data":{"uc_sub":"lifecycle-uc-owner","status":"active"}}))
+        }))
+        .route("/v1/snapshots", route_post(move |headers: HeaderMap| {
+            snapshot_owner.send(headers["x-user-id"].to_str().unwrap().to_owned()).unwrap();
+            async { Json(json!({"registered":true,"memory_count":42})) }
+        }))
+        .route("/v1/memories/correct", route_post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            correction_owner.send(headers["x-user-id"].to_str().unwrap().to_owned()).unwrap();
+            async move {
+                let receipt = if body["new_content"] == "pending with ID" { r#"{"memory_id":"pending-correction"}"# } else { "" };
+                (StatusCode::ACCEPTED, receipt)
+            }
         }))
         .route("/v1/reflect", route_post(move || {
             reflect_calls.fetch_add(1, Ordering::SeqCst);
@@ -2371,8 +2384,41 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(reflection_calls.load(Ordering::SeqCst), 0);
+    let snapshot = || {
+        call(
+            "/memory/snapshots",
+            r#"{"name":"pre_update"}"#,
+            "moi-contract-workspace",
+        )
+    };
+    let (status, receipt) = response(&app, snapshot()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt, json!({"status":"created"}));
+    assert_eq!(snapshot_owners.try_recv().unwrap(), first_owner);
     write_only.store(false, Ordering::SeqCst);
     read_only.store(false, Ordering::SeqCst);
+    for (new_content, expected) in [
+        (
+            "pending with ID",
+            json!({"status":"accepted","memory_id":"pending-correction"}),
+        ),
+        ("pending without ID", json!({"status":"accepted"})),
+    ] {
+        let (status, receipt) = response(&app, snapshot()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(receipt["registered"], true);
+        assert_eq!(snapshot_owners.try_recv().unwrap(), first_owner);
+        let body = json!({"memory_id":"original","new_content":new_content}).to_string();
+        let correction = || call("/memory/correct", &body, "moi-contract-workspace");
+        revoked.store(true, Ordering::SeqCst);
+        assert_eq!(response(&app, correction()).await.0, StatusCode::FORBIDDEN);
+        assert!(correction_owners.try_recv().is_err());
+        revoked.store(false, Ordering::SeqCst);
+        let (status, receipt) = response(&app, correction()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(receipt, expected);
+        assert_eq!(correction_owners.try_recv().unwrap(), first_owner);
+    }
     let (status, _) = response(
         &app,
         call("/memory/reflect", "{}", "moi-contract-workspace"),
@@ -2470,6 +2516,24 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     .fetch_one(fixture.state.shared_pool.as_ref().unwrap().get())
     .await
     .unwrap();
+    let finalize_path = format!("/sessions/{}/memory/finalize", fixture.parent);
+    let finalize_route = "/sessions/{session_id}/memory/finalize";
+    let assert_unbound_finalize_denied = || async {
+        let before = identity_calls.load(Ordering::SeqCst);
+        let (status, _) = control(&app, "POST", &finalize_path, finalize_route, "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(identity_calls.load(Ordering::SeqCst), before);
+    };
+    let mut invalid_conversation: Value = serde_json::from_str(&original_metadata).unwrap();
+    invalid_conversation["__astra_provider_scope_proof_v1"] = json!("x".repeat(43));
+    sqlx::query("UPDATE agent_sessions SET metadata = ? WHERE user_id = ? AND session_id = ?")
+        .bind(invalid_conversation.to_string())
+        .bind(owner)
+        .bind(&fixture.parent)
+        .execute(fixture.state.shared_pool.as_ref().unwrap().get())
+        .await
+        .unwrap();
+    assert_unbound_finalize_denied().await;
     let mut legacy_metadata: Value = serde_json::from_str(&original_metadata).unwrap();
     legacy_metadata
         .as_object_mut()
@@ -2483,6 +2547,7 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
         .await
         .unwrap();
     assert!(!port.admits_operation(false).await.unwrap());
+    assert_unbound_finalize_denied().await;
     let (_, legacy_child) = fork(
         &app,
         &fixture.parent,
@@ -2544,8 +2609,6 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
         "{tool_error}"
     );
     assert!(!tool_error.contains("Connected apps") && !tool_error.contains("Memoria Settings"));
-    let finalize_path = format!("/sessions/{}/memory/finalize", fixture.parent);
-    let finalize_route = "/sessions/{session_id}/memory/finalize";
     let (status, _) = control(&app, "POST", &finalize_path, finalize_route, "").await;
     assert_eq!(
         status,
@@ -2553,9 +2616,30 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
         "read-only must not authorize maintenance"
     );
     read_only.store(false, Ordering::SeqCst);
-    let (status, accepted) = control(&app, "POST", &finalize_path, finalize_route, "").await;
-    assert_eq!(status, StatusCode::OK, "{accepted}");
-    assert_eq!(accepted["accepted"], true);
+    for write_only_grant in [true, false] {
+        write_only.store(write_only_grant, Ordering::SeqCst);
+        let before = identity_calls.load(Ordering::SeqCst);
+        let ((status, receipt), statements) = request_sql(
+            &capture,
+            control(&app, "POST", &finalize_path, finalize_route, ""),
+        )
+        .await;
+        assert_eq!(identity_calls.load(Ordering::SeqCst), before + 1);
+        assert_eq!(
+            statements
+                .iter()
+                .filter(|s| s.sql.contains("AS scope_manifest"))
+                .count(),
+            1
+        );
+        if write_only_grant {
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(receipt.get("accepted").is_none());
+        } else {
+            assert_eq!(status, StatusCode::OK, "{receipt}");
+            assert_eq!(receipt["accepted"], true);
+        }
+    }
     read_only.store(true, Ordering::SeqCst);
     assert!(
         port.resolve_observer_transport().await.unwrap().is_none(),

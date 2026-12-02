@@ -1250,19 +1250,28 @@ pub async fn run_guidance_isolates_a_confirmation_after_omitted_tool_output() {
         bytes.extend_from_slice(&chunk.unwrap());
     }
     assert!(String::from_utf8_lossy(&bytes).contains("Understood."));
-    assert!(
-        ctx.app_state
-            .drain_background_runs(std::time::Duration::from_secs(5))
-            .await
-    );
-    let observations = ctx.memoria.observations.lock().await;
-    let root = observations
-        .iter()
-        .find(|o| o["session_id"] == ctx.session_id)
-        .unwrap();
+    // Terminal SSE and Run cleanup can finish before the detached observer.
+    // Wait for this root Session's actual HTTP request before shutting down.
+    let root = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(observation) = ctx
+                .memoria
+                .observations
+                .lock()
+                .await
+                .iter()
+                .find(|observation| observation["session_id"] == ctx.session_id)
+                .cloned()
+            {
+                return observation;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the root Session must reach the standalone observer endpoint");
     assert_eq!(root["fixture_observe_route"], "/v1/observe/standalone");
     assert_eq!(root["messages"], json!([{"role":"user","content":REPLY}]));
-    drop(observations);
     ctx.close().await;
 }
 

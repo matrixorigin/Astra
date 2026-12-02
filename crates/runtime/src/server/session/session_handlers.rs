@@ -1816,6 +1816,12 @@ pub(crate) async fn delete_session_handler(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionMemoryRequest {
+    Status,
+    Finalize,
+}
+
 /// Lifecycle requests use the same verified principal and retained provider
 /// scope as conversation admission. An edge token keeps its own namespace;
 /// it cannot close a request-signed Session merely by sharing the IAM subject.
@@ -1825,9 +1831,13 @@ async fn session_lifecycle_user(
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
-    route: &'static str,
+    operation: SessionMemoryRequest,
     body: &Bytes,
 ) -> Result<astra_services::AuthUserRecord, (StatusCode, Json<ErrorResponse>)> {
+    let route = match operation {
+        SessionMemoryRequest::Status => "/sessions/{session_id}/memory/status",
+        SessionMemoryRequest::Finalize => "/sessions/{session_id}/memory/finalize",
+    };
     let auth = state
         .auth_service
         .current_principal_for_request_with_provenance(
@@ -1835,7 +1845,7 @@ async fn session_lifecycle_user(
             external_request_descriptor(method, uri, headers, route, body),
         )
         .await?;
-    let user = auth.principal.user.clone();
+    let user = &auth.principal.user;
     if let Some(owner) = fork_provider_scope(&auth, true)? {
         let pool = state.shared_pool.as_ref().ok_or_else(|| {
             error_response(
@@ -1843,14 +1853,25 @@ async fn session_lifecycle_user(
                 "provider session authority is unavailable",
             )
         })?;
-        astra_services::session_fork_coordinator::authorize_existing_provider_session(
-            pool.get(),
-            &user.user_id,
-            session_id,
-            &owner,
-            Some(&state.fernet_encryptor),
-        )
-        .await
+        if operation == SessionMemoryRequest::Finalize && owner.provider_id == "moi" {
+            astra_services::session_fork_coordinator::authorize_existing_provider_memory_session(
+                pool.get(),
+                &user.user_id,
+                session_id,
+                &owner,
+                &state.fernet_encryptor,
+            )
+            .await
+        } else {
+            astra_services::session_fork_coordinator::authorize_existing_provider_session(
+                pool.get(),
+                &user.user_id,
+                session_id,
+                &owner,
+                Some(&state.fernet_encryptor),
+            )
+            .await
+        }
         .map_err(|error| match error {
             astra_services::SessionForkCoordinatorError::NotFound => error_response(
                 StatusCode::NOT_FOUND,
@@ -1864,7 +1885,38 @@ async fn session_lifecycle_user(
             .get_session(session_id.to_owned(), user.user_id.clone())
             .await?;
     }
-    Ok(user)
+    if operation == SessionMemoryRequest::Finalize {
+        let resolver = state.auth_service.memoria_credentials().ok_or_else(|| {
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "memory authority is unavailable",
+            )
+        })?;
+        let resolution = resolver
+            .resolve_runtime_for_proxy(&auth.principal, None)
+            .await
+            .map_err(|error| error_response(StatusCode::SERVICE_UNAVAILABLE, error))?;
+        use crate::turn::cloud::memoria_compact::{
+            MemoriaAuthoritySelection, select_memoria_authority,
+        };
+        let allowed = match select_memoria_authority(
+            resolution,
+            state.memoria_self_hosted_fallback_enabled && state.memoria_master_key.is_some(),
+        ) {
+            MemoriaAuthoritySelection::Scoped(credential) => {
+                credential.access.allows(false) && credential.access.allows(true)
+            }
+            MemoriaAuthoritySelection::SelfHosted => true,
+            MemoriaAuthoritySelection::Disabled => false,
+        };
+        if !allowed {
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                "memory finalization requires read and write access",
+            ));
+        }
+    }
+    Ok(auth.principal.user)
 }
 
 pub(crate) async fn close_session_handler(
@@ -1922,7 +1974,7 @@ pub(crate) async fn session_memory_status_handler(
         &method,
         &uri,
         &headers,
-        "/sessions/{session_id}/memory/status",
+        SessionMemoryRequest::Status,
         &body,
     )
     .await?;
@@ -1954,35 +2006,10 @@ pub(crate) async fn finalize_session_memory_handler(
         &method,
         &uri,
         &headers,
-        "/sessions/{session_id}/memory/finalize",
+        SessionMemoryRequest::Finalize,
         &body,
     )
     .await?;
-    let resolver = state.auth_service.memoria_credentials().ok_or_else(|| {
-        error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "memory authority is unavailable",
-        )
-    })?;
-    let mut port = crate::turn::cloud::memoria_compact::UserScopedMemoriaPort::new(
-        resolver,
-        user.user_id.clone(),
-    )
-    .with_session(&session_id);
-    if state.memoria_self_hosted_fallback_enabled
-        && let Some(key) = state.memoria_master_key.clone()
-    {
-        port = port.with_self_hosted_fallback(state.memoria_base_url.clone(), key);
-    }
-    if !astra_memoria::MemoriaPort::admits_operation(&port, true)
-        .await
-        .map_err(|error| error_response(StatusCode::SERVICE_UNAVAILABLE, error))?
-    {
-        return Err(error_response(
-            StatusCode::FORBIDDEN,
-            "memory write access is not enabled",
-        ));
-    }
     let pool = state.shared_pool.clone().ok_or_else(|| {
         error_response(
             StatusCode::SERVICE_UNAVAILABLE,

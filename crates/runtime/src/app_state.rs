@@ -52,6 +52,18 @@ pub trait MemoriaForwarder: Send + Sync {
         body: serde_json::Value,
     ) -> Result<serde_json::Value, String>;
 
+    /// HTTP transports retain successful status codes for asynchronous writes.
+    async fn forward_with_status(
+        &self,
+        method: reqwest::Method,
+        endpoint: &str,
+        body: serde_json::Value,
+    ) -> Result<(reqwest::StatusCode, serde_json::Value), String> {
+        self.forward(method, endpoint, body)
+            .await
+            .map(|value| (reqwest::StatusCode::OK, value))
+    }
+
     /// Return readiness from the same transport that owns Memoria requests.
     /// Keeping this on the forwarder prevents startup, request, and health
     /// paths from inventing independent dependency truth.
@@ -888,13 +900,24 @@ impl MemoriaForwarder for ReqwestMemoriaForwarder {
         endpoint: &str,
         body: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        self.forward_with_status(method, endpoint, body)
+            .await
+            .map(|(_, body)| body)
+    }
+
+    async fn forward_with_status(
+        &self,
+        method: reqwest::Method,
+        endpoint: &str,
+        body: serde_json::Value,
+    ) -> Result<(reqwest::StatusCode, serde_json::Value), String> {
         let resp = self
             .request_builder(method, endpoint, &body)?
             .send()
             .await
             .map_err(|e| format!("Memoria request failed: {e}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
+        let status = resp.status();
+        if !status.is_success() {
             let text = Self::bounded_error_body(resp, 4096).await;
             return Err(Self::owner_scoped_error(status, &text));
         }
@@ -903,9 +926,11 @@ impl MemoriaForwarder for ReqwestMemoriaForwarder {
             .await
             .map_err(|e| format!("Memoria response read error: {e}"))?;
         if text.trim().is_empty() {
-            return Ok(serde_json::json!({}));
+            return Ok((status, serde_json::json!({})));
         }
-        serde_json::from_str(&text).map_err(|e| format!("Memoria parse error: {e}"))
+        serde_json::from_str(&text)
+            .map(|body| (status, body))
+            .map_err(|e| format!("Memoria parse error: {e}"))
     }
 
     async fn health(&self) -> MemoriaHealth {
@@ -1264,7 +1289,7 @@ mod tests {
                     .unwrap_or("UNKNOWN");
                 let body = format!(r#"{{"method":"{method}"}}"#);
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    "HTTP/1.1 202 Accepted\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -1278,8 +1303,8 @@ mod tests {
             std::time::Duration::from_secs(1),
             std::time::Duration::from_secs(1),
         );
-        let result = forwarder
-            .forward(
+        let (status, result) = forwarder
+            .forward_with_status(
                 reqwest::Method::PUT,
                 "/v1/memories/test-id/correct",
                 serde_json::json!({
@@ -1290,6 +1315,7 @@ mod tests {
             )
             .await
             .expect("forward success");
+        assert_eq!(status, reqwest::StatusCode::ACCEPTED);
         assert_eq!(result["method"], "PUT");
         server.await.unwrap();
     }

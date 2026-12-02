@@ -14,6 +14,18 @@ pub(crate) const OBSERVER_MESSAGE_CHARS: usize = 500;
 pub(crate) const OBSERVER_EXCHANGE_BYTES: usize = 6_000;
 pub(crate) const OBSERVER_DIALOGUE_BYTES: usize = OBSERVER_EXCHANGE_BYTES - "[user]: \n".len();
 
+// Raw fallback in Memoria persists one record per message. Encode role-tagged
+// dialogue in one record so a confirmation stays attached to its question.
+pub(crate) fn observer_dialogue(parts: &[(&str, &str)]) -> Option<String> {
+    parts
+        .iter()
+        .try_fold(OBSERVER_DIALOGUE_BYTES, |remaining, (_, text)| {
+            remaining.checked_sub(text.len())
+        })?;
+    let content = serde_json::to_string(parts).ok()?;
+    (content.len() <= OBSERVER_DIALOGUE_BYTES).then_some(content)
+}
+
 pub(crate) struct ObserverGuidanceBoundary {
     first_intent: usize,
     pub(crate) standalone: bool,
@@ -225,7 +237,7 @@ impl AgenticLoopState {
                 .collect::<Vec<_>>()
                 .join("\n\n")
         } else {
-            serde_json::to_string(&parts).ok()?
+            return observer_dialogue(&parts);
         };
         (content.len() <= OBSERVER_DIALOGUE_BYTES).then_some(content)
     }

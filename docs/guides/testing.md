@@ -980,6 +980,15 @@ It verifies that the legacy impersonation header fails with 400, the production
 self-hosted observer succeeds with `X-User-Id`, the target owner's session contains
 stored memories, and a second owner's view of the same session is empty. This is
 an observer authentication/storage check, not MOI identity or prompt recall E2E.
+With extraction disabled on the same local backend, run the raw-storage check
+to submit two consecutive observations and read back the confirmation together
+with the original question:
+
+```bash
+ASTRA_TEST_MEMORIA_OBSERVER_LIVE=1 cargo test -p astra-runtime \
+  --features live-provider-tests --lib live_memoria_preserves_cross_run_confirmation_in_raw_storage -- --ignored
+```
+
 The deterministic `turn_observer_authority` target remains the offline contract
 suite; it does not substitute for the real-backend smoke.
 

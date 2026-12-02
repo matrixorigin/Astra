@@ -1282,18 +1282,23 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool)
         let observations = b.ctx.memoria.observations.lock().await;
         assert_eq!(observations.len(), 1 + usize::from(warm_context));
         let messages = observations.last().unwrap()["messages"].as_array().unwrap();
-        let mut expected_messages = Vec::new();
-        if warm_context {
-            expected_messages.extend([
-                json!({"role":"user","content":WARM_INPUT}),
-                json!({"role":"assistant","content":WARM_REPLY}),
-            ]);
-        }
-        expected_messages.extend([
-            json!({"role":"user","content":message}),
-            json!({"role":"assistant","content":"Discovery complete."}),
-        ]);
-        assert_eq!(messages, &expected_messages);
+        let user_evidence = if warm_context {
+            json!([
+                ["user", WARM_INPUT],
+                ["assistant", WARM_REPLY],
+                ["user", message]
+            ])
+            .to_string()
+        } else {
+            message.to_string()
+        };
+        assert_eq!(
+            messages.as_slice(),
+            [
+                json!({"role":"user","content":user_evidence}),
+                json!({"role":"assistant","content":"Discovery complete."}),
+            ]
+        );
         drop(observations);
         // Explicit cold-replay verification follows the ordinary request's
         // complete drain and stopped SQL capture; it is not ordinary execution.

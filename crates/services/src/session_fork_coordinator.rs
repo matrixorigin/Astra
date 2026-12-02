@@ -1076,30 +1076,12 @@ fn provider_session_namespace(user_id: &str) -> bool {
     user_id.starts_with("provider_authorized:") || legacy_moi_session_namespace(user_id)
 }
 
-/// Read the immutable provider binding used by memory recovery and tools.
-/// This is identity evidence only; every memory operation still resolves IAM.
-pub(crate) async fn retained_provider_session_owner<'e, E>(
-    executor: E,
+fn verified_memory_owner(
+    row: &sqlx::mysql::MySqlRow,
     user_id: &str,
     session_id: &str,
     encryptor: &crate::auth::FernetTokenEncryptor,
-) -> Result<Option<crate::runs::ProviderRunOwner>, SessionForkCoordinatorError>
-where
-    E: sqlx::Executor<'e, Database = MySql>,
-{
-    let key = SessionKeyV1::owner_session("server", user_id, session_id, "main");
-    let row = sqlx::query(
-        "SELECT CAST(JSON_EXTRACT(s.`metadata`, '$.__astra_provider_scope_owner_v1') AS CHAR) AS scope_owner,
-                JSON_UNQUOTE(JSON_EXTRACT(s.`metadata`, '$.__astra_provider_memory_scope_proof_v1')) AS memory_proof,
-                CAST(f.manifest_json AS CHAR) AS scope_manifest
-         FROM agent_sessions s LEFT JOIN session_forks f
-           ON f.isolation_domain = ? AND f.owner_user_id = s.user_id
-          AND f.child_session_id = s.session_id AND f.child_branch_id = ?
-         WHERE s.user_id = ? AND s.session_id = ?
-           AND s.delete_requested_at IS NULL AND s.status <> 'deleting'",
-    ).bind(&key.isolation_domain).bind(&key.branch_id).bind(user_id).bind(session_id)
-        .fetch_optional(executor).await.map_err(|source| database_error("load_memory_session_scope", source))?;
-    let Some(row) = row else { return Ok(None) };
+) -> Result<Option<crate::runs::ProviderRunOwner>, SessionForkCoordinatorError> {
     let proof: Option<String> = row
         .try_get("memory_proof")
         .map_err(|source| database_error("decode_memory_session_scope", source))?;
@@ -1112,6 +1094,89 @@ where
     };
     let owner: crate::runs::ProviderRunOwner =
         serde_json::from_str(&raw_owner).map_err(|_| SessionForkCoordinatorError::Forbidden)?;
+    if !encryptor.verify_provider_memory_scope(
+        user_id,
+        session_id,
+        &owner.provider_id,
+        &owner.provider_scope_id,
+        &proof,
+    ) {
+        return Err(SessionForkCoordinatorError::Forbidden);
+    }
+    Ok(Some(owner))
+}
+
+// Both the recovered worker and interactive admission must verify the same
+// retained owner and memory proof. Only the latter also has a caller to match.
+const MEMORY_OWNER_PROJECTION: &str = "CAST(JSON_EXTRACT(s.`metadata`, '$.__astra_provider_scope_owner_v1') AS CHAR) AS scope_owner,
+    JSON_UNQUOTE(JSON_EXTRACT(s.`metadata`, '$.__astra_provider_memory_scope_proof_v1')) AS memory_proof";
+
+pub async fn authorize_existing_provider_memory_session(
+    executor: impl sqlx::Executor<'_, Database = MySql>,
+    user_id: &str,
+    session_id: &str,
+    owner: &crate::runs::ProviderRunOwner,
+    encryptor: &crate::auth::FernetTokenEncryptor,
+) -> Result<(), SessionForkCoordinatorError> {
+    let mut query = sqlx::QueryBuilder::<MySql>::new("SELECT ");
+    push_provider_session_scope(&mut query, user_id, session_id);
+    query
+        .push(", ")
+        .push(MEMORY_OWNER_PROJECTION)
+        .push(" FROM agent_sessions s WHERE s.user_id = ")
+        .push_bind(user_id)
+        .push(" AND s.session_id = ")
+        .push_bind(session_id)
+        .push(" AND s.delete_requested_at IS NULL AND s.status <> 'deleting'");
+    let row = query
+        .build()
+        .fetch_optional(executor)
+        .await
+        .map_err(|source| database_error("load_memory_session_scope", source))?
+        .ok_or(SessionForkCoordinatorError::NotFound)?;
+    let facts = ProviderSessionScopeFacts::from_row(&row, user_id, session_id)
+        .map_err(|source| database_error("decode_memory_session_scope", source))?;
+    facts.authorize(
+        Some(owner),
+        Some(encryptor),
+        ProviderSessionScopeRequirement::BoundConversation,
+    )?;
+    if verified_memory_owner(&row, user_id, session_id, encryptor)?.as_ref() != Some(owner) {
+        return Err(SessionForkCoordinatorError::Forbidden);
+    }
+    Ok(())
+}
+
+/// Read the immutable provider binding used by memory recovery and tools.
+/// This is identity evidence only; every memory operation still resolves IAM.
+pub(crate) async fn retained_provider_session_owner<'e, E>(
+    executor: E,
+    user_id: &str,
+    session_id: &str,
+    encryptor: &crate::auth::FernetTokenEncryptor,
+) -> Result<Option<crate::runs::ProviderRunOwner>, SessionForkCoordinatorError>
+where
+    E: sqlx::Executor<'e, Database = MySql>,
+{
+    let key = SessionKeyV1::owner_session("server", user_id, session_id, "main");
+    let mut query = sqlx::QueryBuilder::<MySql>::new("SELECT ");
+    query.push(MEMORY_OWNER_PROJECTION)
+        .push(", CAST(f.manifest_json AS CHAR) AS scope_manifest FROM agent_sessions s LEFT JOIN session_forks f ON f.isolation_domain = ")
+        .push_bind(&key.isolation_domain)
+        .push(" AND f.owner_user_id = s.user_id AND f.child_session_id = s.session_id AND f.child_branch_id = ")
+        .push_bind(&key.branch_id)
+        .push(" WHERE s.user_id = ").push_bind(user_id)
+        .push(" AND s.session_id = ").push_bind(session_id)
+        .push(" AND s.delete_requested_at IS NULL AND s.status <> 'deleting'");
+    let row = query
+        .build()
+        .fetch_optional(executor)
+        .await
+        .map_err(|source| database_error("load_memory_session_scope", source))?;
+    let Some(row) = row else { return Ok(None) };
+    let Some(owner) = verified_memory_owner(&row, user_id, session_id, encryptor)? else {
+        return Ok(None);
+    };
     let raw_manifest: Option<String> = row
         .try_get("scope_manifest")
         .map_err(|source| database_error("decode_memory_session_scope", source))?;
@@ -1125,15 +1190,6 @@ where
         {
             return Err(SessionForkCoordinatorError::Forbidden);
         }
-    }
-    if !encryptor.verify_provider_memory_scope(
-        user_id,
-        session_id,
-        &owner.provider_id,
-        &owner.provider_scope_id,
-        &proof,
-    ) {
-        return Err(SessionForkCoordinatorError::Forbidden);
     }
     Ok(Some(owner))
 }

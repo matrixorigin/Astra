@@ -832,7 +832,7 @@ impl DatabaseSessionService {
         if has_web_identity
             && !fence_created
             && let Some((session, admission_facts)) = self
-                .fetch_session_for_user_with_admission_facts(&mut *tx, &session_id, &user_id)
+                .fetch_session_for_user_with_admission_facts(&mut *tx, &session_id, &user_id, false)
                 .await?
         {
             tx.commit().await.map_err(internal_error)?;
