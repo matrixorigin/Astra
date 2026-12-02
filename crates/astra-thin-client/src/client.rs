@@ -779,11 +779,7 @@ impl ThinClient {
         let mut request = self
             .http
             .get(url.clone())
-            .headers(self.auth_headers_for(Some(token)).await?)
-            .header(
-                astra_server_types::MODEL_CATALOG_VERSION_HEADER,
-                astra_server_types::MODEL_CATALOG_VERSION,
-            )
+            .headers(self.model_catalog_headers(token).await?)
             .timeout(timeout)
             .query(&[("purpose", purpose.as_str())]);
         if let Some((provider, model_name, model_id)) = cursor {
@@ -811,6 +807,23 @@ impl ThinClient {
         Ok(result?)
     }
 
+    async fn model_catalog_headers(&self, token: &str) -> Result<HeaderMap, ThinClientError> {
+        use astra_server_types::{
+            GENESIS_REASONING_EFFORTS_FEATURE, MODEL_CATALOG_FEATURES_HEADER,
+            MODEL_CATALOG_VERSION, MODEL_CATALOG_VERSION_HEADER,
+        };
+        let mut headers = self.auth_headers_for(Some(token)).await?;
+        headers.insert(
+            MODEL_CATALOG_VERSION_HEADER,
+            HeaderValue::from_static(MODEL_CATALOG_VERSION),
+        );
+        headers.insert(
+            MODEL_CATALOG_FEATURES_HEADER,
+            HeaderValue::from_static(GENESIS_REASONING_EFFORTS_FEATURE),
+        );
+        Ok(headers)
+    }
+
     pub async fn get_model_access_response_timeout(
         &self,
         token: &str,
@@ -830,11 +843,7 @@ impl ThinClient {
         let mut request = self
             .http
             .get(url)
-            .headers(self.auth_headers_for(Some(token)).await?)
-            .header(
-                astra_server_types::MODEL_CATALOG_VERSION_HEADER,
-                astra_server_types::MODEL_CATALOG_VERSION,
-            )
+            .headers(self.model_catalog_headers(token).await?)
             .timeout(timeout);
         if let Some((provider, model_name, model_id)) = cursor {
             request = request.query(&[
@@ -6149,6 +6158,10 @@ mod tests {
             .and(query_param("after_offering_id", "offer/2"))
             .and(query_param("purpose", "typed_judgment"))
             .and(header(
+                "x-astra-model-catalog-features",
+                "genesis-reasoning-efforts",
+            ))
+            .and(header(
                 astra_server_types::MODEL_CATALOG_VERSION_HEADER,
                 astra_server_types::MODEL_CATALOG_VERSION,
             ))
@@ -6181,6 +6194,10 @@ mod tests {
         let srv = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/model-access"))
+            .and(header(
+                "x-astra-model-catalog-features",
+                "genesis-reasoning-efforts",
+            ))
             .and(header(
                 astra_server_types::MODEL_CATALOG_VERSION_HEADER,
                 astra_server_types::MODEL_CATALOG_VERSION,

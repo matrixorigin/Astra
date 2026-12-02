@@ -234,6 +234,151 @@ fn interleaved_reasoning_and_answer_collapses_reasoning_first() {
 }
 
 #[test]
+fn same_item_late_reasoning_preserves_one_continuous_reply() {
+    for (reasoning, explicit_done) in [(" ", true), ("late detail", true), ("late detail", false)] {
+        let mut w = ChatWidget::new("");
+        let item = Some("model-attempt-A".to_owned());
+        w.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: item.clone(),
+            text: "Can I help".into(),
+        }));
+        w.handle_event(AppEvent::wire(WireEvent::ReasoningDelta {
+            model_item_id: item.clone(),
+            text: reasoning.into(),
+        }));
+        if explicit_done {
+            w.handle_event(AppEvent::wire(WireEvent::ReasoningDone));
+        }
+        w.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: item,
+            text: "?".into(),
+        }));
+        let live = w.active_cell().unwrap().display_lines(80);
+        assert!(
+            live.iter()
+                .any(|line| line.to_string().contains("Can I help?"))
+        );
+        w.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+        let rendered = render_history(&w, 80);
+        assert!(rendered.contains("Can I help?"), "{rendered}");
+        assert_eq!(rendered.matches("Astra").count(), 1, "{rendered}");
+        assert_eq!(rendered.contains("Thought"), !reasoning.trim().is_empty());
+        if !reasoning.trim().is_empty() {
+            assert!(w.history().iter().any(|cell| matches!(
+                cell.to_persist(),
+                Some(crate::tui::turn_event::TurnEvent::Thinking { text, duration_ms: None, .. }) if text == reasoning
+            )));
+        }
+    }
+}
+
+#[test]
+fn alternating_same_item_deltas_collect_all_late_reasoning() {
+    let mut widget = ChatWidget::new("");
+    let item = Some("attempt-A".to_owned());
+    for (answer, reasoning) in [("Can", "check"), (" I", " the result")] {
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: item.clone(),
+            text: answer.into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::ReasoningDelta {
+            model_item_id: item.clone(),
+            text: reasoning.into(),
+        }));
+        // The SSE dispatcher stops the thinking spinner when answer text resumes.
+        widget.handle_event(AppEvent::wire(WireEvent::ReasoningDone));
+    }
+    widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+        model_item_id: item,
+        text: " help?".into(),
+    }));
+    widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+    let history: Vec<_> = widget
+        .history()
+        .iter()
+        .filter_map(|cell| cell.to_persist())
+        .collect();
+    assert!(
+        matches!(history.as_slice(), [
+        crate::tui::turn_event::TurnEvent::Thinking {text, ..},
+        crate::tui::turn_event::TurnEvent::Assistant {markdown, ..},
+        ..
+    ] if text == "check the result" && markdown == "Can I help?"),
+        "{history:?}"
+    );
+}
+
+#[test]
+fn late_reasoning_does_not_join_answers_across_model_items() {
+    for other in [Some("attempt-B"), None, Some("")] {
+        let mut w = ChatWidget::new("");
+        w.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: Some("attempt-A".into()),
+            text: "First reply.".into(),
+        }));
+        w.handle_event(AppEvent::wire(WireEvent::ReasoningDelta {
+            model_item_id: other.map(String::from),
+            text: "another attempt".into(),
+        }));
+        w.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: other.map(String::from),
+            text: "Second reply.".into(),
+        }));
+        w.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+        let rendered = render_history(&w, 80);
+        let first = rendered.find("First reply.").unwrap();
+        let thought = rendered.find("Thought").unwrap();
+        let second = rendered.find("Second reply.").unwrap();
+        assert!(first < thought && thought < second, "{rendered}");
+    }
+}
+
+#[test]
+fn tool_start_ends_an_answer_with_pending_same_item_reasoning() {
+    let mut w = ChatWidget::new("");
+    let item = Some("attempt-A".to_owned());
+    w.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+        model_item_id: item.clone(),
+        text: "Checking files.".into(),
+    }));
+    w.handle_event(AppEvent::wire(WireEvent::ReasoningDelta {
+        model_item_id: item.clone(),
+        text: "inspect files".into(),
+    }));
+    w.handle_event(AppEvent::wire(WireEvent::ToolStarted {
+        name: "list_dir".into(),
+        description: "List files".into(),
+        tool_use_id: "list-1".into(),
+        parent_tool_use_id: None,
+    }));
+    w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+        name: "list_dir".into(),
+        description: "List files".into(),
+        status: "completed".into(),
+        duration_ms: 1,
+        output_summary: Some("hello.txt".into()),
+        output: None,
+        tool_use_id: "list-1".into(),
+        parent_tool_use_id: None,
+    }));
+    w.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+        model_item_id: item,
+        text: "Found hello.txt.".into(),
+    }));
+    w.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+    let rendered = render_history(&w, 80);
+    let mut remaining = rendered.as_str();
+    for expected in [
+        "Thought",
+        "Checking files.",
+        "hello.txt",
+        "Found hello.txt.",
+    ] {
+        remaining = remaining.split_once(expected).expect(expected).1;
+    }
+}
+
+#[test]
 fn two_back_to_back_tools_both_commit() {
     // Back-to-back tool calls without an Answer in between —
     // each ToolStarted must commit the previous ToolCell.

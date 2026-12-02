@@ -3305,18 +3305,12 @@ pub(crate) fn prepare_model_picker_result(
         } else {
             observed_capability
         };
-    let opts: Vec<_> = astra_turn_core::thinking_config::thinking_options(
+    let opts = astra_turn_core::thinking_config::thinking_options(
         (!entry.provider.trim().is_empty()).then_some(entry.provider.trim()),
         picker_capability,
         protocol,
-    )
-    .into_iter()
-    .filter(|option| {
-        option
-            .config
-            .is_within_declared_efforts(entry.supported_reasoning_efforts.as_deref())
-    })
-    .collect();
+        entry.supported_reasoning_efforts.as_deref(),
+    );
     if let Some(config) = config {
         if !opts.iter().any(|option| &option.config == config) {
             chat_widget.commit_concurrent_system(SystemCell::error(

@@ -50,6 +50,16 @@ impl ReasoningCell {
         }
     }
 
+    /// Answer deltas can continue between thought fragments, so wall time
+    /// cannot measure the duration of this reasoning.
+    pub fn for_interleaved_answer(model_item_id: &str) -> Self {
+        Self {
+            model_item_id: Some(model_item_id.to_owned()),
+            started_at: None,
+            ..Self::new_streaming()
+        }
+    }
+
     /// Build from a complete reasoning blob (replay path).
     pub fn from_text(text: impl Into<String>, duration_ms: Option<u64>) -> Self {
         let text = text.into();
