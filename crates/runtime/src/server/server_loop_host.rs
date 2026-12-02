@@ -919,7 +919,8 @@ fn should_send_provider_no_tool_choice(
 /// mode to `Off` changes the provider body (`reasoning_effort` or a native
 /// suppression object) and invalidates the prefix.  Keep the admitted thinking
 /// shape stable there; the typed tool-admission gate still prevents execution.
-/// Providers without prefix reuse may retain the cheaper no-thinking retry.
+/// Model default leaves the wire control unspecified on every primary attempt.
+/// Other modes that permit suppression may use a cheaper uncached retry.
 fn primary_thinking_for_attempt(
     state_thinking: &ThinkingConfig,
     preserve_thinking: bool,
@@ -929,7 +930,12 @@ fn primary_thinking_for_attempt(
     cache_protocol: astra_turn_core::cache_placement::CacheProtocol,
     config: &ResolvedTurnLlmConfig,
 ) -> ThinkingConfig {
-    if preserve_thinking || matches!(state_thinking, ThinkingConfig::Enabled { .. }) {
+    if preserve_thinking
+        || matches!(
+            state_thinking,
+            ThinkingConfig::ModelDefault | ThinkingConfig::Enabled { .. }
+        )
+    {
         return state_thinking.clone();
     }
     let uncached_final = final_answer_settlement_text_only
@@ -50385,7 +50391,13 @@ mod tests {
     fn exact_thinking_survives_convergence_and_settlement() {
         use astra_turn_core::cache_placement::CacheProtocol;
         use astra_turn_core::thinking_config::ThinkingEffort;
+        let mut config = summary_test_config(String::new());
+        config.thinking_capability = Some(astra_services::models::ThinkingCapability::EffortOnly);
+        config.thinking_protocol =
+            Some(astra_core::model_wire::thinking::ThinkingProtocol::ReasoningEffort);
+        config.supported_reasoning_efforts = Some(vec!["low".into(), "medium".into()]);
         for thinking in [
+            ThinkingConfig::ModelDefault,
             ThinkingConfig::Off,
             ThinkingConfig::Enabled {
                 budget_tokens: 8_000,
@@ -50402,12 +50414,12 @@ mod tests {
                 assert_eq!(
                     primary_thinking_for_attempt(
                         &thinking,
-                        true,
+                        thinking != ThinkingConfig::ModelDefault,
                         work,
                         settlement,
                         ProviderAttemptBoundary::new(convergence, true),
                         CacheProtocol::None,
-                        &summary_test_config(String::new()),
+                        &config,
                     ),
                     thinking
                 );

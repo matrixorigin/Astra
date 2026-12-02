@@ -35,6 +35,12 @@ this does not wait for workspace provisioning or selection.
 - `astra model list` lists the server-governed model offerings.
 - `astra logout` revokes this native session and removes local authorization.
 
+In the workbench, select a Genesis model with `/model`. When Genesis declares
+Chat Completions effort control, the picker offers the model default and the
+declared depths supported by Astra (low, medium, high, max). Default leaves
+the provider setting unchanged. Models without a recognized declaration
+continue to use their ordinary default.
+
 Workspace provisioning runs asynchronously. A user can finish login without a
 workspace choice; workspace-scoped MOI operations still require an explicit
 selection and the normal server-side IAM decision. Login does not perform a paid
