@@ -1311,7 +1311,9 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                     },
                 );
         }
-        self.executed_this_turn += 1;
+        if !execution.is_edge_tool {
+            self.executed_this_turn += 1;
+        }
 
         let observed_workspace_mutation = self.ctx.tool_call_records.last().is_some_and(|record| {
             record.name == "bash"

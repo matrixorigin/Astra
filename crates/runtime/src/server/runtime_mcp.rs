@@ -2922,6 +2922,7 @@ mod tests {
         parallelizable: bool,
         max_tools: u32,
         calls: Vec<Value>,
+        edge: &[astra_turn_core::sse_stream_host::EdgeToolExecResult],
         app: axum::Router,
     ) -> Vec<astra_services::session_journal::ToolCallRecord> {
         use crate::orchestration::{PermissionMode, PermissionSyncContext};
@@ -2975,6 +2976,7 @@ mod tests {
         let valid = HashSet::from([
             "mcp__provider__operation".into(),
             "mcp__provider__barrier".into(),
+            "read_file".into(),
         ]);
         let mut guard = TurnGuard::new();
         let mut recorder = StepRecorder::new("test-user", "parallel-test", "parallel-test");
@@ -3004,8 +3006,7 @@ mod tests {
                 logical_tool_calls: &calls,
                 deferred_activations_by_call_id: &HashMap::new(),
                 runtime_control_calls_by_id: &HashMap::new(),
-                edge_tool_round: &Vec::<astra_turn_core::sse_stream_host::EdgeToolExecResult>::new(
-                ),
+                edge_tool_round: edge,
                 reasoning_content: "",
                 reasoning_signature: "",
                 assistant_content: "",
@@ -3063,7 +3064,7 @@ mod tests {
                 }
             }),
         );
-        let records = binding_batch_fixture(true, 15, binding_calls(3), app).await;
+        let records = binding_batch_fixture(true, 15, binding_calls(3), &[], app).await;
         for id in ["operation-0", "operation-1", "operation-2"] {
             let record = records
                 .iter()
@@ -3103,7 +3104,7 @@ mod tests {
         );
         let mut calls = binding_calls(3);
         calls[2]["function"]["name"] = json!("mcp__provider__barrier");
-        let records = binding_batch_fixture(true, 3, calls, app).await;
+        let records = binding_batch_fixture(true, 3, calls, &[], app).await;
         let first = records
             .iter()
             .find(|r| r.tool_call_id.as_deref() == Some("operation-0"))
@@ -3150,7 +3151,7 @@ mod tests {
                 if reject_first {
                     calls[0]["function"]["name"] = json!("mcp__provider__missing");
                 }
-                let records = binding_batch_fixture(parallelizable, budget, calls, app).await;
+                let records = binding_batch_fixture(parallelizable, budget, calls, &[], app).await;
                 let mut actual = received.lock().unwrap().clone();
                 actual.sort_unstable();
                 let first = u64::from(reject_first);
@@ -3194,6 +3195,95 @@ mod tests {
                             .contains("budget"),
                         "{skipped:?}"
                     );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn binding_parallelizable_mixed_edge_calls_preserve_turn_budget() {
+        use astra_turn_core::sse_stream_host::EdgeToolExecResult;
+        use axum::{Router, routing::post};
+
+        for parallelizable in [true, false] {
+            for edge_position in [0, 1, 2] {
+                for budget in [1, 2] {
+                    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+                    let observed = received.clone();
+                    let app = Router::new().route(
+                        "/mcp",
+                        post(move |Json(request): Json<Value>| {
+                            observed
+                                .lock()
+                                .unwrap()
+                                .push(request["params"]["arguments"]["index"].as_u64().unwrap());
+                            async move {
+                                Json(json!({"jsonrpc":"2.0", "id":request["id"],
+                            "result":{"content":[{"type":"text","text":"done"}],"isError":false}}))
+                            }
+                        }),
+                    );
+                    let mut calls = binding_calls(2);
+                    calls.insert(
+                        edge_position,
+                        json!({"id":"edge-read","type":"function",
+                        "function":{"name":"read_file","arguments":r#"{"path":"README.md"}"#}}),
+                    );
+                    let edge = [EdgeToolExecResult {
+                        request_id: "edge-read".into(),
+                        tool: "read_file".into(),
+                        args: json!({"path":"README.md"}),
+                        output: "already read on Edge".into(),
+                        status: "completed".into(),
+                        duration_ms: 1,
+                        tool_result_fields: Some(serde_json::Map::from_iter([(
+                            "runtime_environment_advertisement".to_string(),
+                            serde_json::to_value(
+                                astra_runtime_env::RuntimeEnvironmentAdvertisement::new(
+                                    astra_runtime_env::RunBinding::edge_developer(
+                                        "/workspace/project",
+                                        &astra_runtime_env::ToolRegistry::builtins(),
+                                    ),
+                                ),
+                            )
+                            .unwrap(),
+                        )])),
+                        work_attribution: None,
+                        execution_completion: None,
+                    }];
+                    let records =
+                        binding_batch_fixture(parallelizable, budget, calls, &edge, app).await;
+                    let mut actual = received.lock().unwrap().clone();
+                    actual.sort_unstable();
+                    assert_eq!(
+                        actual,
+                        (0..u64::from(budget - 1)).collect::<Vec<_>>(),
+                        "parallel={parallelizable}, edge_position={edge_position}, budget={budget}"
+                    );
+                    let receipt = records
+                        .iter()
+                        .find(|r| r.tool_call_id.as_deref() == Some("edge-read"))
+                        .unwrap();
+                    assert!(receipt.was_executed(), "{receipt:?}");
+                    assert_eq!(receipt.result_full.as_deref(), Some("already read on Edge"));
+                    for index in 0..2 {
+                        let id = format!("operation-{index}");
+                        let record = records
+                            .iter()
+                            .find(|r| r.tool_call_id.as_deref() == Some(&id))
+                            .unwrap();
+                        assert_eq!(record.was_executed(), index < budget - 1, "{record:?}");
+                        if index >= budget - 1 {
+                            assert!(
+                                record
+                                    .result_full
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .contains("budget"),
+                                "{record:?}"
+                            );
+                        }
+                    }
                 }
             }
         }
