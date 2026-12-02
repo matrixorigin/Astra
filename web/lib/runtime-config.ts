@@ -45,7 +45,7 @@ export const DEFAULT_API_URL = "http://localhost:17001";
 
 // React deduplicates within a Server Component render only, never across users
 // or Web replicas. Route handlers may construct more than one resolved client.
-export const getRuntimeConfig = cache(async (): Promise<RuntimeConfig> => {
+export const getRuntimeConfig = cache(async (signal?: AbortSignal): Promise<RuntimeConfig> => {
   const selection = await selectedSession();
   const configured = selection && selection.mode !== "default";
   const source = configured
@@ -65,7 +65,7 @@ export const getRuntimeConfig = cache(async (): Promise<RuntimeConfig> => {
   if (selection?.mode === "browser") {
     refreshToken = selection.handle;
     try {
-      accessToken = await resolveBrowserSession(selection);
+      accessToken = await resolveBrowserSession(selection, signal);
     } catch (error) {
       // A revoked handle stays bound to its account/runtime; no environment
       // fallback. Keep it available for idempotent logout and a fresh login.

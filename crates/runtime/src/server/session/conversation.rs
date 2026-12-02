@@ -45,6 +45,8 @@ pub(crate) struct ConversationResponse {
 #[derive(Serialize)]
 pub(crate) struct ConversationRoot {
     pub run_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<String>,
     pub status: String,
     pub waiting_for: Option<String>,
     pub created_at: String,
@@ -336,7 +338,8 @@ pub(crate) async fn read_conversation(
                 continue;
             }
         }
-        let root = ConversationRoot {
+        let mut root = ConversationRoot {
+            client_message_id: None,
             run_id: row.try_get("run_id").map_err(|e| e.to_string())?,
             status: row.try_get("status").map_err(|e| e.to_string())?,
             waiting_for: row.try_get("waiting_for").map_err(|e| e.to_string())?,
@@ -359,29 +362,23 @@ pub(crate) async fn read_conversation(
                 ));
             }
         };
-        if selected_rank == 1 {
-            selected = Some(ConversationRoot {
-                run_id: root.run_id.clone(),
-                status: root.status.clone(),
-                waiting_for: root.waiting_for.clone(),
-                created_at: root.created_at.clone(),
-            });
-            if history_loaded
-                && row
-                    .try_get::<i64, _>("stored_bytes")
-                    .map_err(|e| e.to_string())?
-                    > MAX_RUN_CHECKPOINT_BYTES as i64
-            {
-                return Err("Run opening exceeds the bounded snapshot size".into());
-            }
-        }
-        if !loaded {
-            truncated |= history_loaded;
-            continue;
-        }
-        if let Some(input) = decode_loaded_run_opening(&row)?
-            .and_then(|opening| opening.input().map(|input| input.original_input.clone()))
+        if selected_rank == 1
+            && history_loaded
+            && row
+                .try_get::<i64, _>("stored_bytes")
+                .map_err(|e| e.to_string())?
+                > MAX_RUN_CHECKPOINT_BYTES as i64
         {
+            return Err("Run opening exceeds the bounded snapshot size".into());
+        }
+        truncated |= !loaded && history_loaded;
+        let opening = if loaded {
+            decode_loaded_run_opening(&row)?
+        } else {
+            None
+        };
+        if let Some(input) = opening.as_ref().and_then(|opening| opening.input()) {
+            let input = &input.original_input;
             // A background wake has an admitted opening with no human input.
             if !input.is_empty() {
                 let source = server_input_source_event_id(session_id, &root.run_id);
@@ -390,10 +387,11 @@ pub(crate) async fn read_conversation(
                     run_id: root.run_id.clone(),
                     source_event_id: source,
                     created_at: root.created_at.clone(),
-                    content: input,
+                    content: input.clone(),
                 });
             }
-        } else if selected_rank == 1
+        } else if loaded
+            && selected_rank == 1
             && matches!(root.status.as_str(), "running" | "waiting" | "paused")
         {
             return Err(format!(
@@ -402,6 +400,11 @@ pub(crate) async fn read_conversation(
             ));
         }
         if selected_rank == 1 {
+            root.client_message_id = opening
+                .as_ref()
+                .and_then(|opening| opening.events().first())
+                .and_then(|event| event["data"]["client_message_id"].as_str())
+                .map(str::to_owned);
             selected = Some(root);
         }
     }

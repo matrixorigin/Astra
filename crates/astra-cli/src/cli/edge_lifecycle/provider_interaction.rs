@@ -2,6 +2,9 @@ use crate::cli::chat_stream;
 #[cfg(test)]
 use serde_json::Value;
 
+// Allow two 250 ms server observation intervals for an answer whose receipt was lost.
+const ANSWER_RECEIPT_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Invocation-local transport to the existing durable interaction owner.
 /// No local question ledger or provider principal is created here.
 pub(crate) struct NativeInvocationInteractionGate {
@@ -29,11 +32,14 @@ impl NativeInvocationInteractionGate {
         }
     }
 
-    async fn answer_question(
+    async fn prompt_for_answer(
         &self,
         interaction: &astra_turn_types::ProviderInteractionRequest,
         deadline: std::time::Instant,
-    ) -> Result<(), astra_thin_client::ThinClientError> {
+    ) -> Result<
+        astra_thin_client::ProviderInteractionRespondRequest,
+        astra_thin_client::ThinClientError,
+    > {
         use astra_thin_client::{ProviderInteractionRespondRequest, ThinClientError};
         let tx = self.ask_user_request_tx.as_ref().ok_or_else(|| {
             ThinClientError::InvalidInput("native question has no interactive consumer".into())
@@ -84,25 +90,13 @@ impl NativeInvocationInteractionGate {
             ),
             chat_stream::AskUserResponse::Cancelled => (true, None),
         };
-        let body = ProviderInteractionRespondRequest {
+        Ok(ProviderInteractionRespondRequest {
             request_id: interaction.request_id.clone(),
             session_id: self.identity.session_id.clone(),
             run_id: self.identity.run_id.clone(),
             cancelled,
             payload,
-        };
-        let auth =
-            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), self.auth_token())
-                .await
-                .map_err(|_| ThinClientError::AdmissionDeadlineExpired)??;
-        tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
-            self.api
-                .post_provider_interaction_response(Some(&auth), &body),
-        )
-        .await
-        .map_err(|_| ThinClientError::AdmissionDeadlineExpired)??;
-        Ok(())
+        })
     }
 }
 
@@ -140,6 +134,20 @@ impl astra_tools::ProviderInteractionGate for NativeInvocationInteractionGate {
         };
         let (required_tx, mut required_rx) = tokio::sync::mpsc::channel(1);
         let edge_transport_id = self.edge_transport_id.read().await.clone();
+        let failure = |error, accepted| {
+            let decision = native_interaction_error(error, accepted);
+            if let ProviderInteractionDecision::DeliveryFailed(failure) = &decision {
+                tracing::warn!(
+                    run_id = %self.identity.run_id,
+                    request_id = %interaction.request_id,
+                    category = failure.reason,
+                    http_status = failure.http_status,
+                    answer_receipt = ?failure.answer_receipt,
+                    "native interaction failed"
+                );
+            }
+            decision
+        };
         let auth = match tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             self.auth_token(),
@@ -147,7 +155,7 @@ impl astra_tools::ProviderInteractionGate for NativeInvocationInteractionGate {
         .await
         {
             Ok(Ok(auth)) => auth,
-            Ok(Err(error)) => return native_interaction_error(error),
+            Ok(Err(error)) => return failure(error, false),
             Err(_) => return ProviderInteractionDecision::Timeout,
         };
         let receive = self.api.post_tool_interaction_request(
@@ -158,26 +166,62 @@ impl astra_tools::ProviderInteractionGate for NativeInvocationInteractionGate {
             required_tx,
         );
         tokio::pin!(receive);
-        let answer = async {
+        let prompt = async {
             required_rx.recv().await.ok_or_else(|| {
                 astra_thin_client::ThinClientError::InvalidProviderInteractionResponse(
                     "interaction stream closed before a question".into(),
                 )
             })?;
-            self.answer_question(interaction, deadline).await
+            self.prompt_for_answer(interaction, deadline).await
         };
-        tokio::pin!(answer);
-        let mut answered = false;
-        let result = loop {
+        let mut answer_accepted = false;
+        let result = async {
+            use astra_thin_client::ThinClientError as E;
+            let body = tokio::select! {
+                biased;
+                terminal = &mut receive => return terminal,
+                body = prompt => body?,
+            };
+            let post = self.api.post_tool_interaction_answer(&body, deadline, || self.auth_token());
+            tokio::pin!(post);
+            let settle_until = || tokio::time::Instant::from_std(deadline)
+                .min(tokio::time::Instant::now() + ANSWER_RECEIPT_GRACE);
             tokio::select! {
                 biased;
-                result = &mut receive => break result,
-                result = &mut answer, if !answered => {
-                    answered = true;
-                    if let Err(error) = result { return native_interaction_error(error); }
+                terminal = &mut receive => match terminal {
+                    Ok(_) | Err(E::Api { .. }) => terminal,
+                    Err(stream_error) => {
+                        // The user already answered. Keep the POST receipt if the stream fails first.
+                        match tokio::time::timeout_at(settle_until(), post).await {
+                            Ok(Err(rejection @ (E::Api { .. } | E::UnconfirmedInteractionAnswer(_)))) => Err(rejection),
+                            Ok(Ok(())) => {
+                                answer_accepted = true;
+                                Err(stream_error)
+                            }
+                            _ => Err(stream_error),
+                        }
+                    }
+                },
+                delivery = &mut post => {
+                    let error = match delivery {
+                        Ok(()) => {
+                            answer_accepted = true;
+                            return receive.await;
+                        }
+                        Err(error @ E::UnconfirmedInteractionAnswer(_)) => error,
+                        Err(error) => return Err(error),
+                    };
+                    match tokio::time::timeout_at(settle_until(), receive).await {
+                        Ok(terminal @ (Ok(_) | Err(E::Api { .. }))) => {
+                            tracing::debug!(run_id = %self.identity.run_id, request_id = %interaction.request_id,
+                                "native interaction settled on stream after unconfirmed delivery");
+                            terminal
+                        }
+                        _ => Err(error),
+                    }
                 }
             }
-        };
+        }.await;
         match result {
             Ok(response) => match response.outcome {
                 ProviderInteractionOutcome::Submitted => response
@@ -191,73 +235,211 @@ impl astra_tools::ProviderInteractionGate for NativeInvocationInteractionGate {
                 ProviderInteractionOutcome::Cancelled => ProviderInteractionDecision::Cancelled,
                 ProviderInteractionOutcome::TimedOut => ProviderInteractionDecision::Timeout,
             },
-            Err(error) => native_interaction_error(error),
+            Err(error) => failure(error, answer_accepted),
         }
     }
 }
 
 fn native_interaction_error(
     error: astra_thin_client::ThinClientError,
+    answer_accepted: bool,
 ) -> astra_tools::ProviderInteractionDecision {
     use astra_thin_client::ThinClientError as E;
     use astra_tools::ProviderInteractionDecision as D;
-    // Never format the error: transport URLs, response bodies and auth values are private.
-    let category = match error {
-        E::AdmissionDeadlineExpired | E::CallbackDeadlineExpired => return D::Timeout,
-        E::Http(error) if error.is_timeout() => return D::Timeout,
-        E::Http(error) if error.is_decode() => "protocol",
-        E::Http(_) => "network",
+    if answer_accepted && !matches!(error, E::Api { .. }) {
+        return D::DeliveryFailed(astra_tools::InteractionDeliveryFailure {
+            answer_receipt: Some(astra_tools::InteractionAnswerReceipt::Accepted),
+            ..native_delivery_failure(&error)
+        });
+    }
+    match error {
+        E::AdmissionDeadlineExpired | E::CallbackDeadlineExpired => D::Timeout,
+        E::Http(error) if error.is_timeout() => D::Timeout,
+        E::CallbackRetryCancelled => D::Cancelled,
+        error => D::DeliveryFailed(native_delivery_failure(&error)),
+    }
+}
+
+fn native_delivery_failure(
+    error: &astra_thin_client::ThinClientError,
+) -> astra_tools::InteractionDeliveryFailure {
+    use astra_thin_client::ThinClientError as E;
+    use astra_tools::InteractionDeliveryFailure;
+    // Never format the source: transport URLs, response bodies and auth values are private.
+    let (reason, http_status) = match error {
+        E::UnconfirmedInteractionAnswer(cause) => {
+            return InteractionDeliveryFailure {
+                answer_receipt: Some(astra_tools::InteractionAnswerReceipt::Unconfirmed),
+                ..native_delivery_failure(cause)
+            };
+        }
+        E::AdmissionDeadlineExpired | E::CallbackDeadlineExpired => ("timed out", None),
+        E::Http(error) if error.is_timeout() => ("timed out", None),
+        E::Http(error) if error.is_decode() => ("protocol failure", None),
+        E::Http(_) => ("network failure", None),
         E::InvalidAuthHeader
         | E::CallbackOwnerUnconfirmed
         | E::CallbackOwnerUnconfirmedAfterAttempt(_)
         | E::CallbackAuthRefreshUnconfirmed(_)
-        | E::CallbackRetryAuthFailed { .. } => "authentication",
-        E::CallbackTaskFailed(_) | E::CallbackBookkeepingFailed(_) => "protocol",
-        E::CallbackRetryCancelled => return D::Cancelled,
-        E::Api { status, .. } => {
-            let category = match status.as_u16() {
+        | E::CallbackRetryAuthFailed { .. } => ("authentication failure", None),
+        E::CallbackRetryCancelled => ("cancelled", None),
+        E::Api { status, .. } | E::SyncOutboxBackpressure { status, .. } => {
+            let reason = match status.as_u16() {
                 401 | 403 => "authentication",
-                408 | 504 => "deadline",
+                408 => "deadline",
+                502 => "gateway failure",
+                504 => "gateway timeout",
+                409 => "conflict",
                 _ => "server rejection",
             };
-            return D::Error(format!(
-                "native interaction {category} (HTTP {})",
-                status.as_u16()
-            ));
+            (reason, Some(status.as_u16()))
         }
-        E::SyncOutboxBackpressure { status, .. } => {
-            return D::Error(format!(
-                "native interaction server rejection (HTTP {})",
-                status.as_u16()
-            ));
-        }
-        E::InvalidBaseUrl(_) | E::InvalidInput(_) => "configuration",
-        E::SessionCancellationPending { .. } => "cancellation pending",
-        E::SseParse(_)
+        E::InvalidBaseUrl(_) | E::InvalidInput(_) => ("configuration failure", None),
+        E::SessionCancellationPending { .. } => ("cancellation pending", None),
+        E::CallbackTaskFailed(_)
+        | E::CallbackBookkeepingFailed(_)
+        | E::SseParse(_)
         | E::IncompatibleRuntime { .. }
         | E::InvalidProviderInteractionResponse(_)
         | E::ResponseTooLarge { .. }
         | E::InvalidSessionCancellationResponse(_)
         | E::InvalidSseJson(_)
-        | E::Json(_) => "protocol",
+        | E::Json(_) => ("protocol failure", None),
     };
-    D::Error(format!("native interaction {category} failure"))
+    InteractionDeliveryFailure {
+        reason,
+        http_status,
+        answer_receipt: None,
+    }
 }
 
 #[cfg(test)]
 mod native_interaction_gate_tests {
     use super::*;
     use astra_tools::{ProviderInteractionDecision as Decision, ProviderInteractionGate};
+    use axum::http::StatusCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum AnswerReply {
+        TruncatedSuccess,
+        TruncatedConflict,
+        LostHeaders,
+        LostThenInvalidCredential,
+        LostThenUnauthorized { terminal: bool },
+        StreamEndsBeforeConflict,
+        Gateway { status: StatusCode, terminal: bool },
+        AnswerWithStreamEof { ack_first: bool },
+        TerminalAfterAck(&'static str),
+        StalledBody(StatusCode),
+        Silent,
+    }
+
+    #[tokio::test]
+    async fn native_answer_survives_a_truncated_success_receipt() {
+        assert_native_answer(AnswerReply::TruncatedSuccess).await;
+    }
+
+    #[tokio::test]
+    async fn native_answer_replays_with_the_current_session_credential() {
+        assert_native_answer(AnswerReply::TruncatedConflict).await;
+    }
+
+    #[tokio::test]
+    async fn native_answer_surfaces_a_definitive_rejection() {
+        for status in [
+            StatusCode::FORBIDDEN,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::CONFLICT,
+        ] {
+            assert_native_answer(AnswerReply::StalledBody(status)).await;
+        }
+        assert_native_answer(AnswerReply::StreamEndsBeforeConflict).await;
+    }
+
+    #[tokio::test]
+    async fn native_answer_without_headers_obeys_the_question_deadline() {
+        assert_native_answer(AnswerReply::Silent).await;
+    }
+
+    #[tokio::test]
+    async fn native_answer_uses_the_stream_after_a_lost_receipt() {
+        for reply in [
+            AnswerReply::LostHeaders,
+            AnswerReply::LostThenInvalidCredential,
+            AnswerReply::LostThenUnauthorized { terminal: true },
+            AnswerReply::LostThenUnauthorized { terminal: false },
+        ] {
+            assert_native_answer(reply).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_errors_wait_for_the_existing_terminal_stream() {
+        for status in [StatusCode::BAD_GATEWAY, StatusCode::GATEWAY_TIMEOUT] {
+            for terminal in [true, false] {
+                assert_native_answer(AnswerReply::Gateway { status, terminal }).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_answer_survives_stream_eof_and_observation_timeout() {
+        for ack_first in [true, false] {
+            assert_native_answer(AnswerReply::AnswerWithStreamEof { ack_first }).await;
+        }
+        assert_native_answer(AnswerReply::StalledBody(StatusCode::OK)).await;
+    }
+
+    #[tokio::test]
+    async fn terminal_event_after_acceptance_settles_the_question() {
+        for outcome in ["cancelled", "timed_out", "error"] {
+            assert_native_answer(AnswerReply::TerminalAfterAck(outcome)).await;
+        }
+    }
+
+    // Forward the SSE connection. For each answer, let the upstream handler
+    // receive the whole POST and start its reply before losing the receipt.
+    async fn drop_answer_receipts(
+        listener: tokio::net::TcpListener,
+        upstream: std::net::SocketAddr,
+        forward_replay: bool,
+    ) {
+        use tokio::{io::AsyncReadExt, net::TcpStream};
+        let (mut sse, _) = listener.accept().await.unwrap();
+        let mut upstream_sse = TcpStream::connect(upstream).await.unwrap();
+        let _stream = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut sse, &mut upstream_sse).await;
+        }));
+        for attempt in 1.. {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut server = TcpStream::connect(upstream).await.unwrap();
+            if attempt > 1 && forward_replay {
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                continue;
+            }
+            let (mut reply, mut request) = server.split();
+            tokio::select! {
+                _ = tokio::io::copy(&mut client, &mut request) => {},
+                result = reply.read_u8() => { result.unwrap(); }
+            }
+        }
+    }
+
     // HTTP dependency fixture, not a replacement Run/ledger implementation.
     // Durable registration and resolution have separate real-DB coverage.
-    #[tokio::test]
-    async fn native_question_is_answered_while_its_request_stream_remains_open() {
+    async fn assert_native_answer(first_reply: AnswerReply) {
         use astra_thin_client::{ProviderInteractionRespondRequest, ToolInteractionRequest};
+        use axum::response::{IntoResponse, Response};
         use axum::{Json, Router, extract::State, routing::post};
+        use futures_util::{StreamExt, stream};
+        use std::time::Duration;
         struct Fixture {
+            first_reply: AnswerReply,
+            posts: AtomicUsize,
+            token: std::sync::Arc<tokio::sync::RwLock<String>>,
             request: ToolInteractionRequest,
             answer: tokio::sync::Mutex<Option<Value>>,
             ready: tokio::sync::Notify,
@@ -287,8 +469,29 @@ mod native_interaction_gate_tests {
                         required
                     } else {
                         state.ready.notified().await;
-                        let response = state.answer.lock().await.take().unwrap();
-                        serde_json::json!({"type":"tool_interaction_response", "response":response})
+                        if state.first_reply == AnswerReply::StreamEndsBeforeConflict {
+                            return None;
+                        }
+                        if let AnswerReply::AnswerWithStreamEof { ack_first } = state.first_reply {
+                            if ack_first {
+                                tokio::time::sleep(Duration::from_millis(75)).await;
+                            }
+                            return None;
+                        }
+                        // The real durable waiter checks for the terminal event every 250 ms.
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        match state.first_reply {
+                            AnswerReply::TerminalAfterAck("error") => {
+                                serde_json::json!({"type":"error", "status":403, "message":"upstream detail"})
+                            }
+                            AnswerReply::TerminalAfterAck(outcome) => {
+                                serde_json::json!({"type":"tool_interaction_response", "response":{"request_id":body.interaction.request_id, "outcome":outcome}})
+                            }
+                            _ => {
+                                let response = state.answer.lock().await.take().unwrap();
+                                serde_json::json!({"type":"tool_interaction_response", "response":response})
+                            }
+                        }
                     };
                     Some((
                         Ok(axum::response::sse::Event::default().data(event.to_string())),
@@ -302,13 +505,20 @@ mod native_interaction_gate_tests {
             State(state): State<std::sync::Arc<Fixture>>,
             headers: axum::http::HeaderMap,
             Json(body): Json<ProviderInteractionRespondRequest>,
-        ) -> Json<Value> {
-            assert_eq!(
-                headers
-                    .get(axum::http::header::AUTHORIZATION)
-                    .and_then(|value| value.to_str().ok()),
-                Some("Bearer rotated-token")
-            );
+        ) -> Response {
+            let attempt = state.posts.fetch_add(1, Ordering::SeqCst) + 1;
+            let expected = if attempt > 1 && state.first_reply == AnswerReply::TruncatedConflict {
+                "Bearer refreshed-token"
+            } else {
+                "Bearer rotated-token"
+            };
+            if headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                != Some(expected)
+            {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
             assert_eq!(body.request_id, state.request.interaction.request_id);
             assert_eq!(body.run_id, state.request.identity.run_id);
             assert_eq!(body.session_id, state.request.identity.session_id);
@@ -317,11 +527,76 @@ mod native_interaction_gate_tests {
                 body.payload,
                 Some(serde_json::json!({"answers":{"q":{"answers":["A"]}}}))
             );
-            *state.answer.lock().await = Some(serde_json::json!({
-                "request_id":body.request_id, "outcome":"submitted", "payload":body.payload
-            }));
-            state.ready.notify_one();
-            Json(serde_json::json!({"accepted":true}))
+            let partial = stream::iter([Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
+                b"{",
+            ))]);
+            let status = match state.first_reply {
+                AnswerReply::LostThenUnauthorized { .. } if attempt > 1 => {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                AnswerReply::AnswerWithStreamEof { ack_first } => {
+                    state.ready.notify_one();
+                    if !ack_first {
+                        tokio::time::sleep(Duration::from_millis(75)).await;
+                    }
+                    return StatusCode::OK.into_response();
+                }
+                AnswerReply::StreamEndsBeforeConflict => {
+                    let tail = stream::once(async move {
+                        state.ready.notify_one();
+                        tokio::time::sleep(Duration::from_millis(75)).await;
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"}"))
+                    });
+                    return (
+                        StatusCode::CONFLICT,
+                        axum::body::Body::from_stream(partial.chain(tail)),
+                    )
+                        .into_response();
+                }
+                AnswerReply::StalledBody(status) => {
+                    return (
+                        status,
+                        axum::body::Body::from_stream(partial.chain(stream::pending())),
+                    )
+                        .into_response();
+                }
+                AnswerReply::Silent => return std::future::pending().await,
+                AnswerReply::TruncatedConflict if attempt == 1 => StatusCode::CONFLICT,
+                _ => StatusCode::OK,
+            };
+            match status {
+                StatusCode::OK => {
+                    if state.first_reply == AnswerReply::LostThenInvalidCredential {
+                        *state.token.write().await = "\n".to_owned();
+                    }
+                    *state.answer.lock().await = Some(serde_json::json!({
+                        "request_id":body.request_id, "outcome":"submitted", "payload":body.payload
+                    }));
+                    if let AnswerReply::Gateway { status, terminal } = state.first_reply {
+                        if terminal {
+                            state.ready.notify_one();
+                        }
+                        return status.into_response();
+                    }
+                    if !matches!(
+                        state.first_reply,
+                        AnswerReply::LostThenUnauthorized { terminal: false }
+                    ) {
+                        state.ready.notify_one();
+                    }
+                }
+                StatusCode::CONFLICT => *state.token.write().await = "refreshed-token".into(),
+                _ => return status.into_response(),
+            }
+            let disconnect = stream::once(async {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                Err(std::io::Error::other("receipt interrupted"))
+            });
+            (
+                status,
+                axum::body::Body::from_stream(partial.chain(disconnect)),
+            )
+                .into_response()
         }
         let identity = astra_turn_types::ToolInvocationIdentity::new(
             "account", "session", "run", "chain", "call",
@@ -329,11 +604,17 @@ mod native_interaction_gate_tests {
         .unwrap();
         let interaction = astra_turn_types::ProviderInteractionRequest {
             request_id: "rpc".into(),
-            timeout_ms: Some(5000),
+            timeout_ms: Some(match first_reply {
+                AnswerReply::StalledBody(_) | AnswerReply::Silent => 400,
+                _ => 5000,
+            }),
             payload: serde_json::json!({"provider":"codex", "method":"item/tool/requestUserInput",
                 "params":{"questions":[{"id":"q", "header":"Direction", "question":"Choose a direction", "isOther":true}]}}),
         };
         let fixture = std::sync::Arc::new(Fixture {
+            first_reply,
+            posts: AtomicUsize::new(0),
+            token: std::sync::Arc::new(tokio::sync::RwLock::new("fixture-token".into())),
             request: ToolInteractionRequest {
                 identity: identity.clone(),
                 edge_agent_id: "agent".into(),
@@ -346,16 +627,35 @@ mod native_interaction_gate_tests {
         let router = Router::new()
             .route("/tools/interactions/request", post(request))
             .route("/provider-interactions/respond", post(respond))
-            .with_state(fixture);
+            .with_state(fixture.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let mut address = listener.local_addr().unwrap();
         let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         }));
+        let _proxy = if matches!(
+            first_reply,
+            AnswerReply::LostHeaders
+                | AnswerReply::LostThenInvalidCredential
+                | AnswerReply::LostThenUnauthorized { .. }
+        ) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = address;
+            address = listener.local_addr().unwrap();
+            Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+                drop_answer_receipts(
+                    listener,
+                    upstream,
+                    matches!(first_reply, AnswerReply::LostThenUnauthorized { .. }),
+                ),
+            )))
+        } else {
+            None
+        };
         let (ask_tx, mut ask_rx) = tokio::sync::mpsc::channel(1);
         let gate = NativeInvocationInteractionGate {
             api: astra_thin_client::ThinClient::new(&format!("http://{address}"), None).unwrap(),
-            auth: std::sync::Arc::new(tokio::sync::RwLock::new("fixture-token".into())),
+            auth: fixture.token.clone(),
             auth_provider: None,
             edge_transport_id: std::sync::Arc::new(tokio::sync::RwLock::new("transport".into())),
             edge_agent_id: "agent".into(),
@@ -366,7 +666,6 @@ mod native_interaction_gate_tests {
             deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(5)),
             ask_user_request_tx: Some(ask_tx),
         };
-        let auth = gate.auth.clone();
         let execute = gate.request_interaction(&interaction);
         tokio::pin!(execute);
         let prompt = tokio::select! {
@@ -381,7 +680,7 @@ mod native_interaction_gate_tests {
                 .unwrap()
                 .contains("session")
         );
-        *auth.write().await = "rotated-token".into();
+        *fixture.token.write().await = "rotated-token".into();
         prompt
             .response_tx
             .send(chat_stream::AskUserResponse::Submitted(
@@ -396,8 +695,70 @@ mod native_interaction_gate_tests {
                 },
             ))
             .unwrap();
-        let result = execute.await;
-        assert!(matches!(result, Decision::Submitted(_)), "{result:?}");
+        let result = tokio::time::timeout(Duration::from_secs(2), execute)
+            .await
+            .unwrap();
+        match first_reply {
+            AnswerReply::TerminalAfterAck("cancelled") => assert_eq!(result, Decision::Cancelled),
+            AnswerReply::TerminalAfterAck("timed_out") => assert_eq!(result, Decision::Timeout),
+            AnswerReply::TerminalAfterAck("error") => assert!(
+                matches!(result, Decision::DeliveryFailed(f) if f.http_status == Some(403) && f.answer_receipt.is_none())
+            ),
+            AnswerReply::StalledBody(StatusCode::OK) | AnswerReply::AnswerWithStreamEof { .. } => {
+                let Decision::DeliveryFailed(f) = result else {
+                    panic!("missing receipt: {result:?}")
+                };
+                assert_eq!(
+                    f.answer_receipt,
+                    Some(astra_tools::InteractionAnswerReceipt::Accepted)
+                );
+                assert_eq!(
+                    f.reason,
+                    if matches!(first_reply, AnswerReply::StalledBody(_)) {
+                        "timed out"
+                    } else {
+                        "protocol failure"
+                    }
+                );
+                assert!(f.to_string().contains("server accepted the answer"));
+            }
+            AnswerReply::Gateway {
+                status,
+                terminal: false,
+            } => assert!(
+                matches!(result, Decision::DeliveryFailed(ref f) if f.http_status == Some(status.as_u16()) && f.answer_receipt == Some(astra_tools::InteractionAnswerReceipt::Unconfirmed)),
+                "{result:?}"
+            ),
+            AnswerReply::StalledBody(status) => assert!(
+                matches!(result, Decision::DeliveryFailed(ref f) if f.http_status == Some(status.as_u16()) && f.answer_receipt.is_none()),
+                "{result:?}"
+            ),
+            AnswerReply::StreamEndsBeforeConflict => assert!(
+                matches!(result, Decision::DeliveryFailed(ref f) if f.http_status == Some(409) && f.answer_receipt.is_none()),
+                "{result:?}"
+            ),
+            AnswerReply::LostThenUnauthorized { terminal: false } => assert!(
+                matches!(result, Decision::DeliveryFailed(ref f) if f.http_status == Some(401) && f.answer_receipt == Some(astra_tools::InteractionAnswerReceipt::Unconfirmed)),
+                "{result:?}"
+            ),
+            AnswerReply::Silent => assert!(matches!(result, Decision::Timeout), "{result:?}"),
+            _ => assert!(
+                matches!(result, Decision::Submitted(ref payload) if *payload == serde_json::json!({"answers":{"q":{"answers":["A"]}}})),
+                "{result:?}"
+            ),
+        }
+        let expected_posts = if matches!(
+            first_reply,
+            AnswerReply::LostHeaders
+                | AnswerReply::LostThenUnauthorized { .. }
+                | AnswerReply::TruncatedConflict
+        ) {
+            2
+        } else {
+            1
+        };
+        assert_eq!(fixture.posts.load(Ordering::SeqCst), expected_posts);
+        assert!(ask_rx.try_recv().is_err(), "a replay must not prompt twice");
         drop(server);
     }
 
@@ -484,21 +845,22 @@ mod native_interaction_gate_tests {
                     status: reqwest::StatusCode::GATEWAY_TIMEOUT,
                     body: "private-secret".into(),
                 },
-                "deadline (HTTP 504)",
+                "gateway timeout (HTTP 504)",
             ),
             (
                 E::InvalidProviderInteractionResponse("private-secret".into()),
                 "protocol",
             ),
         ] {
-            let Decision::Error(message) = native_interaction_error(error) else {
+            let Decision::DeliveryFailed(failure) = native_interaction_error(error, false) else {
                 panic!("expected categorized error")
             };
+            let message = failure.to_string();
             assert!(message.contains(expected));
             assert!(!message.contains("private-secret"));
         }
         assert!(matches!(
-            native_interaction_error(E::AdmissionDeadlineExpired),
+            native_interaction_error(E::AdmissionDeadlineExpired, false),
             Decision::Timeout
         ));
     }

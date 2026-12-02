@@ -165,6 +165,18 @@ impl AppServerFailure {
         }
     }
 
+    fn local_workspace(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            retryable: false,
+            committed: false,
+            commit_unknown: false,
+            projection_repair_required: false,
+            canonical_session_id: None,
+        }
+    }
+
     fn turn_failed(message: impl Into<String>) -> Self {
         Self {
             code: TURN_FAILED_CODE,
@@ -511,6 +523,8 @@ async fn register_edge_before_chat(
     cancel: &CancellationToken,
     timeout: Duration,
 ) -> Result<(), AppServerFailure> {
+    use crate::cli::edge_lifecycle::TurnRegistrationError;
+
     tokio::select! {
         // An interrupt wins a simultaneous registration response before chat starts.
         biased;
@@ -519,12 +533,17 @@ async fn register_edge_before_chat(
         )),
         result = tokio::time::timeout(
             timeout,
-            crate::cli::edge_lifecycle::register_edge_once(api, token),
-        ) => match result {
+            crate::cli::edge_lifecycle::register_edge_before_turn(api, token),
+        ) => match result.map(|result| result.map_err(TurnRegistrationError::from)) {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(AppServerFailure::turn_failed(format!(
-                "Edge registration failed before chat: {error}"
-            ))),
+            // A coded local workspace failure keeps its producer code in the
+            // RPC error; no turn request has been sent (#1341).
+            Ok(Err(TurnRegistrationError::Workspace { code, message })) => {
+                Err(AppServerFailure::local_workspace(code, message))
+            }
+            Ok(Err(TurnRegistrationError::Other(error))) => Err(AppServerFailure::turn_failed(
+                format!("Edge registration failed before chat: {error}"),
+            )),
             Err(_) => Err(AppServerFailure::turn_failed(
                 "Edge registration timed out before chat",
             )),
@@ -2580,6 +2599,40 @@ mod tests {
         .await
         .expect_err("stalled registration must time out");
         assert!(failure.message.contains("timed out"));
+        server.verify().await;
+    }
+
+    /// #1341 review: app-server `turn/start` reports a stale checkout with the
+    /// same producer code and `retryable=false`, not `turn_failed`.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn stale_checkout_registration_keeps_workspace_code_in_rpc_failure() {
+        let _home = crate::test_utils::HomeGuard::temp();
+        let _state_root = ProcessEnvGuard::remove("ASTRA_LOCAL_STATE_ROOT");
+        let _registry_guard = ProcessEnvGuard::remove("ASTRA_EDGE_REGISTRY");
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/agents/edge"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let cancel = CancellationToken::new();
+        register_edge_before_chat(&api, "test-token", &cancel, Duration::from_secs(5))
+            .await
+            .expect("a fresh checkout registers");
+        crate::cli::edge_lifecycle::make_current_checkout_binding_stale_for_test();
+        let failure =
+            register_edge_before_chat(&api, "test-token", &cancel, Duration::from_secs(5))
+                .await
+                .expect_err("a stale checkout must not register");
+        assert_eq!(
+            failure.code,
+            astra_runtime_env::WORKSPACE_CHECKOUT_BINDING_MISMATCH
+        );
+        assert!(!failure.retryable);
+        assert!(!failure.committed);
         server.verify().await;
     }
 

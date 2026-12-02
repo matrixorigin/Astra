@@ -10,13 +10,19 @@ vi.mock("@/lib/runtime-client/server", () => ({
 import { requireRuntimeUser } from "@/lib/api/auth-guard";
 import { currentUserContext } from "@/lib/auth/current-user";
 import { WebRuntimeClient, getRuntimeClient, requireRuntimeClient } from "@/lib/runtime-client/server";
-import { createProject, ensureChatBackendSession, updateChatModel, updateChatWorkspaceSelection, archiveChat, moveChat, deleteChat, getChat, getChatHydrated, getStore, listChats, queueDeferredRunInput, stopActiveRun, updateStreamingAssistantMessage } from "@/lib/api/web-store";
+import { beginStreamingMessage, createProject, ensureChatBackendSession, updateChatModel, updateChatWorkspaceSelection, archiveChat, moveChat, deleteChat, getChat, getChatHydrated, getStore, listChats, queueDeferredRunInput, stopActiveRun, updateStreamingAssistantMessage } from "@/lib/api/web-store";
 import { GET as GETDetail, PATCH as PATCHDetail } from "@/app/api/chats/[chatId]/route";
 import ProjectChatPage from "@/app/(workspace)/projects/[projectId]/chats/[chatId]/page";
-import { DELETE as DELETEArchived } from "@/app/api/chats/route";
+import { DELETE as DELETEArchived, GET as GETList } from "@/app/api/chats/route";
 import { POST as POSTMessage } from "@/app/api/chats/[chatId]/messages/route";
 import { GET, POST as POSTStream } from "@/app/api/chats/[chatId]/stream/route";
-import { AstraApiError, type RuntimeConversationResponse } from "@astra/sdk";
+import { AstraApiError, AstraClient, type RuntimeConversationResponse } from "@astra/sdk";
+import { createServer } from "node:http";
+
+function readChatDetail(signal?: AbortSignal) {
+  return GETDetail(new Request("http://web.test/api/chats/session", { signal }) as never,
+    { params: Promise.resolve({ chatId: "session" }) });
+}
 
 const session = { session_id: "session", created_at: "2026-10-25T03:00:00Z", status: "active", metadata: { source: "web_v1" } };
 function conversation(runId = "run", status = "running", content = "original request"): RuntimeConversationResponse {
@@ -53,6 +59,7 @@ function setup() {
     headers: { "x-astra-agent-interaction-api-major": "3" },
   }));
   const runtime = Object.assign(new WebRuntimeClient({ accessToken: "synthetic-test" } as never), { sdk, fetchResponse });
+  vi.mocked(currentUserContext).mockResolvedValue({ user: { user_id: "owner", display_name: null }, client: runtime } as never);
   vi.mocked(requireRuntimeUser).mockResolvedValue({ user: { user_id: "owner", display_name: null }, client: runtime, response: null } as never);
   vi.mocked(getRuntimeClient).mockResolvedValue(runtime as never);
   vi.mocked(requireRuntimeClient).mockResolvedValue(runtime as never);
@@ -185,11 +192,11 @@ it.each(["warm", "cold", "successor"])("preserves failed partial answers across 
     next.items.push({ kind: "raw", session_id: "session", item_seq: 3, run_id: "next", role: "assistant", content: "new complete answer", created_at:"2026-10-25T03:02:00Z" });
     runtime.sdk.getSessionConversation.mockResolvedValue(next);
   } else runtime.sdk.getSessionConversation.mockResolvedValue(persisted);
-  const detail = await GETDetail({} as never, { params: Promise.resolve({ chatId: "session" }) });
+  const detail = await readChatDetail();
   expect(detail.status).toBe(200);
   const body = await detail.json();
   expect(body.messages.find((message: {content: string}) => message.content.startsWith("Only the first half"))).toMatchObject({ content: "Only the first half\n\nProvider connection lost", status: "failed" });
-  const again = await GETDetail({} as never, { params: Promise.resolve({chatId: "session"}) });
+  const again = await readChatDetail();
   expect((await again.json()).messages).toEqual(body.messages);
   if (mode === "successor") expect(body.messages.at(-1)).toMatchObject({ content: "new complete answer", status: "complete" });
 });
@@ -210,6 +217,241 @@ it("hydrates an opening-only Run and actually resumes its stream to completion",
   expect(completed?.messages.map(message => message.content)).toEqual(["original request", "recovered answer"]);
   expect(completed?.messages[1].status).toBe("complete");
   expect(completed?.activeRun).toBeUndefined();
+});
+
+it.each(["cold", "rebuilt"] as const)("recovers an existing stream on a %s Web instance", async (instance) => {
+  const runtime = setup();
+  const { NextRequest } = await import("next/server");
+  const observe = (assistantId: string, index: number, sessionId = "session") => GET(
+    new NextRequest(`http://web.test/api/chats/session/stream?${new URLSearchParams({
+      runId: "run", sessionId, assistantMessageId: assistantId, last_index: String(index),
+    })}`), { params: Promise.resolve({ chatId: "session" }) },
+  );
+  if (instance === "rebuilt") expect((await readChatDetail()).status).toBe(200);
+  const previousAssistantId = instance === "cold" ? "old-uuid" : "inflight:run";
+  const result = await observe(previousAssistantId, 8);
+  expect(result.status).toBe(200);
+  const { streamExistingChatRun } = await import("@/lib/api/chats");
+  const onProjectionReset = vi.fn(() => true);
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(result);
+  try {
+    await expect(streamExistingChatRun("session", "run", { onProjectionReset }, {
+      assistantMessageId: previousAssistantId, nextEventIndex: 8, sessionId: "session",
+    })).resolves.toBe("recovered answer");
+    expect(onProjectionReset).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      projection_reset: true, assistant_message_id: "inflight:run", session_id: "session",
+      state: expect.objectContaining({ runId: "run", nextEventIndex: 0 }),
+    }));
+  } finally {
+    fetch.mockRestore();
+  }
+  expect(runtime.fetchResponse).toHaveBeenCalledExactlyOnceWith("/chat/runs/run/stream?last_index=0",
+    expect.objectContaining({ method: "GET" }));
+  expect(runtime.sdk.listRuntimeSessions).toHaveBeenCalledOnce();
+  expect(runtime.sdk.getSessionConversation).toHaveBeenCalledOnce();
+  expect((await observe("inflight:run", 0, "other-session")).status).toBe(409);
+  expect(runtime.fetchResponse).toHaveBeenCalledOnce();
+});
+
+it.each(["run", "other-run"])("returns only the requested Run's durable settlement on cold attach (%s)", async selected => {
+  const runtime = setup();
+  const terminal = conversation(selected, "completed");
+  terminal.selected_root!.client_message_id = "f1385f6a-1276-4e79-863a-203ee6fc2dcb";
+  terminal.items.push({ kind: "raw", session_id: "session", item_seq: 2, run_id: "run",
+    role: "assistant", content: "Saved final answer after disconnection" });
+  runtime.sdk.getSessionConversation.mockResolvedValue(terminal);
+  const { NextRequest } = await import("next/server");
+  const response = await GET(new NextRequest(
+    "http://web.test/api/chats/session/stream?runId=run&sessionId=session&assistantMessageId=old&last_index=8",
+  ), { params: Promise.resolve({ chatId: "session" }) });
+  if (selected === "run") {
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ type: "chat_run_settled", runId: "run", chat: {
+      session: { backendSessionId: "session" },
+      settledRun: { runId: selected, clientMessageId: terminal.selected_root!.client_message_id },
+      messages: expect.arrayContaining([expect.objectContaining({ content: "Saved final answer after disconnection" })]),
+    } });
+  } else {
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toMatchObject({ code: "stream_continuation_unavailable" });
+  }
+  expect(runtime.sdk.listRuntimeSessions).toHaveBeenCalledOnce();
+  expect(runtime.sdk.getSessionConversation).toHaveBeenCalledOnce();
+  expect(runtime.fetchResponse).not.toHaveBeenCalled();
+});
+
+it.each([
+  { phase: "Session lookup", selected: "run", interveningPost: false },
+  { phase: "conversation read", selected: "run", interveningPost: false },
+  { phase: "conversation read", selected: "next-run", interveningPost: false },
+  { phase: "conversation read", selected: "run", interveningPost: true },
+])("uses the current published snapshot during a concurrent $phase (root=$selected, POST=$interveningPost)", async ({
+  phase, selected, interveningPost,
+}) => {
+  const runtime = setup();
+  const terminal = conversation(selected, "completed");
+  terminal.items.push({ kind: "raw", session_id: "session", item_seq: 2, run_id: selected,
+    role: "assistant", content: "Saved final answer for both observers" });
+  const firstRead = deferred<RuntimeConversationResponse>();
+  const secondLookup = deferred<{ sessions: typeof session[] }>();
+  const secondRead = deferred<RuntimeConversationResponse>();
+  runtime.sdk.getSessionConversation.mockReturnValueOnce(firstRead.promise).mockReturnValueOnce(secondRead.promise);
+  runtime.sdk.listRuntimeSessions.mockResolvedValueOnce({ sessions: [session] });
+  if (phase === "Session lookup") runtime.sdk.listRuntimeSessions.mockReturnValueOnce(secondLookup.promise);
+  const { NextRequest } = await import("next/server");
+  const observe = (runId: string) => GET(new NextRequest(
+    `http://web.test/api/chats/session/stream?runId=${runId}&sessionId=session&assistantMessageId=old&last_index=8`,
+  ), { params: Promise.resolve({ chatId: "session" }) });
+  const first = observe(selected);
+  await vi.waitFor(() => expect(runtime.sdk.getSessionConversation).toHaveBeenCalledOnce());
+  const second = observe("run");
+  const reads = phase === "Session lookup" ? 1 : 2;
+  await vi.waitFor(() => {
+    expect(runtime.sdk.listRuntimeSessions).toHaveBeenCalledTimes(2);
+    expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(reads);
+  });
+  firstRead.resolve(terminal);
+  const earlier = await first;
+  if (interveningPost) {
+    expect(beginStreamingMessage("owner", "session", { content: "New request" })).not.toBeNull();
+  }
+  secondLookup.resolve({ sessions: [session] });
+  secondRead.resolve(selected === "run" ? terminal : conversation("run", "completed", "Older input"));
+  const later = await second;
+  const shared = selected === "run" && !interveningPost;
+  for (const response of shared ? [earlier, later] : [earlier]) {
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      type: "chat_run_settled", runId: selected, chat: { messages: expect.arrayContaining([
+        expect.objectContaining({ content: "Saved final answer for both observers" }),
+      ]) },
+    });
+  }
+  if (!shared) {
+    expect(later.status).toBe(409);
+    await expect(later.json()).resolves.toMatchObject({ code: "stream_continuation_unavailable" });
+  }
+  expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(reads);
+  expect(runtime.fetchResponse).not.toHaveBeenCalled();
+});
+
+it("publishes a completed Run when the Chat list refreshes its metadata during a read", async () => {
+  const runtime = setup();
+  runtime.sdk.getSessionConversation.mockResolvedValue(conversation("earlier", "completed"));
+  await getChatHydrated("owner", "session");
+  const latest = conversation("run", "completed");
+  latest.session = { ...session, metadata: { ...session.metadata, current_model: "older-model" } };
+  latest.items.push({ kind: "raw", session_id: "session", item_seq: 2, run_id: "run",
+    role: "assistant", content: "Saved answer for the requested Run" });
+  runtime.sdk.listRuntimeSessions.mockResolvedValue({ sessions: [
+    { ...session, metadata: { ...session.metadata, current_model: "current-model" } },
+  ] });
+  runtime.sdk.listRuns.mockResolvedValue({ runs: [
+    { runId: "run", sessionId: "session", parentRunId: null, depth: 0, status: "completed" },
+  ] });
+  const read = deferred<RuntimeConversationResponse>();
+  runtime.sdk.getSessionConversation.mockReturnValueOnce(read.promise);
+  const { NextRequest } = await import("next/server");
+  const observing = GET(new NextRequest("http://web.test/api/chats/session/stream?runId=run&sessionId=session&assistantMessageId=old&last_index=8"),
+    { params: Promise.resolve({ chatId: "session" }) });
+  await vi.waitFor(() => expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(2));
+  expect((await GETList(new NextRequest("http://web.test/api/chats"))).status).toBe(200);
+  expect(getChat("owner", "session")?.chat.model).toBe("current-model");
+  read.resolve(latest);
+  const response = await observing;
+  expect(response.status).toBe(200);
+  await expect(response.json()).resolves.toMatchObject({ type: "chat_run_settled", runId: "run", chat: {
+    chat: { model: "current-model" },
+    messages: expect.arrayContaining([expect.objectContaining({ content: "Saved answer for the requested Run" })]),
+  } });
+  expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(2);
+  expect(runtime.fetchResponse).not.toHaveBeenCalled();
+});
+
+it.each([
+  { status: 503, code: "runtime_unavailable" },
+  { status: 404, code: "route_missing" },
+  { status: 404, code: "session_not_found" },
+])("preserves the Runtime conversation result across a directory refresh ($code)", async ({ status, code }) => {
+  const runtime = setup();
+  runtime.sdk.getSessionConversation.mockResolvedValue(conversation("earlier", "completed"));
+  await getChatHydrated("owner", "session");
+  runtime.sdk.listRuns.mockResolvedValue({ runs: [] });
+  const inFlight = deferred<RuntimeConversationResponse>();
+  runtime.sdk.getSessionConversation.mockReturnValueOnce(inFlight.promise);
+  const { NextRequest } = await import("next/server");
+  const observing = GET(new NextRequest("http://web.test/api/chats/session/stream?runId=run&sessionId=session&assistantMessageId=old&last_index=8"),
+    { params: Promise.resolve({ chatId: "session" }) });
+  await vi.waitFor(() => expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(2));
+  expect((await GETList(new NextRequest("http://web.test/api/chats"))).status).toBe(200);
+  inFlight.reject(new AstraApiError(status, "Temporary conversation outage", "/sessions/session/transcript",
+    code, undefined, undefined, undefined, "fixture-upstream-read"));
+  const response = await observing;
+  const body = await response.json();
+  expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(2);
+  expect(runtime.fetchResponse).not.toHaveBeenCalled();
+  if (code === "session_not_found") {
+    expect({ status: response.status, ...body }).toMatchObject({ status: 404, code: "web_chat_not_found" });
+    expect(getChat("owner", "session")).toBeNull();
+  } else {
+    expect({ status: response.status, ...body }).toMatchObject({ status: 502, phase: "conversation",
+      code: "stream_observation_interrupted", http_status: status, error_code: code, request_id: "fixture-upstream-read" });
+  }
+});
+
+it.each([
+  { status: "running", phase: "conversation", listed: "run" },
+  { status: "completed", phase: "conversation", listed: "run" },
+  { status: "completed", phase: "Session lookup", listed: "run" },
+  { status: "completed", phase: "conversation", listed: "successor" },
+  { status: "running", phase: "conversation", listed: "previous" },
+  { status: "completed", phase: "conversation", listed: "previous" },
+])("hydrates a cold Run across a directory refresh during $phase ($status, listed=$listed)", async ({ status, phase, listed }) => {
+  const runtime = setup();
+  const lookup = deferred<{ sessions: typeof session[] }>();
+  const read = deferred<RuntimeConversationResponse>();
+  if (phase === "Session lookup") runtime.sdk.listRuntimeSessions.mockReturnValueOnce(lookup.promise);
+  runtime.sdk.getSessionConversation.mockReturnValueOnce(read.promise);
+  runtime.sdk.listRuns.mockResolvedValue({ runs: [
+    { runId: listed, sessionId: "session", parentRunId: null, depth: 0, status: "running" },
+  ] });
+  const { NextRequest } = await import("next/server");
+  const observe = () => GET(new NextRequest("http://web.test/api/chats/session/stream?runId=run&sessionId=session&assistantMessageId=old&last_index=8"),
+    { params: Promise.resolve({ chatId: "session" }) });
+  const observing = observe();
+  await vi.waitFor(() => expect(phase === "Session lookup"
+    ? runtime.sdk.listRuntimeSessions : runtime.sdk.getSessionConversation).toHaveBeenCalledOnce());
+  expect((await GETList(new NextRequest("http://web.test/api/chats"))).status).toBe(200);
+  expect(getChat("owner", "session")?.activeRun).toMatchObject({ runId: listed, status: "running" });
+  expect(getChat("owner", "session")?.activeRun?.nextEventIndex).toBeUndefined();
+  const snapshot = conversation("run", status);
+  if (status === "completed") snapshot.items.push({kind: "raw", session_id: "session", item_seq: 2,
+    run_id: "run", role: "assistant", content: "Finished while disconnected"});
+  lookup.resolve({ sessions: [session] });
+  read.resolve(snapshot);
+  const response = await observing;
+  const body = await response.text();
+  expect(runtime.sdk.getSessionConversation).toHaveBeenCalledOnce();
+  expect(runtime.sdk.listRuntimeSessions).toHaveBeenCalledTimes(2);
+  if (listed === "run") {
+    expect(response.status).toBe(200);
+    expect(body).toContain(status === "running" ? "recovered answer" : "Finished while disconnected");
+  } else {
+    expect(response.status).toBe(409);
+    expect(JSON.parse(body)).toMatchObject({ code: "stream_projection_busy", phase: "conversation" });
+    expect(getChat("owner", "session")?.activeRun?.runId).toBe(listed);
+    runtime.sdk.getSessionConversation.mockResolvedValue(listed === "previous" ? snapshot : conversation(listed));
+    const retried = await observe();
+    if (listed === "previous") {
+      expect(retried.status).toBe(200);
+      expect(await retried.text()).toContain(status === "running" ? "recovered answer" : "Finished while disconnected");
+    } else {
+      expect(retried.status).toBe(409);
+      await expect(retried.json()).resolves.toMatchObject({ code: "stream_continuation_unavailable" });
+    }
+    expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(2);
+    expect(runtime.sdk.listRuntimeSessions).toHaveBeenCalledTimes(2);
+  }
 });
 
 it.each(["completed", "failed"])("retains the exact warm parser and deferred guidance when database %s arrives first", async terminalStatus => {
@@ -263,7 +505,10 @@ it("reads one bounded projection on cold and warm details without enumerating Ru
   const second = await getChatHydrated("owner", "session");
   expect(first?.messages).toHaveLength(201);
   expect(second?.messages).toBe(first?.messages);
-  expect(runtime.sdk.getSessionConversation.mock.calls).toEqual([["session", 200, undefined], ["session", 200, { runId: "run", preserveTerminal: true }]]);
+  expect(runtime.sdk.getSessionConversation.mock.calls).toEqual([
+    ["session", 200, undefined, { signal: expect.any(AbortSignal) }],
+    ["session", 200, { runId: "run", preserveTerminal: true }, { signal: expect.any(AbortSignal) }],
+  ]);
   expect(runtime.sdk.listRuns).not.toHaveBeenCalled();
 });
 
@@ -368,10 +613,80 @@ it("expires a real cancelling continuation through the existing Stop rules", asy
 it("returns the existing Web 404 after a known persisted Session is deleted remotely", async () => {
   const runtime = setup();
   await getChatHydrated("owner", "session");
-  runtime.sdk.getSessionConversation.mockRejectedValue(new AstraApiError(404, "Session missing", "/sessions/session/transcript"));
-  const response = await GETDetail({} as never, { params: Promise.resolve({ chatId: "session" }) });
+  runtime.sdk.getSessionConversation.mockRejectedValue(new AstraApiError(
+    404, "Session missing", "/sessions/session/transcript", "session_not_found",
+  ));
+  const response = await readChatDetail();
   expect(response.status).toBe(404);
+  await expect(response.json()).resolves.toMatchObject({ code: "web_chat_not_found" });
   expect(getChat("owner", "session")).toBeNull();
+});
+
+it("keeps a Run and cursor when the conversation route returns a gateway 404", async () => {
+  const runtime = setup();
+  const first = await getChatHydrated("owner", "session");
+  const server = createServer((_request, response) => {
+    response.writeHead(404, { "Content-Type": "application/json", "x-request-id": "proxy-404" });
+    response.end(JSON.stringify({ error: "Proxy route missing", code: "route_missing" }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    const { port } = server.address() as { port: number };
+    const sdk = new AstraClient({ baseUrl: `http://127.0.0.1:${port}`, accessToken: "test-token" });
+    runtime.sdk.getSessionConversation.mockImplementation(sdk.getSessionConversation.bind(sdk));
+    const response = await readChatDetail();
+    expect(response.status).toBe(502);
+    const evidence = { phase: "conversation", code: "route_missing", http_status: 404, request_id: "proxy-404" };
+    await expect(response.json()).resolves.toMatchObject(evidence);
+    expect(warning).toHaveBeenCalledExactlyOnceWith("astra_web_chat_read_failed", { chat_id: "session", ...evidence });
+    expect(getChat("owner", "session")?.activeRun).toEqual(first?.activeRun);
+    expect(runtime.sdk.listRuntimeSessions).toHaveBeenCalledOnce();
+  } finally {
+    warning.mockRestore();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it("uses one expired deadline for authentication and both cold conversation reads", async () => {
+  const runtime = setup();
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+  let entered!: () => void;
+  let closed!: () => void;
+  const reading = new Promise<void>(resolve => { entered = resolve; });
+  const disconnected = new Promise<void>(resolve => { closed = resolve; });
+  const server = createServer((_request, response) => {
+    response.once("close", closed);
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.write('{"kind":"conversation"');
+    entered();
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    const { port } = server.address() as { port: number };
+    const sdk = new AstraClient({ baseUrl: `http://127.0.0.1:${port}`, accessToken: "test-token" });
+    runtime.sdk.getSessionConversation.mockImplementation(sdk.getSessionConversation.bind(sdk));
+    const pending = readChatDetail();
+    await reading;
+    const signal = runtime.sdk.getSessionConversation.mock.calls[0][3].signal;
+    expect(runtime.sdk.listRuntimeSessions.mock.calls[0][1].signal).toBe(signal);
+    expect(currentUserContext).toHaveBeenLastCalledWith(signal);
+    deadline.abort(new DOMException("Test deadline", "TimeoutError"));
+    const response = await pending;
+    expect(response.status).toBe(504);
+    await expect(response.json()).resolves.toMatchObject({ code: "chat_read_timeout", phase: "conversation" });
+    await disconnected;
+    expect(runtime.sdk.getSessionConversation).toHaveBeenCalledOnce();
+    expect(getChat("owner", "session")).toBeNull();
+  } finally {
+    warning.mockRestore();
+    timeout.mockRestore();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });
 
 it("joins a competing cold lookup by Session identity", async () => {
@@ -408,7 +723,7 @@ it.each([false, true])("retains a synchronous message through a concurrent detai
   const sending = POSTMessage({ json: async () => ({ content: "new request" }) } as never,
     { params: Promise.resolve({ chatId: "session" }) });
   await reading;
-  const during = await (await GETDetail({} as never, { params: Promise.resolve({ chatId: "session" }) })).json();
+  const during = await (await readChatDetail()).json();
   const competing = await POSTMessage({ json: async () => ({ content: "duplicate request" }) } as never,
     { params: Promise.resolve({ chatId: "session" }) });
   release();
@@ -891,8 +1206,9 @@ it("binds the current shell after Session creation overlaps a metadata commit an
   expect(calls.find(([path]) => path === "/chat/stream")?.[1].json?.session_id).toBe("session");
 });
 
-it("rejects an old missing-Session result after A-B-A metadata commits", async () => {
+it.each(["running", "completed"])("fences a missing Session across A-B-A metadata commits (%s)", async status => {
   const runtime = setup();
+  runtime.sdk.getSessionConversation.mockResolvedValue(conversation("run", status));
   await getChatHydrated("owner", "session");
   metadataWriter(runtime);
   await updateChatModel("owner", "session", "A");
@@ -902,7 +1218,7 @@ it("rejects an old missing-Session result after A-B-A metadata commits", async (
   await vi.waitFor(() => expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(2));
   await updateChatModel("owner", "session", "B");
   await updateChatModel("owner", "session", "A");
-  read.reject(new AstraApiError(404, "Old Session snapshot was missing", "/sessions/session/transcript"));
+  read.reject(new AstraApiError(404, "Old Session snapshot was missing", "/sessions/session/transcript", "session_not_found"));
   expect((await reading)?.chat.model).toBe("A");
   expect(getChat("owner", "session")?.chat.model).toBe("A");
 });
@@ -911,7 +1227,7 @@ it("uses the admitted client throughout chat detail hydration", async () => {
   const runtime = setup();
   vi.mocked(getRuntimeClient).mockClear().mockRejectedValue(new Error("unexpected second authentication"));
   vi.mocked(requireRuntimeClient).mockClear().mockRejectedValue(new Error("unexpected second authentication"));
-  const response = await GETDetail({} as never, { params: Promise.resolve({ chatId: "session" }) });
+  const response = await readChatDetail();
   expect(response.status).toBe(200);
   expect((await response.json()).messages[0].content).toBe("original request");
   expect(runtime.sdk.getSessionConversation).toHaveBeenCalled();

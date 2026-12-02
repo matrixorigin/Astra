@@ -71,11 +71,7 @@ impl astra_thin_client::client::BearerProvider for SessionOwnerBearerProvider {
         Box::pin(async {
             crate::cli::session::session_runtime::owner_access_token(&self.api, &self.owner, None)
                 .await
-                .ok_or_else(|| {
-                    astra_thin_client::ThinClientError::InvalidInput(
-                        "CLI owner authentication is unavailable".into(),
-                    )
-                })
+                .ok_or(astra_thin_client::ThinClientError::CallbackOwnerUnconfirmed)
         })
     }
 }

@@ -313,6 +313,7 @@ fn should_inject_run_id(event_type: &str) -> bool {
             | "run_paused"
             | "run_resumed"
             | "approval_required"
+            | "approval_resolved"
             | "runtime.control.handoff.requested"
             | "runtime.control.handoff.rejected"
             | "ask_user_prompted"
@@ -2377,6 +2378,37 @@ mod tests {
                 "resumable": true,
                 "index": 11
             })
+        );
+    }
+
+    #[test]
+    fn approval_receipt_projects_only_identity_and_resolved_outcome() {
+        let events = transform_stream_run_events_for_client(
+            "run",
+            vec![json!({
+                "event_type": "approval_resolved",
+                "index": 10,
+                "data": {
+                    "request_id": "request",
+                    "decision": "allow_session",
+                    "reason": "internal audit detail",
+                    "_durable_resolution": {
+                        "disposition": "superseded",
+                        "user_intent_event_index": 8,
+                    },
+                },
+            })],
+        );
+        assert_eq!(
+            events,
+            vec![json!({
+                "type": "approval_resolved",
+                "run_id": "run",
+                "request_id": "request",
+                "decision": "allow_session",
+                "disposition": "superseded",
+                "index": 10,
+            })]
         );
     }
 

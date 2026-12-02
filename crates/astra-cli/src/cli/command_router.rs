@@ -844,9 +844,10 @@ mod exact_model_resolution_tests {
             .expect(1)
             .mount(&server)
             .await;
-        let error = register_one_shot_edge(&api, "token", None)
+        let error: String = register_one_shot_edge(&api, "token", None)
             .await
-            .expect_err("registration failure must stop the turn");
+            .expect_err("registration failure must stop the turn")
+            .into();
         assert!(error.contains("Edge registration failed before chat"));
         let requests = server.received_requests().await.expect("requests");
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("body");
@@ -865,7 +866,55 @@ mod exact_model_resolution_tests {
         )
         .await
         .expect_err("registration must respect the caller deadline");
+        let error: String = error.into();
         assert!(error.contains("deadline expired during Edge registration"));
+    }
+
+    /// #1341 review: with the default registry, a stale checkout binding must
+    /// reach `chat --json` as the typed workspace code (not `turn_failed` /
+    /// `[auth]`), non-retryable, before any turn request.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn one_shot_stale_checkout_reports_workspace_code_before_turn() {
+        let _home = crate::test_utils::HomeGuard::temp();
+        let _state_root = crate::test_utils::ProcessEnvGuard::remove("ASTRA_LOCAL_STATE_ROOT");
+        let _registry = crate::test_utils::ProcessEnvGuard::remove("ASTRA_EDGE_REGISTRY");
+        assert!(crate::cli::edge_lifecycle::edge_cloud_registry_enabled());
+        let server = MockServer::start().await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).expect("client");
+        Mock::given(method("POST"))
+            .and(path("/agents/edge"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(
+            register_one_shot_edge(&api, "token", None).await.is_ok(),
+            "a fresh checkout registers"
+        );
+        crate::cli::edge_lifecycle::make_current_checkout_binding_stale_for_test();
+        let failure = match register_one_shot_edge(&api, "token", None).await {
+            Err(super::OneShotEdgeFailure::Workspace(failure)) => *failure,
+            Err(super::OneShotEdgeFailure::Message(message)) => {
+                panic!("stale checkout lost its code: {message}")
+            }
+            Ok(()) => panic!("stale checkout must not register"),
+        };
+        assert_eq!(
+            super::hard_failure_exit_code(&failure),
+            crate::cli::exit_code::ExitCode::ToolFailure
+        );
+        let output = super::hard_failure_json_output(failure);
+        assert_eq!(
+            output["error_code"],
+            astra_runtime_env::WORKSPACE_CHECKOUT_BINDING_MISMATCH
+        );
+        assert_eq!(output["error_kind"], "tool_unavailable");
+        assert_eq!(output["error_metadata"]["retryable"], false);
+        assert_eq!(output["server_admission_not_dispatched"], true);
+        assert!(!output["error"].as_str().unwrap().starts_with("[auth]"));
+        // Only the fresh registration reached the server; nothing after it.
+        server.verify().await;
     }
 
     #[tokio::test]
@@ -2411,11 +2460,17 @@ async fn execute_cli_command_impl(
             } else {
                 setup_await!(fresh_access_token_or_error(api, profile.as_deref()))?
             };
-            setup_await!(register_one_shot_edge(
+            match setup_await!(register_one_shot_edge(
                 api,
                 &token,
                 one_shot_terminal_deadline
-            ))?;
+            )) {
+                Ok(()) => {}
+                Err(OneShotEdgeFailure::Workspace(failure)) => {
+                    return report_one_shot_hard_failure(*failure, args.json);
+                }
+                Err(failure) => return Err(failure.into()),
+            }
             let explicit_session_id = args.session_id.clone();
             let session_routing_future = resolve_one_shot_session_identity(
                 api,
@@ -4353,16 +4408,77 @@ async fn register_one_shot_edge(
     api: &astra_thin_client::ThinClient,
     token: &str,
     deadline: Option<tokio::time::Instant>,
-) -> Result<(), String> {
-    let registration = crate::cli::edge_lifecycle::register_edge_once(api, token);
+) -> Result<(), OneShotEdgeFailure> {
+    use crate::cli::edge_lifecycle::TurnRegistrationError;
+
+    let registration = crate::cli::edge_lifecycle::register_edge_before_turn(api, token);
     let result = if let Some(deadline) = deadline {
         tokio::time::timeout_at(deadline, registration)
             .await
-            .map_err(|_| "request wall deadline expired during Edge registration".to_string())?
+            .map_err(|_| {
+                OneShotEdgeFailure::Message(
+                    "request wall deadline expired during Edge registration".to_string(),
+                )
+            })?
     } else {
         registration.await
     };
-    result.map_err(|error| format!("Edge registration failed before chat: {error}"))
+    result.map_err(|failure| match TurnRegistrationError::from(failure) {
+        TurnRegistrationError::Workspace { code, message } => {
+            OneShotEdgeFailure::Workspace(Box::new(crate::TurnFailure {
+                error: message,
+                partial: crate::PartialTurnData {
+                    failure_kind: Some(astra_core::ErrorKind::ToolUnavailable),
+                    error_code: Some(code.to_string()),
+                    error_metadata: Some(serde_json::json!({ "retryable": false })),
+                    server_admission_not_dispatched: true,
+                    ..Default::default()
+                },
+            }))
+        }
+        TurnRegistrationError::Other(error) => {
+            OneShotEdgeFailure::Message(format!("Edge registration failed before chat: {error}"))
+        }
+    })
+}
+
+/// Pre-admission Edge registration failure for one-shot entrypoints. A coded
+/// local workspace failure is a typed turn failure so `chat --json` reports it
+/// through its normal hard-failure output (#1341); other failures keep the
+/// existing message path.
+enum OneShotEdgeFailure {
+    Workspace(Box<crate::TurnFailure>),
+    Message(String),
+}
+
+impl From<OneShotEdgeFailure> for String {
+    fn from(failure: OneShotEdgeFailure) -> Self {
+        match failure {
+            OneShotEdgeFailure::Workspace(failure) => failure.error,
+            OneShotEdgeFailure::Message(message) => message,
+        }
+    }
+}
+
+/// Report a pre-admission one-shot failure like any other hard turn failure:
+/// diagnostic on stderr, the typed JSON result on stdout for `--json`, and the
+/// shared exit classification. No turn request has been sent.
+fn report_one_shot_hard_failure(
+    failure: crate::TurnFailure,
+    json: bool,
+) -> Result<ExitCode, String> {
+    let failure_exit = hard_failure_exit_code(&failure);
+    eprintln!(
+        "{}",
+        crate::cli::turn::turn_failure_reporting::turn_failure_diagnostic(&failure)
+    );
+    if json {
+        write_headless_stdout_line(
+            &serde_json::to_string_pretty(&hard_failure_json_output(failure))
+                .map_err(|error| error.to_string())?,
+        )?;
+    }
+    Ok(failure_exit)
 }
 
 /// `--print` / `-p` mode: headless single-shot query, prints response and exits.
@@ -4691,6 +4807,31 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
     match crate::cli::cloud_sync::read_sync_outbox_diagnostics().await {
         Ok(diagnostics) => {
             let status = diagnostics.status;
+            let pending = status.pending.saturating_add(status.in_flight);
+            stdout_println!("  {} {pending}", "Records awaiting delivery:".dim());
+            let format_time = |ms: u64| {
+                i64::try_from(ms)
+                    .ok()
+                    .and_then(chrono::DateTime::from_timestamp_millis)
+                    .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            };
+            if let Some(ack_at) = status.last_ack_at_unix_ms.and_then(format_time) {
+                stdout_println!("  {} {ack_at}", "Last confirmed delivery:".dim());
+            } else if status.acked > 0 || status.ack_tombstones > 0 {
+                stdout_println!("  Cloud delivery confirmed. Last confirmation time unavailable.");
+            } else {
+                stdout_println!("  Cloud delivery unverified. No delivery confirmation recorded.");
+            }
+            if let Some(failure) = status.last_pending_failure.as_ref() {
+                stdout_println!(
+                    "  {} {}",
+                    "Last pending delivery error:".dim(),
+                    failure.reason
+                );
+            }
+            if status.poisoned > 0 || status.skipped > 0 {
+                stdout_println!("  {}", "Historical failures retained locally".bold());
+            }
             if status.poisoned > 0 {
                 let summary = format!(
                     "{} item(s) could not be synchronized and remain on this device",
@@ -4726,13 +4867,15 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
                 }
                 issues.push(summary);
             }
-            if status.pending > 0 || status.in_flight > 0 {
-                stdout_println!("  {}", "Local changes are waiting to sync".yellow());
-            } else if status.poisoned == 0 && status.skipped == 0 {
-                stdout_println!("  {}", "No pending local changes".green());
-            }
-            if let Some(reason) = status.last_error.as_deref() {
-                stdout_println!("  {} {}", "Last sync error:".dim(), reason);
+            if let Some(failure) = status.last_historical_failure {
+                if let Some(time) = format_time(failure.at_unix_ms) {
+                    stdout_println!("  {} {time}", "Last historical failure at:".dim());
+                }
+                stdout_println!(
+                    "  {} {}",
+                    "Last historical delivery error:".dim(),
+                    failure.reason
+                );
             }
         }
         Err(error) => {
@@ -5774,6 +5917,48 @@ mod exit_code_tests {
                 .to_string()
                 .contains("requires_intervention")
         );
+    }
+
+    #[test]
+    fn one_shot_user_interrupt_and_wall_deadline_preserve_prefix_for_the_cancelled_root() {
+        use astra_turn_core::chat_turn_sse_dispatch::durable_run_terminal_from_event;
+
+        let state = astra_turn_core::turn_event_sink::IncrementalTurnState::default();
+        state.set_run_id("root".into());
+        state.append_text("observed prefix");
+        for (receipt_run, callback_failed, recover) in [
+            ("root", false, true),
+            ("other", false, false),
+            ("root", true, false),
+        ] {
+            for user_interrupt in [true, false] {
+                let mut failure = one_shot_cleanup_test_failure(astra_core::ErrorKind::Cancelled);
+                failure.partial.run_id = Some("root".into());
+                failure.partial.callback_client_detached = callback_failed;
+                failure.partial.observed_run_terminal =
+                    durable_run_terminal_from_event(&serde_json::json!({
+                        "type": "run_finished", "status": "cancelled",
+                        "run_id": receipt_run, "owner_generation": 1,
+                    }))
+                    .unwrap();
+                let result = if user_interrupt {
+                    super::settle_one_shot_user_interrupt_result(
+                        Err(failure),
+                        None,
+                        None,
+                        true,
+                        &state,
+                    )
+                } else {
+                    super::recover_wall_deadline_clean_cancel(Err(failure), true, &state)
+                };
+                if recover {
+                    assert_eq!(result.unwrap().full_text, "observed prefix");
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+        }
     }
 
     #[test]

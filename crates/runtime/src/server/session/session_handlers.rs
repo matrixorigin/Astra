@@ -785,18 +785,24 @@ pub(crate) async fn get_session_transcript_handler(
 ) -> Result<Json<TranscriptReadResponse>, (StatusCode, Json<ErrorResponse>)> {
     let user = state.auth_service.current_user(&headers).await?;
     let user_id = user.user_id.clone();
+    let conversation = query.scope == Some(TranscriptQueryScope::Conversation)
+        && query.run_id.is_none()
+        && query.before_seq.is_none();
     let session = state
         .session_service
         .get_session(session_id.clone(), user_id.clone())
-        .await?;
+        .await
+        .map_err(|(status, mut error)| {
+            if conversation && status == StatusCode::NOT_FOUND {
+                error.0.error_code = Some("session_not_found".into());
+            }
+            (status, error)
+        })?;
     let pool = state
         .shared_pool
         .as_ref()
         .ok_or_else(|| internal_error("shared MatrixOne pool is not configured"))?;
-    if query.scope == Some(TranscriptQueryScope::Conversation)
-        && query.run_id.is_none()
-        && query.before_seq.is_none()
-    {
+    if conversation {
         let (selected_root, items, raw_page, truncated, history_loaded) =
             super::conversation::read_conversation(
                 pool,
@@ -4368,6 +4374,7 @@ mod tests {
     struct RecordingSessionService {
         get_session_calls: Mutex<Vec<(String, String)>>,
         owned_session: Option<SessionRecord>,
+        lookup_error_status: Option<StatusCode>,
         delete_fence: Mutex<Option<(String, String)>>,
     }
 
@@ -4375,6 +4382,7 @@ mod tests {
         fn with_owned_session() -> Self {
             Self {
                 get_session_calls: Mutex::new(Vec::new()),
+                lookup_error_status: None,
                 delete_fence: Mutex::new(None),
                 owned_session: Some(SessionRecord {
                     session_id: "placeholder-session".to_string(),
@@ -4425,7 +4433,7 @@ mod tests {
                 return Ok(record);
             }
             Err(error_response(
-                StatusCode::FORBIDDEN,
+                self.lookup_error_status.unwrap_or(StatusCode::FORBIDDEN),
                 "session access denied",
             ))
         }
@@ -4713,6 +4721,37 @@ mod tests {
             ],
             "state/transcript handlers should verify session ownership before touching durable session projections"
         );
+    }
+
+    #[tokio::test]
+    async fn conversation_read_alone_classifies_a_missing_owned_session() {
+        let session_service = Arc::new(RecordingSessionService {
+            lookup_error_status: Some(StatusCode::NOT_FOUND),
+            ..Default::default()
+        });
+        let state = build_state(Arc::new(RecordingAuthService), session_service.clone());
+        for scope in [None, Some(TranscriptQueryScope::Conversation)] {
+            let conversation = scope.is_some();
+            let Err((status, Json(error))) = get_session_transcript_handler(
+                State(state.clone()),
+                Path("missing-session".into()),
+                auth_headers(),
+                Query(TranscriptQuery {
+                    scope,
+                    ..Default::default()
+                }),
+            )
+            .await
+            else {
+                panic!("an absent owned session should terminate the read");
+            };
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(
+                error.error_code.as_deref(),
+                conversation.then_some("session_not_found")
+            );
+        }
+        assert_eq!(session_service.get_session_calls.lock().await.len(), 2);
     }
 
     #[test]

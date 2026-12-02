@@ -17,10 +17,13 @@ export function chatRunBinding(detail: ChatDetail): ChatRunBinding | null {
   } : null;
 }
 
-export function sameRunBinding(left: ChatRunBinding | null, right: ChatRunBinding | null) {
+export function sameChatRun(left: ChatRunBinding | null, right: ChatRunBinding | null) {
   return left === right || !!left && !!right && left.chatId === right.chatId &&
-    left.sessionId === right.sessionId && left.runId === right.runId &&
-    left.assistantMessageId === right.assistantMessageId;
+    left.sessionId === right.sessionId && left.runId === right.runId;
+}
+
+export function sameRunBinding(left: ChatRunBinding | null, right: ChatRunBinding | null) {
+  return sameChatRun(left, right) && left?.assistantMessageId === right?.assistantMessageId;
 }
 
 export type ChatActiveRunSource = "backend_poll" | "stream" | "local_mutation";
@@ -69,6 +72,7 @@ export function makeActiveRunRecord(
   const nextEventIndex = normalizeNextEventIndex(activeRun.nextEventIndex);
   return {
     runId: activeRun.runId,
+    clientMessageId: activeRun.clientMessageId,
     status: activeRun.status,
     waitingFor: activeRun.waitingFor ?? null,
     ...(assistantMessageId ? { assistantMessageId } : {}),
@@ -82,9 +86,10 @@ export function mergeRunStreamBinding(
   activeRun: ChatActiveRunRecord,
   existing?: NonNullable<ChatDetail["activeRun"]>,
 ): ChatActiveRunRecord {
-  if (!existing || existing.runId !== activeRun.runId ||
-    activeRun.assistantMessageId && activeRun.assistantMessageId !== existing.assistantMessageId) {
-    return activeRun;
+  if (!existing || existing.runId !== activeRun.runId) return activeRun;
+  const clientMessageId = activeRun.clientMessageId ?? existing.clientMessageId;
+  if (activeRun.assistantMessageId && activeRun.assistantMessageId !== existing.assistantMessageId) {
+    return { ...activeRun, clientMessageId };
   }
   const assistantMessageId =
     activeRun.assistantMessageId ?? existing.assistantMessageId;
@@ -94,31 +99,15 @@ export function mergeRunStreamBinding(
   );
   return {
     ...activeRun,
+    clientMessageId,
     ...(assistantMessageId ? { assistantMessageId } : {}),
     ...(nextEventIndex !== null ? { nextEventIndex } : {}),
   };
 }
 
 export function mergeStreamRunUpdate(
-  run: {
-    runId: string;
-    status: string;
-    waitingFor?: string | null;
-    assistantMessageId?: string | null;
-    nextEventIndex?: number | null;
-  },
-  existingActiveRun: ChatDetail["activeRun"] | undefined,
+  run: NonNullable<ChatDetail["activeRun"]>,
+  existingActiveRun: ChatDetail["activeRun"],
 ): NonNullable<ChatDetail["activeRun"]> {
-  const base = makeActiveRunRecord(
-    {
-      runId: run.runId,
-      status: run.status,
-      assistantMessageId: run.assistantMessageId,
-      nextEventIndex: run.nextEventIndex,
-      waitingFor: run.waitingFor,
-    },
-    "stream",
-  );
-
-  return mergeRunStreamBinding(base, existingActiveRun);
+  return mergeRunStreamBinding(makeActiveRunRecord(run, "stream"), existingActiveRun);
 }

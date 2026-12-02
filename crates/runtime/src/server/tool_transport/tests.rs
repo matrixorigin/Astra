@@ -4490,6 +4490,11 @@ async fn edge_dispatch_without_result_reports_transport_disconnected() {
     assert_eq!(metadata["side_effects_maybe"], true);
     assert_eq!(metadata["outcome_certainty"], "unknown");
     assert!(result.output.contains("reconcile its durable invocation"));
+    assert!(
+        result
+            .output
+            .contains("terminal result unconfirmed at the dispatch deadline")
+    );
     assert_eq!(metadata["executor"]["status"], "degraded");
     assert_eq!(metadata["workspace"]["kind"], "edge_workspace");
     assert_eq!(local.calls(), 0);

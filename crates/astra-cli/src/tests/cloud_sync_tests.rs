@@ -447,10 +447,11 @@ fn enqueue_ingestion_does_not_patch_missing_session_id_from_state() {
 
 #[serial_test::serial]
 #[tokio::test]
-async fn drain_reports_existing_rejections_and_skipped_events_without_ready_work() {
+async fn historical_rejections_are_quiet_at_startup_and_across_drains() {
     let temp = tempfile::tempdir().expect("tempdir");
     let _guard = ProcessJournalDirGuard::new(temp.path());
-    let _api = EnvVarGuard::set("ASTRA_API_URL", "http://127.0.0.1:9");
+    let server = MockServer::start().await;
+    let _api = EnvVarGuard::set("ASTRA_API_URL", &server.uri());
     let _auth = install_test_cloud_auth(Some("token"));
     let state = session_state_with_journal("rejected-session".to_owned());
     append_cloud_pull_sync_journal_for_immediate_drain(
@@ -476,7 +477,7 @@ async fn drain_reports_existing_rejections_and_skipped_events_without_ready_work
                 },
                 astra_services::SyncOutboxDeliverySettlement::Rejected {
                     record_id: records[1].record_id.clone(),
-                    error: "invalid event".into(),
+                    error: "HTTP 405 Method Not Allowed".into(),
                 },
             ],
             None,
@@ -490,58 +491,434 @@ async fn drain_reports_existing_rejections_and_skipped_events_without_ready_work
         )
         .unwrap();
 
-    let report = cloud_sync::try_drain_sync_outbox(10).await;
-    assert_eq!(report.attempted, 0);
-    assert_eq!(report.terminal, 2);
-    assert!(report.user_notice().unwrap().contains("astra doctor"));
+    let owner = astra_services::local_owner_scope();
+    let mut warnings = crate::tui::SyncWarningProbe::subscribe();
+    cloud_sync::check_startup_outbox_health(&owner).await;
+    assert_quiet(&mut warnings).await;
+    Mock::given(method("POST"))
+        .and(path("/sync/outbox/events"))
+        .respond_with(|request: &wiremock::Request| {
+            let body: Value = request.body_json().unwrap();
+            let event = &body["events"][0];
+            ResponseTemplate::new(200).set_body_json(json!({
+                "schema_version": 1,
+                "acks": [{
+                    "record_id": event["event_id"],
+                    "payload_hash": event["metadata"]["sync_outbox"]["payload_hash"],
+                    "ingestion_status": "created"
+                }],
+                "rejections": []
+            }))
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    for model in ["new-model-a", "new-model-b"] {
+        store
+            .enqueue_journal_event(session_journal::JournalEvent::config_change(
+                Some("healthy-session"),
+                "model",
+                model,
+            ))
+            .unwrap();
+        let report = cloud_sync::try_drain_sync_outbox(10).await;
+        assert_eq!(report.attempted, 1);
+        assert_eq!(report.acked, 1);
+        assert_eq!(report.terminal, 0);
+        assert_eq!(report.user_notice(), None);
+    }
+    assert_quiet(&mut warnings).await;
     let status = cloud_sync::read_sync_outbox_diagnostics()
         .await
         .unwrap()
         .status;
+    assert_eq!(status.acked, 3);
     assert_eq!(status.poisoned, 1);
     assert_eq!(status.skipped, 1);
+    assert!(status.last_ack_at_unix_ms.is_some());
+    assert!(status.last_pending_failure.is_none());
+    let failure = status.last_historical_failure.unwrap();
+    assert!(failure.reason.contains("HTTP 405"));
+    assert!(failure.at_unix_ms > 0);
 }
 
 #[serial_test::serial]
 #[tokio::test]
-async fn newly_rejected_sync_notifies_the_running_session_after_persistence() {
+async fn newly_rejected_record_in_mixed_batch_warns_once_and_stays_in_doctor() {
     let temp = tempfile::tempdir().unwrap();
     let _guard = ProcessJournalDirGuard::new(temp.path());
     let server = MockServer::start().await;
     let _api = EnvVarGuard::set("ASTRA_API_URL", &server.uri());
     let _auth = install_test_cloud_auth(Some("token"));
-    let mut notices = cloud_sync::subscribe_sync_issues();
+    let mut warnings = crate::tui::SyncWarningProbe::subscribe();
     let store = SyncOutboxStore::local();
-    store
-        .enqueue_journal_event(session_journal::JournalEvent::config_change(
-            Some("sync-warning-session"),
-            "model",
-            "test",
-        ))
-        .unwrap();
-    let record = store.ready_records(1).unwrap().pop().unwrap();
+    for model in ["accepted", "rejected"] {
+        store
+            .enqueue_journal_event(session_journal::JournalEvent::config_change(
+                Some("mixed-batch"),
+                "model",
+                model,
+            ))
+            .unwrap();
+    }
+    let records = store.ready_records(2).unwrap();
     Mock::given(method("POST"))
         .and(path("/sync/outbox/events"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "schema_version": 1,
-            "acks": [],
-            "rejections": [{
-                "record_id": record.record_id,
-                "error_code": "invalid_record",
-                "detail": "invalid event"
-            }]
+            "schema_version": 1, "acks": event_acks(&records[..1], "created"),
+            "rejections": [{"record_id": records[1].record_id, "error_code":"invalid_record", "detail":"invalid event"}]
+        })))
+        .expect(1).mount(&server).await;
+    let report = cloud_sync::try_drain_sync_outbox(10).await;
+    assert_eq!((report.acked, report.terminal), (1, 1));
+    assert_eq!(store.status().unwrap().poisoned, 1);
+    assert!(next_warning(&mut warnings).await.contains("astra doctor"));
+    cloud_sync::check_startup_outbox_health(&astra_services::local_owner_scope()).await;
+    assert_eq!(cloud_sync::try_drain_sync_outbox(10).await.terminal, 0);
+    assert_quiet(&mut warnings).await;
+}
+
+async fn next_warning(warnings: &mut crate::tui::SyncWarningProbe) -> String {
+    tokio::time::timeout(std::time::Duration::from_secs(3), warnings.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn assert_quiet(warnings: &mut crate::tui::SyncWarningProbe) {
+    let received =
+        tokio::time::timeout(std::time::Duration::from_millis(100), warnings.recv()).await;
+    assert!(
+        received.is_err(),
+        "unexpected cloud sync warning: {received:?}"
+    );
+}
+
+#[serial_test::serial]
+#[tokio::test]
+async fn durable_journal_skip_warns_once_through_the_tui() {
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = ProcessJournalDirGuard::new(temp.path());
+    let _auth = install_test_cloud_auth(Some("token"));
+    let mut warnings = crate::tui::SyncWarningProbe::subscribe();
+    let state = session_state_with_journal("projected-skip".into());
+    let journal = state.journal.as_ref().unwrap();
+    journal
+        .append(&session_journal::JournalEvent::config_change(
+            None, "model", "test",
+        ))
+        .unwrap();
+    let project = || {
+        cloud_sync::reconcile_sync_outbox_journals_for_owner_blocking(
+            journal.owner_scope(),
+            &[journal.session_id().to_owned()],
+        )
+        .pop()
+        .unwrap()
+        .1
+        .unwrap()
+    };
+    assert!(project());
+    assert!(next_warning(&mut warnings).await.contains("astra doctor"));
+    assert!(!project());
+    assert_quiet(&mut warnings).await;
+}
+
+#[serial_test::serial]
+#[tokio::test]
+async fn post_login_retry_warning_rearms_only_after_confirmed_delivery() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = ProcessJournalDirGuard::new(temp.path());
+    let server = MockServer::start().await;
+    let _api = EnvVarGuard::set("ASTRA_API_URL", &server.uri());
+    let _auth = install_test_cloud_auth(Some("token"));
+    let mut warnings = crate::tui::SyncWarningProbe::subscribe();
+    let unavailable = Arc::new(AtomicBool::new(true));
+    let flag = unavailable.clone();
+    let failures = Arc::new(AtomicUsize::new(0));
+    let observed_failures = failures.clone();
+    Mock::given(method("POST"))
+        .and(path("/sync/outbox/events"))
+        .respond_with(move |request: &wiremock::Request| {
+            if flag.load(Ordering::SeqCst) {
+                observed_failures.fetch_add(1, Ordering::SeqCst);
+                return ResponseTemplate::new(503).insert_header("retry-after", "1");
+            }
+            let body: Value = request.body_json().unwrap();
+            let acks: Vec<_> = body["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| {
+                    json!({
+                        "record_id": event["event_id"],
+                        "payload_hash": event["metadata"]["sync_outbox"]["payload_hash"],
+                        "ingestion_status": "created",
+                    })
+                })
+                .collect();
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"schema_version": 1, "acks": acks, "rejections": []}))
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sync/outbox/events/reconcile"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1"))
+        .mount(&server)
+        .await;
+    let store = SyncOutboxStore::local();
+    let enqueue = |kind| {
+        store
+            .enqueue_journal_event(session_journal::JournalEvent::config_change(
+                Some("retry-login"),
+                "model",
+                kind,
+            ))
+            .unwrap()
+    };
+    enqueue("first");
+    let snapshot = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+    let report = cloud_sync::run_post_auth_sync(async { Ok(false) }, None, snapshot).await;
+    assert_eq!(report.failed, 1);
+    assert!(
+        next_warning(&mut warnings)
+            .await
+            .contains("background retry")
+    );
+    // Either the login worker or this manual drain may win the next claim.
+    // Observe the committed retry outcome independently of who performed it.
+    let drive_until = |expected_acks, expected_failures| {
+        let store = &store;
+        let failures = &failures;
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                loop {
+                    let _ = cloud_sync::try_drain_sync_outbox(10).await;
+                    let status = store.status().unwrap();
+                    if status.acked == expected_acks && status.in_flight == 0
+                        && failures.load(Ordering::SeqCst) >= expected_failures {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }).await.unwrap_or_else(|_| panic!("expected {expected_acks} acknowledgements and {expected_failures} failed requests; got {:?}, {}", store.status().unwrap(), failures.load(Ordering::SeqCst)));
+        }
+    };
+    drive_until(0, 2).await;
+    assert_quiet(&mut warnings).await;
+    unavailable.store(false, Ordering::SeqCst);
+    drive_until(1, 2).await;
+    unavailable.store(true, Ordering::SeqCst);
+    enqueue("second");
+    drive_until(1, 3).await;
+    assert!(
+        next_warning(&mut warnings)
+            .await
+            .contains("background retry")
+    );
+}
+
+#[serial_test::serial]
+#[tokio::test]
+async fn access_rejection_retires_queued_retry_until_a_new_failure_after_login() {
+    check_access_failure_retires_retry(false).await;
+}
+
+#[serial_test::serial]
+#[tokio::test]
+async fn missing_token_retires_queued_retry_until_a_new_failure_after_login() {
+    check_access_failure_retires_retry(true).await;
+}
+
+async fn check_access_failure_retires_retry(missing_token: bool) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = ProcessJournalDirGuard::new(temp.path());
+    let server = MockServer::start().await;
+    let _api = EnvVarGuard::set("ASTRA_API_URL", &server.uri());
+    let _auth = install_test_cloud_auth(Some("token"));
+    cloud_sync::clear_sync_cloud_access();
+    let mut warnings = crate::tui::SyncWarningProbe::subscribe();
+    let status = Arc::new(AtomicU16::new(503));
+    let response = status.clone();
+    Mock::given(method("POST"))
+        .and(path("/sync/outbox/events"))
+        .respond_with(move |_: &wiremock::Request| {
+            ResponseTemplate::new(response.load(Ordering::SeqCst)).insert_header("retry-after", "1")
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sync/outbox/events/reconcile"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1"))
+        .mount(&server)
+        .await;
+    SyncOutboxStore::local()
+        .enqueue_journal_event(session_journal::JournalEvent::config_change(
+            Some("retry-access"),
+            "model",
+            "first",
+        ))
+        .unwrap();
+    let drain_when_ready = || async {
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                let report = cloud_sync::try_drain_sync_outbox(10).await;
+                if report.attempted > 0 || report.blocker.is_some() {
+                    return report;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(drain_when_ready().await.failed, 1);
+    let queued_retry = tokio::time::timeout(std::time::Duration::from_secs(3), warnings.queued())
+        .await
+        .unwrap()
+        .unwrap();
+    let credentials = crate::cli::cli_config::cli_utils::credentials_path();
+    let saved = temp.path().join("saved-credentials");
+    let (blocker, warning) = if missing_token {
+        std::fs::rename(&credentials, &saved).unwrap();
+        (
+            cloud_sync::SyncOutboxDrainBlocker::MissingAccessToken,
+            "no authenticated cloud token",
+        )
+    } else {
+        status.store(403, Ordering::SeqCst);
+        (
+            cloud_sync::SyncOutboxDrainBlocker::CloudAccessRequired,
+            "rejected",
+        )
+    };
+    let blocked = drain_when_ready().await;
+    assert_eq!(blocked.blocker, Some(blocker));
+    assert_eq!(blocked.remaining_unconfirmed, 1);
+    assert!(queued_retry().is_none());
+    if missing_token {
+        assert_eq!(blocked.attempted, 0);
+        let display = tokio::time::timeout(std::time::Duration::from_secs(3), warnings.queued())
+            .await
+            .unwrap()
+            .unwrap();
+        let store = SyncOutboxStore::local();
+        let ready = store.ready_records(10).unwrap();
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/sync/outbox/events"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "schema_version": 1, "acks": event_acks(&ready, "created"), "rejections": [],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        std::fs::rename(saved, credentials).unwrap();
+        // No sign-in and no manual clearing: the next independent wake recovers.
+        assert_eq!(drain_when_ready().await.acked, 1);
+        assert_eq!(display(), None);
+        assert_quiet(&mut warnings).await;
+        return;
+    }
+    assert!(next_warning(&mut warnings).await.contains(warning));
+    assert_quiet(&mut warnings).await;
+    cloud_sync::clear_sync_cloud_access();
+    status.store(503, Ordering::SeqCst);
+    assert_eq!(drain_when_ready().await.failed, 1);
+    assert!(
+        next_warning(&mut warnings)
+            .await
+            .contains("background retry")
+    );
+}
+
+#[serial_test::serial]
+#[tokio::test]
+async fn overlapping_credential_lookups_recover_with_an_outstanding_peer_lease() {
+    use crate::cli::cli_config::cli_utils::{cli_owner_auth_snapshot, credentials_path};
+    let temp = tempfile::tempdir().unwrap();
+    let _journal = ProcessJournalDirGuard::new(temp.path());
+    let server = MockServer::start().await;
+    let _api = EnvVarGuard::set("ASTRA_API_URL", &server.uri());
+    let _auth = install_test_cloud_auth(Some("token"));
+    cloud_sync::clear_sync_cloud_access();
+    let mut warnings = crate::tui::SyncWarningProbe::subscribe();
+    let store = SyncOutboxStore::local();
+    let enqueue = |session| {
+        store
+            .enqueue_journal_event(session_journal::JournalEvent::config_change(
+                Some(session),
+                "model",
+                "test",
+            ))
+            .unwrap()
+    };
+    enqueue("leased");
+    assert_eq!(store.claim_ready_records(1, usize::MAX).unwrap().len(), 1);
+    enqueue("deliver");
+    let ready = store.ready_records(1).unwrap();
+    Mock::given(method("POST"))
+        .and(path("/sync/outbox/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "schema_version": 1, "acks": event_acks(&ready, "created"), "rejections": []
         })))
         .expect(1)
         .mount(&server)
         .await;
 
-    let report = cloud_sync::try_drain_sync_outbox(10).await;
-    assert_eq!(report.terminal, 1);
-    assert_eq!(store.status().unwrap().poisoned, 1);
+    let auth = cli_owner_auth_snapshot();
+    let held = auth.legacy_binding.as_ref().unwrap().pair.lock().await;
+    let slow = cloud_sync::start_drain_waiting_for_token(auth.clone()).await;
+    let credentials = credentials_path();
+    let saved = temp.path().join("saved-credentials");
+    let interrupt = || {
+        std::fs::rename(&credentials, &saved).unwrap();
+        // An unreadable store fails lookup without revoking the active binding.
+        std::fs::create_dir(&credentials).unwrap();
+    };
+    let restore = || {
+        std::fs::remove_dir(&credentials).unwrap();
+        std::fs::rename(&saved, &credentials).unwrap();
+    };
+    interrupt();
+    let miss = cloud_sync::try_drain_sync_outbox(10).await;
     assert_eq!(
-        notices.try_recv().unwrap(),
-        astra_services::local_owner_scope()
+        miss.blocker,
+        Some(cloud_sync::SyncOutboxDrainBlocker::MissingAccessToken)
     );
+    let queued = tokio::time::timeout(std::time::Duration::from_secs(3), warnings.queued())
+        .await
+        .unwrap()
+        .unwrap();
+    restore();
+    drop(held);
+    assert_eq!(slow.await.unwrap().acked, 1);
+    assert_eq!(store.status().unwrap().in_flight, 1);
+    assert!(queued().is_none());
+
+    // The peer lease still exists. A genuinely newer miss starts a new episode.
+    enqueue("next");
+    interrupt();
+    assert_eq!(
+        cloud_sync::try_drain_sync_outbox(10).await.blocker,
+        miss.blocker
+    );
+    assert!(
+        next_warning(&mut warnings)
+            .await
+            .contains("no authenticated cloud token")
+    );
+    restore();
+    cloud_sync::clear_sync_cloud_access();
 }
 
 #[serial_test::serial]
@@ -681,13 +1058,22 @@ async fn temporary_local_outbox_failure_warns_and_retries_automatically() {
         .open(store.path().parent().unwrap().join("outbox.lock"))
         .unwrap();
     lock.lock_exclusive().unwrap();
-    let mut notices = cloud_sync::subscribe_sync_issues();
+    let mut notices = cloud_sync::subscribe_sync_outbox_notices();
     cloud_sync::schedule_sync_outbox_drain();
-    let owner = tokio::time::timeout(std::time::Duration::from_secs(5), notices.recv())
+    let health = tokio::time::timeout(std::time::Duration::from_secs(5), notices.recv())
         .await
         .expect("lock failure should be reported")
         .unwrap();
-    assert_eq!(owner, astra_services::local_owner_scope());
+    let owner = astra_services::local_owner_scope();
+    assert_eq!(
+        health,
+        (
+            owner.clone(),
+            vec![cloud_sync::SyncOutboxNotice::Blocked(
+                cloud_sync::SyncOutboxDrainBlocker::LocalOutboxRead
+            )]
+        )
+    );
     lock.unlock().unwrap();
 
     tokio::time::pause();
@@ -885,12 +1271,14 @@ async fn post_auth_sync_schedules_its_marker_without_waiting_for_delivery() {
 
 #[serial_test::serial]
 #[tokio::test]
-async fn post_auth_reports_projection_failure_and_drains_other_sessions() {
+async fn post_auth_reports_late_projection_failure_and_drains_other_sessions() {
     let temp = tempfile::tempdir().expect("tempdir");
     let _guard = ProcessJournalDirGuard::new(temp.path());
     let server = MockServer::start().await;
     let _api = EnvVarGuard::set("ASTRA_API_URL", &server.uri());
     let _auth = install_test_cloud_auth(Some("token"));
+    let mut warnings = crate::tui::SyncWarningProbe::subscribe();
+    let mut delayed_reader = crate::tui::SyncWarningProbe::subscribe();
     let mut state = session_state_with_journal("broken-journal".into());
     std::fs::create_dir_all(state.journal.as_ref().unwrap().path()).unwrap();
     let store = SyncOutboxStore::local();
@@ -905,38 +1293,211 @@ async fn post_auth_reports_projection_failure_and_drains_other_sessions() {
     Mock::given(method("GET"))
         .and(path("/preferences"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "preferences": [] })))
-        .expect(2)
+        .expect(4)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
         .and(path("/sync/outbox/events"))
         .respond_with(|request: &wiremock::Request| {
             let body: Value = serde_json::from_slice(&request.body).unwrap();
-            let event = &body["events"][0];
-            ResponseTemplate::new(200).set_body_json(json!({
-                "schema_version": 1,
-                "acks": [{
-                    "record_id": event["event_id"],
-                    "payload_hash": event["metadata"]["sync_outbox"]["payload_hash"],
-                    "ingestion_status": "created"
-                }],
-                "rejections": []
-            }))
+            let acks: Vec<_> = body["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| {
+                    json!({
+                        "record_id": event["event_id"],
+                        "payload_hash": event["metadata"]["sync_outbox"]["payload_hash"],
+                        "ingestion_status": "created"
+                    })
+                })
+                .collect();
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(150))
+                .set_body_json(json!({
+                    "schema_version": 1,
+                    "acks": acks,
+                    "rejections": []
+                }))
         })
-        .expect(1)
+        .expect(2..)
         .mount(&server)
         .await;
 
+    let report = cloud_sync::post_auth_cloud_resync_with_wait(
+        None,
+        &mut state,
+        std::time::Duration::from_millis(5),
+    )
+    .await;
+    assert_eq!(
+        report.blocker,
+        Some(cloud_sync::SyncOutboxDrainBlocker::LocalSyncPending)
+    );
+    let warning = next_warning(&mut warnings).await;
+    if warning.contains("unconfirmed") {
+        assert!(next_warning(&mut warnings).await.contains("local journal"));
+    } else {
+        assert!(warning.contains("local journal"));
+    }
+    // Repair the canonical journal and wait for the real background projector.
+    let writer = state.journal.as_ref().unwrap();
+    std::fs::remove_dir(writer.path()).unwrap();
+    // The failed append wrote nothing. A real zero-delta reconciliation and
+    // subsequent unrelated data both leave the queued warning actionable.
+    assert!(
+        !cloud_sync::reconcile_sync_outbox_journal(writer.session_id())
+            .await
+            .unwrap()
+    );
+    writer
+        .append(&session_journal::JournalEvent::config_change(
+            Some(writer.session_id()),
+            "model",
+            "recovered",
+        ))
+        .unwrap();
+    schedule_journal_ingestion(writer);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while store.journal_source_offset(writer.session_id()).unwrap() == 0
+            || store.status().unwrap().acked < 2
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("repaired source must reconcile and deliver");
+    assert_quiet(&mut warnings).await;
+    assert!(
+        next_warning(&mut delayed_reader)
+            .await
+            .contains("local journal")
+    );
+    append_cloud_pull_sync_journal_for_immediate_drain(
+        &state,
+        "default",
+        "post_login",
+        &CloudPullResult {
+            cloud_reachable: true,
+        },
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_quiet(&mut delayed_reader).await;
+    std::fs::rename(writer.path(), temp.path().join("recovered.journal")).unwrap();
+    std::fs::create_dir(writer.path()).unwrap();
     let report = cloud_sync::post_auth_cloud_resync(None, &mut state).await;
-    assert_eq!(report.acked, 1);
     assert_eq!(
         report.blocker,
         Some(cloud_sync::SyncOutboxDrainBlocker::LocalJournalSync)
     );
-    assert!(report.is_incomplete());
-    assert!(report.user_notice().unwrap().contains("local journal"));
-    assert_eq!(store.status().unwrap().pending, 0);
+    assert!(next_warning(&mut warnings).await.contains("local journal"));
     server.verify().await;
+}
+
+#[serial_test::serial]
+#[tokio::test]
+async fn durable_marker_warning_recovers_when_a_peer_has_already_projected_it() {
+    check_peer_projected_marker(false).await;
+}
+
+#[serial_test::serial]
+#[tokio::test]
+async fn durable_replacement_for_uncertain_append_recovers_after_delayed_projection() {
+    check_peer_projected_marker(true).await;
+}
+
+async fn check_peer_projected_marker(replace_failed_append: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = ProcessJournalDirGuard::new(temp.path());
+    let server = MockServer::start().await;
+    let _api = EnvVarGuard::set("ASTRA_API_URL", &server.uri());
+    let _credentials = isolate_credentials();
+    let _identity = install_cli_profile_identity_for_test(
+        "peer-projector-login",
+        Some("peer-projector-account"),
+    )
+    .unwrap();
+    let state = session_state_with_journal("peer-projected-login".into());
+    let writer = state.journal.as_ref().unwrap();
+    let sid = writer.session_id();
+    let snapshot = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+    let owner = snapshot.owner_scope.clone();
+    // The login entry point clears any prior access incident before running resync.
+    cloud_sync::clear_sync_cloud_access();
+    let mut warnings = crate::tui::SyncWarningProbe::subscribe();
+    let first_notice = if replace_failed_append {
+        // First login cannot append anything. Capture its notice before a replacement login.
+        std::fs::create_dir_all(writer.path()).unwrap();
+        let failed = append_cloud_pull_sync_journal_for_immediate_drain(
+            &state,
+            "default",
+            "post_login",
+            &CloudPullResult {
+                cloud_reachable: true,
+            },
+            &[],
+        );
+        let report = cloud_sync::run_post_auth_sync(
+            failed,
+            Some((owner.clone(), sid.into())),
+            snapshot.clone(),
+        )
+        .await;
+        assert_eq!(
+            report.blocker,
+            Some(cloud_sync::SyncOutboxDrainBlocker::LocalJournalSync)
+        );
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(2), warnings.queued())
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir(writer.path()).unwrap();
+        Some(queued)
+    } else {
+        None
+    };
+    let marker = append_cloud_pull_sync_journal_for_immediate_drain(
+        &state,
+        "default",
+        "post_login",
+        &CloudPullResult {
+            cloud_reachable: true,
+        },
+        &[],
+    );
+    let saved = temp.path().join("durable-marker");
+    std::fs::rename(writer.path(), &saved).unwrap();
+    let report =
+        cloud_sync::run_post_auth_sync(marker, Some((owner.clone(), sid.into())), snapshot).await;
+    assert_eq!(
+        report.blocker,
+        Some(cloud_sync::SyncOutboxDrainBlocker::LocalJournalSync)
+    );
+    let display = match first_notice {
+        Some(queued) => queued,
+        None => tokio::time::timeout(std::time::Duration::from_secs(2), warnings.queued())
+            .await
+            .unwrap()
+            .unwrap(),
+    };
+    assert!(
+        !cloud_sync::reconcile_sync_outbox_journal(sid)
+            .await
+            .unwrap()
+    );
+    std::fs::rename(saved, writer.path()).unwrap();
+    // The synchronous projector advances the shared cursor without publishing a TUI notice.
+    let result =
+        cloud_sync::reconcile_sync_outbox_journals_for_owner_blocking(&owner, &[sid.into()]);
+    assert!(result[0].1.is_ok());
+    assert!(
+        !cloud_sync::reconcile_sync_outbox_journal(sid)
+            .await
+            .unwrap()
+    );
+    assert_eq!(display(), None);
 }
 
 #[serial_test::serial]
@@ -949,6 +1510,8 @@ async fn timed_out_login_projection_finishes_and_wakes_the_drain() {
     let server = MockServer::start().await;
     let _api = EnvVarGuard::set("ASTRA_API_URL", &server.uri());
     let _auth = install_test_cloud_auth(Some("token"));
+    let mut warnings = crate::tui::SyncWarningProbe::subscribe();
+    let mut delayed_reader = crate::tui::SyncWarningProbe::subscribe();
     let sid = "slow-login-projection";
     let mut state = session_state_with_journal(sid.into());
     state
@@ -1012,6 +1575,7 @@ async fn timed_out_login_projection_finishes_and_wakes_the_drain() {
         Some(cloud_sync::SyncOutboxDrainBlocker::LocalSyncPending)
     );
     assert!(report.user_notice().unwrap().contains("unconfirmed"));
+    assert!(next_warning(&mut warnings).await.contains("unconfirmed"));
     outbox_lock.unlock().unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
@@ -1023,6 +1587,8 @@ async fn timed_out_login_projection_finishes_and_wakes_the_drain() {
     })
     .await
     .expect("the completed projection must wake cloud delivery");
+    assert_quiet(&mut warnings).await;
+    assert_quiet(&mut delayed_reader).await;
     server.verify().await;
 }
 
@@ -1206,8 +1772,8 @@ async fn post_auth_reports_in_flight_records_as_unconfirmed() {
         .mount(&server)
         .await;
 
-    let snapshot = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
-    let report = cloud_sync::run_post_auth_sync(async { Ok(()) }, None, snapshot).await;
+    let mut warnings = crate::tui::SyncWarningProbe::subscribe();
+    let report = cloud_sync::post_auth_cloud_resync(None, &mut SessionState::default()).await;
     assert_eq!(report.attempted, 0);
     assert_eq!(report.remaining_unconfirmed, 1);
     assert_eq!(
@@ -1215,12 +1781,14 @@ async fn post_auth_reports_in_flight_records_as_unconfirmed() {
         Some(cloud_sync::SyncOutboxDrainBlocker::LocalSyncPending)
     );
     assert!(report.user_notice().unwrap().contains("unconfirmed"));
+    assert!(next_warning(&mut warnings).await.contains("unconfirmed"));
+    assert_quiet(&mut warnings).await;
     server.verify().await;
 }
 
 #[serial_test::serial]
 #[tokio::test]
-async fn post_auth_keeps_terminal_errors_visible_with_in_flight_work() {
+async fn post_auth_with_history_treats_in_flight_work_as_unconfirmed() {
     let temp = tempfile::tempdir().unwrap();
     let _guard = ProcessJournalDirGuard::new(temp.path());
     let server = MockServer::start().await;
@@ -1248,11 +1816,14 @@ async fn post_auth_keeps_terminal_errors_visible_with_in_flight_work() {
         .unwrap();
     assert_eq!(store.claim_ready_records(1, 1024 * 1024).unwrap().len(), 1);
     let snapshot = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
-    let report = cloud_sync::run_post_auth_sync(async { Ok(()) }, None, snapshot).await;
-    assert_eq!(report.terminal, 1);
+    let report = cloud_sync::run_post_auth_sync(async { Ok(false) }, None, snapshot).await;
+    assert_eq!(report.terminal, 0);
     assert_eq!(report.remaining_unconfirmed, 1);
-    assert!(report.blocker.is_none());
-    assert!(report.user_notice().unwrap().contains("astra doctor"));
+    assert_eq!(
+        report.blocker,
+        Some(cloud_sync::SyncOutboxDrainBlocker::LocalSyncPending)
+    );
+    assert_eq!(store.status().unwrap().poisoned, 1);
 }
 
 #[serial_test::serial]
@@ -1299,9 +1870,9 @@ async fn authentication_rejection_waits_for_new_login_without_losing_records() {
     assert_eq!(status.ack_watermark, 0);
     assert!(
         status
-            .last_error
-            .as_deref()
-            .is_some_and(|error| error.contains("HTTP 401"))
+            .last_pending_failure
+            .as_ref()
+            .is_some_and(|failure| failure.reason.contains("HTTP 401"))
     );
     let blocked = cloud_sync::try_drain_sync_outbox(10).await;
     assert_eq!(blocked.blocker, report.blocker);
@@ -1422,7 +1993,7 @@ async fn exercise_relogin_handoff(direct_post_auth: bool) {
     let old_snapshot = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
     let direct_job = if direct_post_auth {
         Some(tokio::spawn(cloud_sync::run_post_auth_sync(
-            async { Ok(()) },
+            async { Ok(false) },
             None,
             old_snapshot.clone(),
         )))
@@ -1654,6 +2225,122 @@ async fn delayed_post_auth_sync_preserves_local_choices_and_merges_untouched_pre
 
 #[serial_test::serial]
 #[tokio::test]
+async fn queued_storage_and_access_warnings_follow_their_own_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = ProcessJournalDirGuard::new(temp.path());
+    let server = MockServer::start().await;
+    let _api = EnvVarGuard::set("ASTRA_API_URL", &server.uri());
+    let _auth = install_test_cloud_auth(None);
+    cloud_sync::clear_sync_cloud_access();
+    let mut warnings = crate::tui::SyncWarningProbe::subscribe();
+    SyncOutboxStore::local()
+        .enqueue_journal_event(session_journal::JournalEvent::config_change(
+            Some("missing-token"),
+            "model",
+            "test",
+        ))
+        .unwrap();
+    let path = SyncOutboxStore::local().path();
+    let saved = temp.path().join("saved-outbox");
+    std::fs::rename(&path, &saved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(
+        cloud_sync::try_drain_sync_outbox(10).await.blocker,
+        Some(cloud_sync::SyncOutboxDrainBlocker::LocalOutboxRead)
+    );
+    let old_read_notice =
+        tokio::time::timeout(std::time::Duration::from_secs(2), warnings.queued())
+            .await
+            .unwrap()
+            .unwrap();
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(saved, path).unwrap();
+    let report = cloud_sync::try_drain_sync_outbox(10).await;
+    assert_eq!(
+        report.blocker,
+        Some(cloud_sync::SyncOutboxDrainBlocker::MissingAccessToken)
+    );
+    let display = tokio::time::timeout(std::time::Duration::from_secs(2), warnings.queued())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(old_read_notice().is_none());
+    // A new access outcome on the same binding cannot repurpose the queued missing-token event.
+    let snapshot = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+    cloud_sync::block_sync_cloud_access(&snapshot);
+    let rejected = tokio::time::timeout(std::time::Duration::from_secs(2), warnings.queued())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(display().is_none());
+    assert!(rejected().is_some_and(|text| text.contains("rejected")));
+    assert_quiet(&mut warnings).await;
+    cloud_sync::clear_sync_cloud_access();
+}
+
+#[serial_test::serial]
+#[tokio::test]
+async fn access_warning_expires_when_same_profile_uses_a_new_credential_store() {
+    let auth = install_test_cloud_auth(None);
+    cloud_sync::clear_sync_cloud_access();
+    let mut warnings = crate::tui::SyncWarningProbe::subscribe();
+    let old = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+    cloud_sync::block_sync_cloud_access(&old);
+    let display = tokio::time::timeout(std::time::Duration::from_secs(2), warnings.queued())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(auth);
+    let _auth = install_test_cloud_auth(Some("new-access"));
+    assert_eq!(old.owner_scope, astra_services::local_owner_scope());
+    assert_eq!(display(), None);
+}
+
+#[serial_test::serial]
+#[tokio::test]
+async fn queued_missing_token_warning_expires_on_same_account_login() {
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = ProcessJournalDirGuard::new(temp.path());
+    let server = MockServer::start().await;
+    let _api = EnvVarGuard::set("ASTRA_API_URL", &server.uri());
+    let _auth = install_test_cloud_auth(None);
+    cloud_sync::clear_sync_cloud_access();
+    let mut warnings = crate::tui::SyncWarningProbe::subscribe();
+    let owner = astra_services::local_owner_scope();
+    SyncOutboxStore::local()
+        .enqueue_journal_event(session_journal::JournalEvent::config_change(
+            Some("missing-token"),
+            "model",
+            "test",
+        ))
+        .unwrap();
+    let report = cloud_sync::try_drain_sync_outbox(10).await;
+    assert_eq!(
+        report.blocker,
+        Some(cloud_sync::SyncOutboxDrainBlocker::MissingAccessToken)
+    );
+    let display = tokio::time::timeout(std::time::Duration::from_secs(2), warnings.queued())
+        .await
+        .unwrap()
+        .unwrap();
+    crate::cli::auth_flow::save_profile_auth_tokens(
+        Some("cloud-sync-test"),
+        "user",
+        &crate::cli::auth_flow::AuthTokenPayload {
+            user_id: "cloud-sync-test-account".into(),
+            access_token: "new-access".into(),
+            refresh_token: "new-refresh".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(astra_services::local_owner_scope(), owner);
+    cloud_sync::clear_sync_cloud_access();
+    assert!(display().is_none());
+    assert_quiet(&mut warnings).await;
+}
+
+#[serial_test::serial]
+#[tokio::test]
 async fn drain_empty_sync_outbox_does_not_require_cloud_credentials() {
     let temp = tempfile::tempdir().expect("tempdir");
     let _guard = ProcessJournalDirGuard::new(temp.path());
@@ -1661,7 +2348,47 @@ async fn drain_empty_sync_outbox_does_not_require_cloud_credentials() {
     let _api = EnvVarGuard::set("ASTRA_API_URL", &server.uri());
     let _auth = install_test_cloud_auth(None);
 
+    cloud_sync::clear_sync_cloud_access();
+    let mut warnings = crate::tui::SyncWarningProbe::subscribe();
+    let store = SyncOutboxStore::local();
+    store
+        .enqueue_journal_event(session_journal::JournalEvent::config_change(
+            Some("settled-by-peer"),
+            "model",
+            "test",
+        ))
+        .unwrap();
+    assert_eq!(
+        cloud_sync::try_drain_sync_outbox(10).await.blocker,
+        Some(cloud_sync::SyncOutboxDrainBlocker::MissingAccessToken)
+    );
+    let queued = tokio::time::timeout(std::time::Duration::from_secs(3), warnings.queued())
+        .await
+        .unwrap()
+        .unwrap();
+    let record = store
+        .claim_ready_records(1, usize::MAX)
+        .unwrap()
+        .pop()
+        .unwrap();
+    // A peer claim is still outstanding. Only its acknowledgement settles the warning.
+    assert_eq!(
+        cloud_sync::try_drain_sync_outbox(10)
+            .await
+            .remaining_unconfirmed,
+        1
+    );
+    assert!(
+        cloud_sync::subscribe_sync_cloud_access()
+            .borrow()
+            .block
+            .is_some()
+    );
+    store
+        .acknowledge(&record.record_id, Some(&record.payload_hash))
+        .unwrap();
     let report = cloud_sync::try_drain_sync_outbox(10).await;
+    assert_eq!(queued(), None);
     assert!(report.cloud_configured);
     assert_eq!(report.attempted, 0);
     assert_eq!(report.remaining_ready, 0);

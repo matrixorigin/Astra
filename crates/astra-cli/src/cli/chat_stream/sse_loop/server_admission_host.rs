@@ -538,6 +538,7 @@ fn stream_event_requires_ordered_delivery(event: &crate::cli::chat_stream::Strea
     matches!(
         event,
         crate::cli::chat_stream::StreamEvent::SystemWarning(_)
+            | crate::cli::chat_stream::StreamEvent::SystemInfo(_)
             | crate::cli::chat_stream::StreamEvent::SessionBound(_)
             | crate::cli::chat_stream::StreamEvent::AgentLiveGap(_)
             | crate::cli::chat_stream::StreamEvent::RunBound(_)
@@ -1087,6 +1088,9 @@ impl CliServerAdmissionHost<'_> {
             self.retain_ordered_stream_event(event);
         }
         if let Some(event) = turn_result.pending_reliable_stream_event.clone() {
+            self.retain_ordered_stream_event(event);
+        }
+        if let Some(event) = turn_result.pending_superseded_approval_notice.clone() {
             self.retain_ordered_stream_event(event);
         }
 

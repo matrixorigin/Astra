@@ -710,7 +710,33 @@ pub enum ContextCommitAuthority {
     Controller(Box<TurnReservationV1>),
 }
 
+/// A bounded, body-free selection from immutable Run admission facts.
+/// The caller reserves its byte cost before materializing the selected openings.
+pub struct UncommittedRunInputPlan {
+    run_ids: Vec<String>,
+    pub stored_bytes: u64,
+    pub input_bytes: u64,
+    pub omitted_inputs: bool,
+}
+
+impl UncommittedRunInputPlan {
+    pub fn is_empty(&self) -> bool {
+        self.run_ids.is_empty() && !self.omitted_inputs
+    }
+}
+
 impl RunContextAuthority {
+    /// Indexed immutable admission scope; never an execution or authorization grant.
+    pub(crate) fn input_recovery_scope(&self) -> String {
+        format!(
+            "{}:{}:{}:{}",
+            self.turn,
+            self.authority_epochs.authorization_epoch,
+            self.authority_epochs.device_trust_epoch,
+            self.authority_epochs.permission_epoch
+        )
+    }
+
     fn validate(&self) -> Result<(), SessionContextCoordinatorError> {
         let invalid = |detail: &str| SessionContextCoordinatorError::Invalid(detail.into());
         self.key
@@ -962,6 +988,149 @@ impl<T> StagedCoordinatorMutation<T> {
 }
 
 impl DatabaseSessionContextCoordinator {
+    /// Select eligible metadata only. Old turns and revoked epochs are excluded
+    /// by the admission-scope index before either the row or byte budget applies.
+    /// Oversized inputs remain durable, with an explicit omission in the next
+    /// Context; they must not permanently prevent that Context from advancing.
+    pub async fn plan_uncommitted_run_inputs(
+        &self,
+        authority: &RunContextAuthority,
+    ) -> Result<UncommittedRunInputPlan, SessionContextCoordinatorError> {
+        authority.validate()?;
+        // Bind the captured scope directly after opening admission commits.
+        // A dynamic head/Run join scans retired history on MatrixOne 4.2.9;
+        // keep that work outside the lifecycle fence and retain the measured
+        // index range independently of the Session's retired Run population.
+        let rows = sqlx::query(
+            "SELECT r.run_id, r.context_recovery_bytes AS stored_bytes,
+                r.context_input_bytes AS input_bytes
+             FROM agent_runs r FORCE INDEX (idx_agent_runs_context_recovery)
+             JOIN agent_runs current_run FORCE INDEX (PRIMARY)
+                ON current_run.user_id = ? AND current_run.run_id = ?
+                AND current_run.session_id = ?
+             WHERE r.user_id = ? AND r.session_id = ? AND r.context_recovery_scope = ?
+                AND r.parent_run_id IS NULL AND r.depth = 0
+                AND r.run_id <> current_run.run_id AND r.created_at <= current_run.created_at
+                AND (r.status IN ('failed', 'cancelled') OR
+                    (r.status = 'paused' AND r.owner_pod_id IS NULL))
+                AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(r.terminal_receipt_json,
+                    '$.receipt.context.disposition')), '') NOT IN ('advanced', 'revoked')
+             ORDER BY r.created_at DESC, r.run_id DESC LIMIT 201",
+        )
+        .bind(&authority.key.owner_user_id)
+        .bind(&authority.run_id)
+        .bind(&authority.key.session_id)
+        .bind(&authority.key.owner_user_id)
+        .bind(&authority.key.session_id)
+        .bind(authority.input_recovery_scope())
+        .fetch_all(self.pool.get())
+        .await
+        .map_err(|source| database_error("plan_uncommitted_Run_inputs", source))?;
+        let mut plan = UncommittedRunInputPlan {
+            run_ids: Vec::new(),
+            stored_bytes: 0,
+            input_bytes: 0,
+            omitted_inputs: false,
+        };
+        for row in rows {
+            let bytes = database_u64(&row, "stored_bytes")?;
+            let input_bytes = database_u64(&row, "input_bytes")?;
+            // Match the bounded conversation-read budget. Exact inputs outside
+            // this window remain in their immutable openings, never truncated.
+            if plan.run_ids.len() == 200
+                || plan.stored_bytes.saturating_add(bytes) > MAX_CONTEXT_CONTENT_BYTES
+                || plan.input_bytes.saturating_add(input_bytes) > 256 * 1024
+            {
+                plan.omitted_inputs = true;
+                continue;
+            }
+            plan.stored_bytes += bytes;
+            plan.input_bytes += input_bytes;
+            plan.run_ids.push(
+                row.try_get("run_id")
+                    .map_err(|source| database_error("decode_uncommitted_Run_identity", source))?,
+            );
+        }
+        Ok(plan)
+    }
+
+    /// Load only the admitted plan, validating the complete immutable identities.
+    /// This cannot read executable checkpoints or replay prior tool dispatches.
+    pub async fn materialize_uncommitted_run_inputs(
+        &self,
+        authority: &RunContextAuthority,
+        plan: &UncommittedRunInputPlan,
+    ) -> Result<Vec<Value>, SessionContextCoordinatorError> {
+        authority.validate()?;
+        if plan.run_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut query = QueryBuilder::<MySql>::new(
+            "SELECT r.run_id, r.opening_hash, r.context_admission_hash,
+                o.opening_events_json, o.opening_context_json, 1 AS opening_body_loaded
+             FROM agent_runs r JOIN agent_run_openings o ON o.user_id = r.user_id
+                AND o.session_id = r.session_id AND o.run_id = r.run_id
+             WHERE r.user_id = ",
+        );
+        query
+            .push_bind(&authority.key.owner_user_id)
+            .push(" AND r.session_id = ")
+            .push_bind(&authority.key.session_id)
+            .push(" AND r.context_recovery_scope = ")
+            .push_bind(authority.input_recovery_scope())
+            .push(" AND r.run_id IN (");
+        let mut ids = query.separated(", ");
+        for id in &plan.run_ids {
+            ids.push_bind(id);
+        }
+        ids.push_unseparated(") ORDER BY r.created_at, r.run_id");
+        let rows = query
+            .build()
+            .fetch_all(self.pool.get())
+            .await
+            .map_err(|source| database_error("load_uncommitted_Run_inputs", source))?;
+        let mut messages = Vec::with_capacity(rows.len());
+        let mut pending: HashSet<_> = plan.run_ids.iter().map(String::as_str).collect();
+        for row in rows {
+            let opening = crate::runs::decode_loaded_run_opening(&row)
+                .map_err(SessionContextCoordinatorError::NeedsRepair)?
+                .ok_or_else(|| {
+                    SessionContextCoordinatorError::NeedsRepair(
+                        "accepted Run input has no immutable opening".into(),
+                    )
+                })?;
+            let input = opening.input().ok_or_else(|| {
+                SessionContextCoordinatorError::NeedsRepair("accepted Run has no input".into())
+            })?;
+            let source = input.context_authority.as_ref().ok_or_else(|| {
+                SessionContextCoordinatorError::NeedsRepair(
+                    "accepted Run has no Context base".into(),
+                )
+            })?;
+            source.validate()?;
+            let run_id: String = row
+                .try_get("run_id")
+                .map_err(|source| database_error("decode_uncommitted_Run_identity", source))?;
+            if source.key != authority.key
+                || source.run_id != run_id
+                || source.turn != authority.turn
+                || source.authority_epochs != authority.authority_epochs
+                || !pending.remove(run_id.as_str())
+            {
+                return Err(SessionContextCoordinatorError::NeedsRepair(
+                    "uncommitted Run input belongs to another Context".into(),
+                ));
+            }
+            messages.push(serde_json::json!({"role":"user","content":input.original_input}));
+        }
+        if !pending.is_empty() {
+            return Err(SessionContextCoordinatorError::NeedsRepair(
+                "admitted Run input opening is unavailable".into(),
+            ));
+        }
+        Ok(messages)
+    }
+
     async fn commit_turn_inner(
         &self,
         reservation: &TurnReservationV1,

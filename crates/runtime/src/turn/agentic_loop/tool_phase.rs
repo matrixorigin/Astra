@@ -51,6 +51,7 @@ fn validate_tool_group_storage_budget(
     calls: &[Value],
     reasoning: &str,
     signature: &str,
+    assistant_content: &str,
     continuation: Option<&Value>,
     pending_messages: &[Value],
 ) -> Result<u64, String> {
@@ -81,6 +82,7 @@ fn validate_tool_group_storage_budget(
     }
     if !astra_turn_types::json_serialized_fits(reasoning, available).unwrap_or(false)
         || !astra_turn_types::json_serialized_fits(signature, available).unwrap_or(false)
+        || !astra_turn_types::json_serialized_fits(assistant_content, available).unwrap_or(false)
     {
         return Err("Tool batch is too large to save safely; no requested tool ran".into());
     }
@@ -105,6 +107,7 @@ fn validate_tool_group_storage_budget(
             reasoning,
             signature,
             false,
+            assistant_content,
         )
         .assistant_message;
     if let Some(continuation) = continuation {
@@ -1603,6 +1606,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             &turn_result.accum.tool_calls,
             &turn_result.accum.reasoning_content,
             &turn_result.accum.reasoning_signature,
+            &turn_result.accum.full_text,
             state.pending_provider_continuation.as_ref(),
             state.pending_canonical_messages_for_commit(),
         )?;
@@ -1897,6 +1901,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             deferred_activations_by_call_id: &deferred_activations_by_call_id,
             runtime_control_calls_by_id: &runtime_control_calls_by_id,
             edge_tool_round: edge_round_for_headless,
+            assistant_content: turn_result.accum.full_text.as_str(),
             reasoning_content: turn_result.accum.reasoning_content.as_str(),
             reasoning_signature: turn_result.accum.reasoning_signature.as_str(),
             provider_continuation: state.pending_provider_continuation.as_ref(),
@@ -2614,20 +2619,23 @@ mod tests {
     fn tool_group_budget_counts_json_expansion_and_reserves_results() {
         let call = json!({"id":"call", "type":"function", "function":{"name":"read_file", "arguments":"{}"}});
         assert!(
-            validate_tool_group_storage_budget(std::slice::from_ref(&call), "", "", None, &[])
+            validate_tool_group_storage_budget(std::slice::from_ref(&call), "", "", "", None, &[])
                 .is_ok()
         );
         let escaped = "\0".repeat(1_400_000);
-        assert!(
-            validate_tool_group_storage_budget(
-                std::slice::from_ref(&call),
-                &escaped,
-                "",
-                None,
-                &[]
-            )
-            .is_err()
-        );
+        for (reasoning, content) in [(escaped.as_str(), ""), ("", escaped.as_str())] {
+            assert!(
+                validate_tool_group_storage_budget(
+                    std::slice::from_ref(&call),
+                    reasoning,
+                    "",
+                    content,
+                    None,
+                    &[]
+                )
+                .is_err()
+            );
+        }
         let batch: Vec<_> = (0..50)
             .map(|index| {
                 let mut call = call.clone();
@@ -2635,12 +2643,12 @@ mod tests {
                 call
             })
             .collect();
-        let budget = validate_tool_group_storage_budget(&batch, "", "", None, &[]).unwrap();
+        let budget = validate_tool_group_storage_budget(&batch, "", "", "", None, &[]).unwrap();
         assert!(budget >= 8 * 1024);
         assert!(budget < astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_SEGMENT_BYTES);
         let pending = vec![json!({"role":"user", "content":"x".repeat(32 * 1024 * 1024)})];
         let call = json!({"id":"call", "type":"function", "function":{"name":"read_file", "arguments":"{}"}});
-        assert!(validate_tool_group_storage_budget(&[call], "", "", None, &pending).is_err());
+        assert!(validate_tool_group_storage_budget(&[call], "", "", "", None, &pending).is_err());
     }
 
     #[tokio::test]

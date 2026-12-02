@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use std::fs::File;
+use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
@@ -14,7 +15,8 @@ use futures_util::{SinkExt, StreamExt};
 use nix::pty::openpty;
 use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use tokio_tungstenite::{WebSocketStream, accept_hdr_async, tungstenite::Message};
 
 const EDGE_ID: &str = "runner-pty-test";
 
@@ -67,7 +69,7 @@ impl Runner {
             ])
             .stdin(slave)
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         // SAFETY: the child only performs async-signal-safe system calls
         // before exec. Its stdin is the already-open PTY slave.
         unsafe {
@@ -100,9 +102,20 @@ impl Drop for Runner {
 
 type Socket = WebSocketStream<TcpStream>;
 
+// Tungstenite fixes the handshake callback's error type.
+#[allow(clippy::result_large_err)]
 async fn accept(listener: &TcpListener) -> Socket {
     let (stream, _) = listener.accept().await.unwrap();
-    let mut socket = accept_async(stream).await.unwrap();
+    let mut socket = accept_hdr_async(stream, |req: &Request, response: Response| {
+        assert!(
+            req.headers()
+                .get("authorization")
+                .is_some_and(|value| value == "Bearer synthetic-pty-credential")
+        );
+        Ok(response)
+    })
+    .await
+    .unwrap();
     assert!(
         matches!(receive(&mut socket).await, EdgeClientMessage::Auth { edge_agent_id, .. } if edge_agent_id == EDGE_ID)
     );
@@ -191,8 +204,34 @@ async fn terminal_close_reconnect_and_stop_preserve_invocation_custody() {
         authenticate(&mut first).await;
         assert!(wait_for_parent(&mut parent).await.success());
         drop(terminal);
-        runner.phase("connected");
-        let logs = runner.manage("logs");
+        let mut printed = String::new();
+        parent
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut printed)
+            .unwrap();
+        assert!(!printed.contains("synthetic-pty-credential"));
+        let run_printed = |action: &str| {
+            let prefix = format!("{action}: ");
+            let command = printed
+                .lines()
+                .find_map(|line| line.trim_start().strip_prefix(&prefix))
+                .unwrap();
+            Command::new("/bin/sh")
+                .env_clear()
+                .env("HOME", runner.root.path())
+                .current_dir("/")
+                .args(["-c", command])
+                .output()
+                .unwrap()
+        };
+        let status = run_printed("status");
+        assert!(
+            status.status.success()
+                && String::from_utf8_lossy(&status.stderr).contains("phase: connected")
+        );
+        let logs = run_printed("logs");
         assert!(logs.status.success());
         let logs = String::from_utf8(logs.stdout).unwrap();
         assert!(logs.contains("authenticating"));
@@ -259,7 +298,7 @@ async fn terminal_close_reconnect_and_stop_preserve_invocation_custody() {
         .await;
         let mut third = accept(&listener).await;
         authenticate(&mut third).await;
-        assert!(runner.manage("stop").status.success());
+        assert!(run_printed("stop").status.success());
         runner.phase("stopped");
         assert!(!runner.root.path().join("leaked").exists());
         let mut current_key = Sha256::new();

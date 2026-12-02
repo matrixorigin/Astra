@@ -397,7 +397,7 @@ pub trait SseEdgeWork: Send {
     type Control: Send;
 
     /// Apply an already-validated control at its original work boundary.
-    fn apply_control(&mut self, control: Self::Control);
+    async fn apply_control(&mut self, control: Self::Control);
 
     /// Freeze the root identity for the next batch.
     fn prepare_stream(&mut self, _accum: &ChatTurnSseAccum) {}
@@ -411,6 +411,12 @@ pub trait SseEdgeWork: Send {
         _request: &ToolBatchRequest,
     ) -> Result<(), String> {
         Ok(())
+    }
+
+    /// An already settled obsolete approval fences only its own tool request,
+    /// including a request coalesced in the same batch as the approval.
+    fn tool_approval_was_superseded(&self, _request: &ToolBatchRequest) -> bool {
+        false
     }
 
     /// Whether a terminal host-side control-plane failure has made additional
@@ -1064,7 +1070,7 @@ pub async fn consume_sse_stream_cancellable<H: SseStreamHost>(
             }
             sse_done_deferred |= done_deferred;
             if abort.is_some() {
-                apply_pending_controls(&mut pending, edge);
+                apply_pending_controls(&mut pending, edge).await;
                 break;
             }
             if observation_ended && pending.is_empty() {
@@ -1208,7 +1214,7 @@ pub async fn consume_sse_stream_cancellable<H: SseStreamHost>(
             accum.reasoning_content.clear();
         }
         accum.tool_calls.clear();
-        apply_pending_controls(&mut pending, edge);
+        apply_pending_controls(&mut pending, edge).await;
         let msg = accum
             .observed_root_terminal()
             .and_then(|_| accum.error_message.clone())
@@ -1608,10 +1614,13 @@ fn close_edge_admission<C, O: SseStreamObserver + ?Sized>(
     observer.on_edge_admission_closed();
 }
 
-fn apply_pending_controls<H: SseEdgeWork>(pending: &mut Vec<SsePending<H::Control>>, host: &mut H) {
+async fn apply_pending_controls<H: SseEdgeWork>(
+    pending: &mut Vec<SsePending<H::Control>>,
+    host: &mut H,
+) {
     for item in std::mem::take(pending) {
         if let SsePending::Control(control) = item {
-            host.apply_control(control);
+            host.apply_control(control).await;
         }
     }
 }
@@ -1638,7 +1647,7 @@ async fn flush_pending_via_host<H: SseEdgeWork>(
                     approval_results,
                 )
                 .await;
-                host.apply_control(control);
+                host.apply_control(control).await;
             }
         }
     }
@@ -1832,6 +1841,12 @@ async fn flush_work_batch_via_host<H: SseEdgeWork>(
         }
     }
 
+    let (tool_batch_positions, tool_batch): (Vec<_>, Vec<_>) = tool_batch_positions
+        .into_iter()
+        .zip(tool_batch)
+        .filter(|(_, request)| !host.tool_approval_was_superseded(request))
+        .unzip();
+
     if host.should_abort_edge_work() && host.stream_observer_error().is_none() {
         for (position, request) in tool_batch_positions.into_iter().zip(tool_batch) {
             let result = request.rejected_result(
@@ -1953,7 +1968,7 @@ impl SseStreamObserver for NoopSseObserver {
 impl SseEdgeWork for NoopSseEdge {
     type Control = ();
 
-    fn apply_control(&mut self, (): ()) {}
+    async fn apply_control(&mut self, (): ()) {}
 
     async fn execute_tool(&mut self, request: &ToolBatchRequest) -> EdgeToolExecResult {
         let request_id = request.request_id.as_str();
@@ -2178,7 +2193,7 @@ impl SseStreamObserver for RecordingObserver {
 #[async_trait]
 impl SseEdgeWork for RecordingEdge {
     type Control = ();
-    fn apply_control(&mut self, (): ()) {}
+    async fn apply_control(&mut self, (): ()) {}
     fn stream_observer_error(&self) -> Option<&'static str> {
         self.observer_failed
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -2476,7 +2491,7 @@ mod tests {
         #[async_trait]
         impl SseEdgeWork for CancelAwareToolHost {
             type Control = ();
-            fn apply_control(&mut self, (): ()) {}
+            async fn apply_control(&mut self, (): ()) {}
 
             async fn execute_tool(&mut self, request: &ToolBatchRequest) -> EdgeToolExecResult {
                 let request_id = request.request_id.as_str();
@@ -2629,7 +2644,7 @@ mod tests {
         #[async_trait]
         impl SseEdgeWork for WaitingToolHost {
             type Control = ();
-            fn apply_control(&mut self, (): ()) {}
+            async fn apply_control(&mut self, (): ()) {}
 
             async fn execute_tool(&mut self, request: &ToolBatchRequest) -> EdgeToolExecResult {
                 let request_id = request.request_id.as_str();
@@ -2720,7 +2735,7 @@ mod tests {
         #[async_trait]
         impl SseEdgeWork for CountingToolHost {
             type Control = ();
-            fn apply_control(&mut self, (): ()) {}
+            async fn apply_control(&mut self, (): ()) {}
 
             async fn execute_tool(&mut self, request: &ToolBatchRequest) -> EdgeToolExecResult {
                 let request_id = request.request_id.as_str();
@@ -2811,7 +2826,7 @@ mod tests {
         #[async_trait]
         impl SseEdgeWork for CountingToolHost {
             type Control = ();
-            fn apply_control(&mut self, (): ()) {}
+            async fn apply_control(&mut self, (): ()) {}
 
             async fn execute_tool(&mut self, request: &ToolBatchRequest) -> EdgeToolExecResult {
                 let request_id = request.request_id.as_str();
@@ -4205,7 +4220,7 @@ mod tests {
         #[async_trait]
         impl SseEdgeWork for SessionAwareHost {
             type Control = ();
-            fn apply_control(&mut self, (): ()) {}
+            async fn apply_control(&mut self, (): ()) {}
 
             fn on_server_tool_surface_admission(
                 &mut self,
@@ -4358,7 +4373,7 @@ mod tests {
         #[async_trait]
         impl SseEdgeWork for LiveHookEdge {
             type Control = ();
-            fn apply_control(&mut self, (): ()) {}
+            async fn apply_control(&mut self, (): ()) {}
 
             fn on_tool_result(&mut self, result: &ScopedEdgeToolExecResult) {
                 self.tool_results.push((
@@ -5209,7 +5224,7 @@ mod tests {
         #[async_trait]
         impl SseEdgeWork for Edge {
             type Control = String;
-            fn apply_control(&mut self, control: String) {
+            async fn apply_control(&mut self, control: String) {
                 self.order
                     .lock()
                     .unwrap()
@@ -6115,7 +6130,7 @@ mod tests {
         #[async_trait]
         impl SseEdgeWork for BatchHost {
             type Control = ();
-            fn apply_control(&mut self, (): ()) {}
+            async fn apply_control(&mut self, (): ()) {}
             async fn execute_tool(&mut self, request: &ToolBatchRequest) -> EdgeToolExecResult {
                 let rid = request.request_id.as_str();
                 let tool = request.tool.as_str();
@@ -6230,7 +6245,7 @@ mod tests {
         #[async_trait]
         impl SseEdgeWork for OrderTrackingHost {
             type Control = ();
-            fn apply_control(&mut self, (): ()) {}
+            async fn apply_control(&mut self, (): ()) {}
             async fn execute_tool(&mut self, request: &ToolBatchRequest) -> EdgeToolExecResult {
                 let rid = request.request_id.as_str();
                 let tool = request.tool.as_str();
@@ -6431,7 +6446,7 @@ mod tests {
         #[async_trait]
         impl SseEdgeWork for TrackingHost {
             type Control = ();
-            fn apply_control(&mut self, (): ()) {}
+            async fn apply_control(&mut self, (): ()) {}
             async fn execute_tool(&mut self, request: &ToolBatchRequest) -> EdgeToolExecResult {
                 let request_id = request.request_id.as_str();
                 let tool = request.tool.as_str();
@@ -6599,7 +6614,7 @@ mod tests {
         #[async_trait]
         impl SseEdgeWork for OrderHost {
             type Control = ();
-            fn apply_control(&mut self, (): ()) {}
+            async fn apply_control(&mut self, (): ()) {}
             async fn execute_tool(&mut self, request: &ToolBatchRequest) -> EdgeToolExecResult {
                 let rid = request.request_id.as_str();
                 let tool = request.tool.as_str();

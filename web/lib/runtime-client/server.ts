@@ -10,7 +10,7 @@ import {
   getWebConfigurationMessage,
   type RuntimeConfig,
 } from "@/lib/runtime-config";
-import { RuntimeClientError, readRuntimeErrorDetail } from "./errors";
+import { RuntimeClientError, runtimeHttpError } from "./errors";
 
 export type RuntimeAuthMode = "required" | "optional" | "none";
 
@@ -76,12 +76,7 @@ export class WebRuntimeClient {
   async request<T>(path: string, init: RuntimeRequestInit = {}): Promise<T> {
     const response = await this.fetchResponse(path, { ...init, retryUnauthorized: init.retryUnauthorized ?? true });
     if (!response.ok) {
-      throw new RuntimeClientError({
-        operation: init.operation ?? `${init.method ?? "GET"} ${path}`,
-        path,
-        status: response.status,
-        detail: await readRuntimeErrorDetail(response),
-      });
+      throw await runtimeHttpError(response, init.operation ?? `${init.method ?? "GET"} ${path}`, path);
     }
     if (
       response.status === 204 ||

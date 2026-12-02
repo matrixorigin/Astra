@@ -20,6 +20,9 @@ mod provider_rejection_tests;
 
 #[path = "work_input_recovery_tests.rs"]
 mod work_input_recovery_tests;
+
+#[path = "interrupted_history_tests.rs"]
+mod interrupted_history_tests;
 use astra_services::runs::{RunStatusCasRequest, RunUsageOwnerUpdateRequest};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -27733,6 +27736,26 @@ async fn assert_runtime_guidance_applied(
     );
 }
 
+#[tokio::test]
+async fn deferred_root_projection_keeps_fifo_order_and_unblocks_on_detach() {
+    let delivery = RootApprovalDelivery::default();
+    let (sender, mut receiver) = mpsc::channel(1);
+    sender.try_send(json!("prompt")).unwrap();
+    for frame in ["resolution", "resume"] {
+        assert!(delivery.project(&sender, json!(frame)));
+    }
+    for frame in ["prompt", "resolution", "resume"] {
+        assert_eq!(receiver.recv().await, Some(json!(frame)));
+    }
+    sender.try_send(json!("busy")).unwrap();
+    assert!(delivery.project(&sender, json!("receipt")));
+    drop(receiver);
+    tokio::time::timeout(Duration::from_secs(2), delivery.flush())
+        .await
+        .unwrap();
+    assert!(!delivery.project(&sender, json!("detached")));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn superseded_server_approval_releases_wait_without_cancelling_or_allowing_tool() {
     let svc = test_service();
@@ -27742,6 +27765,8 @@ async fn superseded_server_approval_releases_wait_without_cancelling_or_allowing
         .await
         .unwrap();
     let cancellation = Arc::new(CancellationToken::new());
+    let (tx, mut rx) = mpsc::channel(1);
+    let delivery = RootApprovalDelivery::default();
     let gate = DurableRunApprovalGate::new(
         "user-1".into(),
         "approval-session".into(),
@@ -27750,8 +27775,9 @@ async fn superseded_server_approval_releases_wait_without_cancelling_or_allowing
         svc.run_engine.clone(),
         svc.runs_handle(),
         None,
-        None,
+        Some(tx.clone()),
     )
+    .with_root_approval_delivery(Some(delivery))
     .with_cancel_token(cancellation.clone())
     .with_timeout(Duration::from_secs(2));
     let waiting = tokio::spawn(async move {
@@ -27792,6 +27818,16 @@ async fn superseded_server_approval_releases_wait_without_cancelling_or_allowing
         astra_tools::ApprovalDecision::Denied { .. }
     ));
     assert!(!cancellation.is_cancelled());
+    let wait = rx.try_recv().unwrap();
+    assert_eq!(wait["type"], "approval_required");
+    let receipt = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt["type"], "approval_resolved");
+    assert_eq!(receipt["disposition"], "superseded");
+    assert_eq!(receipt["request_id"], "approval-request");
+    assert_eq!(receipt["run_id"], "approval-guidance");
     assert_runtime_guidance_applied(
         &svc,
         "approval-session",
@@ -28839,7 +28875,7 @@ async fn blocked_child_approval_projection_times_out_and_requests_repair() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn server_only_approval_projects_required_and_resumed_events_to_active_stream() {
+async fn server_only_approval_projects_required_resolved_and_resumed_events_to_active_stream() {
     let svc = test_service();
     svc.run_engine
         .start_run("server-only-stream", "user-1", "server-only-session")
@@ -28899,12 +28935,21 @@ async fn server_only_approval_projects_required_and_resumed_events_to_active_str
         .await
         .expect("approval required must reach the active stream within one second")
         .expect("approval required stream event");
+    let resolved = tokio::time::timeout(Duration::from_secs(1), stream_rx.recv())
+        .await
+        .expect("approval resolution must reach the active stream within one second")
+        .expect("approval resolution stream event");
     let resumed = tokio::time::timeout(Duration::from_secs(1), stream_rx.recv())
         .await
         .expect("approval resumed must reach the active stream within one second")
         .expect("approval resumed stream event");
     assert_eq!(required["type"], "approval_required");
     assert_eq!(required["delivery"], "durable");
+    assert_eq!(resolved["type"], "approval_resolved");
+    assert_eq!(resolved["run_id"], "server-only-stream");
+    assert_eq!(resolved["request_id"], "approval-stream");
+    assert_eq!(resolved["decision"], "allow");
+    assert_eq!(resolved["disposition"], "resumed");
     assert_eq!(resumed["type"], "run_resumed");
     assert_eq!(resumed["interaction_outcome"], "approved");
 }
@@ -29391,6 +29436,7 @@ async fn durable_edge_host_sink_linearizes_serial_tool_requests_with_guidance() 
         .await
         .unwrap();
     let sink = DurableHostInteractionSink {
+        repair: None,
         run_engine: svc.run_engine.clone(),
         user_id: "user-1".to_string(),
         run_id: "edge-serial-guidance".to_string(),
@@ -29486,6 +29532,7 @@ async fn durable_edge_host_sink_closes_guidance_superseded_approval_wait() {
         .await
         .unwrap();
     let sink = DurableHostInteractionSink {
+        repair: None,
         run_engine: svc.run_engine.clone(),
         user_id: "user-1".to_string(),
         run_id: "edge-approval-guidance".to_string(),
@@ -29587,6 +29634,7 @@ async fn serial_edge_approvals_each_own_a_complete_wait_resume_lifecycle() {
         .await
         .unwrap();
     let sink = DurableHostInteractionSink {
+        repair: None,
         run_engine: svc.run_engine.clone(),
         user_id: "user-1".to_string(),
         run_id: "edge-serial-approvals".to_string(),
@@ -29680,6 +29728,7 @@ async fn durable_edge_approval_timeout_is_not_recorded_as_denial() {
         .await
         .unwrap();
     let sink = DurableHostInteractionSink {
+        repair: None,
         run_engine: svc.run_engine.clone(),
         user_id: "user-1".to_string(),
         run_id: "edge-approval-timeout".to_string(),
@@ -39973,6 +40022,116 @@ fn edge_tool_request_has_a_replayable_canonical_fact() {
 }
 
 #[tokio::test]
+async fn queued_edge_approval_projects_only_its_final_disposition() {
+    use astra_services::runs::{DurableRunInteractionKind, DurableRunInteractionResolveOutcome};
+    use server_loop_host::HostInteractionSink;
+
+    for (superseded, stalled) in [(false, false), (true, false), (false, true), (true, true)] {
+        let engine = RunEngine::new(Arc::new(InMemoryRunStateStore::new()));
+        engine.start_run("run", "user", "session").await.unwrap();
+        let (event_tx, mut events) = mpsc::channel(4);
+        let delivery = RootApprovalDelivery::default();
+        let sink = DurableHostInteractionSink {
+            repair: Some(ApprovalStreamRepair::Root(delivery)),
+            run_engine: engine.clone(),
+            user_id: "user".into(),
+            run_id: "run".into(),
+            session_id: "session".into(),
+            agent_id: None,
+            event_tx: Some(event_tx.clone()),
+        };
+        sink.commit_approval_batch_and_deliver(
+            json!({
+                "type": "approval_required",
+                "request_id": "req",
+                "tool": "write_file",
+                "approval_kind": "standard",
+            }),
+            -1,
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(events.try_recv().unwrap()["type"], "approval_required");
+
+        let received = engine
+            .resolve_run_interaction(
+                "user",
+                "session",
+                "run",
+                "req",
+                DurableRunInteractionKind::Approval,
+                json!({
+                    "request_id": "req",
+                    "decision": "allow_session",
+                    "outcome": "approved",
+                    "tool": "write_file",
+                    "approval_kind": "standard",
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            received,
+            DurableRunInteractionResolveOutcome::Queued(_)
+        ));
+        assert!(events.try_recv().is_err());
+
+        if superseded {
+            engine
+                .append_event(
+                    "user",
+                    "session",
+                    "run",
+                    json!({
+                        "event_type": "user_intent",
+                        "idempotency_key": "intent:new",
+                        "data": {"intent_id": "new", "delivery": "guide_current_run"},
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+        if stalled {
+            for _ in 0..event_tx.max_capacity() {
+                event_tx.try_send(json!({"type":"text_delta"})).unwrap();
+            }
+        }
+        let frontier = sink.begin_edge_approval_wait("req", -1, 0).await;
+        assert_eq!(frontier.is_err(), superseded);
+        // A later physical callback must stay behind the exact receipt even
+        // when it starts before the saturated ingress has begun to drain.
+        let next = tokio::spawn(async move {
+            sink.deliver_committed_tool_request(json!({
+                "type":"tool_request", "request_id":"next",
+                (HOST_INTERACTION_COMMITTED_FIELD):true
+            }))
+            .await
+            .unwrap();
+        });
+        if stalled {
+            for _ in 0..event_tx.max_capacity() {
+                assert_eq!(events.try_recv().unwrap()["type"], "text_delta");
+            }
+        }
+        let receipt = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        next.await.unwrap();
+        assert_eq!(events.recv().await.unwrap()["request_id"], "next");
+        assert_eq!(receipt["type"], "approval_resolved");
+        assert_eq!(receipt["run_id"], "run");
+        assert_eq!(receipt["request_id"], "req");
+        assert_eq!(receipt["decision"], "allow_session");
+        assert_eq!(
+            receipt["disposition"],
+            if superseded { "superseded" } else { "resumed" }
+        );
+    }
+}
+
+#[tokio::test]
 async fn full_live_queue_cannot_hide_or_precede_durable_approval_truth() {
     let engine = RunEngine::new(Arc::new(InMemoryRunStateStore::new()));
     let authority = engine
@@ -39985,6 +40144,7 @@ async fn full_live_queue_cannot_hide_or_precede_durable_approval_truth() {
         .await
         .unwrap();
     let sink = DurableHostInteractionSink {
+        repair: None,
         run_engine: engine.clone(),
         user_id: "user-1".to_string(),
         run_id: "run-approval".to_string(),
@@ -40042,6 +40202,7 @@ async fn detached_observer_does_not_revoke_committed_interaction() {
     let (event_tx, event_rx) = mpsc::channel(1);
     drop(event_rx);
     let sink = DurableHostInteractionSink {
+        repair: None,
         run_engine: engine.clone(),
         user_id: "user-1".to_string(),
         run_id: "run-detached-approval".to_string(),

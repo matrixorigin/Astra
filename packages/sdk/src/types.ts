@@ -61,6 +61,7 @@ export type StreamEventType =
   | "task_board_snapshot"
   | "tool_approval_request"
   | "approval_required"
+  | "approval_resolved"
   | "user_prompt_required"
   | "ping"
   | "tool_execution_started"
@@ -989,6 +990,16 @@ export type ApprovalRequiredEvent = {
   run_id?: string;
 };
 
+/** The final receipt for an approval on the identified Run. */
+export type ApprovalResolvedEvent = {
+  type: "approval_resolved";
+  run_id: string;
+  request_id: string;
+  decision: ApprovalDecision | "timeout";
+  disposition: "resumed" | "superseded" | "authority_lost";
+  index?: number;
+};
+
 /** A durable ask-user gate projected onto a Work stream.  The prompt is kept
  * as an opaque canonical payload and validated by the server when answered. */
 export type UserPromptRequiredEvent = {
@@ -1081,6 +1092,7 @@ export type StreamEvent = (
   | RunBlockedEvent
   | ToolApprovalRequestEvent
   | ApprovalRequiredEvent
+  | ApprovalResolvedEvent
   | UserPromptRequiredEvent
   | PingEvent
   | ToolExecutionStartedEvent
@@ -1615,7 +1627,7 @@ export type RuntimeConversationFailure = { message: string; error_code: string |
 export type RuntimeConversationResponse = {
   kind: "conversation";
   session: RuntimeSessionResponse;
-  selected_root: { run_id: string; status: string; waiting_for: string | null; created_at: string } | null;
+  selected_root: { run_id: string; status: string; waiting_for: string | null; created_at: string; client_message_id?: string } | null;
   items: Array<({ kind: "raw"; failure?: RuntimeConversationFailure; context_not_saved?: boolean | null } & RuntimeTranscriptItemResponse) | {
     kind: "opening"; id: string; run_id: string; source_event_id: string; created_at: string; content: string;
   } | {

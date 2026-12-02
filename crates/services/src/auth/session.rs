@@ -2,7 +2,10 @@ use crate::CancellationSafePoolConnection;
 use crate::pagination::MAX_API_LIST_LIMIT;
 use crate::runs::SessionAdmissionFacts;
 use crate::session_lifecycle::{SessionTableDeleteOutcome, hard_delete_session};
-use crate::storage::{log_session_audit, session_record_from_row};
+use crate::storage::{
+    AgentSessionWriteFenceState, acquire_agent_session_write_fence, log_session_audit,
+    session_record_from_row,
+};
 use astra_core::{
     ErrorResponse, MatrixOneSettings, SharedPool, error_response, error_response_coded,
     internal_error,
@@ -303,6 +306,34 @@ pub struct SessionCreateRequestData {
     pub agent_id: Option<String>,
     pub title: Option<String>,
     pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+fn web_chat_session_id(
+    user_id: &str,
+    metadata: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    if metadata.get("source")?.as_str()? != "web_v1" {
+        return None;
+    }
+    let chat_id = metadata.get("web_chat_id")?.as_str()?;
+    let alias = chat_id.strip_prefix("web-")?;
+    if alias.len() != 36 || Uuid::parse_str(alias).is_err() {
+        return None;
+    }
+
+    let mut digest = Sha256::new();
+    digest.update(b"astra.web-chat-session.v1\0");
+    for value in [user_id, chat_id] {
+        digest.update((value.len() as u64).to_be_bytes());
+        digest.update(value.as_bytes());
+    }
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest.finalize()[..16]);
+    Some(
+        uuid::Builder::from_custom_bytes(bytes)
+            .into_uuid()
+            .to_string(),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -684,6 +715,13 @@ impl DatabaseSessionService {
                 "session_metadata_invalid",
             ));
         }
+        let web_session_id = if provider_creation.is_none() {
+            web_chat_session_id(&user_id, &metadata)
+        } else {
+            None
+        };
+        let has_web_identity = web_session_id.is_some();
+        let session_id = web_session_id.unwrap_or(session_id);
         if let Some(scope) = provider_scope {
             let encryptor = self.scope_encryptor.as_ref().ok_or_else(|| {
                 error_response_coded(
@@ -712,9 +750,46 @@ impl DatabaseSessionService {
             .begin()
             .await
             .map_err(internal_error)?;
-        crate::storage::lock_agent_session_write_fence(&mut tx, &session_id, &user_id)
-            .await
-            .map_err(internal_error)?;
+        let (fence, fence_created) =
+            acquire_agent_session_write_fence(&mut tx, &session_id, &user_id)
+                .await
+                .map_err(internal_error)?;
+        match fence {
+            AgentSessionWriteFenceState::Writable => {}
+            AgentSessionWriteFenceState::PendingDelete
+            | AgentSessionWriteFenceState::CompletedDelete => {
+                return Err(if has_web_identity {
+                    error_response_coded(
+                        StatusCode::NOT_FOUND,
+                        "Session was deleted.",
+                        "session_not_found",
+                    )
+                } else {
+                    internal_error("session has a durable deletion fence")
+                });
+            }
+            AgentSessionWriteFenceState::Missing => {
+                return Err(internal_error(
+                    "session lifecycle fence disappeared before it could be locked",
+                ));
+            }
+        }
+
+        if has_web_identity
+            && !fence_created
+            && let Some((session, admission_facts)) = self
+                .fetch_session_for_user_with_admission_facts(&mut *tx, &session_id, &user_id)
+                .await?
+        {
+            tx.commit().await.map_err(internal_error)?;
+            connection.release();
+            tracing::debug!(%session_id, "replayed Web Session creation receipt");
+            return Ok(SessionCreationResult {
+                session,
+                created: false,
+                admission_facts,
+            });
+        }
 
         if let Some((payload_hash, quota)) = &provider_creation {
             let existing = query(
