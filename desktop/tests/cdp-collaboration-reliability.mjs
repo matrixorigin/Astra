@@ -308,6 +308,10 @@ try {
   await waitFor('document.querySelector(".collaboration-view")?.textContent.includes("重启后排队")')
   await screenshot('collaboration-restart-recovery-1440')
 
+  await evaluate('window.astraDesktop.createWorkspace("collaboration-removable")')
+  await evaluate('window.astraDesktop.removeWorkspace("workspace")')
+  assert.deepEqual((await snapshot()).collaborationTasks, [])
+
   assert.deepEqual(rendererErrors, [])
   const result = {
     serviceFailureVisible: true,

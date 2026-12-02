@@ -112,8 +112,11 @@ function statusFromDelivery(deliveryStatus: string): WorkStatus {
   return workStatuses.has(deliveryStatus as WorkStatus) ? deliveryStatus as WorkStatus : 'unknown'
 }
 
-function normalizeTaskStatus(value: unknown): WorkTaskStatus {
-  const status = text(value).toLowerCase()
+function normalizeTaskStatus(executionValue: unknown, deliveryValue?: unknown): WorkTaskStatus {
+  const delivery = text(deliveryValue).toLowerCase()
+  if (delivery.includes('fail') || delivery.includes('error')) return 'failed'
+  if (delivery.includes('block')) return 'blocked'
+  const status = text(executionValue).toLowerCase()
   if (!status || status === 'not_started') return 'pending'
   if (status.includes('run') || status.includes('active') || status.includes('progress')) return 'running'
   if (status.includes('pause') || status.includes('suspend')) return 'paused'
@@ -135,7 +138,7 @@ function normalizeDoneWhen(value: unknown): string[] {
 
 function normalizeTasks(graphValue: unknown): WorkTask[] {
   const graph = object(graphValue)
-  const entries = arrayValue(graph.entries)
+  const entries = arrayValue(object(graph.items).entries || graph.entries)
   const dependencyGraph = object(graph.dependencies)
   const dependencyEntries = arrayValue(dependencyGraph.entries)
   const dependencies = new Map<string, string[]>()
@@ -159,7 +162,7 @@ function normalizeTasks(graphValue: unknown): WorkTask[] {
     return {
       id,
       title: firstText(task, ['objective', 'title', 'name', 'label']) || `任务 ${index + 1}`,
-      status: normalizeTaskStatus(execution.status || task.status || task.state || delivery.status),
+      status: normalizeTaskStatus(execution.status || task.status || task.state, delivery.status),
       detail: detail || undefined,
       dependsOn: dependencies.get(id),
     }

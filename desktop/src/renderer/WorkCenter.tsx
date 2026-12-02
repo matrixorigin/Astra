@@ -114,7 +114,7 @@ export function WorkCenter({
   }, [busyKey, onRefreshSnapshot, selected])
 
   useEffect(() => {
-    if (selected?.status !== 'running') return
+    if (selected?.status !== 'running' && selected?.activity !== 'working') return
     const timer = window.setInterval(() => void syncSelected(true), 10_000)
     return () => window.clearInterval(timer)
   }, [selected?.id, selected?.status, syncSelected])

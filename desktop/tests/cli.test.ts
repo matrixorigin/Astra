@@ -1,5 +1,8 @@
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { findExecutable, isProfileLoginError, parseAuthStatus, readAuth, requireSupportedVersion, startThreadWithAuthRecovery } from '../src/main/cli'
+import { findExecutable, isProfileLoginError, parseAuthStatus, readAuth, readModels, requireSupportedVersion, startThreadWithAuthRecovery } from '../src/main/cli'
 
 const profileError = "profile 'moi-environment-ext_account' is not logged in"
 
@@ -18,6 +21,18 @@ describe('CLI compatibility', () => {
       await expect(findExecutable()).rejects.toThrow('ASTRA_DESKTOP_BIN 指向的 Astra CLI 不可执行')
     } finally {
       vi.unstubAllEnvs()
+    }
+  })
+
+  it('filters inactive models out of the desktop picker', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'astra-model-catalog-'))
+    const executable = path.join(root, 'catalog.mjs')
+    try {
+      await writeFile(executable, `#!/usr/bin/env node\nconsole.log(JSON.stringify({ items: [${JSON.stringify({ name: 'active-model', is_active: true })}, ${JSON.stringify({ name: 'inactive-model', is_active: false })}] }))`, { mode: 0o700 })
+      await chmod(executable, 0o700)
+      await expect(readModels(executable)).resolves.toMatchObject([{ name: 'active-model', active: true }])
+    } finally {
+      await rm(root, { recursive: true, force: true })
     }
   })
 })

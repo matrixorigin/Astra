@@ -60,7 +60,10 @@ export class ConversationPersistence {
         }
         if (!conversation.sourcePath) continue
         const snapshot = await readCodexConversationSnapshot(conversation.sourcePath)
-        if (!snapshot) continue
+        if (!snapshot) {
+          conversation.snapshotReadError = conversationRecoveryHint
+          continue
+        }
         conversation.messages = snapshot.messages
         conversation.title = conversation.titleOverride || snapshot.title
         conversation.model = snapshot.model

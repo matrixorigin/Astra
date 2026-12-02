@@ -1,8 +1,8 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { ArrowLeftOutlined, FolderOutlined, MessageOutlined, ReloadOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, Empty, Progress, Segmented, Select, Statistic, Tooltip } from 'antd'
+import { Alert, Button, Card, Empty, Progress, Segmented, Select, Skeleton, Statistic, Tooltip } from 'antd'
 import type { DesktopSnapshot } from '@shared/types'
-import { summarizeUsage, usageCoverage, type UsageRange } from '@shared/usage'
+import { usageCoverage, type UsageRange, type UsageSummary } from '@shared/usage'
 
 const rangeOptions: { label: string; value: UsageRange }[] = [
   { label: '今天', value: 'today' },
@@ -49,24 +49,39 @@ export function UsageDashboard({
 }) {
   const [range, setRange] = useState<UsageRange>('7d')
   const [workspaceId, setWorkspaceId] = useState('all')
-  const [refreshing, setRefreshing] = useState(false)
+  const [summary, setSummary] = useState<UsageSummary | null>(null)
+  const [refreshing, setRefreshing] = useState(true)
   const [error, setError] = useState('')
-  const summary = useMemo(() => summarizeUsage(snapshot.conversations, { range, workspaceId: workspaceId === 'all' ? undefined : workspaceId }), [snapshot.conversations, range, workspaceId])
-  const coverage = usageCoverage(summary)
-  const maxDay = Math.max(1, ...summary.days.map((day) => day.total))
   const workspaceNames = useMemo(() => new Map(snapshot.workspaces.map((workspace) => [workspace.id, workspace.name])), [snapshot.workspaces])
+
+  const loadSummary = useCallback(async () => {
+    setError('')
+    try {
+      setSummary(await window.astraDesktop.getUsageSummary(range, workspaceId === 'all' ? undefined : workspaceId))
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setRefreshing(false)
+    }
+  }, [range, workspaceId])
+
+  useEffect(() => {
+    void loadSummary()
+  }, [loadSummary])
 
   const refresh = async () => {
     setRefreshing(true)
-    setError('')
     try {
       await onRefresh()
+      await loadSummary()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
       setRefreshing(false)
     }
   }
+  const coverage = summary ? usageCoverage(summary) : 0
+  const maxDay = Math.max(1, ...(summary?.days || []).map((day) => day.total))
 
   return (
     <div className="usage-view">
@@ -92,7 +107,7 @@ export function UsageDashboard({
 
           {error && <Alert className="usage-error" type="error" showIcon title="刷新失败" description={error} action={<Button size="small" onClick={() => void refresh()}>重试</Button>} />}
 
-          {summary.recordCount === 0 ? (
+          {!summary ? <Skeleton active paragraph={{ rows: 6 }} /> : summary.recordCount === 0 ? (
             <Empty className="usage-empty" description="所选范围暂无 Token 记录" />
           ) : (
             <>

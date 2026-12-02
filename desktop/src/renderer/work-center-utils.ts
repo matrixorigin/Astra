@@ -57,5 +57,5 @@ export function filterWorks(works: WorkRecord[], workspaceId: string): WorkRecor
 }
 
 export function canContinueWork(work: WorkRecord): boolean {
-  return work.status !== 'running'
+  return work.activity !== 'working' && work.status !== 'running'
 }

@@ -37,6 +37,7 @@ const api: DesktopApi = {
   updateSettings: (input) => ipcRenderer.invoke('astra:updateSettings', input),
   newConversation: () => ipcRenderer.invoke('astra:newConversation'),
   getWorkspaceBriefing: (workspaceId) => ipcRenderer.invoke('astra:getWorkspaceBriefing', workspaceId),
+  getUsageSummary: (range, workspaceId) => ipcRenderer.invoke('astra:getUsageSummary', range, workspaceId),
   startWork: (input) => ipcRenderer.invoke('astra:startWork', input),
   refreshWork: (id) => ipcRenderer.invoke('astra:refreshWork', id),
   continueWork: (input) => ipcRenderer.invoke('astra:continueWork', input),

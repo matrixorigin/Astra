@@ -12,7 +12,8 @@ const KEYCHAIN_SERVICE = 'local.matrixorigin.astra-desktop.wechatide-mcp'
 const KEYCHAIN_ACCOUNT = 'mcp-token'
 export const MCP_SECRET_PLACEHOLDER = '__ASTRA_SECRET__'
 const SECRET_KEY_PATTERN = /(?:^|[_-])(?:token|secret|password|credential)s?$|api[_-]?key|authorization/i
-const SECRET_FLAG_PATTERN = /(?:^|[-=])(?:token|secret|password|credential|api[_-]?key)$/i
+const SECRET_FLAG_PATTERN = /^--?(?:token|secret|password|credential|api[_-]?key)$/i
+const SECRET_INLINE_FLAG_PATTERN = /^--?(?:token|secret|password|credential|api[_-]?key|authorization)=/i
 
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`
@@ -39,6 +40,13 @@ function transportFor(config: Record<string, unknown>): McpServerInfo['transport
 const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 
 const isSecretKey = (key: string) => SECRET_KEY_PATTERN.test(key)
+const isInlineSecretArgument = (value: string) => SECRET_INLINE_FLAG_PATTERN.test(value)
+const isSecretPlaceholder = (value: unknown) => value === MCP_SECRET_PLACEHOLDER
+  || (typeof value === 'string' && isInlineSecretArgument(value) && value.endsWith(`=${MCP_SECRET_PLACEHOLDER}`))
+
+function redactInlineSecret(value: string): string {
+  return `${value.slice(0, value.indexOf('=') + 1)}${MCP_SECRET_PLACEHOLDER}`
+}
 
 function redactConfig(value: unknown): unknown {
   if (Array.isArray(value)) return value.map((item) => redactConfig(item))
@@ -53,11 +61,12 @@ function redactConfig(value: unknown): unknown {
       continue
     }
     if (key === 'args' && Array.isArray(item)) {
-      result[key] = item.map((argument, index) => (
-        typeof argument === 'string' && index > 0 && typeof item[index - 1] === 'string' && SECRET_FLAG_PATTERN.test(item[index - 1])
+      result[key] = item.map((argument, index) => {
+        if (typeof argument === 'string' && isInlineSecretArgument(argument)) return redactInlineSecret(argument)
+        return typeof argument === 'string' && index > 0 && typeof item[index - 1] === 'string' && SECRET_FLAG_PATTERN.test(item[index - 1])
           ? MCP_SECRET_PLACEHOLDER
           : redactConfig(argument)
-      ))
+      })
       continue
     }
     if (isSecretKey(key) && item !== null && item !== undefined && typeof item !== 'object') {
@@ -70,6 +79,9 @@ function redactConfig(value: unknown): unknown {
 }
 
 function restoreSecrets(value: unknown, previous: unknown): unknown {
+  if (typeof value === 'string' && isSecretPlaceholder(value) && isInlineSecretArgument(value) && typeof previous === 'string') {
+    return `${value.slice(0, value.indexOf('=') + 1)}${previous.slice(previous.indexOf('=') + 1)}`
+  }
   if (value === MCP_SECRET_PLACEHOLDER) return previous
   if (Array.isArray(value) && Array.isArray(previous)) return value.map((item, index) => restoreSecrets(item, previous[index]))
   if (!isRecord(value) || !isRecord(previous)) return value
@@ -79,7 +91,7 @@ function restoreSecrets(value: unknown, previous: unknown): unknown {
 }
 
 function hasSecretPlaceholder(value: unknown): boolean {
-  if (value === MCP_SECRET_PLACEHOLDER) return true
+  if (isSecretPlaceholder(value)) return true
   if (Array.isArray(value)) return value.some(hasSecretPlaceholder)
   if (isRecord(value)) return Object.values(value).some(hasSecretPlaceholder)
   return false
@@ -92,9 +104,11 @@ function hasCredentials(value: unknown): boolean {
     (isSecretKey(key) && item !== null && item !== undefined && item !== '') ||
     (key === 'args' && Array.isArray(item) && item.some((argument, index) => (
       typeof argument === 'string' &&
-      index > 0 &&
-      typeof item[index - 1] === 'string' &&
-      SECRET_FLAG_PATTERN.test(item[index - 1])
+      ((isInlineSecretArgument(argument) && !isSecretPlaceholder(argument)) || (
+        index > 0 &&
+        typeof item[index - 1] === 'string' &&
+        SECRET_FLAG_PATTERN.test(item[index - 1])
+      ))
     ))) ||
     (key === 'headers' && isRecord(item) && Object.values(item).some(Boolean)) ||
     hasCredentials(item)

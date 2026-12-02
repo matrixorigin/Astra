@@ -27,7 +27,7 @@ export function planConversationBranch(
   parent: Conversation,
   messageId: string,
   action: 'resend' | 'regenerate',
-  promptOverride: string,
+  promptOverride?: string,
 ): BranchPlan
 export function planConversationBranch(
   parent: Conversation,
@@ -68,12 +68,13 @@ export function planConversationBranch(
   const previousUser = [...parent.messages.slice(0, index)].reverse()
     .find((entry) => entry.role === 'user' && entry.status !== 'queued' && entry.status !== 'streaming')
   if (!previousUser) throw new Error('No original user message was found for this answer.')
+  const promptIndex = parent.messages.indexOf(previousUser)
   const prompt = (promptOverride ?? previousUser.text).trim()
   const attachments = cloneAttachments(previousUser.attachments || [])
   if (!prompt && attachments.length === 0) throw new Error('Original message cannot be empty.')
   return {
     action,
-    messages: cloneMessages(parent.messages.slice(0, index)),
+    messages: cloneMessages(parent.messages.slice(0, promptIndex)),
     prompt,
     ...(attachments.length ? { attachments } : {}),
     titlePrefix: '重新生成',

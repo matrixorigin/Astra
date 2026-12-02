@@ -90,6 +90,27 @@ describe('Astra Work adapter', () => {
     expect(record.tasks[0]).toMatchObject({ id: 'task-1', title: '构建', status: 'completed' })
   })
 
+  it('reads the real CLI graph page and keeps delivery blockers visible', async () => {
+    const graph = JSON.parse(await readFile(fileURLToPath(new URL('../../fixtures/contracts/work_task_graph_v2.json', import.meta.url)), 'utf8'))
+    const record = normalizeWorkRecord({
+      work: { overview: { work_id: 'work-1', goal: { goal: '发布新版本' }, delivery: { status: 'verification_required' } } },
+      task_graph: graph,
+    }, { id: 'work-1', workspaceId: 'workspace-1', activity: 'idle' })
+    expect(record.tasks).toHaveLength(graph.items.entries.length)
+    expect(record.tasks[0]).toMatchObject({ id: 'task-a', title: 'Implement task-a', status: 'completed' })
+
+    const blocked = normalizeWorkRecord({
+      work: {},
+      task_graph: {
+        items: {
+          entries: [{ item_id: 'task-blocked', objective: '验证交付', execution: { status: 'completed' }, delivery: { status: 'blocked', summary: '证据不可用' } }],
+        },
+        dependencies: { entries: [] },
+      },
+    }, { id: 'work-1', workspaceId: 'workspace-1', activity: 'idle' })
+    expect(blocked.tasks[0]).toMatchObject({ id: 'task-blocked', status: 'blocked', detail: '验证交付\n证据不可用' })
+  })
+
   it('preserves the CLI delivery blocker while a local process is working or exits', () => {
     const observation = {
       work: {

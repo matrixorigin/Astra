@@ -403,6 +403,7 @@ export async function importCodexSnapshot(
         metadataOnlyIds.add(id)
       } else {
         fullConversations += 1
+        metadataOnlyIds.delete(id)
       }
     } catch (error) {
       console.warn('Codex conversation import failed:', thread.id, error instanceof Error ? error.message : String(error))

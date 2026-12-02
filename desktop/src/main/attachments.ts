@@ -11,6 +11,7 @@ const ATTACHMENT_SCHEME = 'astra-attachment'
 const MIME_TYPES: Record<string, string> = {
   png: 'image/png',
   jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
   webp: 'image/webp',
   gif: 'image/gif',
 }

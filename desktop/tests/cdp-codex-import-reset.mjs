@@ -148,6 +148,10 @@ try {
   await waitFor('document.body.innerText.includes("已完成测试任务。")')
   const worktreeTurn = JSON.parse((await readFile(turnLog, 'utf8')).trim())
   assert.equal(worktreeTurn.cwd, await realpath(importedWorktree.path))
+  const native = await evaluate('window.astraDesktop.newConversation()')
+  await evaluate(`window.astraDesktop.deleteConversations([${JSON.stringify(native.id)}])`)
+  const deletedBeforeReset = JSON.parse(await readFile(path.join(userData, 'workspace.json'), 'utf8')).deletedConversationIds
+  assert(deletedBeforeReset.includes(native.id))
   await openAppNavigation(evaluate, waitFor, '数据导入')
   await clickText('.codex-source-card button', '清除已导入的 Codex 数据')
   await waitFor('document.body.innerText.includes("清除全部 Codex 导入数据")')
@@ -158,6 +162,9 @@ try {
   const snapshot = await evaluate('window.astraDesktop.getSnapshot()')
   assert.equal(snapshot.workspaces[0].available, true)
   assert.equal(snapshot.codexImport, null)
+  const deletedAfterReset = JSON.parse(await readFile(path.join(userData, 'workspace.json'), 'utf8')).deletedConversationIds
+  assert(deletedAfterReset.includes(native.id))
+  assert(!deletedAfterReset.some((id) => id.startsWith('codex:')))
   if (process.env.DEBUG_ONLY) console.log(await execute('find', [path.join(userData, 'workspaces', 'codex'), '-maxdepth', '4', '-print']))
   assert.deepEqual(await readdir(path.join(userData, 'workspaces', 'codex')), [])
   assert.deepEqual(await readdir(path.join(userData, 'imports', 'codex')), [])

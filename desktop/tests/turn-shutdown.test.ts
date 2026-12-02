@@ -1,8 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { pauseRunningTurns } from '../src/main/turn-shutdown'
+import { countRunningTasks, pauseRunningTurns } from '../src/main/turn-shutdown'
 
 afterEach(() => {
   vi.useRealTimers()
+})
+
+describe('running task count', () => {
+  it('includes both conversations and Work processes', () => {
+    expect(countRunningTasks(['chat-a', 'chat-b'], new Map([['work-a', {}]]))).toBe(3)
+    expect(countRunningTasks([], new Map([['work-a', {}]]))).toBe(1)
+  })
 })
 
 describe('pauseRunningTurns', () => {

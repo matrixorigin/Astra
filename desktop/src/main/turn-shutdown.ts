@@ -9,6 +9,10 @@ interface TurnShutdownOptions<T> {
   pollMs?: number
 }
 
+export function countRunningTasks(conversationIds: readonly string[], workProcesses: ReadonlyMap<string, unknown>): number {
+  return conversationIds.length + workProcesses.size
+}
+
 export async function pauseRunningTurns<T>({
   activeTurns,
   startingTurns,

@@ -115,6 +115,7 @@ function recordTurn(params) {
     permissionMode: params.permissionMode,
     automationToken: process.env.ASTRA_DESKTOP_AUTOMATION_TOKEN || '',
     collaborationSocket: process.env.ASTRA_DESKTOP_COLLABORATION_SOCKET || '',
+    developerInstructions: params.developerInstructions || '',
     recordedAt: new Date().toISOString(),
     args,
   })}\n`)

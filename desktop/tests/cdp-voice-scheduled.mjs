@@ -208,6 +208,7 @@ for (const turn of scheduledTurns) {
   assert.equal(turn.model, 'scheduled-model(thinking:high)')
   assert.equal(turn.automationToken, '')
   assert.equal(turn.collaborationSocket, '')
+  assert(!turn.developerInstructions.includes('<conversation_collaboration>'))
   assert.equal(turn.args.some((arg) => arg.startsWith('--add-dir=')), false)
 }
 assert.deepEqual(scheduledTurns.map((turn) => turn.permissionMode).sort(), ['plan', 'prompt'])

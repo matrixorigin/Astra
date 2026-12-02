@@ -1,6 +1,7 @@
 import type { FileAttachmentKind } from '@shared/files'
 import type { AutomationState } from '@shared/automation'
 import type { ThemeMode, ThemePreset } from '@shared/appearance'
+import type { UsageRange, UsageSummary } from './usage'
 
 export type {
   AutomationMode,
@@ -14,6 +15,7 @@ export type {
 export const PERMISSION_MODES = ['prompt', 'accept_edits', 'plan', 'deny', 'auto', 'bypass'] as const
 export type PermissionMode = (typeof PERMISSION_MODES)[number]
 export const VISIBLE_PERMISSION_MODES = ['prompt', 'auto', 'bypass'] as const
+export const MESSAGE_RECORDED_ERROR_CODE = 'ASTRA_MESSAGE_RECORDED'
 export const WORKSPACE_COLORS = ['terracotta', 'blue', 'green', 'gold', 'purple', 'cyan', 'pink', 'slate'] as const
 export type WorkspaceColor = (typeof WORKSPACE_COLORS)[number]
 export const WORKSPACE_SHAPES = ['rounded', 'circle', 'square', 'diamond'] as const
@@ -909,6 +911,7 @@ export type DesktopApi = {
   updateSettings(input: Partial<DesktopSnapshot['settings']>): Promise<void>
   newConversation(): Promise<Conversation>
   getWorkspaceBriefing(workspaceId?: string): Promise<WorkspaceBriefing>
+  getUsageSummary(range: UsageRange, workspaceId?: string): Promise<UsageSummary>
   startWork(input: WorkStartInput): Promise<WorkRecord>
   refreshWork(id: string): Promise<WorkRecord>
   continueWork(input: WorkContinueInput): Promise<WorkRecord>

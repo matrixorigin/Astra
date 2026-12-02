@@ -42,6 +42,30 @@ describe('MCP configuration parsing', () => {
     })
   })
 
+  it('redacts and restores inline credential arguments without hiding ordinary arguments', async () => {
+    const workspacePath = await mkdtemp(path.join(os.tmpdir(), 'astra-mcp-inline-'))
+    try {
+      const config = {
+        command: '/tmp/mcp',
+        args: ['--token=inline-secret', '--mode', 'production', '--api-key=second-secret'],
+      }
+      await saveMcpServer(workspacePath, { name: 'inline', scope: 'project', config: JSON.stringify(config), enabled: true })
+      const configFile = path.join(workspacePath, '.astra', 'mcp.json')
+      const server = parseMcpServers(JSON.parse(await readFile(configFile, 'utf8')), 'project')[0]
+      expect(server.credentialsConfigured).toBe(true)
+      expect(server.editableConfig).not.toContain('inline-secret')
+      expect(server.editableConfig).not.toContain('second-secret')
+      expect(server.editableConfig).toContain('--mode')
+      expect(server.editableConfig).toContain('production')
+
+      await saveMcpServer(workspacePath, { name: 'inline', scope: 'project', config: server.editableConfig, enabled: true })
+      const restored = JSON.parse(await readFile(configFile, 'utf8'))
+      expect(restored.mcpServers.inline.args).toEqual(config.args)
+    } finally {
+      await rm(workspacePath, { recursive: true, force: true })
+    }
+  })
+
   it('marks redacted imported credentials as needing configuration', () => {
     const servers = parseMcpServers({
       mcpServers: {

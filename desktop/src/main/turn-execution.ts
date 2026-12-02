@@ -30,6 +30,16 @@ export interface TurnExecutionContext {
   scheduledRunId?: string
 }
 
+export async function respondToApproval(
+  process: Pick<AstraProcess, 'request'>,
+  approvalId: string,
+  decision: 'allow_once' | 'always' | 'deny',
+  afterAccepted?: () => Promise<void>,
+): Promise<void> {
+  await process.request('approval/respond', { approvalId, decision })
+  await afterAccepted?.()
+}
+
 export function resolveTurnExecutionContext(
   settings: DesktopSnapshot['settings'],
   execution?: TurnExecutionContext,

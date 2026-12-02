@@ -221,6 +221,31 @@ describe('Codex import preservation', () => {
     expect(data.codexImport?.conversations).toBe(2)
   })
 
+  it('clears the metadata-only marker after full history becomes available', async () => {
+    const source = path.join(root, 'metadata-project')
+    await mkdir(source, { recursive: true })
+    const now = Date.now()
+    const database = new DatabaseSync(path.join(codexHome, 'state_5.sqlite'))
+    database.prepare('insert into threads (id, title, cwd, model, created_at, updated_at, rollout_path, first_user_message, preview, archived) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run('metadata-1', '元数据会话', source, 'test', now, now, '', '元数据会话', '', 0)
+    database.close()
+    const data = { workspaces: [], conversations: [] as Conversation[], codexImport: null, restrictWorkspaces: false, deletedConversationIds: [] as string[] }
+    await importCodexSnapshot(data, async () => {})
+    const indexPath = path.join(state.userData, 'imports', 'codex', 'conversation-index.json')
+    expect(JSON.parse(await readFile(indexPath, 'utf8'))[0].metadataOnly).toBe(true)
+
+    const history = new DatabaseSync(path.join(codexHome, 'thread_history_1.sqlite'))
+    history.exec(`create table thread_items (
+      thread_id text, turn_id text, item_id text, rollout_ordinal integer,
+      created_at_ms integer, item_json text, item_type text, updated_at_ordinal integer
+    )`)
+    history.prepare('insert into thread_items values (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run('metadata-1', 'turn', 'user', 1, now, JSON.stringify({ type: 'userMessage', content: [{ type: 'input_text', text: '完整历史已到达' }] }), 'userMessage', 1)
+    history.close()
+    await importCodexSnapshot(data, async () => {})
+    expect(JSON.parse(await readFile(indexPath, 'utf8'))[0].metadataOnly).toBe(false)
+  })
+
   it('preserves dialogue as read-only when a workspace cannot be used', async () => {
     const database = new DatabaseSync(path.join(codexHome, 'state_5.sqlite'))
     database.prepare('insert into threads (id, title, cwd, model, created_at, updated_at, rollout_path, first_user_message, preview, archived) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')

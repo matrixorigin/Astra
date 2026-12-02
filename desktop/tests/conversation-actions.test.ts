@@ -100,7 +100,7 @@ describe('conversation branches', () => {
     const parent = conversation(messages)
     const plan = planConversationBranch(parent, '4', 'regenerate')
     expect(plan.titlePrefix).toBe('重新生成')
-    expect(plan.messages.map((item) => item.id)).toEqual(['1', '2', '3'])
+    expect(plan.messages.map((item) => item.id)).toEqual(['1', '2'])
     expect(plan.prompt).toBe('Fix it safely')
   })
 

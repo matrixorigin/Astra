@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { bindConversationThread, resolveTurnExecutionContext, scheduledTaskExecution } from '../src/main/turn-execution'
+import { bindConversationThread, resolveTurnExecutionContext, respondToApproval, scheduledTaskExecution } from '../src/main/turn-execution'
 import type { DesktopSnapshot, ScheduledTask } from '../src/shared/types'
 
 const settings: DesktopSnapshot['settings'] = {
@@ -45,6 +45,22 @@ describe('turn execution context', () => {
     })
     expect(settings.model).toBe('global-model')
     expect(settings.permissionMode).toBe('bypass')
+  })
+})
+
+describe('approval response ordering', () => {
+  it('keeps scheduled cleanup pending when the CLI rejects the response', async () => {
+    const process = { request: vi.fn().mockRejectedValue(new Error('response failed')) }
+    const afterAccepted = vi.fn()
+    await expect(respondToApproval(process, 'approval-1', 'allow_once', afterAccepted)).rejects.toThrow('response failed')
+    expect(afterAccepted).not.toHaveBeenCalled()
+  })
+
+  it('clears scheduled approval state only after CLI acceptance', async () => {
+    const process = { request: vi.fn().mockResolvedValue({}) }
+    const afterAccepted = vi.fn().mockResolvedValue(undefined)
+    await respondToApproval(process, 'approval-1', 'allow_once', afterAccepted)
+    expect(afterAccepted).toHaveBeenCalledOnce()
   })
 })
 

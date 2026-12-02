@@ -242,6 +242,17 @@ describe('run launching and snapshots', () => {
     expect(launcher).toHaveBeenCalledTimes(2)
   })
 
+  it('rejects a manual run while its workspace is busy', async () => {
+    const busyChecker = vi.fn(() => true)
+    const { service, store, launcher } = setup({ busyChecker })
+    store.data.scheduledTasks = [task()]
+
+    await expect(service.runNow('task-a')).rejects.toThrow('Workspace is busy')
+    expect(busyChecker).toHaveBeenCalledWith('workspace-a')
+    expect(launcher).not.toHaveBeenCalled()
+    expect(service.listRuns()).toEqual([])
+  })
+
   it('settles launcher failures, releases the global slot, and records lastError', async () => {
     const launcher = vi.fn()
       .mockRejectedValueOnce(new Error('launch failed'))

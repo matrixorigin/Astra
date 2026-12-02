@@ -161,7 +161,7 @@ export async function readModels(executable: string): Promise<ModelInfo[]> {
       is_active?: boolean
     }>
   }
-  return (catalog.items || []).map((item) => {
+  return (catalog.items || []).filter((item) => item.is_active !== false).map((item) => {
     const capability = item.thinking_capability || {}
     const efforts = item.supported_reasoning_efforts
       || item.supportedReasoningEfforts

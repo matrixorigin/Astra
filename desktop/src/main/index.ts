@@ -7,7 +7,7 @@ import { AstraProcess, turnParams } from './astra-process'
 import { AstraLoginFlow } from './auth-login'
 import { AppCloseGuard } from './app-close-guard'
 import { describeTurnError, delay, isIntentionalInterruption, withActiveRunRetry } from './turn-recovery'
-import { pauseRunningTurns } from './turn-shutdown'
+import { countRunningTasks, pauseRunningTurns } from './turn-shutdown'
 import { findExecutable, readAuth, readModels, readSupportedVersion, refreshCredentials, runCli, startThreadWithAuthRecovery } from './cli'
 import { DesktopStore } from './store'
 import { DesktopIpc, type DesktopCommands } from './desktop-ipc'
@@ -60,10 +60,12 @@ import { DesktopNotificationCenter } from './notification-center'
 import { captureWorkspaceTree, createWorkspaceChangeSet, disposeWorkspaceTree, readWorkspaceChangeSetPatch, type WorkspaceTreeSnapshot } from './change-set'
 import { appendConversationCheckpoint, checkpointContinuationPrompt, checkpointHistory, isLatestConversationCheckpoint, readTaskCheckpointMessage, removeTaskCheckpointData, saveTaskCheckpointMessage } from './task-checkpoints'
 import { launchAstraWorkContinue, launchAstraWorkStart, showAstraWork } from './work'
-import { bindConversationThread, markQuietTurns, resolveTurnExecutionContext, scheduledTaskExecution, TurnNotifications, type TurnExecutionContext } from './turn-execution'
+import { bindConversationThread, markQuietTurns, respondToApproval, resolveTurnExecutionContext, scheduledTaskExecution, TurnNotifications, type TurnExecutionContext } from './turn-execution'
 import { ScheduledTaskService } from './scheduled-task-service'
 import { VoiceInputService, openVoicePrivacySettings } from './speech-recognition'
 import { isThemeMode, isThemePreset } from '@shared/appearance'
+import { MESSAGE_RECORDED_ERROR_CODE } from '@shared/types'
+import { summarizeUsage } from '@shared/usage'
 import type {
   Approval,
   AstraHistoryItem,
@@ -320,7 +322,7 @@ function isConversationBusy(id: string): boolean {
 }
 
 function runningTaskCount(): number {
-  return runningConversationIds().length
+  return countRunningTasks(runningConversationIds(), workProcesses)
 }
 
 function trackTurnSettlement(settlement: Promise<void>): void {
@@ -1070,7 +1072,7 @@ async function failTurn(
   const active = activeTurns.get(conversationId)
   const changeBaseline = active?.changeBaseline || startingTurnBaselines.get(conversationId)
   try {
-    const interrupted = interruptedTurns.delete(conversationId) || connectionLost
+    const interrupted = interruptedTurns.delete(conversationId)
     activeTurns.delete(conversationId)
     clearApprovals(conversationId)
     stopSubagentPolling(conversationId)
@@ -1265,7 +1267,7 @@ async function resetCodexImport(): Promise<{ removedWorkspaces: number; removedC
   current.scheduledTasks = current.scheduledTasks.filter((task) => !importedWorkspaceIds.has(task.workspaceId))
   current.scheduledRuns = current.scheduledRuns.filter((run) => !importedWorkspaceIds.has(run.workspaceId))
   current.codexImport = null
-  current.deletedConversationIds = []
+  current.deletedConversationIds = current.deletedConversationIds.filter((id) => !id.startsWith('codex:'))
   if (current.workspaces.length === 0) {
     const home = app.getPath('home')
     current.workspaces = [{ id: crypto.randomUUID(), path: home, name: workspaceName(home), available: true }]
@@ -1300,6 +1302,12 @@ async function getWorkspaceBriefing(workspaceId?: string) {
     readProjectKnowledge(workspace.path),
   ])
   return buildWorkspaceBriefing(workspace, memories, data.conversations, project)
+}
+
+async function getUsageSummary(range: Parameters<typeof summarizeUsage>[1]['range'], workspaceId?: string) {
+  await conversationPersistence.hydrate()
+  const data = await store.load()
+  return summarizeUsage(data.conversations, { range, workspaceId })
 }
 
 function indexConversationForSearch(conversation: Conversation): void {
@@ -1543,6 +1551,8 @@ async function pauseTasksForQuit(): Promise<void> {
       settlements: turnSettlements,
       interruptTurn: interruptTurnForQuit,
     })
+    for (const current of workProcesses.values()) current.kill()
+    workProcesses.clear()
   } catch (error) {
     pausingForQuit = false
     throw error
@@ -1803,7 +1813,10 @@ async function startTurn(
     changeBaseline = await captureWorkspaceTree(workspace.path).catch(() => null)
     if (changeBaseline) startingTurnBaselines.set(conversationId, changeBaseline)
     const instructions = workspace.instructionsEnabled === false ? null : await readWorkspaceInstructions(workspace)
-    const turnInstructions = [instructions?.content, collaborationServer ? collaborationInstructions() : ''].filter(Boolean).join('\n\n')
+    const turnInstructions = [
+      instructions?.content,
+      collaborationServer && !effectiveExecution.scheduledRunId ? collaborationInstructions() : '',
+    ].filter(Boolean).join('\n\n')
 
     let requestText = ''
     let titleSource = ''
@@ -2048,31 +2061,46 @@ async function sendMessage(text: string, files: FileAttachmentInput[] = []): Pro
   if (conversation.source === 'codex' && conversation.resumeUnavailable) {
     throw new Error('此 Codex 会话仅可查看。可重新导入该工作区后续聊。')
   }
+  if (conversation.archivedAt) {
+    delete conversation.archivedAt
+    await conversationPersistence.save(conversation)
+    await store.save()
+  }
   const attachments = await saveFileAttachments(files)
   const shouldQueue = isConversationBusy(conversation.id)
     || conversation.messages.some((message) => message.role === 'user' && message.status === 'queued')
   if (shouldQueue) {
-    const now = new Date().toISOString()
-    conversation.messages.push({
-      id: crypto.randomUUID(),
-      role: 'user',
-      text: prompt,
-      createdAt: now,
-      status: 'queued',
-      tools: [],
-      ...(attachments.length ? { attachments } : {}),
-    })
-    const titleSource = prompt || `文件附件 × ${attachments.length}`
-    if (conversation.title === 'New conversation') {
-      conversation.title = titleSource.length > 42 ? `${titleSource.slice(0, 42)}…` : titleSource
+    try {
+      const now = new Date().toISOString()
+      conversation.messages.push({
+        id: crypto.randomUUID(),
+        role: 'user',
+        text: prompt,
+        createdAt: now,
+        status: 'queued',
+        tools: [],
+        ...(attachments.length ? { attachments } : {}),
+      })
+      const titleSource = prompt || `文件附件 × ${attachments.length}`
+      if (conversation.title === 'New conversation') {
+        conversation.title = titleSource.length > 42 ? `${titleSource.slice(0, 42)}…` : titleSource
+      }
+      conversation.updatedAt = now
+      await conversationPersistence.save(conversation)
+      await store.save()
+      await broadcast()
+      return
+    } catch (error) {
+      if (error instanceof Error) (error as Error & { code?: string }).code = MESSAGE_RECORDED_ERROR_CODE
+      throw error
     }
-    conversation.updatedAt = now
-    await conversationPersistence.save(conversation)
-    await store.save()
-    await broadcast()
-    return
   }
-  await startTurn(conversation, prompt, attachments)
+  try {
+    await startTurn(conversation, prompt, attachments)
+  } catch (error) {
+    if (error instanceof Error) (error as Error & { code?: string }).code = MESSAGE_RECORDED_ERROR_CODE
+    throw error
+  }
 }
 
 async function updateQueuedMessage(conversationId: string, messageId: string, text: string): Promise<void> {
@@ -2311,7 +2339,7 @@ async function createMessageBranch(
     ? planConversationBranch(parent, messageId, action)
     : action === 'checkpoint'
       ? planConversationCheckpoint(parent, messageId)
-      : planConversationBranch(parent, messageId, action, promptOverride || '')
+      : planConversationBranch(parent, messageId, action, promptOverride)
   if (messageSnapshot) {
     const index = plan.messages.findIndex((message) => message.id === messageId)
     if (index >= 0) plan.messages[index] = structuredClone(messageSnapshot)
@@ -2332,7 +2360,7 @@ async function createMessageBranch(
     sideTask: true,
     parentId: parent.id,
     contextSeeded: false,
-    branchSeed: plan.messages.length > 0,
+    branchSeed: action === 'regenerate' || plan.messages.length > 0,
     branchPointId: messageId,
   }
   data.conversations.unshift(conversation)
@@ -2848,10 +2876,13 @@ function desktopCommands(): DesktopCommands {
       if (data.workspaces.length <= 1) throw new Error('Keep at least one project folder.')
       const workspaceBusy = [...activeTurns.values()].some((turn) => turn.workspaceId === id)
         || data.conversations.some((conversation) => conversation.workspaceId === id && startingTurns.has(conversation.id))
+        || workOperations.has(`start:${id}`)
+        || data.works.some((work) => work.workspaceId === id && workProcesses.has(work.id))
       if (workspaceBusy) throw new Error('Stop the tasks in this project before removing it.')
       data.workspaces = data.workspaces.filter((item) => item.id !== id)
       const removedConversationIds = data.conversations.filter((item) => item.workspaceId === id).map((item) => item.id)
       data.conversations = data.conversations.filter((item) => item.workspaceId !== id)
+      data.collaborationTasks = data.collaborationTasks.filter((task) => task.workspaceId !== id)
       data.works = data.works.filter((item) => item.workspaceId !== id)
       data.scheduledTasks = data.scheduledTasks.filter((item) => item.workspaceId !== id)
       data.scheduledRuns = data.scheduledRuns.filter((item) => item.workspaceId !== id)
@@ -2903,6 +2934,7 @@ function desktopCommands(): DesktopCommands {
     },
     newConversation: createConversation,
     getWorkspaceBriefing,
+    getUsageSummary,
     startWork,
     refreshWork,
     continueWork,
@@ -2998,10 +3030,11 @@ function desktopCommands(): DesktopCommands {
       const entry = approvals.get(id)
       if (!entry) throw new Error('Approval not found.')
       if (entry.approval.scheduledRunId && decision === 'always') throw new Error('定时任务只允许单次批准或拒绝。')
-      if (entry.approval.scheduledRunId) {
-        await scheduledTaskService?.clearApproval(id, decision === 'allow_once' ? 'allowed_once' : 'denied')
-      }
-      await entry.process.request('approval/respond', { approvalId: id, decision })
+      await respondToApproval(entry.process, id, decision, async () => {
+        if (entry.approval.scheduledRunId) {
+          await scheduledTaskService?.clearApproval(id, decision === 'allow_once' ? 'allowed_once' : 'denied')
+        }
+      })
       approvals.delete(id)
       notificationCenter.dismiss(`approval:${id}`)
       void broadcast()
