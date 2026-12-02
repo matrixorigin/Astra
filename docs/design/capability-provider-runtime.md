@@ -334,6 +334,7 @@ struct ProviderToolClaims {
     destructive: Option<ProviderClaim<bool>>,
     idempotent: Option<ProviderClaim<bool>>,
     open_world: Option<ProviderClaim<bool>>,
+    parallelizable: Option<ProviderClaim<bool>>,
 }
 ```
 
@@ -428,6 +429,42 @@ struct ResolvedInvocationPolicy {
     result_projection: ResultProjectionPolicy,
 }
 ```
+
+A trusted optional `parallelizable` claim controls scheduling independently of
+effect, approval, idempotency and caching. `true` admits concurrent dispatch;
+`false` requires serial dispatch. Absence or insufficient trust preserves the
+existing effect-derived baseline (trusted read-only tools parallel, others
+serial). Existing `parallel_read_only` snapshots keep their identity and meaning;
+explicit opt-in resolves to `parallel` without relabeling a mutating tool.
+Enable opt-in declarations only after all resolved-snapshot consumers support
+`parallel`; older readers do not recognize that new enum value. Snapshots without
+the claim retain their existing wire representation.
+
+Agent Binding MCP carries this capability in the existing tool
+`metadata.parallelizable` boolean. Invalid values, including explicit null, are
+rejected at discovery. Only the host-authorized binding resolver trusts this
+metadata; ordinary MCP hints cannot grant scheduling authority. The same resolver
+handles initial inventory and lazy capability descriptions. Older Astra versions
+ignore the new metadata and retain their existing serial scheduling for writes.
+The runtime's parallel record describes a permitted concurrent dispatch batch,
+not a guarantee of simultaneous progress inside a provider or across resource
+limits. Several calls in one model round do not establish parallel execution and
+do not justify coaching the model that parallel execution occurred.
+
+The dispatcher counts permitted, pending Server calls against the remaining
+turn budget before executing a batch. Exact matched, already-observed Edge calls
+are charged once before any new Server admission, independently of proposal order
+or serial/concurrent partitioning; recording them does not charge them again.
+Preparation-stage validation and permission rejections do not reserve a slot.
+Observed Edge results retain their historical facts even if they exceed the budget.
+Execution groups reuse the dispatch action identity: concurrent Server siblings
+share a `batch_id`, while serial dispatch boundaries have distinct identities.
+`round` groups model proposals independently of execution ordering. Edge overlap
+without execution evidence remains unknown and cannot establish verification
+precedence over a same-round workspace mutation. CLI exports and digest JSON
+preserve that uncertainty (`parallel: null`) rather than inferring concurrency
+from group size. Start offsets and durations are captured around each provider
+future, before waiting for siblings or recording results.
 
 Batching, permission, retry, semantic caching, execution, and recording consume
 this one object. Derived booleans such as `is_read_only`, `parallelizable`, and
