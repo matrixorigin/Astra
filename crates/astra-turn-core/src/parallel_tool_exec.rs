@@ -42,9 +42,9 @@ pub enum ToolPermitError {
     /// The shared semaphore was closed, so no further tool admissions are possible.
     #[error("global tool execution admission is closed")]
     AdmissionClosed,
-    #[error("tool execution was cancelled while waiting for capacity")]
+    #[error("tool execution was cancelled before dispatch")]
     Cancelled,
-    #[error("the tool scheduling deadline expired while waiting for capacity")]
+    #[error("the tool scheduling deadline expired before dispatch")]
     DeadlineExceeded,
 }
 
@@ -101,6 +101,20 @@ fn record_tool_admission(outcome: &'static str, wait: Duration) {
     );
 }
 
+/// Check the same admission cutoff while queueing and before dispatch.
+pub fn check_tool_admission(
+    cancel: Option<&CancellationToken>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<(), ToolPermitError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        Err(ToolPermitError::Cancelled)
+    } else if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        Err(ToolPermitError::DeadlineExceeded)
+    } else {
+        Ok(())
+    }
+}
+
 /// Wait for capacity without crossing the caller's cancellation or scheduling deadline.
 pub async fn acquire_tool_permit(
     semaphore: Arc<Semaphore>,
@@ -108,15 +122,6 @@ pub async fn acquire_tool_permit(
     deadline: Option<tokio::time::Instant>,
 ) -> Result<OwnedSemaphorePermit, ToolPermitError> {
     let start = Instant::now();
-    let interruption = || {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            Err(ToolPermitError::Cancelled)
-        } else if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-            Err(ToolPermitError::DeadlineExceeded)
-        } else {
-            Ok(())
-        }
-    };
     let cancelled = async {
         match cancel {
             Some(token) => token.cancelled().await,
@@ -129,7 +134,7 @@ pub async fn acquire_tool_permit(
             None => std::future::pending().await,
         }
     };
-    let result = match interruption() {
+    let result = match check_tool_admission(cancel, deadline) {
         Err(error) => Err(error),
         Ok(()) => tokio::select! {
             biased;
@@ -138,7 +143,7 @@ pub async fn acquire_tool_permit(
             // The timer can wake after the actual cutoff.
             permit = semaphore.acquire_owned() => permit
                 .map_err(|_| ToolPermitError::AdmissionClosed)
-                .and_then(|permit| interruption().map(|()| permit)),
+                .and_then(|permit| check_tool_admission(cancel, deadline).map(|()| permit)),
         },
     };
     let outcome = match &result {

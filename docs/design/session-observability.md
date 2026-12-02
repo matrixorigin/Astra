@@ -311,17 +311,21 @@ execution failure counts.
 CLI and headless tool batches use a cancellation-aware wait for shared
 execution capacity. Headless admission uses the earlier of the step and run
 cutoffs. An expired or cancelled admission settles without dispatch, even
-when a permit is available. Known invocation receipts and terminal Edge callbacks
-do not wait for execution capacity. After concurrent admission stops, any
-pending lookup and archive recovery share one short receipt budget. A read
+when a permit was acquired before the cutoff. The transport handoff rechecks
+admission. Known invocation receipts and terminal Edge callbacks do not wait
+for execution capacity. Receipt lookups have their own concurrency limit.
+After concurrent admission stops, receipt queueing, hot lookup, and
+archive recovery share one short receipt budget. A read
 that cannot establish the outcome preserves the cancellation or deadline cause
-and leaves execution unknown. When cancellation interrupts a remote wait, a
-bounded read can recover an already committed callback for the same invocation.
+and leaves execution unknown. When cancellation interrupts a remote wait,
+the existing dispatch settlement and any exact receipt read share one short
+budget. Unconfirmed receipt persistence does not erase proof of non-delivery.
 
 A tool's concurrent batch identity comes from the scheduler that dispatched
 it. Multiple calls in one model round can span several independent batches or
 serial boundaries. A concurrent batch identifies scheduling and does not
-measure time overlap. A missing terminal receipt preserves known batch
+measure time overlap. Headless records the handoff to the admitted transport.
+A missing terminal receipt preserves known batch
 membership. Callback records without a scheduling observation leave
 the batch fields unset. The digest reports `parallel: null` when it has no
 scheduling evidence.

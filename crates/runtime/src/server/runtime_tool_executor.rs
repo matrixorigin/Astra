@@ -38,6 +38,10 @@ use astra_tools::{
     AskUserGate, ProviderInteractionDecision, ProviderInteractionGate, ToolExecutor,
 };
 use astra_turn_core::capability::Capability;
+use astra_turn_core::parallel_tool_exec::{
+    ToolPermitError, acquire_tool_permit, check_tool_admission, max_concurrent_tool_executions,
+    shared_tool_semaphore,
+};
 use astra_turn_core::sync_utils::{
     rwlock_read_clone_or_default, rwlock_read_project_or_default, rwlock_write_reset_on_poison,
 };
@@ -300,6 +304,7 @@ pub(crate) struct ConcurrentToolDispatch {
     step_deadline: Option<tokio::time::Instant>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
     receipt_deadline: Option<tokio::time::Instant>,
+    dispatched: bool,
 }
 
 impl ConcurrentToolDispatch {
@@ -308,11 +313,17 @@ impl ConcurrentToolDispatch {
             step_deadline,
             permit: None,
             receipt_deadline: None,
+            dispatched: false,
         }
     }
 
-    pub(crate) fn admitted(&self) -> bool {
-        self.permit.is_some()
+    pub(crate) fn dispatched(&self) -> bool {
+        self.dispatched
+    }
+
+    pub(super) fn mark_dispatched(&mut self) {
+        debug_assert!(self.permit.is_some());
+        self.dispatched = true;
     }
 
     fn cutoffs(
@@ -335,6 +346,17 @@ impl ConcurrentToolDispatch {
             .get_or_insert_with(interrupted_receipt_deadline)
     }
 
+    pub(super) fn dispatch_rejection(
+        &self,
+        request: &ToolExecutionRequest,
+        cancel: Option<&CancellationToken>,
+    ) -> Option<astra_tools::ToolResult> {
+        let (deadline, run_cutoff) = self.cutoffs(request);
+        check_tool_admission(cancel, deadline)
+            .err()
+            .map(|error| capacity_wait_failure(&request.tool_name, error, run_cutoff))
+    }
+
     async fn read_receipt<T, E: std::fmt::Display>(
         &mut self,
         request: &ToolExecutionRequest,
@@ -350,14 +372,15 @@ impl ConcurrentToolDispatch {
             ErrorKind::ToolTimeout
         };
         let interrupted = || {
-            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                Some(ErrorKind::Cancelled)
-            } else if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-                Some(deadline_kind)
-            } else {
-                None
-            }
+            check_tool_admission(cancel, deadline)
+                .err()
+                .map(|error| match error {
+                    ToolPermitError::Cancelled => ErrorKind::Cancelled,
+                    ToolPermitError::DeadlineExceeded => deadline_kind,
+                    ToolPermitError::AdmissionClosed => ErrorKind::ResourceLimit,
+                })
         };
+        let lookup = with_invocation_receipt_permit(lookup);
         tokio::pin!(lookup);
         if let Some(kind) =
             interrupted().or(self.receipt_deadline.map(|_| ErrorKind::ResourceLimit))
@@ -407,10 +430,8 @@ impl ConcurrentToolDispatch {
         request: &ToolExecutionRequest,
         cancel: Option<&CancellationToken>,
     ) -> Result<(), astra_tools::ToolResult> {
-        use astra_turn_core::parallel_tool_exec::{acquire_tool_permit, shared_tool_semaphore};
-
-        if self.admitted() {
-            return Ok(());
+        if self.permit.is_some() {
+            return self.dispatch_rejection(request, cancel).map_or(Ok(()), Err);
         }
         let (deadline, run_cutoff) = self.cutoffs(request);
         let permit = acquire_tool_permit(shared_tool_semaphore(), cancel, deadline)
@@ -419,6 +440,21 @@ impl ConcurrentToolDispatch {
         self.permit = Some(permit);
         Ok(())
     }
+}
+
+fn invocation_receipt_read_limit() -> &'static tokio::sync::Semaphore {
+    static LIMIT: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    LIMIT.get_or_init(|| tokio::sync::Semaphore::new(max_concurrent_tool_executions().max(1)))
+}
+
+async fn with_invocation_receipt_permit<T>(lookup: impl Future<Output = T>) -> T {
+    // Receipt recovery is independent of tool capacity, but must not fan out
+    // unbounded database reads ahead of that capacity gate.
+    let _permit = invocation_receipt_read_limit()
+        .acquire()
+        .await
+        .expect("invocation receipt read limit is never closed");
+    lookup.await
 }
 
 fn interrupted_receipt_deadline() -> tokio::time::Instant {
@@ -474,7 +510,6 @@ fn capacity_wait_failure(
     run_deadline: Option<std::time::Instant>,
 ) -> astra_tools::ToolResult {
     use astra_core::ErrorKind;
-    use astra_turn_core::parallel_tool_exec::ToolPermitError;
 
     let (kind, retryable) = match error {
         ToolPermitError::Cancelled => return astra_tools::cancelled_tool_result(name, false),
@@ -4669,6 +4704,7 @@ impl RuntimeToolExecutor {
             let mut probe = delegation_preparation;
             if let Some(batch) = batch.as_deref_mut()
                 && probe.is_none()
+                && check_tool_admission(cancel_token.as_deref(), batch.cutoffs(&request).0).is_ok()
             {
                 probe = match batch
                     .read_receipt(
@@ -4714,7 +4750,7 @@ impl RuntimeToolExecutor {
                         &request,
                         error_kind,
                         batch.receipt_deadline(),
-                        lookup,
+                        with_invocation_receipt_permit(lookup),
                     )
                     .await
                 } else {
@@ -4922,11 +4958,6 @@ impl RuntimeToolExecutor {
             let admitted_control_epoch = durable_dispatch_admission
                 .as_ref()
                 .map(|admission| admission.expected_control_epoch);
-            // Preparation can cross the cutoff. Retain the refusal through
-            // the existing claim/completion owner, so Prepared never strands
-            // and replay observes the same executed=false terminal outcome.
-            dispatch_rejection =
-                dispatch_rejection.or_else(|| request.policy.dispatch_deadline_rejection());
             match ledger
                 .dispatch_prepared_with_admission(&identity, durable_dispatch_admission)
                 .await
@@ -4996,7 +5027,7 @@ impl RuntimeToolExecutor {
                 }
             }
         } else {
-            if let Some(batch) = batch
+            if let Some(batch) = batch.as_deref_mut()
                 && let Err(result) = batch.acquire(&request, cancel_token.as_deref()).await
             {
                 return GovernableRuntimeToolResult::completed(result);
@@ -5029,9 +5060,13 @@ impl RuntimeToolExecutor {
                 .map(|(ledger, identity, _, owner_id, _, _)| {
                     ledger.start_lease_heartbeat(identity.clone(), owner_id.clone())
                 });
-        let mut executed = if let Some(mut result) =
-            dispatch_rejection.or_else(|| request.policy.dispatch_deadline_rejection())
-        {
+        // Preparation and durable claims can cross the cutoff. Settle through
+        // the existing completion owner without entering the transport.
+        let dispatch_rejection = dispatch_rejection.or_else(|| match batch.as_deref() {
+            Some(batch) => batch.dispatch_rejection(&request, cancel_token.as_deref()),
+            None => request.policy.dispatch_deadline_rejection(),
+        });
+        let mut executed = if let Some(mut result) = dispatch_rejection {
             let boundary =
                 crate::server::tool_route_boundary::ToolRouteBoundary::new(request, route);
             boundary
@@ -5043,7 +5078,8 @@ impl RuntimeToolExecutor {
                 duration_ms: 0,
             }
         } else {
-            execute_tool_route_before_completion_events(&route_context, request, route).await
+            execute_tool_route_before_completion_events(&route_context, request, route, batch)
+                .await
         };
         // This field is reserved for the runtime argument-preflight branch
         // above. Tool handlers and callback results cannot claim that their
@@ -9804,6 +9840,52 @@ pub(crate) mod tests {
                 .expect("the follow-up must use the original allowance")
                 .is_err()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_receipt_lookup_stops_without_polling_storage_at_cutoff() {
+        let (executor, _dir) = test_executor();
+        let request = executor.tool_execution_request("list_dir", &json!({"path": "."}));
+        let _occupied = invocation_receipt_read_limit()
+            .acquire_many(max_concurrent_tool_executions().max(1).try_into().unwrap())
+            .await
+            .unwrap();
+        let cutoff = tokio::time::Instant::now() + Duration::from_millis(10);
+        let mut batch = ConcurrentToolDispatch::new(Some(cutoff));
+        let lookup = std::future::poll_fn::<Result<(), std::convert::Infallible>, _>(|_| {
+            panic!("a receipt read without capacity must not poll storage")
+        });
+        let result = tokio::time::timeout(
+            Duration::from_millis(300),
+            batch.read_receipt(&request, None, lookup),
+        )
+        .await
+        .expect("receipt queueing shares the interruption allowance")
+        .expect_err("unconfirmed receipt");
+        let fields = result.metadata.unwrap();
+        assert_eq!(fields["error_kind"], "tool_timeout");
+        assert_eq!(fields["execution_fact"], "unknown");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_tool_permit_cannot_start_a_transport_after_step_cutoff() {
+        let (executor, _dir) = test_executor();
+        let request = executor.tool_execution_request("list_dir", &json!({"path": "."}));
+        let cutoff = tokio::time::Instant::now() + Duration::from_millis(10);
+        let mut batch = ConcurrentToolDispatch::new(Some(cutoff));
+        batch.acquire(&request, None).await.unwrap();
+        let route = executor.tool_execution_service.routing_decision(&request);
+        let boundary = crate::server::tool_route_boundary::ToolRouteBoundary::new(request, route);
+        tokio::time::advance(Duration::from_millis(11)).await;
+
+        let result = executor
+            .tool_execution_service
+            .execute_boundary_with_cancel(&boundary, &executor, None, Some(&mut batch))
+            .await;
+        let fields = result.result.metadata.unwrap();
+        assert_eq!(fields["error_kind"], "tool_timeout");
+        assert_eq!(fields["execution_fact"], "not_executed");
+        assert!(!batch.dispatched());
     }
 
     #[tokio::test(start_paused = true)]

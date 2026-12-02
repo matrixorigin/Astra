@@ -1052,17 +1052,14 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                     Some(&mut batch),
                 )
                 .await;
-                (
-                    control,
-                    batch.admitted() && exec.pending_runtime_completion.is_some(),
-                )
+                (control, batch.dispatched())
             })
             .collect();
         let dispatches = futures_util::future::join_all(futs).await;
 
         let batch_id = (dispatches
             .iter()
-            .filter(|(_, admitted)| *admitted)
+            .filter(|(_, dispatched)| *dispatched)
             .take(2)
             .count()
             == 2)
@@ -1074,13 +1071,13 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                 )
             });
         let mut continue_round = true;
-        for ((permitted, started), (control, admitted)) in
+        for ((permitted, started), (control, dispatched)) in
             executions.into_iter().zip(started_at).zip(dispatches)
         {
             let mut executed =
                 self.postprocess_execution(permitted.execution, permitted.idem_key, started);
             executed.pre_tool_context = permitted.pre_tool_context;
-            let batch_id = batch_id.as_deref().filter(|_| admitted);
+            let batch_id = batch_id.as_deref().filter(|_| dispatched);
             self.record_execution_in_batch(executed, batch_id).await;
             if !self.observe_runtime_dispatch_control(control) {
                 continue_round = false;

@@ -1334,8 +1334,9 @@ fn disposition_for_existing_record(
 ) -> Result<Option<InvocationBeginDisposition>, RuntimeInvocationLedgerError> {
     let result = match record.state {
         ToolInvocationState::Prepared => return Ok(None),
-        ToolInvocationState::Dispatched => pending_result(&record),
-        ToolInvocationState::OutcomeUnknown => outcome_unknown_result(&record),
+        ToolInvocationState::Dispatched | ToolInvocationState::OutcomeUnknown => {
+            unresolved_invocation_result(&record)
+        }
         ToolInvocationState::Succeeded
         | ToolInvocationState::Failed
         | ToolInvocationState::Rejected => replay_terminal_record(&record)?,
@@ -1621,24 +1622,7 @@ fn annotate_durable_state(
     metadata.insert("invocation_replay".to_string(), Value::Bool(replay));
 }
 
-fn pending_result(record: &ToolInvocationRecord) -> astra_tools::ToolResult {
-    let mut result = invocation_state_result(
-        &record.identity,
-        ToolInvocationState::Dispatched,
-        "tool_invocation_in_progress",
-        "The same logical tool invocation is already dispatched; Astra will not send it again.",
-    );
-    if let Some(lease) = record.dispatch_lease.as_ref() {
-        let metadata = result.metadata.get_or_insert_with(Map::new);
-        metadata.insert(
-            "dispatch_lease_expires_at_epoch_ms".to_string(),
-            Value::from(lease.expires_at_epoch_ms),
-        );
-    }
-    result
-}
-
-fn outcome_unknown_result(record: &ToolInvocationRecord) -> astra_tools::ToolResult {
+fn unresolved_invocation_result(record: &ToolInvocationRecord) -> astra_tools::ToolResult {
     let read_only = match &record.fingerprint.tool {
         DurableToolReference::BuiltIn { tool_name, .. } => {
             // The durable record carries an arguments hash. Only name-level
@@ -1654,21 +1638,30 @@ fn outcome_unknown_result(record: &ToolInvocationRecord) -> astra_tools::ToolRes
             .is_some_and(|policy| &policy.descriptor == descriptor && policy.is_read_only())
         }
     };
-    let message = if read_only {
+    let unknown_message = if read_only {
         "The read-only tool may have run, but no acknowledged outcome is durable; Astra will not retry it automatically."
     } else {
         "The provider may have applied this logical tool invocation, but no acknowledged outcome is durable; Astra will not retry it automatically."
     };
-    let mut result = invocation_state_result(
-        &record.identity,
-        ToolInvocationState::OutcomeUnknown,
-        "tool_invocation_outcome_unknown",
-        message,
-    );
-    result
-        .metadata
-        .get_or_insert_default()
-        .insert("side_effects_maybe".into(), Value::Bool(!read_only));
+    let (error_kind, message) = if record.state == ToolInvocationState::Dispatched {
+        (
+            "tool_invocation_in_progress",
+            "The same logical tool invocation is already dispatched; Astra will not send it again.",
+        )
+    } else {
+        ("tool_invocation_outcome_unknown", unknown_message)
+    };
+    let mut result = invocation_state_result(&record.identity, record.state, error_kind, message);
+    let fields = result.metadata.get_or_insert_default();
+    fields.insert("side_effects_maybe".into(), Value::Bool(!read_only));
+    if record.state == ToolInvocationState::Dispatched
+        && let Some(lease) = record.dispatch_lease.as_ref()
+    {
+        fields.insert(
+            "dispatch_lease_expires_at_epoch_ms".into(),
+            Value::from(lease.expires_at_epoch_ms),
+        );
+    }
     result
 }
 
@@ -3286,7 +3279,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replaying_uncertain_list_dir_retains_read_only_effect_evidence() {
+    async fn unresolved_list_dir_replay_retains_read_only_effect_evidence() {
         let ledger = RuntimeToolInvocationLedger::new(None);
         let identity = identity("uncertain-list");
         let fingerprint = ToolInvocationFingerprint::new(
@@ -3296,23 +3289,28 @@ mod tests {
         )
         .unwrap();
         let owner = execute_owner(begin(&ledger, &identity, &fingerprint).await.unwrap());
-        let mut cancelled =
-            astra_tools::cancelled_tool_result("list_dir", false).with_execution_outcome_unknown();
-        cancelled
-            .metadata
-            .get_or_insert_default()
-            .insert("side_effects_maybe".into(), Value::Bool(false));
-        ledger.finish(&identity, &owner, cancelled).await;
-
-        let InvocationBeginDisposition::Return(resumed) =
-            begin(&ledger, &identity, &fingerprint).await.unwrap()
-        else {
-            panic!("an unresolved read must not be redispatched");
-        };
-        let fields = resumed.result.metadata.unwrap();
-        assert_eq!(fields["execution_fact"], "unknown");
-        assert_eq!(fields["side_effects_maybe"], false);
-        assert_eq!(fields["retryable"], false);
+        for state in [
+            ToolInvocationState::Dispatched,
+            ToolInvocationState::OutcomeUnknown,
+        ] {
+            if state == ToolInvocationState::OutcomeUnknown {
+                let cancelled = astra_tools::cancelled_tool_result_without_receipt(
+                    "list_dir was interrupted".into(),
+                    false,
+                );
+                ledger.finish(&identity, &owner, cancelled).await;
+            }
+            let InvocationBeginDisposition::Return(resumed) =
+                begin(&ledger, &identity, &fingerprint).await.unwrap()
+            else {
+                panic!("an unresolved read must not be redispatched");
+            };
+            assert_eq!(resumed.record.unwrap().state, state);
+            let fields = resumed.result.metadata.unwrap();
+            assert_eq!(fields["execution_fact"], "unknown");
+            assert_eq!(fields["side_effects_maybe"], false);
+            assert_eq!(fields["retryable"], false);
+        }
     }
 
     #[tokio::test]

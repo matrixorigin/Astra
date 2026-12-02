@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use super::super::tool_execution_binding::{
@@ -138,6 +139,7 @@ struct StaticEdgeDispatch {
     on_direct_claim: Option<Box<dyn Fn() + Send + Sync>>,
     receipt_result: Result<bool, &'static str>,
     fail_result: Result<bool, &'static str>,
+    settlement_delay: Duration,
     unconfirmed_direct_settlements: AtomicUsize,
 }
 
@@ -166,6 +168,7 @@ impl Default for StaticEdgeDispatch {
             on_direct_claim: None,
             receipt_result: Ok(true),
             fail_result: Ok(true),
+            settlement_delay: Duration::ZERO,
             unconfirmed_direct_settlements: AtomicUsize::new(0),
         }
     }
@@ -328,6 +331,9 @@ impl astra_services::multi_agent::EdgeDispatchService for StaticEdgeDispatch {
             edge_agent_id.to_owned(),
             result_json.to_owned(),
         ));
+        if !self.settlement_delay.is_zero() {
+            tokio::time::sleep(self.settlement_delay).await;
+        }
         self.receipt_result.map_err(Into::into)
     }
 
@@ -341,6 +347,9 @@ impl astra_services::multi_agent::EdgeDispatchService for StaticEdgeDispatch {
             .lock()
             .expect("failed dispatches lock")
             .push((identity.request_id.clone(), reason.to_string()));
+        if !self.settlement_delay.is_zero() {
+            tokio::time::sleep(self.settlement_delay).await;
+        }
         self.fail_result.map_err(str::to_owned)
     }
 
@@ -416,6 +425,9 @@ impl astra_services::multi_agent::EdgeDispatchService for StaticEdgeDispatch {
         {
             cancel.cancel();
             return std::future::pending().await;
+        }
+        if timeout.is_some_and(|timeout| timeout.is_zero()) && !self.settlement_delay.is_zero() {
+            tokio::time::sleep(self.settlement_delay).await;
         }
         if self.wait_error {
             return Err("database observation failed".into());
@@ -1410,7 +1422,7 @@ async fn boundary_execution_uses_frozen_route_without_recomputing() {
     let boundary = ToolRouteBoundary::new(request, ToolExecutionRouteKind::Unsupported);
 
     let result = service
-        .execute_boundary_with_cancel(&boundary, &local, None)
+        .execute_boundary_with_cancel(&boundary, &local, None, None)
         .await;
 
     assert!(result.is_error, "{result:?}");
@@ -3137,7 +3149,7 @@ async fn approved_provider_runner_dispatch_reaches_real_bash_with_process_grant(
     server.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn direct_claim_cannot_enqueue_on_a_replacement_socket() {
     use astra_server_types::edge_connection_pool::EdgeConnectionPool;
 
@@ -3162,6 +3174,7 @@ async fn direct_claim_cannot_enqueue_on_a_replacement_socket() {
         on_direct_claim: Some(Box::new(move || {
             register(&pool_on_claim, replacement_tx.clone())
         })),
+        settlement_delay: Duration::from_secs(1),
         ..StaticEdgeDispatch::default()
     });
     let service = ToolExecutionService::builder()
@@ -3184,13 +3197,15 @@ async fn direct_claim_cannot_enqueue_on_a_replacement_socket() {
     );
     request.args = json!({"path":"notes.txt"});
     let result = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        Duration::from_millis(300),
         service.execute(request, &CountingLocalTransport::new()),
     )
     .await
-    .expect("changing the selected connection must reject before sending");
+    .expect("non-delivery stays known even when its durable receipt stalls");
     assert!(result.is_error);
-    assert_eq!(result.metadata.unwrap()["execution_started"], false);
+    let fields = result.metadata.unwrap();
+    assert_eq!(fields["execution_fact"], "not_executed");
+    assert_eq!(fields["dispatch_receipt_unconfirmed"], true);
     assert!(original_rx.try_recv().is_err());
     assert!(replacement_rx.try_recv().is_err());
     let receipts = dispatch.delivered_receipts.lock().unwrap();
@@ -4705,13 +4720,19 @@ async fn edge_dispatch_timeout_racing_cancellation_still_expires_the_pending_rel
     assert_eq!(local.calls(), 0);
 }
 
-#[tokio::test]
-async fn relay_cancellation_keeps_an_exact_result_committed_before_wake() {
-    for return_result in [true, false] {
+#[tokio::test(start_paused = true)]
+async fn relay_cancellation_recovers_an_exact_result_within_the_settlement_budget() {
+    for (return_result, delay_ms, recovers_receipt) in [
+        (true, 0, true),
+        (false, 0, false),
+        (true, 150, false),
+        (true, 500, false),
+    ] {
         let cancel = Arc::new(CancellationToken::new());
         let dispatch = Arc::new(StaticEdgeDispatch {
             return_result,
             fail_result: Ok(false),
+            settlement_delay: Duration::from_millis(delay_ms),
             cancel_before_wait_receipt: Some(cancel.clone()),
             ..Default::default()
         });
@@ -4722,8 +4743,9 @@ async fn relay_cancellation_keeps_an_exact_result_committed_before_wake() {
             }))
             .build();
         let local = CountingLocalTransport::new();
-        let result = service
-            .execute_with_cancel(
+        let result = tokio::time::timeout(
+            Duration::from_millis(300),
+            service.execute_with_cancel(
                 request(
                     "list_dir",
                     WorkspaceBinding::edge_workspace(
@@ -4740,13 +4762,15 @@ async fn relay_cancellation_keeps_an_exact_result_committed_before_wake() {
                 ),
                 &local,
                 Some(cancel),
-            )
-            .await;
+            ),
+        )
+        .await
+        .expect("the cancellation write and exact receipt read share one deadline");
 
         assert_eq!(dispatch.failed_dispatches.lock().unwrap().len(), 1);
         assert_eq!(local.calls(), 0);
-        assert_eq!(result.is_error, !return_result, "{result:?}");
-        if return_result {
+        assert_eq!(result.is_error, !recovers_receipt, "{result:?}");
+        if recovers_receipt {
             assert_eq!(result.output, "ledger-result");
         } else {
             let fields = result.metadata.unwrap();
@@ -5300,7 +5324,7 @@ async fn selected_offer_route_mismatch_blocks_execution_without_provider_fallbac
         ToolExecutionRouteKind::ServerRuntime,
     );
     let result = service
-        .execute_boundary_with_cancel(&boundary, &local, None)
+        .execute_boundary_with_cancel(&boundary, &local, None, None)
         .await;
 
     assert!(result.is_error, "{result:?}");

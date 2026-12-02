@@ -4,6 +4,7 @@ use std::time::Instant;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
+use crate::server::runtime_tool_executor::ConcurrentToolDispatch;
 use crate::server::tool_execution_binding::ToolExecutionRequest;
 use crate::server::tool_execution_service::ToolExecutionService;
 use crate::server::tool_local_transport::{RuntimeToolExecutionResult, ServerLocalToolTransport};
@@ -57,6 +58,7 @@ pub(crate) async fn execute_tool_route_before_completion_events<L>(
     context: &ToolRouteRuntimeContext<'_, L>,
     request: ToolExecutionRequest,
     route: ToolExecutionRouteKind,
+    batch: Option<&mut ConcurrentToolDispatch>,
 ) -> ExecutedToolRoute
 where
     L: ServerLocalToolTransport<RuntimeToolExecutionResult> + ?Sized,
@@ -94,6 +96,7 @@ where
             &boundary,
             context.local_transport,
             context.cancel_token.clone(),
+            batch,
         )
         .await;
     let dispatch_finished_at = Instant::now();

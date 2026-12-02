@@ -7,6 +7,7 @@ use astra_services::multi_agent::edge_dispatch::{
     EdgeDispatchServerReceiptKind, EdgeDispatchService,
 };
 use serde_json::Value;
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use super::tool_edge_selection::{select_capable_connected_edge, select_capable_edge_agent};
@@ -22,7 +23,7 @@ use super::tool_transport_metadata::{
 };
 use super::tool_transport_plan::{EdgeBoundExecutionPlan, EdgeTransportAttempt};
 
-const CANCELLED_RECEIPT_READ_TIMEOUT: Duration = Duration::from_millis(250);
+const EDGE_CANCELLATION_SETTLEMENT_BUDGET: Duration = Duration::from_millis(250);
 
 pub(crate) async fn execute_edge_bound(
     request: ToolExecutionRequest,
@@ -446,6 +447,7 @@ async fn try_edge_websocket(
                 &edge.edge_agent_id,
                 plan,
                 ToolTransportKind::EdgeWs,
+                Instant::now() + EDGE_CANCELLATION_SETTLEMENT_BUDGET,
             )
             .await
             .unwrap_or_else(|| {
@@ -650,12 +652,12 @@ async fn try_edge_websocket(
                 .expect("typed Edge result contains only serializable protocol fields");
             // Preserve proof of non-delivery even if receipt persistence is
             // uncertain. This owner never attempted socket delivery.
-            if !matches!(
-                dispatch
-                    .deliver_result(&dispatch_identity, &edge.edge_agent_id, &receipt)
-                    .await,
-                Ok(true)
-            ) {
+            let settlement = timeout_at(
+                Instant::now() + EDGE_CANCELLATION_SETTLEMENT_BUDGET,
+                dispatch.deliver_result(&dispatch_identity, &edge.edge_agent_id, &receipt),
+            )
+            .await;
+            if !matches!(settlement, Ok(Ok(true))) {
                 dispatch.record_unconfirmed_direct_settlement();
                 result
                     .metadata
@@ -927,19 +929,25 @@ async fn try_edge_dispatch(
             biased;
             result = wait_result => result,
             _ = token.cancelled() => {
-                let cancelled_before_claim = match dispatch
-                    .fail_dispatch(&identity, &agent.edge_agent_id, EDGE_DISPATCH_CANCELLED_REASON)
-                    .await
+                let deadline = Instant::now() + EDGE_CANCELLATION_SETTLEMENT_BUDGET;
+                let cancelled_before_claim = match timeout_at(
+                    deadline,
+                    dispatch.fail_dispatch(&identity, &agent.edge_agent_id, EDGE_DISPATCH_CANCELLED_REASON),
+                ).await
                 {
-                    Ok(updated) => updated,
-                    Err(error) => {
+                    Ok(Ok(updated)) => updated,
+                    Ok(Err(error)) => {
                         tracing::warn!(%error, %request_id, "failed to mark dispatch as cancelled");
+                        false
+                    }
+                    Err(_) => {
+                        tracing::warn!(%request_id, "timed out marking dispatch as cancelled");
                         false
                     }
                 };
                 if !cancelled_before_claim
                     && let Some(result) = recover_interrupted_edge_completion(
-                        dispatch.as_ref(), &identity, &agent.edge_agent_id, plan, ToolTransportKind::EdgeLedger,
+                        dispatch.as_ref(), &identity, &agent.edge_agent_id, plan, ToolTransportKind::EdgeLedger, deadline,
                     ).await
                 {
                     return EdgeTransportAttempt::Delivered(result);
@@ -1093,10 +1101,14 @@ async fn recover_interrupted_edge_completion(
     edge_agent_id: &str,
     plan: &EdgeBoundExecutionPlan,
     transport: ToolTransportKind,
+    deadline: Instant,
 ) -> Option<astra_tools::ToolResult> {
+    if Instant::now() >= deadline {
+        return None;
+    }
     let _permit = EDGE_EXACT_RESULT_READS.try_acquire().ok()?;
-    let body = tokio::time::timeout(
-        CANCELLED_RECEIPT_READ_TIMEOUT,
+    let body = timeout_at(
+        deadline,
         dispatch.wait_result(identity, Some(Duration::ZERO)),
     )
     .await
