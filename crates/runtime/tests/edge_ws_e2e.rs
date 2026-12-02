@@ -4516,7 +4516,7 @@ async fn direct_edge_cancellation_after_delivery_retains_uncertainty_and_reason(
     assert!(result.is_error, "{result:?}");
     let output = parse_dispatch_payload(&result.output);
     assert_eq!(output["status"], "cancelled");
-    assert_eq!(output["executed"], Value::Null);
+    assert_eq!(output.get("executed"), Some(&serde_json::Value::Null));
     assert_eq!(output["side_effects_maybe"], false);
     let fields = result.metadata.unwrap();
     assert_eq!(fields["error_kind"], "cancelled");
