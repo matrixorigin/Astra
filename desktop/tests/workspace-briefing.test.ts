@@ -8,9 +8,7 @@ import {
   buildWorkspaceBriefing,
   conversationReference,
   readProjectKnowledge,
-  shouldSeedWorkspaceContext,
   summarizeConversation,
-  workspaceContinuationPrompt,
 } from '../src/main/workspace-briefing'
 
 const workspace: Workspace = { id: 'workspace', path: '/tmp/project', name: 'Project' }
@@ -59,15 +57,6 @@ function memory(status: 'candidate' | 'confirmed', enabled: boolean): WorkspaceM
 }
 
 describe('workspace briefing and references', () => {
-  it('seeds only new native tasks and still seeds a retry after an unsuccessful first turn', () => {
-    expect(shouldSeedWorkspaceContext(conversation('new', []))).toBe(true)
-    expect(shouldSeedWorkspaceContext(conversation('retry', [message('1', 'user', '重试'), message('22', 'assistant', '', 'failed')]))).toBe(true)
-    expect(shouldSeedWorkspaceContext(conversation('old', [message('22', 'assistant', '历史回答')]))).toBe(false)
-    expect(shouldSeedWorkspaceContext({ ...conversation('seeded', []), workspaceContextSeeded: true })).toBe(false)
-    expect(shouldSeedWorkspaceContext({ ...conversation('codex', []), source: 'codex' })).toBe(false)
-    expect(shouldSeedWorkspaceContext({ ...conversation('side', []), sideTask: true })).toBe(false)
-  })
-
   it('builds separate memory, completion, unresolved and realtime project layers', () => {
     const completed = conversation('done', [message('1', 'user', '完成目标'), message('22', 'assistant', '已经完成并验证。')])
     const failed = conversation('failed', [message('33', 'system', '上一次任务失败', 'failed')])
@@ -79,22 +68,16 @@ describe('workspace briefing and references', () => {
     expect(briefing.project.changes[0].path).toBe('src/app.ts')
   })
 
-  it('injects only confirmed memory and bounded reference summaries into a new task', () => {
+  it('creates a bounded summary for an explicitly selected conversation', () => {
     const old = conversation('old', [
       message('1', 'user', `OLD_SECRET_${'x'.repeat(5_000)}`),
       message('22', 'assistant', '旧任务结论：保留现有接口。'),
     ])
     const reference = conversationReference(old, workspace)
-    const briefing = buildWorkspaceBriefing(workspace, [memory('confirmed', true), memory('candidate', false)], [], project)
-    const prompt = workspaceContinuationPrompt(briefing, [reference], '开始新任务')
-
-    expect(prompt).toContain('已确认的项目约定')
-    expect(prompt).not.toContain('候选内容不能注入')
-    expect(prompt).toContain('conversation_reference id="old"')
-    expect(prompt).toContain('旧任务结论：保留现有接口。')
-    expect(prompt).toContain('开始新任务')
-    expect(prompt).not.toContain(old.messages[0].text)
-    expect(prompt).not.toContain('x'.repeat(2_000))
+    expect(reference.conversationId).toBe('old')
+    expect(reference.summary).toContain('旧任务结论：保留现有接口。')
+    expect(reference.summary).not.toContain(old.messages[0].text)
+    expect(reference.summary).not.toContain('x'.repeat(2_000))
     expect(summarizeConversation(old).length).toBeLessThanOrEqual(3_200)
   })
 

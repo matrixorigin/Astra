@@ -532,7 +532,6 @@ export interface Conversation {
   runtimeId?: string
   context?: ConversationContextState
   contextSeeded?: boolean
-  workspaceContextSeeded?: boolean
   references?: ConversationReference[]
   referencesSeeded?: boolean
   resumeUnavailable?: boolean

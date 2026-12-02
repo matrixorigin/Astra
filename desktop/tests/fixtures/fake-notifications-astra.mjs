@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { appendFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import readline from 'node:readline'
 
@@ -36,6 +37,7 @@ input.on('line', (line) => {
     return
   }
   if (frame.method === 'turn/start') {
+    if (process.env.ASTRA_QA_TURN_LOG) appendFileSync(process.env.ASTRA_QA_TURN_LOG, `${JSON.stringify(frame.params.input)}\n`)
     turnSequence += 1
     const turnId = `fake-turn-${turnSequence}`
     const prompt = promptText(frame.params || {})

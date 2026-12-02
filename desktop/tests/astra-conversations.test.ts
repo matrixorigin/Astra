@@ -4,6 +4,11 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Conversation } from '@shared/types'
 
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>()
+  return { ...fs, writeFile: vi.fn(fs.writeFile) }
+})
+
 const state = vi.hoisted(() => ({ userData: '' }))
 vi.mock('electron', () => ({ app: { getPath: () => state.userData } }))
 
@@ -46,6 +51,43 @@ describe('Astra conversation snapshots', () => {
     expect(file.startsWith(`${astraConversationRoot()}${path.sep}`)).toBe(true)
     expect(snapshot?.messages).toEqual(conversation.messages)
     expect(JSON.parse(await readFile(file, 'utf8')).source).toBe('astra')
+  })
+
+  it.each([false, true])('writes saved drafts in invocation order after a blocked write (first fails: %s)', async (fails) => {
+    const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+    const now = '2026-12-02T00:00:00.000Z'
+    const conversation: Conversation = {
+      id: 'draft', workspaceId: 'workspace-1', title: 'Draft', model: 'test',
+      createdAt: now, updatedAt: now, source: 'astra',
+      messages: [{ id: 'queued', role: 'user', text: 'old draft', createdAt: now, status: 'queued', tools: [] }],
+    }
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const writes = vi.mocked(writeFile)
+    writes.mockClear()
+    writes.mockImplementationOnce(async (...args) => {
+      entered.resolve()
+      await release.promise
+      if (fails) throw new Error('temporary write failed')
+      await fs.writeFile(...args)
+    })
+    const first = saveAstraConversationSnapshot(conversation)
+    // Observe the rejected operation even while the later save is queued.
+    const firstResult = fails ? expect(first).rejects.toThrow('temporary write failed') : expect(first).resolves.toBeDefined()
+    await entered.promise
+    conversation.messages[0].text = 'new draft'
+    const second = saveAstraConversationSnapshot(conversation)
+    conversation.messages[0].text = 'not saved'
+    try {
+      // An unrelated conversation can complete while the first write is blocked.
+      await saveAstraConversationSnapshot({ ...conversation, id: 'independent' })
+      expect(writes.mock.calls.map(([file]) => String(file)).filter((file) => file.includes('/draft.json.'))).toHaveLength(1)
+    } finally {
+      release.resolve()
+      await Promise.all([firstResult, second])
+    }
+    const result = await readAstraConversationSnapshot(astraConversationPath(conversation.id))
+    expect(result.kind === 'found' && result.snapshot.messages[0].text).toBe('new draft')
   })
 
   it('refuses to read a snapshot outside the desktop directory', async () => {

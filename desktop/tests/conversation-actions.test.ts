@@ -57,7 +57,6 @@ describe('conversation branches', () => {
       ...conversation(messages),
       runtimeId: 'old-runtime',
       contextSeeded: true,
-      workspaceContextSeeded: true,
       context: {
         contextWindow: 128000,
         effectiveInputLimit: 100000,
@@ -75,19 +74,17 @@ describe('conversation branches', () => {
     expect(parent.runtimeId).toBe('new-runtime')
     expect(parent.branchSeed).toBe(true)
     expect(parent.contextSeeded).toBe(false)
-    expect(parent.workspaceContextSeeded).toBe(true)
     expect(parent.context).toBeUndefined()
     expect(result.prompt).toBe('Fix it with tests')
   })
 
-  it('re-seeds workspace context when resending the first message', () => {
-    const parent = { ...conversation(messages), workspaceContextSeeded: true, runtimeId: 'old-runtime' }
+  it('clears earlier messages when resending the first message', () => {
+    const parent = { ...conversation(messages), runtimeId: 'old-runtime' }
     const plan = planConversationBranch(parent, '1', 'resend', 'Start again')
     applyConversationResend(parent, plan, 'new-runtime')
 
     expect(parent.messages).toEqual([])
     expect(parent.branchSeed).toBe(true)
-    expect(parent.workspaceContextSeeded).toBe(false)
   })
 
   it('clears the old runtime so the current process can start a fresh one', () => {

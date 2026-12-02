@@ -73,6 +73,7 @@ git('add', 'task.txt')
 git('-c', 'user.name=Acceptance', '-c', 'user.email=acceptance@example.com', 'commit', '-m', 'Initial workspace')
 const gitBin = path.join(temporary, 'bin')
 const gitLog = path.join(temporary, 'git.log')
+const turnLog = path.join(temporary, 'turns.jsonl')
 const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
 await mkdir(gitBin)
 await writeFile(gitLog, '')
@@ -113,6 +114,14 @@ const messages = [
 const origin = { id: 'reading-origin', workspaceId: 'workspace', title: '发布检查与智能通知', model: 'test-model', messages: [], createdAt: now, updatedAt: now, source: 'astra', sourcePath: path.join(conversationRoot, 'reading-origin.json') }
 const target = { id: 'collaboration-target', workspaceId: 'workspace', title: '协作目标任务', model: 'test-model', messages: [], createdAt: now, updatedAt: now, source: 'astra', sourcePath: path.join(conversationRoot, 'collaboration-target.json') }
 const damaged = { ...target, id: 'damaged', title: '需要恢复的记录', sourcePath: path.join(conversationRoot, 'damaged.json') }
+const archiveNeedle = 'archivedreplyneedle'
+const memoryNeedle = 'localmemoryneedle'
+const archived = { ...target, id: 'fixture-archive', title: 'Local archive', archivedAt: now, sourcePath: path.join(conversationRoot, 'fixture-archive.json') }
+await writeFile(archived.sourcePath, JSON.stringify({
+  version: 1, source: 'astra', id: archived.id, title: archived.title, model: archived.model,
+  createdAt: now, updatedAt: now,
+  messages: [{ id: 'archive-reply', role: 'assistant', text: archiveNeedle, createdAt: now, status: 'completed', tools: [] }],
+}))
 const unreadable = '{"messages":['
 await writeFile(damaged.sourcePath, unreadable)
 await writeFile(origin.sourcePath, JSON.stringify({ version: 1, source: 'astra', id: origin.id, title: origin.title, model: origin.model, createdAt: now, updatedAt: now, messages }))
@@ -120,7 +129,7 @@ await writeFile(target.sourcePath, JSON.stringify({ version: 1, source: 'astra',
 await writeFile(path.join(attachmentRoot, 'release.png'), releaseStatusPng())
 await writeFile(path.join(userData, 'workspace.json'), JSON.stringify({
   workspaces: [{ id: 'workspace', path: workspace, name: 'Astra acceptance', available: true }],
-  conversations: [origin, target, damaged],
+  conversations: [origin, target, damaged, archived],
   collaborationTasks: [], subagents: [], codexImport: null, fileAccessGuideCompleted: true,
   restrictWorkspaces: false, deletedConversationIds: [],
   settings: {
@@ -143,6 +152,7 @@ const child = spawn(electron, ['.', `--remote-debugging-port=${port}`, `--user-d
     ...process.env,
     PATH: [gitBin, process.env.PATH].join(path.delimiter),
     ASTRA_QA_GIT_LOG: gitLog,
+    ASTRA_QA_TURN_LOG: turnLog,
     ASTRA_QA_REAL_GIT: realGit,
     ASTRA_DESKTOP_BIN: path.join(root, 'tests', 'fixtures', 'fake-notifications-astra.mjs'),
     ASTRA_LOCAL_STATE_ROOT: stateRoot,
@@ -421,12 +431,61 @@ try {
   assert.equal(await readFile(userNote, 'utf8'), 'notes written during the task\n')
   await screenshot('notifications-reading-final-1440')
 
+  const sourceId = JSON.stringify(archived.id)
+  const search = (query) => evaluate(`window.astraDesktop.searchConversations(${JSON.stringify(query)}, false)`)
+  assert.deepEqual((await search(archiveNeedle)).map((item) => item.conversationId), [archived.id])
+  await evaluate(`window.astraDesktop.createWorkspaceMemory('workspace', 'decision', ${JSON.stringify(memoryNeedle)})`)
+  const lastTurnInput = async () => JSON.parse((await readFile(turnLog, 'utf8')).trim().split('\n').at(-1))
+  const waitForCompletedTurn = (id) => waitFor(`window.astraDesktop.getSnapshot().then((snapshot) => {
+    const conversation = snapshot.conversations.find((item) => item.id === ${JSON.stringify(id)});
+    return !snapshot.runningConversationIds.includes(conversation.id)
+      && conversation.messages.at(-1)?.role === 'assistant' && conversation.messages.at(-1)?.status === 'completed';
+  })`)
+
+  const plain = await evaluate('window.astraDesktop.newConversation()')
+  await sendPrompt('2 + 2 等于多少？')
+  await waitForCompletedTurn(plain.id)
+  assert.deepEqual(await lastTurnInput(), [{ type: 'text', text: '2 + 2 等于多少？' }])
+
+  const quoted = await evaluate(`window.astraDesktop.referenceConversations([${sourceId}])`)
+  await sendPrompt('请依据我引用的会话回答')
+  await waitForCompletedTurn(quoted.id)
+  const referenceInput = await lastTurnInput()
+  assert.equal(referenceInput.length, 1)
+  assert.match(referenceInput[0].text, /<referenced_conversations>/)
+  assert.ok(referenceInput[0].text.includes(archiveNeedle))
+  assert.ok(referenceInput[0].text.includes('请依据我引用的会话回答'))
+  assert.ok(!referenceInput[0].text.includes(memoryNeedle))
+
+  await evaluate(`window.astraDesktop.updateConversationMetadata([${sourceId}], { title: 'renamedprojectionneedle', archivedAt: null })`)
+  assert.deepEqual((await search('renamedprojectionneedle')).map((item) => [item.conversationId, item.archived]), [[archived.id, false]])
+  await evaluate(`window.astraDesktop.deleteConversations([${sourceId}])`)
+  assert.deepEqual(await search(archiveNeedle), [])
+
+  const large = await evaluate('window.astraDesktop.newConversation()')
+  await sendPrompt('需要审批的大文件验证')
+  await waitFor('window.astraDesktop.getSnapshot().then((snapshot) => snapshot.approvals.length === 1)')
+  await writeFile(path.join(workspace, 'large.txt'), `${'x'.repeat(512)}\n`.repeat(22_000))
+  await evaluate(`window.astraDesktop.getSnapshot().then((snapshot) => window.astraDesktop.respondApproval(snapshot.approvals[0].id, 'allow_once'))`)
+  await waitForCompletedTurn(large.id)
+  const largeChanges = await evaluate(`window.astraDesktop.getSnapshot().then((snapshot) =>
+    snapshot.conversations.find((item) => item.id === ${JSON.stringify(large.id)}).messages.at(-1).changes)`)
+  assert.equal(largeChanges.fileCount, 1)
+  assert.equal(largeChanges.additions, 22_000)
+  assert.equal(largeChanges.files[0].path, 'large.txt')
+  assert.equal(largeChanges.patchPath, '')
+  await waitFor('document.querySelector(".change-summary-warning")?.textContent.includes("请在工作区查看文件改动")')
+  assert.ok(await evaluate('document.querySelector(".change-summary-actions button")?.disabled'))
   assert.deepEqual(notificationKinds, ['completed', 'failed', 'approval', 'collaboration'])
   assert.equal(errors.length, 0, JSON.stringify(errors))
   const result = {
     notificationKinds,
     corruptSnapshotRecovery: true,
     readOnlyWorkspaceDiff: true,
+    oversizedDiffSummary: true,
+    defaultTurnOnlyUsesCurrentInput: true,
+    explicitReferenceReachesStdio: true,
+    searchProjectionUpdatedAfterSaveAndDelete: true,
     branchFromCheckpoint: true,
     continuedFromManualCheckpoint: true,
     manualCheckpointGitCalls: 0,

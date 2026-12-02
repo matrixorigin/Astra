@@ -220,6 +220,8 @@ try {
   assert.equal(selectedWorkspace.path, await realpath(selectedSource))
   assert.equal(selectedWorkspace.codexWorkspaceMode, 'local')
   assert.equal(imported.conversations.filter((conversation) => conversation.workspaceId === selectedWorkspace.id).length, 800)
+  const importedSearch = await evaluate('window.astraDesktop.searchConversations("其他会话", true)')
+  assert.deepEqual(importedSearch.map((item) => item.conversationId), ['codex:other-1'])
   await assert.rejects(lstat(path.join(userData, 'workspaces', 'codex')), { code: 'ENOENT' })
   await clickText('.import-header button[aria-label="返回聊天"]', '')
   await evaluate('window.astraDesktop.selectConversation("codex:selected-0")')

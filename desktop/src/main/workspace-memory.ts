@@ -336,55 +336,66 @@ export class WorkspaceMemoryStore {
 
   syncConversations(conversations: Conversation[], workspaces: Workspace[]): void {
     const workspaceById = new Map(workspaces.map((workspace) => [workspace.id, workspace]))
-    const activeIds = new Set(conversations.map((conversation) => conversation.id))
+    const searchable = conversations.filter((conversation) => (
+      conversation.messages.length > 0 && !conversation.snapshotReadError && workspaceById.has(conversation.workspaceId)
+    ))
+    const activeIds = new Set(searchable.map((conversation) => conversation.id))
     const indexedIds = this.database.prepare('SELECT conversation_id FROM conversation_index').all() as unknown as Array<{ conversation_id: string }>
     for (const row of indexedIds) {
       if (!activeIds.has(row.conversation_id)) this.deleteConversation(row.conversation_id)
     }
-    for (const conversation of conversations) {
-      const workspace = workspaceById.get(conversation.workspaceId)
-      if (!workspace) continue
-      const hash = conversationHash(conversation)
-      const previous = this.database.prepare(`
-        SELECT content_hash, workspace_name, title, archived FROM conversation_index WHERE conversation_id = ?
-      `).get(conversation.id) as unknown as Pick<ConversationRow, 'content_hash' | 'workspace_name' | 'title' | 'archived'> | undefined
-      const archived = conversation.archivedAt ? 1 : 0
-      if (previous?.content_hash === hash && previous.workspace_name === workspace.name) continue
-      this.transaction(() => {
-        this.database.prepare(`
-          INSERT INTO conversation_index (
-            conversation_id, workspace_id, workspace_name, title, updated_at, archived, content_hash
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(conversation_id) DO UPDATE SET
-            workspace_id = excluded.workspace_id,
-            workspace_name = excluded.workspace_name,
-            title = excluded.title,
-            updated_at = excluded.updated_at,
-            archived = excluded.archived,
-            content_hash = excluded.content_hash
-        `).run(conversation.id, workspace.id, workspace.name, conversation.title, conversation.updatedAt, archived, hash)
-        if (previous?.content_hash === hash) return
-        this.deleteChunks(conversation.id)
-        const insertChunk = this.database.prepare(`
-          INSERT INTO conversation_chunks (conversation_id, message_id, chunk_index, role, content, search_text)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `)
-        const entries = [
-          { id: 'title', role: '标题', text: conversation.title },
-          ...conversation.messages.map((message) => ({ id: message.id, role: message.role, text: messageIndexText(message) })),
-        ]
-        for (const entry of entries) {
-          const chunks = chunkMessageText(entry.text)
-          chunks.forEach((chunk, index) => {
-            insertChunk.run(conversation.id, entry.id, index, entry.role, chunk, searchTokens(chunk).join(' '))
-          })
-        }
-        this.database.prepare(`
-          INSERT INTO conversation_fts(rowid, search_text)
-          SELECT rowid, search_text FROM conversation_chunks WHERE conversation_id = ?
-        `).run(conversation.id)
-      })
+    for (const conversation of searchable) this.indexConversation(conversation, workspaceById.get(conversation.workspaceId)!)
+  }
+
+  indexConversation(conversation: Conversation, workspace: Workspace): void {
+    if (conversation.messages.length === 0 || conversation.snapshotReadError) {
+      this.deleteConversation(conversation.id)
+      return
     }
+    const hash = conversationHash(conversation)
+    const previous = this.database.prepare(`
+      SELECT content_hash, workspace_id, workspace_name FROM conversation_index WHERE conversation_id = ?
+    `).get(conversation.id) as unknown as Pick<ConversationRow, 'content_hash' | 'workspace_id' | 'workspace_name'> | undefined
+    const archived = conversation.archivedAt ? 1 : 0
+    if (previous?.content_hash === hash && previous.workspace_id === workspace.id && previous.workspace_name === workspace.name) return
+    this.transaction(() => {
+      this.database.prepare(`
+        INSERT INTO conversation_index (
+          conversation_id, workspace_id, workspace_name, title, updated_at, archived, content_hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(conversation_id) DO UPDATE SET
+          workspace_id = excluded.workspace_id,
+          workspace_name = excluded.workspace_name,
+          title = excluded.title,
+          updated_at = excluded.updated_at,
+          archived = excluded.archived,
+          content_hash = excluded.content_hash
+      `).run(conversation.id, workspace.id, workspace.name, conversation.title, conversation.updatedAt, archived, hash)
+      if (previous?.content_hash === hash) return
+      this.deleteChunks(conversation.id)
+      const insertChunk = this.database.prepare(`
+        INSERT INTO conversation_chunks (conversation_id, message_id, chunk_index, role, content, search_text)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `)
+      const entries = [
+        { id: 'title', role: '标题', text: conversation.title },
+        ...conversation.messages.map((message) => ({ id: message.id, role: message.role, text: messageIndexText(message) })),
+      ]
+      for (const entry of entries) {
+        const chunks = chunkMessageText(entry.text)
+        chunks.forEach((chunk, index) => {
+          insertChunk.run(conversation.id, entry.id, index, entry.role, chunk, searchTokens(chunk).join(' '))
+        })
+      }
+      this.database.prepare(`
+        INSERT INTO conversation_fts(rowid, search_text)
+        SELECT rowid, search_text FROM conversation_chunks WHERE conversation_id = ?
+      `).run(conversation.id)
+    })
+  }
+
+  renameWorkspace(workspaceId: string, name: string): void {
+    this.database.prepare('UPDATE conversation_index SET workspace_name = ? WHERE workspace_id = ?').run(name, workspaceId)
   }
 
   searchConversations(query: string, workspaceId: string | null): ConversationSearchResult[] {

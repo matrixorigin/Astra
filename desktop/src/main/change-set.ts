@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { createReadStream } from 'node:fs'
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -9,6 +10,7 @@ import type { WorkspaceChangeSet, WorkspaceFileChange } from '@shared/types'
 const execute = promisify(execFile)
 const MAX_PATCH_BYTES = 10 * 1024 * 1024
 const MAX_LISTED_FILES = 200
+const patchLimitHint = '改动超过 10 MB，无法在应用内审阅。请在工作区查看文件改动。'
 
 export type WorkspaceTreeSnapshot = {
   repoRoot: string
@@ -89,7 +91,11 @@ export async function createWorkspaceChangeSet(
   if (!after || after.worktreeTree === baseline.worktreeTree) return null
   const pathArgs = ['--', baseline.workspaceRelative]
   const [patchResult, numstat, nameStatus] = await Promise.all([
-    git(after.repoRoot, ['diff', '--binary', '--full-index', '--no-ext-diff', '--unified=3', baseline.worktreeTree, after.worktreeTree, ...pathArgs]),
+    git(after.repoRoot, ['diff', '--binary', '--full-index', '--no-ext-diff', '--unified=3', baseline.worktreeTree, after.worktreeTree, ...pathArgs])
+      .catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && error.message.startsWith('stdout ')) return null
+        throw error
+      }),
     git(after.repoRoot, ['diff', '--numstat', '-M', baseline.worktreeTree, after.worktreeTree, ...pathArgs]),
     git(after.repoRoot, ['diff', '--name-status', '-M', baseline.worktreeTree, after.worktreeTree, ...pathArgs]),
   ])
@@ -100,10 +106,10 @@ export async function createWorkspaceChangeSet(
     additions: stats[index]?.additions || 0,
     deletions: stats[index]?.deletions || 0,
   }))
-  const patch = patchResult.stdout
-  const tooLarge = Buffer.byteLength(patch, 'utf8') > MAX_PATCH_BYTES
+  const patch = patchResult?.stdout
+  const tooLarge = patch === undefined || Buffer.byteLength(patch, 'utf8') > MAX_PATCH_BYTES
   let patchPath = ''
-  if (!tooLarge) {
+  if (!tooLarge && patch !== undefined) {
     const root = changeSetRoot()
     await mkdir(root, { recursive: true, mode: 0o700 })
     const safeId = path.basename(messageId).replace(/[^A-Za-z0-9._-]/g, '_')
@@ -120,12 +126,20 @@ export async function createWorkspaceChangeSet(
     additions: stats.reduce((total, item) => total + item.additions, 0),
     deletions: stats.reduce((total, item) => total + item.deletions, 0),
     patchPath,
-    ...(tooLarge ? { unavailableReason: '改动超过 10 MB，无法在应用内审阅。' } : {}),
+    ...(tooLarge ? { unavailableReason: patchLimitHint } : {}),
   }
 }
 
 export async function readWorkspaceChangeSetPatch(changeSet: WorkspaceChangeSet): Promise<string> {
   if (!changeSet.patchPath) throw new Error(changeSet.unavailableReason || '这次任务没有可审阅的 Diff。')
   if (!isPathInside(changeSetRoot(), changeSet.patchPath)) throw new Error('改动记录路径无效。')
-  return readFile(changeSet.patchPath, 'utf8')
+  // The inclusive end offset reads at most one byte beyond the limit.
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of createReadStream(changeSet.patchPath, { start: 0, end: MAX_PATCH_BYTES })) {
+    size += chunk.length
+    if (size > MAX_PATCH_BYTES) throw new Error(patchLimitHint)
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks, size).toString('utf8')
 }

@@ -79,6 +79,30 @@ describe('workspace change sets', () => {
     expect(await readFile(path.join(workspace, 'file.txt'), 'utf8')).toBe('after\n')
   })
 
+  it('preserves file and line totals when Git patch output exceeds the byte limit', async () => {
+    const baseline = (await captureWorkspaceTree(repo))!
+    const largeText = `${'x'.repeat(512)}\n`.repeat(22_000)
+    await writeFile(path.join(repo, 'huge.txt'), largeText)
+    const changes = (await createWorkspaceChangeSet('workspace', 'large-patch', repo, baseline))!
+    expect(changes).toMatchObject({
+      fileCount: 1, additions: 22_000, deletions: 0, patchPath: '',
+      files: [{ path: 'huge.txt', status: 'added', additions: 22_000, deletions: 0 }],
+      unavailableReason: expect.stringContaining('超过 10 MB'),
+    })
+    await expect(readWorkspaceChangeSetPatch(changes)).rejects.toThrow('请在工作区查看文件改动')
+  })
+
+  it('allows patches at the read limit and rejects one byte above it', async () => {
+    const baseline = (await captureWorkspaceTree(repo))!
+    await writeFile(path.join(repo, 'small.txt'), 'change\n')
+    const changes = (await createWorkspaceChangeSet('workspace', 'boundary-patch', repo, baseline))!
+    const limit = 10 * 1024 * 1024
+    await writeFile(changes.patchPath, 'x'.repeat(limit))
+    expect((await readWorkspaceChangeSetPatch(changes)).length).toBe(limit)
+    await writeFile(changes.patchPath, 'x'.repeat(limit + 1))
+    await expect(readWorkspaceChangeSetPatch(changes)).rejects.toThrow('超过 10 MB')
+  })
+
   it('returns no change set for non-Git directories', async () => {
     const plain = path.join(root, 'plain')
     await mkdir(plain)

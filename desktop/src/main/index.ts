@@ -52,7 +52,7 @@ import { fileAccessSnapshot, inspectDocumentsAccess, openFilesAndFoldersSettings
 import { applyWorkspacePolicy, isAllowedWorkspacePath, workspaceName } from './workspace-policy'
 import { activeWorkspaceConversationIds, applyWorkspaceMetadata, normalizeWorkspaceName, orderWorkspaces } from './workspace-metadata'
 import { WorkspaceMemoryStore } from './workspace-memory'
-import { buildWorkspaceBriefing, conversationReference, readProjectKnowledge, shouldSeedWorkspaceContext, workspaceContinuationPrompt } from './workspace-briefing'
+import { buildWorkspaceBriefing, conversationReference, readProjectKnowledge } from './workspace-briefing'
 import { collaborationContinuationPrompt, collaborationInstructionPrompt, collaborationInstructions, conversationListItem, conversationReadout, ConversationCollaborationServer, ensureCollaborationCli, referencedConversationsPrompt, validateCollaborationDispatch, type CollaborationRequest } from './conversation-collaboration'
 import { interruptRecoveredConversationRuntime, planCollaborationRecovery } from './collaboration-recovery'
 import { buildInfo } from './build-info'
@@ -105,6 +105,7 @@ protocol.registerSchemesAsPrivileged([{
 
 const store = new DesktopStore()
 let memoryStore: WorkspaceMemoryStore | null = null
+let conversationSearchInitialized = false
 let capabilityEvents: CapabilityEventStore | null = null
 let collaborationServer: ConversationCollaborationServer | null = null
 let collaborationSocket = ''
@@ -159,7 +160,7 @@ const workProcesses = new Map<string, ChildProcessWithoutNullStreams>()
 const startingTurnBaselines = new Map<string, WorkspaceTreeSnapshot>()
 const interruptedTurns = new Set<string>()
 const startingTurns = new Set<string>()
-const conversationPersistence = new ConversationPersistence(store, isConversationBusy)
+const conversationPersistence = new ConversationPersistence(store, isConversationBusy, indexConversationForSearch)
 const queuedTurnDrains = new Set<string>()
 const oauthFlows = new Map<string, AbortController>()
 const TURN_STALL_TIMEOUT_MS = Number(process.env.ASTRA_DESKTOP_TURN_STALL_MS) || 5 * 60_000
@@ -1159,6 +1160,7 @@ async function importHistory(sourcePaths: string[]): Promise<{ imported: number;
         existing.updatedAt = journal.updatedAt
       }
       existing.sourcePath = await saveAstraConversationSnapshot(existing)
+      indexConversationForSearch(existing)
       updated += 1
       continue
     }
@@ -1174,6 +1176,7 @@ async function importHistory(sourcePaths: string[]): Promise<{ imported: number;
     }
     conversation.sourcePath = await saveAstraConversationSnapshot(conversation)
     data.conversations.unshift(conversation)
+    indexConversationForSearch(conversation)
     imported += 1
   }
   data.conversations.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
@@ -1203,6 +1206,7 @@ async function importCodex(options: CodexImportOptions = {}): Promise<CodexImpor
   }
   const result = await importCodexSnapshot(data, () => store.save(), options, reportProgress)
   reportProgress({ ...latestProgress, phase: 'finalizing' })
+  await rebuildConversationSearch()
   if (options.resources?.memories !== false) {
     try {
       const imported = JSON.parse(await readFile(path.join(codexImportRoot(), 'memories.json'), 'utf8')) as {
@@ -1301,10 +1305,33 @@ async function getWorkspaceBriefing(workspaceId?: string) {
   return buildWorkspaceBriefing(workspace, memories, data.conversations, project)
 }
 
+function indexConversationForSearch(conversation: Conversation): void {
+  if (!conversationSearchInitialized) return
+  const data = store.getCurrent()
+  if (!data.conversations.some((item) => item.id === conversation.id)) return
+  const workspace = data.workspaces.find((item) => item.id === conversation.workspaceId)
+  if (!workspace) return
+  try {
+    workspaceMemories().indexConversation(conversation, workspace)
+  } catch {
+    console.warn('Could not update the local conversation search index.')
+  }
+}
+
+async function rebuildConversationSearch(): Promise<void> {
+  try {
+    await conversationPersistence.recoverImportedWorkspaces()
+    await conversationPersistence.hydrate()
+    const data = await store.load()
+    workspaceMemories().syncConversations(data.conversations, data.workspaces)
+  } catch {
+    console.warn('Could not rebuild the local conversation search index.')
+  } finally {
+    conversationSearchInitialized = true
+  }
+}
+
 async function searchConversations(query: string, allWorkspaces = false) {
-  await conversationPersistence.hydrate()
-  const data = await store.load()
-  workspaceMemories().syncConversations(data.conversations.filter((conversation) => conversation.messages.length > 0), data.workspaces)
   return workspaceMemories().searchConversations(String(query || '').slice(0, 500), allWorkspaces ? null : activeWorkspace().id)
 }
 
@@ -1777,12 +1804,10 @@ async function startTurn(
       : prompt || '请阅读这些文件，总结关键内容。'
     const codexSeed = conversation.source === 'codex' && !conversation.contextSeeded
     const branchSeed = conversation.branchSeed && !conversation.contextSeeded
-    const workspaceSeed = shouldSeedWorkspaceContext(conversation)
     const sideTaskParent = conversation.sideTask && conversation.parentId && !conversation.contextSeeded
       ? data.conversations.find((item) => item.id === conversation.parentId)
       : undefined
-    const referenceSeed = !codexSeed && !branchSeed && !workspaceSeed && !sideTaskParent && !conversation.referencesSeeded && Boolean(conversation.references?.length)
-    const briefing = workspaceSeed ? await getWorkspaceBriefing(conversation.workspaceId) : null
+    const referenceSeed = !codexSeed && !branchSeed && !sideTaskParent && !conversation.referencesSeeded && Boolean(conversation.references?.length)
     const contextualPrompt = codexSeed
       ? codexContinuationPrompt(conversation, requestText)
       : branchSeed
@@ -1791,9 +1816,7 @@ async function startTurn(
         ? sideTaskContinuationPrompt(sideTaskParent, requestText)
       : referenceSeed
         ? referencedConversationsPrompt(conversation.references || [], requestText)
-        : briefing
-          ? workspaceContinuationPrompt(briefing, conversation.references || [], requestText)
-          : requestText
+        : requestText
     let turnText = withFilePrompt(contextualPrompt, attachments)
     const now = new Date().toISOString()
     const workspace = workspaceForConversation(conversation)
@@ -1868,11 +1891,9 @@ async function startTurn(
       const priorMessages = conversation.messages.filter((message) => message.id !== pendingUserMessageId && message.id !== assistantMessageId)
       if (bound.restartedRuntime && priorMessages.length > 0 && !codexSeed && !branchSeed && !sideTaskParent) {
         const historyPrompt = codexContinuationPrompt({ ...conversation, messages: priorMessages }, requestText)
-        turnText = withFilePrompt(workspaceSeed && briefing
-          ? workspaceContinuationPrompt(briefing, conversation.references || [], historyPrompt)
-          : referenceSeed
-            ? referencedConversationsPrompt(conversation.references || [], historyPrompt)
-            : historyPrompt, attachments)
+        turnText = withFilePrompt(referenceSeed
+          ? referencedConversationsPrompt(conversation.references || [], historyPrompt)
+          : historyPrompt, attachments)
         historyReseeded = true
       }
       if (effectiveExecution.scheduledRunId) await assertScheduledRunActive(effectiveExecution.scheduledRunId)
@@ -1909,16 +1930,12 @@ async function startTurn(
     if (codexSeed || branchSeed || sideTaskParent || historyReseeded) {
       conversation.contextSeeded = true
     }
-    if (workspaceSeed) {
-      conversation.workspaceContextSeeded = true
-      if (conversation.references?.length) conversation.referencesSeeded = true
-    }
     if (referenceSeed) conversation.referencesSeeded = true
     startingTurns.delete(conversationId)
     setRunning()
     notifications.activate(turnId)
     void broadcast()
-    if (codexSeed || branchSeed || sideTaskParent || historyReseeded || workspaceSeed || referenceSeed) {
+    if (codexSeed || branchSeed || sideTaskParent || historyReseeded || referenceSeed) {
       await store.save().catch((error) => console.error('Could not save active turn metadata:', error))
     }
   } catch (error) {
@@ -2140,6 +2157,11 @@ async function updateConversationMetadata(ids: string[], input: ConversationMeta
     ))?.id || null
   }
   await store.save()
+  if (patch.archivedAt === null && patch.title === undefined) {
+    for (const conversation of targets) {
+      if (conversation) indexConversationForSearch(conversation)
+    }
+  }
   await broadcast()
 }
 
@@ -2608,11 +2630,20 @@ function desktopCommands(): DesktopCommands {
       const data = await store.load()
       const index = data.workspaces.findIndex((item) => item.id === id)
       if (index < 0) throw new Error('工作区不存在。')
-      data.workspaces[index] = applyWorkspaceMetadata(data.workspaces[index], input)
+      const original = data.workspaces[index]
+      const updated = applyWorkspaceMetadata(original, input)
+      data.workspaces[index] = updated
       data.workspaces = orderWorkspaces(data.workspaces)
       await store.save()
+      if (updated.name !== original.name) {
+        try {
+          workspaceMemories().renameWorkspace(id, updated.name)
+        } catch {
+          console.warn('Could not update the workspace name in local conversation search.')
+        }
+      }
       await broadcast()
-      return data.workspaces.find((item) => item.id === id)!
+      return updated
     },
     getWorkspaceInstructions: async (id) => {
       const data = await store.load()
@@ -3043,6 +3074,7 @@ async function addWorkspace(workspacePath: string): Promise<Workspace> {
     data.workspaces = policy.workspaces
     data.conversations = policy.conversations
     data.settings = policy.settings
+    if (policy.changed) await rebuildConversationSearch()
   }
   await store.save()
   return workspace
@@ -3075,6 +3107,7 @@ async function createWorkspace(name: string): Promise<Workspace> {
     data.workspaces = policy.workspaces
     data.conversations = policy.conversations
     data.settings = policy.settings
+    if (policy.changed) await rebuildConversationSearch()
   }
   await store.save()
   return workspace
@@ -3202,6 +3235,7 @@ if (!singleInstanceLock) {
 
   app.whenReady().then(async () => {
     registerAttachmentProtocol()
+    await rebuildConversationSearch()
     await startCollaborationServer().catch(() => undefined)
     desktopIpc.register(desktopCommands())
     await setupFeatureServices()

@@ -13,6 +13,7 @@ export class ConversationPersistence {
   constructor(
     private readonly store: DesktopStore,
     private readonly isBusy: (conversationId: string) => boolean,
+    private readonly onConversationReadOrSaved?: (conversation: Conversation) => void,
   ) {}
 
   async recoverImportedWorkspaces(): Promise<void> {
@@ -54,6 +55,7 @@ export class ConversationPersistence {
           this.applySnapshot(conversation, local.snapshot)
           conversation.astraSnapshotPath ||= astraConversationPath(conversation.id)
           this.hydratedCodex.add(conversation.id)
+          this.onConversationReadOrSaved?.(conversation)
           continue
         }
         if (!conversation.sourcePath) continue
@@ -65,6 +67,7 @@ export class ConversationPersistence {
         conversation.createdAt = snapshot.createdAt
         conversation.updatedAt = snapshot.updatedAt
         this.hydratedCodex.add(conversation.id)
+        this.onConversationReadOrSaved?.(conversation)
         continue
       }
       if (this.hydratedAstra.has(conversation.id)) continue
@@ -100,6 +103,7 @@ export class ConversationPersistence {
       conversation.sourcePath = snapshotPath
       this.applySnapshot(conversation, result.snapshot)
       this.hydratedAstra.add(conversation.id)
+      this.onConversationReadOrSaved?.(conversation)
     }
   }
 
@@ -116,8 +120,14 @@ export class ConversationPersistence {
 
   async save(conversation: Conversation): Promise<void> {
     if (conversation.snapshotReadError) throw new Error(conversation.snapshotReadError)
+    // Search must see the text and metadata captured by this save, even when the next save has started.
+    const searchable = this.onConversationReadOrSaved && {
+      ...conversation,
+      messages: conversation.messages.map((message) => ({ ...message })),
+    }
     const file = await saveAstraConversationSnapshot(conversation)
     if (conversation.source === 'codex') conversation.astraSnapshotPath = file
     else conversation.sourcePath = file
+    if (searchable) this.onConversationReadOrSaved?.(searchable)
   }
 }

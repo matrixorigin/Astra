@@ -111,7 +111,6 @@ export function applyConversationResend(
   conversation.context = undefined
   conversation.contextSeeded = false
   conversation.branchSeed = true
-  if (plan.messages.length === 0) conversation.workspaceContextSeeded = false
   conversation.resumeUnavailable = false
   return { prompt: plan.prompt || '', attachments: plan.attachments || [] }
 }

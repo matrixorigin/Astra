@@ -14,6 +14,8 @@ interface AstraConversationSnapshot {
   messages: ChatMessage[]
 }
 
+const pendingWrites = new Map<string, Promise<void>>()
+
 type SnapshotRead = { kind: 'found'; snapshot: AstraConversationSnapshot } | { kind: 'missing' | 'unreadable' }
 
 export const conversationRecoveryHint = '此会话的本地记录无法读取，原文件已保留。请检查文件权限或从备份恢复，再重试读取。'
@@ -34,11 +36,6 @@ export function isAstraConversationPath(filePath: string): boolean {
 
 export async function saveAstraConversationSnapshot(conversation: Conversation, onlyIfMissing = false): Promise<string> {
   const file = astraConversationPath(conversation.id)
-  const existing = await readAstraConversationSnapshot(file)
-  if (existing.kind === 'unreadable' || (existing.kind === 'found' && existing.snapshot.id !== conversation.id)) {
-    throw new Error(conversationRecoveryHint)
-  }
-  if (onlyIfMissing && existing.kind === 'found') return file
   const snapshot: AstraConversationSnapshot = {
     version: 1,
     source: 'astra',
@@ -49,10 +46,29 @@ export async function saveAstraConversationSnapshot(conversation: Conversation, 
     updatedAt: conversation.updatedAt,
     messages: conversation.messages,
   }
+  const serialized = `${JSON.stringify(snapshot, null, 2)}\n`
+  const write = (pendingWrites.get(file) || Promise.resolve())
+    .then(() => writeSnapshot(file, snapshot.id, serialized, onlyIfMissing))
+  const tail = write.catch(() => undefined)
+  pendingWrites.set(file, tail)
+  try {
+    await write
+    return file
+  } finally {
+    if (pendingWrites.get(file) === tail) pendingWrites.delete(file)
+  }
+}
+
+async function writeSnapshot(file: string, id: string, serialized: string, onlyIfMissing: boolean): Promise<void> {
+  const existing = await readAstraConversationSnapshot(file)
+  if (existing.kind === 'unreadable' || (existing.kind === 'found' && existing.snapshot.id !== id)) {
+    throw new Error(conversationRecoveryHint)
+  }
+  if (onlyIfMissing && existing.kind === 'found') return
   await mkdir(path.dirname(file), { recursive: true })
   const temporary = `${file}.${crypto.randomUUID()}.tmp`
   try {
-    await writeFile(temporary, `${JSON.stringify(snapshot, null, 2)}\n`, 'utf8')
+    await writeFile(temporary, serialized, 'utf8')
     if (onlyIfMissing || existing.kind === 'missing') {
       await link(temporary, file).catch((error: NodeJS.ErrnoException) => {
         if (!onlyIfMissing || error.code !== 'EEXIST') throw error
@@ -63,7 +79,6 @@ export async function saveAstraConversationSnapshot(conversation: Conversation, 
   } finally {
     await unlink(temporary).catch(() => undefined)
   }
-  return file
 }
 
 export async function readAstraConversationSnapshot(filePath: string): Promise<SnapshotRead> {

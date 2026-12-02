@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
 import path from 'node:path'
 import type { Conversation, Workspace } from '@shared/types'
 import { chunkMessageText, extractMemoryCandidates, WorkspaceMemoryStore } from '../src/main/workspace-memory'
@@ -98,6 +99,33 @@ describe('WorkspaceMemoryStore', () => {
 
     store.syncConversations([], workspaces)
     expect(store.searchConversations('', null)).toEqual([])
+  })
+
+  it.each([1, 1_000])('searches a warm projection with one SQL statement for %s conversations', (count) => {
+    store.syncConversations(Array.from({ length: count }, (_, index) => (
+      conversation(`indexed-${index}`, 'workspace-a', index === 0 ? 'unique phrase' : 'unrelated phrase')
+    )), workspaces)
+    const prepare = vi.spyOn(DatabaseSync.prototype, 'prepare')
+    try {
+      expect(store.searchConversations('unique', 'workspace-a').map((row) => row.conversationId)).toEqual(['indexed-0'])
+      expect(store.searchConversations('unique', 'workspace-a').map((row) => row.conversationId)).toEqual(['indexed-0'])
+      expect(prepare).toHaveBeenCalledTimes(2)
+    } finally {
+      prepare.mockRestore()
+    }
+  })
+
+  it('updates a single conversation and workspace label and removes its searchable content', () => {
+    const original = conversation('example', 'workspace-a', 'alpha')
+    store.indexConversation(original, workspaces[0])
+    const archived = { ...original, title: 'renamed', archivedAt: original.createdAt, messages: [message('new', 'beta')] }
+    store.indexConversation(archived, workspaces[0])
+    expect(store.searchConversations('alpha', 'workspace-a')).toEqual([])
+    expect(store.searchConversations('beta', 'workspace-a')[0]).toMatchObject({ title: 'renamed', archived: true })
+    store.renameWorkspace('workspace-a', 'New name')
+    expect(store.searchConversations('renamed', 'workspace-a')[0]?.workspaceName).toBe('New name')
+    store.deleteConversation(original.id)
+    expect(store.searchConversations('beta', 'workspace-a')).toEqual([])
   })
 
   it('removes stale Codex indexes and imported-workspace data without touching native workspaces', () => {
