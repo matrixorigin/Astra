@@ -3305,7 +3305,7 @@ pub(crate) fn prepare_model_picker_result(
         } else {
             observed_capability
         };
-    let opts = astra_turn_core::thinking_config::catalog_thinking_options(
+    let opts = astra_turn_core::thinking_config::thinking_options(
         (!entry.provider.trim().is_empty()).then_some(entry.provider.trim()),
         picker_capability,
         protocol,

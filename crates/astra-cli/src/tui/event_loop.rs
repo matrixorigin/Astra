@@ -30508,6 +30508,7 @@ mod tests {
             Some(&entry.provider),
             entry.thinking_capability.map(|value| value.as_str()),
             entry.thinking_protocol.unwrap_or_default(),
+            entry.supported_reasoning_efforts.as_deref(),
         )
         .remove(1)
         .config;
