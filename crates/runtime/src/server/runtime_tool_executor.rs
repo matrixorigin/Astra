@@ -5078,8 +5078,7 @@ impl RuntimeToolExecutor {
                 duration_ms: 0,
             }
         } else {
-            execute_tool_route_before_completion_events(&route_context, request, route, batch)
-                .await
+            execute_tool_route_before_completion_events(&route_context, request, route, batch).await
         };
         // This field is reserved for the runtime argument-preflight branch
         // above. Tool handlers and callback results cannot claim that their
