@@ -5657,7 +5657,7 @@ async fn request_scoped_mcp_cancel_reports_mcp_binding() {
     assert_eq!(metadata["runtime"]["session_manager"], "none");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn edge_dispatch_cancel_during_wait_preserves_confirmed_dispatch_fact() {
     for result in [Ok(true), Ok(false), Err("cancellation update failed")] {
         check_edge_dispatch_cancel_during_wait("bash", result, true).await;

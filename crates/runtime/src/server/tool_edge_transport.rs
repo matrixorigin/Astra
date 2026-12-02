@@ -22,6 +22,8 @@ use super::tool_transport_metadata::{
 };
 use super::tool_transport_plan::{EdgeBoundExecutionPlan, EdgeTransportAttempt};
 
+const CANCELLED_RECEIPT_READ_TIMEOUT: Duration = Duration::from_millis(250);
+
 pub(crate) async fn execute_edge_bound(
     request: ToolExecutionRequest,
     binding: &astra_runtime_env::RunBinding,
@@ -1090,7 +1092,7 @@ async fn recover_interrupted_edge_completion(
 ) -> Option<astra_tools::ToolResult> {
     let _permit = EDGE_EXACT_RESULT_READS.try_acquire().ok()?;
     let body = tokio::time::timeout(
-        Duration::from_secs(1),
+        CANCELLED_RECEIPT_READ_TIMEOUT,
         dispatch.wait_result(identity, Some(Duration::ZERO)),
     )
     .await
