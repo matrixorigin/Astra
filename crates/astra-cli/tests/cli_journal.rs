@@ -61,6 +61,51 @@ fn run_journal(root: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
+fn interrupted_digest_preserves_the_unknown_reads_from_a_legacy_round() {
+    let root = tempfile::tempdir().unwrap();
+    let _journals = JournalDirGuard::new(root.path().join("state/sessions"));
+    let sid = "08c07fee-79f3-41d0-abce-ed8fc7e08d69";
+    let owner = OwnerScope::user(local_profile_owner_id("default", None).unwrap()).unwrap();
+    let path = journal_file_path_for_owner(&owner, sid).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let read = json!({"name":"list_dir","args_preview":"fixtures/notes","ms":0,"ok":false,"disposition":"unknown"});
+    let round = json!({"type":"llm_round","ts":"t1","session_id":sid,"metadata":{"run_id":"first"},
+        "turn":2,"round":0,"tool_calls":[read,read]});
+    let terminal = json!({"type":"turn_error","ts":"t2","session_id":sid,"metadata":{"run_id":"first"},
+        "turn":2,"error":"user_interrupted"});
+    std::fs::write(path, format!("{round}\n{terminal}\n")).unwrap();
+    let output = run_journal(
+        root.path(),
+        &["digest", sid, "--format", "json", "--focus", "all"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let digest: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        digest["aggregates"]["reported_root_tool_outcomes_unknown"],
+        2
+    );
+    assert_eq!(digest["aggregates"]["reported_root_tool_calls"], 0);
+    let groups = digest["turn_errors"][0]["tool_groups"].as_array().unwrap();
+    assert_eq!(
+        groups
+            .iter()
+            .map(|g| g["unknown_count"].as_u64())
+            .collect::<Vec<_>>(),
+        [Some(1), Some(1)]
+    );
+    let text = run_journal(
+        root.path(),
+        &["digest", sid, "--format", "text", "--focus", "all"],
+    );
+    assert!(text.status.success(), "{text:?}");
+    assert!(
+        String::from_utf8(text.stdout)
+            .unwrap()
+            .contains("Listing: fixtures/notes")
+    );
+}
+
+#[test]
 fn journal_commands_share_terminal_accounting_through_the_cli() {
     let root = tempfile::tempdir().unwrap();
     let _journals = JournalDirGuard::new(root.path().join("state/sessions"));

@@ -892,7 +892,9 @@ fn subrun_identity(ev: &session_journal::JournalEvent) -> Option<SubrunIdentity>
     })
 }
 
-fn build_tool_group_rows(calls: &[session_journal::ToolCallRecord]) -> Vec<ToolGroupRow> {
+fn build_tool_group_rows<'a>(
+    calls: impl IntoIterator<Item = &'a session_journal::ToolCallRecord>,
+) -> Vec<ToolGroupRow> {
     tool_call_groups::group_tool_calls(calls)
         .into_iter()
         .map(|group| {
@@ -918,6 +920,62 @@ fn build_tool_group_rows(calls: &[session_journal::ToolCallRecord]) -> Vec<ToolG
             }
         })
         .collect()
+}
+
+/// Only identified invocations can be joined across journal carriers. An older
+/// journal with one tool-bearing round and an empty terminal can still report
+/// the calls directly from that single observation.
+fn unsettled_round_calls<'a>(
+    terminal: &session_journal::JournalEvent,
+    rounds: &[&'a session_journal::JournalEvent],
+) -> Vec<&'a session_journal::ToolCallRecord> {
+    use super::journal_diff::call_key;
+    let terminal_calls = terminal.tool_calls.as_deref().unwrap_or_default();
+    let mut settled = std::collections::HashSet::new();
+    let mut ambiguous_names = std::collections::HashSet::new();
+    for call in terminal_calls {
+        if let Some(key) = call_key(terminal, call) {
+            settled.insert(key);
+        } else {
+            ambiguous_names.insert(call.name.as_str());
+        }
+    }
+    for round in rounds {
+        for call in round
+            .tool_calls
+            .iter()
+            .flatten()
+            .filter(|call| !call.outcome_is_unknown())
+        {
+            if let Some(key) = call_key(round, call) {
+                settled.insert(key);
+            } else {
+                ambiguous_names.insert(call.name.as_str());
+            }
+        }
+    }
+    let mut extra = Vec::new();
+    for round in rounds {
+        for call in round
+            .tool_calls
+            .iter()
+            .flatten()
+            .filter(|call| call.outcome_is_unknown())
+        {
+            let distinct = match call_key(round, call) {
+                Some(key) => !ambiguous_names.contains(call.name.as_str()) && settled.insert(key),
+                None => {
+                    call.invocation_identity.is_none()
+                        && rounds.len() == 1
+                        && terminal_calls.is_empty()
+                }
+            };
+            if distinct {
+                extra.push(call);
+            }
+        }
+    }
+    extra
 }
 
 fn terminal_run_id(event: &session_journal::JournalEvent) -> Option<String> {
@@ -2303,6 +2361,31 @@ fn build_digest_with_owners(
             }
         }
     }
+    let mut error_rounds = std::collections::HashMap::new();
+    for event in events
+        .iter()
+        .filter(|e| is_root_terminal(e) && e.event_type == JournalEventType::TurnError)
+    {
+        if let Some(attempt) = event.turn.zip(producer_run_id(event)) {
+            error_rounds.entry(attempt).or_insert_with(Vec::new);
+        }
+    }
+    for event in events
+        .iter()
+        .filter(|e| e.event_type == JournalEventType::LlmRound && !is_child_producer(e))
+    {
+        if event
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| !calls.is_empty())
+            && let Some(rounds) = event
+                .turn
+                .zip(producer_run_id(event))
+                .and_then(|key| error_rounds.get_mut(&key))
+        {
+            rounds.push(event);
+        }
+    }
     let mut round_failures = std::collections::HashMap::new();
     // A conflicting projection can replay an anonymous failure. Keep the
     // greatest per-carrier multiplicity, not a sum of overlapping copies.
@@ -2517,10 +2600,19 @@ fn build_digest_with_owners(
         } else {
             None
         };
+        let extra_unknown = if ev.event_type == JournalEventType::TurnError && is_root_terminal(ev)
+        {
+            ev.turn
+                .zip(producer_run_id(ev))
+                .and_then(|key| error_rounds.remove(&key))
+                .map_or_else(Vec::new, |rounds| unsettled_round_calls(ev, &rounds))
+        } else {
+            Vec::new()
+        };
         let terminal_stats = if is_root_terminal(ev) {
             saw_root_terminal = true;
             let semantic = tool_call_stats(ev.tool_calls.as_ref());
-            let known = tool_outcomes_known(ev, semantic);
+            let known = extra_unknown.is_empty() && tool_outcomes_known(ev, semantic);
             root_tool_totals_complete &= known;
             let counts_known = tool_count_known(ev);
             root_tool_counts_complete &= counts_known;
@@ -2531,7 +2623,9 @@ fn build_digest_with_owners(
             let ledger_unknown = ledger.map_or(0, |outcomes| {
                 outcomes.unknown.saturating_add(outcomes.started_unknown)
             });
-            reported_root_tool_outcomes_unknown += u64::from(semantic.unknown.max(ledger_unknown));
+            reported_root_tool_outcomes_unknown += (u64::from(semantic.unknown)
+                + extra_unknown.len() as u64)
+                .max(u64::from(ledger_unknown));
             reported_root_tool_calls += reported_executions(ev);
             reported_root_fresh_tool_calls += u64::from(semantic.fresh);
             reported_root_noop_or_cached_tool_calls += u64::from(semantic.noop_or_cached);
@@ -2684,10 +2778,7 @@ fn build_digest_with_owners(
                         Vec::new()
                     },
                     tool_groups: if matches!(focus, DigestFocus::All) {
-                        ev.tool_calls
-                            .as_ref()
-                            .map(|calls| build_tool_group_rows(calls))
-                            .unwrap_or_default()
+                        build_tool_group_rows(ev.tool_calls.iter().flatten().chain(extra_unknown))
                     } else {
                         Vec::new()
                     },
@@ -3442,6 +3533,16 @@ pub fn print_text(d: &JournalDigest) {
                 format!("turn={:?}", e.turn).dim(),
                 e.error.as_str().red()
             );
+            for group in &e.tool_groups {
+                if group.unknown_count > 0 {
+                    stdout_println!(
+                        "      {} of {} outcomes unknown · {}",
+                        group.unknown_count,
+                        group.call_count,
+                        group.tools.join(", ").dim()
+                    );
+                }
+            }
         }
     }
     if !d.other_errors.is_empty() {
@@ -3835,6 +3936,70 @@ mod tests {
             }),
             "digest should preserve the large round-2 batch from the real session"
         );
+    }
+
+    #[test]
+    fn interrupted_digest_recovers_only_unsettled_calls_from_the_same_attempt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = JournalDirGuard::new(tmp.path());
+        let sid = "digest-interrupted-run";
+        let call = |id: &str, run: &str, disposition: &str| {
+            serde_json::json!({
+                "tool_call_id": id, "name": "list_dir", "ms": 0, "ok": disposition == "executed",
+                "disposition": disposition, "invocation_identity": {
+                    "session_id":sid,"run_id":run,"user_id":"user","turn_chain_id":"chain","invocation_id":id
+                }
+            })
+        };
+        let event = |kind: &str, run: &str, calls: Vec<serde_json::Value>| {
+            serde_json::json!({
+                "type":kind, "ts":"t", "turn":2, "round":0, "metadata":{"run_id":run}, "tool_calls":calls
+            })
+        };
+        let first = call("one", "first", "unknown");
+        let events = [
+            event(
+                "turn_error",
+                "first",
+                vec![call("two", "first", "executed")],
+            ),
+            event(
+                "llm_round",
+                "first",
+                vec![first.clone(), first, call("two", "first", "unknown")],
+            ),
+            event("llm_round", "retry", vec![call("one", "retry", "unknown")]),
+            event("turn_error", "retry", vec![]),
+            event("turn_error", "empty", vec![]),
+            event(
+                "llm_round",
+                "orphan",
+                vec![call("one", "orphan", "unknown")],
+            ),
+        ];
+        write_test_journal(
+            journal_path_for_test(sid),
+            events
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let digest = build_digest(sid, DigestFocus::All).unwrap();
+        assert_eq!(digest.aggregates.reported_root_tool_outcomes_unknown, 2);
+        let counts = |index: usize| {
+            digest.turn_errors[index]
+                .tool_groups
+                .iter()
+                .fold((0, 0), |(ok, unknown), group| {
+                    (ok + group.ok_count, unknown + group.unknown_count)
+                })
+        };
+        assert_eq!(counts(0), (1, 1));
+        assert_eq!(counts(1), (0, 1));
+        assert!(digest.turn_errors[2].tool_groups.is_empty());
+        assert!(digest.failed_tool_calls.is_empty());
     }
 
     #[test]
