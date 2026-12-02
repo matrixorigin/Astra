@@ -546,7 +546,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         // feedback, and the bounded round/tool budgets—not a lifetime quota on
         // name+arguments.
         ctx.call_counts.clear();
-        Self {
+        let mut pipeline = Self {
             ctx,
             consumed_edge,
             consecutive_empty_name: 0,
@@ -555,7 +555,23 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             action_fence_superseded: false,
             action_fence_error: None,
             slot_settlements: HashMap::new(),
-        }
+        };
+        // Exact observed callbacks already spent capacity before this dispatcher
+        // runs. Charge each fact once, independently of proposal order or batch
+        // partitioning, so no new Server work can consume their slots.
+        let observed: HashSet<_> = (0..pipeline.ctx.tool_calls.len())
+            .filter_map(|item| {
+                let slot = pipeline.resolve_slot(item);
+                if pipeline.ctx.pre_resolved_ids.contains(slot.id.as_str()) {
+                    return None;
+                }
+                pipeline
+                    .exact_edge_callback_index(&slot)
+                    .filter(|&index| !pipeline.consumed_edge[index])
+            })
+            .collect();
+        pipeline.executed_this_turn = observed.len() as u32;
+        pipeline
     }
 
     /// Return exact call IDs whose terminal event belongs to this shared

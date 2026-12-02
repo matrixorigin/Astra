@@ -452,8 +452,11 @@ limits. Several calls in one model round do not establish parallel execution and
 do not justify coaching the model that parallel execution occurred.
 
 The dispatcher counts permitted, pending Server calls against the remaining
-turn budget before executing a batch. Preparation-stage validation and permission
-rejections do not reserve a slot; observed Edge results retain their historical facts.
+turn budget before executing a batch. Exact matched, already-observed Edge calls
+are charged once before any new Server admission, independently of proposal order
+or serial/concurrent partitioning; recording them does not charge them again.
+Preparation-stage validation and permission rejections do not reserve a slot.
+Observed Edge results retain their historical facts even if they exceed the budget.
 Execution groups reuse the dispatch action identity: concurrent Server siblings
 share a `batch_id`, while serial dispatch boundaries have distinct identities.
 `round` groups model proposals independently of execution ordering. Edge overlap
