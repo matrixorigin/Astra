@@ -301,9 +301,12 @@ search that returns after cancellation retains its captured output and reports
 that execution started. A lost terminal after dispatch retains uncertainty
 about execution. The Edge delivery path derives possible side effects from the
 tool contract, so a read-only tool can have an unknown outcome without possible
-state changes. The CLI digest includes attempts with a known cancellation in
-its failure details, including those whose execution outcome remains unknown.
-Undispatched and unknown executions stay outside ledger execution failure counts.
+state changes. Replaying an unresolved invocation reuses its recorded tool
+contract. Argument-dependent built-in effects remain conservative when only an
+argument hash is available. The CLI digest includes attempts with a known
+cancellation in its failure details, including those whose execution outcome
+remains unknown. Undispatched and unknown executions stay outside ledger
+execution failure counts.
 
 A tool's concurrent batch identity comes from the scheduler that dispatched
 it. Multiple calls in one model round can span several independent batches or

@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use astra_turn_core::invocation_ledger::{InMemoryInvocationLedger, InvocationLedgerError};
 use astra_turn_types::{
-    DispatchCertainty, SemanticReadCacheKey, SemanticReadObservation,
+    DispatchCertainty, DurableToolReference, SemanticReadCacheKey, SemanticReadObservation,
     ToolInvocationCompletionSource, ToolInvocationDecision, ToolInvocationDispatchLease,
     ToolInvocationFingerprint, ToolInvocationIdentity, ToolInvocationPrepareOutcome,
     ToolInvocationRecord, ToolInvocationResultPayload, ToolInvocationState,
@@ -1367,7 +1367,7 @@ fn disposition_for_existing_record(
     let result = match record.state {
         ToolInvocationState::Prepared => return Ok(None),
         ToolInvocationState::Dispatched => pending_result(&record),
-        ToolInvocationState::OutcomeUnknown => outcome_unknown_result(&record.identity),
+        ToolInvocationState::OutcomeUnknown => outcome_unknown_result(&record),
         ToolInvocationState::Succeeded
         | ToolInvocationState::Failed
         | ToolInvocationState::Rejected => replay_terminal_record(&record)?,
@@ -1670,13 +1670,38 @@ fn pending_result(record: &ToolInvocationRecord) -> astra_tools::ToolResult {
     result
 }
 
-fn outcome_unknown_result(identity: &ToolInvocationIdentity) -> astra_tools::ToolResult {
-    invocation_state_result(
-        identity,
+fn outcome_unknown_result(record: &ToolInvocationRecord) -> astra_tools::ToolResult {
+    let read_only = match &record.fingerprint.tool {
+        DurableToolReference::BuiltIn { tool_name, .. } => {
+            // The durable record carries an arguments hash. Only name-level
+            // read contracts can be established without the original args.
+            astra_turn_core::tool::categories::registry().is_read_only_for_recovery(tool_name, None)
+        }
+        DurableToolReference::Provider { descriptor } => {
+            super::tool_invocation_decision::ToolInvocationDecisionSnapshot::from_durable(
+                &record.decision,
+            )
+            .ok()
+            .and_then(|decision| decision.provider_policy)
+            .is_some_and(|policy| &policy.descriptor == descriptor && policy.is_read_only())
+        }
+    };
+    let message = if read_only {
+        "The read-only tool may have run, but no acknowledged outcome is durable; Astra will not retry it automatically."
+    } else {
+        "The provider may have applied this logical tool invocation, but no acknowledged outcome is durable; Astra will not retry it automatically."
+    };
+    let mut result = invocation_state_result(
+        &record.identity,
         ToolInvocationState::OutcomeUnknown,
         "tool_invocation_outcome_unknown",
-        "The provider may have applied this logical tool invocation, but no acknowledged outcome is durable; Astra will not retry it automatically.",
-    )
+        message,
+    );
+    result
+        .metadata
+        .get_or_insert_default()
+        .insert("side_effects_maybe".into(), Value::Bool(!read_only));
+    result
 }
 
 fn durability_error_result(
@@ -3275,6 +3300,36 @@ mod tests {
         assert_eq!(metadata["side_effects_maybe"], true);
         assert_eq!(metadata["retryable"], false);
         assert_eq!(metadata["execution_fact"], "unknown");
+    }
+
+    #[tokio::test]
+    async fn replaying_uncertain_list_dir_retains_read_only_effect_evidence() {
+        let ledger = RuntimeToolInvocationLedger::new(None);
+        let identity = identity("uncertain-list");
+        let fingerprint = ToolInvocationFingerprint::new(
+            DurableToolReference::built_in("list_dir", "contract-v1").unwrap(),
+            &json!({"path": "."}),
+            &decision("decision-v1").decision_id,
+        )
+        .unwrap();
+        let owner = execute_owner(begin(&ledger, &identity, &fingerprint).await.unwrap());
+        let mut cancelled =
+            astra_tools::cancelled_tool_result("list_dir", false).with_execution_outcome_unknown();
+        cancelled
+            .metadata
+            .get_or_insert_default()
+            .insert("side_effects_maybe".into(), Value::Bool(false));
+        ledger.finish(&identity, &owner, cancelled).await;
+
+        let InvocationBeginDisposition::Return(resumed) =
+            begin(&ledger, &identity, &fingerprint).await.unwrap()
+        else {
+            panic!("an unresolved read must not be redispatched");
+        };
+        let fields = resumed.result.metadata.unwrap();
+        assert_eq!(fields["execution_fact"], "unknown");
+        assert_eq!(fields["side_effects_maybe"], false);
+        assert_eq!(fields["retryable"], false);
     }
 
     #[tokio::test]
