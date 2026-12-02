@@ -120,23 +120,8 @@ async fn server_lifecycle_parallel_reads_preserve_actual_results_and_pairing() {
         .filter_map(|message| message["content"].as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert_eq!(
-        prompt_content
-            .matches("\"kind\":\"tool_batch_coaching\"")
-            .count(),
-        1,
-        "actual parallel execution produces one typed feedback envelope",
-    );
-    assert_eq!(
-        prompt_content
-            .matches("2 tools executed in parallel")
-            .count(),
-        1
-    );
-    assert!(
-        !prompt_content.contains("Previous round:"),
-        "history-derived duplicate feedback is retired",
-    );
+    assert!(!prompt_content.contains("tool_batch_coaching"));
+    assert!(!prompt_content.contains("Previous round:"));
     let ids: Vec<_> = messages
         .iter()
         .filter_map(|m| m["tool_calls"].as_array())

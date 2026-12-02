@@ -104,18 +104,25 @@ pub(super) fn emit_blocked_tool_result(
     if !quiet && let Some(status_line) = blocked.status_line {
         term.emit_line(HeadlessStderrStyle::Yellow, status_line);
     }
-    let unavailable = matches!(
-        blocked.journal_kind,
-        HeadlessShortCircuitJournalKind::Unavailable
-    )
-    .then(crate::server::tool_plan_gate::plan_mode_unavailable_tool_result);
+    let result = match blocked.journal_kind {
+        HeadlessShortCircuitJournalKind::Cancelled {
+            error_kind: astra_core::ErrorKind::Cancelled,
+        } => Some(astra_tools::cancelled_tool_result(blocked.name, false)),
+        HeadlessShortCircuitJournalKind::Cancelled { error_kind } => Some(
+            astra_tools::ToolResult::error(blocked.err_msg.clone())
+                .with_failure_evidence(astra_core::ToolFailureEvidence::from_error_kind(error_kind))
+                .with_execution_not_started(),
+        ),
+        HeadlessShortCircuitJournalKind::Unavailable => {
+            Some(crate::server::tool_plan_gate::plan_mode_unavailable_tool_result())
+        }
+        _ => None,
+    };
     let (tool_msg, err_tr) = openai_tool_roundtrip_values_with_result_fields(
         blocked.id,
         blocked.name,
         &blocked.err_msg,
-        unavailable
-            .as_ref()
-            .and_then(|result| result.metadata.as_ref()),
+        result.as_ref().and_then(|result| result.metadata.as_ref()),
         astra_turn_core::tool_result_semantics::ToolResultStatus::Failed,
     );
     messages.push(tool_msg);

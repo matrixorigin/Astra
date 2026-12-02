@@ -705,6 +705,8 @@ pub enum ErrorCategory {
     SafetyGuard,
     /// Permission denied by security policy.
     PermissionDenied,
+    /// The tool attempt was cancelled.
+    Cancelled,
     /// General tool execution error.
     ToolError,
     /// Unknown or unrecognized error.
@@ -717,6 +719,7 @@ impl std::fmt::Display for ErrorCategory {
         match self {
             ErrorCategory::SafetyGuard => write!(f, "safety_guard"),
             ErrorCategory::PermissionDenied => write!(f, "permission_denied"),
+            ErrorCategory::Cancelled => write!(f, "cancelled"),
             ErrorCategory::ToolError => write!(f, "tool_error"),
             ErrorCategory::Unknown => write!(f, "unknown"),
         }
@@ -776,6 +779,7 @@ fn classify_tool_record(call: &session_journal::ToolCallRecord) -> ErrorCategory
             ErrorCategory::SafetyGuard
         }
         Some(astra_core::ErrorKind::PolicyDenied) => ErrorCategory::PermissionDenied,
+        Some(astra_core::ErrorKind::Cancelled) => ErrorCategory::Cancelled,
         Some(astra_core::ErrorKind::ToolOutcomeUnknown) => ErrorCategory::Unknown,
         Some(astra_core::ErrorKind::Unknown) | None => text_category,
         Some(_) => ErrorCategory::ToolError,
@@ -4920,14 +4924,14 @@ mod tests {
 
         let sid = "test-failed-tools-00000000-0000-0000-0000-000000000010";
         write_test_journal(journal_path_for_test(sid),
-            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"bash","ok":false,"ms":0,"error":"Error: blocked by safety guard 'shell_obfuscation': shell command contains command substitution","args_preview":"node -e \"const x = hi\""},{"name":"bash","ok":false,"ms":0,"error":"Error: Dangerous command\nSafe alternative: ...","args_preview":"ls && grep file"},{"name":"write_file","ok":true,"ms":5,"args_preview":"/tmp/out.txt"}]}"#,
+            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"bash","ok":false,"ms":0,"error":"Error: blocked by safety guard 'shell_obfuscation': shell command contains command substitution","args_preview":"node -e \"const x = hi\""},{"name":"bash","ok":false,"ms":0,"error":"Error: Dangerous command\nSafe alternative: ...","args_preview":"ls && grep file"},{"name":"read_file","ok":false,"ms":0,"error_kind":"cancelled","disposition":"rejected"},{"name":"write_file","ok":true,"ms":5,"args_preview":"/tmp/out.txt"}]}"#,
         )
         .expect("write journal");
 
         let d = build_digest(sid, DigestFocus::All).expect("digest");
-        assert_eq!(d.aggregates.observed_root_tool_failures, 2);
+        assert_eq!(d.aggregates.observed_root_tool_failures, 3);
         assert_eq!(d.aggregates.safety_guard_blocks, 1);
-        assert_eq!(d.failed_tool_calls.len(), 2);
+        assert_eq!(d.failed_tool_calls.len(), 3);
 
         let safety = d
             .failed_tool_calls
@@ -4949,6 +4953,12 @@ mod tests {
             .expect("permission_denied entry");
         assert_eq!(perm.tool, "bash");
         assert!(perm.error_preview.contains("Dangerous command"));
+        let cancelled = d
+            .failed_tool_calls
+            .iter()
+            .find(|f| f.error_category == ErrorCategory::Cancelled)
+            .expect("cancelled entry");
+        assert_eq!(cancelled.tool, "read_file");
     }
 
     #[test]

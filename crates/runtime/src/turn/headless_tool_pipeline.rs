@@ -1037,7 +1037,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                         "retryable": true,
                     })
                     .to_string();
-                    exec.tool_result_fields = Some(Map::from_iter([
+                    let mut fields = Map::from_iter([
                         ("status".to_string(), Value::String("failed".to_string())),
                         (
                             "error_kind".to_string(),
@@ -1046,7 +1046,9 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                             ),
                         ),
                         ("retryable".to_string(), Value::Bool(true)),
-                    ]));
+                    ]);
+                    astra_tools::execution_outcome::insert_not_executed_fact(&mut fields);
+                    exec.tool_result_fields = Some(fields);
                     return crate::server::runtime_tool_executor::RuntimeToolDispatchControl::Continue;
                 };
                 let delegation_model_admission =
@@ -1073,12 +1075,34 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             .collect();
         let dispatch_controls = futures_util::future::join_all(futs).await;
 
-        // Phase 3: post-process + record serially (fast, needs &mut self).
+        // Only the executor that dispatched the batch can identify its members.
+        // Edge callback records are already settled before they reach this loop.
+        let first_record = self.ctx.tool_call_records.len();
+        let mut dispatched_records = Vec::new();
         for (permitted, started) in executions.into_iter().zip(started_at) {
+            let edge_result = permitted.execution.is_edge_tool;
+            let record_index = self.ctx.tool_call_records.len();
             let mut executed =
                 self.postprocess_execution(permitted.execution, permitted.idem_key, started);
             executed.pre_tool_context = permitted.pre_tool_context;
             self.record_execution(executed).await;
+            if !edge_result
+                && self
+                    .ctx
+                    .tool_call_records
+                    .get(record_index)
+                    .is_some_and(ToolCallRecord::was_executed)
+            {
+                dispatched_records.push(record_index);
+            }
+        }
+        if dispatched_records.len() > 1 {
+            let batch_id = format!("b-{}-{first_record}", self.ctx.llm_round);
+            for index in dispatched_records {
+                let record = &mut self.ctx.tool_call_records[index];
+                record.batch_id = Some(batch_id.clone());
+                record.parallel = Some(true);
+            }
         }
         let mut continue_round = true;
         for control in dispatch_controls {
@@ -3617,6 +3641,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_observation_keeps_serial_calls_and_separate_batches_distinct() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut harness = PipelineHarness::new();
+        harness.edge_tool_round.clear();
+        harness.valid_tool_names.insert("read_file".to_string());
+        harness.tool_calls = (0..5)
+            .map(|index| {
+                let path = format!("{index}.txt");
+                std::fs::write(workspace.path().join(&path), format!("file {index}")).unwrap();
+                json!({
+                    "id": format!("read-{index}"),
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": json!({"path": path}).to_string()}
+                })
+            })
+            .collect();
+        let executor = server_executor_for_test_workspace(workspace.path(), &harness.session_id);
+        let mut pipeline = harness.pipeline_with_server_executor(0, Some(&executor));
+        assert!(pipeline.run_batch_concurrent(&[0, 1]).await);
+        assert!(pipeline.run_slot_with_control(2).await);
+        assert!(pipeline.run_batch_concurrent(&[3, 4]).await);
+        let records = &pipeline.ctx.tool_call_records;
+        assert_eq!(records.len(), 5);
+        assert!(
+            records
+                .iter()
+                .all(|record| record.ok && record.was_executed())
+        );
+        assert_eq!(records[0].batch_id, records[1].batch_id);
+        assert_eq!(records[3].batch_id, records[4].batch_id);
+        assert_ne!(records[0].batch_id, records[3].batch_id);
+        assert!(records[2].batch_id.is_none());
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.parallel)
+                .collect::<Vec<_>>(),
+            [Some(true), Some(true), None, Some(true), Some(true)]
+        );
+    }
+
+    #[tokio::test]
     async fn cancelling_unstarted_server_slot_records_shared_terminal_once() {
         let mut harness = PipelineHarness::new();
         harness.tool_calls = vec![json!({
@@ -3640,6 +3706,8 @@ mod tests {
                 .to_string()
                 .contains("cancelled before dispatch")
         );
+        assert_eq!(harness.tool_results[0]["execution_fact"], "not_executed");
+        assert_eq!(harness.tool_results[0]["error_kind"], "tool_timeout");
         let record = harness
             .tool_call_records
             .last()
@@ -3923,6 +3991,19 @@ mod tests {
             .find(|record| record.tool_call_id.as_deref() == Some("call-server-tail"))
             .expect("server tail has a typed terminal");
         assert!(!tail_record.ok);
+        assert_eq!(
+            tail_record.error_kind,
+            Some(astra_core::ErrorKind::Cancelled)
+        );
+        assert!(!tail_record.was_executed());
+        let tail_result = harness
+            .tool_results
+            .iter()
+            .find(|result| result["tool_call_id"] == "call-server-tail")
+            .expect("structured server tail result");
+        assert_eq!(tail_result["execution_fact"], "not_executed");
+        assert_eq!(tail_result["execution_started"], false);
+        assert_eq!(tail_result["error_kind"], "cancelled");
     }
 
     #[tokio::test]

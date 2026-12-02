@@ -378,31 +378,33 @@ impl DefaultToolExecutor {
             return result;
         }
         let dispatch = self.dispatch(name, args, bash_workdir.as_ref(), approval);
-        // Bash and run_script own their child timeout/cancellation paths. Do
-        // not wrap either in the generic 60s future timeout: dropping one can
-        // abandon the post-execution workspace receipt after a partial write.
-        let mut result = if name == "bash" || name == "run_script" {
+        // These handlers own their bounded timeout, cancellation and cleanup.
+        // Dropping their future here can lose the process owner's terminal result.
+        let mut result = if matches!(name, "bash" | "run_script" | "grep" | "glob") {
             dispatch.await
-        } else if let Some(token) = self.ctx.cancel_token.as_ref() {
-            tokio::select! {
-                _ = token.cancelled() => {
-                    crate::cancelled_tool_result(name, true).with_execution_outcome_unknown()
-                }
-                result = tokio::time::timeout(TOOL_TIMEOUT, dispatch) => match result {
-                    Ok(r) => r,
-                    Err(_) => ToolResult::error(format!(
-                        "Tool '{name}' timed out after {}s; its outcome is unknown and it may still have changed state. Inspect the current state before retrying.",
-                        TOOL_TIMEOUT.as_secs()
-                    )).with_execution_outcome_unknown(),
-                },
-            }
         } else {
-            match tokio::time::timeout(TOOL_TIMEOUT, dispatch).await {
-                Ok(r) => r,
-                Err(_) => ToolResult::error(format!(
+            let mut started = false;
+            let timed_dispatch = tokio::time::timeout(TOOL_TIMEOUT, async {
+                started = true;
+                dispatch.await
+            });
+            let result = if let Some(token) = self.ctx.cancel_token.as_ref() {
+                tokio::select! {
+                    _ = token.cancelled() => None,
+                    result = timed_dispatch => Some(result),
+                }
+            } else {
+                Some(timed_dispatch.await)
+            };
+            match result {
+                Some(Ok(result)) => result,
+                None if !started => crate::cancelled_tool_result(name, false),
+                None => crate::cancelled_tool_result(name, true).with_execution_outcome_unknown(),
+                Some(Err(_)) => ToolResult::error(format!(
                     "Tool '{name}' timed out after {}s; its outcome is unknown and it may still have changed state. Inspect the current state before retrying.",
                     TOOL_TIMEOUT.as_secs()
-                )).with_execution_outcome_unknown(),
+                ))
+                .with_execution_outcome_unknown(),
             }
         };
         let coordination_integrity_valid = _workspace_mutation_lease.as_ref().is_none_or(

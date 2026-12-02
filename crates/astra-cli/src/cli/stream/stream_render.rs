@@ -6805,15 +6805,24 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                                 0u64,
                             )
                         };
+                        let cancelled_before_start = || {
+                            if tokio::time::Instant::now() >= deadline_at {
+                                return unstarted(EDGE_EXECUTION_DEADLINE_UNCONFIRMED);
+                            }
+                            let result = astra_tools::cancelled_tool_result(&tool, false);
+                            (
+                                crate::edge_tools::ToolExecutionOutcome {
+                                    tool_result_fields: result.metadata,
+                                    ..crate::edge_tools::ToolExecutionOutcome::error(result.output)
+                                },
+                                0,
+                            )
+                        };
                         if expired_before_start {
                             return unstarted(EDGE_EXECUTION_DEADLINE_UNCONFIRMED);
                         }
                         if cancel_token_for_tool.is_cancelled() {
-                            return unstarted(if tokio::time::Instant::now() >= deadline_at {
-                                EDGE_EXECUTION_DEADLINE_UNCONFIRMED
-                            } else {
-                                "Cancelled before tool execution started"
-                            });
+                            return cancelled_before_start();
                         }
                         // Cancellation must settle a batch waiting on another
                         // session's capacity without claiming that its tools ran.
@@ -6825,11 +6834,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                             permit = acquire_tool_permit_or_cancel(sem, Some(&cancel_token_for_tool)) => permit,
                         };
                         let Some(_permit) = permit else {
-                            return unstarted(if tokio::time::Instant::now() >= deadline_at {
-                                EDGE_EXECUTION_DEADLINE_UNCONFIRMED
-                            } else {
-                                "Cancelled before tool execution acquired capacity"
-                            });
+                            return cancelled_before_start();
                         };
                         if stop_new_executions.is_cancelled() {
                             return unstarted("Execution admission closed after the server run ended or a callback failed; this tool was not started");

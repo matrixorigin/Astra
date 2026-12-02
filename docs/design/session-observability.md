@@ -295,6 +295,19 @@ replenish provider recovery. A missing target, failed content match, unchanged w
 `ToolInvalidArgs` kind alone cannot establish that execution never began;
 later failures retain their source-owned facts.
 
+Cancellation retains its typed cause and the execution owner's facts. An
+undispatched call is rejected with `execution_fact=not_executed`. A local
+search that returns after cancellation retains its captured output and reports
+that execution started. A lost terminal after dispatch retains uncertainty.
+The CLI digest labels known cancelled attempts separately in its failure
+details. Undispatched calls stay outside execution failure counts.
+
+A tool's concurrent batch identity comes from the scheduler that dispatched
+it. Multiple calls in one model round can span several independent batches or
+serial boundaries. A concurrent batch identifies scheduling and does not
+measure time overlap. Callback records without a scheduling observation leave
+the batch fields unset.
+
 Malformed non-critical stream events should be isolated when possible. Identity or cursor corruption should fail closed with structured error and should not corrupt durable run state.
 
 Execution inspection reports persisted run totals. Those aggregates can lag
