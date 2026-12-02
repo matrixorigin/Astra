@@ -130,11 +130,7 @@ impl DatabaseToolInvocationLedger {
         identity: &ToolInvocationIdentity,
         fingerprint: &ToolInvocationFingerprint,
     ) -> Result<ToolInvocationPreparationProbe, ToolInvocationLedgerStoreError> {
-        let row = select_record_query(identity)
-            .fetch_optional(self.pool.get())
-            .await?;
-        if let Some(row) = row {
-            let record = decode_record(&row, identity)?;
+        if let Some(record) = self.load_hot_record(identity).await? {
             if !record.fingerprint.same_tool_and_arguments(fingerprint) {
                 return Err(ToolInvocationLedgerStoreError::IdentityConflict {
                     identity: Box::new(identity.clone()),
@@ -321,13 +317,24 @@ impl DatabaseToolInvocationLedger {
         &self,
         identity: &ToolInvocationIdentity,
     ) -> Result<Option<ToolInvocationRecord>, ToolInvocationLedgerStoreError> {
-        let row = select_record_query(identity)
-            .fetch_optional(self.pool.get())
-            .await?;
-        match row {
-            Some(row) => decode_record(&row, identity).map(Some),
+        match self.load_hot_record(identity).await? {
+            Some(record) => Ok(Some(record)),
             None => self.load_archived_record(identity).await,
         }
+    }
+
+    async fn load_hot_record(
+        &self,
+        identity: &ToolInvocationIdentity,
+    ) -> Result<Option<ToolInvocationRecord>, ToolInvocationLedgerStoreError> {
+        let mut connection = CancellationSafePoolConnection::acquire(self.pool.get()).await?;
+        let row = select_record_query(identity)
+            .fetch_optional(connection.connection_mut())
+            .await?;
+        connection.release();
+        row.as_ref()
+            .map(|row| decode_record(row, identity))
+            .transpose()
     }
 
     /// Bounded, owner-scoped evidence for introspect/reflect. This is a

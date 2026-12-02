@@ -3920,10 +3920,11 @@ async fn edge_ws_result_preserves_tool_result_fields() {
 }
 
 #[tokio::test]
-async fn edge_ws_cancel_after_enqueue_reports_effect_risk_separately_from_execution() {
-    for (tool_name, args, side_effects_maybe) in [
-        ("list_dir", json!({"path": "."}), false),
-        ("bash", json!({"command": "touch file"}), true),
+async fn edge_ws_cancel_after_enqueue_preserves_the_receipt_or_effect_risk() {
+    for (tool_name, args, side_effects_maybe, receipt_available) in [
+        ("list_dir", json!({"path": "."}), false, true),
+        ("list_dir", json!({"path": "."}), false, false),
+        ("bash", json!({"command": "touch file"}), true, false),
     ] {
         let pool = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -3938,7 +3939,10 @@ async fn edge_ws_cancel_after_enqueue_reports_effect_risk_separately_from_execut
         );
         let service = ToolExecutionService::builder()
             .edge_connection_pool(pool)
-            .edge_dispatch_service(Arc::new(StaticEdgeDispatch::no_result()))
+            .edge_dispatch_service(Arc::new(StaticEdgeDispatch {
+                return_result: receipt_available,
+                ..Default::default()
+            }))
             .build();
         let mut request = request(
             tool_name,
@@ -3977,6 +3981,12 @@ async fn edge_ws_cancel_after_enqueue_reports_effect_risk_separately_from_execut
             .await
             .expect("cancelled delivery should resolve")
             .unwrap();
+        if receipt_available {
+            assert!(!result.is_error, "{result:?}");
+            assert_eq!(result.output, "ledger-result");
+            assert_eq!(result.metadata.unwrap()["transport"], "edge_ws");
+            continue;
+        }
         assert!(result.is_error, "{result:?}");
         let output: Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(output["status"], "cancelled");

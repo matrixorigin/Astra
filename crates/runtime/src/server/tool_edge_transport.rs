@@ -438,6 +438,19 @@ async fn try_edge_websocket(
             body,
         )
     };
+    let cancelled_result = || async {
+        recover_interrupted_edge_completion(
+            dispatch.as_ref(),
+            &dispatch_identity,
+            &edge.edge_agent_id,
+            plan,
+            ToolTransportKind::EdgeWs,
+        )
+        .await
+        .unwrap_or_else(|| {
+            edge_cancellation_result(request, binding, ToolTransportKind::EdgeWs, false)
+        })
+    };
     let admission = if let Some(connection_id) = connection_id {
         dispatch
             .admit_and_claim_socket_dispatch(
@@ -489,13 +502,7 @@ async fn try_edge_websocket(
                     result = wait => result,
                     _ = token.cancelled() => {
                         // An observer must not cancel another owner's dispatch.
-                        let result = recover_interrupted_edge_completion(
-                            dispatch.as_ref(), &dispatch_identity, &edge.edge_agent_id, plan,
-                            ToolTransportKind::EdgeWs,
-                        ).await.unwrap_or_else(|| edge_cancellation_result(
-                            request, binding, ToolTransportKind::EdgeWs, false,
-                        ));
-                        return EdgeTransportAttempt::Delivered(result);
+                        return EdgeTransportAttempt::Delivered(cancelled_result().await);
                     }
                 }
             } else {
@@ -659,12 +666,7 @@ async fn try_edge_websocket(
             return EdgeTransportAttempt::Delivered(result);
         }
         Err(EdgeInvocationDeliveryError::CancelledAfterEnqueue) => {
-            return EdgeTransportAttempt::Delivered(edge_cancellation_result(
-                request,
-                binding,
-                ToolTransportKind::EdgeWs,
-                false,
-            ));
+            return EdgeTransportAttempt::Delivered(cancelled_result().await);
         }
         Err(EdgeInvocationDeliveryError::Unknown(reason)) => {
             return EdgeTransportAttempt::TransportDisconnected(reason);
