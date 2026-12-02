@@ -438,17 +438,19 @@ async fn try_edge_websocket(
             body,
         )
     };
-    let cancelled_result = || async {
-        recover_interrupted_edge_completion(
-            dispatch.as_ref(),
-            &dispatch_identity,
-            &edge.edge_agent_id,
-            plan,
-            ToolTransportKind::EdgeWs,
-        )
-        .await
-        .unwrap_or_else(|| {
-            edge_cancellation_result(request, binding, ToolTransportKind::EdgeWs, false)
+    let cancelled_result = || {
+        Box::pin(async {
+            recover_interrupted_edge_completion(
+                dispatch.as_ref(),
+                &dispatch_identity,
+                &edge.edge_agent_id,
+                plan,
+                ToolTransportKind::EdgeWs,
+            )
+            .await
+            .unwrap_or_else(|| {
+                edge_cancellation_result(request, binding, ToolTransportKind::EdgeWs, false)
+            })
         })
     };
     let admission = if let Some(connection_id) = connection_id {

@@ -358,6 +358,7 @@ impl ConcurrentToolDispatch {
                 None
             }
         };
+        tokio::pin!(lookup);
         if let Some(kind) =
             interrupted().or(self.receipt_deadline.map(|_| ErrorKind::ResourceLimit))
         {
@@ -383,7 +384,6 @@ impl ConcurrentToolDispatch {
                 None => std::future::pending().await,
             }
         };
-        tokio::pin!(lookup);
         let kind = tokio::select! {
             biased;
             result = &mut lookup => {
@@ -4674,7 +4674,7 @@ impl RuntimeToolExecutor {
                     .read_receipt(
                         &request,
                         cancel_token.as_deref(),
-                        ledger.probe_for_prepare(&identity, &fingerprint),
+                        Box::pin(ledger.probe_for_prepare(&identity, &fingerprint)),
                     )
                     .await
                 {
@@ -4701,7 +4701,8 @@ impl RuntimeToolExecutor {
             // archive-aware recovery on denied admission, without
             // creating a Prepared row for a fresh call that cannot run.
             if let Some(rejection) = rejection {
-                let lookup = ledger.get(&identity);
+                // Keep the database future out of the surrounding tool future.
+                let lookup = Box::pin(ledger.get(&identity));
                 let retained = if let Some(batch) = batch.as_deref_mut() {
                     let error_kind = rejection
                         .metadata
@@ -4733,13 +4734,13 @@ impl RuntimeToolExecutor {
                 Some(probe) => {
                     let reconcile = matches!(&probe, InvocationPreparationProbe::Existing(record)
                         if record.state == astra_turn_types::ToolInvocationState::Dispatched);
-                    let resolve = ledger.prepare_for_execution_with_probe(
+                    let resolve = Box::pin(ledger.prepare_for_execution_with_probe(
                         &identity,
                         &fingerprint,
                         probe,
                         durable_decision.as_ref(),
                         validate,
-                    );
+                    ));
                     if reconcile && let Some(batch) = batch.as_deref_mut() {
                         match batch
                             .read_receipt(&request, cancel_token.as_deref(), resolve)
