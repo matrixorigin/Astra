@@ -61,7 +61,7 @@ import zhCN from 'antd/locale/zh_CN'
 import { MAX_FILE_ATTACHMENTS } from '@shared/constants'
 import { classifyFile, FILE_ACCEPT, formatFileSize, maxBytesForFile } from '@shared/files'
 import type { AutomationState, ChatMessage, CodexDetection, CodexImportOptions, CodexImportProgress, Conversation, ConversationMetadataPatch, DesktopApi, DesktopSnapshot, DocumentPreview, ExternalCapabilities, FileAttachmentInput, McpTestResult, NotificationTarget, PermissionMode, TaskCheckpoint, Workspace, WorkspaceMetadataPatch } from '@shared/types'
-import { MESSAGE_RECORDED_ERROR_CODE, VISIBLE_PERMISSION_MODES } from '@shared/types'
+import { VISIBLE_PERMISSION_MODES } from '@shared/types'
 import { DEFAULT_APPEARANCE, normalizeAppearance, resolveThemeMode, type AppearancePreferences, type ResolvedThemeMode } from '@shared/appearance'
 import { AstraMark } from './AstraMark'
 import { AppearanceSettings } from './AppearanceSettings'
@@ -1585,19 +1585,24 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange }: WorkspaceAppProps) {
     setPendingFiles([])
     setSending(true)
     followLatestRef.current = true
-    try {
-      await window.astraDesktop.sendMessage(text, files)
-    } catch (cause) {
-      const code = cause && typeof cause === 'object' && 'code' in cause
-        ? (cause as { code?: unknown }).code
-        : undefined
-      if (code !== MESSAGE_RECORDED_ERROR_CODE) {
-        setDraft(text)
-        setPendingFiles(files)
-      }
-      const errorText = cause instanceof Error ? cause.message : String(cause)
+    setError('')
+    const restoreDraft = () => {
+      setDraft((current) => current ? [draft, current].filter(Boolean).join('\n') : draft)
+      setPendingFiles((current) => [...files, ...current].slice(0, MAX_FILE_ATTACHMENTS))
+    }
+    const reportFailure = (errorText: string) => {
       setError(errorText)
       message.error(errorText)
+    }
+    try {
+      const result = await window.astraDesktop.sendMessage(text, files)
+      if (!result.ok) {
+        if (!result.recorded) restoreDraft()
+        reportFailure(result.error)
+      }
+    } catch (cause) {
+      restoreDraft()
+      reportFailure(cause instanceof Error ? cause.message : String(cause))
     } finally {
       setSending(false)
       inputRef.current?.focus()

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
@@ -17,7 +17,8 @@ const workspace = path.join(root, 'workspace')
 const otherWorkspace = path.join(root, 'other-workspace')
 const conversationRoot = path.join(userData, 'conversations', 'astra')
 const turnLog = path.join(root, 'turns.jsonl')
-const executable = path.join(appRoot, 'tests', 'fixtures', 'fake-review-astra.mjs')
+const executable = path.join(root, 'fake-review-astra.mjs')
+await copyFile(path.join(appRoot, 'tests', 'fixtures', 'fake-review-astra.mjs'), executable)
 const evidence = path.join(appRoot, 'test-evidence')
 const now = new Date().toISOString()
 await Promise.all([mkdir(workspace, { recursive: true }), mkdir(otherWorkspace, { recursive: true }), mkdir(conversationRoot, { recursive: true }), mkdir(evidence, { recursive: true })])
@@ -150,20 +151,39 @@ try {
   assert.equal(disconnected.messages.at(-1).status, 'failed')
   assert((await snapshot()).notifications.items.some((item) => item.kind === 'failed' && item.conversationId === disconnect.id))
 
-  await call('deleteConversations', [disconnect.id])
+  const submitDraft = (text) => evaluate(`(() => {
+    const input = document.querySelector('.composer-input');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, ${JSON.stringify(text)});
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`)
+  const sendDraft = () => evaluate('document.querySelector(".composer-send").click()')
+
+  const refused = await call('newConversation')
+  await submitDraft('[reject-turn]')
+  await waitFor('!document.querySelector(".composer-send").disabled', 'sendable draft')
+  await sendDraft()
+  await waitFor('document.querySelector(".error-alert")?.textContent.includes("Fixture rejected turn admission")', 'CLI admission error in composer')
+  assert.equal(await evaluate('document.querySelector(".composer-input").value'), '')
+  const refusedChat = (await snapshot()).conversations.find((item) => item.id === refused.id)
+  assert.equal(refusedChat.messages.filter((item) => item.role === 'user' && item.text === '[reject-turn]').length, 1)
+  assert.equal(refusedChat.messages.find((item) => item.role === 'assistant').status, 'failed')
+  await screenshot('composer-rejected-1440.png', 1440, 900)
+
+  await call('deleteConversations', [disconnect.id, refused.id])
+  const emptyWorkspace = await call('createWorkspace', 'offline-draft')
+  await call('activateWorkspace', emptyWorkspace.id)
   await rename(executable, `${executable}.disabled`)
   await call('refreshAuth')
-  await evaluate(`(() => {
-    const input = document.querySelector('.composer-input');
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, '保留这段发送前草稿');
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    document.querySelector('.composer-send').click();
-  })()`)
-  await waitFor('document.querySelector(".composer-input")?.value === "保留这段发送前草稿"', 'draft restored after early failure')
+  await submitDraft('保留这段发送前草稿')
+  await waitFor('!document.querySelector(".composer-send").disabled', 'sendable draft with CLI offline')
+  await sendDraft()
+  await waitFor('document.querySelector(".error-alert") && !document.querySelector(".error-alert").textContent.includes("Fixture rejected turn admission")', 'early send error in composer')
+  assert.equal(await evaluate('document.querySelector(".composer-input").value'), '保留这段发送前草稿')
+  assert(!(await snapshot()).conversations.some((item) => item.workspaceId === emptyWorkspace.id))
+  await screenshot('composer-draft-restored-390.png', 390, 844)
   await rename(`${executable}.disabled`, executable)
   await call('refreshAuth')
-
-  await call('createWorkspace', 'lifecycle-other')
+  await call('activateWorkspace', 'workspace')
   const workspaces = (await snapshot()).workspaces
   const lifecycleWorkspace = workspaces.find((item) => item.id === 'workspace')
   const work = await call('startWork', { workspaceId: lifecycleWorkspace.id, goal: 'Hold work for removal guard', doneWhen: [] })
@@ -180,7 +200,7 @@ try {
   const removalError = await evaluate(`window.astraDesktop.removeWorkspace(${JSON.stringify(lifecycleWorkspace.id)}).catch((error) => error.message)`)
   assert.match(removalError, /Stop the tasks/)
 
-  console.log(JSON.stringify({ archivedSend: true, regenerateOnce: true, usageTotal: usage.totals.total, disconnectFailed: true, draftRestored: true, workRemovalGuarded: true }))
+  console.log(JSON.stringify({ archivedSend: true, regenerateOnce: true, usageTotal: usage.totals.total, disconnectFailed: true, rejectedDraftNotDuplicated: true, draftRestored: true, workRemovalGuarded: true }))
 } finally {
   socket?.close()
   await rename(`${executable}.disabled`, executable).catch(() => undefined)

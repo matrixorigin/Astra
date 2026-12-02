@@ -49,9 +49,13 @@ input.on('line', (line) => {
   }
   if (frame.method === 'turn/start') {
     if (process.env.ASTRA_QA_TURN_LOG) appendFileSync(process.env.ASTRA_QA_TURN_LOG, `${JSON.stringify(frame.params)}\n`)
+    const prompt = (frame.params?.input || []).map((item) => item.text || '').join('\n')
+    if (prompt.includes('[reject-turn]')) {
+      send({ jsonrpc: '2.0', id: frame.id, error: { code: -32000, message: 'Fixture rejected turn admission' } })
+      return
+    }
     const turnId = `review-turn-${++sequence}`
     send({ jsonrpc: '2.0', id: frame.id, result: { turn: { id: turnId } } })
-    const prompt = (frame.params?.input || []).map((item) => item.text || '').join('\n')
     if (prompt.includes('[disconnect]')) {
       setTimeout(() => process.exit(2), 30)
     } else {

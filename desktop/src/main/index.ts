@@ -64,7 +64,6 @@ import { bindConversationThread, markQuietTurns, respondToApproval, resolveTurnE
 import { ScheduledTaskService } from './scheduled-task-service'
 import { VoiceInputService, openVoicePrivacySettings } from './speech-recognition'
 import { isThemeMode, isThemePreset } from '@shared/appearance'
-import { MESSAGE_RECORDED_ERROR_CODE } from '@shared/types'
 import { summarizeUsage } from '@shared/usage'
 import type {
   Approval,
@@ -98,6 +97,7 @@ import type {
   WorkStartInput,
   Workspace,
   WorkspaceChangeSet,
+  SendMessageResult,
 } from '@shared/types'
 
 protocol.registerSchemesAsPrivileged([{
@@ -1773,6 +1773,7 @@ async function startTurn(
   queuedMessageId?: string,
   freshRuntime = false,
   execution?: TurnExecutionContext,
+  onMessageRecorded?: () => void,
 ): Promise<void> {
   const conversationId = conversation.id
   if (conversation.snapshotReadError) throw new Error(conversation.snapshotReadError)
@@ -1869,6 +1870,7 @@ async function startTurn(
         model: effectiveExecution.model,
       }
       conversation.messages.push(assistantMessage)
+      onMessageRecorded?.()
       titleSource = prompt || `文件附件 × ${attachments.length}`
       if (conversation.title === 'New conversation') {
         conversation.title = titleSource.length > 42 ? `${titleSource.slice(0, 42)}…` : titleSource
@@ -2051,26 +2053,28 @@ async function drainQueuedMessages(conversationId: string): Promise<void> {
   }
 }
 
-async function sendMessage(text: string, files: FileAttachmentInput[] = []): Promise<void> {
-  const prompt = text.trim()
-  if (!prompt && files.length === 0) throw new Error('Enter a message or attach a file first.')
-  await conversationPersistence.hydrate()
-  let conversation = activeConversation()
-  if (conversation?.snapshotReadError) throw new Error(conversation.snapshotReadError)
-  if (!conversation || (conversation.source !== 'codex' && conversation.resumeUnavailable)) conversation = await createConversation()
-  if (conversation.source === 'codex' && conversation.resumeUnavailable) {
-    throw new Error('此 Codex 会话仅可查看。可重新导入该工作区后续聊。')
-  }
-  if (conversation.archivedAt) {
-    delete conversation.archivedAt
-    await conversationPersistence.save(conversation)
-    await store.save()
-  }
-  const attachments = await saveFileAttachments(files)
-  const shouldQueue = isConversationBusy(conversation.id)
-    || conversation.messages.some((message) => message.role === 'user' && message.status === 'queued')
-  if (shouldQueue) {
-    try {
+async function sendMessage(text: string, files: FileAttachmentInput[] = []): Promise<SendMessageResult> {
+  let recorded = false
+  const markRecorded = () => { recorded = true }
+  try {
+    const prompt = text.trim()
+    if (!prompt && files.length === 0) throw new Error('Enter a message or attach a file first.')
+    await conversationPersistence.hydrate()
+    let conversation = activeConversation()
+    if (conversation?.snapshotReadError) throw new Error(conversation.snapshotReadError)
+    if (!conversation || (conversation.source !== 'codex' && conversation.resumeUnavailable)) conversation = await createConversation()
+    if (conversation.source === 'codex' && conversation.resumeUnavailable) {
+      throw new Error('此 Codex 会话仅可查看。可重新导入该工作区后续聊。')
+    }
+    if (conversation.archivedAt) {
+      delete conversation.archivedAt
+      await conversationPersistence.save(conversation)
+      await store.save()
+    }
+    const attachments = await saveFileAttachments(files)
+    const shouldQueue = isConversationBusy(conversation.id)
+      || conversation.messages.some((message) => message.role === 'user' && message.status === 'queued')
+    if (shouldQueue) {
       const now = new Date().toISOString()
       conversation.messages.push({
         id: crypto.randomUUID(),
@@ -2081,6 +2085,7 @@ async function sendMessage(text: string, files: FileAttachmentInput[] = []): Pro
         tools: [],
         ...(attachments.length ? { attachments } : {}),
       })
+      markRecorded()
       const titleSource = prompt || `文件附件 × ${attachments.length}`
       if (conversation.title === 'New conversation') {
         conversation.title = titleSource.length > 42 ? `${titleSource.slice(0, 42)}…` : titleSource
@@ -2089,17 +2094,12 @@ async function sendMessage(text: string, files: FileAttachmentInput[] = []): Pro
       await conversationPersistence.save(conversation)
       await store.save()
       await broadcast()
-      return
-    } catch (error) {
-      if (error instanceof Error) (error as Error & { code?: string }).code = MESSAGE_RECORDED_ERROR_CODE
-      throw error
+    } else {
+      await startTurn(conversation, prompt, attachments, undefined, false, undefined, markRecorded)
     }
-  }
-  try {
-    await startTurn(conversation, prompt, attachments)
+    return { ok: true }
   } catch (error) {
-    if (error instanceof Error) (error as Error & { code?: string }).code = MESSAGE_RECORDED_ERROR_CODE
-    throw error
+    return { ok: false, error: error instanceof Error ? error.message : String(error), recorded }
   }
 }
 

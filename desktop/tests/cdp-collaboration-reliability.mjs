@@ -277,7 +277,11 @@ try {
     dispatch('origin-a', 'target-c', '同目标排队 A'),
     dispatch('origin-b', 'target-c', '同目标排队 B'),
   ])
-  assert.deepEqual([queuedA.status, queuedB.status].sort(), ['queued', 'running'])
+  await waitFor(`window.astraDesktop.getSnapshot().then((value) => {
+    const ids = ${JSON.stringify([queuedA.id, queuedB.id])};
+    const statuses = value.collaborationTasks.filter((task) => ids.includes(task.id)).map((task) => task.status).sort();
+    return statuses.join(',') === 'queued,running';
+  })`, 10_000, 'same-target tasks enter the CLI one at a time')
   await Promise.all([waitTask(queuedA.id, 'completed'), waitTask(queuedB.id, 'completed')])
 
   await evaluate('window.astraDesktop.updateSettings({ model: "scheduled-model", reasoningEffort: "high" })')

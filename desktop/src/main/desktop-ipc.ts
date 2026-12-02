@@ -41,11 +41,7 @@ export class DesktopIpc {
         try {
           return await (command as (...input: unknown[]) => Promise<unknown>)(...args)
         } catch (error) {
-          const wrapped = new Error(error instanceof Error ? error.message : String(error))
-          if (error && typeof error === 'object' && 'code' in error) {
-            (wrapped as Error & { code?: unknown }).code = (error as { code?: unknown }).code
-          }
-          throw wrapped
+          throw new Error(error instanceof Error ? error.message : String(error))
         }
       })
     }
