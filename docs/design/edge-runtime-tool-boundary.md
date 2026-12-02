@@ -150,19 +150,25 @@ lost. The same result can be retried; a different canonical result after
 credential redaction is rejected. Explicit local-only hosts continue to use
 the local ledger.
 
-Completed results can be delivered independently, including results from the
-same run. The Server consumes locally available results as they arrive and
-assembles the model-facing batch in its original request order. Each pending
-tool has a local waiter; completed outputs and progress events can coexist in
-memory while a sibling is still running. Normal waiting performs no recurring
-result reads. After the local receipt deadline or uncertain cancellation, an
-existing exact durable read may recover a callback accepted by another Server
-instance. If that read fails or the result arrives later, its outcome remains
-unconfirmed for the live turn. Final reads remain
-serialized per batch: if many results time out while the durable store is
-slow, each read gets its own one-second timeout, so the batch can wait
-proportionally longer. In local-only mode, the bounded replay cache can evict
-an already consumed receipt before its HTTP retry arrives under load.
+The Server consumes callbacks as they arrive and assembles each batch in request
+order. A received timeout or cancellation is a confirmed tool result. Only a
+missing receipt can trigger the existing exact durable recovery read. Normal
+waiting performs no database reads.
+
+For an interactive `edge_ledger` binding, the original execution stream also
+carries local tool requests for the run and its delegated children. When that
+stream closes, new calls on it are recorded as unstarted. Already dispatched
+calls share the existing ten-second receipt grace. At expiry, each missing receipt has up to one second for both queueing and
+lookup on the existing shared recovery permit. Confirmed results keep their original outcomes. An outstanding
+call without a receipt retains unknown effects. If the run needs the missing
+executor, it records the round, settles with `executor_dropped`, and releases
+the session for the next message. A server-only turn or a separately connected
+User Runner can continue when its observer disconnects.
+
+On an attached stream, independent tool deadlines can still expire at
+different times. Each ordinary timeout gets its own one-second final read.
+In local-only mode the bounded replay cache can evict a consumed receipt
+before its HTTP retry arrives under load.
 
 The Rust client sends approval, user-prompt, and provider-interaction answers
 with their original request IDs. If the connection breaks before a required

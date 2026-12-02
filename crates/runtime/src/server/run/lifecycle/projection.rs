@@ -726,6 +726,10 @@ impl super::AgenticRunLifecycleService {
         let (live_tx, _) = broadcast::channel::<Value>(LIVE_EVENT_CHANNEL_CAPACITY);
         let live_tx_for_fanout = live_tx.clone();
         let mut client_event_tx_for_fanout = AttachedStreamDelivery::new(client_event_tx.clone());
+        client_event_tx_for_fanout.executor_disconnect = host
+            .client_executor_disconnected
+            .clone()
+            .map(|token| token.drop_guard());
         let fanout_runs = self.runs_handle();
         let fanout_run_engine = self.run_engine.clone();
         let fanout_user_id = user_id.clone();
@@ -741,6 +745,9 @@ impl super::AgenticRunLifecycleService {
                 tokio::pin!(flush_deadline);
                 loop {
                     tokio::select! {
+                        _ = client_event_tx_for_fanout.executor_closed(), if client_event_tx_for_fanout.executor_disconnect.is_some() => {
+                            client_event_tx_for_fanout.detach();
+                        }
                         event = fanout_rx.recv() => {
                             let Some(event) = event else {
                                 if let Err(error) = flush_durable_live_events(
@@ -1018,7 +1025,10 @@ impl super::AgenticRunLifecycleService {
 
         (
             super::OwnedStreamDelivery {
-                event_tx,
+                client: super::ClientToolDeliverySender {
+                    events: event_tx,
+                    executor_disconnected: host.client_executor_disconnected.clone(),
+                },
                 fanout_control_tx,
                 emitted_tool_terminals,
                 host_event_bridge,

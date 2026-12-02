@@ -993,8 +993,7 @@ mod tests {
             Some(&user_cancel),
             Err(crate::cli::stream::streaming_types::TurnFailure {
                 error: crate::cli::stream::stream_render::edge_callback_detach_message(
-                    "approval",
-                    "after bounded transport retries",
+                    "The approval receipt is unconfirmed",
                     &"HTTP error: error sending request",
                 ),
                 partial: crate::PartialTurnData {
@@ -1010,11 +1009,7 @@ mod tests {
         .unwrap_err();
 
         assert!(settled.error.contains("This client detached"));
-        assert!(
-            settled
-                .error
-                .contains("not a cancellation of the server run")
-        );
+        assert!(settled.error.contains("receipt"));
         assert!(!settled.error.contains("astra session cancel"));
         assert!(!settled.error.contains("not confirmed"));
         assert!(!settled.error.contains("will be cancelled"));

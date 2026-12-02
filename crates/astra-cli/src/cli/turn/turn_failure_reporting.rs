@@ -145,7 +145,7 @@ pub(crate) fn report_admission_rejection(
         } else {
             message.push_str("  ");
             message.push_str(
-                &crate::cli::stream::streaming_types::session_stop_then_resume(session_id),
+                &crate::cli::stream::streaming_types::session_execution_recovery(session_id),
             );
             message.push('\n');
         }
@@ -856,16 +856,8 @@ mod tests {
         assert_eq!(ui.restored_inputs, vec!["list workspaces"]);
         let shown = ui.errors.join("\n");
         assert!(shown.contains("Another run still owns this session"));
-        let cancel_at = shown
-            .find("astra session cancel sess-active")
-            .expect("cancel command");
-        let resume_at = shown
-            .find("astra --resume sess-active")
-            .expect("resume command");
-        assert!(
-            cancel_at < resume_at,
-            "session cancel leaves the Session cancelled, so resume must follow it"
-        );
+        assert!(shown.contains("astra session show sess-active --execution"));
+        assert!(!shown.contains("astra session cancel"));
         assert!(!shown.contains("invalid_request"));
         assert!(!shown.contains("will be cancelled"));
     }
@@ -996,8 +988,8 @@ mod tests {
         assert_eq!(ui.restored_inputs, vec!["synthetic request"]);
         let shown = ui.errors.join("\n");
         assert!(shown.contains("Another run still owns this session"));
-        assert!(shown.contains("astra session cancel session-blocked"));
-        assert!(shown.contains("astra --resume session-blocked"));
+        assert!(shown.contains("astra session show session-blocked --execution"));
+        assert!(!shown.contains("astra session cancel"));
     }
 
     #[test]

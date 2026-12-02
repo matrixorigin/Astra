@@ -3902,6 +3902,7 @@ async fn callback_failure_and_authoritative_terminal_are_both_retained() {
             .expect("the authoritative root terminal is retained");
         assert_eq!(root.run_id, "terminal-run");
         if completed {
+            assert!(!failure.error.contains("[unknown]"), "{}", failure.error);
             assert_eq!(
                 root.status,
                 astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus::Completed

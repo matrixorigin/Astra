@@ -790,6 +790,13 @@ async fn stream_chat_sse_inner(
     let loop_result = consume_remote_turn(&mut host, &mut state).await;
     let failure_kind = loop_result.as_ref().err().map(|error| error.kind);
     let loop_failure = match loop_result {
+        // The callback diagnostic already identifies the delivery failure.
+        // An opaque HTTP response has no more specific producer error code.
+        Err(error)
+            if host.callback_client_detached && error.kind == astra_core::ErrorKind::Unknown =>
+        {
+            Some(error.message)
+        }
         Err(error) => Some(error.to_string()),
         Ok(_) => host
             .output_transport_failure

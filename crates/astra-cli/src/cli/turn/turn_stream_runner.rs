@@ -409,10 +409,11 @@ fn apply_stream_failure_local_cancellation(
 }
 
 pub(crate) fn note_interactive_callback_detach(failure: &mut crate::TurnFailure) {
-    if !failure.partial.callback_client_detached {
+    if !failure.partial.callback_client_detached || failure.partial.observed_run_terminal.is_some()
+    {
         return;
     }
-    let recovery = crate::cli::stream::streaming_types::interactive_detach_recovery(
+    let recovery = crate::cli::stream::streaming_types::session_execution_recovery(
         failure.partial.session_id.as_deref(),
     );
     if !failure.error.is_empty() {
@@ -1500,8 +1501,7 @@ mod tests {
     fn interactive_callback_detach_tells_the_user_the_server_run_remains() {
         let mut failure = crate::TurnFailure {
             error: crate::cli::stream::stream_render::edge_callback_detach_message(
-                "approval",
-                "after bounded transport retries",
+                "The approval receipt is unconfirmed",
                 &"HTTP error: error sending request",
             ),
             partial: crate::PartialTurnData {
@@ -1518,18 +1518,9 @@ mod tests {
         assert!(
             failure
                 .error
-                .contains("not a cancellation of the server run")
+                .contains("astra session show sess-active --execution")
         );
-        let cancel_at = failure
-            .error
-            .find("astra session cancel sess-active")
-            .expect("cancel command");
-        let resume_at = failure
-            .error
-            .find("astra --resume sess-active")
-            .expect("resume after session cancel");
-        assert!(cancel_at < resume_at);
-        assert!(failure.error.contains("The server run was not cancelled."));
+        assert!(!failure.error.contains("astra session cancel"));
         assert!(!failure.error.contains("cancellation settled"));
         assert!(!failure.error.contains("will be cancelled"));
     }

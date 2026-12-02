@@ -229,6 +229,9 @@ fn persist_denied_tool_result(tc: &Value, reason: Option<&str>) -> Value {
 
 #[derive(Debug, Default, Clone)]
 pub struct EdgeToolRoundDelivery {
+    /// True only when the result waiter had no receipt. A received tool timeout or
+    /// cancellation is still a confirmed result. This fact stays process-local.
+    pub receipt_missing: bool,
     pub sse_maps: Vec<Map<String, Value>>,
     pub tool_messages: Vec<Value>,
     pub persist_tool_results: Vec<Value>,
@@ -407,6 +410,7 @@ pub fn approval_denial_delivery(tc: &Value, reason: Option<&str>) -> EdgeToolRou
         .and_then(Value::as_str)
         .unwrap_or("");
     EdgeToolRoundDelivery {
+        receipt_missing: false,
         sse_maps: vec![build_tool_call_end_event(
             id,
             Value::String(denied_tool_content(reason)),
@@ -434,6 +438,7 @@ pub fn approval_timeout_delivery(tc: &Value) -> EdgeToolRoundDelivery {
         .and_then(Value::as_str)
         .unwrap_or("");
     EdgeToolRoundDelivery {
+        receipt_missing: false,
         sse_maps: vec![build_tool_call_end_event(
             id,
             Value::String(MSG_APPROVAL_LEDGER_TIMEOUT.to_string()),
@@ -497,6 +502,7 @@ async fn wait_approval_ledger_for_tool_with_journal_poll(
     let Some(context) = approval_audit else {
         let reason = "approval requires session/run context";
         return Err(EdgeToolRoundDelivery {
+            receipt_missing: false,
             sse_maps: vec![build_tool_call_end_event(
                 id,
                 Value::String(denied_tool_content(Some(reason))),
@@ -603,6 +609,7 @@ async fn wait_approval_ledger_for_tool_with_journal_poll(
         }
         CloudApprovalResult::Timeout => Err(approval_timeout_delivery(tc)),
         CloudApprovalResult::Malformed => Err(EdgeToolRoundDelivery {
+            receipt_missing: false,
             sse_maps: vec![build_tool_call_end_event(
                 id,
                 Value::String("malformed approval response (§5.5 ledger)".to_string()),
@@ -709,7 +716,8 @@ pub async fn wait_tool_result_ledger_for_tool_with_cancel(
     } else {
         take_ledger_entry(ledger, &t_key, ledger_wait).await
     };
-    let side_effects_maybe = tr_entry.is_none()
+    out.receipt_missing = tr_entry.is_none();
+    let side_effects_maybe = out.receipt_missing
         && !crate::tool::categories::registry().is_read_only_for_recovery(
             tool_name,
             Some(&normalize_llm_function_arguments(&raw_tool_arguments(tc))),

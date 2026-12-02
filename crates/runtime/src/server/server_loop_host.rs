@@ -3898,6 +3898,7 @@ pub struct ServerAgenticLoopHost {
     /// requests use that lane; ordinary child output stays on the typed live
     /// mirror.
     prefer_client_tool_delivery: bool,
+    pub(super) client_executor_disconnected: Option<CancellationToken>,
     /// Low-latency explicit run cancellation token.
     client_cancel_token: Option<Arc<CancellationToken>>,
 
@@ -6729,6 +6730,7 @@ impl ServerAgenticLoopHostBuilder {
             streaming_turn_started: false,
             interaction_sink: None,
             prefer_client_tool_delivery: false,
+            client_executor_disconnected: None,
             client_cancel_token: None,
             progress_rx,
             progress_filter,
@@ -15299,6 +15301,8 @@ impl ServerAgenticLoopHost {
         );
         fields.insert("retryable".to_string(), Value::Bool(false));
         fields.insert("executed".to_string(), Value::Null);
+        fields.insert("execution_fact".to_string(), json!("unknown"));
+        fields.insert("side_effects_maybe".to_string(), Value::Bool(true));
         EdgeToolExecResult {
             work_attribution: None,
             execution_completion: None,
@@ -15377,6 +15381,23 @@ impl ServerAgenticLoopHost {
                 };
             }
         };
+        let disconnected = self
+            .client_executor_disconnected
+            .clone()
+            .unwrap_or_default();
+        if disconnected.is_cancelled() {
+            return AdmittedToolCallOutcome {
+                results: ordered_tool_calls
+                    .iter()
+                    .map(|tc| {
+                        let (id, name, args) = parse_flat_tool_call_event(tc);
+                        self.edge_executor_offline_result(&id, &name, &args)
+                    })
+                    .collect(),
+                control: AdmittedToolCallControl::ExecutorDropped,
+                ..Default::default()
+            };
+        }
         let selected_edge_agent_id = match self.selected_edge_ledger_executor_id() {
             Ok(edge_agent_id) => edge_agent_id.to_string(),
             Err(error) => {
@@ -15735,6 +15756,10 @@ impl ServerAgenticLoopHost {
                 if results_by_id.contains_key(&request_id) {
                     continue;
                 }
+                if disconnected.is_cancelled() {
+                    control = AdmittedToolCallControl::ExecutorDropped;
+                    break 'batches;
+                }
                 if auto_approve_edge_actions || !cloud_tool_requires_approval_for_delivery(tc) {
                     executable_calls.push(*tc);
                     continue;
@@ -15788,9 +15813,16 @@ impl ServerAgenticLoopHost {
                 }
                 let approval_wait_node =
                     self.start_explain_analyze_approval_wait(&request_id, &tool_name);
-                let approval_result = self
-                    .wait_edge_approval_or_guidance(action_context, tc, effective_approval_wait)
-                    .await;
+                let approval_result = tokio::select! {
+                    result = self.wait_edge_approval_or_guidance(action_context, tc, effective_approval_wait) => result,
+                    _ = disconnected.cancelled() => {
+                        if let Some(node) = approval_wait_node.as_deref() {
+                            self.finish_explain_analyze_timed_node(node, astra_turn_types::ExplainAnalyzeOutcomeV1::Failed, Instant::now());
+                        }
+                        control = AdmittedToolCallControl::ExecutorDropped;
+                        break 'batches;
+                    }
+                };
                 // Cancellation and supersession are terminal without a durable
                 // approval settlement. Allow, deny, and timeout stay open until
                 // resolve_completed_edge_approval returns the authoritative decision.
@@ -16326,6 +16358,11 @@ impl ServerAgenticLoopHost {
                 // Persist the canonical request, not the host's later
                 // transient "already committed" projection marker.
                 let mut dispatch_event = tool_request_event.clone();
+                if disconnected.is_cancelled() {
+                    control = AdmittedToolCallControl::ExecutorDropped;
+                    stop_after_started_calls = true;
+                    break;
+                }
                 let admission = interaction_sink
                     .commit_guarded_tool_request(GuardedToolRequestCommit {
                         action_id,
@@ -16645,7 +16682,7 @@ impl ServerAgenticLoopHost {
                         ),
                     }
                 }
-                delivered_calls.push((tc, execution_deadline, frozen_work_attribution));
+                delivered_calls.push((tc, identity, execution_deadline, frozen_work_attribution));
             }
             if projected.len() > 1 {
                 concurrent_edge_batches.extend(projected.into_iter().map(|id| (id, batch_number)));
@@ -16653,53 +16690,72 @@ impl ServerAgenticLoopHost {
 
             // Consume each result as it arrives; the final model-facing batch
             // is already assembled in request order below.
+            // All in-flight receipts share one grace window when the physical
+            // executor detaches. Stopping these waits never cancels the run.
+            let receipt_stop = self
+                .client_cancel_token
+                .as_deref()
+                .map(CancellationToken::child_token)
+                .unwrap_or_default();
+            let receipt_deadline = async {
+                disconnected.cancelled().await;
+                tokio::time::sleep(astra_turn_core::edge_ledger::TOOL_RESULT_DELIVERY_GRACE).await;
+            };
+            tokio::pin!(receipt_deadline);
+            let fallback_limit = tokio::sync::Semaphore::new(1);
+            let ledger = self.edge_callback_ledger.clone();
+            let dispatch = self.edge_dispatch_service.clone();
             let mut waits = FuturesUnordered::new();
-            // Retain the existing per-batch fallback concurrency while local
-            // waiters continue to be polled during a slow durable lookup.
-            let fallback_limit = Arc::new(tokio::sync::Semaphore::new(1));
-            for (tc, execution_deadline, work_attribution) in delivered_calls {
-                let (id, tool_name, args) = parse_flat_tool_call_event(tc);
-                let identity = astra_services::multi_agent::EdgeDispatchIdentity::new(
-                    &self.user_id,
-                    &self.session_id,
-                    run_id,
-                    turn_chain_id,
-                    &id,
-                );
-                let ledger = Arc::clone(&self.edge_callback_ledger);
-                let cancel = self.client_cancel_token.clone();
-                let edge_agent_id = selected_edge_agent_id.clone();
-                let dispatch_service = self.edge_dispatch_service.clone();
-                let fallback_limit = fallback_limit.clone();
+            for (tc, identity, execution_deadline, work_attribution) in delivered_calls {
+                let fallback = (dispatch.as_deref(), &fallback_limit);
+                let ledger = &ledger;
+                let edge_agent_id = selected_edge_agent_id.as_str();
+                let cancel = &receipt_stop;
                 waits.push(async move {
                     let started = std::time::Instant::now();
                     let delivery = Self::wait_tool_result_with_dispatch(
-                        (dispatch_service.as_deref(), &fallback_limit),
-                        &ledger,
+                        fallback,
+                        ledger,
                         tc,
                         &identity,
-                        &edge_agent_id,
+                        edge_agent_id,
                         execution_deadline
                             .checked_add(astra_turn_core::edge_ledger::TOOL_RESULT_DELIVERY_GRACE)
                             .unwrap_or(execution_deadline)
                             .saturating_duration_since(Instant::now()),
-                        cancel.as_deref(),
+                        Some(cancel),
                     )
                     .await;
-                    (
-                        work_attribution,
-                        id,
-                        tool_name,
-                        args,
-                        delivery,
-                        started.elapsed(),
-                    )
+                    (work_attribution, tc, delivery, started.elapsed())
                 });
             }
-            while let Some((work_attribution, id, tool_name, args, delivery, elapsed)) =
-                waits.next().await
-            {
+            while !waits.is_empty() {
+                let (work_attribution, tc, delivery, elapsed) = tokio::select! {
+                    biased;
+                    _ = &mut receipt_deadline, if !receipt_stop.is_cancelled() => {
+                        receipt_stop.cancel();
+                        continue;
+                    }
+                    Some(result) = waits.next() => result,
+                };
                 let duration_ms = elapsed.as_millis() as u64;
+                if delivery.receipt_missing
+                    && disconnected.is_cancelled()
+                    && !self
+                        .client_cancel_token
+                        .as_deref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                {
+                    let mut unknown = self.edge_action_outcome_unknown_result(tc,
+                        "The local executor disconnected before its result could be confirmed. Inspect the effects before repeating this tool.");
+                    unknown.work_attribution = Some(work_attribution);
+                    unknown.duration_ms = duration_ms;
+                    results_by_id.insert(unknown.request_id.clone(), unknown);
+                    control = AdmittedToolCallControl::ExecutorDropped;
+                    stop_after_started_calls = true;
+                    continue;
+                }
+                let (id, tool_name, args) = parse_flat_tool_call_event(tc);
                 let delivery_sse_maps = delivery.sse_maps.clone();
                 // Preserve the raw edge observation until the canonical
                 // headless record/model boundary. `tool_messages` is already
@@ -16772,6 +16828,9 @@ impl ServerAgenticLoopHost {
         // unstarted-approval cleanup.
         if !auto_approve_edge_actions && !matches!(control, AdmittedToolCallControl::Continue) {
             let reason = match &control {
+                AdmittedToolCallControl::ExecutorDropped => {
+                    "the local executor disconnected before this action started"
+                }
                 AdmittedToolCallControl::Superseded => {
                     "newer user guidance superseded the unstarted approval"
                 }
@@ -16808,6 +16867,9 @@ impl ServerAgenticLoopHost {
                 .to_string();
             if let Some(result) = results_by_id.remove(&request_id) {
                 results.push(result);
+            } else if control == AdmittedToolCallControl::ExecutorDropped {
+                let (_, name, args) = parse_flat_tool_call_event(tc);
+                results.push(self.edge_executor_offline_result(&request_id, &name, &args));
             }
         }
 
@@ -16975,18 +17037,13 @@ impl ServerAgenticLoopHost {
         edge_agent_id: &str,
         delivery: astra_turn_core::cloud_tool_delivery::EdgeToolRoundDelivery,
     ) -> astra_turn_core::cloud_tool_delivery::EdgeToolRoundDelivery {
-        let cancelled_unknown = delivery.tool_results.iter().any(|result| {
-            result.status == "cancelled"
-                && result
-                    .tool_result_fields
-                    .as_ref()
-                    .and_then(|fields| fields.get("execution_fact"))
-                    .and_then(Value::as_str)
-                    == Some("unknown")
-        });
-        if !edge_tool_delivery_timed_out(&delivery) && !cancelled_unknown {
+        if !delivery.receipt_missing {
             return delivery;
         }
+        let cancelled_unknown = delivery
+            .tool_results
+            .iter()
+            .any(|result| result.status == "cancelled");
 
         let Some(dispatch_service) = dispatch_service else {
             return delivery;
@@ -42704,6 +42761,80 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn disconnected_executor_settles_partial_batch_without_starting_later_tools() {
+        let mut host = test_host_builder("owner", "session")
+            .with_interaction_mode(Some(RequestedTurnInteractionMode::Auto))
+            .with_execution_binding_snapshot(edge_ledger_runtime_snapshot())
+            .build();
+        let sink = install_in_memory_interaction_sink(&mut host);
+        let disconnected = CancellationToken::new();
+        host.client_executor_disconnected = Some(disconnected.clone());
+        let ledger = host.edge_callback_ledger.clone();
+        let calls = [
+            ("first", "read_file", json!({"path":"a"})),
+            ("second", "read_file", json!({"path":"b"})),
+            ("later", "write_file", json!({"path":"c","content":"x"})),
+        ].map(|(id,name,args)| json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}));
+        let context = test_edge_action_context("owner", "test-run").await;
+        let outcome = {
+            let delivery =
+                host.deliver_edge_tools_via_ledger("test-run", "test-chain", &calls, &context);
+            tokio::pin!(delivery);
+            assert!(futures_util::poll!(&mut delivery).is_pending());
+            assert_eq!(
+                sink.committed
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|ev| ev["type"] == "tool_request")
+                    .count(),
+                2
+            );
+            disconnected.cancel();
+            ledger.lock().await.insert(
+                tool_callback_key("owner", "session", "second"),
+                json!({"kind":"tool_result","body":{"status":"completed","output":"verified"}}),
+            );
+            tokio::time::timeout(
+                astra_turn_core::edge_ledger::TOOL_RESULT_DELIVERY_GRACE + Duration::from_secs(1),
+                delivery,
+            )
+            .await
+            .expect("one settlement window for the whole batch")
+        };
+        assert_eq!(outcome.control, AdmittedToolCallControl::ExecutorDropped);
+        let [missing, received, unstarted] = outcome.results.as_slice() else {
+            panic!("expected all three tool outcomes")
+        };
+        assert_eq!(
+            missing.tool_result_fields.as_ref().unwrap()["execution_fact"],
+            "unknown"
+        );
+        assert_eq!(
+            missing.tool_result_fields.as_ref().unwrap()["retryable"],
+            false
+        );
+        assert_eq!(received.output, "verified");
+        assert_eq!(
+            unstarted.tool_result_fields.as_ref().unwrap()["execution_started"],
+            false
+        );
+        let next = host
+            .deliver_edge_tools_via_ledger("test-run", "test-chain", &calls[2..], &context)
+            .await;
+        assert_eq!(next.control, AdmittedToolCallControl::ExecutorDropped);
+        assert_eq!(
+            sink.committed
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|ev| ev["type"] == "tool_request")
+                .count(),
+            2
+        );
+    }
+
     #[tokio::test]
     async fn edge_read_batch_dispatches_all_requests_before_accepting_results() {
         for write_approval in [None, Some(true), Some(false)] {
@@ -43498,24 +43629,29 @@ mod tests {
             "type": "function",
             "function": {"name": "read_file", "arguments": r#"{"path":"a.rs"}"#}
         });
-        // A local result must finish without any durable read.
-        let local_ledger = Arc::new(TokioMutex::new(HashMap::new()));
-        local_ledger.lock().await.insert(
-            astra_turn_core::edge_ledger::tool_callback_key(&identity),
-            json!({"kind": "tool_result", "body": &body}),
-        );
-        let local = ServerAgenticLoopHost::wait_tool_result_with_dispatch(
-            (Some(&dispatch), &fallback_limit),
-            &local_ledger,
-            &tool_call,
-            &identity,
-            "edge-1",
-            Duration::from_secs(1),
-            None,
-        )
-        .await;
-        assert_eq!(local.tool_results[0].status, "completed");
-        assert_eq!(dispatch.wait_count.load(Ordering::SeqCst), 0);
+        // A tool can itself time out or be cancelled with uncertain effects.
+        // Receiving that result settles delivery without a database lookup.
+        for status in ["completed", "timed_out", "cancelled"] {
+            let local_ledger = Arc::new(TokioMutex::new(HashMap::new()));
+            let received = json!({"status": status, "output": "from this executor", "execution_fact": "unknown"});
+            local_ledger.lock().await.insert(
+                astra_turn_core::edge_ledger::tool_callback_key(&identity),
+                json!({"kind": "tool_result", "body": received}),
+            );
+            let local = ServerAgenticLoopHost::wait_tool_result_with_dispatch(
+                (Some(&dispatch), &fallback_limit),
+                &local_ledger,
+                &tool_call,
+                &identity,
+                "edge-1",
+                Duration::from_secs(1),
+                None,
+            )
+            .await;
+            assert_eq!(local.tool_results[0].status, status);
+            assert!(!local.receipt_missing);
+            assert_eq!(dispatch.wait_count.load(Ordering::SeqCst), 0);
+        }
 
         let wait = ServerAgenticLoopHost::wait_tool_result_with_dispatch(
             (Some(&dispatch), &fallback_limit),

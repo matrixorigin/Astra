@@ -1410,13 +1410,10 @@ struct EdgeCallbackFailure {
 }
 
 pub(crate) fn edge_callback_detach_message(
-    operation: &str,
-    delivery: &str,
+    summary: &str,
     details: &impl std::fmt::Display,
 ) -> String {
-    format!(
-        "Astra could not settle the {operation} callback {delivery}. This client detached; that is not a cancellation of the server run. An unacknowledged callback does not establish the server run's final state. Details: {details}"
-    )
+    format!("{summary}. This client detached.\n{details}")
 }
 
 fn edge_callback_error_details(error: &astra_thin_client::ThinClientError) -> String {
@@ -3145,31 +3142,14 @@ impl CliSseEdgeHost<'_> {
 
     fn mark_edge_callback_failure(
         &mut self,
-        operation: &str,
+        summary: &str,
         run_id: &str,
         error: &astra_thin_client::ThinClientError,
     ) {
         if self.callback_failure.is_none() {
             let kind = edge_callback_error_kind(error);
-            let delivery = if error.is_transport() {
-                "after bounded transport retries"
-            } else if matches!(error, astra_thin_client::ThinClientError::Api { .. }) {
-                "because the callback endpoint returned an HTTP error"
-            } else {
-                "because the callback response could not be validated"
-            };
-            let message = if matches!(
-                error,
-                astra_thin_client::ThinClientError::CallbackBookkeepingFailed(_)
-            ) {
-                edge_callback_error_details(error)
-            } else {
-                edge_callback_detach_message(
-                    operation,
-                    delivery,
-                    &edge_callback_error_details(error),
-                )
-            };
+            let message =
+                edge_callback_detach_message(summary, &edge_callback_error_details(error));
             self.callback_failure = Some(EdgeCallbackFailure { message, kind });
             self.callback_failure_run_id = (!run_id.trim().is_empty()).then(|| run_id.to_string());
         }
@@ -3178,71 +3158,46 @@ impl CliSseEdgeHost<'_> {
         }
     }
 
-    fn handle_post_tool_result_error(
-        &mut self,
-        run_id: &str,
-        e: &astra_thin_client::ThinClientError,
-    ) {
-        if is_edge_auth_failure(e) {
-            self.mark_edge_auth_failure(run_id);
-            return;
-        }
-        self.mark_edge_callback_failure("tool-result", run_id, e);
-    }
-
     fn record_tool_result_callback_failures(
         &mut self,
         failures: &[(String, String, astra_thin_client::ThinClientError)],
     ) {
-        let Some(primary) = failures
-            .iter()
-            .find(|(_, _, error)| is_edge_auth_failure(error))
-            .or_else(|| {
-                failures.iter().find(|(_, _, error)| {
-                    edge_callback_error_kind(error) == astra_core::ErrorKind::ContractViolation
-                })
-            })
-            .or_else(|| {
-                failures.iter().find(|(_, _, error)| {
-                    edge_callback_error_kind(error) == astra_core::ErrorKind::DatabaseError
-                })
-            })
-            .or_else(|| failures.first())
-        else {
-            return;
-        };
-        let auth_failure = is_edge_auth_failure(&primary.2);
-        let kind = if auth_failure {
-            astra_core::ErrorKind::Auth
-        } else {
-            edge_callback_error_kind(&primary.2)
-        };
-        self.handle_post_tool_result_error(&primary.0, &primary.2);
-        let failure = self
-            .callback_failure
-            .get_or_insert_with(|| EdgeCallbackFailure {
-                message: EDGE_AUTH_FAILURE_MESSAGE.to_string(),
-                kind: astra_core::ErrorKind::Auth,
-            });
         let priority = |kind| match kind {
             astra_core::ErrorKind::Auth => 3,
             astra_core::ErrorKind::ContractViolation => 2,
             astra_core::ErrorKind::DatabaseError => 1,
             _ => 0,
         };
-        if priority(kind) > priority(failure.kind) {
-            failure.kind = kind;
-            if auth_failure {
-                failure
-                    .message
-                    .insert_str(0, &format!("{}\n", EDGE_AUTH_FAILURE_MESSAGE));
-            }
-            if !primary.0.trim().is_empty() {
-                self.callback_failure_run_id = Some(primary.0.clone());
-            }
-        }
-        failure.message.push_str("\nTool-result callback issues:");
         for (run_id, request_id, error) in failures {
+            let auth = is_edge_auth_failure(error);
+            let kind = if auth {
+                self.mark_edge_auth_failure(run_id);
+                astra_core::ErrorKind::Auth
+            } else {
+                edge_callback_error_kind(error)
+            };
+            if self
+                .callback_failure
+                .as_ref()
+                .is_none_or(|old| priority(kind) > priority(old.kind))
+                && !run_id.trim().is_empty()
+            {
+                self.callback_failure_run_id = Some(run_id.clone());
+            }
+            let failure = self.callback_failure.get_or_insert_with(|| EdgeCallbackFailure {
+                message: if auth { EDGE_AUTH_FAILURE_MESSAGE.into() } else {
+                    "Tool-result delivery was interrupted. This client detached. Check the recorded effects before repeating an action.".into()
+                },
+                kind,
+            });
+            if priority(kind) > priority(failure.kind) {
+                failure.kind = kind;
+                if auth {
+                    failure
+                        .message
+                        .insert_str(0, &format!("{EDGE_AUTH_FAILURE_MESSAGE}\n"));
+                }
+            }
             let safe_run =
                 astra_text_utils::credential_redaction::redact_credentials_for_display_streaming(
                     run_id,
@@ -3261,6 +3216,11 @@ impl CliSseEdgeHost<'_> {
             failure.message.push_str(&format!(
                 "\nrun={safe_run:?}, request={safe_request:?}: {details}"
             ));
+        }
+        if !failures.is_empty()
+            && let Some(token) = self.cancel_token
+        {
+            token.cancel();
         }
     }
 
@@ -3283,7 +3243,7 @@ impl CliSseEdgeHost<'_> {
             }
             true
         } else {
-            self.mark_edge_callback_failure("approval", run_id, e);
+            self.mark_edge_callback_failure("The approval receipt is unconfirmed", run_id, e);
             false
         }
     }
@@ -3846,7 +3806,7 @@ impl CliSseEdgeHost<'_> {
             self.tool_result_identities.remove(&request.request_id);
             let message = "Conflicting owner scope for an Edge tool request".to_string();
             self.mark_edge_callback_failure(
-                "tool identity",
+                "The tool request has conflicting owners",
                 "",
                 &astra_thin_client::ThinClientError::SseParse(message.clone()),
             );
@@ -12385,19 +12345,17 @@ mod tests {
             client.get(server.uri()).send().await.expect_err("timeout"),
         );
         let message = edge_callback_detach_message(
-            "approval",
-            "after bounded transport retries",
+            "The approval receipt is unconfirmed",
             &super::edge_callback_error_details(&error),
         );
 
-        assert!(message.contains("after bounded transport retries"));
         assert_eq!(
             edge_callback_error_kind(&error),
             astra_core::ErrorKind::Unknown
         );
         assert!(message.contains("This client detached"));
-        assert!(message.contains("not a cancellation of the server run"));
-        assert!(message.contains("does not establish the server run's final state"));
+        assert!(message.contains("receipt"));
+        assert!(message.contains("unconfirmed"));
         assert!(!message.contains("astra session cancel"));
         assert!(!message.contains("will be cancelled"));
         assert!(!message.contains("fail-closed"));
@@ -12478,12 +12436,11 @@ mod tests {
             };
             assert_eq!(edge_callback_error_kind(&error), kind, "{status}: {body}");
             let message = edge_callback_detach_message(
-                "tool-result",
-                "because the callback endpoint returned an HTTP error",
+                "The tool-result receipt is unconfirmed",
                 &super::edge_callback_error_details(&error),
             );
             assert!(message.contains(&status.to_string()));
-            assert!(message.contains("not a cancellation of the server run"));
+            assert!(message.contains("receipt"));
             assert!(!message.contains("rejected its durable lifecycle state"));
             assert!(!message.contains("<html>"));
             if kind == astra_core::ErrorKind::ContractViolation {
@@ -12644,8 +12601,8 @@ mod tests {
                 apply_edge_callback_failure_result(&mut accum, host.callback_failure.clone());
                 assert_eq!(accum.error_kind, Some(expected_kind));
                 let final_message = accum.error_message.unwrap();
-                assert!(final_message.contains("not a cancellation of the server run"));
-                assert!(final_message.contains("waf-test-123"));
+                assert!(final_message.contains("This client detached"));
+                assert_eq!(final_message.matches("waf-test-123").count(), 1);
                 assert!(!final_message.contains("<html>"));
                 assert!(!final_message.contains("rejected its durable lifecycle state"));
             }

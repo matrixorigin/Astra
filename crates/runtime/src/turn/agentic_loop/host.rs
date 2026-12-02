@@ -350,6 +350,8 @@ pub(crate) fn complete_turn_phase_at<H: AgenticLoopHost>(
 pub enum AdmittedToolCallControl {
     #[default]
     Continue,
+    /// A requested tool lost its bound executor. Settle this round before releasing the run.
+    ExecutorDropped,
     /// A newer durable user intent won action admission. No call in the
     /// rejected batch (or any later batch) was started.
     Superseded,

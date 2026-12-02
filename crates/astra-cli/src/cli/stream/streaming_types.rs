@@ -531,11 +531,14 @@ pub(crate) fn session_stop_then_resume(session_id: Option<&str>) -> String {
     )
 }
 
-/// Interactive detach did not request server cancellation.
-pub(crate) fn interactive_detach_recovery(session_id: Option<&str>) -> String {
+/// Checking a live owner is read-only and preserves the current session and draft.
+pub(crate) fn session_execution_recovery(session_id: Option<&str>) -> String {
+    let session = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("<session_id>");
     format!(
-        "The server run was not cancelled. {}",
-        session_stop_then_resume(session_id)
+        "Check progress with `astra session show {session} --execution`. Continue in this session when the run ends."
     )
 }
 
