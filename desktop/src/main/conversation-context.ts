@@ -69,6 +69,7 @@ export function findEmptyConversation(
     && !conversation.archivedAt
     && conversation.messages.length === 0
     && !conversation.resumeUnavailable
+    && !conversation.snapshotReadError
     && !busyIds.has(conversation.id)
     && conversation.id === activeConversationId
   )) || conversations.find((conversation) => (
@@ -78,6 +79,7 @@ export function findEmptyConversation(
     && !conversation.archivedAt
     && conversation.messages.length === 0
     && !conversation.resumeUnavailable
+    && !conversation.snapshotReadError
     && !busyIds.has(conversation.id)
   ))
 }
@@ -95,6 +97,7 @@ export function normalizeEmptyConversations(
   }
   const normalized = conversations.filter((conversation) => (
     conversation.messages.length > 0
+    || Boolean(conversation.snapshotReadError)
     || Boolean(conversation.scheduledRunId)
     || busyIds.has(conversation.id)
     || keepEmptyIds.has(conversation.id)

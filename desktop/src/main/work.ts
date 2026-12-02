@@ -16,11 +16,10 @@ export interface WorkObservationContext {
 export interface WorkLaunchResult {
   record: WorkRecord
   process: ChildProcessWithoutNullStreams
-  stderr: () => string
 }
 
 export interface WorkLaunchCallbacks {
-  onExit?: (record: WorkRecord, code: number | null, signal: NodeJS.Signals | null, stderr: string) => void
+  onExit?: (record: WorkRecord, code: number | null, signal: NodeJS.Signals | null) => void
 }
 
 function object(value: unknown): JsonObject {
@@ -105,15 +104,12 @@ export function extractWorkId(value: unknown, stdout = ''): string {
   return match?.[1] || ''
 }
 
-function statusFromDelivery(deliveryStatus: string, activity: WorkActivity | undefined): WorkStatus {
-  if (deliveryStatus === 'ready_for_review') return 'ready_for_review'
-  if (activity === 'working') return 'running'
-  if (activity === 'waiting') return 'waiting'
-  if (activity === 'paused') return 'paused'
+const workStatuses = new Set<WorkStatus>(['running', 'waiting', 'paused', 'blocked', 'ready_for_review', 'completed', 'failed', 'unknown'])
+
+function statusFromDelivery(deliveryStatus: string): WorkStatus {
   if (deliveryStatus === 'verification_required' || deliveryStatus === 'branch_basis_out_of_date' || deliveryStatus === 'subject_unavailable') return 'blocked'
   if (deliveryStatus.includes('fail') || deliveryStatus.includes('error')) return 'failed'
-  if (deliveryStatus) return 'unknown'
-  return activity === 'idle' ? 'blocked' : 'unknown'
+  return workStatuses.has(deliveryStatus as WorkStatus) ? deliveryStatus as WorkStatus : 'unknown'
 }
 
 function normalizeTaskStatus(value: unknown): WorkTaskStatus {
@@ -181,7 +177,12 @@ export function normalizeWorkRecord(value: unknown, context: WorkObservationCont
   const graph = source.task_graph || source.taskGraph || report.task_graph || report.taskGraph
   const now = new Date().toISOString()
   const activity = context.activity || context.existing?.activity || 'unknown'
-  const deliveryStatus = firstText(delivery, ['status']) || firstText(overview, ['delivery_status']) || context.existing?.deliveryStatus || ''
+  const currentDelivery = firstText(delivery, ['status']) || firstText(overview, ['delivery_status'])
+  const deliveryStatus = currentDelivery || context.existing?.deliveryStatus || ''
+  const cliStatus = firstText(overview, ['status']) || firstText(report, ['status'])
+  const status = workStatuses.has(cliStatus as WorkStatus)
+    ? cliStatus as WorkStatus
+    : currentDelivery ? statusFromDelivery(currentDelivery) : context.existing?.status || 'unknown'
   const branchId = firstText(branch, ['branch_id', 'branchId']) || context.existing?.branchId
   const goalText = firstText(goal, ['goal', 'objective', 'statement'])
     || firstText(overview, ['goal', 'objective'])
@@ -195,10 +196,11 @@ export function normalizeWorkRecord(value: unknown, context: WorkObservationCont
     workspaceId: context.workspaceId,
     goal: goalText,
     doneWhen: doneWhen.length > 0 ? doneWhen : context.existing?.doneWhen || context.doneWhen || [],
-    status: statusFromDelivery(deliveryStatus, activity),
+    status,
     activity,
+    processNote: context.existing?.processNote,
     deliveryStatus: deliveryStatus || undefined,
-    summary: firstText(finding, ['fact_code', 'cause_code']) || context.existing?.summary,
+    summary: firstText(finding, ['cause_code', 'fact_code']) || context.existing?.summary,
     branch: branchId || context.existing?.branch,
     branchId,
     totalCriteria: number(delivery.required_criterion_count) ?? context.existing?.totalCriteria,
@@ -246,7 +248,7 @@ function launchWorkProcess(
           settled = true
           if (launchTimer) clearTimeout(launchTimer)
           launchedRecord = { ...initial, id: parsed.workId, branchId: parsed.branchId, branch: parsed.branchId }
-          resolve({ record: launchedRecord, process: child, stderr: () => stderr })
+          resolve({ record: launchedRecord, process: child })
         }
         newline = buffer.indexOf('\n')
       }
@@ -258,7 +260,7 @@ function launchWorkProcess(
         fail(new Error(stderr.trim() || `Astra Work 启动失败（${code ?? signal ?? 'unknown'}）。`))
         return
       }
-      if (launchedRecord) callbacks.onExit?.(launchedRecord, code, signal, stderr)
+      if (launchedRecord) callbacks.onExit?.(launchedRecord, code, signal)
     })
     launchTimer = setTimeout(() => fail(new Error('Astra Work 启动超时，未返回 Work ID。')), 15_000)
   })
@@ -282,14 +284,12 @@ export async function launchAstraWorkStart(
     workspaceId,
     goal,
     doneWhen,
-    status: 'running',
+    status: 'unknown',
     activity: 'working',
-    deliveryStatus: 'criteria_not_accepted',
     tasks: [],
     artifacts: [],
     createdAt: now,
     updatedAt: now,
-    lastSyncedAt: now,
   }
   return launchWorkProcess(executable, workspacePath, args, initial, callbacks)
 }
@@ -305,10 +305,9 @@ export async function launchAstraWorkContinue(
   if (!normalized) throw new Error('请输入要继续任务的说明。')
   const initial: WorkRecord = {
     ...existing,
-    status: 'running',
     activity: 'working',
+    processNote: undefined,
     updatedAt: new Date().toISOString(),
-    lastSyncedAt: new Date().toISOString(),
   }
   return launchWorkProcess(executable, workspacePath, ['work', 'continue', existing.id, normalized], initial, callbacks)
 }

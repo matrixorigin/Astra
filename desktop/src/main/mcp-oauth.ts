@@ -1,6 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto'
 import http from 'node:http'
-import type { McpOAuthConfigurationInput } from '@shared/types'
+import { realpath, stat } from 'node:fs/promises'
+import type { McpOAuthConfigurationInput, Workspace } from '@shared/types'
+import { configureMcpCredential } from './mcp'
 
 interface OAuthDependencies {
   openExternal: (url: string) => Promise<unknown>
@@ -11,6 +13,46 @@ interface OAuthDependencies {
 interface OAuthToken {
   accessToken: string
   tokenType: string
+}
+
+const workspaceUnavailable = '发起授权的工作区已删除或不可用。请重新选择工作区后授权。'
+
+async function oauthWorkspaceIdentity(directory: string): Promise<{ path: string; device: bigint; inode: bigint }> {
+  try {
+    const resolved = await realpath(directory)
+    const entry = await stat(resolved, { bigint: true })
+    if (entry.isDirectory()) return { path: resolved, device: entry.dev, inode: entry.ino }
+  } catch {
+    throw new Error(workspaceUnavailable)
+  }
+  throw new Error(workspaceUnavailable)
+}
+
+export async function authorizeAndSaveMcpOAuth(
+  input: McpOAuthConfigurationInput,
+  workspace: Workspace | undefined,
+  findWorkspace: (id: string) => Workspace | undefined,
+  dependencies: OAuthDependencies,
+): Promise<string> {
+  const target = input.scope === 'project' && workspace ? { id: workspace.id, path: workspace.path } : undefined
+  if (input.scope === 'project' && (!target || workspace?.available === false)) throw new Error(workspaceUnavailable)
+  const directory = target ? await oauthWorkspaceIdentity(target.path) : undefined
+  const token = await authorizeMcpOAuth(input.oauth, dependencies)
+  if (dependencies.signal?.aborted) throw abortError()
+  if (target && directory) {
+    const identity = await oauthWorkspaceIdentity(target.path)
+    const current = findWorkspace(target.id)
+    if (!current || current.path !== target.path || current.available === false
+      || identity.path !== directory.path || identity.device !== directory.device || identity.inode !== directory.inode) {
+      throw new Error(workspaceUnavailable)
+    }
+  }
+  if (dependencies.signal?.aborted) throw abortError()
+  await configureMcpCredential(directory?.path || '', {
+    ...input,
+    credential: { kind: 'auth_token', name: 'auth_token', value: token.accessToken },
+  })
+  return token.tokenType
 }
 
 function oauthUrl(value: string, label: string): URL {

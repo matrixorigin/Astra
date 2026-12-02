@@ -425,8 +425,6 @@ export function MessageView({
   checkpointBusy,
   onResumeCheckpoint,
   onBranchCheckpoint,
-  onRestoreCheckpoint,
-  onChanged,
   onEditMessage,
   onRegenerateMessage,
   onBranchMessage,
@@ -443,8 +441,6 @@ export function MessageView({
   checkpointBusy?: boolean
   onResumeCheckpoint?: (checkpoint: TaskCheckpoint) => void
   onBranchCheckpoint?: (checkpoint: TaskCheckpoint) => void
-  onRestoreCheckpoint?: (checkpoint: TaskCheckpoint) => void
-  onChanged: () => void | Promise<void>
   onEditMessage?: (message: ChatMessage) => void
   onRegenerateMessage?: (message: ChatMessage) => void
   onBranchMessage?: (message: ChatMessage) => void
@@ -493,14 +489,13 @@ export function MessageView({
         ) : message.tools.length > 0 && (
           <ToolList tools={message.tools} streaming={message.status === 'streaming'} />
         )}
-        {message.changes && <ChangeSummaryCard conversationId={conversationId} changeSet={message.changes} onChanged={onChanged} />}
+        {message.changes && <ChangeSummaryCard conversationId={conversationId} changeSet={message.changes} />}
         {Boolean(checkpoints?.length) && (
           <TaskCheckpointCard
             checkpoints={checkpoints!}
             busy={Boolean(checkpointBusy)}
             onResume={(checkpoint) => onResumeCheckpoint?.(checkpoint)}
             onBranch={(checkpoint) => onBranchCheckpoint?.(checkpoint)}
-            onRestoreAndResume={(checkpoint) => onRestoreCheckpoint?.(checkpoint)}
           />
         )}
         {message.text ? (

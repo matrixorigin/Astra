@@ -14,8 +14,7 @@
     "test": "vitest run",
     "pack": "npm run build && electron-builder --dir",
     "dist": "npm run build && electron-builder",
-    "postdist": "node scripts/release-manifest.mjs && node scripts/build-update-feed.mjs && node scripts/cleanup-release.mjs",
-    "update:feed": "node scripts/build-update-feed.mjs",
+    "postdist": "node scripts/release-manifest.mjs && node scripts/cleanup-release.mjs",
     "release:sync": "node scripts/release-sync.mjs",
     "release:verify": "node scripts/release-sync.mjs --verify"
   },
@@ -23,7 +22,6 @@
     "@ant-design/icons": "6.3.4",
     "@iarna/toml": "2.2.5",
     "antd": "6.7.2",
-    "electron-updater": "^6.8.11",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "react-markdown": "10.1.0",
@@ -53,20 +51,9 @@
       "out/**/*",
       "package.json"
     ],
-    "extraResources": [
-      {
-        "from": "app-update.yml",
-        "to": "app-update.yml"
-      }
-    ],
-    "publish": {
-      "provider": "generic",
-      "url": "https://updates.example.invalid/astra"
-    },
     "asarUnpack": [
       "out/main/desktop-input",
-      "out/main/astra-speech.app/**/*",
-      "out/main/update-restart.mjs"
+      "out/main/astra-speech.app/**/*"
     ],
     "afterSign": "scripts/adhoc-sign.cjs",
     "mac": {
@@ -74,13 +61,6 @@
       "target": [
         {
           "target": "dmg",
-          "arch": [
-            "x64",
-            "arm64"
-          ]
-        },
-        {
-          "target": "zip",
           "arch": [
             "x64",
             "arm64"
@@ -96,7 +76,8 @@
       }
     },
     "dmg": {
-      "title": "Astra Desktop"
+      "title": "Astra Desktop",
+      "writeUpdateInfo": false
     }
   }
 }

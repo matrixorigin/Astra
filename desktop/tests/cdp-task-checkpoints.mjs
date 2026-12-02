@@ -96,17 +96,7 @@ async function clickCheckpoint(checkpointId, label) {
     button.click();
   })()`)
 }
-async function visibleConfirmButton(label) {
-  await waitFor(`(() => {
-    const button = [...document.querySelectorAll('.ant-popconfirm-buttons button')].find((item) => {
-      const popover = item.closest('.ant-popover');
-      return item.textContent.replace(/\\s+/g, '') === ${JSON.stringify(label).replace(/\s+/g, '')} && popover && !popover.classList.contains('ant-popover-hidden') && item.getBoundingClientRect().width > 0;
-    });
-    if (!button) return false;
-    button.click();
-    return true;
-  })()`, 15_000, `visible ${label} confirmation`)
-}
+
 async function createWorkspace(path) {
   return evaluate(`window.astraDesktop.addWorkspace(${JSON.stringify(path)})`)
 }
@@ -140,9 +130,8 @@ let original = (await snapshot()).conversations.find((item) => item.id === conve
 assert.equal(await readFile(`${repo}/task.txt`, 'utf8'), 'checkpoint one\n')
 const firstCheckpoints = original.checkpoints || []
 assert(firstCheckpoints.some((item) => item.kind === 'turn_started' && item.status === 'completed'), 'Missing completed turn-start checkpoint.')
-assert(firstCheckpoints.some((item) => item.kind === 'step_completed' && item.status === 'completed'), 'Missing completed step checkpoint.')
+assert(!firstCheckpoints.some((item) => item.kind === 'step_completed'), 'Tool completion should not create a checkpoint.')
 assert(firstCheckpoints.some((item) => item.kind === 'turn_completed' && item.status === 'completed'), 'Missing turn-completed checkpoint.')
-assert(firstCheckpoints.filter((item) => item.kind === 'step_completed').length >= 2, 'Expected separate checkpoints for both tool calls.')
 assert(firstCheckpoints.every((item) => item.workspaceTree), 'Git checkpoints are missing workspace trees.')
 assert(firstCheckpoints.every((item) => item.messageSnapshotPath), 'Checkpoints are missing frozen message snapshots.')
 const retainedRef = `refs/astra-desktop/checkpoints/${conversation.id}/${firstCheckpoints[0].id}/worktree`
@@ -167,8 +156,8 @@ assert(original.checkpoints.find((item) => item.id === manual.id)?.resumedAt, 'I
 assert.equal((await snapshot()).settings.activeConversationId, conversation.id, 'Latest checkpoint should resume in place.')
 await screenshot('checkpoint-resumed-1440')
 
-const branchPoint = firstCheckpoints.filter((item) => item.kind === 'step_completed').at(-1)
-assert(branchPoint, 'No historical step checkpoint available for branching.')
+const branchPoint = firstCheckpoints.find((item) => item.kind === 'turn_completed')
+assert(branchPoint, 'No historical turn checkpoint available for branching.')
 await clickCheckpoint(branchPoint.id, '分支')
 await waitFor(`window.astraDesktop.getSnapshot().then((value) => value.settings.activeConversationId !== ${JSON.stringify(conversation.id)})`, 60_000, 'checkpoint branch selected')
 let branch = await activeConversation()
@@ -178,44 +167,29 @@ original = (await snapshot()).conversations.find((item) => item.id === conversat
 const liveTaskMessage = original.messages.find((item) => item.id === branchPoint.messageId)
 const frozenTaskMessage = branch.messages.find((item) => item.id === branchPoint.messageId)
 assert(liveTaskMessage && liveTaskMessage.tools.length >= 2, 'Source message did not accumulate later tools.')
-assert(frozenTaskMessage && frozenTaskMessage.tools.length === 1, 'Historical branch did not use the frozen step message.')
+assert(frozenTaskMessage && frozenTaskMessage.tools.length === liveTaskMessage.tools.length, 'Historical branch did not use the frozen turn message.')
 assert.equal(original.checkpoints.find((item) => item.id === branchPoint.id)?.branchConversationId, branch.id, 'Branch linkage missing.')
 await screenshot('checkpoint-branch-1440')
 
-const busyConversation = await evaluate('window.astraDesktop.newConversation()')
-await sendPrompt('请使用 shell 工具执行 sleep 120。不要修改任何文件，也不要执行其他命令。')
-await waitFor(`window.astraDesktop.getSnapshot().then((value) => {
-  const item = value.conversations.find((entry) => entry.id === ${JSON.stringify(busyConversation.id)});
-  return item?.messages.some((message) => message.tools.some((tool) => tool.status === 'running'));
-})`, 120_000, 'parallel workspace task running')
-const busyRestoreError = await evaluate(`window.astraDesktop.resumeTaskCheckpoint(${JSON.stringify(conversation.id)}, ${JSON.stringify(branchPoint.id)}, { restoreFiles: true, confirmRestore: true }).then(() => '').catch((error) => error.message)`)
-assert(busyRestoreError.includes('工作区中还有任务正在运行'), `Concurrent workspace restore was not rejected: ${busyRestoreError}`)
-await evaluate('window.astraDesktop.interrupt()')
-await waitForIdle(busyConversation.id)
-
 await evaluate(`window.astraDesktop.selectConversation(${JSON.stringify(conversation.id)})`)
-await waitFor(`window.astraDesktop.getSnapshot().then((value) => value.settings.activeConversationId === ${JSON.stringify(conversation.id)})`)
-await writeFile(`${repo}/task.txt`, 'newer user change\n')
-await clickCheckpoint(branchPoint.id, '恢复文件')
-await visibleConfirmButton('取消')
-assert.equal(await readFile(`${repo}/task.txt`, 'utf8'), 'newer user change\n', 'Cancelled restore changed the file.')
-await screenshot('checkpoint-restore-cancelled-1440')
-await clickCheckpoint(branchPoint.id, '恢复文件')
-await visibleConfirmButton('恢复并继续')
-await waitFor(`window.astraDesktop.getSnapshot().then((value) => value.settings.activeConversationId !== ${JSON.stringify(conversation.id)} && value.runningConversationIds.includes(value.settings.activeConversationId))`, 90_000, 'restore and resume started')
-assert.equal(await readFile(`${repo}/task.txt`, 'utf8'), 'checkpoint one\n', 'Confirmed restore did not recover checkpoint files.')
-const restoredBranch = await activeConversation()
-await waitForIdle(restoredBranch.id)
-await screenshot('checkpoint-restored-1440')
+await writeFile(`${repo}/independent-notes.txt`, 'user note\n')
+const restoreError = await evaluate(`window.astraDesktop.resumeTaskCheckpoint(${JSON.stringify(conversation.id)}, ${JSON.stringify(branchPoint.id)}, { restoreFiles: true }).then(() => '').catch((error) => error.message)`)
+assert(restoreError.includes('无法恢复工作区文件'), `Legacy restore request was not rejected: ${restoreError}`)
+assert.equal(await evaluate('typeof window.astraDesktop.undoConversationChanges'), 'undefined')
+assert.equal(await evaluate('typeof window.astraDesktop.restoreConversationCheckpoint'), 'undefined')
+assert.equal(await readFile(`${repo}/independent-notes.txt`, 'utf8'), 'user note\n')
+assert.equal(await evaluate('Boolean(document.querySelector(".task-checkpoint-actions .ant-btn-dangerous"))'), false)
+const interruptedBranch = branch
+await evaluate(`window.astraDesktop.selectConversation(${JSON.stringify(interruptedBranch.id)})`)
 
 await sendPrompt('请使用 shell 工具执行 sleep 120。不要修改任何文件，也不要执行其他命令。')
 await waitFor(`window.astraDesktop.getSnapshot().then((value) => {
-  const item = value.conversations.find((entry) => entry.id === ${JSON.stringify(restoredBranch.id)});
+  const item = value.conversations.find((entry) => entry.id === ${JSON.stringify(interruptedBranch.id)});
   return item?.messages.some((message) => message.tools.some((tool) => tool.status === 'running'));
 })`, 120_000, 'interruption tool running')
 await evaluate('window.astraDesktop.interrupt()')
-await waitForIdle(restoredBranch.id)
-const interrupted = (await snapshot()).conversations.find((item) => item.id === restoredBranch.id)
+await waitForIdle(interruptedBranch.id)
+const interrupted = (await snapshot()).conversations.find((item) => item.id === interruptedBranch.id)
 assert(interrupted.checkpoints?.some((item) => item.kind === 'turn_started' && item.status === 'interrupted'), 'Interrupted checkpoint status missing.')
 assert(interrupted.messages.some((item) => item.role === 'system' && item.status === 'interrupted'), 'Interrupted system message missing.')
 await screenshot('checkpoint-interrupted-1440')
@@ -270,7 +244,7 @@ const result = {
   branchId: branch.id,
   frozenBranchToolCount: frozenTaskMessage.tools.length,
   concurrentRestoreRejected: busyRestoreError,
-  restoredBranchId: restoredBranch.id,
+  interruptedBranchId: interruptedBranch.id,
   interruptedStatus: interrupted.checkpoints.find((item) => item.kind === 'turn_started')?.status,
   nonGitFallback: nonGit.checkpoints[0]?.unavailableReason,
   narrow,

@@ -43,7 +43,7 @@ describe('Astra Work adapter', () => {
       goal: '完成登录改造',
       doneWhen: ['所有测试通过', '完成窄屏验收'],
       activity: 'working',
-      status: 'running',
+      status: 'unknown',
     })
     await once(started.process, 'exit')
 
@@ -88,5 +88,22 @@ describe('Astra Work adapter', () => {
       satisfiedCriteria: 1,
     })
     expect(record.tasks[0]).toMatchObject({ id: 'task-1', title: '构建', status: 'completed' })
+  })
+
+  it('preserves the CLI delivery blocker while a local process is working or exits', () => {
+    const observation = {
+      work: {
+        overview: { delivery: { status: 'verification_required' } },
+        finding: { fact_code: 'verification_required', cause_code: 'delivery_evidence_missing' },
+      },
+    }
+    const context = { id: 'work-1', workspaceId: 'workspace-1' }
+    const running = normalizeWorkRecord(observation, { ...context, activity: 'working' })
+    expect(running).toMatchObject({ status: 'blocked', summary: 'delivery_evidence_missing', activity: 'working' })
+    const exited = normalizeWorkRecord(observation, {
+      ...context, existing: { ...running, activity: 'idle', processNote: 'process exited (1)' },
+    })
+    expect(exited).toMatchObject({ status: 'blocked', summary: 'delivery_evidence_missing', activity: 'idle', processNote: 'process exited (1)' })
+    expect(normalizeWorkRecord({}, { ...context, activity: 'working' }).status).toBe('unknown')
   })
 })

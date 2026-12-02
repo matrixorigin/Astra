@@ -81,6 +81,7 @@ describe('Codex import preservation', () => {
       ],
       codexImport: null,
       deletedConversationIds: [] as string[],
+      restrictWorkspaces: true,
       settings: { model: 'test', permissionMode: 'prompt' as const, activeWorkspaceId: 'blocked', activeConversationId: 'codex:blocked-old' },
     }
 

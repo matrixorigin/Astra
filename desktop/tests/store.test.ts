@@ -85,7 +85,7 @@ describe('DesktopStore conversation metadata', () => {
     expect((await store.load()).settings.notificationDoNotDisturb).toBe(false)
   })
 
-  it('defaults the legacy restriction flag while preserving machine-specific workspaces', async () => {
+  it('defaults a missing restriction flag to unrestricted and preserves workspaces', async () => {
     const allowed = path.join(root, 'sample-app')
     const other = path.join(root, 'other-project')
     await writeFile(path.join(root, 'workspace.json'), JSON.stringify({
@@ -102,13 +102,13 @@ describe('DesktopStore conversation metadata', () => {
     }))
     const store = new DesktopStore()
     const data = await store.load()
-    expect(data.restrictWorkspaces).toBe(true)
+    expect(data.restrictWorkspaces).toBe(false)
     expect(data.workspaces.map((workspace) => workspace.id)).toEqual(['allowed', 'other'])
     expect(data.conversations.map((conversation) => conversation.id)).toEqual(['allowed-chat', 'other-chat'])
     expect(data.settings.activeWorkspaceId).toBe('other')
   })
 
-  it('re-enables the workspace policy for legacy Codex imports even when the flag was false', async () => {
+  it('does not silently re-enable the workspace policy for a Codex import', async () => {
     const allowed = path.join(root, 'sample-app')
     const other = path.join(root, 'test1127')
     await writeFile(path.join(root, 'workspace.json'), JSON.stringify({
@@ -123,8 +123,8 @@ describe('DesktopStore conversation metadata', () => {
     }))
     const store = new DesktopStore()
     const data = await store.load()
-    expect(data.restrictWorkspaces).toBe(true)
-    expect(data.workspaces.map((workspace) => workspace.id)).toEqual(['allowed'])
+    expect(data.restrictWorkspaces).toBe(false)
+    expect(data.workspaces.map((workspace) => workspace.id)).toEqual(['allowed', 'other'])
   })
 
   it('remaps related records when duplicate workspaces are merged', async () => {
@@ -147,7 +147,7 @@ describe('DesktopStore conversation metadata', () => {
       scheduledRuns: [{ id: 'run', taskId: 'task', workspaceId: 'native', model: 'test', permissionMode: 'prompt', trigger: 'manual', status: 'completed', createdAt: now, finishedAt: now }],
       codexImport: { importedAt: now, conversations: 1, fullConversations: 1, metadataOnlyConversations: 0, workspaces: 1, automations: 0, memories: 0, skills: 0, mcpServers: 0, plugins: 0, unavailableWorkspaces: 0 },
       settings: { model: 'test', permissionMode: 'prompt', activeWorkspaceId: 'native', activeConversationId: 'native-chat' },
-      restrictWorkspaces: false,
+      restrictWorkspaces: true,
     }))
     const store = new DesktopStore()
     const data = await store.load()

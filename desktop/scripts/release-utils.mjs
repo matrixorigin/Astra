@@ -10,36 +10,6 @@ export async function sha256File(filePath) {
   return digest.digest('hex')
 }
 
-async function createMacUpdateMetadata({ releaseDir, version, artifactPaths, builtAt }) {
-  const zipPaths = artifactPaths.filter((artifactPath) => artifactPath.endsWith('.zip'))
-  if (zipPaths.length === 0) return []
-  const files = await Promise.all(zipPaths.map(async (artifactPath) => {
-    const digest = createHash('sha512')
-    digest.update(await readFile(artifactPath))
-    return {
-      file: path.basename(artifactPath),
-      sha512: digest.digest('base64'),
-      size: (await stat(artifactPath)).size,
-    }
-  }))
-  const primary = files[0]
-  const lines = [
-    `version: ${version}`,
-    'files:',
-    ...files.flatMap((file) => [
-      `  - url: ${JSON.stringify(file.file)}`,
-      `    sha512: ${JSON.stringify(file.sha512)}`,
-      `    size: ${file.size}`,
-    ]),
-    `path: ${JSON.stringify(primary.file)}`,
-    `sha512: ${JSON.stringify(primary.sha512)}`,
-    `releaseDate: ${JSON.stringify(builtAt)}`,
-  ]
-  const metadataPath = path.join(releaseDir, 'latest-mac.yml')
-  await writeFile(metadataPath, `${lines.join('\n')}\n`, 'utf8')
-  return [metadataPath]
-}
-
 export function assertReleasableStatus(status, allowDirty = false) {
   if (status.trim() && !allowDirty) {
     throw new Error('发布要求干净的 Git 工作区。请先提交改动，或仅在开发验收时显式使用 --allow-dirty。')
@@ -68,8 +38,7 @@ export async function createReleaseManifest({
 }) {
   const packageJson = JSON.parse(await readFile(path.join(repoRoot, 'package.json'), 'utf8'))
   const manifestPath = path.join(releaseDir, RELEASE_MANIFEST)
-  const metadataPaths = await createMacUpdateMetadata({ releaseDir, version: packageJson.version, artifactPaths, builtAt })
-  const releaseArtifacts = [...new Set([...artifactPaths.filter((artifactPath) => !artifactPath.endsWith('latest-mac.yml')), ...metadataPaths])]
+  const releaseArtifacts = [...new Set(artifactPaths.filter((artifactPath) => artifactPath.endsWith('.dmg')))]
   const manifest = {
     schemaVersion: 1,
     productName: packageJson.build.productName,
@@ -90,8 +59,8 @@ export async function createReleaseManifest({
       asarSha256: await sha256File(path.join(appPath, 'Contents', 'Resources', 'app.asar')),
     }))),
   }
-  if (!manifest.artifacts.some((artifact) => artifact.file.endsWith('.dmg')) || !manifest.artifacts.some((artifact) => artifact.file.endsWith('.zip')) || manifest.apps.length === 0) {
-    throw new Error('发布清单需要至少一个 DMG、一个更新 ZIP 和一个展开应用。')
+  if (!manifest.artifacts.some((artifact) => artifact.file.endsWith('.dmg')) || manifest.apps.length === 0) {
+    throw new Error('发布清单需要至少一个 DMG 和一个展开应用。')
   }
   await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
   return { manifest, manifestPath }

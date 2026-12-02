@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Button, Popconfirm, Tag, Timeline, Tooltip } from 'antd'
+import { Button, Tag, Timeline, Tooltip } from 'antd'
 import {
   BranchesOutlined,
   CheckCircleFilled,
@@ -9,7 +9,6 @@ import {
   HistoryOutlined,
   LoadingOutlined,
   PlayCircleOutlined,
-  RollbackOutlined,
   StopOutlined,
   UpOutlined,
 } from '@ant-design/icons'
@@ -57,13 +56,11 @@ export function TaskCheckpointCard({
   busy,
   onResume,
   onBranch,
-  onRestoreAndResume,
 }: {
   checkpoints: TaskCheckpoint[]
   busy: boolean
   onResume: (checkpoint: TaskCheckpoint) => void
   onBranch: (checkpoint: TaskCheckpoint) => void
-  onRestoreAndResume: (checkpoint: TaskCheckpoint) => void
 }) {
   const [expanded, setExpanded] = useState(false)
   if (checkpoints.length === 0) return null
@@ -102,22 +99,6 @@ export function TaskCheckpointCard({
             <Button size="small" icon={<BranchesOutlined />} disabled={busy || checkpoint.status === 'running'} onClick={() => onBranch(checkpoint)}>
               分支
             </Button>
-          </Tooltip>
-          <Tooltip title={checkpoint.workspaceTree ? '恢复这个检查点的文件状态，然后继续' : checkpoint.unavailableReason || '没有可恢复的文件快照'}>
-            <Popconfirm
-              title="恢复文件并继续？"
-              description="会用检查点时的文件覆盖这个工作区内的后续改动；工作区外的文件不会修改。"
-              okText="恢复并继续"
-              cancelText="取消"
-              okButtonProps={{ danger: true }}
-              classNames={{ root: 'task-checkpoint-restore-confirm' }}
-              disabled={busy || !checkpoint.workspaceTree || checkpoint.status === 'running'}
-              onConfirm={() => onRestoreAndResume(checkpoint)}
-            >
-              <Button size="small" danger icon={<RollbackOutlined />} disabled={busy || !checkpoint.workspaceTree || checkpoint.status === 'running'}>
-                恢复文件
-              </Button>
-            </Popconfirm>
           </Tooltip>
         </div>
       </div>

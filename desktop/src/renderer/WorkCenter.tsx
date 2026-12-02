@@ -216,8 +216,10 @@ export function WorkCenter({
                     <Tag color={workStatusColors[selected.status]}>{workStatusLabels[selected.status]}</Tag>
                   </header>
 
-                  {selected.summary && <Alert type="info" showIcon title="当前进展" description={selected.summary} />}
+                  {selected.summary && <Alert type="info" showIcon title="状态原因" description={selected.summary} />}
                   {selected.error && <Alert type="error" showIcon title="最近错误" description={selected.error} />}
+                  {selected.activity === 'working' && <p>本地 CLI 正在运行。</p>}
+                  {selected.processNote && <Alert type="warning" showIcon title="本地进程" description={selected.processNote} />}
 
                   <section className="work-detail-section">
                     <div className="work-section-heading"><h3>任务进度</h3><span>{selected.tasks.filter((task) => task.status === 'completed').length}/{selected.tasks.length}</span></div>

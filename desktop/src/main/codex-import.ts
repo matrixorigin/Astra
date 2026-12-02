@@ -134,7 +134,7 @@ export function isArchivedCodexRollout(codexHome: string, rolloutPath: string): 
   return isInside(path.join(codexHome, 'archived_sessions'), path.resolve(codexHome, rolloutPath))
 }
 
-export async function detectCodexResources(restrictWorkspaces = true, includeArchived = false): Promise<CodexDetection> {
+export async function detectCodexResources(restrictWorkspaces = false, includeArchived = false): Promise<CodexDetection> {
   const codexHome = path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'))
   const empty: CodexDetection = {
     available: false,
@@ -255,7 +255,7 @@ export async function importCodexSnapshot(
   const includeWorkspaces = options.includeWorkspaces !== false
   if (includeConversations && !includeWorkspaces) throw new Error('导入 Codex 对话时需要同时导入对应工作区。')
   const selectedPaths = options.selectedWorkspaces ? new Set(options.selectedWorkspaces.map((workspacePath) => path.resolve(workspacePath))) : null
-  const restrictWorkspaces = data.restrictWorkspaces !== false
+  const restrictWorkspaces = data.restrictWorkspaces === true
   const deletedIds = new Set(data.deletedConversationIds || [])
   const baseThreads = (await readCodexThreads(codexHome, options.includeArchived === true)).filter((thread) => (
     !deletedIds.has(`codex:${thread.id}`)
@@ -553,7 +553,7 @@ export async function recoverCodexImportMetadata(
     return !deletedIds.has(entry.id)
       && (!activeIds || activeIds.has(entry.id.slice('codex:'.length)))
       && sourcePath
-      && (data.restrictWorkspaces === false || isAllowedWorkspacePath(sourcePath))
+      && (data.restrictWorkspaces !== true || isAllowedWorkspacePath(sourcePath))
       && isCodexImportConversationPath(entry.snapshotPath)
       && Boolean(snapshots.get(entry.id.slice('codex:'.length))?.messages.length)
   })

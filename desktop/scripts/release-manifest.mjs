@@ -12,7 +12,7 @@ const packageJson = JSON.parse(await readFile(path.join(repoRoot, 'package.json'
 const { stdout: commitOutput } = await execute('git', ['rev-parse', 'HEAD'], { cwd: repoRoot })
 const prefix = `Astra Desktop-${packageJson.version}`
 const artifactPaths = (await readdir(releaseDir))
-  .filter((file) => (file.startsWith(prefix) && (file.endsWith('.dmg') || file.endsWith('.zip'))) || file === 'latest-mac.yml')
+  .filter((file) => file.startsWith(prefix) && file.endsWith('.dmg'))
   .map((file) => path.join(releaseDir, file))
 const appEntries = []
 for (const [arch, directory] of [['arm64', 'mac-arm64'], ['x64', 'mac']]) {

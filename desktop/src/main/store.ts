@@ -38,7 +38,7 @@ async function archiveWorkspaces(workspaces: Workspace[], conversations: Convers
   const serialized = `${JSON.stringify({
     archivedAt: new Date().toISOString(),
     workspaces,
-    conversations: conversations.map((conversation) => ({ ...conversation, messages: [] })),
+    conversations: conversations.map((conversation) => ({ ...conversation, messages: [], snapshotReadError: undefined })),
   }, null, 2)}\n`
   let file = path.join(app.getPath('userData'), 'workspace-archive.json')
   await mkdir(path.dirname(file), { recursive: true })
@@ -85,7 +85,7 @@ export class DesktopStore {
         scheduledTasks: Array.isArray(stored.scheduledTasks) ? stored.scheduledTasks : [],
         scheduledRuns: Array.isArray(stored.scheduledRuns) ? stored.scheduledRuns : [],
         fileAccessGuideCompleted: stored.fileAccessGuideCompleted !== false,
-        restrictWorkspaces: stored.restrictWorkspaces !== false || Boolean(stored.codexImport),
+        restrictWorkspaces: stored.restrictWorkspaces === true,
         deletedConversationIds: Array.isArray(stored.deletedConversationIds) ? stored.deletedConversationIds : [],
       }
     } else {
@@ -179,8 +179,8 @@ export class DesktopStore {
     const data = await this.load()
     const persisted = {
       ...data,
-      conversations: data.conversations.map((conversation) => ({ ...conversation, messages: [] })),
-      subagents: data.subagents.map((conversation) => ({ ...conversation, messages: [] })),
+      conversations: data.conversations.map((conversation) => ({ ...conversation, messages: [], snapshotReadError: undefined })),
+      subagents: data.subagents.map((conversation) => ({ ...conversation, messages: [], snapshotReadError: undefined })),
     }
     const serialized = `${JSON.stringify(persisted, null, 2)}\n`
     const write = this.writeQueue.then(async () => {

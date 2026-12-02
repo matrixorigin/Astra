@@ -14,9 +14,6 @@ const api: DesktopApi = {
   checkVoicePermissions: () => ipcRenderer.invoke('astra:checkVoicePermissions'),
   requestVoicePermissions: () => ipcRenderer.invoke('astra:requestVoicePermissions'),
   openVoicePrivacySettings: (section) => ipcRenderer.invoke('astra:openVoicePrivacySettings', section),
-  checkForUpdates: () => ipcRenderer.invoke('astra:checkForUpdates'),
-  downloadUpdate: () => ipcRenderer.invoke('astra:downloadUpdate'),
-  installUpdate: () => ipcRenderer.invoke('astra:installUpdate'),
   chooseWorkspace: () => ipcRenderer.invoke('astra:chooseWorkspace'),
   addWorkspace: (path) => ipcRenderer.invoke('astra:addWorkspace', path),
   createWorkspace: (name) => ipcRenderer.invoke('astra:createWorkspace', name),
@@ -104,8 +101,6 @@ const api: DesktopApi = {
   writeClipboard: (text) => ipcRenderer.invoke('astra:writeClipboard', text),
   exportConversation: (id, format) => ipcRenderer.invoke('astra:exportConversation', id, format),
   reviewConversationChanges: (conversationId, messageId) => ipcRenderer.invoke('astra:reviewConversationChanges', conversationId, messageId),
-  undoConversationChanges: (conversationId, messageId) => ipcRenderer.invoke('astra:undoConversationChanges', conversationId, messageId),
-  restoreConversationCheckpoint: (conversationId, messageId) => ipcRenderer.invoke('astra:restoreConversationCheckpoint', conversationId, messageId),
   browser: {
     open: (url) => ipcRenderer.invoke('astra:browser.open', url),
     close: () => ipcRenderer.invoke('astra:browser.close'),
@@ -124,7 +119,6 @@ const api: DesktopApi = {
   onBrowserState: (listener) => subscribe('astra:browserState', listener),
   onAutomationState: (listener) => subscribe('astra:automationState', listener),
   onVoiceState: (listener) => subscribe('astra:voiceState', listener),
-  onUpdateState: (listener) => subscribe('astra:updateState', listener),
   onCodexImportProgress: (listener) => subscribe('astra:codexImportProgress', listener),
 }
 

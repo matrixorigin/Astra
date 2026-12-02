@@ -42,6 +42,12 @@ input.on('line', (line) => {
     send({ jsonrpc: '2.0', id: frame.id, result: { turn: { id: turnId } } })
     setTimeout(() => {
       if (prompt.includes('审批')) {
+        for (const [id, command] of [['prepare', 'pwd'], ['inspect', 'git status --short']]) {
+          const item = { id, type: 'dynamicToolCall', name: 'shell', arguments: { description: command } }
+          send({ jsonrpc: '2.0', method: 'item/started', params: { item } })
+          send({ jsonrpc: '2.0', method: 'item/completed', params: { item } })
+        }
+
         const approval = {
           id: `approval-${turnId}`,
           threadId: frame.params.threadId,

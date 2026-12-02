@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto'
 import http from 'node:http'
+import { mkdir, mkdtemp, readFile, rename, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { authorizeMcpOAuth } from '../src/main/mcp-oauth'
+import { authorizeAndSaveMcpOAuth, authorizeMcpOAuth } from '../src/main/mcp-oauth'
 
 const servers = new Set<http.Server>()
 
@@ -20,6 +23,56 @@ afterEach(async () => {
 })
 
 describe('MCP OAuth PKCE', () => {
+  it.each(['switch', 'remove', 'replace', 'cancel'] as const)('keeps project OAuth bound to the initiating workspace (%s)', async (scenario) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'astra-oauth-target-'))
+    const projectA = { id: 'a', name: 'A', path: path.join(root, 'a') }
+    const projectB = { id: 'b', name: 'B', path: path.join(root, 'b') }
+    const workspaces = new Map([[projectA.id, projectA], [projectB.id, projectB]])
+    let active = projectA
+    const controller = new AbortController()
+    try {
+      await Promise.all([mkdir(projectA.path), mkdir(projectB.path)])
+      const provider = await listen((_request, response) => {
+        response.writeHead(200, { 'content-type': 'application/json' }).end('{"access_token":"fixture-token"}')
+      })
+      const authorization = authorizeAndSaveMcpOAuth({
+        name: 'example', scope: 'project', enabled: true, config: '{"url":"https://example.invalid/mcp"}',
+        oauth: { authorizationUrl: `${provider}/authorize`, tokenUrl: `${provider}/token`, clientId: 'fixture' },
+      }, active, (id) => workspaces.get(id), {
+        signal: controller.signal,
+        openExternal: async (value) => {
+          active = projectB
+          if (scenario === 'remove') workspaces.delete(projectA.id)
+          if (scenario === 'replace') {
+            await rename(projectA.path, path.join(root, 'old-a'))
+            await mkdir(projectA.path)
+          }
+          if (scenario === 'cancel') {
+            controller.abort()
+            return
+          }
+          const url = new URL(value)
+          const callback = new URL(url.searchParams.get('redirect_uri')!)
+          callback.searchParams.set('code', 'fixture-code')
+          callback.searchParams.set('state', url.searchParams.get('state')!)
+          await fetch(callback)
+        },
+      })
+      const savedA = path.join(projectA.path, '.astra', 'mcp.json')
+      if (scenario !== 'switch') {
+        await expect(authorization).rejects.toThrow(scenario === 'cancel' ? /取消/ : /发起授权的工作区/)
+        await expect(readFile(savedA)).rejects.toMatchObject({ code: 'ENOENT' })
+      } else {
+        await expect(authorization).resolves.toBe('Bearer')
+        expect(JSON.parse(await readFile(savedA, 'utf8')).mcpServers.example.auth_token).toBe('fixture-token')
+      }
+      expect(active).toBe(projectB)
+      await expect(readFile(path.join(projectB.path, '.astra', 'mcp.json'))).rejects.toMatchObject({ code: 'ENOENT' })
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   it('opens a PKCE authorization URL, handles the loopback callback, and exchanges the code', async () => {
     let tokenBody = ''
     let expectedChallenge = ''
