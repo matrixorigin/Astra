@@ -6583,7 +6583,7 @@ mod tests {
             Some(astra_core::ErrorKind::BudgetExhausted)
         );
         assert!(records.iter().all(|record| record.batch_id.is_none()));
-        assert_eq!(ledger.get(&identity).await.unwrap(), Some(original));
+        assert_eq!(ledger.get(&identity).await.unwrap(), Some(*original));
         assert!(ledger.get(&fresh_identity).await.unwrap().is_none());
     }
 
