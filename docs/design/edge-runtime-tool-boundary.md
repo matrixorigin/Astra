@@ -268,7 +268,8 @@ searches rank a bounded index of locations after ignore filtering. The first
 scan caches redacted bodies and limits native matches per file to the requested
 page end plus one when a page limit applies. When a selected file has an
 uncached row, grep fetches all selected rows from that file in one replay under
-the same deadline. Files whose selected rows are fully cached use the first
+the same deadline, using the backend that produced the location index so that
+its row identifiers remain valid. Files whose selected rows are fully cached use the first
 scan. If the byte budget fills, grep returns the sorted prefix with a truncation
 notice. An
 incomplete location index yields a resource-limit error with a narrower-scope

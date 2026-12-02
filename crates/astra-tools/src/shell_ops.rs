@@ -2361,8 +2361,13 @@ async fn sorted_grep_page(
     sort_mode: SearchSortMode,
     page: std::ops::Range<usize>,
 ) -> Result<(Vec<String>, ReadOnlyCommandOutput, i32), ToolResult> {
+    let cancel_token = ctx.cancel_token.as_deref();
+    let (output, backend) =
+        run_grep_with_preferred_backend_program(program, request, cancel_token, prefer_rg)
+            .await
+            .map_err(ToolResult::error)?;
     let (mut lines, mut command_output, effective_exit_code) =
-        sorted_grep_records(ctx, program, request, prefer_rg, sort_mode).await?;
+        sorted_grep_records(ctx, request, sort_mode, output, backend).await?;
     if let grep_capture::Projection::Index(cache) = &request.projection {
         let offset = page.start;
         let page_size = page.len();
@@ -2418,8 +2423,13 @@ async fn sorted_grep_page(
             );
             request.projection =
                 grep_capture::Projection::PageLocations(std::sync::Arc::new(selected));
+            // The selected location keys use the index backend's native framing.
+            let output = backend
+                .run(request, cancel_token)
+                .await
+                .map_err(ToolResult::error)?;
             let (replay, output, _) =
-                match sorted_grep_records(ctx, program, request, prefer_rg, sort_mode).await {
+                match sorted_grep_records(ctx, request, sort_mode, output, backend).await {
                     Ok(result) => result,
                     Err(result) if !result.is_error => {
                         return Err(grep_page_changed());
@@ -2498,24 +2508,14 @@ fn grep_page_resource_limit() -> ToolResult {
 
 async fn sorted_grep_records(
     ctx: &crate::ToolContext,
-    program: &str,
     request: &GrepRequest<'_>,
-    prefer_rg: bool,
     sort_mode: SearchSortMode,
+    command_output: ReadOnlyCommandOutput,
+    backend: GrepBackend<'_>,
 ) -> Result<(Vec<String>, ReadOnlyCommandOutput, i32), ToolResult> {
     let output_mode = request.output_mode;
     let workspace_root = request.workspace_root;
-    let (command_output, vcs_filtered) = match run_grep_with_preferred_backend_program(
-        program,
-        request,
-        ctx.cancel_token.as_deref(),
-        prefer_rg,
-    )
-    .await
-    {
-        Ok(output) => output,
-        Err(error) => return Err(ToolResult::error(error)),
-    };
+    let vcs_filtered = backend.filters_before_scan();
 
     let &ReadOnlyCommandOutput {
         ref stdout,
@@ -4053,26 +4053,52 @@ async fn run_grep_command(
     .await
 }
 
-// The second component records whether VCS filtering happened before the scan.
-async fn run_grep_with_preferred_backend_program(
-    program: &str,
+#[derive(Clone, Copy)]
+enum GrepBackend<'a> {
+    Ripgrep(&'a str),
+    SystemGrep,
+    LocalMultiline,
+}
+
+impl GrepBackend<'_> {
+    fn filters_before_scan(self) -> bool {
+        !matches!(self, Self::Ripgrep(_))
+    }
+
+    async fn run(
+        self,
+        request: &GrepRequest<'_>,
+        cancel_token: Option<&CancellationToken>,
+    ) -> Result<ReadOnlyCommandOutput, String> {
+        match self {
+            Self::Ripgrep(program) => {
+                run_grep_with_rg_program(program, request, cancel_token).await
+            }
+            Self::SystemGrep => run_grep_with_grep(request, cancel_token).await,
+            Self::LocalMultiline => run_grep_multiline_locally(request, cancel_token).await,
+        }
+    }
+}
+
+async fn run_grep_with_preferred_backend_program<'a>(
+    program: &'a str,
     request: &GrepRequest<'_>,
     cancel_token: Option<&CancellationToken>,
     prefer_rg: bool,
-) -> Result<(ReadOnlyCommandOutput, bool), String> {
-    if request.multiline {
-        return Ok((
-            run_grep_multiline_locally(request, cancel_token).await?,
-            true,
-        ));
-    }
-    if prefer_rg
-        && let Ok(output) = run_grep_with_rg_program(program, request, cancel_token).await
-        && !should_fallback_from_rg_grep_output(&output)
-    {
-        return Ok((output, false));
-    }
-    Ok((run_grep_with_grep(request, cancel_token).await?, true))
+) -> Result<(ReadOnlyCommandOutput, GrepBackend<'a>), String> {
+    let backend = if request.multiline {
+        GrepBackend::LocalMultiline
+    } else {
+        let rg = GrepBackend::Ripgrep(program);
+        if prefer_rg
+            && let Ok(output) = rg.run(request, cancel_token).await
+            && !should_fallback_from_rg_grep_output(&output)
+        {
+            return Ok((output, rg));
+        }
+        GrepBackend::SystemGrep
+    };
+    Ok((backend.run(request, cancel_token).await?, backend))
 }
 
 async fn run_grep_with_grep(
@@ -5881,6 +5907,45 @@ fi"#,
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn directory_page_keeps_backend_after_index_fallback() {
+        if !ripgrep_available() {
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let bin = tempdir().unwrap();
+        let rg = write_fake_rg_script(
+            bin.path(),
+            r#"if [[ ! -e "$0.called" ]]; then
+    touch "$0.called"
+    exit 2
+fi
+exec rg "$@""#,
+        );
+        let row = format!("hit {}", "x".repeat(1000));
+        std::fs::write(dir.path().join("events.log"), format!("{row}\n").repeat(35)).unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        let args = serde_json::json!({"path":".","pattern":"hit","output_mode":"content",
+            "sort_by":"path","offset":28,"head_limit":2});
+        let result =
+            grep_at_authorized_path_with_rg(&ctx, &args, dir.path(), rg.to_str().unwrap(), true)
+                .await;
+        assert!(!result.is_error, "{}", result.output);
+        let rows: Vec<_> = result
+            .output
+            .lines()
+            .filter(|line| line.starts_with("events.log:"))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                format!("events.log:29:{row}"),
+                format!("events.log:30:{row}")
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn directory_page_uses_one_revision_of_a_replayed_file() {
         if !ripgrep_available() {
             return;
@@ -6427,7 +6492,7 @@ printf 'probe.txt\0%s\n' '1:needle'
             multiline: false,
         };
 
-        let (output, vcs_filtered) = run_grep_with_preferred_backend_program(
+        let (output, backend) = run_grep_with_preferred_backend_program(
             fake_rg.to_str().unwrap(),
             &request,
             None,
@@ -6436,7 +6501,7 @@ printf 'probe.txt\0%s\n' '1:needle'
         .await
         .expect("grep fallback should succeed");
 
-        assert!(vcs_filtered);
+        assert!(backend.filters_before_scan());
         assert_eq!(
             output.exit_code, 0,
             "stdout={}, stderr={}",
@@ -7319,15 +7384,15 @@ exec sleep 15
         let missing_rg = dir.path().join("missing-rg");
         let missing_rg = missing_rg.to_str().unwrap();
         for (program, prefer_rg) in [("rg", true), ("rg", false), (missing_rg, true)] {
-            let (output, vcs_filtered) =
+            let (output, backend) =
                 run_grep_with_preferred_backend_program(program, &request, None, prefer_rg)
                     .await
                     .unwrap();
             assert_eq!(output.exit_code, 0, "{}", output.stderr);
             if !prefer_rg || program == missing_rg {
-                assert!(vcs_filtered);
+                assert!(backend.filters_before_scan());
             }
-            let mut lines = if vcs_filtered {
+            let mut lines = if backend.filters_before_scan() {
                 output.stdout.lines().map(str::to_owned).collect()
             } else {
                 framed_rg_lines(&output.stdout, request.output_mode, false).unwrap()
