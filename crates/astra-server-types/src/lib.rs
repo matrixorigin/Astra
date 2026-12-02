@@ -983,13 +983,19 @@ pub struct RunStreamQuery {
     pub reconcile_pause: bool,
 }
 
-#[cfg(feature = "server")]
-#[derive(Deserialize)]
+/// `POST /sessions` body. Shared by the Server and the thin client so the wire
+/// contract has one owner; absent fields are omitted on the wire and unknown
+/// fields are rejected when decoding.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionCreateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_session_ref: Option<String>,
 }
 
