@@ -69,11 +69,11 @@ fn interrupted_digest_preserves_the_unknown_reads_from_a_legacy_round() {
     let path = journal_file_path_for_owner(&owner, sid).unwrap();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let read = json!({"name":"list_dir","args_preview":"fixtures/notes","ms":0,"ok":false,"disposition":"unknown"});
-    let round = json!({"type":"llm_round","ts":"t1","session_id":sid,"metadata":{"run_id":"first"},
+    let round = json!({"type":"llm_round","ts":"t1","session_id":sid,
         "turn":2,"round":0,"tool_calls":[read,read]});
-    let terminal = json!({"type":"turn_error","ts":"t2","session_id":sid,"metadata":{"run_id":"first"},
+    let terminal = json!({"type":"turn_error","ts":"t2","session_id":sid,
         "turn":2,"error":"user_interrupted"});
-    std::fs::write(path, format!("{round}\n{terminal}\n")).unwrap();
+    std::fs::write(&path, format!("{round}\n{terminal}\n")).unwrap();
     let output = run_journal(
         root.path(),
         &["digest", sid, "--format", "json", "--focus", "all"],
@@ -103,6 +103,67 @@ fn interrupted_digest_preserves_the_unknown_reads_from_a_legacy_round() {
             .unwrap()
             .contains("Listing: fixtures/notes")
     );
+    // A distinct root attempt on this turn makes an anonymous pairing unsafe.
+    let other = json!({"type":"turn","ts":"t3","session_id":sid,"turn":2,
+        "metadata":{"run_id":"another"}});
+    std::fs::write(path, format!("{round}\n{terminal}\n{other}\n")).unwrap();
+    let output = run_journal(
+        root.path(),
+        &["digest", sid, "--format", "json", "--focus", "all"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let digest: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        digest["aggregates"]["reported_root_tool_outcomes_unknown"],
+        0
+    );
+    let error = &digest["turn_errors"][0];
+    assert_eq!(error["error"], "user_interrupted");
+    assert!(error.get("tool_groups").is_none());
+}
+
+#[test]
+fn interrupted_digest_uses_the_receipt_in_either_carrier() {
+    let root = tempfile::tempdir().unwrap();
+    let _journals = JournalDirGuard::new(root.path().join("state/sessions"));
+    let sid = "75a27f58-dabb-48f9-9c76-a8fa41cca054";
+    let owner = OwnerScope::user(local_profile_owner_id("default", None).unwrap()).unwrap();
+    let path = journal_file_path_for_owner(&owner, sid).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let receipt = json!({"name":"list_dir","ok":true,"ms":1,"disposition":"executed",
+        "tool_call_id":"read","invocation_identity":{"user_id":"owner","session_id":sid,
+        "run_id":"first","turn_chain_id":"chain","invocation_id":"read"}});
+    let mut unknown = receipt.clone();
+    unknown["disposition"] = json!("unknown");
+    unknown["ok"] = json!(false);
+    let mut failed = receipt.clone();
+    failed["ok"] = json!(false);
+    // A success and a failure for the same key cannot settle the terminal.
+    for (round_calls, terminal_call, executions, ok, unresolved) in [
+        (json!([receipt]), &unknown, 0, 1, 0),
+        (json!([unknown]), &receipt, 1, 1, 0),
+        (json!([receipt, failed]), &unknown, 0, 0, 1),
+    ] {
+        let round = json!({"type":"llm_round","ts":"t1","session_id":sid,"metadata":{"run_id":"first"},
+            "turn":2,"round":0,"tool_calls":round_calls});
+        let terminal = json!({"type":"turn_error","ts":"t2","session_id":sid,"metadata":{"run_id":"first"},
+            "turn":2,"error":"user_interrupted","tool_count":executions,"tool_calls":[terminal_call]});
+        std::fs::write(&path, format!("{round}\n{terminal}\n")).unwrap();
+        let output = run_journal(
+            root.path(),
+            &["digest", sid, "--format", "json", "--focus", "all"],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let digest: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let group = &digest["turn_errors"][0]["tool_groups"][0];
+        assert_eq!(group["ok_count"], ok);
+        assert_eq!(group["unknown_count"], unresolved);
+        assert_eq!(
+            digest["aggregates"]["reported_root_tool_outcomes_unknown"],
+            unresolved
+        );
+        assert_eq!(digest["aggregates"]["reported_root_tool_calls"], executions);
+    }
 }
 
 #[test]
