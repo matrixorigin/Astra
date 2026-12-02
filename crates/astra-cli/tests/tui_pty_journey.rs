@@ -61,6 +61,17 @@ impl PtyAstra {
         access_token: &str,
         launch_args: &[&str],
     ) -> Self {
+        let mut args = launch_args.to_vec();
+        args.extend(["--model", model]);
+        Self::spawn_with_args(home, api_url, access_token, &args)
+    }
+
+    fn spawn_with_args(
+        home: &std::path::Path,
+        api_url: &str,
+        access_token: &str,
+        launch_args: &[&str],
+    ) -> Self {
         let size = Winsize {
             ws_row: 30,
             ws_col: 100,
@@ -81,8 +92,6 @@ impl PtyAstra {
                 api_url,
                 "--profile",
                 "pty-journey",
-                "--model",
-                model,
                 "--no-instructions",
                 "interactive",
             ])
@@ -1593,6 +1602,44 @@ async fn deferred_plan_keeps_later_guidance_behind_earlier_messages() {
         astra.signal(nix::sys::signal::Signal::SIGHUP);
         assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarted_cli_sends_the_offering_confirmed_in_the_picker() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::ToolThenComplete)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut first = PtyAstra::spawn(home.path(), &mock.base_url);
+    first.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    first.paste_and_submit("/model");
+    first.wait_for("Select model", UI_TRANSITION_TIMEOUT);
+    first.write(b"test-model");
+    first.write(b"\r");
+    first.wait_for("Set model to test-model", UI_TRANSITION_TIMEOUT);
+    first.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(first.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+
+    let mut next = PtyAstra::spawn_with_args(home.path(), &mock.base_url, "pty-journey-token", &[]);
+    next.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    next.paste_and_submit("use my selected model");
+    next.wait_for("Approval", UI_TRANSITION_TIMEOUT);
+    let requests = mock.received_requests();
+    let request = requests
+        .iter()
+        .find(|request| request["message"] == "use my selected model")
+        .unwrap();
+    assert_eq!(
+        request["requested_model_policy"],
+        serde_json::json!({
+            "mode": "fixed", "selector": {"kind": "offering_id", "offering_id": "offer-test-model"}
+        })
+    );
+    next.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(next.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

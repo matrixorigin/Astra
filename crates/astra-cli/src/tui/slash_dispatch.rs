@@ -3394,8 +3394,13 @@ pub(crate) fn apply_model_selection(
     selection: crate::cli::session::session_runtime::ServerModelSelection,
 ) {
     let name = selection.name.clone();
+    let choice = crate::cli::session::session_state::SessionModelChoice::Selected(selection);
+    if let Err(error) = state.remember_model_selection(Some(&choice)) {
+        chat_widget.commit_system(SystemCell::error(error));
+        return;
+    }
     state.cli_context.select_model(Some(&name));
-    state.model = Some(crate::cli::session::session_state::SessionModelChoice::Selected(selection));
+    state.model = Some(choice);
     bottom_pane.footer.model = Some(name.clone());
     chat_widget.commit_system(SystemCell::response(format!("Set model to {name}")));
 }
@@ -3444,12 +3449,18 @@ pub(crate) fn apply_requested_model(
     chat_widget: &mut crate::tui::chat_widget::ChatWidget,
     name: Option<&str>,
 ) {
+    let choice = name.map(|name| name.to_owned().into());
+    if let Err(error) = state.remember_model_selection(choice.as_ref()) {
+        chat_widget.commit_system(SystemCell::error(error));
+        return;
+    }
     state.cli_context.select_model(name);
-    state.model = name.map(|name| name.to_owned().into());
+    state.model = choice;
     bottom_pane.footer.model = name.map(str::to_owned);
     chat_widget.commit_system(SystemCell::response(match name {
         Some(name) => format!("Set model to {name}"),
-        None => "Model selection cleared — choose a model before the next turn.".into(),
+        None => "Cleared the model choice for this session and the local default for new sessions."
+            .into(),
     }));
 }
 

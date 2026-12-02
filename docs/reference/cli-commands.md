@@ -100,7 +100,17 @@ in `/model ` completion and command help. Choose **Use my API key** or
 browser, and model selection/checking returns to the same TUI. A provider login
 without an eligible checked model is not chat-ready. No admin command is needed.
 
-`/model` selects an exact Offering and shows its source/account. `/model manage`
+`/model` selects an exact Offering and shows its source/account. The interactive CLI remembers
+the confirmed choice and thinking setting on this device for the active profile,
+its bound account, and the API deployment. A gateway profile without a bound
+account shares one local preference within that profile and deployment. A new interactive session starts with the last
+choice. Resuming a session restores its own saved choice, even if another
+terminal has since chosen a different default. An explicit `--model` at launch
+takes precedence for that invocation. Use `/model clear` to clear the local
+preference for new sessions and the current session. Previously recorded
+effective models alone do not establish a past user preference.
+
+`/model manage`
 reconnects/disconnects personal ChatGPT accounts, restores checked models after
 reconnection, explicitly sets defaults, and removes personal model configurations.
 For a connected ChatGPT account, **Choose models** reads its current catalog
