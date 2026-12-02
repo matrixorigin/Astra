@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { findExecutable, isProfileLoginError, requireSupportedVersion, startThreadWithAuthRecovery } from '../src/main/cli'
+import { findExecutable, isProfileLoginError, parseAuthStatus, requireSupportedVersion, startThreadWithAuthRecovery } from '../src/main/cli'
 
 const profileError = "profile 'moi-environment-ext_account' is not logged in"
 
@@ -60,5 +60,25 @@ describe('startThreadWithAuthRecovery', () => {
     expect(isProfileLoginError(new Error(profileError))).toBe(true)
     expect(isProfileLoginError(new Error('MOI session is logged out; run astra login'))).toBe(false)
     expect(isProfileLoginError(new Error('profile has no server-issued account_id'))).toBe(false)
+  })
+})
+
+
+describe('Astra CLI authentication status', () => {
+  it.each([
+    ['{"version":1,"state":"signed_in"}', true],
+    ['{"version":1,"state":"refresh_in_progress"}', true],
+    ['{"version":1,"state":"reauthentication_required"}', false],
+    ['{"version":1,"state":"not_configured"}', false],
+    ['{"version":1,"state":"signed_out","subject":"signed in fixture"}', false],
+    ['{"version":1,"state":"future_state","subject":"signed in fixture"}', false],
+    ['Signed in to MOI.\nAccount: example', true],
+    ['Logged in to MOI.', true],
+    ['Not signed in to MOI.\nRun astra login.', false],
+    ['Profile is not logged in.', false],
+    ['Signed in to MOI.\nSession expired.', false],
+    ['Logged out.', false],
+  ])('reads the CLI result for %s', (output, signedIn) => {
+    expect(parseAuthStatus(output)).toMatchObject({ signedIn, loginState: 'idle' })
   })
 })

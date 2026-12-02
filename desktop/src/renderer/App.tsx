@@ -914,6 +914,9 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange }: WorkspaceAppProps) {
   const conversationReadOnly = codexHistoryOnly || Boolean(conversation?.snapshotReadError)
   const queuedMessages = conversation?.messages.filter((message) => message.role === 'user' && message.status === 'queued') || []
   const running = snapshot?.runningConversationIds.includes(conversation?.id || '') || false
+  const authWaiting = snapshot?.auth.loginState === 'waiting'
+  const authFailed = snapshot?.auth.loginState === 'error'
+  const loginLabel = authWaiting ? '等待授权' : authFailed ? '重新登录' : '登录并连接'
   const approval = snapshot?.approvals.find((item) => item.conversationId === conversation?.id) || null
   const scheduledApproval = snapshot?.approvals.find((item) => item.scheduledRunId && (view !== 'chat' || item.conversationId !== conversation?.id)) || null
   const activeWorkspace = snapshot?.workspaces.find((item) => item.id === snapshot?.settings.activeWorkspaceId)
@@ -1888,11 +1891,17 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange }: WorkspaceAppProps) {
         {!snapshot.auth.signedIn && (
           <Alert
             className="connection-alert"
-            type="warning"
+            type={authFailed ? 'error' : 'warning'}
             showIcon
-            title="Astra 尚未连接"
+            title={authWaiting ? '等待浏览器授权' : authFailed ? 'Astra 登录未完成' : 'Astra 尚未连接'}
             description={snapshot.auth.summary}
-            action={<Button size="small" loading={snapshot.astraVersion === ''} onClick={() => void execute(() => window.astraDesktop.refreshAuth(), '登录状态已刷新')}>重新检查</Button>}
+            action={snapshot.astraVersion ? (
+              <Button type="primary" size="small" loading={authWaiting} disabled={authWaiting} onClick={() => void execute(() => window.astraDesktop.startLogin())}>
+                {loginLabel}
+              </Button>
+            ) : (
+              <Button size="small" onClick={() => void execute(() => window.astraDesktop.refreshAuth())}>重新检查</Button>
+            )}
           />
         )}
         {error && <Alert className="error-alert" type="error" showIcon closable={{ onClose: () => setError('') }} title="操作失败" description={error} />}
@@ -2513,10 +2522,23 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange }: WorkspaceAppProps) {
             <h3>应用更新</h3>
             <p className="settings-help">请退出应用，再手动安装发布渠道提供的新版 DMG。</p>
           </section>
-          <section className="settings-section">
+          <section className="settings-section settings-connection">
             <h3>连接</h3>
-            <div className="connection-status"><span className={`account-dot ${snapshot.auth.signedIn ? 'online' : ''}`} /><div><strong>{snapshot.auth.signedIn ? '已登录 MOI' : '未登录'}</strong><p>{snapshot.auth.summary}</p></div></div>
-            <Button icon={<ReloadOutlined />} onClick={() => void execute(() => window.astraDesktop.refreshAuth(), '登录状态已刷新')}>刷新登录状态</Button>
+            <div className="connection-status">
+              <span className={`account-dot ${snapshot.auth.signedIn ? 'online' : ''}`} />
+              <div>
+                <strong>{snapshot.auth.signedIn ? '已登录 MOI' : authWaiting ? '等待浏览器授权' : authFailed ? '登录未完成' : '未登录'}</strong>
+                <p>{snapshot.auth.summary}</p>
+              </div>
+            </div>
+            <div className="settings-button-row">
+              {!snapshot.auth.signedIn && snapshot.astraVersion && (
+                <Button type="primary" loading={authWaiting} disabled={authWaiting} onClick={() => void execute(() => window.astraDesktop.startLogin())}>
+                  {loginLabel}
+                </Button>
+              )}
+              <Button icon={<ReloadOutlined />} disabled={authWaiting} onClick={() => void execute(() => window.astraDesktop.refreshAuth())}>刷新登录状态</Button>
+            </div>
             <div className="settings-meta">
               桌面版 {snapshot.build?.appVersion || '开发版'} · {snapshot.build?.commit || 'local'}<br />
               Astra CLI {snapshot.astraVersion || '未检测到'}<br /><span>{snapshot.astraPath}</span>

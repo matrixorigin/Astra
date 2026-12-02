@@ -4,6 +4,7 @@ import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { AstraProcess, turnParams } from './astra-process'
+import { AstraLoginFlow } from './auth-login'
 import { AppCloseGuard } from './app-close-guard'
 import { describeTurnError, delay, isIntentionalInterruption, withActiveRunRetry } from './turn-recovery'
 import { pauseRunningTurns } from './turn-shutdown'
@@ -126,7 +127,15 @@ let scheduledTaskService: ScheduledTaskService | null = null
 const scheduledRunWaiters = new Map<string, () => void>()
 let executable = ''
 let version = ''
-let auth: AuthInfo = { signedIn: false, summary: 'Checking Astra…' }
+let auth: AuthInfo = { signedIn: false, summary: '正在检查 Astra CLI…', loginState: 'idle' }
+const loginFlow = new AstraLoginFlow({
+  readStatus: readAuth,
+  onChange: async (next) => {
+    if (next.signedIn) await replaceCliModels(await readModels(executable).catch(() => []))
+    auth = next
+    await broadcast()
+  },
+})
 let models: ModelInfo[] = []
 let documentsAccessStatus: DocumentsAccessStatus = 'unknown'
 interface ActiveTurn {
@@ -321,27 +330,35 @@ function trackTurnSettlement(settlement: Promise<void>): void {
   )
 }
 
+async function replaceCliModels(nextModels: ModelInfo[]): Promise<void> {
+  models = nextModels
+  const data = await store.load()
+  if (models.length > 0 && !models.some((model) => model.name === data.settings.model)) {
+    data.settings.model = models[0].name
+    await store.save()
+  }
+}
+
 async function refreshCliConnection(): Promise<AuthInfo> {
+  if (loginFlow.pending) return auth
   try {
     const candidate = await findExecutable()
-    version = await readSupportedVersion(candidate)
-    executable = candidate
+    const nextVersion = await readSupportedVersion(candidate)
     const [nextAuth, nextModels] = await Promise.all([
-      readAuth(executable),
-      readModels(executable).catch(() => []),
+      readAuth(candidate),
+      readModels(candidate).catch(() => []),
     ])
+    if (loginFlow.pending) return auth
+    executable = candidate
+    version = nextVersion
     auth = nextAuth
-    models = nextModels
-    const data = await store.load()
-    if (models.length > 0 && !models.some((model) => model.name === data.settings.model)) {
-      data.settings.model = models[0].name
-      await store.save()
-    }
+    await replaceCliModels(nextModels)
   } catch (error) {
+    if (loginFlow.pending) return auth
     executable = ''
     version = ''
     models = []
-    auth = { signedIn: false, summary: errorText(error) }
+    auth = { signedIn: false, summary: errorText(error), loginState: 'idle' }
   }
   return auth
 }
@@ -436,8 +453,11 @@ async function startThread(current: AstraProcess, workspace: Workspace): Promise
     try {
       await refreshCredentials(executable, workspace.path)
     } finally {
-      auth = await readAuth(executable)
-      await broadcast()
+      const currentAuth = await readAuth(executable)
+      if (!loginFlow.pending) {
+        auth = currentAuth
+        await broadcast()
+      }
     }
   })
   const id = (result.thread as { id?: string })?.id
@@ -2940,6 +2960,11 @@ function desktopCommands(): DesktopCommands {
     takeoverAutomation: async () => requireDesktopDriver().takeover(),
     resumeAutomation: async () => requireDesktopDriver().resume(),
     stopAutomation: async () => requireDesktopDriver().stop(),
+    startLogin: async () => {
+      if (!executable || !version) throw new Error('请先安装或配置受支持的 Astra CLI，再重新检查。')
+      void loginFlow.start(executable).catch(() => console.error('Failed to publish Astra login state.'))
+      return auth
+    },
     refreshAuth: async () => {
       const connection = await refreshCliConnection()
       await broadcast()
@@ -3223,6 +3248,7 @@ if (!singleInstanceLock) {
   app.on('before-quit', (event) => {
     if (closeGuard.handleClose(event)) return
     clearInterval(turnStallWatchdog)
+    loginFlow.stop()
     void collaborationServer?.stop()
     collaborationServer = null
     memoryStore?.close()

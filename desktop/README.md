@@ -10,7 +10,7 @@ Astra Desktop 是一个运行在 macOS 上的本地 Agent 工作台。它通过 
 
 1. 在发布页的 **Assets** 中选择对应的 macOS DMG。M 系列芯片选择 **Apple Silicon（arm64）**，Intel 芯片选择 **Intel（x86_64）**。
 2. 打开 DMG，将 **Astra Desktop** 拖到「应用程序」，再从「应用程序」打开。
-3. 安装并登录 Astra CLI 0.2.15 或更新版本。打开桌面应用，在「设置 → 连接」确认 CLI 版本和登录状态，再选择工作区并新建对话。[运行要求](#运行要求)
+3. 安装 Astra CLI 0.2.15 或更新版本。打开桌面应用，点击「登录并连接」，在浏览器完成授权。也可以在终端运行 `astra login`，再到桌面「设置 → 连接」刷新状态。桌面显示连接成功后，选择工作区并新建对话。[运行要求](#运行要求)
 
 0.1.2 的安装包使用临时签名，未通过 Apple 公证。首次打开时，macOS 可能拦截。确认安装包来自上方发布页后，可按 [Apple 的说明](https://support.apple.com/zh-cn/102445)在「系统设置 → 隐私与安全性」中允许打开。
 
@@ -90,7 +90,7 @@ Astra Desktop 是一个运行在 macOS 上的本地 Agent 工作台。它通过 
 - Git。
 - 可执行的 Astra CLI 0.2.15 或更新版本，以及可用的模型账号或供应商配置。
 
-使用 MOI 托管版时，使用部署提供的 Astra / MOI 安装程序，然后运行 `astra --version` 和 `astra login` 检查版本并登录。已有安装可用 `astra update check` 检查更新。安装方式见 [MOI CLI 文档](https://github.com/matrixorigin/moi-cli#requirements-and-installation)。
+使用 MOI 托管版时，使用部署提供的 Astra / MOI 安装程序，用 `astra --version` 检查版本。桌面会调用 `astra login` 并在授权完成后加载模型。也可在终端运行 `astra login`，再到「设置 → 连接」刷新状态。已有安装可用 `astra update check` 检查更新。安装方式见 [MOI CLI 文档](https://github.com/matrixorigin/moi-cli#requirements-and-installation)。
 
 应用会自动搜索 CLI，也支持显式指定路径。找不到 CLI 或版本过低时，「设置 → 连接」会显示安装或配置提示：
 

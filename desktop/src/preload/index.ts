@@ -89,6 +89,7 @@ const api: DesktopApi = {
   takeoverAutomation: () => ipcRenderer.invoke('astra:takeoverAutomation'),
   resumeAutomation: () => ipcRenderer.invoke('astra:resumeAutomation'),
   stopAutomation: () => ipcRenderer.invoke('astra:stopAutomation'),
+  startLogin: () => ipcRenderer.invoke('astra:startLogin'),
   refreshAuth: () => ipcRenderer.invoke('astra:refreshAuth'),
   openWorkspace: (id) => ipcRenderer.invoke('astra:openWorkspace', id),
   openAttachment: (path) => ipcRenderer.invoke('astra:openAttachment', path),
