@@ -1,7 +1,7 @@
 import { readFile, readdir, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import type { ChatMessage, ToolCall } from '@shared/types'
+import type { ChatMessage, Conversation, ToolCall } from '@shared/types'
 
 export interface AstraJournal {
   id: string
@@ -11,6 +11,25 @@ export interface AstraJournal {
   updatedAt: string
   messages: ChatMessage[]
   sourcePath: string
+}
+
+export function extendConversationFromJournal(conversation: Conversation, journal: AstraJournal): boolean {
+  const existing = conversation.messages.filter((message) => (
+    message.role !== 'system' && message.status !== 'queued' && message.status !== 'streaming'
+  ))
+  if (existing.length >= journal.messages.length || !existing.every((message, index) => (
+    message.role === journal.messages[index].role && message.text === journal.messages[index].text
+  ))) return false
+
+  const additions = journal.messages.slice(existing.length)
+  const localIds = new Set(conversation.messages.map((message) => message.id))
+  if (additions.some((message) => localIds.has(message.id))) return false
+  // Keep the local messages, including checkpoint anchors and drafts, intact.
+  let insertAt = conversation.messages.length
+  while (conversation.messages[insertAt - 1]?.status === 'queued') insertAt -= 1
+  conversation.messages.splice(insertAt, 0, ...additions)
+  if (journal.updatedAt > conversation.updatedAt) conversation.updatedAt = journal.updatedAt
+  return true
 }
 
 export function astraSessionsRoot(): string {

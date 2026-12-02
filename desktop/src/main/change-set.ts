@@ -16,6 +16,8 @@ export type WorkspaceTreeSnapshot = {
   repoRoot: string
   workspaceRelative: string
   worktreeTree: string
+  objectRoot: string
+  objectEnvironment: NodeJS.ProcessEnv
 }
 
 type GitOptions = { env?: NodeJS.ProcessEnv }
@@ -37,25 +39,47 @@ function isPathInside(parent: string, candidate: string): boolean {
   return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative))
 }
 
-export async function captureWorkspaceTree(workspacePath: string): Promise<WorkspaceTreeSnapshot | null> {
+export async function captureWorkspaceTree(workspacePath: string, baseline?: WorkspaceTreeSnapshot): Promise<WorkspaceTreeSnapshot | null> {
   const resolvedWorkspace = await realpath(workspacePath).catch(() => null)
   if (!resolvedWorkspace) return null
   const repoRoot = (await git(resolvedWorkspace, ['rev-parse', '--show-toplevel']).catch(() => null))?.stdout.trim()
   if (!repoRoot) return null
   const resolvedRepoRoot = await realpath(repoRoot)
   const workspaceRelative = path.relative(resolvedRepoRoot, resolvedWorkspace) || '.'
-  const temporary = await mkdtemp(path.join(os.tmpdir(), 'astra-change-index-'))
-  const indexFile = path.join(temporary, 'index')
-  const env = { ...process.env, GIT_INDEX_FILE: indexFile }
+  if (baseline && (baseline.repoRoot !== resolvedRepoRoot || baseline.workspaceRelative !== workspaceRelative)) return null
+  const objectRoot = baseline?.objectRoot || await mkdtemp(path.join(os.tmpdir(), 'astra-change-objects-'))
   try {
-    const hasHead = await git(resolvedRepoRoot, ['rev-parse', '--verify', 'HEAD']).then(() => true).catch(() => false)
-    await git(resolvedRepoRoot, ['read-tree', hasHead ? 'HEAD' : '--empty'], { env })
-    await git(resolvedWorkspace, ['add', '-A', '--', '.'], { env })
-    const worktreeTree = (await git(resolvedRepoRoot, ['write-tree'], { env })).stdout.trim()
-    return { repoRoot: resolvedRepoRoot, workspaceRelative, worktreeTree }
-  } finally {
-    await rm(temporary, { recursive: true, force: true })
+    let objectEnvironment = baseline?.objectEnvironment
+    if (!objectEnvironment) {
+      const originalObjects = (await git(resolvedRepoRoot, ['rev-parse', '--path-format=absolute', '--git-path', 'objects'])).stdout.trim()
+      const objectDirectory = path.join(objectRoot, 'objects')
+      await mkdir(objectDirectory, { mode: 0o700 })
+      objectEnvironment = {
+        ...process.env,
+        GIT_OBJECT_DIRECTORY: objectDirectory,
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: [JSON.stringify(originalObjects), process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES]
+          .filter(Boolean).join(path.delimiter),
+      }
+    }
+    const indexRoot = await mkdtemp(path.join(objectRoot, 'index-'))
+    try {
+      const env = { ...objectEnvironment, GIT_INDEX_FILE: path.join(indexRoot, 'index') }
+      const hasHead = await git(resolvedRepoRoot, ['rev-parse', '--verify', 'HEAD'], { env }).then(() => true).catch(() => false)
+      await git(resolvedRepoRoot, ['read-tree', hasHead ? 'HEAD' : '--empty'], { env })
+      await git(resolvedWorkspace, ['add', '-A', '--', '.'], { env })
+      const worktreeTree = (await git(resolvedRepoRoot, ['write-tree'], { env })).stdout.trim()
+      return { repoRoot: resolvedRepoRoot, workspaceRelative, worktreeTree, objectRoot, objectEnvironment }
+    } finally {
+      await rm(indexRoot, { recursive: true, force: true })
+    }
+  } catch (error) {
+    if (!baseline) await rm(objectRoot, { recursive: true, force: true })
+    throw error
   }
+}
+
+export async function disposeWorkspaceTree(snapshot: WorkspaceTreeSnapshot | null | undefined): Promise<void> {
+  if (snapshot) await rm(snapshot.objectRoot, { recursive: true, force: true })
 }
 
 function parseNumstat(value: string): Array<{ additions: number; deletions: number }> {
@@ -87,17 +111,18 @@ export async function createWorkspaceChangeSet(
   workspacePath: string,
   baseline: WorkspaceTreeSnapshot,
 ): Promise<WorkspaceChangeSet | null> {
-  const after = await captureWorkspaceTree(workspacePath)
+  const after = await captureWorkspaceTree(workspacePath, baseline)
   if (!after || after.worktreeTree === baseline.worktreeTree) return null
   const pathArgs = ['--', baseline.workspaceRelative]
+  const gitObjects = { env: baseline.objectEnvironment }
   const [patchResult, numstat, nameStatus] = await Promise.all([
-    git(after.repoRoot, ['diff', '--binary', '--full-index', '--no-ext-diff', '--unified=3', baseline.worktreeTree, after.worktreeTree, ...pathArgs])
+    git(after.repoRoot, ['diff', '--binary', '--full-index', '--no-ext-diff', '--unified=3', baseline.worktreeTree, after.worktreeTree, ...pathArgs], gitObjects)
       .catch((error: NodeJS.ErrnoException) => {
         if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && error.message.startsWith('stdout ')) return null
         throw error
       }),
-    git(after.repoRoot, ['diff', '--numstat', '-M', baseline.worktreeTree, after.worktreeTree, ...pathArgs]),
-    git(after.repoRoot, ['diff', '--name-status', '-M', baseline.worktreeTree, after.worktreeTree, ...pathArgs]),
+    git(after.repoRoot, ['diff', '--numstat', '-M', baseline.worktreeTree, after.worktreeTree, ...pathArgs], gitObjects),
+    git(after.repoRoot, ['diff', '--name-status', '-M', baseline.worktreeTree, after.worktreeTree, ...pathArgs], gitObjects),
   ])
   const stats = parseNumstat(numstat.stdout)
   const changes = parseNameStatus(nameStatus.stdout)

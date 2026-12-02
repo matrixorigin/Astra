@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, existsSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import readline from 'node:readline'
 
@@ -32,6 +32,17 @@ function complete(turnId, text) {
 input.on('line', (line) => {
   if (!line.trim()) return
   const frame = JSON.parse(line)
+  const gate = process.env.ASTRA_QA_BIND_GATE
+  if (frame.method === 'thread/resume' && gate && existsSync(gate)) {
+    const token = String(process.pid)
+    appendFileSync(`${gate}.log`, `${token}\n`)
+    const timer = setInterval(() => {
+      if (!existsSync(`${gate}.${token}`)) return
+      clearInterval(timer)
+      send({ jsonrpc: '2.0', id: frame.id, result: {} })
+    }, 20)
+    return
+  }
   if (frame.method === 'thread/start') {
     send({ jsonrpc: '2.0', id: frame.id, result: { thread: { id: `fake-thread-${randomUUID()}` } } })
     return
