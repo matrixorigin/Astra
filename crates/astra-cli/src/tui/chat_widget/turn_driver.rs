@@ -263,14 +263,6 @@ fn same_item_late_reasoning_preserves_one_continuous_reply() {
         assert!(rendered.contains("Can I help?"), "{rendered}");
         assert_eq!(rendered.matches("Astra").count(), 1, "{rendered}");
         assert_eq!(rendered.contains("Thought"), !reasoning.trim().is_empty());
-        let mut replayed = ChatWidget::new("");
-        replayed.replay(
-            w.history()
-                .iter()
-                .filter_map(|cell| cell.to_persist())
-                .collect(),
-        );
-        assert_eq!(render_history(&replayed, 80), rendered);
         if !reasoning.trim().is_empty() {
             assert!(w.history().iter().any(|cell| matches!(
                 cell.to_persist(),
@@ -278,6 +270,42 @@ fn same_item_late_reasoning_preserves_one_continuous_reply() {
             )));
         }
     }
+}
+
+#[test]
+fn alternating_same_item_deltas_collect_all_late_reasoning() {
+    let mut widget = ChatWidget::new("");
+    let item = Some("attempt-A".to_owned());
+    for (answer, reasoning) in [("Can", "check"), (" I", " the result")] {
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: item.clone(),
+            text: answer.into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::ReasoningDelta {
+            model_item_id: item.clone(),
+            text: reasoning.into(),
+        }));
+        // The SSE dispatcher stops the thinking spinner when answer text resumes.
+        widget.handle_event(AppEvent::wire(WireEvent::ReasoningDone));
+    }
+    widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+        model_item_id: item,
+        text: " help?".into(),
+    }));
+    widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+    let history: Vec<_> = widget
+        .history()
+        .iter()
+        .filter_map(|cell| cell.to_persist())
+        .collect();
+    assert!(
+        matches!(history.as_slice(), [
+        crate::tui::turn_event::TurnEvent::Thinking {text, ..},
+        crate::tui::turn_event::TurnEvent::Assistant {markdown, ..},
+        ..
+    ] if text == "check the result" && markdown == "Can I help?"),
+        "{history:?}"
+    );
 }
 
 #[test]

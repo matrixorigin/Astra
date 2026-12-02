@@ -2498,17 +2498,21 @@ async fn late_reasoning_keeps_the_streamed_sentence_together_in_a_real_pty() {
             "type": kind, "content": content, "model_item_id": "model-attempt-A"
         }));
     };
-    send("text_delta", "Can I help");
-    astra.wait_for("Can I help", UI_TRANSITION_TIMEOUT);
-    send("reasoning_delta", "brief detail");
+    send("text_delta", "Can");
+    astra.wait_for("Can", UI_TRANSITION_TIMEOUT);
+    send("reasoning_delta", "check");
+    send("text_delta", " I");
+    send("reasoning_delta", " the result");
     send("reasoning_done", "");
-    send("text_delta", "?");
+    send("text_delta", " help?");
     astra.wait_for_screen("one continuous reply", UI_TRANSITION_TIMEOUT, |screen| {
         screen.contains("Can I help?")
     });
     mock.release_held_response();
     astra.wait_for_screen("settled reply", UI_TRANSITION_TIMEOUT, |screen| {
-        screen.contains(" total") && screen.contains("Can I help?")
+        screen.contains(" total")
+            && screen.contains("Can I help?")
+            && screen.matches("Thought").count() == 1
     });
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());

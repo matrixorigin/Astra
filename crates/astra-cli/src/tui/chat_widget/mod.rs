@@ -3356,8 +3356,6 @@ impl ChatWidget {
     }
 
     fn on_answer_delta(&mut self, delta: &str, model_item_id: Option<&str>) {
-        // Text also ends a reasoning segment for providers that omit ReasoningDone.
-        self.commit_late_reasoning();
         // A tool can remain live while the model speaks. Keep its existing
         // keyed projection rather than hiding the answer or finalizing it.
         self.park_active_tool();
@@ -3452,7 +3450,8 @@ impl ChatWidget {
     }
 
     fn on_reasoning_done(&mut self) {
-        self.commit_late_reasoning();
+        // A text delta can also stop the spinner. Keep any late reasoning with
+        // its active answer until the model item is committed.
         if matches!(
             self.active_cell.as_deref().map(cell_kind),
             Some(CellKind::Tool)

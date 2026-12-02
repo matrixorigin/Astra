@@ -117,9 +117,9 @@ The `You` and `Astra` headings show local clock times when available.
 A streamed reply keeps its model item time when it settles or is replayed.
 Older items use the available receipt or record timestamp. In compact chat,
 reasoning arriving during an answer with the same explicit model item ID
-leaves that answer live. Meaningful late reasoning settles as a separate
-Thought row above the continuous answer when text resumes, reasoning finishes,
-or the item ends.
+leaves that answer live. Late reasoning accumulates across alternating text and reasoning deltas.
+When the answer closes, meaningful reasoning settles in one expandable Thought
+row above it. Reopening the session also omits whitespace-only reasoning.
 Missing or different IDs keep their separate streaming cells.
 
 Tool result previews preserve output whitespace and expand tabs only for
