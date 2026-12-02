@@ -319,7 +319,7 @@ fn canonical_root_turn_events(
                     .get("reasoning_content")
                     .or_else(|| message.get("reasoning"))
                     .and_then(serde_json::Value::as_str)
-                    .filter(|text| !text.is_empty())
+                    .filter(|text| !text.trim().is_empty())
                 {
                     out.push(TurnEvent::Thinking {
                         ts: Some(event.ts.clone()),
@@ -533,6 +533,47 @@ mod tests {
         assert!(text.contains(&format!("Astra  {time}")), "{text}");
         assert!(!text.contains("child-only"), "{text}");
         assert!(!text.contains("retry must not win"), "{text}");
+        session_journal::set_journal_content_redact_override(None);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn reopen_same_item_answer_with_meaningful_or_whitespace_reasoning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = JournalDirGuard::new(tmp.path());
+        session_journal::set_journal_content_redact_override(Some(false));
+        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap();
+        for (session, reasoning) in [("saved-details", "check the result"), ("saved-blank", "  ")] {
+            let message = serde_json::json!({
+                "role": "assistant", "content": "Can I help?", "reasoning_content": reasoning,
+                "model_item_id": "019a93c5-d340-7000-8000-000000000001"
+            });
+            let item = JournalEvent::transcript_item(session, "run", "root", 1, &message).unwrap();
+            session_journal::JournalWriter::new(session)
+                .unwrap()
+                .append_bulk(&[item])
+                .unwrap();
+            let widget = load(session, &api, None, false).await;
+            let mut cells = widget.history().iter();
+            if !reasoning.trim().is_empty() {
+                let thought = cells
+                    .next()
+                    .unwrap()
+                    .as_any_ref()
+                    .downcast_ref::<super::super::ReasoningCell>()
+                    .unwrap();
+                assert!(thought.has_transcript_details(80));
+                assert!(
+                    thought
+                        .transcript_lines(80, true)
+                        .iter()
+                        .any(|line| line.to_string().contains(reasoning))
+                );
+            }
+            assert!(matches!(cells.next().and_then(|cell| cell.to_persist()),
+                Some(TurnEvent::Assistant {markdown, ..}) if markdown == "Can I help?"));
+            assert!(cells.next().is_none());
+        }
         session_journal::set_journal_content_redact_override(None);
     }
 
