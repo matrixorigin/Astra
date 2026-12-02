@@ -266,7 +266,7 @@ fn same_item_late_reasoning_preserves_one_continuous_reply() {
         if !reasoning.trim().is_empty() {
             assert!(w.history().iter().any(|cell| matches!(
                 cell.to_persist(),
-                Some(crate::tui::turn_event::TurnEvent::Thinking { text, .. }) if text == reasoning
+                Some(crate::tui::turn_event::TurnEvent::Thinking { text, duration_ms: None, .. }) if text == reasoning
             )));
         }
     }

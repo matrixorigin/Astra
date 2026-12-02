@@ -2513,6 +2513,7 @@ async fn late_reasoning_keeps_the_streamed_sentence_together_in_a_real_pty() {
         screen.contains(" total")
             && screen.contains("Can I help?")
             && screen.matches("Thought").count() == 1
+            && screen.contains("Thought · 1 line")
     });
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());

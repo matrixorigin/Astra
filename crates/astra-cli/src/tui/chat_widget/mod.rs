@@ -3399,11 +3399,9 @@ impl ChatWidget {
                 cell_kind(cell) == CellKind::Assistant && cell.model_item_id() == Some(id)
             })
         {
-            let reasoning = self.late_reasoning.get_or_insert_with(|| {
-                let mut cell = ReasoningCell::new_streaming();
-                cell.model_item_id = Some(id.to_owned());
-                cell
-            });
+            let reasoning = self
+                .late_reasoning
+                .get_or_insert_with(|| ReasoningCell::for_interleaved_answer(id));
             reasoning.push_delta(delta);
             return;
         }
