@@ -29,12 +29,23 @@ pub(super) struct PageLocations {
     pub(super) paths: BTreeSet<String>,
 }
 
-impl From<HashSet<String>> for PageLocations {
-    fn from(keys: HashSet<String>) -> Self {
-        let paths = keys
-            .iter()
-            .filter_map(|key| extract_search_result_path(key, SearchOutputMode::Content))
-            .collect();
+impl PageLocations {
+    pub(super) fn for_replayed_files(
+        paths: BTreeSet<String>,
+        selected: &[String],
+        cached: &mut HashMap<String, String>,
+    ) -> Self {
+        let mut keys = HashSet::new();
+        for key in selected.iter().filter_map(|row| content_prefix(row)) {
+            if extract_search_result_path(key, SearchOutputMode::Content)
+                .is_some_and(|path| paths.contains(&path))
+            {
+                // A replacement may have identical line numbers and lengths. Drop
+                // even cached rows so a partial replay cannot mix file revisions.
+                cached.remove(key);
+                keys.insert(key.to_owned());
+            }
+        }
         Self { keys, paths }
     }
 }

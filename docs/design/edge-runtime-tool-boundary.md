@@ -266,9 +266,11 @@ notice. If the display matcher cannot locate a native match, grep keeps the
 normal display prefix and marks any omitted suffix with an ellipsis. Directory
 searches rank a bounded index of locations after ignore filtering. The first
 scan caches redacted bodies and limits native matches per file to the requested
-page end plus one when a page limit applies. Missing bodies on the selected
-page are fetched from matching files under the same deadline. If the byte
-budget fills, grep returns the sorted prefix with a truncation notice. An
+page end plus one when a page limit applies. When a selected file has an
+uncached row, grep fetches all selected rows from that file in one replay under
+the same deadline. Files whose selected rows are fully cached use the first
+scan. If the byte budget fills, grep returns the sorted prefix with a truncation
+notice. An
 incomplete location index yields a resource-limit error with a narrower-scope
 recovery action.
 Missing relative paths can trigger

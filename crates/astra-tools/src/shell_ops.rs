@@ -2379,7 +2379,7 @@ async fn sorted_grep_page(
             return Err(grep_page_resource_limit());
         }
         let mut bodies = std::mem::take(&mut cache.lock().expect("grep cache lock").rows);
-        let mut missing = std::collections::HashSet::new();
+        let mut replay_paths = std::collections::BTreeSet::new();
         let mut used = 0;
         let mut end = offset.min(lines.len());
         for row in lines.iter().skip(offset).take(page_size) {
@@ -2404,12 +2404,20 @@ async fn sorted_grep_page(
             used += cost;
             end += 1;
             if key != "--" && !bodies.contains_key(key) {
-                missing.insert(key.to_owned());
+                replay_paths.insert(
+                    extract_search_result_path(key, SearchOutputMode::Content)
+                        .expect("validated location"),
+                );
             }
         }
-        if !missing.is_empty() && !command_output.cancelled && !command_output.timed_out {
+        if !replay_paths.is_empty() && !command_output.cancelled && !command_output.timed_out {
+            let selected = grep_capture::PageLocations::for_replayed_files(
+                replay_paths,
+                &lines[offset..end],
+                &mut bodies,
+            );
             request.projection =
-                grep_capture::Projection::PageLocations(std::sync::Arc::new(missing.into()));
+                grep_capture::Projection::PageLocations(std::sync::Arc::new(selected));
             let (replay, output, _) =
                 match sorted_grep_records(ctx, program, request, prefer_rg, sort_mode).await {
                     Ok(result) => result,
@@ -5869,6 +5877,49 @@ fi"#,
         );
         let replay = std::fs::read(rg.with_extension("replay")).unwrap();
         assert!(!String::from_utf8(replay).unwrap().contains("unrelated"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn directory_page_uses_one_revision_of_a_replayed_file() {
+        if !ripgrep_available() {
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        let rg = write_fake_rg_script(
+            dir.path(),
+            r#"if [[ -f "$0.called" ]]; then
+    mv "$0.replacement" "${0%/*}/logs/events.log"
+fi
+touch "$0.called"
+exec rg "$@""#,
+        );
+        let revision = |label| format!("hit {label} {}\n", "x".repeat(1000)).repeat(35);
+        std::fs::write(logs.join("events.log"), revision("old")).unwrap();
+        std::fs::write(rg.with_extension("replacement"), revision("new")).unwrap();
+
+        let ctx = crate::ToolContext::test(dir.path());
+        let args = serde_json::json!({"path":"logs", "pattern":"hit", "output_mode":"content",
+            "sort_by":"path", "offset":27, "head_limit":4});
+        let result =
+            grep_at_authorized_path_with_rg(&ctx, &args, &logs, rg.to_str().unwrap(), true).await;
+        assert!(!result.is_error, "{}", result.output);
+        let rows: Vec<_> = result
+            .output
+            .lines()
+            .filter_map(|row| row.split_once(" x").map(|(prefix, _)| prefix))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "logs/events.log:28:hit new",
+                "logs/events.log:29:hit new",
+                "logs/events.log:30:hit new",
+                "logs/events.log:31:hit new"
+            ]
+        );
     }
 
     #[tokio::test]
