@@ -285,12 +285,6 @@ export interface WorkspaceChangeSet {
 export type TaskCheckpointKind = 'turn_started' | 'step_completed' | 'turn_completed' | 'turn_failed' | 'turn_interrupted' | 'manual'
 export type TaskCheckpointStatus = 'running' | 'completed' | 'failed' | 'interrupted'
 
-export type TaskCheckpointWorkspaceTree = {
-  repoRoot: string
-  workspaceRelative: string
-  worktreeTree: string
-}
-
 export interface TaskCheckpoint {
   id: string
   conversationId: string
@@ -305,7 +299,6 @@ export interface TaskCheckpoint {
   runtimeId?: string
   messageSnapshotPath?: string
   messageSnapshot?: ChatMessage
-  workspaceTree?: TaskCheckpointWorkspaceTree
   fileCount?: number
   additions?: number
   deletions?: number

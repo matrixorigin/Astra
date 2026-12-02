@@ -8,7 +8,7 @@ if (args.includes('--version')) {
   process.exit(0)
 }
 if (args[0] === 'auth' && args[1] === 'status') {
-  console.log('Signed in to MOI.')
+  console.log(JSON.stringify({ version: 1, state: 'signed_in' }))
   process.exit(0)
 }
 if (args[0] === 'model' && args[1] === 'list') {

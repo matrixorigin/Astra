@@ -71,6 +71,12 @@ git('init')
 await writeFile(path.join(workspace, 'task.txt'), 'before task\n')
 git('add', 'task.txt')
 git('-c', 'user.name=Acceptance', '-c', 'user.email=acceptance@example.com', 'commit', '-m', 'Initial workspace')
+const gitBin = path.join(temporary, 'bin')
+const gitLog = path.join(temporary, 'git.log')
+const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
+await mkdir(gitBin)
+await writeFile(gitLog, '')
+await writeFile(path.join(gitBin, 'git'), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$ASTRA_QA_GIT_LOG"\nexec "$ASTRA_QA_REAL_GIT" "$@"\n', { mode: 0o700 })
 const evidence = path.join(root, 'test-evidence')
 const conversationRoot = path.join(userData, 'conversations', 'astra')
 const attachmentRoot = path.join(userData, 'attachments')
@@ -133,7 +139,15 @@ const port = address.port
 await new Promise((resolve) => portServer.close(resolve))
 const child = spawn(electron, ['.', `--remote-debugging-port=${port}`, `--user-data-dir=${userData}`], {
   cwd: root,
-  env: { ...process.env, ASTRA_DESKTOP_BIN: path.join(root, 'tests', 'fixtures', 'fake-notifications-astra.mjs'), ASTRA_LOCAL_STATE_ROOT: stateRoot, CODEX_HOME: path.join(temporary, 'codex') },
+  env: {
+    ...process.env,
+    PATH: [gitBin, process.env.PATH].join(path.delimiter),
+    ASTRA_QA_GIT_LOG: gitLog,
+    ASTRA_QA_REAL_GIT: realGit,
+    ASTRA_DESKTOP_BIN: path.join(root, 'tests', 'fixtures', 'fake-notifications-astra.mjs'),
+    ASTRA_LOCAL_STATE_ROOT: stateRoot,
+    CODEX_HOME: path.join(temporary, 'codex'),
+  },
   stdio: ['ignore', 'pipe', 'pipe'],
 })
 let processOutput = ''
@@ -343,6 +357,7 @@ try {
   await writeFile(taskFile, 'task changes\n')
   await writeFile(userNote, 'notes written during the task\n')
 
+  const gitBeforeCompletion = await readFile(gitLog, 'utf8')
   await evaluate(`(() => {
     const button = [...document.querySelectorAll('.approval-actions button')].find((item) => item.textContent.includes('仅允许本次'));
     button.click();
@@ -354,7 +369,10 @@ try {
   const lastMessage = finished.messages.at(-1)
   assert.equal(lastMessage.steps.filter((step) => step.status === 'completed' && step.kind === 'command').length, 2)
   assert.ok(lastMessage.changes.files.some((file) => file.path === 'user-note.txt'))
-  assert.ok(finished.checkpoints.every((checkpoint) => checkpoint.kind !== 'step_completed'))
+  assert.ok(finished.checkpoints.every((checkpoint) => checkpoint.kind !== 'step_completed' && !checkpoint.workspaceTree))
+  const completionGit = (await readFile(gitLog, 'utf8')).slice(gitBeforeCompletion.length).trim().split('\n')
+  assert.equal(completionGit.filter((line) => line.endsWith(' write-tree')).length, 1)
+  assert.ok(completionGit.every((line) => !line.includes(' update-ref ')))
   await evaluate(`document.querySelector('#message-${lastMessage.id} .change-summary-actions button').click()`)
   await waitFor('document.querySelector(".change-review-diff")?.textContent.includes("notes written during the task")')
   assert.equal(await evaluate(`document.querySelectorAll('#message-${lastMessage.id} .change-summary-actions button').length`), 1)
@@ -365,7 +383,6 @@ try {
   assert.ok(await evaluate('typeof window.astraDesktop.undoConversationChanges === "undefined" && typeof window.astraDesktop.restoreConversationCheckpoint === "undefined"'))
   assert.equal(await readFile(taskFile, 'utf8'), 'task changes\n')
   assert.equal(await readFile(userNote, 'utf8'), 'notes written during the task\n')
-
 
   await evaluate(`window.astraDesktop.dispatchConversationInstruction(${JSON.stringify(origin.id)}, ${JSON.stringify(target.id)}, '协作回归并返回结果')`)
   const collaboration = await waitForNotification('collaboration')
@@ -387,6 +404,21 @@ try {
   assert.equal(branch.messages.at(-1)?.tools.length, 0)
   assert.equal(await readFile(userNote, 'utf8'), 'notes written during the task\n')
   await evaluate(`window.astraDesktop.selectConversation(${JSON.stringify(origin.id)})`)
+  const gitBeforeManual = await readFile(gitLog, 'utf8')
+  const manual = await evaluate(`window.astraDesktop.createTaskCheckpoint(${JSON.stringify(origin.id)}, '手动验证')`)
+  assert.equal(await readFile(gitLog, 'utf8'), gitBeforeManual)
+  assert.equal(manual.kind, 'manual')
+  assert.ok(manual.messageSnapshotPath)
+  assert.equal(manual.workspaceTree, undefined)
+  const continued = await evaluate(`window.astraDesktop.resumeTaskCheckpoint(${JSON.stringify(origin.id)}, ${JSON.stringify(manual.id)})`)
+  assert.equal(continued.id, origin.id)
+  await waitFor(`window.astraDesktop.getSnapshot().then((snapshot) => {
+    const chat = snapshot.conversations.find((item) => item.id === ${JSON.stringify(origin.id)})
+    return !snapshot.runningConversationIds.includes(chat.id)
+      && chat.checkpoints.some((item) => item.id === ${JSON.stringify(manual.id)} && item.resumedAt)
+      && chat.messages.length > ${manual.messageCount} && chat.messages.at(-1)?.status === 'completed'
+  })`)
+  assert.equal(await readFile(userNote, 'utf8'), 'notes written during the task\n')
   await screenshot('notifications-reading-final-1440')
 
   assert.deepEqual(notificationKinds, ['completed', 'failed', 'approval', 'collaboration'])
@@ -396,6 +428,9 @@ try {
     corruptSnapshotRecovery: true,
     readOnlyWorkspaceDiff: true,
     branchFromCheckpoint: true,
+    continuedFromManualCheckpoint: true,
+    manualCheckpointGitCalls: 0,
+    completionTreeCaptures: 1,
     approvalAfterToolTimeline: true,
     doNotDisturbPersisted: true,
     disabledNotifications: true,

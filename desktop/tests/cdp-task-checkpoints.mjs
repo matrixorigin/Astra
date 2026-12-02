@@ -132,10 +132,10 @@ const firstCheckpoints = original.checkpoints || []
 assert(firstCheckpoints.some((item) => item.kind === 'turn_started' && item.status === 'completed'), 'Missing completed turn-start checkpoint.')
 assert(!firstCheckpoints.some((item) => item.kind === 'step_completed'), 'Tool completion should not create a checkpoint.')
 assert(firstCheckpoints.some((item) => item.kind === 'turn_completed' && item.status === 'completed'), 'Missing turn-completed checkpoint.')
-assert(firstCheckpoints.every((item) => item.workspaceTree), 'Git checkpoints are missing workspace trees.')
+assert(firstCheckpoints.every((item) => !item.workspaceTree), 'Conversation checkpoints should not store Git trees.')
 assert(firstCheckpoints.every((item) => item.messageSnapshotPath), 'Checkpoints are missing frozen message snapshots.')
-const retainedRef = `refs/astra-desktop/checkpoints/${conversation.id}/${firstCheckpoints[0].id}/worktree`
-assert((await execute('git', ['-C', repo, 'show-ref', '--verify', retainedRef])).stdout.includes(firstCheckpoints[0].workspaceTree.worktreeTree), 'Checkpoint Git tree was not retained.')
+const refs = await execute('git', ['-C', repo, 'for-each-ref', 'refs/astra-desktop/checkpoints'])
+assert.equal(refs.stdout, '', 'Conversation checkpoints should not create refs in the workspace.')
 await waitFor('Boolean(document.querySelector(".task-checkpoint-card"))')
 await screenshot('checkpoint-completed-1440')
 
@@ -202,7 +202,7 @@ const plainConversation = await evaluate('window.astraDesktop.newConversation()'
 await sendPrompt('只回复“非 Git 工作区检查点完成”，不要使用工具。')
 await waitForIdle(plainConversation.id)
 const nonGit = (await snapshot()).conversations.find((item) => item.id === plainConversation.id)
-assert(nonGit.checkpoints?.some((item) => item.unavailableReason?.includes('只保存对话状态')), 'Non-Git checkpoint fallback missing.')
+assert(nonGit.checkpoints?.some((item) => item.kind === 'turn_completed' && item.messageSnapshotPath && !item.unavailableReason), 'Non-Git workspace did not save a usable conversation checkpoint.')
 
 await evaluate(`window.astraDesktop.selectConversation(${JSON.stringify(conversation.id)})`)
 await waitFor(`window.astraDesktop.getSnapshot().then((value) => value.settings.activeConversationId === ${JSON.stringify(conversation.id)})`)
@@ -246,7 +246,7 @@ const result = {
   concurrentRestoreRejected: busyRestoreError,
   interruptedBranchId: interruptedBranch.id,
   interruptedStatus: interrupted.checkpoints.find((item) => item.kind === 'turn_started')?.status,
-  nonGitFallback: nonGit.checkpoints[0]?.unavailableReason,
+  nonGitCheckpoint: Boolean(nonGit.checkpoints[0]?.messageSnapshotPath),
   narrow,
   errors,
 }

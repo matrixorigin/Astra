@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { findExecutable, isProfileLoginError, parseAuthStatus, requireSupportedVersion, startThreadWithAuthRecovery } from '../src/main/cli'
+import { findExecutable, isProfileLoginError, parseAuthStatus, readAuth, requireSupportedVersion, startThreadWithAuthRecovery } from '../src/main/cli'
 
 const profileError = "profile 'moi-environment-ext_account' is not logged in"
 
@@ -66,19 +66,33 @@ describe('startThreadWithAuthRecovery', () => {
 
 describe('Astra CLI authentication status', () => {
   it.each([
-    ['{"version":1,"state":"signed_in"}', true],
-    ['{"version":1,"state":"refresh_in_progress"}', true],
-    ['{"version":1,"state":"reauthentication_required"}', false],
-    ['{"version":1,"state":"not_configured"}', false],
-    ['{"version":1,"state":"signed_out","subject":"signed in fixture"}', false],
-    ['{"version":1,"state":"future_state","subject":"signed in fixture"}', false],
-    ['Signed in to MOI.\nAccount: example', true],
-    ['Logged in to MOI.', true],
-    ['Not signed in to MOI.\nRun astra login.', false],
-    ['Profile is not logged in.', false],
-    ['Signed in to MOI.\nSession expired.', false],
-    ['Logged out.', false],
-  ])('reads the CLI result for %s', (output, signedIn) => {
-    expect(parseAuthStatus(output)).toMatchObject({ signedIn, loginState: 'idle' })
+    ['signed_in', true],
+    ['refresh_in_progress', true],
+    ['reauthentication_required', false],
+    ['not_configured', false],
+    ['signed_out', false],
+  ])('reads the structured CLI state %s', (state, signedIn) => {
+    expect(parseAuthStatus(JSON.stringify({ version: 1, state }))).toMatchObject({ signedIn, loginState: 'idle' })
+  })
+
+  it.each([
+    'Unable to check whether the user is signed in.',
+    'Signed in to MOI.',
+    '{"version":1,"state":',
+    '{"version":1,"state":"future_state","subject":"signed in fixture"}',
+    '{"version":2,"state":"signed_in"}',
+    '{"state":"signed_in"}',
+    'null',
+  ])('keeps login available for an unreadable status %s', (output) => {
+    expect(parseAuthStatus(output)).toMatchObject({
+      signedIn: false,
+      summary: expect.stringContaining('请重试登录'),
+      loginState: 'idle',
+    })
+  })
+
+  it('reports a failed CLI invocation as a retryable status read', async () => {
+    const auth = await readAuth('/dev/null/not-an-astra-executable')
+    expect(auth).toEqual(parseAuthStatus(''))
   })
 })

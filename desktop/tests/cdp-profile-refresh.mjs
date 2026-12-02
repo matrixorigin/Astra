@@ -57,6 +57,7 @@ const child = spawn(electron, ['.', `--remote-debugging-port=${port}`, `--user-d
     ...process.env,
     ASTRA_DESKTOP_BIN: path.join(root, 'tests', 'fixtures', 'fake-astra.mjs'),
     ASTRA_LOCAL_STATE_ROOT: stateRoot,
+    CODEX_HOME: path.join(temporary, 'codex'),
     ASTRA_FAKE_PROFILE_STATE: profileState,
     ASTRA_FAKE_PROFILE_LOG: profileLog,
   },
@@ -110,8 +111,8 @@ try {
 
   await send('Runtime.enable')
   const deadline = Date.now() + 30_000
-  while (!await evaluate('Boolean(window.astraDesktop)')) {
-    assert(Date.now() < deadline, 'Timed out waiting for the desktop API.')
+  while (!await evaluate('window.astraDesktop?.getSnapshot().then((snapshot) => Boolean(snapshot.astraVersion && snapshot.auth.signedIn))')) {
+    assert(Date.now() < deadline, 'Timed out waiting for the desktop CLI connection.')
     await new Promise((resolve) => setTimeout(resolve, 200))
   }
   const conversation = await evaluate('window.astraDesktop.newConversation()')

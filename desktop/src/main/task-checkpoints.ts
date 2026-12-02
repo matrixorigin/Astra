@@ -1,21 +1,9 @@
-import { execFile } from 'node:child_process'
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { promisify } from 'node:util'
 import { app } from 'electron'
 import type { ChatMessage, Conversation, TaskCheckpoint } from '@shared/types'
 
-const execute = promisify(execFile)
-
 export const MAX_TASK_CHECKPOINTS = 80
-
-async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Promise<{ stdout: string; stderr: string }> {
-  return execute('git', ['-C', cwd, ...args], {
-    timeout: 30_000,
-    maxBuffer: 50 * 1024 * 1024,
-    ...(env ? { env } : {}),
-  })
-}
 
 export function appendConversationCheckpoint(conversation: Conversation, checkpoint: TaskCheckpoint): TaskCheckpoint[] {
   const next = [checkpoint, ...(conversation.checkpoints || []).filter((item) => item.id !== checkpoint.id)]
@@ -89,27 +77,7 @@ export function isLatestConversationCheckpoint(conversation: Conversation, check
   return conversation.checkpoints?.[0]?.id === checkpointId
 }
 
-function checkpointRef(checkpoint: TaskCheckpoint, kind: 'worktree' | 'index'): string {
-  const conversationId = path.basename(checkpoint.conversationId).replace(/[^A-Za-z0-9._-]/g, '_')
-  const checkpointId = path.basename(checkpoint.id).replace(/[^A-Za-z0-9._-]/g, '_')
-  return `refs/astra-desktop/checkpoints/${conversationId}/${checkpointId}/${kind}`
-}
-
-export async function retainTaskCheckpointTrees(checkpoint: TaskCheckpoint): Promise<void> {
-  const target = checkpoint.workspaceTree
-  if (!target) return
-  await git(target.repoRoot, ['update-ref', checkpointRef(checkpoint, 'worktree'), target.worktreeTree])
-}
-
-async function releaseTaskCheckpointTrees(checkpoint: TaskCheckpoint): Promise<void> {
-  const target = checkpoint.workspaceTree
-  if (!target) return
-  await git(target.repoRoot, ['update-ref', '-d', checkpointRef(checkpoint, 'worktree')]).catch(() => undefined)
-  await git(target.repoRoot, ['update-ref', '-d', checkpointRef(checkpoint, 'index')]).catch(() => undefined)
-}
-
 export async function removeTaskCheckpointData(checkpoint: TaskCheckpoint): Promise<void> {
-  await releaseTaskCheckpointTrees(checkpoint)
   if (!checkpoint.messageSnapshotPath) return
   if (!isCheckpointSnapshotPath(checkpoint.messageSnapshotPath)) throw new Error('检查点消息快照路径无效。')
   await unlink(checkpoint.messageSnapshotPath).catch((error: NodeJS.ErrnoException) => {

@@ -1,9 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { execFile } from 'node:child_process'
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { promisify } from 'node:util'
 import type { ChatMessage, Conversation, TaskCheckpoint } from '@shared/types'
 
 const state = vi.hoisted(() => ({ userData: '' }))
@@ -11,19 +9,14 @@ vi.mock('electron', () => ({
   app: { getPath: (name: string) => name === 'userData' ? state.userData : '/tmp' },
 }))
 
-import { captureWorkspaceTree } from '../src/main/change-set'
 import {
   appendConversationCheckpoint,
   checkpointContinuationPrompt,
   checkpointHistory,
   isLatestConversationCheckpoint,
   removeTaskCheckpointData,
-  retainTaskCheckpointTrees,
   saveTaskCheckpointMessage,
 } from '../src/main/task-checkpoints'
-
-const execute = promisify(execFile)
-const git = (cwd: string, args: string[]) => execute('git', ['-C', cwd, ...args])
 
 function message(id: string, role: ChatMessage['role'], text: string): ChatMessage {
   return { id, role, text, createdAt: '2026-11-28T00:00:00.000Z', status: 'completed', tools: [] }
@@ -57,27 +50,12 @@ function checkpoint(overrides: Partial<TaskCheckpoint> = {}): TaskCheckpoint {
   }
 }
 
-async function exists(filePath: string): Promise<boolean> {
-  return access(filePath).then(() => true).catch(() => false)
-}
-
 describe('task checkpoints', () => {
   let root = ''
-  let repo = ''
 
   beforeEach(async () => {
     root = await mkdtemp(path.join(os.tmpdir(), 'astra-task-checkpoint-'))
     state.userData = path.join(root, 'app')
-    repo = path.join(root, 'repo')
-    await mkdir(state.userData, { recursive: true })
-    await mkdir(repo, { recursive: true })
-    await execute('git', ['init', '--quiet', repo])
-    await git(repo, ['config', 'user.name', 'Test'])
-    await git(repo, ['config', 'user.email', 'test@example.invalid'])
-    await writeFile(path.join(repo, 'tracked.txt'), 'base\n')
-    await writeFile(path.join(repo, 'delete.txt'), 'delete me\n')
-    await git(repo, ['add', '.'])
-    await git(repo, ['commit', '--quiet', '-m', 'Initial'])
   })
 
   afterEach(async () => {
@@ -113,13 +91,17 @@ describe('task checkpoints', () => {
     await expect(checkpointHistory(target, checkpoint({ messageId: 'missing' }))).rejects.toThrow('已不存在')
   })
 
-  it('retains Git trees under namespaced refs and removes them with the checkpoint', async () => {
-    const saved = checkpoint({ workspaceTree: (await captureWorkspaceTree(repo))! })
-    await retainTaskCheckpointTrees(saved)
-    const ref = 'refs/astra-desktop/checkpoints/conversation/checkpoint/worktree'
-    expect((await git(repo, ['show-ref', '--verify', ref])).stdout).toContain(saved.workspaceTree!.worktreeTree)
-    await removeTaskCheckpointData(saved)
-    await expect(git(repo, ['show-ref', '--verify', ref])).rejects.toThrow()
+  it('removes only the frozen message file for an evicted checkpoint', async () => {
+    const snapshot = message('assistant', 'assistant', 'Done')
+    const removed = await saveTaskCheckpointMessage('removed', snapshot)
+    const retained = await saveTaskCheckpointMessage('retained', snapshot)
+    const legacyCheckpoint = {
+      ...checkpoint({ messageSnapshotPath: removed }),
+      workspaceTree: { repoRoot: 'old-workspace', workspaceRelative: '.', worktreeTree: 'old-tree' },
+    }
+    await removeTaskCheckpointData(legacyCheckpoint)
+    await expect(readFile(removed)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(JSON.parse(await readFile(retained, 'utf8'))).toEqual(snapshot)
   })
 
   it('asks the model to continue without repeating completed tools', () => {

@@ -17,7 +17,11 @@ if (args.includes('--version')) {
 }
 
 if (args[0] === 'auth' && args[1] === 'status') {
-  console.log(JSON.stringify({ version: 1, state: signedIn() ? 'signed_in' : 'signed_out' }))
+  if (!args.includes('--json')) process.exit(1)
+  const state = readFileSync(statePath, 'utf8').trim()
+  console.log(state === 'malformed'
+    ? 'Unable to check whether the user is signed in.'
+    : JSON.stringify({ version: 1, state: signedIn() ? 'signed_in' : 'signed_out' }))
   process.exit(0)
 }
 

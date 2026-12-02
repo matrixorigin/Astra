@@ -21,7 +21,7 @@ await mkdir(userData, { recursive: true })
 await mkdir(stateRoot, { recursive: true })
 await mkdir(workspace, { recursive: true })
 await mkdir(evidence, { recursive: true })
-await writeFile(loginState, 'signed-out')
+await writeFile(loginState, 'malformed')
 await writeFile(loginBehavior, 'fail')
 await writeFile(loginLog, '')
 await writeFile(path.join(userData, 'workspace.json'), JSON.stringify({
@@ -174,7 +174,7 @@ try {
   await send('Runtime.enable')
   await send('Page.enable')
   await waitFor('Boolean(window.astraDesktop)')
-  await waitFor('window.astraDesktop.getSnapshot().then((snapshot) => snapshot.astraPath.length > 0 && snapshot.auth.summary.includes("请登录 Astra"))')
+  await waitFor('window.astraDesktop.getSnapshot().then((snapshot) => snapshot.astraPath.length > 0 && snapshot.auth.summary.includes("无法读取 Astra CLI 登录状态"))')
   const initial = await evaluate('window.astraDesktop.getSnapshot()')
   assert.equal(initial.auth.signedIn, false)
   assert.equal(initial.auth.loginState, 'idle')
@@ -211,6 +211,7 @@ try {
   await waitFor('Boolean(document.querySelector(".ant-drawer-open"))')
   await scrollSettingsToConnection()
   assert.equal(await evaluate('[...document.querySelectorAll(".ant-drawer button")].some((button) => button.textContent.includes("重新登录"))'), true)
+  await writeFile(loginState, 'signed-out')
   await writeFile(loginBehavior, 'succeed')
   await clickButton('重新登录', true)
   await waitFor('window.astraDesktop.getSnapshot().then((snapshot) => snapshot.auth.loginState === "waiting")')
@@ -257,7 +258,7 @@ try {
   assert.deepEqual(errors, [])
 
   const result = {
-    signedOutDetected: true,
+    malformedStatusKeepsLoginAvailable: true,
     failureVisible: true,
     settingsRetry: true,
     automaticConnection: true,
