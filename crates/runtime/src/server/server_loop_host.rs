@@ -14536,6 +14536,7 @@ impl ServerAgenticLoopHost {
         AdmittedToolCallOutcome {
             results,
             control: delivered.control,
+            concurrent_edge_batches: delivered.concurrent_edge_batches,
             ..AdmittedToolCallOutcome::default()
         }
     }
@@ -15624,6 +15625,7 @@ impl ServerAgenticLoopHost {
             );
         let mut control = AdmittedToolCallControl::Continue;
         let mut started_call_ids = HashSet::new();
+        let mut concurrent_edge_batches = HashMap::new();
 
         // Registration is a durable truth phase, not an execution phase.
         // Persist and expose every approval item from the canonical provider
@@ -15708,7 +15710,7 @@ impl ServerAgenticLoopHost {
             }
         }
 
-        'batches: for batch in batches {
+        'batches: for (batch_number, batch) in batches.into_iter().enumerate() {
             let batch_indices = match batch {
                 crate::turn::agentic::headless_round::ToolBatch::Concurrent(indices) => indices,
                 crate::turn::agentic::headless_round::ToolBatch::Serial(index) => vec![index],
@@ -16060,6 +16062,7 @@ impl ServerAgenticLoopHost {
             // the headless context cache and the Edge's validated local cache
             // already provide dedup at boundaries that can prove freshness.
             let mut delivered_calls = Vec::with_capacity(executable_calls.len());
+            let mut projected = Vec::with_capacity(executable_calls.len());
             let mut stop_after_started_calls = false;
             for tc in executable_calls {
                 let (request_id, tool_name, args) = parse_flat_tool_call_event(tc);
@@ -16624,18 +16627,22 @@ impl ServerAgenticLoopHost {
                         let _ = self.try_emit_progress_event(event);
                     }
                 }
-                if let Some(committed_event) = committed_event
-                    && let Err(error) = self.project_committed_tool_request(committed_event).await
-                {
-                    tracing::warn!(
-                        target: "astra_runtime::server_loop_host",
-                        run_id,
-                        request_id,
-                        error = %error,
-                        "durable tool request projection failed; callback remains recoverable from committed run truth"
-                    );
+                if let Some(committed_event) = committed_event {
+                    match self.project_committed_tool_request(committed_event).await {
+                        Ok(()) => projected.push(request_id),
+                        Err(error) => tracing::warn!(
+                            target: "astra_runtime::server_loop_host",
+                            run_id,
+                            request_id,
+                            error = %error,
+                            "durable tool request projection failed; callback remains recoverable from committed run truth"
+                        ),
+                    }
                 }
                 delivered_calls.push((tc, execution_deadline, frozen_work_attribution));
+            }
+            if projected.len() > 1 {
+                concurrent_edge_batches.extend(projected.into_iter().map(|id| (id, batch_number)));
             }
 
             // Consume each result as it arrives; the final model-facing batch
@@ -16801,6 +16808,7 @@ impl ServerAgenticLoopHost {
         AdmittedToolCallOutcome {
             results,
             control,
+            concurrent_edge_batches,
             ..AdmittedToolCallOutcome::default()
         }
     }
@@ -49314,6 +49322,11 @@ mod tests {
                 "function": {"name": "read_file", "arguments": r#"{"path":"a.rs"}"#}
             }),
             json!({
+                "id": "r1-peer",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": r#"{"path":"peer.rs"}"#}
+            }),
+            json!({
                 "id": "w1",
                 "type": "function",
                 "function": {"name": "write_file", "arguments": r#"{"path":"b.rs","content":"1"}"#}
@@ -49332,10 +49345,16 @@ mod tests {
 
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(10)).await;
-            ledger.lock().await.insert(
-                tool_callback_key("u-mixed", "s-mixed", "r1"),
-                json!({"body": {"request_id": "r1", "status": "ok", "output": "read-a"}}),
-            );
+            ledger.lock().await.extend([
+                (
+                    tool_callback_key("u-mixed", "s-mixed", "r1"),
+                    json!({"body": {"request_id": "r1", "status": "ok", "output": "read-a"}}),
+                ),
+                (
+                    tool_callback_key("u-mixed", "s-mixed", "r1-peer"),
+                    json!({"body": {"request_id": "r1-peer", "status": "ok", "output": "read-peer"}}),
+                ),
+            ]);
             tokio::time::sleep(Duration::from_millis(10)).await;
             ledger.lock().await.insert(
                 test_approval_key("u-mixed", "s-mixed", "w1"),
@@ -49374,7 +49393,11 @@ mod tests {
             .filter(|event| event.get("type").and_then(Value::as_str) == Some("tool_request"))
             .filter_map(|event| event.get("request_id").and_then(Value::as_str))
             .collect();
-        assert_eq!(request_ids, vec!["r1", "w1", "r2", "w2"]);
+        assert_eq!(request_ids, vec!["r1", "r1-peer", "w1", "r2", "w2"]);
+        assert_eq!(
+            results.concurrent_edge_batches,
+            HashMap::from([("r1".to_string(), 0), ("r1-peer".to_string(), 0)])
+        );
 
         let w1_end = host
             .emitted_events
@@ -49403,11 +49426,14 @@ mod tests {
         assert!(r2_request > w1_end);
         assert!(r2_request < w2_request);
 
-        assert_eq!(results.results.len(), 4);
-        assert_eq!(results.results[0].request_id, "r1");
-        assert_eq!(results.results[1].request_id, "w1");
-        assert_eq!(results.results[2].request_id, "r2");
-        assert_eq!(results.results[3].request_id, "w2");
+        assert_eq!(
+            results
+                .results
+                .iter()
+                .map(|result| result.request_id.as_str())
+                .collect::<Vec<_>>(),
+            request_ids
+        );
         assert_eq!(
             results
                 .results
@@ -49416,6 +49442,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "status=ok\nread-a",
+                "status=ok\nread-peer",
                 "status=ok\nwrote-b",
                 "status=ok\nread-c",
                 "status=ok\nwrote-d"

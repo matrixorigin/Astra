@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use astra_server_types::edge_connection_pool::EdgeInvocationDeliveryError;
 use astra_services::multi_agent::edge_dispatch::{
     EDGE_DISPATCH_CANCELLED_REASON, EDGE_EXACT_RESULT_READS, EdgeDispatchServerReceipt,
     EdgeDispatchServerReceiptKind, EdgeDispatchService,
@@ -486,7 +487,9 @@ async fn try_edge_websocket(
                     _ = token.cancelled() => {
                         // Observing does not own the physical dispatch claim.
                         // Stop this wait without cancelling another owner.
-                        return EdgeTransportAttempt::Delivered(edge_cancellation_result(request, binding, false));
+                        return EdgeTransportAttempt::Delivered(edge_cancellation_result(
+                            request, binding, ToolTransportKind::EdgeWs, false,
+                        ));
                     }
                     result = wait => result,
                 }
@@ -601,14 +604,21 @@ async fn try_edge_websocket(
     );
     let edge_result = match edge_result {
         Ok(result) => result,
-        Err(astra_server_types::edge_connection_pool::EdgeInvocationDeliveryError::NotSent(
-            reason,
-        )) => {
-            let mut result = astra_tools::ToolResult::error(reason.to_owned());
-            let fields = result.metadata.get_or_insert_with(serde_json::Map::new);
-            fields.insert("execution_fact".into(), serde_json::json!("not_executed"));
-            fields.insert("execution_started".into(), serde_json::json!(false));
-            fields.insert("retryable".into(), serde_json::json!(false));
+        Err(
+            error @ (EdgeInvocationDeliveryError::NotSent(_)
+            | EdgeInvocationDeliveryError::CancelledBeforeEnqueue),
+        ) => {
+            let mut result = if let EdgeInvocationDeliveryError::NotSent(reason) = error {
+                let mut result =
+                    astra_tools::ToolResult::error(reason.to_owned()).with_execution_not_started();
+                result
+                    .metadata
+                    .get_or_insert_default()
+                    .insert("retryable".into(), Value::Bool(false));
+                result
+            } else {
+                cancelled_runtime_tool_result(request, binding, ToolTransportKind::EdgeWs, false)
+            };
             let receipt = astra_thin_client::ToolResultRequest::new_with_hash(
                 astra_thin_client::ToolResultRequestParts {
                     session_id: dispatch_identity.session_id.clone(),
@@ -643,9 +653,15 @@ async fn try_edge_websocket(
             }
             return EdgeTransportAttempt::Delivered(result);
         }
-        Err(astra_server_types::edge_connection_pool::EdgeInvocationDeliveryError::Unknown(
-            reason,
-        )) => {
+        Err(EdgeInvocationDeliveryError::CancelledAfterEnqueue) => {
+            return EdgeTransportAttempt::Delivered(edge_cancellation_result(
+                request,
+                binding,
+                ToolTransportKind::EdgeWs,
+                false,
+            ));
+        }
+        Err(EdgeInvocationDeliveryError::Unknown(reason)) => {
             return EdgeTransportAttempt::TransportDisconnected(reason);
         }
     };
@@ -915,7 +931,7 @@ async fn try_edge_dispatch(
                     }
                 };
                 return EdgeTransportAttempt::Delivered(edge_cancellation_result(
-                    request, binding, cancelled_before_claim,
+                    request, binding, ToolTransportKind::EdgeLedger, cancelled_before_claim,
                 ));
             }
             result = wait_result => result,
@@ -992,7 +1008,10 @@ async fn try_edge_dispatch(
             .is_some_and(|token| token.is_cancelled())
         {
             return EdgeTransportAttempt::Delivered(edge_cancellation_result(
-                request, binding, false,
+                request,
+                binding,
+                ToolTransportKind::EdgeLedger,
+                false,
             ));
         }
         return EdgeTransportAttempt::TransportDisconnected(
@@ -1026,7 +1045,7 @@ fn unclaimed_relay_result(
 ) -> astra_tools::ToolResult {
     match kind {
         EdgeDispatchServerReceiptKind::Cancelled => {
-            return edge_cancellation_result(request, binding, true);
+            return edge_cancellation_result(request, binding, ToolTransportKind::EdgeLedger, true);
         }
         EdgeDispatchServerReceiptKind::ExpiredBeforeClaim => {}
     }
@@ -1070,6 +1089,7 @@ fn edge_tool_may_have_side_effects(request: &ToolExecutionRequest) -> bool {
 fn edge_cancellation_result(
     request: &ToolExecutionRequest,
     binding: &astra_runtime_env::RunBinding,
+    transport: ToolTransportKind,
     cancelled_before_claim: bool,
 ) -> astra_tools::ToolResult {
     let side_effects_maybe = edge_tool_may_have_side_effects(request);
@@ -1084,9 +1104,8 @@ fn edge_cancellation_result(
             "stop_or_resume_parent_turn",
         )
     };
-    let mut result =
-        cancelled_runtime_tool_result(request, binding, ToolTransportKind::EdgeLedger, false)
-            .with_execution_outcome_unknown();
+    let mut result = cancelled_runtime_tool_result(request, binding, transport, false)
+        .with_execution_outcome_unknown();
     let message = if cancelled_before_claim {
         format!(
             "Tool '{}' was cancelled before this Edge relay request was claimed. Execution through another delivery path has not been ruled out. {detail}",
@@ -1103,6 +1122,7 @@ fn edge_cancellation_result(
         "error_kind": TOOL_ERROR_KIND_CANCELLED,
         "error": message,
         "executed": null,
+        "execution_fact": "unknown",
         "side_effects_maybe": side_effects_maybe,
         "retryable": false,
         "next_action": next_action,
@@ -1280,10 +1300,11 @@ fn edge_transport_failure_result(
         metadata.remove("execution_started");
         metadata.remove("runtime_error");
         astra_tools::execution_outcome::insert_unknown_execution_fact(&mut metadata);
-        metadata.insert(
-            "side_effects_maybe".into(),
-            Value::Bool(edge_tool_may_have_side_effects(request)),
-        );
+        let side_effects_maybe = edge_tool_may_have_side_effects(request);
+        metadata.insert("side_effects_maybe".into(), Value::Bool(side_effects_maybe));
+        if !side_effects_maybe {
+            metadata.remove("next_action");
+        }
         metadata.insert(
             "outcome_certainty".to_string(),
             Value::String("unknown".to_string()),

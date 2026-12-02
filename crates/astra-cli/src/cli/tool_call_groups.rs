@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use astra_services::session_journal::{ToolCallDisposition, ToolCallRecord};
 
 /// Producer-owned status is independent of the contents of the result body.
@@ -34,21 +36,17 @@ impl ToolCallGroup<'_> {
 }
 
 pub(crate) fn group_tool_calls(calls: &[ToolCallRecord]) -> Vec<ToolCallGroup<'_>> {
-    let mut groups = Vec::new();
+    let mut groups: Vec<ToolCallGroup<'_>> = Vec::new();
+    let mut batch_indices = HashMap::new();
 
     for call in calls {
-        let can_append = groups
-            .last()
-            .map(|group: &ToolCallGroup<'_>| {
-                group.round == call.round
-                    && group.batch_id.is_some()
-                    && call.batch_id.as_deref().is_some()
-                    && group.batch_id == call.batch_id.as_deref()
-            })
-            .unwrap_or(false);
-
-        if can_append {
-            let group = groups.last_mut().expect("group exists when appending");
+        let batch_id = call.batch_id.as_deref();
+        let index = batch_id.map_or(groups.len(), |batch_id| {
+            *batch_indices
+                .entry((call.round, batch_id))
+                .or_insert(groups.len())
+        });
+        if let Some(group) = groups.get_mut(index) {
             group.parallel = match (group.parallel, call.parallel) {
                 (Some(true), _) | (_, Some(true)) => Some(true),
                 (Some(false), Some(false)) => Some(false),
@@ -60,7 +58,7 @@ pub(crate) fn group_tool_calls(calls: &[ToolCallRecord]) -> Vec<ToolCallGroup<'_
 
         groups.push(ToolCallGroup {
             round: call.round,
-            batch_id: call.batch_id.as_deref(),
+            batch_id,
             parallel: call.parallel,
             calls: vec![call],
         });
@@ -94,13 +92,15 @@ mod tests {
         b.batch_id = Some("b-0-0".to_string());
         b.parallel = Some(true);
 
-        let calls = [a, b];
+        let calls = [a, make_call("list_dir"), b];
         let groups = group_tool_calls(&calls);
-        assert_eq!(groups.len(), 1);
+        assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].round, Some(0));
         assert_eq!(groups[0].batch_id, Some("b-0-0"));
         assert_eq!(groups[0].parallel, Some(true));
         assert_eq!(groups[0].calls.len(), 2);
+        assert_eq!(groups[1].parallel, None);
+        assert_eq!(groups[1].calls.len(), 1);
     }
 
     #[test]
@@ -142,7 +142,7 @@ mod tests {
 
         let mut b = make_call("grep");
         b.round = Some(1);
-        b.batch_id = Some("b-1-0".to_string());
+        b.batch_id.clone_from(&a.batch_id);
 
         let calls = [a, b];
         let groups = group_tool_calls(&calls);

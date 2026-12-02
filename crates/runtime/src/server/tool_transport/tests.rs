@@ -3970,11 +3970,14 @@ async fn edge_ws_cancel_after_enqueue_reports_effect_risk_separately_from_execut
             .expect("cancelled delivery should resolve")
             .unwrap();
         assert!(result.is_error, "{result:?}");
-        assert!(
-            result.output.contains("cancelled after enqueue"),
-            "{result:?}"
-        );
+        let output: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(output["status"], "cancelled");
+        assert_eq!(output["executed"], Value::Null);
+        assert_eq!(output["execution_fact"], "unknown");
+        assert_eq!(output["side_effects_maybe"], side_effects_maybe);
         let metadata = result.metadata.expect("uncertain delivery metadata");
+        assert_eq!(metadata["error_kind"], "cancelled");
+        assert_eq!(metadata["transport"], "edge_ws");
         assert_eq!(metadata["execution_fact"], "unknown");
         assert_eq!(
             metadata["side_effects_maybe"], side_effects_maybe,
@@ -5491,6 +5494,7 @@ async fn cancel_already_triggered_skips_all_transports() {
     assert_eq!(metadata["reason"], TOOL_ERROR_KIND_CANCELLED);
     assert_eq!(metadata["cancelled"], true);
     assert_eq!(metadata["execution_started"], false);
+    assert_eq!(metadata["execution_fact"], "not_executed");
     assert_eq!(metadata["side_effects_maybe"], false);
     assert_eq!(metadata["transport"], "edge_ws");
     assert_eq!(metadata["executor"]["kind"], "edge_agent");

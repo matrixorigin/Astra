@@ -1649,12 +1649,14 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             .collect::<Vec<_>>();
         let mut admitted_tool_call_control = super::host::AdmittedToolCallControl::Continue;
         let mut delegation_model_admissions = std::collections::HashMap::new();
+        let mut concurrent_edge_batches = std::collections::HashMap::new();
         if !admitted_logical_calls.is_empty() {
             let delivered = host
                 .handle_admitted_tool_invocations(state, &admitted_tool_calls)
                 .await;
             admitted_tool_call_control = delivered.control;
             delegation_model_admissions = delivered.delegation_model_admissions;
+            concurrent_edge_batches = delivered.concurrent_edge_batches;
             if !delivered.pre_execution_rejections.is_empty() {
                 let rejected_ids = delivered
                     .pre_execution_rejections
@@ -1988,6 +1990,15 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 }
                 if rec.round.is_none() {
                     rec.round = Some(obs_llm_round);
+                }
+                if rec.was_executed()
+                    && let Some(batch) = rec
+                        .tool_call_id
+                        .as_ref()
+                        .and_then(|id| concurrent_edge_batches.get(id))
+                {
+                    rec.batch_id = Some(format!("edge-b-{obs_llm_round}-{batch}"));
+                    rec.parallel = Some(true);
                 }
                 if rec.start_offset_ms.is_none() {
                     rec.start_offset_ms = Some(tool_record_turn_start.elapsed().as_millis() as u64);

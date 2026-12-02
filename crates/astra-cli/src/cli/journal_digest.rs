@@ -672,6 +672,7 @@ pub(super) fn root_tool_observation_coverage(
 
 fn is_effective_failure(c: &session_journal::ToolCallRecord) -> bool {
     tool_call_groups::observed_outcome(c) == Some(false)
+        || c.error_kind == Some(astra_core::ErrorKind::Cancelled)
 }
 
 /// Count skill re-entry short-circuits in a turn's tool-call record slice.
@@ -4929,14 +4930,14 @@ mod tests {
 
         let sid = "test-failed-tools-00000000-0000-0000-0000-000000000010";
         write_test_journal(journal_path_for_test(sid),
-            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"bash","ok":false,"ms":0,"error":"Error: blocked by safety guard 'shell_obfuscation': shell command contains command substitution","args_preview":"node -e \"const x = hi\""},{"name":"bash","ok":false,"ms":0,"error":"Error: Dangerous command\nSafe alternative: ...","args_preview":"ls && grep file"},{"name":"read_file","ok":false,"ms":0,"error_kind":"cancelled","disposition":"rejected"},{"name":"write_file","ok":true,"ms":5,"args_preview":"/tmp/out.txt"}]}"#,
+            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"bash","ok":false,"ms":0,"error":"Error: blocked by safety guard 'shell_obfuscation': shell command contains command substitution","args_preview":"node -e \"const x = hi\""},{"name":"bash","ok":false,"ms":0,"error":"Error: Dangerous command\nSafe alternative: ...","args_preview":"ls && grep file"},{"name":"read_file","ok":false,"ms":0,"error_kind":"cancelled","disposition":"rejected"},{"name":"list_dir","ok":false,"ms":5,"error_kind":"cancelled","disposition":"unknown"},{"name":"write_file","ok":true,"ms":5,"args_preview":"/tmp/out.txt"}]}"#,
         )
         .expect("write journal");
 
         let d = build_digest(sid, DigestFocus::All).expect("digest");
-        assert_eq!(d.aggregates.observed_root_tool_failures, 3);
+        assert_eq!(d.aggregates.observed_root_tool_failures, 4);
         assert_eq!(d.aggregates.safety_guard_blocks, 1);
-        assert_eq!(d.failed_tool_calls.len(), 3);
+        assert_eq!(d.failed_tool_calls.len(), 4);
 
         let safety = d
             .failed_tool_calls
@@ -4958,12 +4959,19 @@ mod tests {
             .expect("permission_denied entry");
         assert_eq!(perm.tool, "bash");
         assert!(perm.error_preview.contains("Dangerous command"));
-        let cancelled = d
+        let cancelled: Vec<_> = d
             .failed_tool_calls
             .iter()
-            .find(|f| f.error_category == ErrorCategory::Cancelled)
-            .expect("cancelled entry");
-        assert_eq!(cancelled.tool, "read_file");
+            .filter(|f| f.error_category == ErrorCategory::Cancelled)
+            .map(|f| (f.tool.as_str(), f.disposition))
+            .collect();
+        assert_eq!(
+            cancelled,
+            [
+                ("read_file", session_journal::ToolCallDisposition::Rejected),
+                ("list_dir", session_journal::ToolCallDisposition::Unknown),
+            ]
+        );
     }
 
     #[test]

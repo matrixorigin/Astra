@@ -363,6 +363,8 @@ pub enum AdmittedToolCallControl {
 #[derive(Clone, Debug, Default)]
 pub struct AdmittedToolCallOutcome {
     pub results: Vec<EdgeToolExecResult>,
+    /// Batch number assigned by the delivery owner at dispatch, keyed by call ID.
+    pub(crate) concurrent_edge_batches: std::collections::HashMap<String, usize>,
     /// Server-owned preflight failures rejoin canonical admission rejections.
     pub pre_execution_rejections: Vec<RejectedToolCall>,
     pub control: AdmittedToolCallControl,
@@ -402,10 +404,7 @@ impl From<Vec<EdgeToolExecResult>> for AdmittedToolCallOutcome {
     fn from(results: Vec<EdgeToolExecResult>) -> Self {
         Self {
             results,
-            pre_execution_rejections: Vec::new(),
-            control: AdmittedToolCallControl::Continue,
-            delegation_model_admissions: std::collections::HashMap::new(),
-            auxiliary_usage: None,
+            ..Self::default()
         }
     }
 }
@@ -3000,8 +2999,6 @@ pub const RECENT_ROUNDS_RING_CAPACITY: usize = 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VolatileKind {
-    /// Observation that a tool batch executed in parallel.
-    ToolBatchCoaching,
     /// Authoritative budget/turn/round context. Actual budget enforcement is
     /// owned by the runtime; this lane tells the model which boundary is active.
     BudgetAdvisory,
@@ -3167,10 +3164,9 @@ impl VolatileKind {
             Self::PolicyAdvisory | Self::BehaviorAdvisory => {
                 VolatileDeliveryClass::DecisionFeedback
             }
-            Self::ToolBatchCoaching
-            | Self::CircuitBreaker
-            | Self::ContextPressure
-            | Self::StopHookEvidence => VolatileDeliveryClass::AdvisoryEvidence,
+            Self::CircuitBreaker | Self::ContextPressure | Self::StopHookEvidence => {
+                VolatileDeliveryClass::AdvisoryEvidence
+            }
         }
     }
 
@@ -9131,14 +9127,13 @@ pub(crate) mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let batch_id = verifier_records[0]
-            .batch_id
-            .as_deref()
-            .expect("verifier batch identity");
-        assert!(!batch_id.is_empty());
-        assert!(verifier_records.iter().all(|record| {
-            record.batch_id.as_deref() == Some(batch_id) && record.parallel == Some(true)
-        }));
+        assert_eq!(verifier_records.len(), 2);
+        assert!(
+            verifier_records
+                .iter()
+                .all(|record| { record.batch_id.is_none() && record.parallel.is_none() }),
+            "mock receipts do not carry dispatch observations"
+        );
         assert_eq!(host.text_only_turns, vec![false, false]);
         assert_eq!(
             state.final_text,

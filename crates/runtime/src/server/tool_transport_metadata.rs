@@ -77,6 +77,7 @@ pub(crate) fn cancelled_runtime_tool_result_for_binding(
         "status": "cancelled",
         "error_kind": TOOL_ERROR_KIND_CANCELLED,
         "error": message,
+        "executed": if execution_started { Value::Null } else { Value::Bool(false) },
         "retryable": false,
         "next_action": "stop_or_resume_parent_turn",
     })
@@ -90,7 +91,7 @@ pub(crate) fn cancelled_runtime_tool_result_for_binding(
     if execution_started {
         result.with_execution_outcome_unknown()
     } else {
-        result
+        result.with_execution_not_started()
     }
 }
 
