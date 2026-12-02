@@ -30393,6 +30393,43 @@ mod tests {
     }
 
     #[test]
+    fn genesis_model_picker_selects_a_declared_medium_effort() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut pane = BottomPane::new();
+        let mut widget = chat_widget::ChatWidget::new("session");
+        let catalog = serde_json::from_value(serde_json::json!([{
+            "offering_id":"genesis-offer","access_id":"genesis","access_kind":"astra_cloud",
+            "access_label":"Genesis","execution_placement":"server","name":"chat","provider":"openai",
+            "thinking_capability":"effort_only","thinking_protocol":"reasoning_effort",
+            "supported_reasoning_efforts":["medium"],"is_active":true,"context_window":32000
+        }])).unwrap();
+        pane.cache_model_catalog(catalog);
+        let model = bottom_pane::view::ViewResult::Model {
+            name: "genesis-offer".into(),
+        };
+        assert!(matches!(
+            slash_dispatch::prepare_model_picker_result(&model, &mut pane, &mut widget),
+            Some(Ok(None))
+        ));
+        pane.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let BottomPaneAction::ViewCompleted {
+            result: Some(choice),
+            ..
+        } = pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("expected an effort selection");
+        };
+        let Some(Ok(Some(selection))) =
+            slash_dispatch::prepare_model_picker_result(&choice, &mut pane, &mut widget)
+        else {
+            panic!("expected an accepted model choice");
+        };
+        assert_eq!(selection.offering_id, "genesis-offer");
+        assert_eq!(selection.name, "chat(thinking:medium)");
+    }
+
+    #[test]
     #[serial_test::serial]
     fn model_catalog_completion_opens_picker_and_retains_structured_metadata() {
         let mut state = crate::cli::session::session_state::SessionState::default();
@@ -30471,6 +30508,7 @@ mod tests {
             Some(&entry.provider),
             entry.thinking_capability.map(|value| value.as_str()),
             entry.thinking_protocol.unwrap_or_default(),
+            entry.supported_reasoning_efforts.as_deref(),
         )
         .remove(1)
         .config;
