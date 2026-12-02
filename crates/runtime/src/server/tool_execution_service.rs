@@ -654,23 +654,18 @@ impl ToolExecutionService {
                     &request.tool_name,
                     &binding,
                     result_transport,
-                    false,
                 )
             }
-            ToolExecutionRouteKind::GatewayRelay => cancelled_runtime_tool_result(
-                request,
-                &binding,
-                ToolTransportKind::GatewayRelay,
-                false,
-            ),
+            ToolExecutionRouteKind::GatewayRelay => {
+                cancelled_runtime_tool_result(request, &binding, ToolTransportKind::GatewayRelay)
+            }
             ToolExecutionRouteKind::SandboxResidentAgent => cancelled_runtime_tool_result(
                 request,
                 &binding,
                 ToolTransportKind::SandboxResidentAgent,
-                false,
             ),
             ToolExecutionRouteKind::EdgeBound | ToolExecutionRouteKind::Unsupported => {
-                cancelled_runtime_tool_result(request, &binding, request.executor.transport, false)
+                cancelled_runtime_tool_result(request, &binding, request.executor.transport)
             }
         }
     }
@@ -1039,8 +1034,7 @@ impl ToolExecutionService {
                     .as_ref()
                     .is_some_and(|token| token.is_cancelled())
                 {
-                    cancelled_runtime_tool_result(&transport_request, &binding, transport, false)
-                        .into()
+                    cancelled_runtime_tool_result(&transport_request, &binding, transport).into()
                 } else {
                     transport_adapter_unavailable_result(
                         &transport_request,

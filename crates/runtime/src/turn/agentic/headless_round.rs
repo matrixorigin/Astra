@@ -494,6 +494,7 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
             permission_context,
             progress_emitter,
             effective_permission_timeout,
+            step_deadline: step_deadline.deadline(),
             runtime_tool_executor,
             turn_start,
             llm_round,

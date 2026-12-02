@@ -1991,11 +1991,10 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 if rec.round.is_none() {
                     rec.round = Some(obs_llm_round);
                 }
-                if rec.was_executed()
-                    && let Some(batch) = rec
-                        .tool_call_id
-                        .as_ref()
-                        .and_then(|id| concurrent_edge_batches.get(id))
+                if let Some(batch) = rec
+                    .tool_call_id
+                    .as_ref()
+                    .and_then(|id| concurrent_edge_batches.get(id))
                 {
                     rec.batch_id = Some(format!("edge-b-{obs_llm_round}-{batch}"));
                     rec.parallel = Some(true);

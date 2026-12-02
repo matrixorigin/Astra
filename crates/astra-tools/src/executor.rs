@@ -84,6 +84,55 @@ fn structured_status_is_error(status: &str) -> bool {
 /// from hanging indefinitely on large inputs.
 const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+async fn await_tool_dispatch(
+    name: &str,
+    args: &Value,
+    cancel: Option<&CancellationToken>,
+    dispatch: impl std::future::Future<Output = ToolResult>,
+) -> ToolResult {
+    let mut started = false;
+    let timed_dispatch = tokio::time::timeout(TOOL_TIMEOUT, async {
+        started = true;
+        dispatch.await
+    });
+    let result = if let Some(token) = cancel {
+        tokio::select! {
+            _ = token.cancelled() => None,
+            result = timed_dispatch => Some(result),
+        }
+    } else {
+        Some(timed_dispatch.await)
+    };
+    let side_effects_maybe =
+        || !astra_turn_types::classify_tool_idempotency(name, Some(args)).is_pure_read();
+    match result {
+        Some(Ok(result)) => result,
+        None if !started => crate::cancelled_tool_result(name, false),
+        None => crate::cancelled_tool_result_without_receipt(
+            format!("Tool '{name}' cancelled before completion"),
+            side_effects_maybe(),
+        ),
+        Some(Err(_)) => {
+            let side_effects_maybe = side_effects_maybe();
+            let detail = if side_effects_maybe {
+                "It may have changed state. Inspect the current state before retrying."
+            } else {
+                "The tool is read-only."
+            };
+            let mut result = ToolResult::error(format!(
+                "Tool '{name}' timed out after {}s; its outcome is unknown. {detail}",
+                TOOL_TIMEOUT.as_secs()
+            ))
+            .with_execution_outcome_unknown();
+            result
+                .metadata
+                .get_or_insert_default()
+                .insert("side_effects_maybe".into(), Value::Bool(side_effects_maybe));
+            result
+        }
+    }
+}
+
 /// Maximum output size returned to the LLM. Larger outputs are truncated to
 /// prevent context window overflow.
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024; // 64 KB
@@ -383,29 +432,7 @@ impl DefaultToolExecutor {
         let mut result = if matches!(name, "bash" | "run_script" | "grep" | "glob") {
             dispatch.await
         } else {
-            let mut started = false;
-            let timed_dispatch = tokio::time::timeout(TOOL_TIMEOUT, async {
-                started = true;
-                dispatch.await
-            });
-            let result = if let Some(token) = self.ctx.cancel_token.as_ref() {
-                tokio::select! {
-                    _ = token.cancelled() => None,
-                    result = timed_dispatch => Some(result),
-                }
-            } else {
-                Some(timed_dispatch.await)
-            };
-            match result {
-                Some(Ok(result)) => result,
-                None if !started => crate::cancelled_tool_result(name, false),
-                None => crate::cancelled_tool_result(name, true).with_execution_outcome_unknown(),
-                Some(Err(_)) => ToolResult::error(format!(
-                    "Tool '{name}' timed out after {}s; its outcome is unknown and it may still have changed state. Inspect the current state before retrying.",
-                    TOOL_TIMEOUT.as_secs()
-                ))
-                .with_execution_outcome_unknown(),
-            }
+            await_tool_dispatch(name, args, self.ctx.cancel_token.as_deref(), dispatch).await
         };
         let coordination_integrity_valid = _workspace_mutation_lease.as_ref().is_none_or(
             crate::workspace_observation::WorkspaceObservationLease::coordination_integrity_valid,
@@ -2028,6 +2055,24 @@ mod tests {
         assert_eq!(value["status"], "cancelled");
         assert_eq!(value["error_kind"], "cancelled");
         assert_eq!(value["retryable"], false);
+    }
+
+    #[tokio::test]
+    async fn cancelled_read_only_dispatch_does_not_claim_possible_side_effects() {
+        let cancel = CancellationToken::new();
+        let args = serde_json::json!({"url":"https://example.com"});
+        let wait = await_tool_dispatch("web_fetch", &args, Some(&cancel), std::future::pending());
+        tokio::pin!(wait);
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        cancel.cancel();
+        let result = wait.await;
+        let output: Value = serde_json::from_str(&result.output).unwrap();
+        let fields = result.metadata.unwrap();
+        assert_eq!(output["status"], "cancelled");
+        assert_eq!(fields["execution_fact"], "unknown");
+        assert_eq!(fields["side_effects_maybe"], false);
+        assert_eq!(output["side_effects_maybe"], false);
+        assert_eq!(fields["retryable"], false);
     }
 
     #[tokio::test]

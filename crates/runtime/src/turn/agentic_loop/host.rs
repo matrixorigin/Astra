@@ -6547,6 +6547,7 @@ pub(crate) mod tests {
         direct_context_errors: bool,
 
         admitted_results_by_turn: Vec<Vec<EdgeToolExecResult>>,
+        concurrent_edge_batches: HashMap<String, usize>,
         pre_execution_rejection: Option<String>,
         current_turn: usize,
         pub(crate) provider_call_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
@@ -6620,6 +6621,7 @@ pub(crate) mod tests {
                 terminal_provider_error: None,
                 direct_context_errors: false,
                 admitted_results_by_turn,
+                concurrent_edge_batches: HashMap::new(),
                 pre_execution_rejection: None,
                 current_turn: 0,
                 valid_tools: HashSet::new(),
@@ -6977,7 +6979,11 @@ pub(crate) mod tests {
                 "scripted callbacks must belong to this admitted provider batch"
             );
             if !scripted.is_empty() {
-                return scripted.into();
+                return AdmittedToolCallOutcome {
+                    results: scripted,
+                    concurrent_edge_batches: std::mem::take(&mut self.concurrent_edge_batches),
+                    ..Default::default()
+                };
             }
             if !self.admission_hook_enabled {
                 return AdmittedToolCallOutcome::default();
@@ -9030,6 +9036,37 @@ pub(crate) mod tests {
 
         assert!(outcome.is_err() || state.interruption.is_some());
         assert_eq!(host.current_turn, 1);
+    }
+
+    #[tokio::test]
+    async fn edge_batch_identity_survives_a_missing_receipt() {
+        let read = make_edge_tool_with_args("read_file", json!({"path":"readme"}), "contents");
+        let mut missing = make_edge_tool_with_args("list_dir", json!({"path":"."}), "cancelled");
+        missing.status = "cancelled".into();
+        missing.tool_result_fields.get_or_insert_default().extend([
+            ("execution_fact".into(), json!("unknown")),
+            ("error_kind".into(), json!("cancelled")),
+            ("side_effects_maybe".into(), json!(false)),
+        ]);
+        let mut host = MockHost::new(vec![
+            edge_tool_result(vec![read, missing], 20, 10, Some(50)),
+            text_result("done", 15, 5, Some(30)),
+        ])
+        .with_valid_tools(&["read_file", "list_dir"]);
+        host.concurrent_edge_batches =
+            HashMap::from([("req-read_file".into(), 0), ("req-list_dir".into(), 0)]);
+        let mut state = make_state();
+
+        let _ = run_agentic_loop_with_host(&mut host, &mut state).await;
+
+        let records = &state.stall.tool_call_records;
+        let read = records.iter().find(|r| r.name == "read_file").unwrap();
+        let missing = records.iter().find(|r| r.name == "list_dir").unwrap();
+        assert!(read.was_executed());
+        assert!(missing.outcome_is_unknown());
+        assert!(read.batch_id.is_some());
+        assert_eq!(missing.batch_id, read.batch_id);
+        assert_eq!(missing.parallel, Some(true));
     }
 
     #[tokio::test]

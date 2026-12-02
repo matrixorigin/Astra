@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 const METRIC_TOOL_EXECUTION_ATTEMPTS_TOTAL: &str = "astra_tool_execution_attempts_total";
 const METRIC_TOOL_EXECUTION_WAIT_MS_TOTAL: &str = "astra_tool_execution_wait_ms_total";
@@ -41,12 +42,10 @@ pub enum ToolPermitError {
     /// The shared semaphore was closed, so no further tool admissions are possible.
     #[error("global tool execution admission is closed")]
     AdmissionClosed,
-}
-
-/// Acquire one slot from the process-wide tool execution budget while
-/// preserving the same wait/closed metrics across all runtime frontends.
-pub async fn acquire_shared_tool_permit() -> Result<OwnedSemaphorePermit, ToolPermitError> {
-    acquire_tool_permit(shared_tool_semaphore()).await
+    #[error("tool execution was cancelled while waiting for capacity")]
+    Cancelled,
+    #[error("the tool scheduling deadline expired while waiting for capacity")]
+    DeadlineExceeded,
 }
 
 pub fn set_tool_execution_metrics_registry(
@@ -90,7 +89,6 @@ fn record_tool_admission(outcome: &'static str, wait: Duration) {
     let Some(registry) = tool_metrics_registry() else {
         return;
     };
-    register_tool_execution_metrics(&registry);
     registry.increment_counter(
         METRIC_TOOL_EXECUTION_ATTEMPTS_TOTAL,
         &[("outcome", outcome)],
@@ -103,20 +101,39 @@ fn record_tool_admission(outcome: &'static str, wait: Duration) {
     );
 }
 
-async fn acquire_tool_permit(
+/// Wait for capacity without crossing the caller's cancellation or scheduling deadline.
+pub async fn acquire_tool_permit(
     semaphore: Arc<Semaphore>,
+    cancel: Option<&CancellationToken>,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<OwnedSemaphorePermit, ToolPermitError> {
     let start = Instant::now();
-    match semaphore.acquire_owned().await {
-        Ok(permit) => {
-            record_tool_admission("acquired", start.elapsed());
-            Ok(permit)
+    let cancelled = async {
+        match cancel {
+            Some(token) => token.cancelled().await,
+            None => std::future::pending().await,
         }
-        Err(_closed) => {
-            record_tool_admission("closed", start.elapsed());
-            Err(ToolPermitError::AdmissionClosed)
+    };
+    let expired = async {
+        match deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending().await,
         }
-    }
+    };
+    let result = tokio::select! {
+        biased;
+        _ = cancelled => Err(ToolPermitError::Cancelled),
+        _ = expired => Err(ToolPermitError::DeadlineExceeded),
+        permit = semaphore.acquire_owned() => permit.map_err(|_| ToolPermitError::AdmissionClosed),
+    };
+    let outcome = match &result {
+        Ok(_) => "acquired",
+        Err(ToolPermitError::AdmissionClosed) => "closed",
+        Err(ToolPermitError::Cancelled) => "cancelled",
+        Err(ToolPermitError::DeadlineExceeded) => "deadline_exceeded",
+    };
+    record_tool_admission(outcome, start.elapsed());
+    result
 }
 
 // ───────────────────────────── Tool Classification ──────────────────────
@@ -197,7 +214,7 @@ mod tests {
         set_tool_execution_metrics_registry(registry.clone());
         let semaphore = Arc::new(Semaphore::new(1));
         let held = semaphore.acquire().await.expect("initial permit");
-        let mut waiter = Box::pin(acquire_tool_permit(semaphore.clone()));
+        let mut waiter = Box::pin(acquire_tool_permit(semaphore.clone(), None, None));
         std::future::poll_fn(|cx| {
             assert!(waiter.as_mut().poll(cx).is_pending());
             std::task::Poll::Ready(())
@@ -228,7 +245,7 @@ mod tests {
         let semaphore = Arc::new(Semaphore::new(1));
         semaphore.close();
 
-        let result = acquire_tool_permit(semaphore).await;
+        let result = acquire_tool_permit(semaphore, None, None).await;
 
         assert!(result.is_err());
         let rendered = registry.render_prometheus();

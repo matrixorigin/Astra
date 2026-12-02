@@ -25,7 +25,6 @@ pub(crate) fn cancelled_runtime_tool_result(
     request: &ToolExecutionRequest,
     binding: &astra_runtime_env::RunBinding,
     transport: ToolTransportKind,
-    execution_started: bool,
 ) -> astra_tools::ToolResult {
     cancelled_runtime_tool_result_for_binding(
         &request.workspace,
@@ -33,7 +32,6 @@ pub(crate) fn cancelled_runtime_tool_result(
         &request.tool_name,
         binding,
         transport,
-        execution_started,
     )
 }
 
@@ -43,29 +41,15 @@ pub(crate) fn cancelled_runtime_tool_result_for_binding(
     tool_name: &str,
     binding: &astra_runtime_env::RunBinding,
     transport: ToolTransportKind,
-    execution_started: bool,
 ) -> astra_tools::ToolResult {
     let mut metadata = delivered_binding_event_fields(workspace, executor, transport);
     attach_runtime_policy_metadata(&mut metadata, binding);
     metadata.insert("cancelled".to_string(), Value::Bool(true));
-    let message = if execution_started {
-        format!(
-            "Tool '{tool_name}' was cancelled after dispatch. Its result is unknown; it may still be running or have changed state. Inspect the current state before retrying."
-        )
-    } else {
-        format!("Tool '{tool_name}' was not executed because the run was cancelled")
-    };
-    let error = if execution_started {
-        astra_runtime_env::RuntimeError::after_start(
-            astra_runtime_env::RuntimeErrorKind::Cancelled,
-            message.clone(),
-        )
-    } else {
-        astra_runtime_env::RuntimeError::new(
-            astra_runtime_env::RuntimeErrorKind::Cancelled,
-            message.clone(),
-        )
-    };
+    let message = format!("Tool '{tool_name}' was not executed because the run was cancelled");
+    let error = astra_runtime_env::RuntimeError::new(
+        astra_runtime_env::RuntimeErrorKind::Cancelled,
+        message.clone(),
+    );
     attach_runtime_error_metadata(&mut metadata, &error, TOOL_ERROR_KIND_CANCELLED);
     // The metadata is authoritative for the UI and durable event stream, but
     // the model boundary historically received only the plain message.  That
@@ -77,22 +61,18 @@ pub(crate) fn cancelled_runtime_tool_result_for_binding(
         "status": "cancelled",
         "error_kind": TOOL_ERROR_KIND_CANCELLED,
         "error": message,
-        "executed": if execution_started { Value::Null } else { Value::Bool(false) },
+        "executed": false,
         "retryable": false,
         "next_action": "stop_or_resume_parent_turn",
     })
     .to_string();
-    let result = astra_tools::ToolResult {
+    astra_tools::ToolResult {
         output,
         metadata: Some(metadata),
         is_error: true,
         exit_semantics: Some(astra_tools::exit_semantics::ExitSemantics::ExecutionError),
-    };
-    if execution_started {
-        result.with_execution_outcome_unknown()
-    } else {
-        result.with_execution_not_started()
     }
+    .with_execution_not_started()
 }
 
 pub(crate) fn attach_runtime_policy_metadata(
@@ -113,6 +93,20 @@ pub(crate) fn attach_runtime_policy_metadata(
     metadata
         .entry("runtime_environment".to_string())
         .or_insert_with(|| serde_json::to_value(binding).unwrap_or(Value::Null));
+}
+
+pub(crate) fn attach_runtime_result_binding(
+    result: &mut astra_tools::ToolResult,
+    workspace: &WorkspaceBinding,
+    executor: &ExecutorBinding,
+    binding: &astra_runtime_env::RunBinding,
+    transport: ToolTransportKind,
+) {
+    let fields = result.metadata.get_or_insert_default();
+    fields.extend(delivered_binding_event_fields(
+        workspace, executor, transport,
+    ));
+    attach_runtime_policy_metadata(fields, binding);
 }
 
 pub(crate) fn attach_runtime_error_metadata(

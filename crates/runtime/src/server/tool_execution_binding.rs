@@ -638,6 +638,16 @@ impl ExecutionBindingState {
 }
 
 impl ToolExecutionRequest {
+    pub(crate) fn may_have_side_effects(&self) -> bool {
+        self.policy.resolved_provider_policy.as_ref().map_or_else(
+            || {
+                !astra_turn_core::tool::categories::registry()
+                    .is_read_only_for_recovery(&self.tool_name, Some(&self.args))
+            },
+            |policy| !policy.is_read_only(),
+        )
+    }
+
     fn with_execution_binding_generation(mut self, generation: Option<u64>) -> Self {
         self.policy.execution_binding_generation = generation;
         self

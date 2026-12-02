@@ -5502,16 +5502,30 @@ async fn cancel_already_triggered_skips_all_transports() {
 }
 
 #[tokio::test]
-async fn server_local_cancel_during_execute_reports_side_effect_uncertainty() {
+async fn server_local_cancel_during_execute_classifies_effects_separately() {
+    for (tool, args, side_effects_maybe) in [
+        ("list_dir", json!({"path":"."}), false),
+        ("bash", json!({"command":"touch file"}), true),
+    ] {
+        check_server_local_cancel_during_execute(tool, args, side_effects_maybe).await;
+    }
+}
+
+async fn check_server_local_cancel_during_execute(
+    tool: &str,
+    args: Value,
+    side_effects_maybe: bool,
+) {
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let service = ToolExecutionService::new_for_test();
     let cancel = Arc::new(CancellationToken::new());
     let cancel_for_task = cancel.clone();
-    let request = request(
-        "bash",
+    let mut request = request(
+        tool,
         WorkspaceBinding::server_sandbox("/tmp/astra-workspace"),
         ExecutorBinding::server_local(),
     );
+    request.args = args;
 
     let handle = tokio::spawn(async move {
         let local = PendingLocalTransport::new(started_tx);
@@ -5532,15 +5546,18 @@ async fn server_local_cancel_during_execute_reports_side_effect_uncertainty() {
         .expect("local cancel task should not panic");
 
     assert!(result.is_error, "{result:?}");
-    assert!(result.output.contains("cancelled"), "{}", result.output);
+    let output: Value = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(output["status"], "cancelled");
+    assert_eq!(output["execution_fact"], "unknown");
+    assert_eq!(output["side_effects_maybe"], side_effects_maybe);
     assert_eq!(local_calls, 1);
     let metadata = result.metadata.expect("local cancel metadata");
     assert_eq!(metadata["error_kind"], TOOL_ERROR_KIND_CANCELLED);
     assert_eq!(metadata["reason"], TOOL_ERROR_KIND_CANCELLED);
     assert_eq!(metadata["cancelled"], true);
-    assert_eq!(metadata["blocked"], true);
-    assert_eq!(metadata["execution_started"], true);
-    assert_eq!(metadata["side_effects_maybe"], true);
+    assert!(!metadata.contains_key("execution_started"));
+    assert_eq!(metadata["execution_fact"], "unknown");
+    assert_eq!(metadata["side_effects_maybe"], side_effects_maybe);
     assert_eq!(metadata["transport"], "server_local");
     assert_eq!(metadata["executor"]["kind"], "server_local");
     assert_eq!(metadata["runtime"]["session_manager"], "host_process");

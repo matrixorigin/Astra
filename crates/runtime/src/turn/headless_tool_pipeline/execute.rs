@@ -136,7 +136,7 @@ pub(crate) async fn execute_tool_pure(
     dispatch_control
 }
 
-fn apply_runtime_tool_result(
+pub(super) fn apply_runtime_tool_result(
     execution: &mut super::HeadlessResolvedExecution,
     result: astra_tools::ToolResult,
 ) {
@@ -148,6 +148,35 @@ fn apply_runtime_tool_result(
     }
     execution.tool_result_fields = (!fields.is_empty()).then_some(fields);
     execution.result_str = result.output;
+}
+
+pub(super) fn capacity_wait_failure(
+    name: &str,
+    error: astra_turn_core::parallel_tool_exec::ToolPermitError,
+) -> astra_tools::ToolResult {
+    use astra_core::ErrorKind;
+    use astra_turn_core::parallel_tool_exec::ToolPermitError;
+
+    let (kind, retryable) = match error {
+        ToolPermitError::Cancelled => return astra_tools::cancelled_tool_result(name, false),
+        ToolPermitError::DeadlineExceeded => (ErrorKind::ToolTimeout, false),
+        ToolPermitError::AdmissionClosed => (ErrorKind::ResourceLimit, true),
+    };
+    let mut fields = Map::from_iter([
+        ("status".into(), Value::String("failed".into())),
+        ("error_kind".into(), Value::String(kind.as_str().into())),
+        ("side_effects_maybe".into(), Value::Bool(false)),
+        ("retryable".into(), Value::Bool(retryable)),
+    ]);
+    astra_tools::execution_outcome::insert_not_executed_fact(&mut fields);
+    let mut output = fields.clone();
+    output.insert("error".into(), Value::String(error.to_string()));
+    astra_tools::ToolResult {
+        output: Value::Object(output).to_string(),
+        metadata: Some(fields),
+        is_error: true,
+        exit_semantics: None,
+    }
 }
 
 fn selected_runtime_provider_tool_missing_edge_result(

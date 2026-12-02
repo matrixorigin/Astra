@@ -3231,6 +3231,10 @@ impl RuntimeToolExecutor {
         self
     }
 
+    pub(crate) fn cancellation_token(&self) -> Option<&CancellationToken> {
+        self.cancel_token.as_deref()
+    }
+
     pub fn with_admitted_execution_deadline(
         mut self,
         deadline: Option<astra_services::runs::ExecutionDeadlineAuthority>,

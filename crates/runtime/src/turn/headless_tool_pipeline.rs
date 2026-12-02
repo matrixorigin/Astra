@@ -407,6 +407,7 @@ pub(crate) struct HeadlessToolExecutionCtx<'a, E: EdgeToolRoundRow> {
     /// When present, tools that have no edge match are executed directly by the server.
     pub runtime_tool_executor:
         Option<&'a crate::server::runtime_tool_executor::RuntimeToolExecutor>,
+    pub step_deadline: Option<tokio::time::Instant>,
     // ── Observability (Phase 1) ──
     /// Turn start instant for computing start_offset_ms on tool records.
     pub turn_start: Option<std::time::Instant>,
@@ -946,7 +947,8 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
     /// Execute a batch of read-only tools concurrently.
     /// Returns false if the round should be aborted.
     pub(crate) async fn run_batch_concurrent(&mut self, items: &[usize]) -> bool {
-        use super::headless_tool_pipeline::execute::execute_tool_pure;
+        use astra_turn_core::parallel_tool_exec::{acquire_tool_permit, shared_tool_semaphore};
+        use execute::{apply_runtime_tool_result, capacity_wait_failure, execute_tool_pure};
 
         // Phase 1: validate + permit serially (fast, needs &mut self).
         let mut permitted_batch: Vec<PermittedExecution> = Vec::with_capacity(items.len());
@@ -1004,6 +1006,10 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         let mut executions = permitted_batch;
 
         let server_executor = self.ctx.runtime_tool_executor;
+        let cancel = server_executor.and_then(
+            crate::server::runtime_tool_executor::RuntimeToolExecutor::cancellation_token,
+        );
+        let step_deadline = self.ctx.step_deadline;
         let api = self.ctx.api;
         let token = self.ctx.token;
         let session_id = self.ctx.current_session_id;
@@ -1027,29 +1033,17 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             .iter_mut()
             .map(|permitted| async move {
                 let exec = &mut permitted.execution;
-                let Ok(_permit) =
-                    astra_turn_core::parallel_tool_exec::acquire_shared_tool_permit().await
-                else {
-                    exec.result_str = serde_json::json!({
-                        "status": "failed",
-                        "error": "global tool execution admission is closed",
-                        "error_kind": astra_core::ErrorKind::ResourceLimit.as_str(),
-                        "retryable": true,
-                    })
-                    .to_string();
-                    let mut fields = Map::from_iter([
-                        ("status".to_string(), Value::String("failed".to_string())),
-                        (
-                            "error_kind".to_string(),
-                            Value::String(
-                                astra_core::ErrorKind::ResourceLimit.as_str().to_string(),
-                            ),
-                        ),
-                        ("retryable".to_string(), Value::Bool(true)),
-                    ]);
-                    astra_tools::execution_outcome::insert_not_executed_fact(&mut fields);
-                    exec.tool_result_fields = Some(fields);
-                    return crate::server::runtime_tool_executor::RuntimeToolDispatchControl::Continue;
+                let _permit = if exec.edge_result_missing {
+                    match acquire_tool_permit(shared_tool_semaphore(), cancel, step_deadline).await {
+                        Ok(permit) => Some(permit),
+                        Err(error) => {
+                            apply_runtime_tool_result(exec, capacity_wait_failure(&exec.name, error));
+                            return crate::server::runtime_tool_executor::RuntimeToolDispatchControl::Continue;
+                        }
+                    }
+                } else {
+                    // An Edge callback is already settled by its execution owner.
+                    None
                 };
                 let delegation_model_admission =
                     delegation_model_admissions.and_then(|admissions| admissions.get(&exec.id));
@@ -1472,6 +1466,7 @@ mod tests {
                     progress_emitter: None,
                     effective_permission_timeout: Duration::from_secs(30),
                     runtime_tool_executor,
+                    step_deadline: None,
                     turn_start: None,
                     llm_round: 0,
                     plan_mode_active: false,
@@ -3680,6 +3675,64 @@ mod tests {
                 .collect::<Vec<_>>(),
             [Some(true), Some(true), None, Some(true), Some(true)]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn headless_capacity_wait_settles_cancelled_and_expired_calls_without_dispatch() {
+        use astra_turn_core::parallel_tool_exec::{
+            max_concurrent_tool_executions, shared_tool_semaphore,
+        };
+        use tokio_util::sync::CancellationToken;
+
+        let semaphore = shared_tool_semaphore();
+        let _held = semaphore
+            .clone()
+            .acquire_many_owned(max_concurrent_tool_executions().try_into().unwrap())
+            .await
+            .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("fixture.txt"), "available").unwrap();
+        for error_kind in [
+            astra_core::ErrorKind::Cancelled,
+            astra_core::ErrorKind::ToolTimeout,
+        ] {
+            let mut harness = PipelineHarness::new();
+            harness.edge_tool_round.clear();
+            harness.valid_tool_names.insert("read_file".to_string());
+            harness.tool_calls = vec![json!({
+                "id": "queued-read",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": "{\"path\":\"fixture.txt\"}"}
+            })];
+            let cancel = Arc::new(CancellationToken::new());
+            let executor =
+                server_executor_for_test_workspace(workspace.path(), &harness.session_id)
+                    .with_cancel_token(Some(cancel.clone()));
+            let mut pipeline = harness.pipeline_with_server_executor(0, Some(&executor));
+            pipeline.ctx.step_deadline = (error_kind == astra_core::ErrorKind::ToolTimeout)
+                .then(|| tokio::time::Instant::now() + Duration::from_millis(30));
+            {
+                let batch = pipeline.run_batch_concurrent(&[0]);
+                tokio::pin!(batch);
+                assert!(futures_util::poll!(batch.as_mut()).is_pending());
+                if error_kind == astra_core::ErrorKind::Cancelled {
+                    cancel.cancel();
+                }
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(1), batch)
+                        .await
+                        .unwrap()
+                );
+            }
+            let record = &pipeline.ctx.tool_call_records[0];
+            assert_eq!(record.error_kind, Some(error_kind));
+            assert_eq!(
+                record.effective_disposition(),
+                ToolCallDisposition::Rejected
+            );
+            assert!(!record.outcome_is_unknown());
+            assert_eq!(semaphore.available_permits(), 0);
+        }
     }
 
     #[tokio::test]

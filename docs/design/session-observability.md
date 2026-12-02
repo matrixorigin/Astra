@@ -308,10 +308,15 @@ cancellation in its failure details, including those whose execution outcome
 remains unknown. Undispatched and unknown executions stay outside ledger
 execution failure counts.
 
+CLI and headless tool batches use a cancellation-aware wait for shared
+execution capacity. A call that expires or is cancelled while waiting settles
+without dispatch. A terminal Edge callback does not need a new execution permit.
+
 A tool's concurrent batch identity comes from the scheduler that dispatched
 it. Multiple calls in one model round can span several independent batches or
 serial boundaries. A concurrent batch identifies scheduling and does not
-measure time overlap. Callback records without a scheduling observation leave
+measure time overlap. A missing terminal receipt preserves known batch
+membership. Callback records without a scheduling observation leave
 the batch fields unset. The digest reports `parallel: null` when it has no
 scheduling evidence.
 
