@@ -4732,25 +4732,38 @@ impl RuntimeToolExecutor {
             }
             let preparation = match probe {
                 Some(probe) => {
-                    let reconcile = matches!(&probe, InvocationPreparationProbe::Existing(record)
-                        if record.state == astra_turn_types::ToolInvocationState::Dispatched);
-                    let resolve = Box::pin(ledger.prepare_for_execution_with_probe(
-                        &identity,
-                        &fingerprint,
-                        probe,
-                        durable_decision.as_ref(),
-                        validate,
-                    ));
-                    if reconcile && let Some(batch) = batch.as_deref_mut() {
-                        match batch
-                            .read_receipt(&request, cancel_token.as_deref(), resolve)
+                    let preparation = Box::pin(async {
+                        let record = match ledger
+                            .prepare_record_from_probe(
+                                &identity,
+                                &fingerprint,
+                                probe,
+                                durable_decision.as_ref(),
+                            )
                             .await
                         {
-                            Ok(result) => result,
-                            Err(result) => return GovernableRuntimeToolResult::completed(result),
+                            Ok(record) => record,
+                            Err(error) => return Ok(Err(error)),
+                        };
+                        // A missing probe can lose the prepare race to an
+                        // already dispatched invocation. Use the returned record.
+                        let reconcile =
+                            record.state == astra_turn_types::ToolInvocationState::Dispatched;
+                        let resolve =
+                            ledger.prepared_record_disposition(&identity, record, validate);
+                        tokio::pin!(resolve);
+                        if reconcile && let Some(batch) = batch.as_deref_mut() {
+                            batch
+                                .read_receipt(&request, cancel_token.as_deref(), resolve)
+                                .await
+                        } else {
+                            Ok(resolve.await)
                         }
-                    } else {
-                        resolve.await
+                    })
+                    .await;
+                    match preparation {
+                        Ok(result) => result,
+                        Err(result) => return GovernableRuntimeToolResult::completed(result),
                     }
                 }
                 None => {

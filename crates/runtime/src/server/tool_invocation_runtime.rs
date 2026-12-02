@@ -550,7 +550,7 @@ impl RuntimeToolInvocationLedger {
                     Ok(InvocationPreparationProbe::Existing(Box::new(record)))
                 }
                 Some(_) => Err(RuntimeInvocationLedgerError::InvalidRecord(
-                    "delegation invocation identity changed tool or arguments".into(),
+                    "invocation identity changed tool or arguments".into(),
                 )),
                 None => Ok(InvocationPreparationProbe::Missing(
                     MissingInvocationPreparation::InMemory(Box::new(InMemoryMissingInvocationPreparation {
@@ -582,7 +582,7 @@ impl RuntimeToolInvocationLedger {
                     .await
             }
             _ => Err(RuntimeInvocationLedgerError::InvalidRecord(
-                "delegation preparation belongs to another ledger backend".into(),
+                "preparation probe belongs to another ledger backend".into(),
             )),
         }
     }
@@ -953,21 +953,20 @@ impl RuntimeToolInvocationLedger {
             .await
     }
 
-    pub(crate) async fn prepare_for_execution_with_probe(
+    pub(super) async fn prepare_record_from_probe(
         &self,
         identity: &ToolInvocationIdentity,
         fingerprint: &ToolInvocationFingerprint,
         probe: InvocationPreparationProbe,
         decision: Option<&ToolInvocationDecision>,
-        validate_decision: impl FnOnce(&ToolInvocationDecision) -> Result<(), String>,
-    ) -> Result<InvocationPrepareDisposition, RuntimeInvocationLedgerError> {
+    ) -> Result<ToolInvocationRecord, RuntimeInvocationLedgerError> {
         let record = match probe {
             InvocationPreparationProbe::Existing(record) => {
                 if &record.identity != identity
                     || !record.fingerprint.same_tool_and_arguments(fingerprint)
                 {
                     return Err(RuntimeInvocationLedgerError::InvalidRecord(
-                        "replayed delegation changed tool or arguments".into(),
+                        "invocation replay changed tool or arguments".into(),
                     ));
                 }
                 *record
@@ -975,12 +974,12 @@ impl RuntimeToolInvocationLedger {
             InvocationPreparationProbe::Missing(missing) => {
                 if !missing.matches(identity, fingerprint) {
                     return Err(RuntimeInvocationLedgerError::InvalidRecord(
-                        "delegation preparation does not match invocation".into(),
+                        "preparation probe does not match invocation".into(),
                     ));
                 }
                 let decision = decision.ok_or_else(|| {
                     RuntimeInvocationLedgerError::InvalidRecord(
-                        "new delegation has no complete decision".into(),
+                        "new invocation has no complete decision".into(),
                     )
                 })?;
                 match self.prepare_after_miss(missing, decision).await? {
@@ -989,72 +988,41 @@ impl RuntimeToolInvocationLedger {
                 }
             }
         };
-        self.prepared_record_disposition(identity, record, validate_decision)
-            .await
+        Ok(record)
     }
 
-    async fn prepared_record_disposition(
+    pub(super) async fn prepared_record_disposition(
         &self,
         identity: &ToolInvocationIdentity,
         record: ToolInvocationRecord,
         validate_decision: impl FnOnce(&ToolInvocationDecision) -> Result<(), String>,
     ) -> Result<InvocationPrepareDisposition, RuntimeInvocationLedgerError> {
-        match record.state {
+        let record = match record.state {
             ToolInvocationState::Prepared => {
                 validate_decision(&record.decision)
                     .map_err(RuntimeInvocationLedgerError::InvalidDecision)?;
-                Ok(InvocationPrepareDisposition::Prepared {
+                return Ok(InvocationPrepareDisposition::Prepared {
                     decision: record.decision,
-                })
+                });
             }
-            ToolInvocationState::Dispatched => {
-                let authoritative = self.reconcile_expired_dispatch(identity).await?;
-                let superseding_event_index = guidance_completion_event_index(&authoritative);
-                let disposition =
-                    disposition_for_existing_record(authoritative)?.ok_or_else(|| {
-                        RuntimeInvocationLedgerError::InvalidRecord(
-                            "reconciled invocation remained prepared".to_string(),
-                        )
-                    })?;
-                Ok(match disposition {
-                    InvocationBeginDisposition::Return(result) => match superseding_event_index {
-                        Some(user_intent_event_index) => InvocationPrepareDisposition::Superseded {
-                            result,
-                            user_intent_event_index,
-                        },
-                        None => InvocationPrepareDisposition::Return(result),
-                    },
-                    InvocationBeginDisposition::Execute { .. } => {
-                        return Err(RuntimeInvocationLedgerError::InvalidRecord(
-                            "existing dispatched invocation became executable without prepare"
-                                .to_string(),
-                        ));
-                    }
-                })
-            }
-            _ => {
-                let superseding_event_index = guidance_completion_event_index(&record);
-                let disposition = disposition_for_existing_record(record)?.ok_or_else(|| {
-                    RuntimeInvocationLedgerError::InvalidRecord(
-                        "existing prepared invocation was not dispatchable".to_string(),
-                    )
-                })?;
-                Ok(match disposition {
-                    InvocationBeginDisposition::Return(result) => match superseding_event_index {
-                        Some(user_intent_event_index) => InvocationPrepareDisposition::Superseded {
-                            result,
-                            user_intent_event_index,
-                        },
-                        None => InvocationPrepareDisposition::Return(result),
-                    },
-                    InvocationBeginDisposition::Execute { .. } => {
-                        return Err(RuntimeInvocationLedgerError::InvalidRecord(
-                            "terminal invocation became executable".to_string(),
-                        ));
-                    }
-                })
-            }
-        }
+            ToolInvocationState::Dispatched => self.reconcile_expired_dispatch(identity).await?,
+            _ => record,
+        };
+        let superseding_event_index = guidance_completion_event_index(&record);
+        let Some(InvocationBeginDisposition::Return(result)) =
+            disposition_for_existing_record(record)?
+        else {
+            return Err(RuntimeInvocationLedgerError::InvalidRecord(
+                "existing invocation has no replay result".to_string(),
+            ));
+        };
+        Ok(match superseding_event_index {
+            Some(user_intent_event_index) => InvocationPrepareDisposition::Superseded {
+                result,
+                user_intent_event_index,
+            },
+            None => InvocationPrepareDisposition::Return(result),
+        })
     }
 
     /// Atomically claim a previously prepared invocation for provider
@@ -2694,12 +2662,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn active_dispatch_returns_observable_pending_without_a_second_claim() {
+    async fn active_dispatch_returns_observable_pending_even_after_a_missing_probe() {
         let ledger = RuntimeToolInvocationLedger::new(None);
         let identity = identity("call-active");
         let fingerprint = fingerprint(&json!({"command": "deploy"}));
+        let probe = ledger
+            .probe_for_prepare(&identity, &fingerprint)
+            .await
+            .unwrap();
+        assert!(matches!(probe, InvocationPreparationProbe::Missing(_)));
         let owner = execute_owner(begin(&ledger, &identity, &fingerprint).await.unwrap());
 
+        let prepared = ledger
+            .prepare_record_from_probe(
+                &identity,
+                &fingerprint,
+                probe,
+                Some(&decision("decision-v1")),
+            )
+            .await
+            .unwrap();
         let pending = match begin(&ledger, &identity, &fingerprint).await.unwrap() {
             InvocationBeginDisposition::Return(result) => result.result,
             InvocationBeginDisposition::Execute { .. } => {
@@ -2714,6 +2696,7 @@ mod tests {
         assert_eq!(metadata["retryable"], false);
         assert!(metadata["dispatch_lease_expires_at_epoch_ms"].is_u64());
         let record = ledger.get(&identity).await.unwrap().unwrap();
+        assert_eq!(prepared, record);
         assert_eq!(record.attempt_count, 1);
         assert_eq!(record.dispatch_lease.unwrap().owner_id, owner);
     }
