@@ -5,7 +5,9 @@ use std::sync::OnceLock;
 /// The materialization remains part of the binding, while the process suffix
 /// prevents two TUI processes in one checkout from replacing each other's Edge
 /// socket. `ASTRA_EDGE_EXECUTOR_ID` remains the explicit stable label override.
-static EDGE_EXECUTOR_INSTANCE_ID: OnceLock<Result<String, String>> = OnceLock::new();
+static EDGE_EXECUTOR_INSTANCE_ID: OnceLock<
+    Result<String, astra_runtime_env::MaterializationIdError>,
+> = OnceLock::new();
 
 pub(crate) fn edge_executor_instance_id() -> &'static str {
     match EDGE_EXECUTOR_INSTANCE_ID.get_or_init(resolve_edge_executor_instance_id) {
@@ -15,32 +17,70 @@ pub(crate) fn edge_executor_instance_id() -> &'static str {
 }
 
 pub(crate) fn try_edge_executor_instance_id() -> Result<&'static str, String> {
+    try_edge_executor_instance_id_typed().map_err(|error| error.message().to_owned())
+}
+
+/// Turn-admission form of [`try_edge_executor_instance_id`]. A producer-owned
+/// failure code is carried as a typed classification instead of letting the
+/// generic text classifier guess (a stale checkout binding is a local
+/// workspace problem, not an authentication failure).
+pub(crate) fn try_edge_executor_instance_id_classified()
+-> Result<&'static str, astra_core::ClassifiedError> {
+    try_edge_executor_instance_id_typed().map_err(classify_materialization_error)
+}
+
+pub(crate) fn try_edge_executor_instance_id_typed()
+-> Result<&'static str, &'static astra_runtime_env::MaterializationIdError> {
     match EDGE_EXECUTOR_INSTANCE_ID.get_or_init(resolve_edge_executor_instance_id) {
         Ok(id) => Ok(id.as_str()),
-        Err(error) => Err(error.clone()),
+        Err(error) => Err(error),
     }
 }
 
-fn resolve_edge_executor_instance_id() -> Result<String, String> {
+fn classify_materialization_error(
+    error: &astra_runtime_env::MaterializationIdError,
+) -> astra_core::ClassifiedError {
+    match error.code() {
+        Some(code @ astra_runtime_env::WORKSPACE_CHECKOUT_BINDING_MISMATCH) => {
+            astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::ToolUnavailable,
+                error.message(),
+            )
+            .with_details_json(
+                serde_json::json!({
+                    "code": code,
+                    "retryable": false,
+                })
+                .to_string(),
+            )
+        }
+        _ => astra_core::ClassifiedError::from(error.message().to_owned()),
+    }
+}
+
+fn resolve_edge_executor_instance_id() -> Result<String, astra_runtime_env::MaterializationIdError>
+{
     if let Ok(id) = std::env::var("ASTRA_EDGE_EXECUTOR_ID") {
         let id = id.trim();
         if id.is_empty() {
-            return Err("ASTRA_EDGE_EXECUTOR_ID must not be empty".into());
+            return Err(String::from("ASTRA_EDGE_EXECUTOR_ID must not be empty").into());
         }
         if !astra_runtime_env::is_valid_provider_id(id) {
-            return Err(format!(
-                "ASTRA_EDGE_EXECUTOR_ID is not a valid executor identity: {id}"
-            ));
+            return Err(
+                format!("ASTRA_EDGE_EXECUTOR_ID is not a valid executor identity: {id}").into(),
+            );
         }
         return Ok(id.to_string());
     }
     default_materialization_executor_id()
 }
 
-fn default_materialization_executor_id() -> Result<String, String> {
+fn default_materialization_executor_id() -> Result<String, astra_runtime_env::MaterializationIdError>
+{
     let workspace = std::env::current_dir()
         .map_err(|error| format!("failed to resolve the CLI workspace directory: {error}"))?;
-    let materialization_id = astra_runtime_env::load_or_create_materialization_id(&workspace)?;
+    let materialization_id =
+        astra_runtime_env::load_or_create_materialization_id_classified(&workspace)?;
     Ok(materialization_executor_id(&materialization_id))
 }
 
@@ -53,6 +93,36 @@ fn materialization_executor_id(materialization_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn checkout_binding_mismatch_is_a_typed_workspace_error_not_auth() {
+        let message = "workspace checkout binding '/state/x.checkout' does not match its canonical identity. \
+            This workspace needs to be rebound; keep device.id and login credentials.";
+        // The generic text classifier would call this auth (#1341).
+        assert_eq!(
+            astra_core::classify_tool_output(message),
+            astra_core::ErrorKind::Auth
+        );
+        let base = astra_runtime_env::MaterializationIdError::from(message.to_owned());
+        assert_eq!(base.code(), None);
+        assert_eq!(
+            super::classify_materialization_error(&base).kind,
+            astra_core::ErrorKind::Auth,
+            "uncoded failures keep the existing classification"
+        );
+
+        let coded = astra_runtime_env::MaterializationIdError::checkout_binding_mismatch(message);
+        let classified = super::classify_materialization_error(&coded);
+        assert_eq!(classified.kind, astra_core::ErrorKind::ToolUnavailable);
+        assert_eq!(classified.message, message);
+        let details: serde_json::Value =
+            serde_json::from_str(classified.details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            details["code"],
+            astra_runtime_env::WORKSPACE_CHECKOUT_BINDING_MISMATCH
+        );
+        assert_eq!(details["retryable"], false);
+    }
+
     #[test]
     fn materialization_executor_id_is_process_scoped_and_namespaced() {
         let first = super::materialization_executor_id("materialization-test");

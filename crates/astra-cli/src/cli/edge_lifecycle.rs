@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use crate::cli::chat_stream::try_edge_executor_instance_id;
+use crate::cli::chat_stream::{try_edge_executor_instance_id, try_edge_executor_instance_id_typed};
 use crate::cli::session::session_runtime::{attempt_token_refresh, current_access_token};
 use astra_thin_client::edge::edge_runtime_environment_capabilities;
 use astra_thin_client::{
@@ -262,9 +262,16 @@ pub async fn register_edge_once(api: &ThinClient, token: &str) -> Result<(), Thi
         .map_err(RegistrationFailure::into_thin_error)
 }
 
-enum RegistrationFailure {
+pub(crate) enum RegistrationFailure {
     Configuration(String),
     LocalState(ThinClientError),
+    /// A local workspace failure with a producer-owned code (for example
+    /// [`astra_runtime_env::WORKSPACE_CHECKOUT_BINDING_MISMATCH`]). It is never
+    /// retryable and must reach each output boundary with its code intact.
+    Workspace {
+        code: &'static str,
+        message: String,
+    },
     Request(ThinClientError),
 }
 
@@ -273,6 +280,44 @@ impl RegistrationFailure {
         match self {
             Self::LocalState(error) | Self::Request(error) => error,
             Self::Configuration(error) => ThinClientError::InvalidInput(error),
+            Self::Workspace { message, .. } => ThinClientError::InvalidInput(message),
+        }
+    }
+
+    fn local_state(error: &astra_runtime_env::MaterializationIdError) -> Self {
+        match error.code() {
+            Some(code) => Self::Workspace {
+                code,
+                message: error.message().to_owned(),
+            },
+            None => Self::LocalState(ThinClientError::InvalidInput(error.message().to_owned())),
+        }
+    }
+}
+
+/// Register this process's Edge before admitting a one-shot or app-server
+/// turn. Unlike [`register_edge_once`], a coded local workspace failure keeps
+/// its code so the caller's output boundary can report it (#1341).
+pub(crate) async fn register_edge_before_turn(
+    api: &ThinClient,
+    token: &str,
+) -> Result<(), RegistrationFailure> {
+    register_edge_once_classified(api, token).await
+}
+
+/// How a pre-turn Edge registration failure surfaces at an output boundary.
+pub(crate) enum TurnRegistrationError {
+    /// Coded, non-retryable local workspace failure; no turn was requested.
+    Workspace { code: &'static str, message: String },
+    /// Any other failure, rendered as before.
+    Other(ThinClientError),
+}
+
+impl From<RegistrationFailure> for TurnRegistrationError {
+    fn from(failure: RegistrationFailure) -> Self {
+        match failure {
+            RegistrationFailure::Workspace { code, message } => Self::Workspace { code, message },
+            other => Self::Other(other.into_thin_error()),
         }
     }
 }
@@ -304,14 +349,16 @@ async fn register_edge_once_classified(
     if !edge_cloud_registry_enabled() {
         return Ok(());
     }
-    let local_error = |error| RegistrationFailure::LocalState(ThinClientError::InvalidInput(error));
-    let transport_id = try_edge_executor_instance_id().map_err(local_error)?;
+    let transport_id =
+        try_edge_executor_instance_id_typed().map_err(RegistrationFailure::local_state)?;
     let mut body = EdgeRegisterRequest::new(transport_id);
     enrich_register_body(&mut body);
     if let Some(worktree_path) = body.worktree_path.as_deref() {
         body.materialization_id = Some(
-            astra_runtime_env::load_or_create_materialization_id(Path::new(worktree_path))
-                .map_err(local_error)?,
+            astra_runtime_env::load_or_create_materialization_id_classified(Path::new(
+                worktree_path,
+            ))
+            .map_err(|error| RegistrationFailure::local_state(&error))?,
         );
     }
     attach_runtime_environment_capabilities(&mut body);
@@ -491,6 +538,27 @@ pub(crate) async fn complete_login_rebind(
     }
 }
 
+/// Test fixture: make the current directory's saved checkout binding stale
+/// (as after re-cloning at the same path) by changing the persisted witness
+/// to another valid identity. Uses the UUID `.checkout` witness when present,
+/// otherwise the legacy canonical `.id` owner.
+#[cfg(test)]
+pub(crate) fn make_current_checkout_binding_stale_for_test() {
+    let workspace = std::env::current_dir()
+        .and_then(|path| path.canonicalize())
+        .expect("current dir");
+    let owner = astra_runtime_env::materialization_id_path_in_state(
+        &workspace,
+        &astra_core::local_state::default_local_state_root(),
+    );
+    let checkout = owner.with_extension("checkout");
+    let witness = if checkout.exists() { checkout } else { owner };
+    let mut value = std::fs::read_to_string(&witness).expect("saved witness");
+    let last = value.pop().expect("non-empty witness");
+    value.push(if last == 'a' { 'b' } else { 'a' });
+    std::fs::write(&witness, value).expect("rewrite witness");
+}
+
 fn login_registration_error(error: &RegistrationFailure) -> String {
     // Raw HTTP bodies, URLs and filesystem paths can contain private data.
     let (kind, status, recovery) = match error {
@@ -499,7 +567,7 @@ fn login_registration_error(error: &RegistrationFailure) -> String {
             None,
             "Set ASTRA_NATIVE_COLLABORATORS to true/false or 1/0, then restart Astra.",
         ),
-        RegistrationFailure::LocalState(_) => (
+        RegistrationFailure::LocalState(_) | RegistrationFailure::Workspace { .. } => (
             "local_state",
             None,
             "Check that the workspace and local Astra state are writable, then retry /login or restart Astra before chatting.",

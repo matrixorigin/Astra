@@ -12,6 +12,100 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 mod volume;
 
+/// Stable machine code for a saved checkout binding that no longer matches the
+/// current directory (for example after moving to another computer, restoring
+/// a backup, or cloning the project again at the same path). This is a local
+/// workspace binding problem, not an authentication failure.
+pub const WORKSPACE_CHECKOUT_BINDING_MISMATCH: &str = "workspace_checkout_binding_mismatch";
+
+/// Materialization identity failure with an optional producer-owned code, so
+/// callers can classify it without guessing from the message text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializationIdError {
+    code: Option<&'static str>,
+    message: String,
+}
+
+impl MaterializationIdError {
+    #[must_use]
+    pub fn checkout_binding_mismatch(message: impl Into<String>) -> Self {
+        Self {
+            code: Some(WORKSPACE_CHECKOUT_BINDING_MISMATCH),
+            message: message.into(),
+        }
+    }
+
+    /// Stable machine code, when the producer knows the failure category.
+    #[must_use]
+    pub fn code(&self) -> Option<&'static str> {
+        self.code
+    }
+
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl std::fmt::Display for MaterializationIdError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for MaterializationIdError {}
+
+impl From<String> for MaterializationIdError {
+    fn from(message: String) -> Self {
+        Self {
+            code: None,
+            message,
+        }
+    }
+}
+
+impl From<MaterializationIdError> for String {
+    fn from(error: MaterializationIdError) -> Self {
+        error.message
+    }
+}
+
+/// Internal result of [`load_or_create_identity_file`]: a value that differs
+/// from its expected binding is kept distinct from I/O and format failures.
+#[derive(Debug)]
+enum IdentityFileError {
+    Mismatch(String),
+    Other(String),
+}
+
+impl From<String> for IdentityFileError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl std::fmt::Display for IdentityFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mismatch(message) | Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<IdentityFileError> for MaterializationIdError {
+    fn from(error: IdentityFileError) -> Self {
+        Self::from(String::from(error))
+    }
+}
+
+impl From<IdentityFileError> for String {
+    fn from(error: IdentityFileError) -> Self {
+        match error {
+            IdentityFileError::Mismatch(message) | IdentityFileError::Other(message) => message,
+        }
+    }
+}
+
 fn canonical_workspace_dir(workspace_dir: &Path) -> Result<PathBuf, String> {
     workspace_dir.canonicalize().map_err(|error| {
         format!(
@@ -53,7 +147,7 @@ fn load_or_create_identity_file(
     expected: Option<(&str, &str)>,
     create_value: impl Fn() -> String,
     description: &str,
-) -> Result<String, String> {
+) -> Result<String, IdentityFileError> {
     let directory = path
         .parent()
         .ok_or_else(|| format!("{description} has no parent directory"))?;
@@ -75,22 +169,23 @@ fn load_or_create_identity_file(
                     return Err(format!(
                         "{description} '{}' is not a regular bounded file",
                         path.display()
-                    ));
+                    )
+                    .into());
                 }
                 let value = fs::read_to_string(path).map_err(|error| {
                     format!("failed to read {description} '{}': {error}", path.display())
                 })?;
                 let value = value.trim();
                 if !crate::is_valid_provider_id(value) {
-                    return Err(format!("{description} '{}' is invalid", path.display()));
+                    return Err(format!("{description} '{}' is invalid", path.display()).into());
                 }
                 if let Some((expected, hint)) = expected
                     && expected != value
                 {
-                    return Err(format!(
+                    return Err(IdentityFileError::Mismatch(format!(
                         "{description} '{}' does not match its canonical identity. {hint}",
                         path.display()
-                    ));
+                    )));
                 }
                 return Ok(value.to_owned());
             }
@@ -147,21 +242,23 @@ fn load_or_create_identity_file(
                 match publish {
                     Ok(true) => return Ok(value),
                     Ok(false) => continue,
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(error.into()),
                 }
             }
             Err(error) => {
                 return Err(format!(
                     "failed to inspect {description} '{}': {error}",
                     path.display()
-                ));
+                )
+                .into());
             }
         }
     }
     Err(format!(
         "{description} '{}' changed during initialization",
         path.display()
-    ))
+    )
+    .into())
 }
 
 fn sync_identity_directory(directory: &Path, description: &str) -> Result<(), String> {
@@ -297,10 +394,18 @@ fn materialization_identity_for_workspace(
 }
 
 pub fn load_or_create_materialization_id(workspace_dir: &Path) -> Result<String, String> {
+    load_or_create_materialization_id_classified(workspace_dir).map_err(String::from)
+}
+
+/// Same as [`load_or_create_materialization_id`], but keeps the producer-owned
+/// failure code (for example [`WORKSPACE_CHECKOUT_BINDING_MISMATCH`]).
+pub fn load_or_create_materialization_id_classified(
+    workspace_dir: &Path,
+) -> Result<String, MaterializationIdError> {
     let cache_root = crate::local_state_root_override()
         .unwrap_or_else(astra_core::local_state::local_state_root);
     let device_root = astra_core::local_state::default_local_state_root();
-    load_or_create_materialization_id_in_roots(workspace_dir, &cache_root, &device_root)
+    load_or_create_materialization_id_in_roots_classified(workspace_dir, &cache_root, &device_root)
 }
 
 pub fn load_or_create_materialization_id_in_roots(
@@ -308,6 +413,15 @@ pub fn load_or_create_materialization_id_in_roots(
     cache_root: &Path,
     device_root: &Path,
 ) -> Result<String, String> {
+    load_or_create_materialization_id_in_roots_classified(workspace_dir, cache_root, device_root)
+        .map_err(String::from)
+}
+
+pub fn load_or_create_materialization_id_in_roots_classified(
+    workspace_dir: &Path,
+    cache_root: &Path,
+    device_root: &Path,
+) -> Result<String, MaterializationIdError> {
     load_or_create_materialization_id_with_resolver(
         workspace_dir,
         cache_root,
@@ -321,7 +435,7 @@ fn load_or_create_materialization_id_with_resolver(
     cache_root: &Path,
     device_root: &Path,
     resolve_identity: impl FnOnce(&Path, &str) -> Result<CheckoutIdentity, String>,
-) -> Result<String, String> {
+) -> Result<String, MaterializationIdError> {
     let device_id = load_or_create_device_identity(device_root)?;
     let workspace = canonical_workspace_dir(workspace_dir)?;
     let canonical_path = materialization_id_path_in_state(&workspace, device_root);
@@ -336,23 +450,34 @@ fn load_or_create_materialization_id_with_resolver(
                  unavailable. Use an OS/filesystem that supports FS_IOC_GETFSUUID; \
                  the saved binding was not removed or downgraded. Keep existing identity files.",
                     checkout_path.display()
-                ));
+                )
+                .into());
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                return Err(format!(
-                    "failed to inspect workspace checkout binding: {error}"
-                ));
+                return Err(
+                    format!("failed to inspect workspace checkout binding: {error}").into(),
+                );
             }
         }
         Some((
             seed.as_str(),
             "The Linux UUID API is unavailable, so this checkout must still match its original \
              device and inode. A changed mount or directory cannot be verified. Restore the \
-             original checkout or use a UUID-capable OS/filesystem; do not clear login credentials.",
+             original checkout or use a UUID-capable OS/filesystem; keep device.id and your existing sign-in.",
         ))
     } else {
         None
+    };
+    // Without UUID evidence the canonical owner is the binding witness: its
+    // device/inode mismatch is the same workspace binding problem as a UUID
+    // witness mismatch and keeps that code. Alias/cache conflicts and I/O
+    // failures stay uncoded.
+    let canonical_owner_error = |error: IdentityFileError| match error {
+        IdentityFileError::Mismatch(message) if legacy_validation.is_some() => {
+            MaterializationIdError::checkout_binding_mismatch(message)
+        }
+        other => MaterializationIdError::from(other),
     };
     // Older clients keyed their default-state file by the caller's path, even
     // though the ID used its canonical root. An alias is only a mirror once
@@ -364,7 +489,8 @@ fn load_or_create_materialization_id_with_resolver(
             Err(error) => {
                 return Err(format!(
                     "failed to inspect workspace materialization identity: {error}"
-                ));
+                )
+                .into());
             }
         };
     let alias_conflict_hint = "This path alias conflicts with the default-state owner. Stop its Astra/astra-edge \
@@ -372,17 +498,20 @@ fn load_or_create_materialization_id_with_resolver(
          keep the canonical .id/.checkout, device.id and login credentials.";
     let existing_canonical_id = if previous_exists {
         match fs::symlink_metadata(&canonical_path) {
-            Ok(_) => Some(load_or_create_identity_file(
-                &canonical_path,
-                legacy_validation,
-                || seed.clone(),
-                "workspace materialization identity",
-            )?),
+            Ok(_) => Some(
+                load_or_create_identity_file(
+                    &canonical_path,
+                    legacy_validation,
+                    || seed.clone(),
+                    "workspace materialization identity",
+                )
+                .map_err(canonical_owner_error)?,
+            ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
-                return Err(format!(
-                    "failed to inspect canonical workspace identity: {error}"
-                ));
+                return Err(
+                    format!("failed to inspect canonical workspace identity: {error}").into(),
+                );
             }
         }
     } else {
@@ -418,17 +547,26 @@ fn load_or_create_materialization_id_with_resolver(
             Some((
                 &checkout_binding,
                 &format!(
-                    "The checkout, filesystem, or local device identity differs from its saved binding. \
-                 If you intentionally replaced this checkout, stop its Astra/astra-edge processes, \
-                 back up and remove only '{}' and '{}', plus this checkout's alias/cache .id mirrors, \
-                 then register it again. Keep device.id and login credentials.",
+                    "This workspace needs to be rebound: the checkout, filesystem, or local device \
+                 identity differs from its saved binding, so Astra cannot verify that this is the \
+                 same checkout it used before. This can happen after moving to another computer, \
+                 restoring a backup, or cloning the project again at the same path. To keep using \
+                 this directory, stop its Astra/astra-edge processes, back up and move aside only \
+                 '{}' and '{}', plus this checkout's alias/cache .id mirrors, then start Astra \
+                 again from the same path. Keep device.id; your existing sign-in is preserved.",
                     canonical_path.display(),
                     canonical_path.with_extension("checkout").display()
                 ),
             )),
             || checkout_binding.clone(),
             "workspace checkout binding",
-        )?;
+        )
+        .map_err(|error| match error {
+            IdentityFileError::Mismatch(message) => {
+                MaterializationIdError::checkout_binding_mismatch(message)
+            }
+            IdentityFileError::Other(message) => MaterializationIdError::from(message),
+        })?;
     }
     let canonical_id = match existing_canonical_id {
         Some(id) => id,
@@ -437,7 +575,8 @@ fn load_or_create_materialization_id_with_resolver(
             legacy_validation,
             || previous_id.as_ref().unwrap_or(&seed).clone(),
             "workspace materialization identity",
-        )?,
+        )
+        .map_err(canonical_owner_error)?,
     };
     if previous_id.is_some() {
         load_or_create_identity_file(
@@ -460,6 +599,7 @@ fn load_or_create_materialization_id_with_resolver(
         || canonical_id.clone(),
         "workspace materialization identity",
     )
+    .map_err(MaterializationIdError::from)
 }
 
 #[cfg(test)]
@@ -595,20 +735,37 @@ mod tests {
             changed_device,
         )
         .unwrap_err();
-        assert!(error.contains("must still match its original device and inode"));
+        assert!(
+            error
+                .message()
+                .contains("must still match its original device and inode")
+        );
+        // The legacy owner mismatch is the same workspace binding problem as
+        // the UUID-backed one: keep the producer code so callers never fall
+        // back to text classification (which would report `[auth]`).
+        assert_eq!(error.code(), Some(WORKSPACE_CHECKOUT_BINDING_MISMATCH));
+        assert_ne!(
+            astra_core::ClassifiedError::from(error.message().to_owned()).kind,
+            astra_core::ErrorKind::Auth,
+            "the recovery hint must not read as an authentication failure"
+        );
         assert_eq!(fs::read_to_string(&owner).unwrap(), original);
         let old_inode = workspace.metadata().unwrap().ino();
         fs::rename(&workspace, parent.path().join("previous-checkout")).unwrap();
         fs::create_dir(&workspace).unwrap();
         assert_ne!(workspace.metadata().unwrap().ino(), old_inode);
+        let error = load_or_create_materialization_id_with_resolver(
+            &workspace,
+            cache.path(),
+            device.path(),
+            legacy_checkout_identity,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), Some(WORKSPACE_CHECKOUT_BINDING_MISMATCH));
         assert!(
-            load_or_create_materialization_id_with_resolver(
-                &workspace,
-                cache.path(),
-                device.path(),
-                legacy_checkout_identity,
-            )
-            .is_err()
+            error
+                .message()
+                .contains("must still match its original device and inode")
         );
         assert_eq!(fs::read_to_string(&owner).unwrap(), original);
         assert!(!owner.with_extension("checkout").exists());
@@ -633,7 +790,11 @@ mod tests {
             legacy_checkout_identity,
         )
         .unwrap_err();
-        assert!(error.contains("saved binding was not removed or downgraded"));
+        assert!(
+            error
+                .message()
+                .contains("saved binding was not removed or downgraded")
+        );
         assert_eq!(fs::read(&owner).unwrap(), original);
         assert_eq!(fs::read(owner.with_extension("checkout")).unwrap(), witness);
     }
