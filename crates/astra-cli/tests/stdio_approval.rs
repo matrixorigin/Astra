@@ -3,7 +3,7 @@ use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
 use serde_json::{Value, json};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 
 const FIXTURE_PROFILE: &str = "stdio-e2e";
 const FIXTURE_ACCOUNT_ID: &str = "stdio-fixture-owner";
@@ -645,8 +645,14 @@ async fn restarted_stdio_fences_stop_and_resubmission_to_the_original_account() 
     child.kill().await.unwrap();
 }
 
-async fn wait_for_submission(mock: &MockLlmServer, action: &str, count: usize) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+async fn wait_for_submission(
+    mock: &MockLlmServer,
+    child: &mut tokio::process::Child,
+    lines: &mut Lines<BufReader<tokio::process::ChildStdout>>,
+    action: &str,
+    count: usize,
+) {
+    let submission = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let submitted = mock.received_requests();
             if submitted.len() >= count {
@@ -657,8 +663,35 @@ async fn wait_for_submission(mock: &MockLlmServer, action: &str, count: usize) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .expect("the CLI must submit the saved action through HTTP");
+    .await;
+    if submission.is_ok() {
+        return;
+    }
+    let submitted = mock.received_requests();
+    let received: Vec<_> = submitted
+        .iter()
+        .map(|request| (&request["client_action_id"], &request["session_id"]))
+        .collect();
+    let _ = child.start_kill();
+    let stderr = child.stderr.as_mut().expect("piped fixture stderr");
+    let mut stderr_bytes = Vec::new();
+    let mut stdout = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        let _ = tokio::join!(
+            async {
+                while let Ok(Some(line)) = lines.next_line().await {
+                    stdout.push(line);
+                }
+            },
+            stderr.read_to_end(&mut stderr_bytes)
+        );
+    })
+    .await;
+    panic!(
+        "CLI acknowledged action {action}, but HTTP submission #{count} timed out.\nReceived (action, session): {received:?}\nstdio stdout:\n{}\nstdio stderr:\n{}",
+        stdout.join("\n"),
+        String::from_utf8_lossy(&stderr_bytes)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -743,8 +776,9 @@ async fn scoped_stdio_restores_first_message_and_reports_local_projection_failur
             }),
         )
         .await;
-        until(&mut lines, |event| event["id"] == 4).await;
-        wait_for_submission(&mock, &action, 1).await;
+        let started = until(&mut lines, |event| event["id"] == 4).await;
+        assert_eq!(started["result"]["turn"]["id"], action, "{started}");
+        wait_for_submission(&mock, &mut child, &mut lines, &action, 1).await;
 
         if fail_local_projection {
             // At this point the CLI owns the execution lease and has already
@@ -830,8 +864,9 @@ async fn scoped_stdio_restores_first_message_and_reports_local_projection_failur
                 }),
             )
             .await;
-            until(&mut lines, |event| event["id"] == 6).await;
-            wait_for_submission(&mock, &next_action, 2).await;
+            let started = until(&mut lines, |event| event["id"] == 6).await;
+            assert_eq!(started["result"]["turn"]["id"], next_action, "{started}");
+            wait_for_submission(&mock, &mut child, &mut lines, &next_action, 2).await;
             mock.release_held_response();
             let error = until(&mut lines, |event| event["method"] == "error").await;
             assert_eq!(
@@ -1186,8 +1221,9 @@ async fn stdio_observation_and_pending_stop_do_not_wait_on_the_executing_process
         }),
     )
     .await;
-    until(&mut lines, |event| event["id"] == 2).await;
-    wait_for_submission(&mock, &action, 1).await;
+    let started = until(&mut lines, |event| event["id"] == 2).await;
+    assert_eq!(started["result"]["turn"]["id"], action, "{started}");
+    wait_for_submission(&mock, &mut executing, &mut lines, &action, 1).await;
 
     let mut observer = spawn_stdio(&mock, &home);
     let mut observer_stdin = observer.stdin.take().unwrap();

@@ -562,16 +562,30 @@ fn project_work_turn_events(
         );
     let mut projected = Vec::with_capacity(runtime_events.len());
     for mut event in runtime_events {
-        if event.get("type").and_then(serde_json::Value::as_str) == Some("session_info") {
+        let event_type = event.get("type").and_then(serde_json::Value::as_str);
+        if event_type == Some("session_info") {
             continue;
         }
-        if let Some(object) = event.as_object_mut() {
-            object.remove("session_id");
-        }
+        let text_done = event_type == Some("text_done");
         let interaction_event = matches!(
-            event.get("type").and_then(serde_json::Value::as_str),
+            event_type,
             Some("approval_required" | "user_prompt_required")
         );
+        if let Some(object) = event.as_object_mut() {
+            object.remove("session_id");
+            if text_done {
+                // Work already binds the stream to the root Run. Keep
+                // provenance for filtering, then omit it from public text.
+                if object
+                    .get("run_id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|producer| producer != run_id)
+                {
+                    continue;
+                }
+                object.remove("run_id");
+            }
+        }
         if interaction_event {
             strip_structural_field(&mut event, "session_id");
         }
@@ -7327,6 +7341,26 @@ mod tests {
             Err("attestation_workspace_dirty")
         );
     }
+    #[test]
+    fn work_turn_completion_text_is_scoped_before_public_projection() {
+        let events = vec![
+            serde_json::json!({
+                "event_type": "text_done", "run_id": "child", "index": 1,
+                "data": {"full_text": "Stored child answer"}
+            }),
+            serde_json::json!({
+                "type": "text_done", "run_id": "child", "full_text": "Live child answer"
+            }),
+            serde_json::json!({
+                "type": "text_done", "run_id": "root", "full_text": "Live Work answer"
+            }),
+        ];
+        assert_eq!(
+            project_work_turn_events("root", events, &mut None),
+            vec![serde_json::json!({"type": "text_done", "full_text": "Live Work answer"})]
+        );
+    }
+
     #[test]
     fn work_runtime_projection_matches_the_public_sdk_and_web_fixture() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
