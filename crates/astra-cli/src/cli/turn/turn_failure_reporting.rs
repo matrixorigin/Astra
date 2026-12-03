@@ -82,11 +82,11 @@ pub(crate) fn last_tool_delivery_details(state: &SessionState) -> Option<&str> {
     if event.session_id != state.session_id {
         return None;
     }
-    let (_, details) = event
-        .error
-        .as_deref()?
-        .split_once(crate::cli::ui_adapter::ERROR_DETAILS)?;
-    Some(details)
+    event
+        .metadata
+        .as_ref()?
+        .get("tool_delivery_details")?
+        .as_str()
 }
 
 /// Render a server admission rejection without pretending that a model turn
@@ -211,19 +211,31 @@ pub(crate) fn report_turn_failure(
     turn_start: Instant,
     ui: &mut dyn crate::cli::ui_adapter::ReplUiAdapter,
 ) {
+    // Only the callback owner can identify its diagnostics. A provider error
+    // may contain the same heading, including in the same failed turn.
+    let delivery = failure
+        .partial
+        .callback_failure
+        .as_ref()
+        .and_then(|callback| {
+            let (summary, details) = callback
+                .message
+                .split_once(crate::cli::ui_adapter::ERROR_DETAILS)?;
+            Some((
+                failure.error.replacen(&callback.message, summary, 1),
+                details,
+            ))
+        });
+    let user_error = delivery
+        .as_ref()
+        .map_or(failure.error.as_str(), |(summary, _)| summary);
     if failure.partial.prior_admission_ambiguous {
         ui.show_error("  Server execution state is unknown: a dispatched request may have run without a confirmed outcome. Inspect the session before retrying; do not resend the message until its execution state is confirmed.");
-    } else if failure.partial.callback_client_detached {
+    } else if failure.partial.callback_failure.is_some() {
         // A freshly admitted first turn binds its server session below.
         let session = failure.partial.session_id.as_deref();
         let workbench = workbench_status_hint(ui, state.session_id.as_deref().or(session), session);
-        let (summary, details) = failure
-            .error
-            .split_once(crate::cli::ui_adapter::ERROR_DETAILS)
-            .map_or((failure.error.as_str(), None), |(summary, details)| {
-                (summary, Some(details))
-            });
-        let mut message = summary.to_owned();
+        let mut message = user_error.to_owned();
         if failure.partial.observed_run_terminal.is_none() {
             message.push('\n');
             let hint = workbench.map(str::to_owned).unwrap_or_else(|| {
@@ -234,7 +246,7 @@ pub(crate) fn report_turn_failure(
             });
             message.push_str(&hint);
         }
-        if let Some(details) = details {
+        if let Some((_, details)) = &delivery {
             if workbench.is_some() {
                 message.push_str("\nFor technical details, use /session status details.");
             } else {
@@ -302,7 +314,7 @@ pub(crate) fn report_turn_failure(
         state.turn + 1,
         astra_core::model_override::normalize_model_override(state.model.as_deref()),
         line,
-        &failure.error,
+        user_error,
         turn_start.elapsed().as_millis() as u64,
     );
     {
@@ -310,7 +322,7 @@ pub(crate) fn report_turn_failure(
             .partial
             .failure_kind
             .unwrap_or_else(|| astra_core::ClassifiedError::from(failure.error.clone()).kind);
-        err_event.metadata = Some(serde_json::json!({
+        let mut metadata = serde_json::json!({
             "error_kind": error_kind.as_str(),
             "retryable": error_kind.is_retryable(),
             "guidance": error_kind.guidance(),
@@ -318,8 +330,12 @@ pub(crate) fn report_turn_failure(
             "verdict_count": failure.partial.verdict_events.len(),
             "has_local_runtime_checkpoint": failure.partial.last_heavy_checkpoint.is_some(),
             "partial_tool_calls": failure.partial.tool_calls_count,
-            "tool_outcomes": failure.partial.tool_outcomes.clone(),
-        }));
+            "tool_outcomes": failure.partial.tool_outcomes,
+        });
+        if let Some((_, details)) = delivery {
+            metadata["tool_delivery_details"] = details.into();
+        }
+        err_event.metadata = Some(metadata);
     }
     crate::cli::stream::streaming_types::apply_partial_turn_data_to_error_event(
         &mut err_event,
@@ -421,9 +437,15 @@ mod tests {
             crate::cli::ui_adapter::ERROR_DETAILS
         );
         let mut failure = crate::TurnFailure {
-            error: raw,
+            error: format!(
+                "Provider diagnostic{}provider-only\n{raw}",
+                crate::cli::ui_adapter::ERROR_DETAILS
+            ),
             partial: crate::PartialTurnData {
-                callback_client_detached: true,
+                callback_failure: Some(astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::Unknown,
+                    raw,
+                )),
                 session_id: Some("session-1".into()),
                 run_id: Some("run-1".into()),
                 ..Default::default()
@@ -440,12 +462,14 @@ mod tests {
         let TuiAppEvent::TurnError(feedback) = rx.try_recv().unwrap() else {
             panic!("expected recovery");
         };
-        assert!(feedback.starts_with("Bash reported success"));
+        assert!(feedback.contains("Bash reported success") && feedback.contains("provider-only"));
         assert!(feedback.contains("Alt+S") && feedback.contains("/session status details"));
         assert!(!feedback.contains("HTTP") && !feedback.contains("request-id-42"));
         assert_eq!(
             state.last_turn_event.as_ref().unwrap().error.as_deref(),
-            Some(failure.error.as_str())
+            Some(
+                "Provider diagnostic\n\nTechnical details\nprovider-only\nBash reported success on this device."
+            )
         );
 
         assert_eq!(
@@ -468,6 +492,18 @@ mod tests {
         );
         assert!(line.errors[0].contains("astra session status --run run-1"));
         assert!(line.errors[0].contains("HTTP 405 · request-id-42"));
+
+        failure.partial.callback_failure = None;
+        failure.partial.session_id = Some("other-session".into());
+        report_turn_failure(
+            &mut state,
+            None,
+            "ordinary provider failure",
+            &failure,
+            Instant::now(),
+            &mut line,
+        );
+        assert!(super::last_tool_delivery_details(&state).is_none());
     }
 
     #[test]
@@ -479,7 +515,10 @@ mod tests {
         let failure = crate::TurnFailure {
             error: "HTTP 401: callback request=req-a was not confirmed".into(),
             partial: crate::PartialTurnData {
-                callback_client_detached: true,
+                callback_failure: Some(astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::Unknown,
+                    "callback failed",
+                )),
                 ..Default::default()
             },
         };

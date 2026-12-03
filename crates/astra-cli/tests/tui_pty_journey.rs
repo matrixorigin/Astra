@@ -2670,14 +2670,24 @@ async fn session_status_shortcut_keeps_the_draft_until_the_user_sends_it() {
     };
     let _journey = pty_journey_lock().lock().await;
     let checks = Arc::new(AtomicUsize::new(0));
+    let first_started = Arc::new(tokio::sync::Notify::new());
+    let release_first = Arc::new(tokio::sync::Notify::new());
     let count = checks.clone();
+    let started = first_started.clone();
+    let release = release_first.clone();
     let routes = axum::Router::new().route(
         "/sessions/mock-session/cancel",
         axum::routing::get(move |headers: axum::http::HeaderMap| {
             let count = count.clone();
+            let started = started.clone();
+            let release = release.clone();
             async move {
                 assert_eq!(headers["authorization"], "Bearer pty-journey-token");
                 let ready = count.fetch_add(1, Ordering::SeqCst) > 0;
+                if !ready {
+                    started.notify_one();
+                    release.notified().await;
+                }
                 axum::Json(serde_json::json!({
                     "session_id": "mock-session", "status":"active", "execution_settled":ready,
                     "execution_blocker": if ready { None } else { Some("unresolved_tool") }
@@ -2685,31 +2695,50 @@ async fn session_status_shortcut_keeps_the_draft_until_the_user_sends_it() {
             }
         }),
     );
-    let mock = astra_cli::cli::mock_llm::MockLlmServer::start_with_routes(
-        astra_cli::cli::mock_llm::MockScenario::Slow,
-        routes,
-    )
-    .await
-    .unwrap();
+    let mock = astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_response(routes)
+        .await
+        .unwrap();
     let home = tempfile::tempdir().unwrap();
     seed_trusted_workspace(home.path());
     let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     astra.paste_and_submit("open this conversation");
-    astra.wait_for("successfully.", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Sending", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/session status details");
+    astra.wait_for("when this turn finishes", UI_TRANSITION_TIMEOUT);
+    mock.release_held_response();
+    astra.wait_for(
+        "no tool delivery details on this device",
+        UI_TRANSITION_TIMEOUT,
+    );
+    assert_eq!(checks.load(Ordering::SeqCst), 0);
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     astra.write(b"\x1b[200~continue from here\x1b[201~");
     astra.wait_for("continue from here", UI_TRANSITION_TIMEOUT);
-    for feedback in ["no confirmed outcome", "ready for your next message"] {
-        astra.write(b"\x1bs"); // Alt+S with a nonempty composer
-        astra.wait_for_screen(feedback, UI_TRANSITION_TIMEOUT, |screen| {
-            screen.contains(feedback) && screen.contains("› continue from here")
-        });
-        assert_eq!(mock.received_requests().len(), 1);
-    }
+    astra.write(b"\x1bs");
+    tokio::time::timeout(UI_TRANSITION_TIMEOUT, first_started.notified())
+        .await
+        .unwrap();
+    // The edited draft proves the second shortcut was handled before we release the first GET.
+    astra.write(b"\x1bs!");
+    astra.wait_for("continue from here!", UI_TRANSITION_TIMEOUT);
+    release_first.notify_one();
+    astra.wait_for("no confirmed outcome", UI_TRANSITION_TIMEOUT);
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+    astra.write(b"\x7f\x1bs");
+    astra.wait_for_screen(
+        "ready with the same draft",
+        UI_TRANSITION_TIMEOUT,
+        |screen| {
+            screen.contains("ready for your next message")
+                && screen.contains("› continue from here")
+        },
+    );
+    assert_eq!(mock.received_requests().len(), 1);
     assert_eq!(checks.load(Ordering::SeqCst), 2);
     assert!(mock.cancellation_requests().is_empty());
     astra.write(b"\r");
+    mock.release_held_response();
     astra.wait_for("(turn 2)", UI_TRANSITION_TIMEOUT);
     assert_eq!(mock.received_requests()[1]["message"], "continue from here");
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);

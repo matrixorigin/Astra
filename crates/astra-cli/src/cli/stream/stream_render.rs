@@ -1210,7 +1210,7 @@ struct CliSseEdgeHost<'a> {
     tool_result_identities: std::collections::HashMap<String, ToolResultIdentity>,
     non_file_rollback: Option<(u32, u64, u64)>,
     auth_failure: bool,
-    callback_failure: Option<EdgeCallbackFailure>,
+    callback_failure: Option<astra_core::ClassifiedError>,
     callback_failure_run_id: Option<String>,
 }
 
@@ -1336,7 +1336,7 @@ fn is_edge_auth_failure(e: &astra_thin_client::ThinClientError) -> bool {
 
 fn apply_edge_callback_failure_result(
     accum: &mut ChatTurnSseAccum,
-    callback_failure: Option<EdgeCallbackFailure>,
+    callback_failure: Option<astra_core::ClassifiedError>,
 ) {
     if let Some(failure) = callback_failure {
         let selected_terminal = (accum.has_authoritative_failed_terminal()
@@ -1401,12 +1401,6 @@ fn apply_edge_callback_failure_result(
             accum.error_kind = Some(failure.kind);
         }
     }
-}
-
-#[derive(Clone, Debug)]
-struct EdgeCallbackFailure {
-    message: String,
-    kind: astra_core::ErrorKind,
 }
 
 pub(crate) fn edge_callback_detach_message(
@@ -3189,7 +3183,7 @@ impl CliSseEdgeHost<'_> {
             let kind = edge_callback_error_kind(error);
             let message =
                 edge_callback_detach_message(summary, &edge_callback_error_details(error));
-            self.callback_failure = Some(EdgeCallbackFailure { message, kind });
+            self.callback_failure = Some(astra_core::ClassifiedError::new(kind, message));
             self.callback_failure_run_id = (!run_id.trim().is_empty()).then(|| run_id.to_string());
         }
         if let Some(token) = self.cancel_token {
@@ -3237,10 +3231,10 @@ impl CliSseEdgeHost<'_> {
             let failure = self.callback_failure.get_or_insert_with(|| {
                 let summary =
                     tool_result_delivery_summary(error, local_result, failures.len() == 1);
-                EdgeCallbackFailure {
-                    message: summary + crate::cli::ui_adapter::ERROR_DETAILS,
+                astra_core::ClassifiedError::new(
                     kind,
-                }
+                    summary + crate::cli::ui_adapter::ERROR_DETAILS,
+                )
             });
             if priority(kind) > priority(failure.kind) {
                 failure.kind = kind;
@@ -3289,13 +3283,13 @@ impl CliSseEdgeHost<'_> {
                 failure.message.push_str("\nApproval callback: ");
                 failure.message.push_str(&details);
             } else {
-                self.callback_failure = Some(EdgeCallbackFailure {
-                    message: format!(
+                self.callback_failure = Some(astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::Auth,
+                    format!(
                         "{EDGE_AUTH_FAILURE_MESSAGE}{}Approval callback: {details}",
                         crate::cli::ui_adapter::ERROR_DETAILS
                     ),
-                    kind: astra_core::ErrorKind::Auth,
-                });
+                ));
             }
             true
         } else {
@@ -7498,7 +7492,7 @@ pub(crate) struct TurnResult {
     /// or authorize a user cancellation.
     pub(crate) delivery_failure: Option<astra_core::ClassifiedError>,
     /// Callback category remains separate when an independent lease failure is primary.
-    pub(crate) callback_error_kind: Option<astra_core::ErrorKind>,
+    pub(crate) callback_failure: Option<astra_core::ClassifiedError>,
     /// Exact durable callback owner when supplied by the producer. This is
     /// authoritative over the consuming stream's run identity.
     pub(crate) callback_failure_run_id: Option<String>,
@@ -7539,7 +7533,7 @@ impl TurnResult {
             edge_tool_round: Vec::new(),
             refreshed_token: None,
             delivery_failure: None,
-            callback_error_kind: None,
+            callback_failure: None,
             callback_failure_run_id: None,
             output_transport_failure: None,
             pending_reliable_stream_event: None,
@@ -9271,7 +9265,7 @@ pub(crate) async fn consume_turn_sse(
         let lw = host.render().lines_written;
         let md = host.render().md.take();
         let auth_failure = host.auth_failure;
-        let callback_failure = host.callback_failure.clone();
+        let callback_failure = host.callback_failure.take();
         let callback_failure_run_id = host.callback_failure_run_id.clone();
         let request_session_lease_failure =
             host.request_session_execution_lease
@@ -9351,34 +9345,23 @@ pub(crate) async fn consume_turn_sse(
     };
     let request_session_lease_failed = request_session_lease_failure.is_some();
     let callback_failure = callback_failure.or_else(|| {
-        auth_failure.then(|| EdgeCallbackFailure {
-            message: EDGE_AUTH_FAILURE_MESSAGE.to_string(),
-            kind: astra_core::ErrorKind::Auth,
+        auth_failure.then(|| {
+            astra_core::ClassifiedError::new(astra_core::ErrorKind::Auth, EDGE_AUTH_FAILURE_MESSAGE)
         })
     });
     // Preserve both observations if the lease and callback fail together.
-    let callback_error_kind = callback_failure.as_ref().map(|failure| failure.kind);
-    let delivery_failure = match (request_session_lease_failure, callback_failure) {
-        (Some(lease), Some(callback)) => Some(astra_core::ClassifiedError::new(
-            lease.kind,
-            format!("{}\n{}", lease.message, callback.message),
-        )),
-        (Some(lease), None) => Some(astra_core::ClassifiedError::new(lease.kind, lease.message)),
-        (None, Some(callback)) => Some(astra_core::ClassifiedError::new(
-            callback.kind,
-            callback.message,
-        )),
-        (None, None) => None,
+    let delivery_failure = match (request_session_lease_failure, callback_failure.as_ref()) {
+        (Some(lease), callback) => {
+            let mut message = lease.message;
+            if let Some(callback) = callback {
+                message.push('\n');
+                message.push_str(&callback.message);
+            }
+            Some(astra_core::ClassifiedError::new(lease.kind, message))
+        }
+        (None, callback) => callback.cloned(),
     };
-    apply_edge_callback_failure_result(
-        &mut sse_result.accum,
-        delivery_failure
-            .as_ref()
-            .map(|failure| EdgeCallbackFailure {
-                message: failure.message.clone(),
-                kind: failure.kind,
-            }),
-    );
+    apply_edge_callback_failure_result(&mut sse_result.accum, delivery_failure.clone());
     if let Some(failure) = observer_failure
         && delivery_failure.is_none()
         && output_transport_failure.is_none()
@@ -9413,7 +9396,7 @@ pub(crate) async fn consume_turn_sse(
         edge_tool_round,
         refreshed_token,
         delivery_failure,
-        callback_error_kind,
+        callback_failure,
         callback_failure_run_id,
         output_transport_failure,
         pending_reliable_stream_event,
@@ -9556,10 +9539,10 @@ mod mcp_result_tests;
 mod tests {
     use super::{
         ApprovalMemoryAction, ChatTurnEdgePending, ChatTurnSseAccum, CliSseStreamHost,
-        DEFAULT_TOOL_OUTPUT_EVENT_LIMIT, EdgeCallbackFailure, EdgeSseContext, EdgeToolExecResult,
-        PostApprovalError, PostToolResultError, RecordedApprovalDecision, RenderPolicy,
-        SseRenderEffect, StreamRenderState, ToolBatchRequest, ToolOutputSummary,
-        ToolOutputSummaryKind, ToolResultIdentity, TurnResult, append_skill_loaded_marker,
+        DEFAULT_TOOL_OUTPUT_EVENT_LIMIT, EdgeSseContext, EdgeToolExecResult, PostApprovalError,
+        PostToolResultError, RecordedApprovalDecision, RenderPolicy, SseRenderEffect,
+        StreamRenderState, ToolBatchRequest, ToolOutputSummary, ToolOutputSummaryKind,
+        ToolResultIdentity, TurnResult, append_skill_loaded_marker,
         apply_edge_callback_failure_result, approval_batch_group_key,
         approval_default_always_scope, approval_memory_action, approval_memory_preview,
         approval_scope_context_for_tool, approval_stale_revalidation_error,
@@ -9609,10 +9592,10 @@ mod tests {
             );
             apply_edge_callback_failure_result(
                 &mut accum,
-                Some(super::EdgeCallbackFailure {
-                    kind: astra_core::ErrorKind::DatabaseError,
-                    message: "The tool-result callback could not reach the database.".into(),
-                }),
+                Some(astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::DatabaseError,
+                    "The tool-result callback could not reach the database.",
+                )),
             );
             assert_eq!(accum.error_kind, Some(astra_core::ErrorKind::DatabaseError));
             let message = accum.error_message.unwrap();
@@ -9645,10 +9628,10 @@ mod tests {
             };
             apply_edge_callback_failure_result(
                 &mut accum,
-                Some(super::EdgeCallbackFailure {
-                    kind: callback,
-                    message: "callback details".into(),
-                }),
+                Some(astra_core::ClassifiedError::new(
+                    callback,
+                    "callback details",
+                )),
             );
             assert_eq!(accum.error_kind, Some(expected));
             assert!(
@@ -9682,10 +9665,10 @@ mod tests {
             );
             apply_edge_callback_failure_result(
                 &mut accum,
-                Some(super::EdgeCallbackFailure {
-                    kind: ErrorKind::DatabaseError,
-                    message: "callback details".into(),
-                }),
+                Some(astra_core::ClassifiedError::new(
+                    ErrorKind::DatabaseError,
+                    "callback details",
+                )),
             );
             assert_eq!(accum.error_kind, Some(ErrorKind::Unknown));
             let message = accum.error_message.unwrap();
@@ -12373,10 +12356,10 @@ mod tests {
         };
         apply_edge_callback_failure_result(
             &mut accum,
-            Some(EdgeCallbackFailure {
-                message: super::EDGE_AUTH_FAILURE_MESSAGE.into(),
-                kind: astra_core::ErrorKind::Auth,
-            }),
+            Some(astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::Auth,
+                super::EDGE_AUTH_FAILURE_MESSAGE,
+            )),
         );
         let error = accum.error_message.as_deref().unwrap_or_default();
         assert_eq!(error, super::EDGE_AUTH_FAILURE_MESSAGE);
@@ -13048,10 +13031,10 @@ mod tests {
 
         apply_edge_callback_failure_result(
             &mut accum,
-            Some(EdgeCallbackFailure {
-                message: "edge approval callback could not be acknowledged".to_string(),
-                kind: astra_core::ErrorKind::StreamTransport,
-            }),
+            Some(astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::StreamTransport,
+                "edge approval callback could not be acknowledged",
+            )),
         );
 
         assert_eq!(

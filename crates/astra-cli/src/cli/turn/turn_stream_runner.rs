@@ -919,7 +919,10 @@ mod tests {
                         run_id: Some("run-owned".into()),
                         remote_cancel_required: true,
                         remote_cancel_run_id: Some("run-callback-child".into()),
-                        callback_client_detached: true,
+                        callback_failure: Some(astra_core::ClassifiedError::new(
+                            astra_core::ErrorKind::Unknown,
+                            "callback failed",
+                        )),
                         ..Default::default()
                     },
                 })
@@ -1471,7 +1474,10 @@ mod tests {
         assert!(!token.is_cancelled());
         assert_eq!(control.control_status("user", "run").await.unwrap(), None);
 
-        failure.partial.callback_client_detached = true;
+        failure.partial.callback_failure = Some(astra_core::ClassifiedError::new(
+            astra_core::ErrorKind::Unknown,
+            "callback failed",
+        ));
         apply_stream_failure_local_cancellation(&failure, &control, &token);
         assert!(token.is_cancelled());
         assert_eq!(

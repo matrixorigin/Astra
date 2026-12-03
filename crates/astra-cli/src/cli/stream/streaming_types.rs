@@ -488,12 +488,9 @@ pub(crate) struct PartialTurnData {
     /// run. The outer lifecycle decides whether exact-owner cancellation is
     /// appropriate; a clean internal stream detach preserves server recovery.
     pub remote_cancel_required: bool,
-    /// An edge callback or its local bookkeeping failed and this client detached.
-    /// The sentence in `TurnFailure::error` states the observed fact. The outer
-    /// lifecycle owner adds whether the server run is still active.
-    pub callback_client_detached: bool,
-    /// Original callback category when another failure owns the turn outcome.
-    pub callback_error_kind: Option<astra_core::ErrorKind>,
+    /// Callback failure as reported by the local delivery owner, even when the
+    /// primary turn error came from the provider or the server.
+    pub callback_failure: Option<astra_core::ClassifiedError>,
     /// Exact durable owner: a callback-producer child when callback delivery
     /// failed, otherwise the immutable physical SSE root.
     pub remote_cancel_run_id: Option<String>,
@@ -518,13 +515,14 @@ fn positional_id(id: &str) -> String {
 }
 
 pub(crate) fn session_cancel_and_resume_commands(
+    cli: &str,
     session_id: Option<&str>,
 ) -> Option<(String, String)> {
     let id = session_id.filter(|id| astra_core::session_id::validate(id).is_ok())?;
     let separator = if id.starts_with('-') { "=" } else { " " };
     Some((
-        format!("`astra session cancel {}`", positional_id(id)),
-        format!("`astra --resume{separator}{}`", shell_words::quote(id)),
+        format!("`{cli} session cancel {}`", positional_id(id)),
+        format!("`{cli} --resume{separator}{}`", shell_words::quote(id)),
     ))
 }
 
@@ -532,7 +530,7 @@ pub(crate) fn session_cancel_and_resume_commands(
 /// process keeps its current session id and does not resume, so a later turn
 /// cannot be admitted until the user resumes the Session back to `active`.
 pub(crate) fn session_stop_then_resume(session_id: Option<&str>) -> String {
-    let (cancel_command, resume_command) = session_cancel_and_resume_commands(session_id)
+    let (cancel_command, resume_command) = session_cancel_and_resume_commands("astra", session_id)
         .unwrap_or_else(|| {
             (
                 "`astra session cancel <session_id>`".into(),
@@ -604,7 +602,7 @@ impl TurnFailure {
             && self.partial.error_code.is_none()
             && !self.partial.remote_cancel_required
             && !self.partial.admission_rejected
-            && !self.partial.callback_client_detached
+            && self.partial.callback_failure.is_none()
             && self.partial.output_transport_failure.is_none()
     }
 
@@ -614,7 +612,7 @@ impl TurnFailure {
     pub(crate) fn is_clean_internal_stream_detach(&self) -> bool {
         self.partial.observed_run_terminal.is_none()
             && self.partial.remote_cancel_required
-            && !self.partial.callback_client_detached
+            && self.partial.callback_failure.is_none()
             && self.partial.output_transport_failure.is_none()
             && self.partial.interruption.as_ref().is_some_and(|record| {
                 matches!(
@@ -662,9 +660,12 @@ mod internal_detach_tests {
             },
         };
         assert!(failure.is_clean_internal_stream_detach());
-        failure.partial.callback_client_detached = true;
+        failure.partial.callback_failure = Some(astra_core::ClassifiedError::new(
+            astra_core::ErrorKind::Unknown,
+            "callback failed",
+        ));
         assert!(!failure.is_clean_internal_stream_detach());
-        failure.partial.callback_client_detached = false;
+        failure.partial.callback_failure = None;
         failure.partial.interruption = Some(serde_json::json!({"kind": "cancelled"}));
         assert!(!failure.is_clean_internal_stream_detach());
     }

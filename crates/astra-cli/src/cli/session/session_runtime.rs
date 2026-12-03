@@ -1460,6 +1460,7 @@ impl AdmittedAuth {
 pub(crate) async fn session_execution_status(
     api: &astra_thin_client::ThinClient,
     token: &str,
+    profile: Option<&str>,
     id: &str,
     run: bool,
 ) -> Result<String, String> {
@@ -1494,12 +1495,32 @@ pub(crate) async fn session_execution_status(
         } else {
             Some(id)
         };
-        let detail = map_thin_err(error);
-        match crate::cli::stream::streaming_types::session_cancel_and_resume_commands(owner_session) {
+        let mut cli = String::from("astra");
+        if let Some(profile) = profile {
+            cli.push_str(&format!(" --profile={}", shell_words::quote(profile)));
+        }
+        // A copied recovery command must target the server that answered this read.
+        let url = api.base_url();
+        let endpoint = url.as_str().trim_end_matches('/');
+        let mut detail = map_thin_err(error);
+        if crate::cli::native_auth::active().is_none()
+            && crate::cli::config_manager::resolve_api_url(None).ok().as_deref() != Some(endpoint)
+        {
+            if url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+            {
+                cli.push_str(&format!(" --api-url={}", shell_words::quote(endpoint)));
+            } else {
+                detail.push_str("\nUse the same --api-url option for the following commands.");
+            }
+        }
+        match crate::cli::stream::streaming_types::session_cancel_and_resume_commands(&cli, owner_session) {
             Some((cancel, resume)) => format!(
                 "{detail}\nTo stop outstanding execution, run {cancel}. Then use {resume} to continue."
             ),
-            None => format!("{detail}\nUse `astra session list` to locate the owning session."),
+            None => format!("{detail}\nUse `{cli} session list` to locate the owning session."),
         }
     })?;
     if observation[id_field].as_str() != Some(id) {

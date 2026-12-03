@@ -1286,7 +1286,7 @@ mod native_session_deadline_tests {
             else {
                 panic!("expected execution status")
             };
-            let output = super::session_execution_status(&api, "test-token", &id, run)
+            let output = super::session_execution_status(&api, "test-token", None, &id, run)
                 .await
                 .unwrap();
             assert!(output.contains(expected), "{output}");
@@ -1306,8 +1306,8 @@ mod native_session_deadline_tests {
                 recovery("recover", "-a b"),
                 &[
                     "The execution owner expired.",
-                    "astra session cancel -- '-a b'",
-                    "astra --resume='-a b'",
+                    "session cancel -- '-a b'",
+                    "--resume='-a b'",
                 ][..],
             ),
             (
@@ -1317,8 +1317,8 @@ mod native_session_deadline_tests {
                 recovery("r2", "s2"),
                 &[
                     "The execution owner expired.",
-                    "astra session cancel s2",
-                    "astra --resume s2",
+                    "session cancel s2",
+                    "--resume s2",
                 ],
             ),
             (
@@ -1326,7 +1326,7 @@ mod native_session_deadline_tests {
                 true,
                 "/chat/runs/mismatch/cancel",
                 recovery("other", "unrelated"),
-                &["The execution owner expired.", "astra session list"],
+                &["The execution owner expired.", "session list"],
             ),
             (
                 "foreign",
@@ -1343,17 +1343,14 @@ mod native_session_deadline_tests {
                 .expect(1)
                 .mount(&server)
                 .await;
-            let message = super::session_execution_status(&api, "test-token", id, run)
+            let message = super::session_execution_status(&api, "test-token", None, id, run)
                 .await
                 .unwrap_err();
             assert!(
                 expected.iter().all(|part| message.contains(part)),
                 "{message}"
             );
-            assert!(
-                !message.contains("astra session cancel unrelated"),
-                "{message}"
-            );
+            assert!(!message.contains("session cancel unrelated"), "{message}");
         }
         assert_eq!(server.received_requests().await.unwrap().len(), 8);
     }
@@ -3265,7 +3262,7 @@ async fn execute_cli_command_impl(
         }
 
         Some(Command::Session(SessionCmd::List(args))) => {
-            let (_, _, _, token) = get_profile_and_token(profile.as_deref())?;
+            let token = fresh_access_token_or_error(api, profile.as_deref()).await?;
             let mut q: Vec<(&str, String)> = vec![
                 ("limit", args.limit.to_string()),
                 ("offset", args.offset.to_string()),
@@ -3312,7 +3309,10 @@ async fn execute_cli_command_impl(
 
         Some(Command::Session(SessionCmd::Status { id, run })) => {
             let token = fresh_access_token_or_error(api, profile.as_deref()).await?;
-            stdout_println!("{}", session_execution_status(api, &token, &id, run).await?);
+            stdout_println!(
+                "{}",
+                session_execution_status(api, &token, profile.as_deref(), &id, run).await?
+            );
             Ok(ExitCode::Success)
         }
 
@@ -3348,7 +3348,9 @@ async fn execute_cli_command_impl(
 
         Some(Command::Session(SessionCmd::Cancel(args))) => {
             let session_id = validated_cli_session_arg(&args.session_id)?;
-            let (_, _, _, token) = get_profile_and_token(profile.as_deref())?;
+            let token = fresh_access_token_or_error(api, profile.as_deref()).await?;
+            let local_owner = (!session_runtime::uses_environment_access_token(&token))
+                .then(cli_utils::cli_owner_auth_snapshot);
             let body = match api
                 .cancel_session_until_settled_text(
                     &token,
@@ -3371,11 +3373,15 @@ async fn execute_cli_command_impl(
                 }
                 Err(error) => return Err(map_thin_err(error)),
             };
-            clear_profile_last_session_if_matches_or_warn(
-                profile.as_deref(),
-                session_id,
-                "command_router:session_cancel",
-            );
+            if let Some(owner) = local_owner.filter(|owner| owner.is_current())
+                && let Some(name) = owner.profile_name.as_deref()
+            {
+                clear_profile_last_session_if_matches_or_warn(
+                    Some(name),
+                    session_id,
+                    "command_router:session_cancel",
+                );
+            }
             print_json_or_raw(&body);
             Ok(ExitCode::Success)
         }
@@ -4016,7 +4022,7 @@ fn retain_one_shot_interruption_failure(
             }
         }
     };
-    if !failure.partial.callback_client_detached {
+    if failure.partial.callback_failure.is_none() {
         failure.partial.observed_run_terminal = None;
     }
     retain_one_shot_observed_partial(&mut failure, incremental_state);
@@ -4041,7 +4047,7 @@ pub(crate) fn settle_one_shot_user_interrupt_result(
 ) -> Result<StreamResult, crate::TurnFailure> {
     let result = result.map_err(|mut failure| {
         retain_one_shot_observed_partial(&mut failure, incremental_state);
-        if failure.partial.callback_client_detached {
+        if failure.partial.callback_failure.is_some() {
             use astra_turn_core::interruption::{
                 InterruptionKind, InterruptionRecord, InterruptionStateSummary, ResumeAction,
             };
@@ -4310,7 +4316,8 @@ fn hard_failure_json_output(failure: crate::TurnFailure) -> serde_json::Value {
     );
     let partial = failure.partial;
     let observed_terminal = partial
-        .callback_client_detached
+        .callback_failure
+        .is_some()
         .then(|| {
             partial.observed_run_terminal.as_ref().map(|terminal| {
                 use astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus;
@@ -4337,7 +4344,7 @@ fn hard_failure_json_output(failure: crate::TurnFailure) -> serde_json::Value {
                 == astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus::Failed
         })
         && !partial.remote_cancel_required
-        && !partial.callback_client_detached
+        && partial.callback_failure.is_none()
         && !partial.admission_rejected
         && partial.output_transport_failure.is_none();
     let model_item_id = partial.partial_text_model_item_id.clone();
@@ -4391,13 +4398,13 @@ fn hard_failure_json_output(failure: crate::TurnFailure) -> serde_json::Value {
     output["error"] = serde_json::json!(diagnostic);
     output["error_code"] = serde_json::json!(partial.error_code);
     output["error_metadata"] = serde_json::json!(partial.error_metadata);
-    if let Some(kind) = partial.callback_error_kind {
-        output["callback_error_kind"] = serde_json::json!(kind.as_str());
+    if let Some(callback) = &partial.callback_failure {
+        output["callback_error_kind"] = serde_json::json!(callback.kind.as_str());
     }
     if let Some(terminal) = observed_terminal {
         output["server_terminal_observation"] = terminal;
     }
-    if partial.callback_client_detached
+    if partial.callback_failure.is_some()
         && let Some(interruption) = partial.interruption
     {
         output["interruption"] = interruption;
@@ -5907,8 +5914,10 @@ mod exit_code_tests {
     fn callback_failure_json_keeps_typed_callback_and_root_observation() {
         let mut failure = accepted_failed_run();
         failure.error = "root failed; callback request=req-a was unconfirmed".into();
-        failure.partial.callback_client_detached = true;
-        failure.partial.callback_error_kind = Some(astra_core::ErrorKind::Auth);
+        failure.partial.callback_failure = Some(astra_core::ClassifiedError::new(
+            astra_core::ErrorKind::Auth,
+            "callback auth failed",
+        ));
         failure.partial.interruption = Some(serde_json::json!({
             "kind":"interrupted", "resume_action":"requires_intervention"
         }));
@@ -5957,7 +5966,10 @@ mod exit_code_tests {
         assert!(!settled);
         assert!(failure.partial.observed_run_terminal.is_none());
         let mut callback_failure = accepted_failed_run();
-        callback_failure.partial.callback_client_detached = true;
+        callback_failure.partial.callback_failure = Some(astra_core::ClassifiedError::new(
+            astra_core::ErrorKind::Unknown,
+            "callback failed",
+        ));
         let mut callback_settled = true;
         let callback_failure = super::apply_one_shot_cleanup_result(
             Err(callback_failure),
@@ -6019,8 +6031,10 @@ mod exit_code_tests {
         let state = astra_turn_core::turn_event_sink::IncrementalTurnState::default();
         let mut failure = one_shot_cleanup_test_failure(astra_core::ErrorKind::Auth);
         failure.error = "callback req-child rejected with 401".into();
-        failure.partial.callback_client_detached = true;
-        failure.partial.callback_error_kind = Some(astra_core::ErrorKind::Auth);
+        failure.partial.callback_failure = Some(astra_core::ClassifiedError::new(
+            astra_core::ErrorKind::Auth,
+            "callback auth failed",
+        ));
         let failure =
             super::settle_one_shot_user_interrupt_result(Err(failure), None, None, true, &state)
                 .unwrap_err();
@@ -6029,7 +6043,11 @@ mod exit_code_tests {
             Some(astra_core::ErrorKind::Cancelled)
         );
         assert_eq!(
-            failure.partial.callback_error_kind,
+            failure
+                .partial
+                .callback_failure
+                .as_ref()
+                .map(|failure| failure.kind),
             Some(astra_core::ErrorKind::Auth)
         );
         assert!(failure.error.contains("user interrupted"));
@@ -6059,7 +6077,12 @@ mod exit_code_tests {
             for user_interrupt in [true, false] {
                 let mut failure = one_shot_cleanup_test_failure(astra_core::ErrorKind::Cancelled);
                 failure.partial.run_id = Some("root".into());
-                failure.partial.callback_client_detached = callback_failed;
+                failure.partial.callback_failure = callback_failed.then(|| {
+                    astra_core::ClassifiedError::new(
+                        astra_core::ErrorKind::Unknown,
+                        "callback failed",
+                    )
+                });
                 failure.partial.observed_run_terminal =
                     durable_run_terminal_from_event(&serde_json::json!({
                         "type": "run_finished", "status": "cancelled",
@@ -6091,13 +6114,19 @@ mod exit_code_tests {
         let state = astra_turn_core::turn_event_sink::IncrementalTurnState::default();
         let mut callback = one_shot_cleanup_test_failure(astra_core::ErrorKind::Cancelled);
         callback.error = "callback req-child rejected with 401".into();
-        callback.partial.callback_client_detached = true;
-        callback.partial.callback_error_kind = Some(astra_core::ErrorKind::Auth);
+        callback.partial.callback_failure = Some(astra_core::ClassifiedError::new(
+            astra_core::ErrorKind::Auth,
+            "callback auth failed",
+        ));
         let retained =
             super::recover_wall_deadline_clean_cancel(Err(callback), true, &state).unwrap_err();
         assert!(retained.error.contains("req-child"));
         assert_eq!(
-            retained.partial.callback_error_kind,
+            retained
+                .partial
+                .callback_failure
+                .as_ref()
+                .map(|failure| failure.kind),
             Some(astra_core::ErrorKind::Auth)
         );
 

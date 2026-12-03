@@ -254,12 +254,13 @@ astra skill show <skill_id> [--version 1.0.0]
 astra skill status [--per-group 50]
 ```
 
-A session status check uses the current chat credentials, including `ASTRA_ACCESS_TOKEN`.
+Session status, list and cancel commands use the current chat credentials, including `ASTRA_ACCESS_TOKEN`.
 In the workbench, press `Alt+S` with the cursor in the composer or enter
 `/session status` to check whether you can send your next message. The shortcut
-keeps your draft in place. Each check makes one status read. If Astra
+keeps your draft in place. Repeated checks share the pending read for that session. If Astra
 cannot confirm delivery of a tool result, `/session status details` shows the last turn’s
-local delivery diagnostics even when the server is unreachable.
+local delivery diagnostics even when the server is unreachable. If the turn is still running,
+the workbench shows those details when it finishes.
 From the shell, use `astra session status <session_id>` for the same status. It identifies outstanding
 work, including a tool from a finished run that still needs reconciliation.
 `astra session status --run <run_id>` reports that run's execution state,

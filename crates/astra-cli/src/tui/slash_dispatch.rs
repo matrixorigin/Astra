@@ -176,6 +176,8 @@ pub(crate) enum SlashBackgroundRead {
         api: astra_thin_client::ThinClient,
         auth: Option<Box<crate::cli::session::session_runtime::AdmittedAuth>>,
         session_id: String,
+        attachment_epoch: u64,
+        profile: Option<String>,
     },
     SessionHub {
         snapshot: Box<SessionHubSnapshot>,
@@ -1129,29 +1131,20 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
             let (sub, rest) = split_sub(trimmed);
             match sub {
                 "status" if rest == "details" => {
-                    match crate::cli::turn::turn_failure_reporting::last_tool_delivery_details(
-                        ctx.state,
-                    ) {
-                        Some(details) => {
-                            ctx.show_response(format!("Last tool delivery\n{details}"))
-                        }
-                        None => ctx.show_info(
-                            "The last turn has no tool delivery details on this device.".into(),
-                        ),
-                    }
+                    ctx.chat_widget
+                        .commit_system(tool_delivery_details_cell(ctx.state));
                     SlashResult::Handled
                 }
-                "status" if rest.is_empty() => {
-                    ctx.show_response("Checking session status…".into());
-                    SlashResult::background_read(session_status_read(
-                        ctx.api,
-                        ctx.state.session_id.clone().unwrap_or_default(),
-                        crate::cli::session::session_runtime::capture_presented_auth(
-                            ctx.profile,
-                            &crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot(),
-                        ),
-                    ))
-                }
+                "status" if rest.is_empty() => SlashResult::background_read(session_status_read(
+                    ctx.api,
+                    ctx.state.session_id.clone().unwrap_or_default(),
+                    ctx.state.session_attachment_epoch,
+                    ctx.profile,
+                    crate::cli::session::session_runtime::capture_presented_auth(
+                        ctx.profile,
+                        &crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot(),
+                    ),
+                )),
                 "status" => {
                     ctx.show_error("Use /session status to check this conversation.".into());
                     SlashResult::Handled
@@ -3692,15 +3685,31 @@ pub(crate) fn active_run_concurrent_read(
     }
 }
 
+pub(super) fn requests_tool_delivery_details(text: &str) -> bool {
+    let (command, args) = parse_slash(text);
+    command == "/session" && args.split_whitespace().eq(["status", "details"])
+}
+
+pub(super) fn tool_delivery_details_cell(state: &SessionState) -> SystemCell {
+    match crate::cli::turn::turn_failure_reporting::last_tool_delivery_details(state) {
+        Some(details) => SystemCell::response(format!("Last tool delivery\n{details}")),
+        None => SystemCell::info("The last turn has no tool delivery details on this device."),
+    }
+}
+
 pub(super) fn session_status_read(
     api: &astra_thin_client::ThinClient,
     session_id: String,
+    attachment_epoch: u64,
+    profile: Option<&str>,
     auth: Option<crate::cli::session::session_runtime::AdmittedAuth>,
 ) -> SlashBackgroundRead {
     SlashBackgroundRead::SessionStatus {
         api: api.clone().without_bearer_provider(),
         auth: auth.map(Box::new),
         session_id,
+        attachment_epoch,
+        profile: profile.map(str::to_owned),
     }
 }
 
@@ -5940,7 +5949,13 @@ mod session_hub_tests {
         let api = astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap();
         let read = |command| {
             active_run_concurrent_read(command, &snapshot, || {
-                super::session_status_read(&api, "session-1".into(), None)
+                super::session_status_read(
+                    &api,
+                    "session-1".into(),
+                    state.session_attachment_epoch,
+                    None,
+                    None,
+                )
             })
         };
         assert!(matches!(

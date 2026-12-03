@@ -8,6 +8,19 @@ async fn session_status_uses_the_chat_bearer_and_reports_the_observed_state() {
     use wiremock::{Mock, MockServer, ResponseTemplate};
     let server = MockServer::start().await;
     let credentials = tempfile::tempdir().unwrap();
+    let cli = || {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
+        cmd.env_clear()
+            .current_dir(credentials.path())
+            .env("HOME", credentials.path())
+            .env("ASTRA_API_URL", server.uri())
+            .env("ASTRA_ACCESS_TOKEN", "session-status-test")
+            .env("ASTRA_CLI_CREDENTIALS_DIR", credentials.path())
+            .env("MOI_AUTH_DIR", credentials.path())
+            .env("ASTRA_DISABLE_AUTO_UPGRADE", "1")
+            .env("NO_COLOR", "1");
+        cmd
+    };
     for status in ["waiting", "paused"] {
         Mock::given(method("GET"))
             .and(path(format!("/chat/runs/{status}/cancel")))
@@ -18,15 +31,7 @@ async fn session_status_uses_the_chat_bearer_and_reports_the_observed_state() {
             .expect(1)
             .mount(&server)
             .await;
-        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
-            .env_clear()
-            .current_dir(credentials.path())
-            .env("ASTRA_API_URL", server.uri())
-            .env("ASTRA_ACCESS_TOKEN", "session-status-test")
-            .env("ASTRA_CLI_CREDENTIALS_DIR", credentials.path())
-            .env("MOI_AUTH_DIR", credentials.path())
-            .env("ASTRA_DISABLE_AUTO_UPGRADE", "1")
-            .env("NO_COLOR", "1")
+        let output = cli()
             .args(["session", "status", "--run", status])
             .output()
             .await
@@ -41,7 +46,71 @@ async fn session_status_uses_the_chat_bearer_and_reports_the_observed_state() {
             format!("Run {status} is {status}.")
         );
     }
-    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    for (verb, code, body) in [
+        (
+            "GET",
+            409,
+            serde_json::json!({"error_code":"cancellation_recovery_required","detail":"An outstanding tool needs reconciliation.","metadata":{"session_id":"s1"}}),
+        ),
+        (
+            "POST",
+            200,
+            serde_json::json!({"session_id":"s1","status":"cancelled","execution_settled":true,"runs":[]}),
+        ),
+    ] {
+        Mock::given(method(verb))
+            .and(path("/sessions/s1/cancel"))
+            .and(header("authorization", "Bearer session-status-test"))
+            .respond_with(ResponseTemplate::new(code).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let status = cli()
+        .env_remove("ASTRA_API_URL")
+        .args([
+            "--profile",
+            "qa space",
+            "--api-url",
+            &server.uri(),
+            "session",
+            "status",
+            "s1",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!status.status.success());
+    let stderr = String::from_utf8(status.stderr).unwrap();
+    let cancel = stderr
+        .split('`')
+        .find(|cmd| cmd.starts_with("astra ") && cmd.ends_with(" session cancel s1"))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    let recovery = shell_words::split(cancel).unwrap();
+    assert!(recovery.contains(&"--profile=qa space".into()));
+    assert!(recovery.contains(&format!("--api-url={}", server.uri())));
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.method == "GET")
+    );
+    let settled = cli()
+        .env_remove("ASTRA_API_URL")
+        .args(&recovery[1..])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        settled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&settled.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&settled.stdout).unwrap();
+    assert_eq!(receipt["execution_settled"], true);
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
 }
 
 #[cfg(unix)]

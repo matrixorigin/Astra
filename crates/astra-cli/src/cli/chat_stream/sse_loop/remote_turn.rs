@@ -375,8 +375,8 @@ pub(super) async fn consume_remote_turn(
         .request_session_execution_lease
         .as_ref()
         .is_some_and(|lease| lease.failure().is_some());
-    let requires_intervention = host.callback_client_detached || lease_failed;
-    let intervention_description = if host.callback_client_detached {
+    let requires_intervention = host.callback_failure.is_some() || lease_failed;
+    let intervention_description = if host.callback_failure.is_some() {
         "A tool-result callback or its local bookkeeping needs attention; check the run before continuing."
     } else {
         "The session identity could not be confirmed; check the run before continuing."
