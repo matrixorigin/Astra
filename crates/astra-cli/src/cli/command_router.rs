@@ -27,6 +27,7 @@ use crate::cli::permission_command::handle_permission_command;
 use crate::cli::permission_manager::{PermissionManager, PermissionMode};
 use crate::cli::project_instructions::discover_project_instructions;
 use crate::cli::session::session_runtime;
+use crate::cli::session::session_runtime::session_execution_status;
 use crate::cli::session::session_runtime::{
     create_pipeline_modules, create_pipeline_modules_quiet, initialize_session_state,
     try_silent_auth,
@@ -415,91 +416,6 @@ fn maybe_load_project_instructions(state: &mut SessionState) {
 fn validated_cli_session_arg(session_id: &str) -> Result<&str, String> {
     validate_cli_session_id(session_id)?;
     Ok(session_id)
-}
-
-async fn session_execution_status(
-    api: &astra_thin_client::ThinClient,
-    token: &str,
-    id: &str,
-    run: bool,
-) -> Result<String, String> {
-    use astra_services::session_context_coordinator::SessionExecutionBlocker;
-
-    astra_core::session_id::validate(id)?;
-    let encoded = urlencoding::encode(id);
-    let (subject, id_field, observation) = if run {
-        (
-            "Run",
-            "run_id",
-            api.get_run_execution_settlement(Some(token), &encoded)
-                .await,
-        )
-    } else {
-        (
-            "Session",
-            "session_id",
-            api.get_session_execution_settlement_text(token, &encoded)
-                .await
-                .and_then(|body| Ok(serde_json::from_str(&body)?)),
-        )
-    };
-    let observation = observation.map_err(|error| {
-        let Some(recovery) = error.cancellation_recovery() else {
-            return map_thin_err(error);
-        };
-        let owner_session = if run {
-            recovery
-                .get("metadata")
-                .filter(|m| m["run_id"] == id)
-                .and_then(|m| m["session_id"].as_str())
-        } else {
-            Some(id)
-        };
-        let detail = map_thin_err(error);
-        match crate::cli::stream::streaming_types::session_cancel_and_resume_commands(owner_session) {
-            Some((cancel, resume)) => format!(
-                "{detail}\nTo stop outstanding execution, run {cancel}. Then use {resume} to continue."
-            ),
-            None => format!("{detail}\nUse `astra session list` to locate the owning session."),
-        }
-    })?;
-    if observation[id_field].as_str() != Some(id) {
-        return Err(format!(
-            "The server did not confirm the requested {id_field}."
-        ));
-    }
-    match observation["execution_settled"].as_bool() {
-        Some(true) if run => match observation["status"].as_str() {
-            Some(status) => Ok(format!("Run {id} has finished ({status}).")),
-            None => Ok(format!("Run {id} has finished.")),
-        },
-        Some(true) => Ok(format!("Session {id} has no outstanding execution.")),
-        Some(false) if run => match observation["status"].as_str() {
-            Some(
-                status @ (astra_core::STATUS_RUNNING
-                | astra_core::STATUS_WAITING
-                | astra_core::STATUS_PAUSED),
-            ) => Ok(format!("Run {id} is {status}.")),
-            Some(status) => Ok(format!(
-                "Run {id} reports {status}. Its execution has not settled."
-            )),
-            None => Ok(format!("Run {id} has outstanding execution.")),
-        },
-        Some(false) => match serde_json::from_value::<SessionExecutionBlocker>(
-            observation["execution_blocker"].clone(),
-        ) {
-            Ok(blocker) => Ok(format!(
-                "{subject} {id} is waiting because {}.",
-                blocker.explanation()
-            )),
-            Err(_) => Ok(format!(
-                "Execution for {id} has not finished or could not be confirmed."
-            )),
-        },
-        None => Err(format!(
-            "The server did not provide execution status for {id}."
-        )),
-    }
 }
 
 async fn delete_session_and_local_history(
@@ -1340,6 +1256,12 @@ mod native_session_deadline_tests {
                 "a run or child task has not stopped",
             ),
             (
+                vec!["astra", "session", "status", "closed"],
+                "/sessions/closed/cancel",
+                json!({"session_id":"closed","status":"cancelled","execution_settled":true}),
+                "is cancelled. Its previous work has finished.",
+            ),
+            (
                 vec!["astra", "session", "status", "--run", "live"],
                 "/chat/runs/live/cancel",
                 json!({"run_id":"live","status":"running","execution_settled":false}),
@@ -1433,7 +1355,7 @@ mod native_session_deadline_tests {
                 "{message}"
             );
         }
-        assert_eq!(server.received_requests().await.unwrap().len(), 7);
+        assert_eq!(server.received_requests().await.unwrap().len(), 8);
     }
 
     #[tokio::test]

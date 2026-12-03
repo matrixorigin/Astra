@@ -1457,6 +1457,98 @@ impl AdmittedAuth {
     }
 }
 
+pub(crate) async fn session_execution_status(
+    api: &astra_thin_client::ThinClient,
+    token: &str,
+    id: &str,
+    run: bool,
+) -> Result<String, String> {
+    use crate::cli::cli_config::cli_utils::map_thin_err;
+    use astra_services::session_context_coordinator::SessionExecutionBlocker;
+
+    astra_core::session_id::validate(id)?;
+    let encoded = urlencoding::encode(id);
+    let (id_field, observation) = if run {
+        (
+            "run_id",
+            api.get_run_execution_settlement(Some(token), &encoded)
+                .await,
+        )
+    } else {
+        (
+            "session_id",
+            api.get_session_execution_settlement_text(token, &encoded)
+                .await
+                .and_then(|body| Ok(serde_json::from_str(&body)?)),
+        )
+    };
+    let observation = observation.map_err(|error| {
+        let Some(recovery) = error.cancellation_recovery() else {
+            return map_thin_err(error);
+        };
+        let owner_session = if run {
+            recovery
+                .get("metadata")
+                .filter(|m| m["run_id"] == id)
+                .and_then(|m| m["session_id"].as_str())
+        } else {
+            Some(id)
+        };
+        let detail = map_thin_err(error);
+        match crate::cli::stream::streaming_types::session_cancel_and_resume_commands(owner_session) {
+            Some((cancel, resume)) => format!(
+                "{detail}\nTo stop outstanding execution, run {cancel}. Then use {resume} to continue."
+            ),
+            None => format!("{detail}\nUse `astra session list` to locate the owning session."),
+        }
+    })?;
+    if observation[id_field].as_str() != Some(id) {
+        return Err(format!(
+            "The server did not confirm the requested {id_field}."
+        ));
+    }
+    match observation["execution_settled"].as_bool() {
+        Some(true) if run => match observation["status"].as_str() {
+            Some(status) => Ok(format!("Run {id} has finished ({status}).")),
+            None => Ok(format!("Run {id} has finished.")),
+        },
+        Some(true) if observation["status"] == "active" => {
+            Ok(format!("Session {id} is ready for your next message."))
+        }
+        Some(true) => match observation["status"].as_str() {
+            Some(status) => Ok(format!(
+                "Session {id} is {status}. Its previous work has finished."
+            )),
+            None => Ok(format!("Session {id} has no outstanding execution.")),
+        },
+        Some(false) if run => match observation["status"].as_str() {
+            Some(
+                status @ (astra_core::STATUS_RUNNING
+                | astra_core::STATUS_WAITING
+                | astra_core::STATUS_PAUSED),
+            ) => Ok(format!("Run {id} is {status}.")),
+            Some(status) => Ok(format!(
+                "Run {id} reports {status}. Its execution has not settled."
+            )),
+            None => Ok(format!("Run {id} has outstanding execution.")),
+        },
+        Some(false) => match serde_json::from_value::<SessionExecutionBlocker>(
+            observation["execution_blocker"].clone(),
+        ) {
+            Ok(blocker) => Ok(format!(
+                "Session {id} is waiting because {}.",
+                blocker.explanation()
+            )),
+            Err(_) => Ok(format!(
+                "Execution for {id} has not finished or could not be confirmed."
+            )),
+        },
+        None => Err(format!(
+            "The server did not provide execution status for {id}."
+        )),
+    }
+}
+
 /// Capture the source selected for a user action before any asynchronous wait.
 /// The bearer itself or verified owner remains fixed even if ambient state changes.
 pub(crate) fn capture_presented_auth(

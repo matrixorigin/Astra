@@ -255,8 +255,12 @@ astra skill status [--per-group 50]
 ```
 
 A session status check uses the current chat credentials, including `ASTRA_ACCESS_TOKEN`.
-After a callback disconnect, use `astra session status <session_id>` to check
-whether the session is ready for another message. It identifies outstanding
+In the workbench, press `Alt+S` with the cursor in the composer or enter
+`/session status` to check whether you can send your next message. The shortcut
+keeps your draft in place. Each check makes one status read. If Astra
+cannot confirm delivery of a tool result, `/session status details` shows the last turn’s
+local delivery diagnostics even when the server is unreachable.
+From the shell, use `astra session status <session_id>` for the same status. It identifies outstanding
 work, including a tool from a finished run that still needs reconciliation.
 `astra session status --run <run_id>` reports that run's execution state,
 including `waiting` and `paused`. Recovery errors identify the owning session

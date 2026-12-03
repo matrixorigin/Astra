@@ -38,6 +38,10 @@ impl TuiUiAdapter {
 }
 
 impl ReplUiAdapter for TuiUiAdapter {
+    fn current_session_status_hint(&self) -> Option<&'static str> {
+        Some("Press Alt+S or use /session status to see when you can continue.")
+    }
+
     /// Route errors through TurnError so the ChatWidget commits a SystemCell::error into scrollback.
     fn show_error(&mut self, msg: &str) {
         let _ = self.try_send(TuiAppEvent::TurnError(msg.to_string()));

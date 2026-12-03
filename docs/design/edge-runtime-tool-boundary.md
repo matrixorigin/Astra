@@ -226,6 +226,11 @@ callback deliveries fail, the existing interruption reports their scoped run
 and request identities and errors, with authentication failure taking priority.
 An unconfirmed side effect must not be repeated to manufacture a receipt.
 
+The CLI names a local tool outcome only when it matches the failed callback’s
+run and request.
+The workbench keeps the technical details locally and reads the current session
+status on demand. Checking status never resends a tool or submits a draft.
+
 A Server-issued read-only ceiling belongs to its exact tool request and travels
 through parsing, batching and execution. Stream completion cannot clear that
 ceiling while the request remains pending. Local approval cannot widen it.

@@ -65,6 +65,30 @@ pub(crate) async fn reconcile_and_report_turn_failure(
     report_turn_failure(state, profile, line, failure, turn_start, ui);
 }
 
+fn workbench_status_hint(
+    ui: &dyn crate::cli::ui_adapter::ReplUiAdapter,
+    current_session: Option<&str>,
+    session: Option<&str>,
+) -> Option<&'static str> {
+    if session.is_some() && session == current_session {
+        ui.current_session_status_hint()
+    } else {
+        None
+    }
+}
+
+pub(crate) fn last_tool_delivery_details(state: &SessionState) -> Option<&str> {
+    let event = state.last_turn_event.as_ref()?;
+    if event.session_id != state.session_id {
+        return None;
+    }
+    let (_, details) = event
+        .error
+        .as_deref()?
+        .split_once(crate::cli::ui_adapter::ERROR_DETAILS)?;
+    Some(details)
+}
+
 /// Render a server admission rejection without pretending that a model turn
 /// or durable Run existed. The HTTP request reached the server, but admission
 /// stopped it before any model or tool work ran. Keep the newly-created Session
@@ -135,28 +159,31 @@ pub(crate) fn report_admission_rejection(
         let mut message = if let Some(blocker) = blocker {
             format!("This session is busy because {}.\n", blocker.explanation())
         } else if cursor_changed {
-            "The session cursor changed before this turn was admitted.\n".into()
+            "This conversation was updated before your message could be sent.\n".into()
         } else if code == Some("session_execution_busy") {
             "This session is busy.\n".into()
         } else {
-            "Another run still owns this session.\n".into()
+            "Another task is still using this conversation.\n".into()
         };
         message.push_str(if draft_restored {
-            "  Your message was not sent. The draft is back in the composer.\n"
+            "Your new message was not sent. Your draft has been kept.\n"
         } else {
-            "  Your message was not sent.\n"
+            "Your new message was not sent.\n"
         });
         let recovery = if blocker == Some(SessionExecutionBlocker::WriterOrReservation) {
             "Retry after the current write finishes.".to_owned()
         } else if cursor_changed {
             "Send the draft again in this session.".to_owned()
         } else {
-            crate::cli::stream::streaming_types::session_execution_recovery(session_id, None)
+            workbench_status_hint(ui, state.session_id.as_deref(), session_id)
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    crate::cli::stream::streaming_types::session_execution_recovery(
+                        session_id, None,
+                    )
+                })
         };
-        message.push_str("  ");
         message.push_str(&recovery);
-        message.push('\n');
-        message.push_str("  No model or tool ran.");
         ui.show_error(&message);
         return;
     }
@@ -187,11 +214,35 @@ pub(crate) fn report_turn_failure(
     if failure.partial.prior_admission_ambiguous {
         ui.show_error("  Server execution state is unknown: a dispatched request may have run without a confirmed outcome. Inspect the session before retrying; do not resend the message until its execution state is confirmed.");
     } else if failure.partial.callback_client_detached {
-        ui.show_error(&format!(
-            "  {} {}",
-            crate::cli::theme::icon_err(),
-            failure.error
-        ));
+        // A freshly admitted first turn binds its server session below.
+        let session = failure.partial.session_id.as_deref();
+        let workbench = workbench_status_hint(ui, state.session_id.as_deref().or(session), session);
+        let (summary, details) = failure
+            .error
+            .split_once(crate::cli::ui_adapter::ERROR_DETAILS)
+            .map_or((failure.error.as_str(), None), |(summary, details)| {
+                (summary, Some(details))
+            });
+        let mut message = summary.to_owned();
+        if failure.partial.observed_run_terminal.is_none() {
+            message.push('\n');
+            let hint = workbench.map(str::to_owned).unwrap_or_else(|| {
+                crate::cli::stream::streaming_types::session_execution_recovery(
+                    session,
+                    failure.partial.run_id.as_deref(),
+                )
+            });
+            message.push_str(&hint);
+        }
+        if let Some(details) = details {
+            if workbench.is_some() {
+                message.push_str("\nFor technical details, use /session status details.");
+            } else {
+                message.push_str(crate::cli::ui_adapter::ERROR_DETAILS);
+                message.push_str(details);
+            }
+        }
+        ui.show_error(&message);
     } else if is_llm_provider_auth_error(&failure.error) {
         ui.show_error("  LLM provider credentials invalid — check model API key configuration.");
     } else if is_auth_error(&failure.error) {
@@ -314,7 +365,6 @@ pub(crate) fn report_turn_failure(
             "turn_failure_reporting:report_turn_failure",
         );
         schedule_journal_ingestion(journal);
-        state.last_turn_event = Some(err_event.clone());
 
         let transcript_events = crate::cli::stream::streaming_types::root_run_transcript_events(
             state.session_id.as_deref(),
@@ -337,6 +387,8 @@ pub(crate) fn report_turn_failure(
         }
     }
 
+    state.last_turn_event = Some(err_event);
+
     // A final failed settlement still consumed a user-visible turn. Keep the
     // local turn cursor aligned with the turn_error written above so the next
     // bridge request cannot reuse a stale explicit session_turn.
@@ -354,6 +406,69 @@ mod tests {
     use crate::tests::heavy_checkpoint_with_runtime_state;
     use astra_services::session_journal;
     use std::time::Instant;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn callback_recovery_keeps_diagnostics_local_and_scopes_the_next_action() {
+        use crate::tui::{TuiAppEvent, ui_adapter::TuiUiAdapter};
+        let (_sessions, _journal) = crate::tests::isolated_sessions_dir();
+        let _credentials = crate::tests::isolate_credentials();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut ui = TuiUiAdapter::new(tx, Default::default(), "submission", None);
+        let mut state = SessionState::default();
+        let raw = format!(
+            "Bash reported success on this device.{}HTTP 405 · request-id-42",
+            crate::cli::ui_adapter::ERROR_DETAILS
+        );
+        let mut failure = crate::TurnFailure {
+            error: raw,
+            partial: crate::PartialTurnData {
+                callback_client_detached: true,
+                session_id: Some("session-1".into()),
+                run_id: Some("run-1".into()),
+                ..Default::default()
+            },
+        };
+        report_turn_failure(
+            &mut state,
+            None,
+            "original",
+            &failure,
+            Instant::now(),
+            &mut ui,
+        );
+        let TuiAppEvent::TurnError(feedback) = rx.try_recv().unwrap() else {
+            panic!("expected recovery");
+        };
+        assert!(feedback.starts_with("Bash reported success"));
+        assert!(feedback.contains("Alt+S") && feedback.contains("/session status details"));
+        assert!(!feedback.contains("HTTP") && !feedback.contains("request-id-42"));
+        assert_eq!(
+            state.last_turn_event.as_ref().unwrap().error.as_deref(),
+            Some(failure.error.as_str())
+        );
+
+        assert_eq!(
+            super::last_tool_delivery_details(&state),
+            Some("HTTP 405 · request-id-42")
+        );
+        state.set_session_id("other-session");
+        assert_eq!(super::last_tool_delivery_details(&state), None);
+
+        // A shell user with only a run ID still gets a usable command and support evidence.
+        failure.partial.session_id = None;
+        let mut line = crate::tests::TestUi::default();
+        report_turn_failure(
+            &mut SessionState::default(),
+            None,
+            "original",
+            &failure,
+            Instant::now(),
+            &mut line,
+        );
+        assert!(line.errors[0].contains("astra session status --run run-1"));
+        assert!(line.errors[0].contains("HTTP 405 · request-id-42"));
+    }
 
     #[test]
     #[serial_test::serial]
@@ -862,7 +977,7 @@ mod tests {
 
         assert_eq!(ui.restored_inputs, vec!["list workspaces"]);
         let shown = ui.errors.join("\n");
-        assert!(shown.contains("Another run still owns this session"));
+        assert!(shown.contains("Another task is still using this conversation"));
         assert!(shown.contains("astra session status sess-active"));
         assert!(!shown.contains("astra session cancel"));
         assert!(!shown.contains("invalid_request"));
@@ -890,7 +1005,7 @@ mod tests {
         report_admission_rejection(&mut state, "list workspaces", &failure, &mut ui);
 
         let shown = ui.errors.join("\n");
-        assert!(shown.contains("session cursor changed"));
+        assert!(shown.contains("conversation was updated"));
         assert!(shown.contains("Send the draft again"));
         assert!(!shown.contains("astra session cancel"));
         assert!(!shown.contains("astra --resume"));
@@ -982,7 +1097,7 @@ mod tests {
             (
                 "session_execution_slot_occupied",
                 None,
-                "Another run still owns",
+                "Another task is still using",
                 "astra session status session-blocked",
             ),
             (

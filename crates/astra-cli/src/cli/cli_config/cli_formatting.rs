@@ -11,6 +11,39 @@ use crate::diff_utils::parse_hunk_header;
 
 pub use astra_text_utils::str_preview::{shorten_path, truncate_line};
 
+pub(crate) fn friendly_tool_display_name(name: &str) -> String {
+    match name {
+        "bash" => "Bash".into(),
+        "read" | "read_file" => "Read".into(),
+        "write_file" => "Write file".into(),
+        "str_replace" => "Replace text".into(),
+        "grep" | "glob" => "Search".into(),
+        "list_dir" => "List directory".into(),
+        "memory" => "Memory".into(),
+        "tool_search" => "Tool search".into(),
+        _ => humanize_tool_name(name),
+    }
+}
+
+pub(crate) fn humanize_tool_name(name: &str) -> String {
+    let mut out = String::new();
+    for (i, part) in name.split('_').filter(|part| !part.is_empty()).enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            out.extend(chars);
+        }
+    }
+    if out.is_empty() {
+        name.to_string()
+    } else {
+        out
+    }
+}
+
 /// Unified diff for CLI summaries: `str_replace` / `multi_edit` sentinels, or `write_file` JSON field.
 pub fn extract_cli_diff_block(output: &str) -> Option<Cow<'_, str>> {
     let start_marker = "<<<ASTRA_UNIFIED_DIFF>>>";

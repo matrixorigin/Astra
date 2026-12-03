@@ -693,6 +693,7 @@ enum SlashBackgroundReadEffect {
         session_id: String,
         result: Result<(), String>,
     },
+    SessionStatus(Result<String, String>),
     Worktrees(Vec<crate::tui::worktrees::model::WorktreeEntry>),
     Timeline {
         session_id: String,
@@ -2002,6 +2003,19 @@ fn dispatch_slash_background_read(
                 let result = save_session_continuation(&api, &auth, &session_id).await;
                 SlashBackgroundReadEffect::SaveSessionContinuation { session_id, result }
             }
+            slash_dispatch::SlashBackgroundRead::SessionStatus { api, auth, session_id } => {
+                SlashBackgroundReadEffect::SessionStatus(
+                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        if session_id.is_empty() {
+                            return Err("This conversation has no confirmed server session yet.".into());
+                        }
+                        let auth = auth.ok_or("Sign in with /login to check this session.")?;
+                        let token = auth.access_token(&api, None).await
+                            .ok_or("The selected account is no longer available.")?;
+                        crate::cli::session::session_runtime::session_execution_status(&api, &token, &session_id, false).await
+                    }).await.unwrap_or_else(|_| Err("Session status is still unknown. Press Alt+S to check again.".into()))
+                )
+            }
             slash_dispatch::SlashBackgroundRead::Worktrees => {
                 match tokio::task::spawn_blocking(load_worktree_entries).await {
                     Ok(entries) => SlashBackgroundReadEffect::Worktrees(entries),
@@ -2399,6 +2413,13 @@ fn apply_slash_background_read_effect(
     chat_widget: &mut chat_widget::ChatWidget,
 ) {
     match effect {
+        SlashBackgroundReadEffect::SessionStatus(result) => {
+            let cell = match result {
+                Ok(status) => history_cell::system::SystemCell::response(status),
+                Err(error) => history_cell::system::SystemCell::error(error),
+            };
+            chat_widget.commit_concurrent_system(cell);
+        }
         SlashBackgroundReadEffect::SaveSessionContinuation { session_id, result } => {
             let cell = match result {
                 Ok(()) => history_cell::system::SystemCell::response(format!(
@@ -12513,6 +12534,12 @@ pub(crate) async fn run_tui_session(
                                                                             slash_dispatch::active_run_concurrent_read(
                                                                                 &queued_text,
                                                                                 &active_session_hub_snapshot,
+                                                                                || {
+                                                                                    let session_id = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session).clone().unwrap_or_default();
+                                                                                    let auth = preinstalled_run_control.admitted_auth().borrow().clone()
+                                                                                        .or_else(|| crate::cli::session::session_runtime::capture_presented_auth(profile, &turn_model_owner));
+                                                                                    slash_dispatch::session_status_read(api, session_id, auth)
+                                                                                },
                                                                             )
                                                                         {
                                                                             commit_submission_projection(

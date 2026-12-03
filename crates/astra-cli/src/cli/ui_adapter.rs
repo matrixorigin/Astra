@@ -1,5 +1,8 @@
 use crossterm::style::Stylize;
 
+/// User-facing guidance precedes this section in terminal output and transcripts.
+pub(crate) const ERROR_DETAILS: &str = "\n\nTechnical details\n";
+
 /// Trait for abstracting terminal output from business logic.
 /// Line-mode uses eprintln with color; TUI sends events through a channel.
 pub(crate) trait ReplUiAdapter: Send {
@@ -8,6 +11,9 @@ pub(crate) trait ReplUiAdapter: Send {
     fn show_info(&mut self, msg: &str);
     fn show_status(&mut self, msg: &str);
     fn blank_line(&mut self);
+    fn current_session_status_hint(&self) -> Option<&'static str> {
+        None
+    }
 
     /// Put input back in an interactive composer after a request that was
     /// rejected before admission. The return value tells callers whether the
