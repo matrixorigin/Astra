@@ -726,7 +726,9 @@ pub(crate) async fn complete_session_startup(
         );
     }
 
-    state.initialize_model_preferences(api)?;
+    if let Err(error) = state.initialize_model_preferences(api) {
+        eprintln!("warning: {error}");
+    }
 
     // --name: set session display name
     if let Some(name) = cli_context.session_name.as_ref() {

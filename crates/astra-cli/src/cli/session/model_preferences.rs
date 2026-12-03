@@ -51,9 +51,14 @@ struct LastSelection {
 
 fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
     match fs::File::open(path) {
-        Ok(file) => Ok(serde_json::from_reader(io::BufReader::new(file))?),
+        Ok(file) => serde_json::from_reader(io::BufReader::new(file)).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {e}", path.display()),
+            )
+        }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
-        Err(e) => Err(e),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
     }
 }
 
@@ -63,7 +68,7 @@ pub(crate) struct InteractiveModelPreferences {
     owner: astra_services::OwnerScope,
     launch_model: Option<String>,
     active: Option<ModelPreference>,
-    recorded_session: Option<String>,
+    checkpoint_requested_for: Option<String>,
 }
 
 impl InteractiveModelPreferences {
@@ -118,6 +123,8 @@ impl InteractiveModelPreferences {
             let file = self.session_file(id)?;
             // A deleted session no longer needs an override. Never recreate it.
             if file.parent().expect("session directory").try_exists()? {
+                // Preserve an unreadable checkpoint for recovery.
+                read_json::<Option<ModelPreference>>(&file)?;
                 astra_core::history_work_baseline::write_json_atomic(&file, &previous.choice)?;
             }
         }
@@ -203,7 +210,7 @@ impl SessionState {
             owner,
             launch_model,
             active: None,
-            recorded_session: None,
+            checkpoint_requested_for: None,
         });
         let choice = self.saved_model_preference(self.session_id.as_deref())?;
         if let Some(choice) = choice {
@@ -224,14 +231,35 @@ impl SessionState {
         }
         store
             .load(session)
-            .map_err(|e| format!("Cannot read saved /model choice: {e}"))
+            .map_err(|e| format!("Cannot read saved /model choice: {e}. Use /model to choose for this session. Check access to the file, or back it up and move it aside if damaged."))
+    }
+
+    pub(crate) async fn model_preference_for_rebind(
+        &mut self,
+        session: Option<&str>,
+    ) -> Option<ModelPreference> {
+        if let Some(writer) = &self.preference_writer
+            && let Err(error) = writer.flush().await
+        {
+            self.model_preference_warning = Some(format!(
+                "Could not load the saved model choice: {error}. Use /model to select it again."
+            ));
+            return None;
+        }
+        match self.saved_model_preference(session) {
+            Ok(choice) => choice,
+            Err(error) => {
+                self.model_preference_warning = Some(error);
+                None
+            }
+        }
     }
 
     pub(crate) fn apply_saved_model(&mut self, choice: ModelPreference) {
         choice.apply(self);
         if let Some(store) = &mut self.model_preferences {
             store.active = Some(choice);
-            store.recorded_session = None;
+            store.checkpoint_requested_for = None;
         }
     }
 
@@ -242,30 +270,51 @@ impl SessionState {
         let Some(store) = &mut self.model_preferences else {
             return Ok(());
         };
+        // A stale picker must never apply to an account that has signed out.
+        store.path()?;
         let choice = model.map(ModelPreference::from_choice);
-        store
-            .save(self.session_id.as_deref(), choice.clone())
-            .map_err(|e| format!("Cannot save the /model choice: {e}"))?;
-        store.active = choice;
-        store.recorded_session.clone_from(&self.session_id);
+        store.active = choice.clone();
+        store.checkpoint_requested_for.clone_from(&self.session_id);
         store.launch_model = None;
+        let store = store.clone();
+        let session = self.session_id.clone();
+        self.persist_model_preference("Local /model default", store.path.clone(), move || {
+            store.save(session.as_deref(), choice)
+        });
         Ok(())
     }
 
-    pub(crate) fn remember_bound_session_model(&mut self, id: &str) -> Result<(), String> {
+    pub(crate) fn remember_bound_session_model(&mut self, id: &str) {
         let Some(store) = &mut self.model_preferences else {
-            return Ok(());
+            return;
         };
-        let Some(choice) = &store.active else {
-            return Ok(());
+        let Some(choice) = store.active.clone() else {
+            return;
         };
-        if store.recorded_session.as_deref() != Some(id) {
-            store
-                .snapshot(id, choice)
-                .map_err(|e| format!("Cannot save this session's /model choice: {e}"))?;
-            store.recorded_session = Some(id.to_owned());
+        if store.checkpoint_requested_for.as_deref() == Some(id) {
+            return;
         }
-        Ok(())
+        let id = id.to_owned();
+        store.checkpoint_requested_for = Some(id.clone());
+        let store = store.clone();
+        self.persist_model_preference("Session /model choice", store.path.clone(), move || {
+            store.snapshot(&id, &choice)
+        });
+    }
+
+    fn persist_model_preference(
+        &mut self,
+        target: &'static str,
+        path: PathBuf,
+        write: impl FnOnce() -> io::Result<()> + Send + 'static,
+    ) {
+        if let Some(writer) = &self.preference_writer {
+            writer.persist_model_preference(target, path, write);
+        } else if let Err(error) = write() {
+            self.model_preference_warning = Some(format!(
+                "{target} could not be saved: {error}. Your current model is still selected."
+            ));
+        }
     }
 
     pub(crate) fn drop_previous_model_preference(&mut self) {
@@ -281,7 +330,7 @@ impl SessionState {
     pub(crate) fn reset_account_model_preference(&mut self) {
         if let Some(store) = &mut self.model_preferences {
             store.active = None;
-            store.recorded_session = None;
+            store.checkpoint_requested_for = None;
             self.model = store.launch_model.clone().map(Into::into);
             self.cli_context.select_model(store.launch_model.as_deref());
         }
@@ -309,7 +358,8 @@ mod tests {
         let deepseek = SessionModelChoice::from("deepseek".to_owned());
         first.remember_model_selection(Some(&kimi)).unwrap();
         let lock = first.model_preferences.as_ref().unwrap().writer().unwrap();
-        assert!(second.remember_model_selection(Some(&deepseek)).is_err());
+        second.remember_model_selection(Some(&deepseek)).unwrap();
+        assert!(second.model_preference_warning.is_some());
         assert_eq!(start("session-b").model.as_deref(), Some("kimi"));
         drop(lock);
         second.remember_model_selection(Some(&deepseek)).unwrap();

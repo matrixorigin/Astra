@@ -9551,6 +9551,14 @@ fn surface_tui_file_write_errors(
 ) {
     while let Ok(event) = errors.try_recv() {
         let error = match event {
+            super::file_writer::TuiFileWriteEvent::ModelPreferenceFailed(error) => {
+                let detail = error.user_message();
+                if reported.insert(error) {
+                    chat_widget.commit_ephemeral_warning(format!("{detail}. You can keep chatting with your current model. Select it again with /model to retry saving."));
+                    frame_requester.schedule_frame();
+                }
+                continue;
+            }
             super::file_writer::TuiFileWriteEvent::Failed(error) => {
                 if !error.path.as_os_str().is_empty() {
                     state.session_persistence_error = Some(error.user_message());
@@ -9822,6 +9830,7 @@ pub(crate) async fn run_tui_session(
     bottom_pane.set_tips_enabled(astra_config::RuntimeConfig::cached().tui.show_tips());
     bottom_pane.set_session_attachment(state.session_id.as_deref(), state.session_attachment_epoch);
     bottom_pane.set_file_writer(file_writer.clone());
+    state.preference_writer = Some(file_writer.clone());
     // ── Enter TUI ───────────────────────────────────────────────────────
     let (draw_tx, draw_rx) = tokio::sync::mpsc::channel(1);
     let frame_requester = FrameRequester::new(draw_tx);
@@ -10143,6 +10152,10 @@ pub(crate) async fn run_tui_session(
     );
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result: Result<(), String> = 'main: loop {
+        if let Some(message) = state.model_preference_warning.take() {
+            chat_widget.commit_ephemeral_warning(message);
+            frame_requester.schedule_frame();
+        }
         // Preserve teardown when the event loop reports an error.
         macro_rules! loop_try {
             ($result:expr) => {
@@ -10509,7 +10522,7 @@ pub(crate) async fn run_tui_session(
                         plan_task_projection_sequence = None;
                         let authenticated = result.is_ok();
                         if let Err(error) = state.initialize_model_preferences(api) {
-                            chat_widget.commit_system(history_cell::system::SystemCell::error(error));
+                            chat_widget.commit_ephemeral_warning(error);
                         }
                         spawn_post_auth_sync(&mut model_catalog_tasks, model_catalog_tx.clone(), api.clone(), prepared.token.clone(), profile.map(str::to_owned), &state);
                         model_catalog_loading = true;
@@ -10569,7 +10582,7 @@ pub(crate) async fn run_tui_session(
                                 server_agent_projection_sequence = None;
                                 plan_task_projection_sequence = None;
                                 if let Err(error) = state.initialize_model_preferences(api) {
-                                    chat_widget.commit_system(history_cell::system::SystemCell::error(error));
+                                    chat_widget.commit_ephemeral_warning(error);
                                 }
                                 spawn_post_auth_sync(&mut model_catalog_tasks, model_catalog_tx.clone(), api.clone(), token.clone(), profile.map(str::to_owned), &state);
                                 model_catalog_loading = true;
@@ -30401,7 +30414,7 @@ mod tests {
             },
         );
         first.set_session_id(session.clone());
-        first.remember_bound_session_model(&session).unwrap();
+        first.remember_bound_session_model(&session);
         let mut second = start();
         assert_eq!(second.model.as_deref(), Some("kimi(thinking:high)"));
         slash_dispatch::apply_requested_model(

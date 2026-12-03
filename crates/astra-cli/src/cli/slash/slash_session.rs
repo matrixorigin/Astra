@@ -1362,7 +1362,9 @@ async fn apply_restored_session(
     if use_server_canonical && !restored_owner.is_current() {
         return Err("Server restore owner changed before local workspace publication".into());
     }
-    let saved_model = state.saved_model_preference(Some(&restored.session_id))?;
+    let saved_model = state
+        .model_preference_for_rebind(Some(&restored.session_id))
+        .await;
     persist_resumed_workspace_metadata(
         &restored,
         local_turn_count,

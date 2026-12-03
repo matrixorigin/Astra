@@ -1604,16 +1604,8 @@ async fn deferred_plan_keeps_later_guidance_behind_earlier_messages() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restarted_cli_sends_the_offering_confirmed_in_the_picker() {
-    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
-    let _journey = pty_journey_lock().lock().await;
-    let mock = MockLlmServer::start(MockScenario::ToolThenComplete)
-        .await
-        .unwrap();
-    let home = tempfile::tempdir().unwrap();
-    seed_trusted_workspace(home.path());
-    let mut first = PtyAstra::spawn(home.path(), &mock.base_url);
+fn save_picker_model(home: &std::path::Path, api_url: &str) -> std::path::PathBuf {
+    let mut first = PtyAstra::spawn(home, api_url);
     first.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     first.paste_and_submit("/model");
     first.wait_for("Select model", UI_TRANSITION_TIMEOUT);
@@ -1623,6 +1615,32 @@ async fn restarted_cli_sends_the_offering_confirmed_in_the_picker() {
     first.signal(nix::sys::signal::Signal::SIGHUP);
     assert!(first.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 
+    let owners = std::fs::read_dir(home.join(".astra/sessions/v1/users")).unwrap();
+    owners
+        .flatten()
+        .filter_map(|owner| {
+            std::fs::read_dir(owner.path().join("model-preferences"))
+                .ok()?
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|p| p.extension().is_some_and(|ext| ext == "json"))
+        })
+        .next()
+        .expect("picker saved a model preference")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarted_cli_sends_the_offering_confirmed_in_the_picker() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::ToolThenComplete)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let preference = save_picker_model(home.path(), &mock.base_url);
+    let lock = std::fs::File::open(preference.with_extension("lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
     let mut next = PtyAstra::spawn_with_args(home.path(), &mock.base_url, "pty-journey-token", &[]);
     next.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     next.paste_and_submit("use my selected model");
@@ -1640,6 +1658,31 @@ async fn restarted_cli_sends_the_offering_confirmed_in_the_picker() {
     );
     next.signal(nix::sys::signal::Signal::SIGHUP);
     assert!(next.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_saved_model_preserves_the_picker_and_the_original_preference() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::ToolThenComplete)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let preference = save_picker_model(home.path(), &mock.base_url);
+    std::fs::write(&preference, b"invalid JSON").unwrap();
+    let mut recovered =
+        PtyAstra::spawn_with_args(home.path(), &mock.base_url, "pty-journey-token", &[]);
+    recovered.wait_for("Cannot read saved /model choice", UI_TRANSITION_TIMEOUT);
+    // With no usable default the CLI automatically opens the recovery picker.
+    recovered.wait_for("Select model", UI_TRANSITION_TIMEOUT);
+    recovered.write(b"test-model");
+    recovered.write(b"\r");
+    recovered.wait_for("Set model to test-model", UI_TRANSITION_TIMEOUT);
+    recovered.wait_for("could not be saved", UI_TRANSITION_TIMEOUT);
+    recovered.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(recovered.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+    assert_eq!(std::fs::read(&preference).unwrap(), b"invalid JSON");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

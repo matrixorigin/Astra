@@ -308,7 +308,7 @@ pub(super) async fn ensure_interactive_session_identity(
     token: &str,
 ) -> Result<String, String> {
     if let Some(session_id) = state.session_id.clone() {
-        state.remember_bound_session_model(&session_id)?;
+        state.remember_bound_session_model(&session_id);
         return Ok(session_id);
     }
     let session_id =

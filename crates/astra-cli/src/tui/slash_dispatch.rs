@@ -3459,8 +3459,7 @@ pub(crate) fn apply_requested_model(
     bottom_pane.footer.model = name.map(str::to_owned);
     chat_widget.commit_system(SystemCell::response(match name {
         Some(name) => format!("Set model to {name}"),
-        None => "Cleared the model choice for this session and the local default for new sessions."
-            .into(),
+        None => "Cleared the model choice for this session.".into(),
     }));
 }
 

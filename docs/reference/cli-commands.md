@@ -108,7 +108,10 @@ choice. Resuming a session restores its own saved choice, even if another
 terminal has since chosen a different default. An explicit `--model` at launch
 takes precedence for that invocation. Use `/model clear` to clear the local
 preference for new sessions and the current session. Previously recorded
-effective models alone do not establish a past user preference.
+effective models alone do not establish a past user preference. If the local
+preference cannot be read, the CLI opens with its normal model selection. If a
+save fails, the current choice still applies to chat and the CLI warns that it
+may need to be selected again after restart.
 
 `/model manage`
 reconnects/disconnects personal ChatGPT accounts, restores checked models after
