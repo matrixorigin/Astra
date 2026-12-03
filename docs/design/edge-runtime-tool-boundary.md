@@ -187,8 +187,10 @@ Other observers and independently connected User Runners keep their own lifetime
 On an attached stream, independent tool deadlines can still expire at
 different times. Each ordinary timeout gets its own one-second final read.
 The existing replay cache retains up to 4 KiB per consumed tool receipt.
-A larger receipt keeps its confirmed status. A durable replay retrieves the
-full output when available and identifies omitted output when the read times out. Eviction or process restart can remove this process-local evidence.
+A larger receipt retains execution certainty, possible side effects and the
+producer’s recovery evidence. Replay prefers the full durable result when
+available. The local summary marks omitted output. Eviction or a process
+restart can remove this process-local evidence.
 
 The Rust client sends approval, user-prompt, and provider-interaction answers
 with their original request IDs. If the connection breaks before a required

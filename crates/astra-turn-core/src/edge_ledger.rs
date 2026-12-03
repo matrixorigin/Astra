@@ -312,8 +312,33 @@ pub fn tool_dispatch_replay(
     })
 }
 
+fn local_receipt_fields(body: &Value) -> Option<serde_json::Map<String, Value>> {
+    let source = body["tool_result_fields"]
+        .as_object()
+        .or_else(|| body.as_object())?;
+    let mut fields = astra_tools::execution_outcome::compact_execution_fields(
+        source,
+        (LOCAL_TOOL_REPLAY_BYTES / 2) as u64,
+    );
+    if source.contains_key("recovery_evidence")
+        && let Some(mut evidence) =
+            astra_tools::execution_outcome::execution_recovery_evidence(Some(source))
+    {
+        // Action order matters; repeated copies of the same advisory do not.
+        let mut seen = std::collections::HashSet::new();
+        evidence
+            .recovery_actions
+            .retain(|action| seen.insert(*action));
+        fields.insert(
+            "recovery_evidence".into(),
+            serde_json::to_value(evidence).ok()?,
+        );
+    }
+    Some(fields)
+}
+
 // The existing 4096-entry cache retains at most 16 MiB of callback payloads.
-// Keep a large result's confirmed status when its original output cannot fit.
+// Execution facts must survive compaction even when optional metadata is large.
 fn bounded_local_receipt(entry: &Value) -> Option<Arc<[u8]>> {
     let mut bytes = [0u8; LOCAL_TOOL_REPLAY_BYTES];
     let mut writer = io::Cursor::new(&mut bytes[..]);
@@ -330,16 +355,19 @@ fn bounded_local_receipt(entry: &Value) -> Option<Arc<[u8]>> {
         let status = body["status"]
             .as_str()
             .filter(|status| status.len() <= 64)?;
-        let mut fields = serde_json::json!({"output_omitted":true, "retryable":false});
-        if let Some(started) = body
-            .pointer("/tool_result_fields/execution_started")
-            .and_then(Value::as_bool)
-        {
-            fields["execution_started"] = Value::Bool(started);
+        let mut fields = local_receipt_fields(body)?;
+        let output = body["output"].as_str().filter(|s| {
+            s.len() <= 512 && astra_turn_types::json_serialized_fits(s, 512).unwrap_or(false)
+        });
+        if output.is_none() {
+            fields.insert("output_omitted".into(), Value::Bool(true));
         }
-        let mut summary = serde_json::json!({"kind": TOOL_RESULT_SUMMARY, "body": {"edge_agent_id":agent, "status":status,
-            "output":"The tool result was confirmed. Its original output exceeded the local replay limit.", "tool_result_fields":fields}});
-        if let Some(reference) = entry.get("execution_completion") {
+        let mut summary = json!({"kind": TOOL_RESULT_SUMMARY, "body": {"edge_agent_id":agent, "status":status,
+            "output":output.unwrap_or("The tool result was confirmed. Its original output exceeded the local replay limit."), "tool_result_fields":fields}});
+        if let Some(reference) = entry.get("execution_completion")
+            && astra_turn_types::json_serialized_fits(reference, LOCAL_TOOL_REPLAY_BYTES as u64)
+                .unwrap_or(false)
+        {
             summary["execution_completion"] = reference.clone();
         }
         writer.set_position(0);
@@ -1074,6 +1102,18 @@ pub fn tool_content_from_ledger_entry(entry: &Value) -> String {
     } else {
         String::new()
     };
+    if entry["kind"] == TOOL_RESULT_SUMMARY
+        && let Some(fields) = body["tool_result_fields"].as_object()
+    {
+        // The model receives the same bounded execution facts as the journal,
+        // including uncertainty when the original output cannot be recovered.
+        let mut facts = fields.clone();
+        facts.insert("status".into(), status.into());
+        if facts.get("output_omitted").and_then(Value::as_bool) != Some(true) {
+            facts.insert("output".into(), output.into());
+        }
+        return Value::Object(facts).to_string();
+    }
     tool_content_from_callback_output(status, output)
 }
 
@@ -1638,7 +1678,11 @@ mod tests {
     async fn large_local_receipt_replays_its_status_and_acknowledges_only_the_original_body() {
         let ledger = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let key = "large-local-result";
-        let entry = json!({"kind":"tool_result", "body":{"edge_agent_id":"edge-a", "status":"failed", "output":"x".repeat(8192)}});
+        let entry = json!({"kind":"tool_result", "body":{
+            "edge_agent_id":"edge-a", "status":"failed", "output":"x".repeat(8192),
+            "tool_result_fields":{"execution_fact":"unknown", "side_effects_maybe":true,
+                "error_kind":"tool_timeout", "retryable":false, "runtime_environment_advertisement":"y".repeat(8192)}
+        }});
         ledger.lock().await.insert(key.into(), entry.clone());
         let observed = take_callback_receipt(
             &ledger,
@@ -1668,6 +1712,46 @@ mod tests {
         )
         .await
         .unwrap();
+        let call = json!({"id":"write","type":"function","function":{"name":"mcp_mutation","arguments":"{}"}});
+        for receipt in [&entry, &replay] {
+            let delivery = crate::cloud_tool_delivery::tool_result_from_ledger_entry(
+                &call,
+                Some(receipt),
+                false,
+            );
+            let result = &delivery.tool_results[0];
+            let fields = result.tool_result_fields.as_ref().unwrap();
+            assert_eq!(fields["side_effects_maybe"], true);
+            assert_eq!(fields["retryable"], false);
+            let journal = crate::headless_tool_journal::journal_record_edge_tool_result(
+                &crate::sse_stream_host::EdgeToolExecResult {
+                    work_attribution: None,
+                    execution_completion: result.execution_completion.clone(),
+                    request_id: result.tool_call_id.clone(),
+                    tool: "mcp_mutation".into(),
+                    args: json!({}),
+                    output: delivery.raw_tool_output(0).unwrap().into(),
+                    tool_result_fields: result.tool_result_fields.clone(),
+                    status: result.status.clone(),
+                    duration_ms: 1,
+                },
+            );
+            assert!(journal.outcome_is_unknown());
+            assert_eq!(journal.error_kind, Some(astra_core::ErrorKind::ToolTimeout));
+            assert_eq!(
+                journal.recovery_evidence.unwrap().recovery_actions,
+                [astra_core::ToolRecoveryAction::ReconcileOutcome]
+            );
+        }
+        let replayed =
+            crate::cloud_tool_delivery::tool_result_from_ledger_entry(&call, Some(&replay), false);
+        let model: Value =
+            serde_json::from_str(replayed.tool_messages[0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(model["execution_fact"], "unknown");
+        assert_eq!(model["side_effects_maybe"], true);
+        assert_eq!(model["error_kind"], "tool_timeout");
+        assert_eq!(model["output_omitted"], true);
+        assert!(model.get("runtime_environment_advertisement").is_none());
         assert_eq!(replay["body"]["status"], "failed");
         assert_eq!(
             replay.pointer("/body/tool_result_fields/output_omitted"),

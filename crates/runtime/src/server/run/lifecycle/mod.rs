@@ -4606,47 +4606,11 @@ impl DurableAgentReconciler for ServerDurableAgentReconciler {
                             astra_text_utils::credential_redaction::redact_credentials_in_json_field(value, key);
                         }
                     }
-                    let metadata_size = serde_json::to_vec(&metadata)
-                        .map_err(|_| "invalid tool result metadata".to_string())?
-                        .len();
-                    let metadata = if metadata_size <= 512 {
-                        metadata
-                    } else {
-                        metadata.map(|mut fields| {
-                            let mut retained = Map::new();
-                            let mut bytes = 2_usize;
-                            // Preserve concise execution facts before optional diagnostics.
-                            for key in [
-                                "execution_fact",
-                                "execution_started",
-                                "outcome_certainty",
-                                "side_effects_maybe",
-                                "cleanup_authoritative",
-                                "cleanup_unsettled",
-                                "disposition",
-                                "retryable",
-                                "error_kind",
-                                "stage",
-                            ] {
-                                let Some(value) = fields.remove(key) else {
-                                    continue;
-                                };
-                                if !value.is_boolean()
-                                    && !value.as_str().is_some_and(|text| text.len() <= 128)
-                                {
-                                    continue;
-                                }
-                                // A JSON tuple is a conservative bound for an object entry.
-                                let entry_bytes = serde_json::to_vec(&(key, &value))
-                                    .map_or(usize::MAX, |encoded| encoded.len() + 1);
-                                if bytes.saturating_add(entry_bytes) <= 512 {
-                                    bytes += entry_bytes;
-                                    retained.insert(key.to_string(), value);
-                                }
-                            }
-                            retained
-                        })
-                    };
+                    let metadata_omitted = !astra_turn_types::json_serialized_fits(&metadata, 512)
+                        .map_err(|_| "invalid tool result metadata".to_string())?;
+                    if metadata_omitted {
+                        metadata = metadata.as_ref().map(|fields| astra_tools::execution_outcome::compact_execution_fields(fields, 512));
+                    }
                     let output = astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(
                         &canonical.output,
                     )
@@ -4657,7 +4621,7 @@ impl DurableAgentReconciler for ServerDurableAgentReconciler {
                     ).ok();
                     observation["result"] = json!({
                         "status": canonical.status, "duration_ms": canonical.duration_ms,
-                        "tool_result_fields": metadata, "metadata_omitted": metadata_size > 512,
+                        "tool_result_fields": metadata, "metadata_omitted": metadata_omitted,
                     });
                     if output.is_none() {
                         observation["result"]["output_status"] = json!("unavailable");
