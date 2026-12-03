@@ -691,27 +691,28 @@ impl DefaultToolExecutor {
         approval: Option<&astra_turn_types::ApprovedBashWrite>,
     ) -> ToolResult {
         let ws = &self.ctx.workspace_root;
+        let discovery = crate::fs_ops::FileDiscovery::Cooperative(self.ctx.cancel_token.as_deref());
 
         match name {
             // ── File operations ──────────────────────────────────────
-            "read_file" => crate::fs_ops::read_file(ws, args),
+            "read_file" => crate::fs_ops::read_file_with_discovery(ws, args, discovery).await,
             "write_file" => {
                 if args
                     .get("delete")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
                 {
-                    crate::fs_ops::delete_file(ws, args)
+                    crate::fs_ops::delete_file_with_discovery(ws, args, discovery).await
                 } else {
-                    crate::fs_ops::write_file(ws, args)
+                    crate::fs_ops::write_file_with_discovery(ws, args, discovery).await
                 }
             }
-            "str_replace" => crate::fs_ops::str_replace(ws, args),
-            "delete_file" => crate::fs_ops::delete_file(ws, args),
+            "str_replace" => crate::fs_ops::str_replace_with_discovery(ws, args, discovery).await,
+            "delete_file" => crate::fs_ops::delete_file_with_discovery(ws, args, discovery).await,
             "list_dir" => crate::fs_ops::list_dir(ws, args),
 
             // ── Multi-edit (atomic) ──────────────────────────────────
-            "multi_edit" => crate::fs_ops::multi_edit(ws, args),
+            "multi_edit" => crate::fs_ops::multi_edit_with_discovery(ws, args, discovery).await,
 
             // ── Shell operations ─────────────────────────────────────
             "bash" => crate::shell_ops::execute_bash_with_environment_at_workdir(
@@ -858,10 +859,6 @@ impl DefaultToolExecutor {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e),
         };
-        let source = match std::fs::read_to_string(&resolved) {
-            Ok(s) => s,
-            Err(e) => return ToolResult::error(format!("Error: Cannot read file: {e}")),
-        };
         let lang = match crate::code_intel::detect_language(&resolved) {
             Some(l) => l,
             None => {
@@ -869,6 +866,10 @@ impl DefaultToolExecutor {
                     "Error: Cannot detect language for '{path_str}'"
                 ));
             }
+        };
+        let source = match crate::fs_ops::read_symbol_source(&resolved) {
+            Ok(source) => source,
+            Err(error) => return error,
         };
         let symbols = crate::code_intel::extract_symbols(&source, lang);
         let outline = symbols
@@ -1853,6 +1854,55 @@ mod tests {
             .await;
         assert!(!result.is_error);
         assert!(result.output.contains("hello"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn transport_stop_interrupts_candidate_discovery_on_one_worker() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (dir, exec) = test_executor();
+        for i in 0..96 {
+            std::fs::File::create(dir.path().join(format!("item-{i}"))).unwrap();
+        }
+        let (mut client, mut transport) = tokio::io::duplex(1);
+        let token = CancellationToken::new();
+        let args = serde_json::json!({"path":"missing"});
+        let mut command = std::pin::pin!(ToolExecutor::execute_with_cancel(
+            &exec,
+            "read_file",
+            &args,
+            Some(&token)
+        ));
+        assert!(futures::poll!(&mut command).is_pending());
+        client.write_u8(1).await.unwrap();
+        let receive_stop = async {
+            transport.read_u8().await.unwrap();
+            token.cancel();
+        };
+        let (result, ()) = tokio::join!(command, receive_stop);
+        assert!(result.is_error);
+        assert_eq!(
+            serde_json::from_str::<Value>(&result.output).unwrap()["status"],
+            "cancelled"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_symbols_checks_language_and_size_before_reading() {
+        let (tmp, exec) = test_executor();
+        for (path, expected) in [
+            ("large.txt", "Cannot detect language"),
+            ("large.rs", "too large"),
+        ] {
+            std::fs::File::create(tmp.path().join(path))
+                .unwrap()
+                .set_len(10 * 1024 * 1024 + 1)
+                .unwrap();
+            let result = exec
+                .execute("symbols", &serde_json::json!({"path": path}))
+                .await;
+            assert!(result.is_error, "{}", result.output);
+            assert!(result.output.contains(expected), "{}", result.output);
+        }
     }
 
     #[tokio::test]
