@@ -1,7 +1,8 @@
 import type { Conversation } from '@shared/types'
 import { astraConversationPath, conversationRecoveryHint, isAstraConversationPath, readAstraConversationSnapshot, saveAstraConversationSnapshot } from './astra-conversations'
 import { migrateCodexWorkspacePaths, readCodexConversationSnapshot, recoverCodexImportMetadata } from './codex-import'
-import { findAstraJournal, isAstraJournalPath, readAstraJournal } from './journal'
+import { extendConversationFromJournal, findAstraJournal, isAstraJournalPath, readAstraJournal } from './journal'
+import { markMissingCheckpointAnchors, restoreCheckpointMessageIds } from './task-checkpoints'
 import type { DesktopStore } from './store'
 
 export class ConversationPersistence {
@@ -78,42 +79,77 @@ export class ConversationPersistence {
         ? conversation.sourcePath
         : astraConversationPath(conversation.id)
       let result = await readAstraConversationSnapshot(snapshotPath)
-      const hasKnownHistory = (conversation.messageCount ?? 0) > 0
+      const runtimeId = conversation.runtimeId || conversation.id
+      // A resend may leave checkpoints from a longer transcript under a different thread.
+      const checkpointMinimum = conversation.branchSeed ? 0 : Math.max(0, ...(conversation.checkpoints || [])
+        .filter((checkpoint) => !checkpoint.runtimeId || checkpoint.runtimeId === runtimeId)
+        .map((checkpoint) => checkpoint.messageCount))
+      const recordedCount = conversation.snapshotMessageCount
+      const minimumMessages = Math.max(
+        recordedCount ?? Math.max(conversation.messageCount ?? 0, checkpointMinimum),
+        conversation.messages.length,
+      )
+      const hasKnownHistory = minimumMessages > 0
         || Boolean(conversation.checkpoints?.length || conversation.contextSeeded || conversation.branchSeed)
-      const emptyReplacement = result.kind === 'found' && result.snapshot.id === conversation.id
-        && result.snapshot.messages.length === 0 && hasKnownHistory
-      if (result.kind === 'missing' || emptyReplacement) {
+      const previous = result.kind === 'found' && result.snapshot.id === conversation.id ? result.snapshot : undefined
+      const isIncomplete = (messages: Conversation['messages']) => {
+        if (messages.length === 0) return hasKnownHistory
+        if (messages.length >= minimumMessages) return false
+        // Legacy checkpoint totals can include deleted drafts. A shorter journal-only snapshot
+        // may have been written by an older recovery, but keep other valid legacy snapshots.
+        return recordedCount !== undefined
+          || messages.every((message, index) => message.id === `${runtimeId}-${index + 1}-${message.role}`)
+      }
+      let partialJournal = false
+      if (result.kind === 'missing' || (previous && isIncomplete(previous.messages))) {
         try {
           const journalPath = conversation.sourcePath && isAstraJournalPath(conversation.sourcePath)
             ? conversation.sourcePath
-            : await findAstraJournal(conversation.runtimeId || conversation.id)
-          const journal = journalPath ? await readAstraJournal(journalPath, { strict: true }) : null
-          // The workspace index strips messages, so an empty index entry is not proof of an empty chat.
-          if (!journal && conversation.messages.length === 0 && (hasKnownHistory || conversation.sourcePath || conversation.runtimeId)) {
-            conversation.snapshotReadError = conversationRecoveryHint
-            continue
+            : await findAstraJournal(runtimeId)
+          const journal = journalPath ? await readAstraJournal(journalPath, { strict: true, includeEmptySession: true }) : null
+          const recovered = journal?.id === runtimeId ? journal : null
+          const locallyEmpty = !hasKnownHistory && (
+            recordedCount === 0
+            || (!conversation.sourcePath && !conversation.runtimeId)
+            || (recovered?.messages.length === 0
+              && conversation.sourcePath && isAstraConversationPath(conversation.sourcePath)
+              && (conversation.title === 'New conversation' || conversation.createdAt === conversation.updatedAt))
+          )
+          const messages = previous?.messages.length
+            ? structuredClone(previous.messages)
+            : recovered?.messages || []
+          const candidate = { ...conversation, ...previous, messages, id: conversation.id }
+          if (previous?.messages.length && recovered) {
+            extendConversationFromJournal(candidate, recovered)
+          } else if (recovered?.messages.length) {
+            candidate.createdAt = recovered.createdAt
+            candidate.updatedAt = recovered.updatedAt
+            candidate.model = recovered.model
+            if (candidate.title === 'New conversation') candidate.title = recovered.title
           }
-          snapshotPath = await saveAstraConversationSnapshot(journal ? {
-            ...conversation,
-            title: journal.title,
-            model: journal.model,
-            createdAt: journal.createdAt,
-            updatedAt: journal.updatedAt,
-            messages: journal.messages,
-          } : conversation, emptyReplacement ? 'recover-empty' : 'if-missing')
-          result = await readAstraConversationSnapshot(snapshotPath)
+          partialJournal = Boolean(recovered && recovered.messages.length > 0 && messages.length < minimumMessages)
+          if ((recovered && messages.length > 0 && messages.length >= minimumMessages)
+            || (locallyEmpty && messages.length === 0 && (!journalPath || recovered))) {
+            if (recovered && messages.length) await restoreCheckpointMessageIds(candidate, runtimeId)
+            snapshotPath = await saveAstraConversationSnapshot(candidate, previous ? { recoveryBase: previous } : 'if-missing')
+            result = await readAstraConversationSnapshot(snapshotPath)
+          }
         } catch {
-          result = { kind: 'unreadable' }
+          // Recovery can be retried when the journal or backup becomes readable.
         }
       }
-      if (result.kind !== 'found' || result.snapshot.id !== conversation.id) {
-        conversation.snapshotReadError = conversationRecoveryHint
+      if (result.kind !== 'found' || result.snapshot.id !== conversation.id
+        || isIncomplete(result.snapshot.messages) || result.snapshot.messages.length < conversation.messages.length) {
+        conversation.snapshotReadError = partialJournal
+          ? 'CLI 日志尚未补齐，已有文件已保留。请补齐日志或恢复本地快照，再重试读取。'
+          : conversationRecoveryHint
         continue
       }
       delete conversation.snapshotReadError
-      if (result.snapshot.messages.length < conversation.messages.length) continue
       conversation.sourcePath = snapshotPath
       this.applySnapshot(conversation, result.snapshot)
+      conversation.snapshotMessageCount = conversation.messages.length
+      markMissingCheckpointAnchors(conversation)
       this.hydratedAstra.add(conversation.id)
       this.onConversationReadOrSaved?.(conversation)
     }
@@ -137,9 +173,13 @@ export class ConversationPersistence {
       ...conversation,
       messages: conversation.messages.map((message) => ({ ...message })),
     }
+    const messageCount = conversation.messages.length
     const file = await saveAstraConversationSnapshot(conversation)
     if (conversation.source === 'codex') conversation.astraSnapshotPath = file
-    else conversation.sourcePath = file
+    else {
+      conversation.sourcePath = file
+      conversation.snapshotMessageCount = messageCount
+    }
     if (searchable) this.onConversationReadOrSaved?.(searchable)
   }
 }

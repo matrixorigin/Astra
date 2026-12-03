@@ -101,7 +101,10 @@ export function resolveAstraJournalSelection(available: string[], selected: unkn
   return available.filter((filePath) => selectedPaths.has(filePath))
 }
 
-export async function readAstraJournal(filePath: string, { strict = false } = {}): Promise<AstraJournal | null> {
+export async function readAstraJournal(
+  filePath: string,
+  { strict = false, includeEmptySession = false } = {},
+): Promise<AstraJournal | null> {
   let raw: string
   try {
     raw = await readFile(filePath, 'utf8')
@@ -118,6 +121,8 @@ export async function readAstraJournal(filePath: string, { strict = false } = {}
   let title = `Astra ${id.slice(0, 8)}`
   let model = 'deepseek-v4.1-flash'
   let sawCompleteTurn = false
+  let sawMatchingHeader = false
+  let sawOtherEvent = false
 
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue
@@ -132,6 +137,8 @@ export async function readAstraJournal(filePath: string, { strict = false } = {}
       if (strict) throw new Error('Invalid Astra journal event.')
       continue
     }
+    if (event.type === 'session_start' && event.session_id === id) sawMatchingHeader = true
+    else sawOtherEvent = true
     const timestamp = stringValue(event.ts) || new Date().toISOString()
     if (timestamp) {
       if (createdAt.startsWith('1970-')) createdAt = timestamp
@@ -198,7 +205,7 @@ export async function readAstraJournal(filePath: string, { strict = false } = {}
     messages.push(message(`${id}-${messages.length + 1}-${role}`, role, content, timestamp))
   }
 
-  if (messages.length === 0) return null
+  if (messages.length === 0 && !(includeEmptySession && sawMatchingHeader && !sawOtherEvent)) return null
   return { id, title, model, createdAt, updatedAt, messages, sourcePath: filePath }
 }
 

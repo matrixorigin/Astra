@@ -88,7 +88,7 @@ describe('task checkpoints', () => {
     expect(history[1].text).toBe('Early result')
     history[1].text = 'Changed copy'
     expect(target.messages[1].text).toBe('Later result')
-    await expect(checkpointHistory(target, checkpoint({ messageId: 'missing' }))).rejects.toThrow('已不存在')
+    await expect(checkpointHistory(target, checkpoint({ messageId: 'missing' }))).rejects.toThrow('无法与恢复后的消息确认对应关系')
   })
 
   it('removes only the frozen message file for an evicted checkpoint', async () => {

@@ -927,6 +927,9 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange }: WorkspaceAppProps) {
   const conversation = snapshot?.conversations.find((item) => item.id === snapshot.settings.activeConversationId) || null
   const codexHistoryOnly = conversation?.source === 'codex' && conversation.resumeUnavailable
   const conversationReadOnly = codexHistoryOnly || Boolean(conversation?.snapshotReadError)
+  const missingCheckpoint = conversation?.checkpoints?.find((checkpoint) => (
+    checkpoint.unavailableReason && !conversation.messages.some((item) => item.id === checkpoint.messageId)
+  ))
   const queuedMessages = conversation?.messages.filter((message) => message.role === 'user' && message.status === 'queued') || []
   const running = snapshot?.runningConversationIds.includes(conversation?.id || '') || false
   const authWaiting = snapshot?.auth.loginState === 'waiting'
@@ -1954,6 +1957,9 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange }: WorkspaceAppProps) {
         {conversation?.snapshotReadError && (
           <Alert className="readonly-alert" type="warning" showIcon title="会话记录无法读取"
             description={conversation.snapshotReadError} action={<Button onClick={() => void refresh()}>重试读取</Button>} />
+        )}
+        {missingCheckpoint && !conversation?.snapshotReadError && (
+          <Alert className="readonly-alert" type="warning" showIcon title="部分检查点暂不可用" description={missingCheckpoint.unavailableReason} />
         )}
         {codexHistoryOnly && (
           <Alert className="readonly-alert" type="info" showIcon title="Codex 历史可查看，工作目录不可用"

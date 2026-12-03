@@ -97,11 +97,13 @@ describe('Astra conversation snapshots', () => {
       createdAt: now, updatedAt: now, source: 'astra', messages: [],
     }
     await saveAstraConversationSnapshot(conversation)
+    const base = await readAstraConversationSnapshot(astraConversationPath(conversation.id))
+    if (base.kind !== 'found') throw new Error('Missing recovery base')
     const saved = { id: 'saved', role: 'user', text: 'The desktop history', createdAt: now, tools: [] } as const
     const liveWrite = saveAstraConversationSnapshot({ ...conversation, messages: [{ ...saved, tools: [] }] })
     const recoveryWrite = saveAstraConversationSnapshot({
       ...conversation, messages: [{ ...saved, id: 'recovery', text: 'Recovered CLI history', tools: [] }],
-    }, 'recover-empty')
+    }, { recoveryBase: base.snapshot })
     await Promise.all([liveWrite, recoveryWrite])
     expect(await readAstraConversationSnapshot(astraConversationPath(conversation.id))).toMatchObject({
       kind: 'found', snapshot: { messages: [saved] },
