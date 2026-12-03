@@ -492,18 +492,165 @@ async fn optional_device_metadata_does_not_break_existing_browser_discovery() {
             .mount(&server)
             .await;
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
-        let (_, _, device) = super::super::discover_environment(&api, &discovery)
+        let discovery = super::super::discover_environment(&api, &discovery)
             .await
             .unwrap();
         assert!(
-            device.is_none_or(|value| value.as_str().is_none_or(|value| {
-                issuer_endpoint(
-                    value,
-                    &discovery.issuer,
-                    "/protocol/openid-connect/auth/device",
-                )
-                .is_err()
-            }))
+            discovery
+                .device_endpoint
+                .is_none_or(|value| value.as_str().is_none_or(|value| {
+                    issuer_endpoint(
+                        value,
+                        &discovery.environment.issuer,
+                        "/protocol/openid-connect/auth/device",
+                    )
+                    .is_err()
+                }))
         );
     }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn browser_login_requests_offline_scope_only_when_uc_advertises_it() {
+    use super::super::super::LoginProgress;
+    let _home = crate::test_utils::HomeGuard::temp();
+    let _native_directory = crate::test_utils::ProcessEnvGuard::remove("MOI_AUTH_DIR");
+    for offline in [false, true] {
+        let server = MockServer::start().await;
+        let env = environment(&server);
+        let mut metadata = serde_json::json!({
+            "issuer": env.issuer, "authorization_endpoint": env.authorization_endpoint,
+            "token_endpoint": env.token_endpoint, "revocation_endpoint": env.revocation_endpoint,
+            "jwks_uri": env.jwks_uri,
+        });
+        if offline {
+            metadata["astra_cli_offline_access_supported"] = serde_json::json!(true);
+        }
+        Mock::given(path("/realms/test/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(metadata))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let discovery = UcDiscovery {
+            issuer: env.issuer,
+            client_id: "astra-cli".into(),
+            moi_api_url: server.uri(),
+            scope: "openid profile email astra:user aistudio:user".into(),
+            resource: "astra-api".into(),
+        };
+        let observer = std::sync::Arc::new(move |progress| {
+            let LoginProgress::OpenBrowser(raw) = progress else {
+                panic!("expected the browser authorization request")
+            };
+            let url = url::Url::parse(&raw).unwrap();
+            let query: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
+            let expected = if offline {
+                "openid profile email astra:user aistudio:user offline_access"
+            } else {
+                "openid profile email astra:user aistudio:user"
+            };
+            assert_eq!(query["scope"], expected);
+            assert!(!query.contains_key("prompt"));
+            assert_eq!(query["code_challenge_method"], "S256");
+            Err("authorization URL observed".into())
+        });
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let result =
+            super::super::login_with_observer(&api, discovery, observer, false, async |_| Ok(()))
+                .await;
+        assert_eq!(result, Err("authorization URL observed".into()));
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn browser_deadline_after_exchange_revokes_unpublished_offline_grant() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    let _home = crate::test_utils::HomeGuard::temp();
+    let _auth = crate::test_utils::ProcessEnvGuard::remove("MOI_AUTH_DIR");
+    let server = MockServer::start().await;
+    let env = environment(&server);
+    Mock::given(path("/realms/test/.well-known/openid-configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "issuer":env.issuer, "authorization_endpoint":env.authorization_endpoint,
+            "token_endpoint":env.token_endpoint,"revocation_endpoint":env.revocation_endpoint,
+            "jwks_uri":env.jwks_uri,"astra_cli_offline_access_supported":true
+        })))
+        .mount(&server)
+        .await;
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","kid":"test"}"#);
+    Mock::given(path(
+        reqwest::Url::parse(&env.token_endpoint).unwrap().path(),
+    ))
+    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "access_token":"test-access","refresh_token":"unpublished","token_type":"Bearer",
+        "expires_in":300,"id_token":format!("{header}.e30.AA"),"scope":"offline_access"
+    })))
+    .expect(1)
+    .mount(&server)
+    .await;
+    let verifying = Arc::new(Notify::new());
+    let observed = verifying.clone();
+    Mock::given(path(reqwest::Url::parse(&env.jwks_uri).unwrap().path()))
+        .respond_with(move |_: &wiremock::Request| {
+            observed.notify_one();
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(3600))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(
+            reqwest::Url::parse(&env.revocation_endpoint)
+                .unwrap()
+                .path(),
+        ))
+        .and(body_string_contains("token=unpublished"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+    let discovery = UcDiscovery {
+        issuer: env.issuer,
+        client_id: "astra-cli".into(),
+        moi_api_url: server.uri(),
+        scope: "openid profile email astra:user aistudio:user".into(),
+        resource: "astra-api".into(),
+    };
+    let login = super::super::login_with_observer(
+        &api,
+        discovery,
+        Arc::new(|_| Ok(())),
+        false,
+        async |raw| {
+            let url = reqwest::Url::parse(&raw).unwrap();
+            let query: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
+            let mut callback = reqwest::Url::parse(&query["redirect_uri"]).unwrap();
+            callback
+                .query_pairs_mut()
+                .append_pair("state", &query["state"])
+                .append_pair("code", "test-code");
+            tokio::spawn(async move { reqwest::get(callback).await.unwrap() });
+            Ok(())
+        },
+    );
+    let expire = async {
+        tokio::time::timeout(Duration::from_secs(15), verifying.notified())
+            .await
+            .expect("login must reach verification after receiving the grant");
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(301)).await;
+        tokio::time::resume();
+    };
+    let (result, ()) = tokio::join!(login, expire);
+    assert!(result.is_err());
+    assert!(
+        astra_credentials::native::NativeStore::new()
+            .unwrap()
+            .current()
+            .is_err()
+    );
 }

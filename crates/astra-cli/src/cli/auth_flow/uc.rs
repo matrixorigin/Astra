@@ -38,10 +38,18 @@ impl LoginInterrupt {
     }
 }
 
+struct LoginDiscovery {
+    client: reqwest::Client,
+    environment: Environment,
+    device_endpoint: Option<serde_json::Value>,
+    offline_access: bool,
+    scope: String,
+}
+
 async fn discover_environment(
     api: &astra_thin_client::ThinClient,
     discovery: &UcDiscovery,
-) -> Result<(reqwest::Client, Environment, Option<serde_json::Value>), String> {
+) -> Result<LoginDiscovery, String> {
     native::secure_url(&api.api_origin())?;
     native::secure_url(&discovery.issuer)?;
     native::secure_url(&discovery.moi_api_url)?;
@@ -72,6 +80,8 @@ async fn discover_environment(
         jwks_uri: String,
         #[serde(default)]
         device_authorization_endpoint: Option<serde_json::Value>,
+        #[serde(default)]
+        astra_cli_offline_access_supported: bool,
     }
     let metadata: Metadata = native::bounded_json(response).await?;
     if metadata.issuer != discovery.issuer {
@@ -88,7 +98,17 @@ async fn discover_environment(
         jwks_uri: metadata.jwks_uri,
     };
     environment.validate()?;
-    Ok((client, environment, device_endpoint))
+    let mut scope = discovery.scope.clone();
+    if metadata.astra_cli_offline_access_supported {
+        scope.push_str(" offline_access");
+    }
+    Ok(LoginDiscovery {
+        scope,
+        client,
+        environment,
+        device_endpoint,
+        offline_access: metadata.astra_cli_offline_access_supported,
+    })
 }
 
 pub(crate) async fn login_with_observer(
@@ -100,7 +120,13 @@ pub(crate) async fn login_with_observer(
 ) -> Result<(), String> {
     let store = NativeStore::new()?;
     store.prepare_for_login()?;
-    let (client, environment, _) = discover_environment(api, &discovery).await?;
+    let LoginDiscovery {
+        client,
+        environment,
+        offline_access,
+        scope,
+        ..
+    } = discover_environment(api, &discovery).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|_| "cannot start login callback")?;
@@ -121,7 +147,7 @@ pub(crate) async fn login_with_observer(
     authorize.query_pairs_mut().extend_pairs([
         ("client_id", "astra-cli"),
         ("response_type", "code"),
-        ("scope", &discovery.scope),
+        ("scope", &scope),
         ("resource", "astra-api"),
         ("redirect_uri", &redirect_uri),
         ("state", &state),
@@ -162,29 +188,27 @@ pub(crate) async fn login_with_observer(
         // Do not display a success page until both product bootstraps and the
         // local atomic commit have succeeded.
         observer(super::LoginProgress::Completing)?;
-        let result = tokio::time::timeout_at(
-            deadline,
-            complete(
+        let mut interrupt = LoginInterrupt::new()?;
+        let result = async {
+            let tokens = tokio::time::timeout_at(
+                deadline,
+                exchange_code(&client, &environment, &redirect_uri, &code, &verifier),
+            )
+            .await
+            .map_err(|_| "UC login timed out".to_string())??;
+            let (session, bootstrap) = prepare_received_tokens(
                 &client,
                 &environment,
-                &redirect_uri,
-                &code,
-                &verifier,
+                &tokens,
                 &nonce,
-            ),
-        )
-        .await
-        .map_err(|_| "UC login timed out".to_string())
-        .and_then(|result| result);
-        let (mut interrupt, result) = match result {
-            Ok((session, bootstrap)) => {
-                let mut interrupt = LoginInterrupt::new()?;
-                let result =
-                    publish_prepared_login(&store, session, bootstrap, &mut interrupt).await;
-                (Some(interrupt), result)
-            }
-            Err(error) => (None, Err(error)),
-        };
+                offline_access,
+                deadline,
+                &mut interrupt,
+            )
+            .await?;
+            publish_prepared_login(&store, session, bootstrap, &mut interrupt).await
+        }
+        .await;
         super::browser_code::write_result(
             &mut stream,
             result.is_ok(),
@@ -195,16 +219,8 @@ pub(crate) async fn login_with_observer(
         // Login is already committed. Workspace selection is optional, and a
         // queue/list/prompt failure cannot undo authentication success.
         if terminal_workspace_prompt
-            && let Err(error) = choose_workspace(
-                &store,
-                &session,
-                bootstrap,
-                None,
-                interrupt
-                    .as_mut()
-                    .expect("successful publication has an interrupt receiver"),
-            )
-            .await
+            && let Err(error) =
+                choose_workspace(&store, &session, bootstrap, None, &mut interrupt).await
         {
             eprintln!(
                 "Workspace selection: {error}. Sign-in remains active; use `astra auth workspace` later."
@@ -268,14 +284,13 @@ fn callback_code(
         .ok_or_else(|| "missing authorization code".into())
 }
 
-async fn complete(
+async fn exchange_code(
     client: &reqwest::Client,
     environment: &Environment,
     redirect_uri: &str,
     code: &str,
     verifier: &str,
-    nonce: &str,
-) -> Result<(NativeSession, MoiBootstrap), String> {
+) -> Result<TokenResponse, String> {
     let response = client
         .post(&environment.token_endpoint)
         .form(&[
@@ -291,8 +306,29 @@ async fn complete(
     if !response.status().is_success() {
         return Err("UC token exchange rejected".into());
     }
-    let tokens: TokenResponse = native::bounded_json(response).await?;
-    let result = prepare(client, environment, &tokens, nonce).await;
+    native::bounded_json(response).await
+}
+
+// Once a refresh token is known, a timeout or interrupt must leave time to
+// revoke the unpublished grant outside the login deadline.
+async fn prepare_received_tokens(
+    client: &reqwest::Client,
+    environment: &Environment,
+    tokens: &TokenResponse,
+    nonce: &str,
+    offline_access: bool,
+    deadline: tokio::time::Instant,
+    interrupt: &mut LoginInterrupt,
+) -> Result<(NativeSession, MoiBootstrap), String> {
+    let preparation = tokio::time::timeout_at(
+        deadline,
+        prepare(client, environment, tokens, nonce, offline_access),
+    );
+    let result = tokio::select! {
+        biased;
+        _ = interrupt.recv() => Err("Sign-in stopped before credential publication. No local session was changed.".into()),
+        outcome = preparation => outcome.map_err(|_| "UC product sign-in timed out".to_string()).and_then(|result| result),
+    };
     if result.is_err() {
         revoke_new_session(environment, &tokens.refresh_token).await;
     }
@@ -320,7 +356,11 @@ async fn prepare(
     environment: &Environment,
     tokens: &TokenResponse,
     nonce: &str,
+    offline_access: bool,
 ) -> Result<(NativeSession, MoiBootstrap), String> {
+    if offline_access && !tokens.grants_offline_access() {
+        return Err("UC did not grant offline access. Contact your administrator to check the Astra CLI login policy.".into());
+    }
     if tokens.access_token.is_empty()
         || tokens.refresh_token.is_empty()
         || !tokens.token_type.eq_ignore_ascii_case("bearer")
