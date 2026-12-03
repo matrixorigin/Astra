@@ -32,12 +32,44 @@ pub enum MockScenario {
     Slow,
     /// A Server-owned Run loses its execution stream after the first output.
     InterruptedStream,
+    /// A failed root terminal, with the current action receipt optionally omitted.
+    FailedAction {
+        acknowledge: bool,
+        report_output_usage: bool,
+    },
+    /// A completed action observed through different parts of terminal delivery.
+    CompletedAction {
+        acknowledge: bool,
+        end: ActionStreamEnd,
+    },
+    /// Child text arrives before the root has emitted any assistant output.
+    ChildCompletionBeforeRoot { root_answers: bool },
     /// Root activates and launches one asynchronous child, then acknowledges its launch receipt.
     AgentThenComplete,
     /// Server launches three slots; tests release the same stream after observing the active run.
     FanoutThenComplete,
     /// The same Server fanout fixture, with a failed second slot.
     FanoutPartialThenComplete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionStreamEnd {
+    Complete,
+    BeforeRunFinished,
+    AfterRunFinished,
+    AfterRunFinishedEof,
+    AfterRunFinishedServerClose,
+    AfterTurnComplete,
+    AfterRunFinishedWithOnlyPreview,
+}
+
+impl ActionStreamEnd {
+    fn disconnects(self) -> bool {
+        !matches!(
+            self,
+            Self::Complete | Self::AfterRunFinishedEof | Self::AfterRunFinishedServerClose
+        )
+    }
 }
 
 impl MockScenario {
@@ -48,6 +80,9 @@ impl MockScenario {
             Self::ForegroundThenQuestion => "foreground shell, then a user decision",
             Self::Slow => "3s delay before response (tests progress display)",
             Self::InterruptedStream => "stream interrupted after partial output",
+            Self::FailedAction { .. } => "confirmed failed root for a stdio action",
+            Self::CompletedAction { .. } => "confirmed completed root for a stdio action",
+            Self::ChildCompletionBeforeRoot { .. } => "child text before the root completion",
             Self::AgentThenComplete => "one asynchronous child agent, then launch acknowledgement",
             Self::FanoutThenComplete => "Server-owned three-slot fanout with streamed completion",
             Self::FanoutPartialThenComplete => {
@@ -78,9 +113,10 @@ fn text_delta(content: &str) -> String {
     }))
 }
 
-fn text_done(full: &str) -> String {
+fn text_done(run_id: &str, full: &str) -> String {
     sse_line(&serde_json::json!({
         "type": "text_done",
+        "run_id": run_id,
         "full_text": full,
     }))
 }
@@ -156,20 +192,21 @@ fn done_event(tokens: u64) -> String {
     format!("{usage}{done}")
 }
 
-/// Emit canonical completion and usage for the fixture's Server-owned run.
-fn server_terminal_event(run_id: &str, assistant_text: &str, tokens: u64) -> String {
-    let receipt = astra_turn_core::tool_ledger_receipt::ToolLedgerReceipt::empty(run_id, 1);
-    let finished = sse_line(&serde_json::json!({
+fn completed_run_event(run_id: &str) -> String {
+    sse_line(&serde_json::json!({
         "type": "run_finished",
         "run_id": run_id,
         "status": "completed",
         "owner_generation": 1
-    }));
-    let terminal = sse_line(&serde_json::json!({
+    }))
+}
+
+fn turn_complete_event(run_id: &str, assistant_text: &str) -> String {
+    let receipt = astra_turn_core::tool_ledger_receipt::ToolLedgerReceipt::empty(run_id, 1);
+    let mut event = serde_json::json!({
         "type": "turn_complete",
         "has_tool_calls": false,
         "continuation_owner": "server",
-        "assistant_text": assistant_text,
         "tool_calls_count": 0,
         "observation_tool_calls_count": 0,
         "tools_used": [],
@@ -182,8 +219,64 @@ fn server_terminal_event(run_id: &str, assistant_text: &str, tokens: u64) -> Str
             "unavailable": 0,
             "status": "complete"
         }
-    }));
-    format!("{finished}{terminal}{}", done_event(tokens))
+    });
+    if !assistant_text.is_empty() {
+        event["assistant_text"] = assistant_text.into();
+    }
+    sse_line(&event)
+}
+
+/// Emit completion and usage for the fixture's Server-owned run.
+fn server_terminal_event(run_id: &str, assistant_text: &str, tokens: u64) -> String {
+    completed_run_event(run_id) + &turn_complete_event(run_id, assistant_text) + &done_event(tokens)
+}
+
+const RECORDED_ACTION_TEXT: &str = "The recorded answer.";
+
+fn action_output(answer_run: &str, report_output_usage: bool) -> String {
+    text_delta("Provisional answer.")
+        + &text_done(answer_run, RECORDED_ACTION_TEXT)
+        + &sse_line(&serde_json::json!({
+            "type":"usage","usage_scope":"run_total","input_tokens":23,
+            "output_tokens":report_output_usage.then_some(7),
+        }))
+}
+
+fn completed_action(run_id: &str, end: ActionStreamEnd) -> String {
+    // The attached Server stream publishes answer and usage before the owner
+    // receipt, then sends the separate execution summary.
+    let answer_run = if end == ActionStreamEnd::AfterRunFinishedWithOnlyPreview {
+        "mock-child-run"
+    } else {
+        run_id
+    };
+    let mut body = action_output(answer_run, true);
+    if end != ActionStreamEnd::BeforeRunFinished {
+        body.push_str(&completed_run_event(run_id));
+    }
+    if matches!(
+        end,
+        ActionStreamEnd::Complete | ActionStreamEnd::AfterTurnComplete
+    ) {
+        body.push_str(&turn_complete_event(run_id, RECORDED_ACTION_TEXT));
+    }
+    if end == ActionStreamEnd::AfterRunFinishedServerClose {
+        body.push_str(&sse_line(&serde_json::json!({
+            "type": "error",
+            "run_id": run_id,
+            "message": "durable run terminal omitted authoritative turn_complete",
+            "error_code": astra_server_types::RUN_EXECUTION_SUMMARY_MISSING,
+            "error_kind": "contract_violation",
+            "retryable": false,
+        })));
+    }
+    if matches!(
+        end,
+        ActionStreamEnd::Complete | ActionStreamEnd::AfterRunFinishedServerClose
+    ) {
+        body.push_str("data: [DONE]\n\n");
+    }
+    body
 }
 
 fn error_event(msg: &str) -> String {
@@ -206,7 +299,7 @@ fn body_complete(agent_id: &str, turn: u32, explain: bool) -> String {
     let mut s = String::new();
     s.push_str(&session_info(&run_id));
     s.push_str(&text_delta(&msg));
-    s.push_str(&text_done(&msg));
+    s.push_str(&text_done(&run_id, &msg));
     if explain {
         s.push_str(&mock_explain_facts(&run_id));
     }
@@ -267,7 +360,7 @@ fn body_tool_then_complete(agent_id: &str, turn: u32) -> String {
     let msg = format!("{agent_id}: wrote the requested file and completed task.");
     let mut s = session_info("mock-run-tool");
     s.push_str(&text_delta(&msg));
-    s.push_str(&text_done(&msg));
+    s.push_str(&text_done("mock-run-tool", &msg));
     s.push_str(&server_terminal_event("mock-run-tool", &msg, 200));
     s
 }
@@ -286,7 +379,7 @@ fn body_background_then_question(round: u32, foreground: bool) -> String {
     } else {
         let message = "Which option should I choose?";
         body.push_str(&text_delta(message));
-        body.push_str(&text_done(message));
+        body.push_str(&text_done("mock-run-tool", message));
         body.push_str(&server_terminal_event("mock-run-tool", message, 200));
     }
     body
@@ -772,7 +865,7 @@ fn server_orchestration_response(state: ServerState) -> Response<axum::body::Bod
                     "Parent reconciled one terminal fanout group."
                 };
             body.push_str(&text_delta(message));
-            body.push_str(&text_done(message));
+            body.push_str(&text_done(root, message));
             // This receipt describes the single Server control call emitted
             // above. It does not claim that the fixture tested Run settlement.
             use astra_turn_core::tool_ledger_receipt::{
@@ -877,10 +970,29 @@ async fn handle_chat_turn(
         return orchestration_response(state, request_body);
     }
 
-    if state.scenario == MockScenario::InterruptedStream {
+    let action_receipt = request_body["client_action_id"].as_str().filter(|_| {
+        !matches!(
+            state.scenario,
+            MockScenario::FailedAction {
+                acknowledge: false,
+                ..
+            } | MockScenario::CompletedAction {
+                acknowledge: false,
+                ..
+            }
+        )
+    });
+    let interrupted_action = match state.scenario {
+        MockScenario::CompletedAction { end, .. } if end.disconnects() => Some(end),
+        _ => None,
+    };
+    if state.scenario == MockScenario::InterruptedStream || interrupted_action.is_some() {
         use futures_util::StreamExt;
         // Exercise a genuine rejected admission with no Run or session_info.
-        if turn == 1 && request_body["message"] == "wait for the session slot" {
+        if state.scenario == MockScenario::InterruptedStream
+            && turn == 1
+            && request_body["message"] == "wait for the session slot"
+        {
             let error = sse_line(&serde_json::json!({
                 "type": "error",
                 "message": "session already has an active run",
@@ -897,23 +1009,26 @@ async fn handle_chat_turn(
                 .body(axum::body::Body::from(error))
                 .unwrap();
         }
-        let prefix = format!("{}{}", session_info("mock-run-1"), text_delta("partial"));
+        let run = "mock-run-1";
+        let body = interrupted_action
+            .map_or_else(|| text_delta("partial"), |end| completed_action(run, end));
+        let prefix = session_info(run) + &body;
         let stream = futures_util::stream::once(async move { Ok::<_, std::io::Error>(prefix) })
             .chain(futures_util::stream::once(async {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 Err::<String, _>(std::io::Error::other("fixture disconnected"))
             }));
-        return Response::builder()
+        let mut response = Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "text/event-stream")
             .header(
-                astra_server_types::CHAT_ACTION_HEADER,
-                request_body["client_action_id"].as_str().unwrap(),
-            )
-            .header(
                 astra_server_types::AGENT_INTERACTION_API_MAJOR_HEADER,
                 astra_server_types::AGENT_INTERACTION_API_MAJOR,
-            )
+            );
+        if let Some(action_id) = action_receipt {
+            response = response.header(astra_server_types::CHAT_ACTION_HEADER, action_id);
+        }
+        return response
             .body(axum::body::Body::from_stream(stream))
             .expect("fixture stream");
     }
@@ -946,6 +1061,41 @@ async fn handle_chat_turn(
             body
         }
         MockScenario::InterruptedStream => unreachable!("interrupted fixture returned above"),
+        MockScenario::CompletedAction { end, .. } => {
+            let run = format!("mock-run-{turn}");
+            session_info(&run) + &completed_action(&run, end)
+        }
+        MockScenario::ChildCompletionBeforeRoot { root_answers } => {
+            let run = format!("mock-run-{turn}");
+            let mut body = session_info(&run)
+                + &sse_line(&serde_json::json!({
+                    "type":"text_done", "run_id":"mock-child-run", "model_item_id":"child-answer",
+                    "full_text":"The child answer belongs to the child.",
+                }));
+            let answer = if root_answers {
+                RECORDED_ACTION_TEXT
+            } else {
+                ""
+            };
+            if root_answers {
+                body.push_str(&text_done(&run, answer));
+            }
+            body + &completed_run_event(&run)
+                + &turn_complete_event(&run, answer)
+                + "data: [DONE]\n\n"
+        }
+        MockScenario::FailedAction {
+            report_output_usage,
+            ..
+        } => {
+            let run = format!("mock-run-{turn}");
+            session_info(&run)
+                + &action_output(&run, report_output_usage)
+                + &sse_line(&serde_json::json!({
+                    "type":"run_finished","run_id":run,"status":"failed","owner_generation":1,
+                    "error_kind":"server_error","error":"provider fixture declined",
+                }))
+        }
     };
     // Callback authority is the exact request identity this mock emitted,
     // rather than a second scenario-name allowlist that can drift from the
@@ -953,14 +1103,18 @@ async fn handle_chat_turn(
     // fast client cannot race the mock's ledger projection.
     record_issued_tool_requests(&state.issued_tool_requests, &sse_body);
 
-    Response::builder()
+    let mut response = Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/event-stream")
         .header(
             astra_server_types::AGENT_INTERACTION_API_MAJOR_HEADER,
             astra_server_types::AGENT_INTERACTION_API_MAJOR,
         )
-        .header("cache-control", "no-cache")
+        .header("cache-control", "no-cache");
+    if let Some(action_id) = action_receipt {
+        response = response.header(astra_server_types::CHAT_ACTION_HEADER, action_id);
+    }
+    response
         .body(axum::body::Body::from(sse_body))
         .expect("valid HTTP response")
 }

@@ -59,6 +59,7 @@ pub const AGENT_INTERACTION_API_MAJOR: &str = "3";
 /// An observation resolved the requested chat action within its Session.
 pub const CHAT_ACTION_HEADER: &str = "x-astra-chat-action";
 pub const CHAT_ACTION_STOPPED_BEFORE_ADMISSION: &str = "chat_action_stopped_before_admission";
+pub const RUN_EXECUTION_SUMMARY_MISSING: &str = "run_execution_summary_missing";
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct ChatActionStopResponse {

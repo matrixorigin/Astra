@@ -1298,6 +1298,7 @@ fn inject_runtime_turn_overrides(
 
 pub(crate) struct ChatTurnSseFetchRequest<'a> {
     pub(crate) client_action_id: Option<uuid::Uuid>,
+    pub(crate) chat_action_admitted: &'a mut bool,
     pub(crate) attached_session_cursor: Option<(
         &'a astra_turn_types::SessionCursorV1,
         &'a crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
@@ -1629,16 +1630,6 @@ async fn chat_turn_post_payload_after_prepare(
         }
         other => other.to_string(),
     })?;
-    if let (Some(action_id), Some(tx)) = (client_action_id, stream_event_tx)
-        && resp.status().is_success()
-        && resp
-            .headers()
-            .get(astra_server_types::CHAT_ACTION_HEADER)
-            .and_then(|header| header.to_str().ok())
-            == Some(action_id.to_string().as_str())
-    {
-        let _ = tx.try_send(crate::cli::chat_stream::StreamEvent::ChatActionAdmitted);
-    }
     if ui.timing {
         eprintln!(
             "{}",
@@ -1657,6 +1648,7 @@ pub(crate) async fn fetch_chat_turn_sse(
 ) -> Result<TurnResult, astra_core::ClassifiedError> {
     let ChatTurnSseFetchRequest {
         client_action_id,
+        chat_action_admitted,
         attached_session_cursor,
         server_admission_dispatched,
         prior_admission_ambiguous,
@@ -1719,6 +1711,7 @@ pub(crate) async fn fetch_chat_turn_sse(
 
     let ui = chat_turn_sse_fetch_ui(render_policy, plan_assemble_line_release.as_ref());
 
+    *chat_action_admitted = false;
     let (resp, prep_line, stream_json_exchange) =
         chat_turn_post_payload_after_prepare(ChatTurnPostPayloadRequest {
             client_action_id,
@@ -1795,6 +1788,16 @@ pub(crate) async fn fetch_chat_turn_sse(
             compact_or_raw,
         )
         .into());
+    }
+
+    *chat_action_admitted = client_action_id.is_some_and(|action_id| {
+        resp.headers()
+            .get(astra_server_types::CHAT_ACTION_HEADER)
+            .and_then(|header| header.to_str().ok())
+            == Some(action_id.to_string().as_str())
+    });
+    if *chat_action_admitted && let Some(tx) = stream_event_tx.as_ref() {
+        let _ = tx.try_send(crate::cli::chat_stream::StreamEvent::ChatActionAdmitted);
     }
 
     // Paired with `Acquire` load in `PlanAssembleLineSpinner`: publish "HTTP response ready"

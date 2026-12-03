@@ -239,6 +239,9 @@ impl Drop for SandboxPolicyGuard<'_> {
 /// Client dependencies for one Server execution stream and its local callbacks.
 pub(crate) struct CliServerAdmissionHost<'a> {
     pub client_action_id: Option<uuid::Uuid>,
+    /// HTTP receipt for the current SSE exchange, independent of notification delivery.
+    pub chat_action_admitted: bool,
+    pub recorded_run_output: astra_turn_core::chat_turn_sse_dispatch::RecordedRunOutput,
     /// Sticky request-local evidence that admission dispatch may have begun.
     pub attached_session_cursor: Option<(
         &'a mut astra_turn_types::SessionCursorV1,
@@ -946,6 +949,7 @@ impl CliServerAdmissionHost<'_> {
             () => {
                 fetch_chat_turn_sse(ChatTurnSseFetchRequest {
                     client_action_id: self.client_action_id,
+                    chat_action_admitted: &mut self.chat_action_admitted,
                     attached_session_cursor: self
                         .attached_session_cursor
                         .as_ref()
@@ -1232,7 +1236,9 @@ impl CliServerAdmissionHost<'_> {
         // Missing protocol evidence cannot transfer execution authority back
         // to the admission adapter. Preserve observed facts and existing errors
         // so ordinary ingest and physical-owner cleanup remain authoritative.
-        turn_result.core.require_server_terminal_evidence();
+        turn_result
+            .core
+            .require_server_terminal_evidence(self.chat_action_admitted);
         self.turn_diagnostics =
             if turn_result.core.error_kind == Some(astra_core::ErrorKind::ContractViolation) {
                 None

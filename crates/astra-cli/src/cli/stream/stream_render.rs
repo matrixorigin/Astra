@@ -9459,15 +9459,21 @@ fn turn_has_tool_work(result: &TurnResult) -> bool {
 }
 
 fn sanitize_final_stream_text(result: &mut TurnResult) {
-    streaming_md::strip_xml_tags_inplace(&mut result.full_text);
-    // When the model emits both native tool calls AND <invoke> XML text in the
-    // same turn (degraded mixed output), strip the XML from full_text. Only do
-    // this for tool turns; ordinary answers may legitimately discuss <invoke>.
-    if turn_has_tool_work(result) {
-        result.full_text =
-            astra_turn_core::xml_tool_call_fallback::strip_degraded_tool_calls(&result.full_text);
+    let has_tool_work = turn_has_tool_work(result);
+    sanitize_observed_stream_text(&mut result.full_text, has_tool_work);
+    if let Some(text) = result.core.recorded_run_output.text.as_mut() {
+        sanitize_observed_stream_text(text, has_tool_work);
     }
-    streaming_md::strip_leading_narration(&mut result.full_text);
+}
+
+fn sanitize_observed_stream_text(text: &mut String, has_tool_work: bool) {
+    streaming_md::strip_xml_tags_inplace(text);
+    // Mixed native and XML tool turns can contain degraded call markup.
+    // Ordinary responses may legitimately discuss <invoke>.
+    if has_tool_work {
+        *text = astra_turn_core::xml_tool_call_fallback::strip_degraded_tool_calls(text);
+    }
+    streaming_md::strip_leading_narration(text);
 }
 
 /// Record successful loading consistently with the server skill path.

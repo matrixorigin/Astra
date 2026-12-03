@@ -477,6 +477,9 @@ pub(crate) struct PartialTurnData {
     /// Preserved in conversation history so the next turn has context.
     pub partial_text: String,
     pub partial_text_model_item_id: Option<String>,
+    /// The Server echoed the requested action on this SSE response.
+    pub chat_action_admitted: bool,
+    pub recorded_run_output: astra_turn_core::chat_turn_sse_dispatch::RecordedRunOutput,
     /// Already accepted physical-root terminal from the shared SSE owner.
     /// This observation is not another execution or resume authority.
     pub observed_run_terminal: Option<astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminal>,
@@ -755,6 +758,12 @@ pub(crate) struct StreamResult {
     pub(crate) qualified_usage: Option<astra_turn_types::CanonicalTokenUsage>,
     pub(crate) session_id: Option<String>,
     pub(crate) run_id: Option<String>,
+    /// The Server echoed the requested action on this SSE response.
+    pub(crate) chat_action_admitted: bool,
+    pub(crate) recorded_run_output: astra_turn_core::chat_turn_sse_dispatch::RecordedRunOutput,
+    /// Verified physical-root terminal used by Server-scoped chat actions.
+    pub(crate) observed_run_terminal:
+        Option<Box<astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminal>>,
     /// Context observation made while settling this exact Run's cancellation.
     pub(crate) cancel_context_not_saved: Option<Option<bool>>,
     /// Durable local persistence failure recorded after the runtime finished
@@ -1615,6 +1624,9 @@ impl Default for StreamResult {
             turn_diagnostics: None,
             session_id: None,
             run_id: None,
+            chat_action_admitted: false,
+            recorded_run_output: Default::default(),
+            observed_run_terminal: None,
             cancel_context_not_saved: None,
             session_persistence_error: None,
             local_continuation_omitted: false,

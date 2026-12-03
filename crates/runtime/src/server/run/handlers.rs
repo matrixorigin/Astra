@@ -306,6 +306,7 @@ fn should_inject_run_id(event_type: &str) -> bool {
     matches!(
         event_type,
         "run_started"
+            | "text_done"
             | "context_meta"
             | "run_error"
             | "run_interrupted"
@@ -1747,6 +1748,16 @@ mod tests {
                     "data": {"error": "boom"},
                     "index": 8
                 }),
+                json!({
+                    "event_type": "text_done",
+                    "run_id": "run-123",
+                    "data": {"full_text": "Recorded root answer"}
+                }),
+                json!({
+                    "event_type": "text_done",
+                    "run_id": "child-run",
+                    "data": {"full_text": "Recorded child answer"}
+                }),
             ],
         );
 
@@ -1757,6 +1768,14 @@ mod tests {
         assert_eq!(
             transformed[1],
             json!({"type": "run_error", "message": "boom", "error": "boom", "code": "RUN_ERROR", "run_id": "run-123", "index": 8})
+        );
+        assert_eq!(
+            transformed[2],
+            json!({"type":"text_done","run_id":"run-123","full_text":"Recorded root answer"})
+        );
+        assert_eq!(
+            transformed[3],
+            json!({"type":"text_done","run_id":"child-run","full_text":"Recorded child answer"})
         );
     }
 

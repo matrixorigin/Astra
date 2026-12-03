@@ -35790,6 +35790,9 @@ mod tests {
                 DurableRunStartClaim::Started { .. } | DurableRunStartClaim::Existing { .. } => {
                     None
                 }
+                DurableRunStartClaim::StoppedBeforeAdmission => {
+                    panic!("no Stop was requested in this admission race")
+                }
             })
             .expect("one claim rejects the mismatched session");
 

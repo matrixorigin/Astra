@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::{JsonWriter, write_notification};
+use super::{JsonWriter, TurnOutcome, write_notification};
 use crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot;
 use crate::cli::session::session_runtime::AdmittedAuth;
 
@@ -20,16 +20,6 @@ pub(super) struct Observation<'a> {
     /// The caller has already observed this action being admitted. A
     /// temporarily missing Run must never cause another submission.
     pub admitted: bool,
-}
-
-pub(super) enum Outcome {
-    Settled {
-        status: DurableRunTerminalStatus,
-        error: Option<String>,
-    },
-    /// No binding has been observed. Only the owner of the frozen action can
-    /// retry the existing idempotent submission. This is not a rejection.
-    NotVisible,
 }
 
 impl Observation<'_> {
@@ -49,7 +39,7 @@ impl Observation<'_> {
         api: &ThinClient,
         writer: &JsonWriter,
         owner: CliOwnerAuthSnapshot,
-    ) -> Result<Outcome, String> {
+    ) -> Result<TurnOutcome, String> {
         let auth = AdmittedAuth::Owner(owner.clone());
         let api = api.clone().without_bearer_provider();
         let mut rejected = None;
@@ -166,7 +156,7 @@ impl Observation<'_> {
                             && event["error_code"] == "chat_action_not_visible"
                         {
                             if !self.stop.is_cancelled() {
-                                return Ok(Outcome::NotVisible);
+                                return Ok(TurnOutcome::Deferred("action_not_visible"));
                             }
                             if !stopping || !owner.is_current() {
                                 break;
@@ -176,10 +166,7 @@ impl Observation<'_> {
                                     if receipt.action_id == self.action_id && receipt.session_id == self.thread_id =>
                                 {
                                     if receipt.stopped_before_admission {
-                                        return Ok(Outcome::Settled {
-                                            status: DurableRunTerminalStatus::Cancelled,
-                                            error: None,
-                                        });
+                                        return Ok(TurnOutcome::stopped_before_admission(self.thread_id, true));
                                     }
                                 }
                                 Err(ThinClientError::Api { status, .. })
@@ -327,10 +314,7 @@ impl Observation<'_> {
                             }
                         } else if let Some(generation) = terminal.owner_generation {
                             if !tools_confirmed(&event, &terminal.run_id, generation) {
-                                write_notification(writer, "warning", json!({
-                                    "turnId": self.action_id,
-                                    "message":"Some tool outcomes are unconfirmed. The original operations may have run."
-                                })).await?;
+                                super::warn_unconfirmed_tool_outcomes(writer, self.action_id).await;
                             }
                             return self
                                 .finish(writer, terminal.status, terminal.error, answer, usage)
@@ -387,9 +371,16 @@ impl Observation<'_> {
         error: Option<String>,
         answer: Option<String>,
         usage: Option<(u64, u64)>,
-    ) -> Result<Outcome, String> {
-        super::write_turn_output(writer, answer.as_deref(), usage).await?;
-        Ok(Outcome::Settled { status, error })
+    ) -> Result<TurnOutcome, String> {
+        if let Err(error) = super::write_turn_output(writer, answer.as_deref(), usage).await {
+            tracing::debug!(%error, "confirmed chat action output unavailable");
+        }
+        Ok(TurnOutcome::Terminal {
+            thread_id: self.thread_id.to_owned(),
+            status,
+            error,
+            refresh_thread: true,
+        })
     }
 }
 

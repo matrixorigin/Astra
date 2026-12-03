@@ -1179,8 +1179,8 @@ pub async fn consume_sse_stream_cancellable<H: SseStreamHost>(
         }
     }
 
-    // A validated root failure retains observed output. Local transport and
-    // protocol failures still tombstone it; all aborts discard executable work.
+    // A validated root failure retains its render buffer. Other aborts
+    // clear the render buffer and discard executable work.
     if abort.is_some() {
         let root_terminal_matches_abort = accum
             .run_terminal

@@ -663,6 +663,9 @@ async fn consume_remote_turn_inner(
         },
     );
     state.qualified_usage = turn.core.accounted_usage();
+    if host.chat_action_admitted && turn.core.observed_root_terminal().is_some() {
+        host.recorded_run_output = std::mem::take(&mut turn.core.recorded_run_output);
+    }
     let root = turn.core.observed_root_terminal();
     if let Some((expected, owner)) = host.attached_session_cursor.as_mut()
         && owner.is_current()
@@ -675,7 +678,8 @@ async fn consume_remote_turn_inner(
     {
         **expected = next.clone();
     }
-    if turn.core.has_authoritative_failed_terminal()
+    if host.client_action_id.is_some()
+        || turn.core.has_authoritative_failed_terminal()
         || root.is_some_and(|terminal| {
             terminal.status
                 == astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus::Cancelled

@@ -585,6 +585,22 @@ frontend confirms cancellation after receiving the scoped receipt and continues
 trying when the result remains uncertain. An incomplete tool ledger leaves
 the related effects unconfirmed while the recovered answer remains available.
 
+A scoped thread resume binds the authenticated Server Session before its first
+turn or after history exists. The Server loads canonical Context when it admits
+the next action. Observation and Stop use the action's Server scope separately
+from local execution. A local continuation write failure is reported as an
+error notification and requests a thread refresh while retaining the confirmed
+Server result. After refresh, a scoped action can use canonical Server Context
+while its local continuation is unreadable. The local projection stays intact
+until its continuation can be verified. The direct stream settles a matching
+Run terminal after the HTTP response confirms the original action. A matching
+Run's recorded `text_done` and available Run usage can be delivered even when
+the later execution-summary frame is lost. The app-server publishes the
+recorded output before the terminal notification and requests a thread refresh
+when local output delivery is uncertain.
+If the receipt or terminal is unavailable, observation uses the original action
+key and the durable stream.
+
 ## User-facing diagnostics
 
 The stdio app-server forwards system diagnostics as `warning` notifications

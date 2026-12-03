@@ -557,6 +557,8 @@ async fn stream_chat_sse_inner(
     // ─── Build host + state ──────────────────────────────────────────────
     let mut host = CliServerAdmissionHost {
         client_action_id: p.client_action_id,
+        chat_action_admitted: false,
+        recorded_run_output: Default::default(),
         attached_session_cursor: p.attached_session_cursor.take(),
         server_admission_dispatched,
         prior_admission_ambiguous: false,
@@ -926,7 +928,12 @@ async fn stream_chat_sse_inner(
                 last_heavy_checkpoint: state.stall.last_heavy_checkpoint.take(),
                 partial_text: std::mem::take(&mut state.final_text),
                 partial_text_model_item_id: state.final_text_model_item_id.take(),
-                observed_run_terminal: host.observed_run_terminal.take(),
+                chat_action_admitted: host.chat_action_admitted,
+                recorded_run_output: std::mem::take(&mut host.recorded_run_output),
+                observed_run_terminal: host
+                    .observed_run_terminal
+                    .take()
+                    .filter(|_| p.client_action_id.is_none() || host.chat_action_admitted),
                 run_transcript_messages: state.take_run_transcript_capture(),
                 remote_cancel_required: host.remote_cancel_required,
                 callback_failure: host.callback_failure,
@@ -1008,7 +1015,7 @@ async fn stream_chat_sse_inner(
                 ..Default::default()
             },
         );
-    let result = build_stream_result(StreamResultBuild {
+    let mut result = build_stream_result(StreamResultBuild {
         turn_diagnostics: host.turn_diagnostics.take(),
         tool_health_entries: p.tool_health_entries,
         session_id: state.current_session_id,
@@ -1057,6 +1064,11 @@ async fn stream_chat_sse_inner(
         run_transcript_messages,
         applied_user_intents,
     });
+    if host.chat_action_admitted {
+        result.chat_action_admitted = true;
+        result.recorded_run_output = std::mem::take(&mut host.recorded_run_output);
+        result.observed_run_terminal = host.observed_run_terminal.take().map(Box::new);
+    }
     if let Some(ref tx) = p.stream_event_tx
         && let Some(user_message) = stream_interruption_notice(&result)
         && tx

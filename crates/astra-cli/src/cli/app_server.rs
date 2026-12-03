@@ -10,6 +10,9 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
+use astra_turn_core::chat_turn_sse_dispatch::{
+    DurableRunTerminal, DurableRunTerminalStatus, RecordedRunOutput,
+};
 use serde_json::Value;
 use std::io::BufRead;
 use std::time::Duration;
@@ -262,8 +265,33 @@ struct TurnRequest {
 
 #[derive(Debug)]
 enum TurnOutcome {
-    Terminal(Value),
+    Terminal {
+        thread_id: String,
+        status: DurableRunTerminalStatus,
+        error: Option<String>,
+        refresh_thread: bool,
+    },
     Deferred(&'static str),
+}
+
+impl TurnOutcome {
+    fn from_run(thread_id: String, terminal: &DurableRunTerminal, refresh_thread: bool) -> Self {
+        Self::Terminal {
+            thread_id,
+            status: terminal.status,
+            error: terminal.error.clone(),
+            refresh_thread,
+        }
+    }
+
+    fn stopped_before_admission(thread_id: &str, refresh_thread: bool) -> Self {
+        Self::Terminal {
+            thread_id: thread_id.to_owned(),
+            status: DurableRunTerminalStatus::Cancelled,
+            error: None,
+            refresh_thread,
+        }
+    }
 }
 
 pub(crate) async fn run_stdio_app_server(
@@ -412,7 +440,7 @@ async fn run_app_server_lines(
                 let thread_id =
                     with_thread_binding_deadline("thread/resume", session_bind_timeout, async {
                         let auth = match params["actionScope"].as_str() {
-                            Some(scope) => Some(ctx.scoped_auth(scope).await?),
+                            Some(scope) => Some(ctx.scoped_auth(scope).await?.1),
                             None => None,
                         };
                         resume_server_thread(
@@ -569,7 +597,7 @@ async fn run_app_server_lines(
                 let writer = writer.clone();
                 let admitted = params["admitted"] == true;
                 tokio::spawn(async move {
-                    let result = observe_saved_action(
+                    let result = observe_action_with_auth(
                         &ctx,
                         &writer,
                         observation::Observation {
@@ -581,7 +609,7 @@ async fn run_app_server_lines(
                         &scope,
                     )
                     .await;
-                    finish_turn_task(&state, &writer, &thread_id, &action_id, result).await;
+                    finish_turn_task(&state, &writer, &thread_id, &action_id, Ok(result)).await;
                 });
             }
             "turn/interrupt" => {
@@ -677,8 +705,13 @@ async fn finish_turn_task(
         .is_some_and(|active| active.turn_id == turn_id)
     {
         guard.active_turn = None;
-        if matches!(&result, Ok(TurnOutcome::Terminal(params)) if params["refreshThread"] == true)
-            && guard.thread_id.as_deref() == Some(thread_id)
+        if matches!(
+            &result,
+            Ok(TurnOutcome::Terminal {
+                refresh_thread: true,
+                ..
+            })
+        ) && guard.thread_id.as_deref() == Some(thread_id)
         {
             guard.thread_id = None;
         }
@@ -686,7 +719,21 @@ async fn finish_turn_task(
     drop(guard);
 
     let (method, params) = match result {
-        Ok(TurnOutcome::Terminal(params)) => ("turn/completed", params),
+        Ok(TurnOutcome::Terminal {
+            thread_id,
+            status,
+            error,
+            refresh_thread,
+        }) => {
+            let mut params = turn_completed_params(turn_id, &thread_id, status.as_str());
+            if refresh_thread {
+                params["refreshThread"] = Value::Bool(true);
+            }
+            if let Some(message) = error {
+                params["error"] = serde_json::json!({"message": message});
+            }
+            ("turn/completed", params)
+        }
         Ok(TurnOutcome::Deferred(reason)) => (
             "turn/deferred",
             serde_json::json!({"threadId": thread_id, "turnId": turn_id, "reason": reason}),
@@ -708,26 +755,14 @@ async fn finish_turn_task(
     let _ = write_notification(writer, method, params).await;
 }
 
-async fn observe_saved_action(
-    ctx: &ServerContext,
-    writer: &JsonWriter,
-    observation: observation::Observation<'_>,
-    scope: &str,
-) -> Result<TurnOutcome, AppServerFailure> {
-    let Ok(_lease) = acquire_execution_lease(observation.thread_id) else {
-        return Ok(TurnOutcome::Deferred("observation_unavailable"));
-    };
-    observe_action_with_auth(ctx, writer, observation, scope).await
-}
-
 async fn observe_action_with_auth(
     ctx: &ServerContext,
     writer: &JsonWriter,
     observation: observation::Observation<'_>,
     scope: &str,
-) -> Result<TurnOutcome, AppServerFailure> {
+) -> TurnOutcome {
     let Ok((_, owner)) = ctx.scoped_auth(scope).await else {
-        return Ok(TurnOutcome::Deferred(ACTION_CREDENTIALS_UNAVAILABLE));
+        return TurnOutcome::Deferred(ACTION_CREDENTIALS_UNAVAILABLE);
     };
     follow_action(&ctx.api, writer, observation, owner).await
 }
@@ -737,19 +772,28 @@ async fn follow_action(
     writer: &JsonWriter,
     observation: observation::Observation<'_>,
     owner: CliOwnerAuthSnapshot,
-) -> Result<TurnOutcome, AppServerFailure> {
-    let (thread_id, turn_id) = (observation.thread_id, observation.action_id);
-    match observation.follow(api, writer, owner).await? {
-        observation::Outcome::NotVisible => Ok(TurnOutcome::Deferred("action_not_visible")),
-        observation::Outcome::Settled { status, error } => {
-            let mut params = turn_completed_params(turn_id, thread_id, status.as_str());
-            params["refreshThread"] = Value::Bool(true);
-            if let Some(error) = error {
-                params["error"] = serde_json::json!({"message":error});
-            }
-            Ok(TurnOutcome::Terminal(params))
+) -> TurnOutcome {
+    match observation.follow(api, writer, owner).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            tracing::debug!(%error, "chat action observation output unavailable");
+            TurnOutcome::Deferred("observation_unavailable")
         }
     }
+}
+
+fn matches_action_terminal(
+    thread_id: &str,
+    action_confirmed: bool,
+    observed_session: Option<&str>,
+    observed_run: Option<&str>,
+    terminal: &DurableRunTerminal,
+) -> bool {
+    action_confirmed
+        && observed_session == Some(thread_id)
+        && observed_run == Some(terminal.run_id.as_str())
+        && terminal.owner_generation.is_some()
+        && terminal.status != DurableRunTerminalStatus::Paused
 }
 
 fn acquire_execution_lease(
@@ -869,6 +913,7 @@ async fn run_turn(
 
     let retrying_action = action_id.is_some() && params["retryingAction"] == true;
     let action_scope = action_id.map(|_| params["actionScope"].as_str().unwrap_or_default());
+    let explain_mode = explain_mode_from_params(&params)?;
     let execution_lease = acquire_execution_lease(&thread_id)?;
 
     write_notification(
@@ -891,7 +936,8 @@ async fn run_turn(
             if let Some(scope) = action_scope
                 && (retrying_action || cancel.is_cancelled()) =>
         {
-            return observe_action_with_auth(
+            drop(execution_lease);
+            return Ok(observe_action_with_auth(
                 &ctx,
                 &writer,
                 observation::Observation {
@@ -902,16 +948,21 @@ async fn run_turn(
                 },
                 scope,
             )
-            .await;
+            .await);
         }
         Err(failure) if action_id.is_some() && failure.retryable => {
             return Ok(TurnOutcome::Deferred("preflight_unavailable"));
         }
         Err(failure) => return Err(failure),
     };
-    // A damaged local continuation must not silently start a turn with an
-    // empty or older conversation.
-    let continuation = try_load_session_continuation_for_recovery(&thread_id)?;
+    let (continuation, local_projection_error) =
+        match try_load_session_continuation_for_recovery(&thread_id) {
+            Ok(continuation) => (continuation, None),
+            // Scoped admission restores Context on the Server. Without a
+            // verified local prefix, leave the local projection intact.
+            Err(error) if action_scope.is_some() => (None, Some(error)),
+            Err(error) => return Err(error.into()),
+        };
     let mut cli_context = crate::cli::cli_config::cli_context::CliContext::default();
     cli_context.select_model(params.get("model").and_then(Value::as_str));
     let model = params
@@ -923,13 +974,10 @@ async fn run_turn(
     let event_writer = writer.clone();
     let event_thread_id = thread_id.clone();
     let event_turn_id = turn_id.clone();
-    let admitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let event_admitted = admitted.clone();
     let event_task = tokio::spawn(async move {
         while let Some(event) = stream_rx.recv().await {
             let result = if action_id.is_some() && matches!(event, StreamEvent::ChatActionAdmitted)
             {
-                event_admitted.store(true, std::sync::atomic::Ordering::Relaxed);
                 write_admitted(&event_writer, &event_thread_id, &event_turn_id).await
             } else {
                 write_stream_notification(&event_writer, event).await
@@ -995,7 +1043,6 @@ async fn run_turn(
         &PermissionLoadPolicy::HeadlessSafe,
     );
 
-    let explain_mode = explain_mode_from_params(&params)?;
     let unified_skill_registry = astra_runtime::skills::default_unified_registry();
     let chat_ctx = BasicCliChatContext {
         mcp_manager: None,
@@ -1069,11 +1116,56 @@ async fn run_turn(
             if partial.error_code.as_deref()
                 == Some(astra_server_types::CHAT_ACTION_STOPPED_BEFORE_ADMISSION)
             {
-                return Ok(TurnOutcome::Terminal(turn_completed_params(
-                    &turn_id,
-                    &thread_id,
-                    "cancelled",
-                )));
+                return Ok(TurnOutcome::stopped_before_admission(&thread_id, false));
+            }
+            if let Some(terminal) = partial.observed_run_terminal.as_ref().filter(|terminal| {
+                partial.failure_kind != Some(astra_core::ErrorKind::ContractViolation)
+                    && matches_action_terminal(
+                        &thread_id,
+                        partial.chat_action_admitted,
+                        partial.session_id.as_deref(),
+                        partial.run_id.as_deref(),
+                        terminal,
+                    )
+            }) {
+                if partial.callback_failure.is_some()
+                    || partial
+                        .tool_outcomes
+                        .as_ref()
+                        .map_or(partial.tool_calls_count > 0, |tools| {
+                            tools.unknown > 0 || tools.started_unknown > 0
+                        })
+                {
+                    warn_unconfirmed_tool_outcomes(&writer, &turn_id).await;
+                }
+                if terminal.status == DurableRunTerminalStatus::Completed
+                    || partial.output_transport_failure.is_some()
+                    || partial.failure_kind.is_some_and(|kind| {
+                        matches!(
+                            kind,
+                            astra_core::ErrorKind::StreamTransport
+                                | astra_core::ErrorKind::StreamIdle
+                        ) && Some(kind) != terminal.error_kind
+                    })
+                {
+                    let code = partial
+                        .error_code
+                        .as_deref()
+                        .or_else(|| partial.failure_kind.map(|kind| kind.as_str()));
+                    let _ = write_notification(&writer, "warning", serde_json::json!({
+                        "turnId": turn_id,
+                        "code": code,
+                        "message": "Some live output was unavailable. Refresh for the Server's recorded result.",
+                    })).await;
+                }
+                return Ok(project_confirmed_action(
+                    &writer,
+                    thread_id,
+                    terminal,
+                    &partial.recorded_run_output,
+                    true,
+                )
+                .await);
             }
             if !retrying_action
                 && !cancel.is_cancelled()
@@ -1099,40 +1191,89 @@ async fn run_turn(
                     crate::cli::turn::turn_failure_reporting::turn_failure_diagnostic(&failure),
                 ));
             }
-            return follow_action(
+            drop(execution_lease);
+            return Ok(follow_action(
                 &ctx.api,
                 &writer,
                 observation::Observation {
                     thread_id: &thread_id,
                     action_id: &turn_id,
                     stop: &cancel,
-                    admitted: admitted.load(std::sync::atomic::Ordering::Relaxed)
+                    admitted: partial.chat_action_admitted
                         || partial.error_code.as_deref() == Some("chat_action_admitted"),
                 },
                 owner.clone(),
             )
-            .await;
+            .await);
         }
         Err(err) => {
             let error = crate::cli::turn::turn_failure_reporting::turn_failure_diagnostic(&err);
             return Err(AppServerFailure::turn_failed(error));
         }
     };
-    let next_thread_id = match persist_app_server_turn(
-        ctx.auth_profile.as_deref(),
-        model.as_deref(),
-        &thread_id,
-        &message,
-        &mut sr,
-        turn_start,
-        Some(&execution_lease),
-    ) {
-        Ok(next_thread_id) => next_thread_id,
-        Err(failure) => {
-            {
-                let mut guard = state.lock().await;
-                publish_committed_session_authority(&mut guard, &failure);
+    let terminal = if let (Some(_), Some(owner)) = (action_id, auth_owner) {
+        if !owner.is_current() {
+            return Ok(TurnOutcome::Deferred(ACTION_CREDENTIALS_UNAVAILABLE));
+        }
+        match sr.observed_run_terminal.take().filter(|terminal| {
+            matches_action_terminal(
+                &thread_id,
+                sr.chat_action_admitted,
+                sr.session_id.as_deref(),
+                sr.run_id.as_deref(),
+                terminal,
+            )
+        }) {
+            Some(terminal) => Some(terminal),
+            None => {
+                drop(execution_lease);
+                return Ok(follow_action(
+                    &ctx.api,
+                    &writer,
+                    observation::Observation {
+                        thread_id: &thread_id,
+                        action_id: &turn_id,
+                        stop: &cancel,
+                        admitted: sr.chat_action_admitted,
+                    },
+                    owner,
+                )
+                .await);
             }
+        }
+    } else {
+        None
+    };
+    let local_projection = match local_projection_error {
+        Some(error) => Err(AppServerFailure::local_workspace(
+            SESSION_PERSISTENCE_FAILED_CODE,
+            error,
+        )),
+        None => persist_app_server_turn(
+            ctx.auth_profile.as_deref(),
+            model.as_deref(),
+            &thread_id,
+            &message,
+            &mut sr,
+            turn_start,
+            Some(&execution_lease),
+        ),
+    };
+    let (next_thread_id, refresh_thread) = match local_projection {
+        Ok(next_thread_id) => (next_thread_id, false),
+        Err(failure) if terminal.is_some() => {
+            // Local projection repair must not change the Server's terminal.
+            let _ = write_notification(
+                &writer,
+                "error",
+                turn_failure_params(&failure, &turn_id, &thread_id),
+            )
+            .await;
+            (thread_id.clone(), true)
+        }
+        Err(failure) => {
+            let mut guard = state.lock().await;
+            publish_committed_session_authority(&mut guard, &failure);
             return Err(failure);
         }
     };
@@ -1145,17 +1286,28 @@ async fn run_turn(
         )
         .await?;
     }
+    if let Some(terminal) = terminal {
+        return Ok(project_confirmed_action(
+            &writer,
+            next_thread_id,
+            &terminal,
+            &sr.recorded_run_output,
+            refresh_thread,
+        )
+        .await);
+    }
     write_turn_output(
         &writer,
         Some(&sr.full_text),
         Some((sr.prompt_tokens, sr.completion_tokens)),
     )
     .await?;
-    Ok(TurnOutcome::Terminal(turn_completed_params(
-        &turn_id,
-        &next_thread_id,
-        "completed",
-    )))
+    Ok(TurnOutcome::Terminal {
+        thread_id: next_thread_id,
+        status: DurableRunTerminalStatus::Completed,
+        error: None,
+        refresh_thread,
+    })
 }
 
 fn begin_turn(
@@ -1269,7 +1421,7 @@ async fn resume_server_thread(
     state: &Arc<Mutex<AppState>>,
     session_id: String,
     developer_instructions: Option<String>,
-    scoped_auth: Option<&(String, CliOwnerAuthSnapshot)>,
+    scoped_owner: Option<&CliOwnerAuthSnapshot>,
 ) -> Result<String, AppServerFailure> {
     {
         let guard = state.lock().await;
@@ -1280,23 +1432,10 @@ async fn resume_server_thread(
             ));
         }
     }
-    // An ACK requires the canonical Session and its ResumeBundle.
-    if let Some((token, owner)) = scoped_auth {
-        let (restored, _) =
-            crate::cli::session::session_restore_client::fetch_cloud_session_snapshot_with_bearer(
-                api,
-                &session_id,
-                token,
-                Some(owner),
-                false,
-            )
-            .await
-            .map_err(AppServerFailure::turn_failed)?;
-        if restored.is_none_or(|session| session.resume_bundle.is_none()) {
-            return Err(AppServerFailure::turn_failed(format!(
-                "Server session {session_id} has no restorable canonical state"
-            )));
-        }
+    if let Some(owner) = scoped_owner {
+        // The Server will resolve canonical Context at admission. Binding
+        // needs only the owned Session, including before its first turn.
+        bind_action_session(api, owner, &session_id).await?;
     } else {
         let routing = crate::cli::one_shot_session_routing::resolve_one_shot_session_routing(
             api,
@@ -1319,6 +1458,69 @@ async fn resume_server_thread(
         session_id,
         developer_instructions,
     )
+}
+
+async fn bind_action_session(
+    api: &astra_thin_client::ThinClient,
+    owner: &CliOwnerAuthSnapshot,
+    session_id: &str,
+) -> Result<(), AppServerFailure> {
+    if !astra_thin_client::paths::is_safe_path_segment(session_id) {
+        return Err(AppServerFailure::turn_failed("Invalid Server session ID"));
+    }
+    astra_services::validate_persisted_session_id(session_id)
+        .map_err(AppServerFailure::turn_failed)?;
+    let api = api.clone().without_bearer_provider();
+    let auth = session_runtime::AdmittedAuth::Owner(owner.clone());
+    let credentials_unavailable = AppServerFailure::action_credentials_unavailable;
+    let mut bearer = auth
+        .access_token(&api, None)
+        .await
+        .ok_or_else(credentials_unavailable)?;
+    let session = match api.get_session(Some(&bearer), session_id).await {
+        Err(astra_thin_client::ThinClientError::Api { status, .. }) if status.as_u16() == 401 => {
+            bearer = auth
+                .access_token(&api, Some(&bearer))
+                .await
+                .ok_or_else(credentials_unavailable)?;
+            api.get_session(Some(&bearer), session_id).await
+        }
+        result => result,
+    }
+    .map_err(|error| AppServerFailure::turn_failed(error.to_string()))?;
+    if !owner.is_current() {
+        return Err(credentials_unavailable());
+    }
+    let invalid_session =
+        || AppServerFailure::turn_failed("Server did not confirm the requested Session");
+    if session["session_id"] != session_id {
+        return Err(invalid_session());
+    }
+    match session["status"].as_str() {
+        Some("active") => return Ok(()),
+        None | Some("deleting") => return Err(invalid_session()),
+        _ => {}
+    }
+    // Preserve explicit reopen for a non-active Session using the existing
+    // lifecycle update with its deletion and ownership fence.
+    let reopened = api
+        .update_session(
+            Some(&bearer),
+            session_id,
+            &astra_thin_client::SessionUpdateRequest {
+                status: Some("active".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|error| AppServerFailure::turn_failed(error.to_string()))?;
+    if !owner.is_current() {
+        return Err(credentials_unavailable());
+    }
+    if reopened["session_id"] != session_id || reopened["status"] != "active" {
+        return Err(invalid_session());
+    }
+    Ok(())
 }
 
 fn interrupt_matching_turn(state: &AppState, params: &Value) -> Result<Option<String>, String> {
@@ -1565,6 +1767,18 @@ fn approval_response_from_params(params: &Value) -> Result<ApprovalResponse, Str
     }
 }
 
+async fn warn_unconfirmed_tool_outcomes(writer: &JsonWriter, turn_id: &str) {
+    let _ = write_notification(
+        writer,
+        "warning",
+        serde_json::json!({
+            "turnId": turn_id,
+            "message": "Some tool outcomes are unconfirmed. The original operations may have run.",
+        }),
+    )
+    .await;
+}
+
 async fn write_admitted(writer: &JsonWriter, thread_id: &str, turn_id: &str) -> Result<(), String> {
     write_notification(
         writer,
@@ -1572,6 +1786,20 @@ async fn write_admitted(writer: &JsonWriter, thread_id: &str, turn_id: &str) -> 
         serde_json::json!({"threadId":thread_id, "turnId":turn_id}),
     )
     .await
+}
+
+async fn project_confirmed_action(
+    writer: &JsonWriter,
+    thread_id: String,
+    terminal: &DurableRunTerminal,
+    output: &RecordedRunOutput,
+    refresh_thread: bool,
+) -> TurnOutcome {
+    let delivery = write_turn_output(writer, output.text.as_deref(), output.usage).await;
+    if let Err(error) = &delivery {
+        tracing::debug!(%error, "confirmed chat action output unavailable");
+    }
+    TurnOutcome::from_run(thread_id, terminal, refresh_thread || delivery.is_err())
 }
 
 async fn write_turn_output(
@@ -1955,6 +2183,77 @@ mod tests {
         assert_eq!(responses[1]["result"]["ok"], true);
         assert_eq!(live_rx.await.unwrap(), ApprovalResponse::AllowOnce);
         assert!(state.lock().await.pending_approvals.is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmed_completion_requests_refresh_after_one_failed_output_write() {
+        use astra_turn_core::chat_turn_sse_dispatch::{
+            RecordedRunOutput, durable_run_terminal_from_event,
+        };
+        use serde_json::{Value, json};
+
+        let terminal = durable_run_terminal_from_event(&json!({
+            "type": "run_finished", "run_id": "run-1", "status": "completed", "owner_generation": 1,
+        }))
+        .unwrap()
+        .unwrap();
+        let output = RecordedRunOutput {
+            text: Some("Saved answer".into()),
+            usage: Some((23, 7)),
+        };
+        for failed_method in [
+            None,
+            Some("item/completed"),
+            Some("thread/tokenUsage/updated"),
+        ] {
+            let mut fail_once = failed_method;
+            let notifications = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let captured = notifications.clone();
+            let writer = JsonWriter::start(move |line| {
+                let event: Value = serde_json::from_str(line).unwrap();
+                if fail_once.is_some_and(|method| event["method"] == method) {
+                    fail_once = None;
+                    return Err("fixture output unavailable for one write".to_owned());
+                }
+                captured.lock().unwrap().push(event);
+                Ok(())
+            });
+            let outcome = super::project_confirmed_action(
+                &writer,
+                "session-1".into(),
+                &terminal,
+                &output,
+                false,
+            )
+            .await;
+            let state = Mutex::new(AppState::default());
+            super::finish_turn_task(&state, &writer, "session-1", "action-1", Ok(outcome)).await;
+            let received = notifications.lock().unwrap();
+            let completed = received.last().unwrap();
+            assert_eq!(completed["method"], "turn/completed");
+            assert_eq!(completed["params"]["status"], "completed");
+            assert!(completed["params"].get("error").is_none());
+            assert_eq!(completed["params"]["turn"]["id"], "action-1");
+            assert_eq!(
+                completed["params"]["refreshThread"].as_bool(),
+                failed_method.map(|_| true)
+            );
+            match failed_method {
+                None => {
+                    assert_eq!(received.len(), 3);
+                    assert_eq!(received[0]["params"]["item"]["text"], "Saved answer");
+                    assert_eq!(
+                        received[1]["params"]["tokenUsage"]["last"]["outputTokens"],
+                        7
+                    );
+                }
+                Some("item/completed") => assert_eq!(received.len(), 1),
+                Some(_) => {
+                    assert_eq!(received.len(), 2);
+                    assert_eq!(received[0]["params"]["item"]["text"], "Saved answer");
+                }
+            }
+        }
     }
 
     #[tokio::test]
