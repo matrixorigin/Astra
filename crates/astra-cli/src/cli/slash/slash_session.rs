@@ -1362,6 +1362,9 @@ async fn apply_restored_session(
     if use_server_canonical && !restored_owner.is_current() {
         return Err("Server restore owner changed before local workspace publication".into());
     }
+    let saved_model = state
+        .model_preference_for_rebind(Some(&restored.session_id))
+        .await;
     persist_resumed_workspace_metadata(
         &restored,
         local_turn_count,
@@ -1384,13 +1387,18 @@ async fn apply_restored_session(
     if let Some(mode) = restored_permission_mode {
         state.perm_manager.set_mode(mode);
     }
-    // Restored effective selection is a baseline, not a new explicit request.
-    if !matches!(
-        state.cli_context.requested_model_policy,
-        Some(astra_turn_types::RequestedModelPolicy::Fixed { .. })
-    ) {
-        state.model = normalize_model_override(restored.model.as_deref())
-            .map(|model| model.to_string().into());
+    // Only an explicit user preference may become a fixed request.
+    if let Some(choice) = saved_model {
+        state.apply_saved_model(choice);
+    } else {
+        state.drop_previous_model_preference();
+        if !matches!(
+            state.cli_context.requested_model_policy,
+            Some(astra_turn_types::RequestedModelPolicy::Fixed { .. })
+        ) {
+            state.model = normalize_model_override(restored.model.as_deref())
+                .map(|model| model.to_string().into());
+        }
     }
     apply_prepared_workspace_restore(state, &prepared_workspace);
 
@@ -3141,6 +3149,58 @@ mod resume_tests {
             Some("chosen-offering")
         );
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn authenticated_resume_uses_the_session_choice_after_the_local_default_changes() {
+        let (_tmp, _dir) = crate::tests::isolated_sessions_dir();
+        let _credentials = crate::tests::isolate_credentials();
+        let session_id = "resume-model-choice";
+        write_profile_with_token(session_id);
+        let server = MockServer::start().await;
+        mock_canonical_resume(&server, session_id, 1).await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let start = || {
+            let mut state = SessionState::default();
+            state.initialize_model_preferences(&api).unwrap();
+            state
+        };
+        let mut first = start();
+        first.set_session_id(session_id);
+        first
+            .remember_model_selection(Some(&"kimi".into()))
+            .unwrap();
+        start()
+            .remember_model_selection(Some(&"deepseek".into()))
+            .unwrap();
+        let mut resumed = start();
+        assert_eq!(resumed.model.as_deref(), Some("deepseek"));
+        restore_session_into_state(session_id, None, &api, &mut resumed)
+            .await
+            .unwrap();
+        assert_eq!(resumed.model.as_deref(), Some("kimi"));
+        assert!(matches!(resumed.cli_context.requested_model_policy,
+            Some(astra_turn_types::RequestedModelPolicy::Fixed { selector:
+                astra_turn_types::ModelSelector::ConfiguredName { ref model_name, .. } }) if model_name == "kimi"));
+        server.verify().await;
+        server.reset().await;
+        mock_canonical_resume(&server, session_id, 1).await;
+        first.remember_model_selection(None).unwrap();
+        let mut second = start();
+        second.set_session_id("other-session");
+        second
+            .remember_model_selection(Some(&"deepseek".into()))
+            .unwrap();
+        let mut resumed = start();
+        assert_eq!(resumed.model.as_deref(), Some("deepseek"));
+        restore_session_into_state(session_id, None, &api, &mut resumed)
+            .await
+            .unwrap();
+        assert!(matches!(
+            resumed.cli_context.requested_model_policy,
+            Some(astra_turn_types::RequestedModelPolicy::Inherit)
+        ));
     }
 
     #[serial_test::serial]

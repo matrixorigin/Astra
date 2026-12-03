@@ -985,14 +985,21 @@ pub(crate) async fn ensure_state_default_model(
         return Ok(Some(selection.name.clone()));
     }
     if let Some(model) = normalize_model_override(state.model.as_deref()).map(str::to_string) {
+        let pinned = state.pinned_model_offering();
         match resolve_server_model_selection(
             api,
             token,
-            &model,
+            pinned.unwrap_or(&model),
             astra_core::model_wire::purpose::ModelCatalogPurpose::Chat,
         )
         .await
         {
+            Ok(selection) if pinned.is_some_and(|id| id != selection.offering_id) => {
+                return Err(astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::InvalidRequest,
+                    "The saved model offering is unavailable. Select another with /model.",
+                ));
+            }
             Ok(mut selection) => {
                 selection.name = model.clone();
                 state.model = Some(super::session_state::SessionModelChoice::Selected(
@@ -1006,6 +1013,7 @@ pub(crate) async fn ensure_state_default_model(
                     );
                 }
             }
+            Err(error) if pinned.is_some() => return Err(error),
             Err(error) => {
                 tracing::warn!(
                     target: "astra_cli::model_selection",
@@ -3076,6 +3084,46 @@ mod tests {
         assert!(
             error.message.contains("cursor without offerings"),
             "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_picker_offering_preserves_identity_with_duplicate_names() {
+        use astra_turn_types::{ModelSelector, RequestedModelPolicy};
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(catalog_page(vec![
+                catalog_entry("first", "shared", true, 32_000),
+                catalog_entry("second", "shared", true, 96_000),
+                catalog_entry("unrelated", "removed-id", true, 32_000),
+            ])))
+            .mount(&mock)
+            .await;
+        let api = astra_thin_client::ThinClient::new(&mock.uri(), None).unwrap();
+        let requested = |id: &str| {
+            let mut state = SessionState {
+                model: Some("shared(thinking:high)".into()),
+                ..Default::default()
+            };
+            state.cli_context.requested_model_policy = Some(RequestedModelPolicy::Fixed {
+                selector: ModelSelector::OfferingId {
+                    offering_id: id.to_owned(),
+                },
+            });
+            state
+        };
+        let mut state = requested("second");
+        let name = ensure_state_default_model(&api, "token", &mut state)
+            .await
+            .unwrap();
+        assert_eq!(name.as_deref(), Some("shared(thinking:high)"));
+        assert_eq!(state.model.as_ref().unwrap().offering_id(), Some("second"));
+        assert_eq!(state.context_budget.model_limit, 96_000);
+        assert!(
+            ensure_state_default_model(&api, "token", &mut requested("removed-id"))
+                .await
+                .is_err()
         );
     }
 

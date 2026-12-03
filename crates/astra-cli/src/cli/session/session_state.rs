@@ -291,6 +291,9 @@ pub(crate) struct SessionState {
     /// independent of `model`, which may be populated by default resolution.
     pub cli_context: CliContext,
     pub model: Option<SessionModelChoice>,
+    pub(crate) preference_writer: Option<crate::tui::file_writer::TuiFileWriter>,
+    pub(crate) model_preference_warning: Option<String>,
+    pub(crate) model_preferences: Option<super::model_preferences::InteractiveModelPreferences>,
     pub turn: u32,
     pub last_response: Option<String>,
     /// Session-scoped file edit journal — shared with ToolExecutors for undo.
@@ -561,6 +564,9 @@ impl Default for SessionState {
             session_name: None,
             cli_context: CliContext::default(),
             model: None,
+            preference_writer: None,
+            model_preference_warning: None,
+            model_preferences: None,
             turn: 0,
             last_response: None,
             file_journal: std::sync::Arc::new(std::sync::Mutex::new(

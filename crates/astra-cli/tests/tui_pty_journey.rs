@@ -61,6 +61,17 @@ impl PtyAstra {
         access_token: &str,
         launch_args: &[&str],
     ) -> Self {
+        let mut args = launch_args.to_vec();
+        args.extend(["--model", model]);
+        Self::spawn_with_args(home, api_url, access_token, &args)
+    }
+
+    fn spawn_with_args(
+        home: &std::path::Path,
+        api_url: &str,
+        access_token: &str,
+        launch_args: &[&str],
+    ) -> Self {
         let size = Winsize {
             ws_row: 30,
             ws_col: 100,
@@ -81,8 +92,6 @@ impl PtyAstra {
                 api_url,
                 "--profile",
                 "pty-journey",
-                "--model",
-                model,
                 "--no-instructions",
                 "interactive",
             ])
@@ -1593,6 +1602,87 @@ async fn deferred_plan_keeps_later_guidance_behind_earlier_messages() {
         astra.signal(nix::sys::signal::Signal::SIGHUP);
         assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
     }
+}
+
+fn save_picker_model(home: &std::path::Path, api_url: &str) -> std::path::PathBuf {
+    let mut first = PtyAstra::spawn(home, api_url);
+    first.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    first.paste_and_submit("/model");
+    first.wait_for("Select model", UI_TRANSITION_TIMEOUT);
+    first.write(b"test-model");
+    first.write(b"\r");
+    first.wait_for("Set model to test-model", UI_TRANSITION_TIMEOUT);
+    first.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(first.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+
+    let owners = std::fs::read_dir(home.join(".astra/sessions/v1/users")).unwrap();
+    owners
+        .flatten()
+        .filter_map(|owner| {
+            std::fs::read_dir(owner.path().join("model-preferences"))
+                .ok()?
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|p| p.extension().is_some_and(|ext| ext == "json"))
+        })
+        .next()
+        .expect("picker saved a model preference")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarted_cli_sends_the_offering_confirmed_in_the_picker() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::ToolThenComplete)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let preference = save_picker_model(home.path(), &mock.base_url);
+    let lock = std::fs::File::open(preference.with_extension("lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let mut next = PtyAstra::spawn_with_args(home.path(), &mock.base_url, "pty-journey-token", &[]);
+    next.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    next.paste_and_submit("use my selected model");
+    next.wait_for("Approval", UI_TRANSITION_TIMEOUT);
+    let requests = mock.received_requests();
+    let request = requests
+        .iter()
+        .find(|request| request["message"] == "use my selected model")
+        .unwrap();
+    assert_eq!(
+        request["requested_model_policy"],
+        serde_json::json!({
+            "mode": "fixed", "selector": {"kind": "offering_id", "offering_id": "offer-test-model"}
+        })
+    );
+    next.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(next.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_saved_model_preserves_the_picker_and_the_original_preference() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::ToolThenComplete)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let preference = save_picker_model(home.path(), &mock.base_url);
+    std::fs::write(&preference, b"invalid JSON").unwrap();
+    let mut recovered =
+        PtyAstra::spawn_with_args(home.path(), &mock.base_url, "pty-journey-token", &[]);
+    recovered.wait_for("Cannot read saved /model choice", UI_TRANSITION_TIMEOUT);
+    // With no usable default the CLI automatically opens the recovery picker.
+    recovered.wait_for("Select model", UI_TRANSITION_TIMEOUT);
+    recovered.write(b"test-model");
+    recovered.write(b"\r");
+    recovered.wait_for("Set model to test-model", UI_TRANSITION_TIMEOUT);
+    recovered.wait_for("could not be saved", UI_TRANSITION_TIMEOUT);
+    recovered.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(recovered.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+    assert_eq!(std::fs::read(&preference).unwrap(), b"invalid JSON");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

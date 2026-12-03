@@ -1083,11 +1083,12 @@ fn commit_session_auth_transition(
 ) -> bool {
     if let Some((config, version)) = prepared.runtime_config {
         // Publish the new local conversation only after credentials changed.
-        // Model preference may cross accounts; Offering and pricing may not.
+        // Discard the old Offering and reload interactive preferences for the new owner.
         state.model = state.model.as_deref().map(|name| name.to_string().into());
         state.agent_spawner = None;
         state.reset_for_new_session();
         state.clear_session_id();
+        state.reset_account_model_preference();
         state.ingestion_user_id = Some(account_id.to_owned());
         crate::cli::session::session_startup::apply_session_runtime_config(state, config, version);
     }
@@ -1183,6 +1184,7 @@ pub(crate) fn commit_browser_session_identity(
         state.reset_for_new_session();
         state.clear_session_id();
         state.model = None;
+        state.reset_account_model_preference();
     }
     state.ingestion_user_id = Some(user_id.to_owned());
     invalidate_identity_services(state);

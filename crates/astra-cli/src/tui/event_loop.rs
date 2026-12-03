@@ -123,6 +123,7 @@ enum ModelCatalogEffect {
         owner: crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
         attachment_epoch: u64,
         requested: Option<crate::cli::session::session_state::SessionModelChoice>,
+        pinned: Option<String>,
         model: Result<PostAuthModel, String>,
     },
     Ready {
@@ -1652,11 +1653,13 @@ fn apply_model_catalog_effect(
             owner,
             attachment_epoch,
             requested,
+            pinned,
             model,
         } => {
             if attachment_epoch == state.session_attachment_epoch
                 && owner.is_current()
                 && state.model == requested
+                && state.pinned_model_offering() == pinned.as_deref()
             {
                 let view_was_open = bottom_pane.has_active_view();
                 apply_model_after_auth(model, state, bottom_pane, chat_widget);
@@ -3031,6 +3034,7 @@ async fn load_model_after_auth(
     api: &astra_thin_client::ThinClient,
     token: &str,
     requested: Option<&str>,
+    pinned: Option<&str>,
 ) -> Result<PostAuthModel, String> {
     use crate::cli::session::session_runtime as runtime;
     let pinned_api = api.clone().without_bearer_provider();
@@ -3039,12 +3043,15 @@ async fn load_model_after_auth(
             .await
             .map_err(|error| error.to_string())?;
         return Ok(
-            match runtime::resolve_server_model_selection_from_catalog(name, &catalog) {
-                Ok(mut selection) => {
+            match runtime::resolve_server_model_selection_from_catalog(
+                pinned.unwrap_or(name),
+                &catalog,
+            ) {
+                Ok(mut selection) if pinned.is_none_or(|id| id == selection.offering_id) => {
                     selection.name = name.to_owned();
                     PostAuthModel::Selected(selection)
                 }
-                Err(_) => PostAuthModel::Choose(catalog),
+                _ => PostAuthModel::Choose(catalog),
             },
         );
     }
@@ -3131,6 +3138,7 @@ fn spawn_post_auth_sync(
     let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
     let attachment_epoch = state.session_attachment_epoch;
     let requested = state.model.clone();
+    let pinned = state.pinned_model_offering().map(str::to_owned);
     let baseline = crate::cli::cloud_sync::cloud_preference_snapshot(state);
     let cloud_tx = tx.clone();
     let cloud_owner = owner.clone();
@@ -3146,12 +3154,14 @@ fn spawn_post_auth_sync(
             .await;
     });
     tasks.spawn(async move {
-        let model = load_model_after_auth(&api, &token, requested.as_deref()).await;
+        let model =
+            load_model_after_auth(&api, &token, requested.as_deref(), pinned.as_deref()).await;
         let _ = tx
             .send(ModelCatalogEffect::PostAuthModel {
                 owner,
                 attachment_epoch,
                 requested,
+                pinned,
                 model,
             })
             .await;
@@ -3166,7 +3176,13 @@ async fn sync_default_model_after_auth(
     pane: &mut BottomPane,
     widget: &mut chat_widget::ChatWidget,
 ) -> Option<String> {
-    let result = load_model_after_auth(api, token, state.model.as_deref()).await;
+    let result = load_model_after_auth(
+        api,
+        token,
+        state.model.as_deref(),
+        state.pinned_model_offering(),
+    )
+    .await;
     apply_model_after_auth(result, state, pane, widget)
 }
 
@@ -9535,6 +9551,14 @@ fn surface_tui_file_write_errors(
 ) {
     while let Ok(event) = errors.try_recv() {
         let error = match event {
+            super::file_writer::TuiFileWriteEvent::ModelPreferenceFailed(error) => {
+                let detail = error.user_message();
+                if reported.insert(error) {
+                    chat_widget.commit_ephemeral_warning(format!("{detail}. You can keep chatting with your current model. Select it again with /model to retry saving."));
+                    frame_requester.schedule_frame();
+                }
+                continue;
+            }
             super::file_writer::TuiFileWriteEvent::Failed(error) => {
                 if !error.path.as_os_str().is_empty() {
                     state.session_persistence_error = Some(error.user_message());
@@ -9806,6 +9830,7 @@ pub(crate) async fn run_tui_session(
     bottom_pane.set_tips_enabled(astra_config::RuntimeConfig::cached().tui.show_tips());
     bottom_pane.set_session_attachment(state.session_id.as_deref(), state.session_attachment_epoch);
     bottom_pane.set_file_writer(file_writer.clone());
+    state.preference_writer = Some(file_writer.clone());
     // ── Enter TUI ───────────────────────────────────────────────────────
     let (draw_tx, draw_rx) = tokio::sync::mpsc::channel(1);
     let frame_requester = FrameRequester::new(draw_tx);
@@ -10127,6 +10152,10 @@ pub(crate) async fn run_tui_session(
     );
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result: Result<(), String> = 'main: loop {
+        if let Some(message) = state.model_preference_warning.take() {
+            chat_widget.commit_ephemeral_warning(message);
+            frame_requester.schedule_frame();
+        }
         // Preserve teardown when the event loop reports an error.
         macro_rules! loop_try {
             ($result:expr) => {
@@ -10492,6 +10521,9 @@ pub(crate) async fn run_tui_session(
                         server_agent_projection_sequence = None;
                         plan_task_projection_sequence = None;
                         let authenticated = result.is_ok();
+                        if let Err(error) = state.initialize_model_preferences(api) {
+                            chat_widget.commit_ephemeral_warning(error);
+                        }
                         spawn_post_auth_sync(&mut model_catalog_tasks, model_catalog_tx.clone(), api.clone(), prepared.token.clone(), profile.map(str::to_owned), &state);
                         model_catalog_loading = true;
                         match result {
@@ -10549,6 +10581,9 @@ pub(crate) async fn run_tui_session(
                                 plan_task_observer = crate::tui::plan_task_observer::PlanTaskObserver::new(api.clone(), profile, None);
                                 server_agent_projection_sequence = None;
                                 plan_task_projection_sequence = None;
+                                if let Err(error) = state.initialize_model_preferences(api) {
+                                    chat_widget.commit_ephemeral_warning(error);
+                                }
                                 spawn_post_auth_sync(&mut model_catalog_tasks, model_catalog_tx.clone(), api.clone(), token.clone(), profile.map(str::to_owned), &state);
                                 model_catalog_loading = true;
                                 match registration {
@@ -30327,6 +30362,122 @@ mod tests {
         observer.await.unwrap();
     }
 
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn model_picker_choice_survives_restart_and_other_sessions() {
+        use crate::cli::{
+            session::session_state::SessionState, slash::slash_session::restore_session_into_state,
+        };
+        use crate::tui::chat_widget::ChatWidget;
+        use astra_services::session_journal::{JournalEvent, JournalWriter};
+        let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
+        let _creds = crate::tests::isolate_credentials();
+        let _token = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let server = wiremock::MockServer::start().await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let session = format!("model-choice-{}", uuid::Uuid::new_v4());
+        let writer = JournalWriter::new(&session).unwrap();
+        writer
+            .append(&JournalEvent::session_start(Some(&session), None))
+            .unwrap();
+        writer
+            .append(&JournalEvent::turn(
+                Some(&session),
+                1,
+                Some("kimi"),
+                "hi",
+                "hi",
+                0,
+                15,
+                7,
+                8,
+            ))
+            .unwrap();
+        let start = || {
+            let mut state = SessionState::default();
+            state.initialize_model_preferences(&api).unwrap();
+            state
+        };
+        let mut first = start();
+
+        let mut pane = BottomPane::new();
+        let mut widget = ChatWidget::new("test");
+        slash_dispatch::apply_model_selection(
+            &mut first,
+            &mut pane,
+            &mut widget,
+            crate::cli::session::session_runtime::ServerModelSelection {
+                name: "kimi(thinking:high)".into(),
+                offering_id: "offer-kimi".into(),
+                context_window: None,
+                pricing: None,
+            },
+        );
+        first.set_session_id(session.clone());
+        first.remember_bound_session_model(&session);
+        let mut second = start();
+        assert_eq!(second.model.as_deref(), Some("kimi(thinking:high)"));
+        slash_dispatch::apply_requested_model(
+            &mut second,
+            &mut pane,
+            &mut widget,
+            Some("deepseek"),
+        );
+        let mut resumed = start();
+        assert_eq!(resumed.model.as_deref(), Some("deepseek"));
+        restore_session_into_state(&session, None, &api, &mut resumed)
+            .await
+            .unwrap();
+        assert_eq!(resumed.model.as_deref(), Some("kimi(thinking:high)"));
+        assert!(matches!(resumed.cli_context.requested_model_policy,
+            Some(astra_turn_types::RequestedModelPolicy::Fixed { selector:
+                astra_turn_types::ModelSelector::OfferingId { ref offering_id } }) if offering_id == "offer-kimi"));
+        let mut flagged = SessionState {
+            model: Some("flag-model".into()),
+            ..Default::default()
+        };
+        flagged.cli_context.select_model(Some("flag-model"));
+        flagged.initialize_model_preferences(&api).unwrap();
+        restore_session_into_state(&session, None, &api, &mut flagged)
+            .await
+            .unwrap();
+        assert_eq!(flagged.model.as_deref(), Some("flag-model"));
+        assert_eq!(start().model.as_deref(), Some("deepseek"));
+
+        let mut other_deployment = SessionState::default();
+        let other_api = astra_thin_client::ThinClient::new("https://other.invalid", None).unwrap();
+        other_deployment
+            .initialize_model_preferences(&other_api)
+            .unwrap();
+        assert!(other_deployment.model.is_none());
+
+        slash_dispatch::apply_requested_model(&mut second, &mut pane, &mut widget, None);
+        assert!(start().model.is_none());
+        restore_session_into_state(&session, None, &api, &mut resumed)
+            .await
+            .unwrap();
+        assert_eq!(resumed.model.as_deref(), Some("kimi(thinking:high)"));
+
+        {
+            let _other_account =
+                crate::cli::cli_config::cli_utils::install_cli_profile_identity_for_test(
+                    "other",
+                    Some("other-account"),
+                )
+                .unwrap();
+            assert!(start().model.is_none());
+            let old_model = resumed.model.clone();
+            slash_dispatch::apply_requested_model(
+                &mut resumed,
+                &mut pane,
+                &mut widget,
+                Some("stale"),
+            );
+            assert_eq!(resumed.model, old_model);
+            assert!(start().model.is_none());
+        }
+    }
+
     #[test]
     #[serial_test::serial]
     fn personal_responses_picker_allows_unverified_efforts() {
@@ -31872,7 +32023,12 @@ mod tests {
         state.model = Some("old-model".into());
         let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
         let requested = state.model.clone();
-        let mut pending = Box::pin(load_model_after_auth(&api, "token", Some("old-model")));
+        let mut pending = Box::pin(load_model_after_auth(
+            &api,
+            "token",
+            Some("old-model"),
+            None,
+        ));
         tokio::select! {
             _ = &mut pending => panic!("catalog response is held"),
             ready = tokio::time::timeout(Duration::from_secs(10),reached.notified()) => ready.unwrap(),
@@ -31891,6 +32047,7 @@ mod tests {
                 owner,
                 attachment_epoch: state.session_attachment_epoch,
                 requested,
+                pinned: None,
                 model,
             },
             &mut state,
@@ -33135,7 +33292,7 @@ mod tests {
             session_state::{SessionModelChoice, SessionState},
         };
         let _creds = crate::tests::isolate_credentials();
-        for stale in ["identity", "session", "choice"] {
+        for stale in ["identity", "session", "choice", "same-name-new-selector"] {
             let _identity =
                 install_cli_profile_identity_for_test("default", Some("alice")).unwrap();
             let owner = cli_owner_auth_snapshot();
@@ -33152,13 +33309,23 @@ mod tests {
             if stale == "choice" {
                 state.model = Some(SessionModelChoice::Requested("new-choice".into()));
             }
+            let requested = if stale == "same-name-new-selector" {
+                // The user typed the same name while discovery for a saved Offering was pending.
+                state.model = Some(SessionModelChoice::Requested("old-default".into()));
+                state.cli_context.select_model(Some("old-default"));
+                state.model.clone()
+            } else {
+                None
+            };
+            let expected = state.model.clone();
             let mut pane = BottomPane::new();
             let mut widget = chat_widget::ChatWidget::new("");
             apply_model_catalog_effect(
                 ModelCatalogEffect::PostAuthModel {
                     owner,
                     attachment_epoch: epoch,
-                    requested: None,
+                    requested,
+                    pinned: (stale == "same-name-new-selector").then(|| "old-offering".to_owned()),
                     model: Ok(PostAuthModel::Selected(ServerModelSelection {
                         name: "old-default".into(),
                         context_window: Some(8192),
@@ -33170,7 +33337,7 @@ mod tests {
                 &mut pane,
                 &mut widget,
             );
-            assert_ne!(state.model.as_deref(), Some("old-default"));
+            assert_eq!(state.model, expected);
             assert!(widget.history().is_empty());
         }
     }
