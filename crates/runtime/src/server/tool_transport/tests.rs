@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use super::super::tool_execution_binding::{
@@ -128,6 +129,7 @@ struct StaticEdgeDispatch {
     admission_error: Option<astra_services::multi_agent::EdgeDispatchAdmissionError>,
     wait_error: bool,
     cancel_on_empty_wait: Option<Arc<CancellationToken>>,
+    cancel_before_wait_receipt: Option<Arc<CancellationToken>>,
     expire_hangs: bool,
     completed_after_timeout: bool,
     inspection_reads: AtomicUsize,
@@ -137,6 +139,7 @@ struct StaticEdgeDispatch {
     on_direct_claim: Option<Box<dyn Fn() + Send + Sync>>,
     receipt_result: Result<bool, &'static str>,
     fail_result: Result<bool, &'static str>,
+    settlement_delay: Duration,
     unconfirmed_direct_settlements: AtomicUsize,
 }
 
@@ -155,6 +158,7 @@ impl Default for StaticEdgeDispatch {
             admission_error: None,
             wait_error: false,
             cancel_on_empty_wait: None,
+            cancel_before_wait_receipt: None,
             expire_hangs: false,
             completed_after_timeout: false,
             inspection_reads: AtomicUsize::new(0),
@@ -164,6 +168,7 @@ impl Default for StaticEdgeDispatch {
             on_direct_claim: None,
             receipt_result: Ok(true),
             fail_result: Ok(true),
+            settlement_delay: Duration::ZERO,
             unconfirmed_direct_settlements: AtomicUsize::new(0),
         }
     }
@@ -184,14 +189,15 @@ impl StaticEdgeDispatch {
         }
     }
 
-    fn terminal_admission(output: &str) -> Self {
+    fn terminal_admission(request: &ToolExecutionRequest, output: &str) -> Self {
+        let plan = EdgeBoundExecutionPlan::try_from_request(request).unwrap();
         let result = astra_thin_client::ToolResultRequest::new_with_hash(
             astra_thin_client::ToolResultRequestParts {
-                session_id: "session-1".to_string(),
-                run_id: "run-1".to_string(),
-                turn_chain_id: "turn-chain-1".to_string(),
-                request_id: "call-1".to_string(),
-                edge_agent_id: "edge-selected".to_string(),
+                session_id: request.session_id.clone(),
+                run_id: request.run_id.clone(),
+                turn_chain_id: request.turn_chain_id.clone(),
+                request_id: plan.dispatch_request_id().into(),
+                edge_agent_id: request.executor.executor_id.clone(),
                 status: "completed".to_string(),
                 output: output.to_string(),
                 duration_ms: 0,
@@ -326,6 +332,9 @@ impl astra_services::multi_agent::EdgeDispatchService for StaticEdgeDispatch {
             edge_agent_id.to_owned(),
             result_json.to_owned(),
         ));
+        if !self.settlement_delay.is_zero() {
+            tokio::time::sleep(self.settlement_delay).await;
+        }
         self.receipt_result.map_err(Into::into)
     }
 
@@ -339,6 +348,9 @@ impl astra_services::multi_agent::EdgeDispatchService for StaticEdgeDispatch {
             .lock()
             .expect("failed dispatches lock")
             .push((identity.request_id.clone(), reason.to_string()));
+        if !self.settlement_delay.is_zero() {
+            tokio::time::sleep(self.settlement_delay).await;
+        }
         self.fail_result.map_err(str::to_owned)
     }
 
@@ -407,8 +419,17 @@ impl astra_services::multi_agent::EdgeDispatchService for StaticEdgeDispatch {
     async fn wait_result(
         &self,
         identity: &EdgeDispatchIdentity,
-        _timeout: Option<std::time::Duration>,
+        timeout: Option<std::time::Duration>,
     ) -> Result<Option<String>, String> {
+        if let Some(cancel) = &self.cancel_before_wait_receipt
+            && !timeout.is_some_and(|timeout| timeout.is_zero())
+        {
+            cancel.cancel();
+            return std::future::pending().await;
+        }
+        if timeout.is_some_and(|timeout| timeout.is_zero()) && !self.settlement_delay.is_zero() {
+            tokio::time::sleep(self.settlement_delay).await;
+        }
         if self.wait_error {
             return Err("database observation failed".into());
         }
@@ -427,7 +448,13 @@ impl astra_services::multi_agent::EdgeDispatchService for StaticEdgeDispatch {
                 run_id: identity.run_id.clone(),
                 turn_chain_id: identity.turn_chain_id.clone(),
                 request_id: identity.request_id.clone(),
-                edge_agent_id: "edge-selected".to_string(),
+                edge_agent_id: self
+                    .inserted_edge_agent_ids
+                    .lock()
+                    .unwrap()
+                    .first()
+                    .expect("the static route has an admitted executor")
+                    .clone(),
                 status: self.result_status.to_string(),
                 output: if self.result_status == "completed" {
                     "ledger-result".to_string()
@@ -1402,7 +1429,7 @@ async fn boundary_execution_uses_frozen_route_without_recomputing() {
     let boundary = ToolRouteBoundary::new(request, ToolExecutionRouteKind::Unsupported);
 
     let result = service
-        .execute_boundary_with_cancel(&boundary, &local, None)
+        .execute_boundary_with_cancel(&boundary, &local, None, None)
         .await;
 
     assert!(result.is_error, "{result:?}");
@@ -3129,7 +3156,7 @@ async fn approved_provider_runner_dispatch_reaches_real_bash_with_process_grant(
     server.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn direct_claim_cannot_enqueue_on_a_replacement_socket() {
     use astra_server_types::edge_connection_pool::EdgeConnectionPool;
 
@@ -3154,6 +3181,7 @@ async fn direct_claim_cannot_enqueue_on_a_replacement_socket() {
         on_direct_claim: Some(Box::new(move || {
             register(&pool_on_claim, replacement_tx.clone())
         })),
+        settlement_delay: Duration::from_secs(1),
         ..StaticEdgeDispatch::default()
     });
     let service = ToolExecutionService::builder()
@@ -3176,13 +3204,15 @@ async fn direct_claim_cannot_enqueue_on_a_replacement_socket() {
     );
     request.args = json!({"path":"notes.txt"});
     let result = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        Duration::from_millis(300),
         service.execute(request, &CountingLocalTransport::new()),
     )
     .await
-    .expect("changing the selected connection must reject before sending");
+    .expect("non-delivery stays known even when its durable receipt stalls");
     assert!(result.is_error);
-    assert_eq!(result.metadata.unwrap()["execution_started"], false);
+    let fields = result.metadata.unwrap();
+    assert_eq!(fields["execution_fact"], "not_executed");
+    assert_eq!(fields["dispatch_receipt_unconfirmed"], true);
     assert!(original_rx.try_recv().is_err());
     assert!(replacement_rx.try_recv().is_err());
     let receipts = dispatch.delivered_receipts.lock().unwrap();
@@ -3531,11 +3561,6 @@ async fn completed_authorized_dispatch_replays_without_provider_reauthorization(
         None,
         tx,
     );
-    let dispatch = Arc::new(StaticEdgeDispatch::terminal_admission("durable-result"));
-    let service = ToolExecutionService::builder()
-        .edge_connection_pool(pool)
-        .edge_dispatch_service(dispatch)
-        .build();
     let mut tool_request = request(
         "bash",
         WorkspaceBinding::edge_workspace("Runner", "/workspace", WorkspaceAuthority::ReadWrite),
@@ -3556,6 +3581,14 @@ async fn completed_authorized_dispatch_replays_without_provider_reauthorization(
     ));
     tool_request.runtime_edge_dispatch_authorization_required = true;
 
+    let dispatch = Arc::new(StaticEdgeDispatch::terminal_admission(
+        &tool_request,
+        "durable-result",
+    ));
+    let service = ToolExecutionService::builder()
+        .edge_connection_pool(pool)
+        .edge_dispatch_service(dispatch)
+        .build();
     let result = service
         .execute(tool_request, &CountingLocalTransport::new())
         .await;
@@ -3686,7 +3719,6 @@ async fn replayed_authorized_provider_executor_without_context_fails_before_disp
 #[tokio::test]
 async fn terminal_durable_dispatch_replays_without_socket_redispatch() {
     let pool = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
-    let dispatch = Arc::new(StaticEdgeDispatch::terminal_admission("durable-result"));
     let (tx, mut rx) =
         tokio::sync::mpsc::channel::<astra_server_types::edge_connection_pool::EdgeOutbound>(1);
     pool.register_with_capabilities(
@@ -3698,29 +3730,30 @@ async fn terminal_durable_dispatch_replays_without_socket_redispatch() {
         None,
         tx,
     );
+    let tool_request = request(
+        "bash",
+        WorkspaceBinding::edge_workspace(
+            "MacBook Pro",
+            "/Users/test/project",
+            WorkspaceAuthority::ReadWrite,
+        ),
+        ExecutorBinding::edge_agent(
+            "edge-selected",
+            "MacBook Pro",
+            ToolTransportKind::EdgeWs,
+            ExecutorStatus::Online,
+        ),
+    );
+    let dispatch = Arc::new(StaticEdgeDispatch::terminal_admission(
+        &tool_request,
+        "durable-result",
+    ));
     let service = ToolExecutionService::builder()
         .edge_connection_pool(pool)
         .edge_dispatch_service(dispatch)
         .build();
-
     let result = service
-        .execute(
-            request(
-                "bash",
-                WorkspaceBinding::edge_workspace(
-                    "MacBook Pro",
-                    "/Users/test/project",
-                    WorkspaceAuthority::ReadWrite,
-                ),
-                ExecutorBinding::edge_agent(
-                    "edge-selected",
-                    "MacBook Pro",
-                    ToolTransportKind::EdgeWs,
-                    ExecutorStatus::Online,
-                ),
-            ),
-            &CountingLocalTransport::new(),
-        )
+        .execute(tool_request, &CountingLocalTransport::new())
         .await;
 
     assert!(!result.is_error, "{result:?}");
@@ -3909,6 +3942,93 @@ async fn edge_ws_result_preserves_tool_result_fields() {
     assert_eq!(metadata["transport"], "edge_ws");
     assert_eq!(metadata["exit_code"], 7);
     assert_eq!(metadata["result_class"], "execution_error");
+}
+
+#[tokio::test]
+async fn edge_ws_cancel_after_enqueue_preserves_the_receipt_or_effect_risk() {
+    for (tool_name, args, side_effects_maybe, receipt_available) in [
+        ("list_dir", json!({"path": "."}), false, true),
+        ("list_dir", json!({"path": "."}), false, false),
+        ("bash", json!({"command": "touch file"}), true, false),
+    ] {
+        let pool = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        pool.register_with_capabilities(
+            "user-1",
+            "edge-selected",
+            Some("MacBook Pro".into()),
+            Some("/Users/test/project".into()),
+            Some(edge_runtime_environment_advertisement("edge-selected")),
+            None,
+            tx,
+        );
+        let service = ToolExecutionService::builder()
+            .edge_connection_pool(pool)
+            .edge_dispatch_service(Arc::new(StaticEdgeDispatch {
+                return_result: receipt_available,
+                ..Default::default()
+            }))
+            .build();
+        let mut request = request(
+            tool_name,
+            WorkspaceBinding::edge_workspace(
+                "MacBook Pro",
+                "/Users/test/project",
+                WorkspaceAuthority::ReadWrite,
+            ),
+            ExecutorBinding::edge_agent(
+                "edge-selected",
+                "MacBook Pro",
+                ToolTransportKind::EdgeWs,
+                ExecutorStatus::Online,
+            ),
+        );
+        request.args = args;
+        let cancel = Arc::new(CancellationToken::new());
+        let cancel_for_task = cancel.clone();
+        let handle = tokio::spawn(async move {
+            service
+                .execute_with_cancel(
+                    request,
+                    &CountingLocalTransport::new(),
+                    Some(cancel_for_task),
+                )
+                .await
+        });
+
+        let mut queued = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("direct delivery should queue the admitted request")
+            .expect("Edge connection should remain live");
+        queued.mark_attempted();
+        cancel.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("cancelled delivery should resolve")
+            .unwrap();
+        if receipt_available {
+            assert!(!result.is_error, "{result:?}");
+            assert_eq!(result.output, "ledger-result");
+            assert_eq!(result.metadata.unwrap()["transport"], "edge_ws");
+            continue;
+        }
+        assert!(result.is_error, "{result:?}");
+        let output: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(output["status"], "cancelled");
+        assert_eq!(output["executed"], Value::Null);
+        assert_eq!(output["execution_fact"], "unknown");
+        assert_eq!(output["side_effects_maybe"], side_effects_maybe);
+        let metadata = result.metadata.expect("uncertain delivery metadata");
+        assert_eq!(metadata["error_kind"], "cancelled");
+        assert_eq!(metadata["transport"], "edge_ws");
+        assert_eq!(metadata["execution_fact"], "unknown");
+        assert_eq!(
+            metadata["side_effects_maybe"], side_effects_maybe,
+            "{tool_name}"
+        );
+        assert_eq!(metadata["retryable"], false);
+        assert!(!metadata.contains_key("execution_started"));
+    }
 }
 
 #[tokio::test]
@@ -4610,6 +4730,67 @@ async fn edge_dispatch_timeout_racing_cancellation_still_expires_the_pending_rel
     assert_eq!(local.calls(), 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn relay_cancellation_recovers_an_exact_result_within_the_settlement_budget() {
+    for (return_result, delay_ms, recovers_receipt) in [
+        (true, 0, true),
+        (false, 0, false),
+        (true, 150, false),
+        (true, 500, false),
+    ] {
+        let cancel = Arc::new(CancellationToken::new());
+        let dispatch = Arc::new(StaticEdgeDispatch {
+            return_result,
+            fail_result: Ok(false),
+            settlement_delay: Duration::from_millis(delay_ms),
+            cancel_before_wait_receipt: Some(cancel.clone()),
+            ..Default::default()
+        });
+        let service = ToolExecutionService::builder()
+            .edge_dispatch_service(dispatch.clone())
+            .edge_registry_service(Arc::new(StaticEdgeRegistry {
+                agents: vec![edge_agent_record("edge-selected")],
+            }))
+            .build();
+        let local = CountingLocalTransport::new();
+        let result = tokio::time::timeout(
+            Duration::from_millis(300),
+            service.execute_with_cancel(
+                request(
+                    "list_dir",
+                    WorkspaceBinding::edge_workspace(
+                        "MacBook Pro",
+                        "/Users/test/project",
+                        WorkspaceAuthority::ReadWrite,
+                    ),
+                    ExecutorBinding::edge_agent(
+                        "edge-selected",
+                        "MacBook Pro",
+                        ToolTransportKind::EdgeWs,
+                        ExecutorStatus::Online,
+                    ),
+                ),
+                &local,
+                Some(cancel),
+            ),
+        )
+        .await
+        .expect("the cancellation write and exact receipt read share one deadline");
+
+        assert_eq!(dispatch.failed_dispatches.lock().unwrap().len(), 1);
+        assert_eq!(local.calls(), 0);
+        assert_eq!(result.is_error, !recovers_receipt, "{result:?}");
+        if recovers_receipt {
+            assert_eq!(result.output, "ledger-result");
+        } else {
+            let fields = result.metadata.unwrap();
+            assert_eq!(fields["error_kind"], "cancelled");
+            assert_eq!(fields["execution_fact"], "unknown");
+            assert_eq!(fields["side_effects_maybe"], false);
+        }
+    }
+}
+
 #[tokio::test]
 async fn edge_dispatch_timeout_reports_unclaimed_relay_without_claiming_global_nonexecution() {
     let dispatch = Arc::new(StaticEdgeDispatch::no_result());
@@ -4672,15 +4853,18 @@ async fn pending_relay_receipts_survive_replay_through_both_transports() {
     use astra_services::multi_agent::edge_dispatch::{
         EdgeDispatchServerReceipt, EdgeDispatchServerReceiptKind,
     };
-    for (lane, kind) in [
-        ("relay-admission", Cancelled),
-        ("relay-wait", Cancelled),
-        ("relay-timeout", Cancelled),
-        ("direct-admission", Cancelled),
-        ("direct-admission", ExpiredBeforeClaim),
+    for (lane, kind, tool) in [
+        ("relay-admission", Cancelled, "bash"),
+        ("relay-wait", Cancelled, "bash"),
+        ("relay-timeout", Cancelled, "bash"),
+        ("direct-admission", Cancelled, "bash"),
+        ("direct-admission", ExpiredBeforeClaim, "bash"),
+        ("relay-timeout", ExpiredBeforeClaim, "list_dir"),
+        ("relay-interrupted", ExpiredBeforeClaim, "list_dir"),
+        ("relay-interrupted", Cancelled, "bash"),
     ] {
         let request = request(
-            "bash",
+            tool,
             WorkspaceBinding::edge_workspace(
                 "MacBook Pro",
                 "/Users/test/project",
@@ -4706,16 +4890,19 @@ async fn pending_relay_receipts_survive_replay_through_both_transports() {
             edge_agent_id: "edge-selected".into(),
         };
         let body = serde_json::to_string(&receipt).unwrap();
+        let cancel = (lane == "relay-interrupted").then(|| Arc::new(CancellationToken::new()));
         let dispatch = Arc::new(StaticEdgeDispatch {
             terminal_admission_result: lane.ends_with("-admission").then(|| body.clone()),
-            wait_result_override: lane.ends_with("-wait").then_some(body),
+            wait_result_override: (lane.ends_with("-wait") || cancel.is_some()).then_some(body),
             timeout_server_receipt: (lane == "relay-timeout").then_some(kind),
+            cancel_before_wait_receipt: cancel.clone(),
+            fail_result: Ok(false),
             ..StaticEdgeDispatch::no_result()
         });
         let direct = lane.starts_with("direct-");
         let pool = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let builder = ToolExecutionService::builder().edge_dispatch_service(dispatch);
+        let builder = ToolExecutionService::builder();
         let service = if direct {
             pool.register_with_capabilities(
                 "user-1",
@@ -4732,9 +4919,10 @@ async fn pending_relay_receipts_survive_replay_through_both_transports() {
                 agents: vec![edge_agent_record("edge-selected")],
             }))
         }
+        .edge_dispatch_service(dispatch.clone())
         .build();
         let local = CountingLocalTransport::new();
-        let result = service.execute(request, &local).await;
+        let result = service.execute_with_cancel(request, &local, cancel).await;
         assert!(result.is_error, "{lane}");
         assert!(
             result
@@ -4752,8 +4940,18 @@ async fn pending_relay_receipts_survive_replay_through_both_transports() {
         assert_eq!(fields["error_kind"], error_kind);
         assert!(rx.try_recv().is_err(), "{lane} must not send new work");
         assert_eq!(fields["execution_fact"], "unknown");
+        assert_eq!(fields["side_effects_maybe"], tool == "bash");
+        if kind == ExpiredBeforeClaim {
+            assert_eq!(fields["exit_semantics"], "execution_error");
+            assert_eq!(fields.contains_key("next_action"), tool == "bash");
+            assert_eq!(
+                result.output.contains("Inspect the outcome"),
+                tool == "bash"
+            );
+        }
         assert_eq!(fields["retryable"], false);
         assert!(!fields.contains_key("execution_started"));
+        assert_eq!(dispatch.inserted_identities.lock().unwrap().len(), 1);
         assert_eq!(local.calls(), 0);
     }
 }
@@ -5153,7 +5351,7 @@ async fn selected_offer_route_mismatch_blocks_execution_without_provider_fallbac
         ToolExecutionRouteKind::ServerRuntime,
     );
     let result = service
-        .execute_boundary_with_cancel(&boundary, &local, None)
+        .execute_boundary_with_cancel(&boundary, &local, None, None)
         .await;
 
     assert!(result.is_error, "{result:?}");
@@ -5417,6 +5615,7 @@ async fn cancel_already_triggered_skips_all_transports() {
     assert_eq!(metadata["reason"], TOOL_ERROR_KIND_CANCELLED);
     assert_eq!(metadata["cancelled"], true);
     assert_eq!(metadata["execution_started"], false);
+    assert_eq!(metadata["execution_fact"], "not_executed");
     assert_eq!(metadata["side_effects_maybe"], false);
     assert_eq!(metadata["transport"], "edge_ws");
     assert_eq!(metadata["executor"]["kind"], "edge_agent");
@@ -5424,16 +5623,30 @@ async fn cancel_already_triggered_skips_all_transports() {
 }
 
 #[tokio::test]
-async fn server_local_cancel_during_execute_reports_side_effect_uncertainty() {
+async fn server_local_cancel_during_execute_classifies_effects_separately() {
+    for (tool, args, side_effects_maybe) in [
+        ("list_dir", json!({"path":"."}), false),
+        ("bash", json!({"command":"touch file"}), true),
+    ] {
+        check_server_local_cancel_during_execute(tool, args, side_effects_maybe).await;
+    }
+}
+
+async fn check_server_local_cancel_during_execute(
+    tool: &str,
+    args: Value,
+    side_effects_maybe: bool,
+) {
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let service = ToolExecutionService::new_for_test();
     let cancel = Arc::new(CancellationToken::new());
     let cancel_for_task = cancel.clone();
-    let request = request(
-        "bash",
+    let mut request = request(
+        tool,
         WorkspaceBinding::server_sandbox("/tmp/astra-workspace"),
         ExecutorBinding::server_local(),
     );
+    request.args = args;
 
     let handle = tokio::spawn(async move {
         let local = PendingLocalTransport::new(started_tx);
@@ -5454,15 +5667,18 @@ async fn server_local_cancel_during_execute_reports_side_effect_uncertainty() {
         .expect("local cancel task should not panic");
 
     assert!(result.is_error, "{result:?}");
-    assert!(result.output.contains("cancelled"), "{}", result.output);
+    let output: Value = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(output["status"], "cancelled");
+    assert_eq!(output["execution_fact"], "unknown");
+    assert_eq!(output["side_effects_maybe"], side_effects_maybe);
     assert_eq!(local_calls, 1);
     let metadata = result.metadata.expect("local cancel metadata");
     assert_eq!(metadata["error_kind"], TOOL_ERROR_KIND_CANCELLED);
     assert_eq!(metadata["reason"], TOOL_ERROR_KIND_CANCELLED);
     assert_eq!(metadata["cancelled"], true);
-    assert_eq!(metadata["blocked"], true);
-    assert_eq!(metadata["execution_started"], true);
-    assert_eq!(metadata["side_effects_maybe"], true);
+    assert!(!metadata.contains_key("execution_started"));
+    assert_eq!(metadata["execution_fact"], "unknown");
+    assert_eq!(metadata["side_effects_maybe"], side_effects_maybe);
     assert_eq!(metadata["transport"], "server_local");
     assert_eq!(metadata["executor"]["kind"], "server_local");
     assert_eq!(metadata["runtime"]["session_manager"], "host_process");
@@ -5502,14 +5718,19 @@ async fn request_scoped_mcp_cancel_reports_mcp_binding() {
     assert_eq!(metadata["runtime"]["session_manager"], "none");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn edge_dispatch_cancel_during_wait_preserves_confirmed_dispatch_fact() {
     for result in [Ok(true), Ok(false), Err("cancellation update failed")] {
-        check_edge_dispatch_cancel_during_wait(result).await;
+        check_edge_dispatch_cancel_during_wait("bash", result, true).await;
     }
+    check_edge_dispatch_cancel_during_wait("list_dir", Ok(false), false).await;
 }
 
-async fn check_edge_dispatch_cancel_during_wait(cancellation_result: Result<bool, &'static str>) {
+async fn check_edge_dispatch_cancel_during_wait(
+    tool_name: &str,
+    cancellation_result: Result<bool, &'static str>,
+    side_effects_maybe: bool,
+) {
     let cancellation_applied = cancellation_result == Ok(true);
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let dispatch = Arc::new(PendingEdgeDispatch::new(started_tx, cancellation_result));
@@ -5521,8 +5742,8 @@ async fn check_edge_dispatch_cancel_during_wait(cancellation_result: Result<bool
         .build();
     let cancel = Arc::new(CancellationToken::new());
     let cancel_for_task = cancel.clone();
-    let request = request(
-        "bash",
+    let mut request = request(
+        tool_name,
         WorkspaceBinding::edge_workspace(
             "MacBook Pro",
             "/Users/test/project",
@@ -5535,6 +5756,10 @@ async fn check_edge_dispatch_cancel_during_wait(cancellation_result: Result<bool
             ExecutorStatus::Online,
         ),
     );
+
+    if tool_name == "list_dir" {
+        request.args = json!({"path": "."});
+    }
 
     let handle = tokio::spawn(async move {
         let local = CountingLocalTransport::new();
@@ -5590,8 +5815,15 @@ async fn check_edge_dispatch_cancel_during_wait(cancellation_result: Result<bool
     assert_eq!(metadata["execution_fact"], "unknown");
     assert!(!metadata.contains_key("blocked"));
     assert!(!metadata.contains_key("execution_started"));
-    assert_eq!(metadata["side_effects_maybe"], true);
-    assert_eq!(metadata["next_action"], "inspect_effects_before_retry");
+    assert_eq!(metadata["side_effects_maybe"], side_effects_maybe);
+    assert_eq!(output["side_effects_maybe"], side_effects_maybe);
+    assert_eq!(output["executed"], Value::Null);
+    let next_action = if side_effects_maybe {
+        "inspect_effects_before_retry"
+    } else {
+        "stop_or_resume_parent_turn"
+    };
+    assert_eq!(metadata["next_action"], next_action);
     assert_eq!(metadata["transport"], "edge_ledger");
     assert_eq!(metadata["executor"]["kind"], "edge_agent");
     assert_eq!(metadata["runtime"]["session_manager"], "host_process");

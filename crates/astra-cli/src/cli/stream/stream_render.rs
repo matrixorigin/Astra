@@ -6805,15 +6805,24 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                                 0u64,
                             )
                         };
+                        let cancelled_before_start = || {
+                            if tokio::time::Instant::now() >= deadline_at {
+                                return unstarted(EDGE_EXECUTION_DEADLINE_UNCONFIRMED);
+                            }
+                            let result = astra_tools::cancelled_tool_result(&tool, false);
+                            (
+                                crate::edge_tools::ToolExecutionOutcome {
+                                    tool_result_fields: result.metadata,
+                                    ..crate::edge_tools::ToolExecutionOutcome::error(result.output)
+                                },
+                                0,
+                            )
+                        };
                         if expired_before_start {
                             return unstarted(EDGE_EXECUTION_DEADLINE_UNCONFIRMED);
                         }
                         if cancel_token_for_tool.is_cancelled() {
-                            return unstarted(if tokio::time::Instant::now() >= deadline_at {
-                                EDGE_EXECUTION_DEADLINE_UNCONFIRMED
-                            } else {
-                                "Cancelled before tool execution started"
-                            });
+                            return cancelled_before_start();
                         }
                         // Cancellation must settle a batch waiting on another
                         // session's capacity without claiming that its tools ran.
@@ -6822,14 +6831,16 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                             _ = stop_new_executions.cancelled() => {
                                 return unstarted("Execution admission closed after the server run ended or a callback failed; this tool was not started");
                             }
-                            permit = acquire_tool_permit_or_cancel(sem, Some(&cancel_token_for_tool)) => permit,
+                            permit = astra_turn_core::parallel_tool_exec::acquire_tool_permit(
+                                sem, Some(&cancel_token_for_tool), None,
+                            ) => permit,
                         };
-                        let Some(_permit) = permit else {
-                            return unstarted(if tokio::time::Instant::now() >= deadline_at {
-                                EDGE_EXECUTION_DEADLINE_UNCONFIRMED
-                            } else {
-                                "Cancelled before tool execution acquired capacity"
-                            });
+                        let _permit = match permit {
+                            Ok(permit) => permit,
+                            Err(astra_turn_core::parallel_tool_exec::ToolPermitError::AdmissionClosed) => {
+                                return unstarted("Global tool execution admission is closed; this tool was not started");
+                            }
+                            Err(_) => return cancelled_before_start(),
                         };
                         if stop_new_executions.is_cancelled() {
                             return unstarted("Execution admission closed after the server run ended or a callback failed; this tool was not started");
@@ -8886,22 +8897,6 @@ fn should_offload_blocking_tool(tool_name: &str) -> bool {
     }
 }
 
-async fn acquire_tool_permit_or_cancel(
-    semaphore: std::sync::Arc<tokio::sync::Semaphore>,
-    cancel_token: Option<&tokio_util::sync::CancellationToken>,
-) -> Option<tokio::sync::OwnedSemaphorePermit> {
-    match cancel_token {
-        Some(token) => {
-            tokio::select! {
-                biased;
-                _ = token.cancelled() => None,
-                permit = semaphore.acquire_owned() => permit.ok(),
-            }
-        }
-        None => semaphore.acquire_owned().await.ok(),
-    }
-}
-
 pub(crate) async fn execute_with_invocation_metadata_responsive(
     executor: std::sync::Arc<crate::edge_tools::ToolExecutor>,
     tool_name: String,
@@ -9541,8 +9536,8 @@ mod tests {
         DEFAULT_TOOL_OUTPUT_EVENT_LIMIT, EdgeCallbackFailure, EdgeSseContext, EdgeToolExecResult,
         PostApprovalError, PostToolResultError, RecordedApprovalDecision, RenderPolicy,
         SseRenderEffect, StreamRenderState, ToolBatchRequest, ToolOutputSummary,
-        ToolOutputSummaryKind, ToolResultIdentity, TurnResult, acquire_tool_permit_or_cancel,
-        append_skill_loaded_marker, apply_edge_callback_failure_result, approval_batch_group_key,
+        ToolOutputSummaryKind, ToolResultIdentity, TurnResult, append_skill_loaded_marker,
+        apply_edge_callback_failure_result, approval_batch_group_key,
         approval_default_always_scope, approval_memory_action, approval_memory_preview,
         approval_scope_context_for_tool, approval_stale_revalidation_error,
         approval_unavailable_tool_output, catch_tool_execution_panic, dispatch_turn_event_block,
@@ -10472,35 +10467,6 @@ mod tests {
             }
         })
         .to_string()
-    }
-
-    #[tokio::test]
-    async fn global_tool_capacity_wait_is_cancel_responsive() {
-        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-        let held = semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("test semaphore is open");
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let waiter = tokio::spawn({
-            let semaphore = semaphore.clone();
-            let cancel = cancel.clone();
-            async move { acquire_tool_permit_or_cancel(semaphore, Some(&cancel)).await }
-        });
-
-        tokio::task::yield_now().await;
-        assert!(
-            !waiter.is_finished(),
-            "waiter must actually be capacity-blocked"
-        );
-        cancel.cancel();
-        let permit = tokio::time::timeout(std::time::Duration::from_millis(100), waiter)
-            .await
-            .expect("cancellation must not wait for another session's permit")
-            .expect("waiter task must not panic");
-        assert!(permit.is_none());
-        drop(held);
     }
 
     #[test]
@@ -15124,10 +15090,11 @@ mod tests {
                 !deadline,
                 "server deadline cancels child invocations, not the parent"
             );
+            let expected_status = if deadline { "rejected" } else { "cancelled" };
             assert!(
                 results
                     .iter()
-                    .all(|result| result.status == "rejected" && result.duration_ms == 0)
+                    .all(|result| { result.status == expected_status && result.duration_ms == 0 })
             );
             assert!(results.iter().all(|result| {
                 !astra_turn_core::headless_tool_journal::journal_record_edge_tool_result(result)
@@ -15139,7 +15106,12 @@ mod tests {
                     if deadline {
                         result.output.contains("deadline") && result.output.contains("not started")
                     } else {
-                        result.output.contains("Cancelled")
+                        result.tool_result_fields.as_ref().is_some_and(|fields| {
+                            fields.get("error_kind").and_then(Value::as_str) == Some("cancelled")
+                                && astra_tools::execution_outcome::execution_was_not_started(Some(
+                                    fields,
+                                ))
+                        })
                     }
                 }),
                 "deadline and caller cancellation must remain distinguishable: {results:?}"

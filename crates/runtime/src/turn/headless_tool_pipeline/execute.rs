@@ -63,6 +63,7 @@ pub(crate) async fn execute_tool_pure(
     runtime_control_kind: Option<
         astra_turn_core::tool::deferred_activation::RuntimeControlInvocationKind,
     >,
+    batch: Option<&mut crate::server::runtime_tool_executor::ConcurrentToolDispatch>,
 ) -> crate::server::runtime_tool_executor::RuntimeToolDispatchControl {
     let mut dispatch_control =
         crate::server::runtime_tool_executor::RuntimeToolDispatchControl::Continue;
@@ -90,6 +91,7 @@ pub(crate) async fn execute_tool_pure(
                             runtime_control_kind,
                             false,
                             None,
+                            batch,
                         )
                         .await;
                     dispatch_control = deferred.dispatch_control;
@@ -136,7 +138,7 @@ pub(crate) async fn execute_tool_pure(
     dispatch_control
 }
 
-fn apply_runtime_tool_result(
+pub(super) fn apply_runtime_tool_result(
     execution: &mut super::HeadlessResolvedExecution,
     result: astra_tools::ToolResult,
 ) {
@@ -642,6 +644,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             self.ctx.session_turn,
             !self.ctx.edge_tool_round.is_empty(),
             runtime_control_kind,
+            None,
         )
         .await;
 

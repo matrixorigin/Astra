@@ -1012,10 +1012,10 @@ pub struct ToolCallRecord {
     /// Offset from turn start when this tool began executing (milliseconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_offset_ms: Option<u64>,
-    /// Batch ID shared by tools executed in parallel within the same round.
+    /// Batch ID assigned by the scheduler to calls dispatched in one concurrent batch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_id: Option<String>,
-    /// Whether this tool was executed in parallel with others.
+    /// Whether the scheduler dispatched this call in a concurrent batch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel: Option<bool>,
     /// LLM round index within the turn (0-based). Identifies which LLM→tool
@@ -3150,7 +3150,6 @@ pub struct TurnEventBuffer {
     /// joined to a root turn without an explicit run lineage relation.
     producer_turn: Option<u32>,
     round: u32,
-    batch_counter: u32,
     /// Action union from the exact tool schemas sent on the current provider
     /// boundary. Tool names alone cannot prove whether a sensitive action
     /// (for example `agent_fanout.start`) was actually visible.
@@ -3180,7 +3179,6 @@ impl TurnEventBuffer {
             session_turn: Some(turn),
             producer_turn: None,
             round,
-            batch_counter: 0,
             visible_tool_actions: None,
             visible_tool_names: None,
         }
@@ -3202,7 +3200,6 @@ impl TurnEventBuffer {
             session_turn: None,
             producer_turn: Some(producer_turn),
             round: 0,
-            batch_counter: 0,
             visible_tool_actions: None,
             visible_tool_names: None,
         }
@@ -3271,13 +3268,6 @@ impl TurnEventBuffer {
     /// Current LLM round index (0-based).
     pub fn current_round(&self) -> u32 {
         self.round
-    }
-
-    /// Generate a batch ID for a group of parallel tool executions.
-    pub fn next_batch_id(&mut self) -> String {
-        let id = format!("b-{}-{}", self.round, self.batch_counter);
-        self.batch_counter += 1;
-        id
     }
 
     /// Persist a bounded projection of the exact action surface for the next
@@ -3384,7 +3374,6 @@ impl TurnEventBuffer {
         evt.metadata = Some(serde_json::Value::Object(meta));
         self.push_event(evt);
         self.round += 1;
-        self.batch_counter = 0;
     }
 
     /// Record a single event (generic).
@@ -12020,31 +12009,6 @@ mod turn_event_buffer_tests {
         let restored: ToolCallRecord = serde_json::from_str(&encoded).expect("record restores");
         assert_eq!(restored.runtime_args_full, None);
         assert_eq!(restored.authoritative_args_full(), None);
-    }
-
-    #[test]
-    fn next_batch_id_includes_round() {
-        let mut buf = TurnEventBuffer::begin_turn(Some("s"), 0);
-        assert_eq!(buf.next_batch_id(), "b-0-0");
-        assert_eq!(buf.next_batch_id(), "b-0-1");
-        // Advance round
-        buf.record_llm_round(LlmRoundRecord {
-            ttft_ms: None,
-            duration_ms: 0,
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            tool_calls_returned: 0,
-            tool_call_names: vec![],
-            finish_reason: None,
-            agentic_step: None,
-            source: None,
-            run_id: None,
-            tool_calls: None,
-            ..LlmRoundRecord::new(InferencePurpose::PrimaryAgent)
-        });
-        assert_eq!(buf.next_batch_id(), "b-1-0");
     }
 
     /// Regression: llm_round events must carry the session-level turn number,

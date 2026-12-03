@@ -6,6 +6,7 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+use super::runtime_tool_executor::ConcurrentToolDispatch;
 use super::tool_admission::{
     ToolAdmissionContext, ToolHiddenReason, resolve_tool_admission_for_binding_with_context,
 };
@@ -654,23 +655,18 @@ impl ToolExecutionService {
                     &request.tool_name,
                     &binding,
                     result_transport,
-                    false,
                 )
             }
-            ToolExecutionRouteKind::GatewayRelay => cancelled_runtime_tool_result(
-                request,
-                &binding,
-                ToolTransportKind::GatewayRelay,
-                false,
-            ),
+            ToolExecutionRouteKind::GatewayRelay => {
+                cancelled_runtime_tool_result(request, &binding, ToolTransportKind::GatewayRelay)
+            }
             ToolExecutionRouteKind::SandboxResidentAgent => cancelled_runtime_tool_result(
                 request,
                 &binding,
                 ToolTransportKind::SandboxResidentAgent,
-                false,
             ),
             ToolExecutionRouteKind::EdgeBound | ToolExecutionRouteKind::Unsupported => {
-                cancelled_runtime_tool_result(request, &binding, request.executor.transport, false)
+                cancelled_runtime_tool_result(request, &binding, request.executor.transport)
             }
         }
     }
@@ -704,7 +700,7 @@ impl ToolExecutionService {
         );
         crate::server::run_trace::parent_to_active_run(&span);
         let result = self
-            .execute_with_route_and_cancel(request, route, local_transport, cancel_token)
+            .execute_with_route_and_cancel(request, route, local_transport, cancel_token, None)
             .instrument(span.clone())
             .await;
         if result.is_error {
@@ -721,6 +717,7 @@ impl ToolExecutionService {
         boundary: &ToolRouteBoundary,
         local_transport: &L,
         cancel_token: Option<Arc<CancellationToken>>,
+        batch: Option<&mut ConcurrentToolDispatch>,
     ) -> R
     where
         L: ServerLocalToolTransport<R> + ?Sized,
@@ -738,6 +735,7 @@ impl ToolExecutionService {
                 boundary.route_kind(),
                 local_transport,
                 cancel_token,
+                batch,
             )
             .instrument(span.clone())
             .await;
@@ -767,6 +765,7 @@ impl ToolExecutionService {
         route: ToolExecutionRouteKind,
         local_transport: &L,
         cancel_token: Option<Arc<CancellationToken>>,
+        batch: Option<&mut ConcurrentToolDispatch>,
     ) -> R
     where
         L: ServerLocalToolTransport<R> + ?Sized,
@@ -988,7 +987,23 @@ impl ToolExecutionService {
             return capability_denied_result(&transport_request, &binding, reason).into();
         }
 
-        if let Some(result) = transport_request.policy.dispatch_deadline_rejection() {
+        if let Some(batch) = batch {
+            if let Some(result) =
+                batch.dispatch_rejection(&transport_request, cancel_token.as_deref())
+            {
+                return result.into();
+            }
+            if matches!(
+                route,
+                ToolExecutionRouteKind::ServerLocal
+                    | ToolExecutionRouteKind::ServerControlPlane
+                    | ToolExecutionRouteKind::ServerRuntime
+                    | ToolExecutionRouteKind::RequestScopedMcp
+                    | ToolExecutionRouteKind::EdgeBound
+            ) {
+                batch.mark_dispatched();
+            }
+        } else if let Some(result) = transport_request.policy.dispatch_deadline_rejection() {
             return result.into();
         }
 
@@ -1039,8 +1054,7 @@ impl ToolExecutionService {
                     .as_ref()
                     .is_some_and(|token| token.is_cancelled())
                 {
-                    cancelled_runtime_tool_result(&transport_request, &binding, transport, false)
-                        .into()
+                    cancelled_runtime_tool_result(&transport_request, &binding, transport).into()
                 } else {
                     transport_adapter_unavailable_result(
                         &transport_request,

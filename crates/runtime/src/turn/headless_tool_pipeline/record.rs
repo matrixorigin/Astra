@@ -694,7 +694,15 @@ fn truncate_tool_error(result_str: &str) -> String {
 }
 
 impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
-    pub(super) async fn record_execution(&mut self, mut executed: ExecutedExecution) {
+    pub(super) async fn record_execution(&mut self, executed: ExecutedExecution) {
+        self.record_execution_in_batch(executed, None).await;
+    }
+
+    pub(super) async fn record_execution_in_batch(
+        &mut self,
+        mut executed: ExecutedExecution,
+        batch_id: Option<&str>,
+    ) {
         // Preserve the accepted transport fact before presentation/governance
         // can rewrite or fail this tool's displayed result.
         self.observe_execution_terminal_owner(&mut executed.execution);
@@ -1215,6 +1223,8 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                     Some((start.elapsed().as_millis() as u64).saturating_sub(executed_ms));
             }
             rec.round = Some(self.ctx.llm_round);
+            rec.batch_id = batch_id.map(str::to_owned);
+            rec.parallel = batch_id.map(|_| true);
         }
 
         // Emit a ToolCallError journal event when a tool fails.

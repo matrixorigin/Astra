@@ -84,6 +84,56 @@ fn structured_status_is_error(status: &str) -> bool {
 /// from hanging indefinitely on large inputs.
 const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+async fn await_tool_dispatch(
+    name: &str,
+    args: &Value,
+    cancel: Option<&CancellationToken>,
+    dispatch: impl std::future::Future<Output = ToolResult>,
+) -> ToolResult {
+    let timed_dispatch = tokio::time::timeout(TOOL_TIMEOUT, async {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return crate::cancelled_tool_result(name, false);
+        }
+        dispatch.await
+    });
+    let result = if let Some(token) = cancel {
+        tokio::select! {
+            biased;
+            result = timed_dispatch => Some(result),
+            _ = token.cancelled() => None,
+        }
+    } else {
+        Some(timed_dispatch.await)
+    };
+    let side_effects_maybe =
+        || !astra_turn_types::classify_tool_idempotency(name, Some(args)).is_pure_read();
+    match result {
+        Some(Ok(result)) => result,
+        None => crate::cancelled_tool_result_without_receipt(
+            format!("Tool '{name}' cancelled before completion"),
+            side_effects_maybe(),
+        ),
+        Some(Err(_)) => {
+            let side_effects_maybe = side_effects_maybe();
+            let detail = if side_effects_maybe {
+                "It may have changed state. Inspect the current state before retrying."
+            } else {
+                "The tool is read-only."
+            };
+            let mut result = ToolResult::error(format!(
+                "Tool '{name}' timed out after {}s; its outcome is unknown. {detail}",
+                TOOL_TIMEOUT.as_secs()
+            ))
+            .with_execution_outcome_unknown();
+            result
+                .metadata
+                .get_or_insert_default()
+                .insert("side_effects_maybe".into(), Value::Bool(side_effects_maybe));
+            result
+        }
+    }
+}
+
 /// Maximum output size returned to the LLM. Larger outputs are truncated to
 /// prevent context window overflow.
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024; // 64 KB
@@ -378,32 +428,12 @@ impl DefaultToolExecutor {
             return result;
         }
         let dispatch = self.dispatch(name, args, bash_workdir.as_ref(), approval);
-        // Bash and run_script own their child timeout/cancellation paths. Do
-        // not wrap either in the generic 60s future timeout: dropping one can
-        // abandon the post-execution workspace receipt after a partial write.
-        let mut result = if name == "bash" || name == "run_script" {
+        // These handlers own their bounded timeout, cancellation and cleanup.
+        // Dropping their future here can lose the process owner's terminal result.
+        let mut result = if matches!(name, "bash" | "run_script" | "grep" | "glob") {
             dispatch.await
-        } else if let Some(token) = self.ctx.cancel_token.as_ref() {
-            tokio::select! {
-                _ = token.cancelled() => {
-                    crate::cancelled_tool_result(name, true).with_execution_outcome_unknown()
-                }
-                result = tokio::time::timeout(TOOL_TIMEOUT, dispatch) => match result {
-                    Ok(r) => r,
-                    Err(_) => ToolResult::error(format!(
-                        "Tool '{name}' timed out after {}s; its outcome is unknown and it may still have changed state. Inspect the current state before retrying.",
-                        TOOL_TIMEOUT.as_secs()
-                    )).with_execution_outcome_unknown(),
-                },
-            }
         } else {
-            match tokio::time::timeout(TOOL_TIMEOUT, dispatch).await {
-                Ok(r) => r,
-                Err(_) => ToolResult::error(format!(
-                    "Tool '{name}' timed out after {}s; its outcome is unknown and it may still have changed state. Inspect the current state before retrying.",
-                    TOOL_TIMEOUT.as_secs()
-                )).with_execution_outcome_unknown(),
-            }
+            await_tool_dispatch(name, args, self.ctx.cancel_token.as_deref(), dispatch).await
         };
         let coordination_integrity_valid = _workspace_mutation_lease.as_ref().is_none_or(
             crate::workspace_observation::WorkspaceObservationLease::coordination_integrity_valid,
@@ -2026,6 +2056,51 @@ mod tests {
         assert_eq!(value["status"], "cancelled");
         assert_eq!(value["error_kind"], "cancelled");
         assert_eq!(value["retryable"], false);
+    }
+
+    #[tokio::test]
+    async fn dispatch_preserves_cancellation_before_start_and_a_ready_receipt_after_start() {
+        let args = serde_json::json!({});
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        for _ in 0..32 {
+            let result = await_tool_dispatch("write_file", &args, Some(&pre_cancelled), async {
+                panic!("pre-cancelled dispatch must not be polled");
+            })
+            .await;
+            assert_eq!(result.metadata.unwrap()["execution_fact"], "not_executed");
+        }
+
+        let cancel = CancellationToken::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let result = await_tool_dispatch("write_file", &args, Some(&cancel), async {
+            rx.await.expect("terminal receipt")
+        });
+        tokio::pin!(result);
+        assert!(futures::poll!(result.as_mut()).is_pending());
+        tx.send(ToolResult::text("written".into())).unwrap();
+        cancel.cancel();
+        let result = result.await;
+        assert!(!result.is_error);
+        assert_eq!(result.output, "written");
+    }
+
+    #[tokio::test]
+    async fn cancelled_read_only_dispatch_does_not_claim_possible_side_effects() {
+        let cancel = CancellationToken::new();
+        let args = serde_json::json!({"url":"https://example.com"});
+        let wait = await_tool_dispatch("web_fetch", &args, Some(&cancel), std::future::pending());
+        tokio::pin!(wait);
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        cancel.cancel();
+        let result = wait.await;
+        let output: Value = serde_json::from_str(&result.output).unwrap();
+        let fields = result.metadata.unwrap();
+        assert_eq!(output["status"], "cancelled");
+        assert_eq!(fields["execution_fact"], "unknown");
+        assert_eq!(fields["side_effects_maybe"], false);
+        assert_eq!(output["side_effects_maybe"], false);
+        assert_eq!(fields["retryable"], false);
     }
 
     #[tokio::test]

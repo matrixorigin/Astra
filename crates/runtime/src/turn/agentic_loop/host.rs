@@ -363,6 +363,8 @@ pub enum AdmittedToolCallControl {
 #[derive(Clone, Debug, Default)]
 pub struct AdmittedToolCallOutcome {
     pub results: Vec<EdgeToolExecResult>,
+    /// Batch number assigned by the delivery owner at dispatch, keyed by call ID.
+    pub(crate) concurrent_edge_batches: std::collections::HashMap<String, usize>,
     /// Server-owned preflight failures rejoin canonical admission rejections.
     pub pre_execution_rejections: Vec<RejectedToolCall>,
     pub control: AdmittedToolCallControl,
@@ -402,10 +404,7 @@ impl From<Vec<EdgeToolExecResult>> for AdmittedToolCallOutcome {
     fn from(results: Vec<EdgeToolExecResult>) -> Self {
         Self {
             results,
-            pre_execution_rejections: Vec::new(),
-            control: AdmittedToolCallControl::Continue,
-            delegation_model_admissions: std::collections::HashMap::new(),
-            auxiliary_usage: None,
+            ..Self::default()
         }
     }
 }
@@ -3000,8 +2999,6 @@ pub const RECENT_ROUNDS_RING_CAPACITY: usize = 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VolatileKind {
-    /// Observation that a tool batch executed in parallel.
-    ToolBatchCoaching,
     /// Authoritative budget/turn/round context. Actual budget enforcement is
     /// owned by the runtime; this lane tells the model which boundary is active.
     BudgetAdvisory,
@@ -3167,10 +3164,9 @@ impl VolatileKind {
             Self::PolicyAdvisory | Self::BehaviorAdvisory => {
                 VolatileDeliveryClass::DecisionFeedback
             }
-            Self::ToolBatchCoaching
-            | Self::CircuitBreaker
-            | Self::ContextPressure
-            | Self::StopHookEvidence => VolatileDeliveryClass::AdvisoryEvidence,
+            Self::CircuitBreaker | Self::ContextPressure | Self::StopHookEvidence => {
+                VolatileDeliveryClass::AdvisoryEvidence
+            }
         }
     }
 
@@ -6551,6 +6547,7 @@ pub(crate) mod tests {
         direct_context_errors: bool,
 
         admitted_results_by_turn: Vec<Vec<EdgeToolExecResult>>,
+        concurrent_edge_batches: HashMap<String, usize>,
         pre_execution_rejection: Option<String>,
         current_turn: usize,
         pub(crate) provider_call_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
@@ -6624,6 +6621,7 @@ pub(crate) mod tests {
                 terminal_provider_error: None,
                 direct_context_errors: false,
                 admitted_results_by_turn,
+                concurrent_edge_batches: HashMap::new(),
                 pre_execution_rejection: None,
                 current_turn: 0,
                 valid_tools: HashSet::new(),
@@ -6981,7 +6979,11 @@ pub(crate) mod tests {
                 "scripted callbacks must belong to this admitted provider batch"
             );
             if !scripted.is_empty() {
-                return scripted.into();
+                return AdmittedToolCallOutcome {
+                    results: scripted,
+                    concurrent_edge_batches: std::mem::take(&mut self.concurrent_edge_batches),
+                    ..Default::default()
+                };
             }
             if !self.admission_hook_enabled {
                 return AdmittedToolCallOutcome::default();
@@ -9037,6 +9039,37 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn edge_batch_identity_survives_a_missing_receipt() {
+        let read = make_edge_tool_with_args("read_file", json!({"path":"readme"}), "contents");
+        let mut missing = make_edge_tool_with_args("list_dir", json!({"path":"."}), "cancelled");
+        missing.status = "cancelled".into();
+        missing.tool_result_fields.get_or_insert_default().extend([
+            ("execution_fact".into(), json!("unknown")),
+            ("error_kind".into(), json!("cancelled")),
+            ("side_effects_maybe".into(), json!(false)),
+        ]);
+        let mut host = MockHost::new(vec![
+            edge_tool_result(vec![read, missing], 20, 10, Some(50)),
+            text_result("done", 15, 5, Some(30)),
+        ])
+        .with_valid_tools(&["read_file", "list_dir"]);
+        host.concurrent_edge_batches =
+            HashMap::from([("req-read_file".into(), 0), ("req-list_dir".into(), 0)]);
+        let mut state = make_state();
+
+        let _ = run_agentic_loop_with_host(&mut host, &mut state).await;
+
+        let records = &state.stall.tool_call_records;
+        let read = records.iter().find(|r| r.name == "read_file").unwrap();
+        let missing = records.iter().find(|r| r.name == "list_dir").unwrap();
+        assert!(read.was_executed());
+        assert!(missing.outcome_is_unknown());
+        assert!(read.batch_id.is_some());
+        assert_eq!(missing.batch_id, read.batch_id);
+        assert_eq!(missing.parallel, Some(true));
+    }
+
+    #[tokio::test]
     async fn edge_completion_window_accepts_independent_verifier_batch() {
         let write =
             make_edge_tool_with_args("write_file", json!({"path": "src/output.txt"}), "written");
@@ -9131,14 +9164,13 @@ pub(crate) mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let batch_id = verifier_records[0]
-            .batch_id
-            .as_deref()
-            .expect("verifier batch identity");
-        assert!(!batch_id.is_empty());
-        assert!(verifier_records.iter().all(|record| {
-            record.batch_id.as_deref() == Some(batch_id) && record.parallel == Some(true)
-        }));
+        assert_eq!(verifier_records.len(), 2);
+        assert!(
+            verifier_records
+                .iter()
+                .all(|record| { record.batch_id.is_none() && record.parallel.is_none() }),
+            "mock receipts do not carry dispatch observations"
+        );
         assert_eq!(host.text_only_turns, vec![false, false]);
         assert_eq!(
             state.final_text,

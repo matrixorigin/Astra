@@ -494,6 +494,7 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
             permission_context,
             progress_emitter,
             effective_permission_timeout,
+            step_deadline: step_deadline.deadline(),
             runtime_tool_executor,
             turn_start,
             llm_round,
@@ -720,41 +721,13 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
                 }
             }
         }
-        // Retention can itself fail above; derive the displayed status only
-        // after that attempt has updated the authoritative record.
-        let result_status = record_index
-            .map(|index| &tool_call_records[index])
-            .map(|record| {
-                if record.outcome_is_unknown() {
-                    if record.was_executed() {
-                        "The call started, but its outcome and effects are unknown."
-                    } else {
-                        "Whether the call executed and caused effects is unknown."
-                    }
-                } else if !record.was_executed() {
-                    "The call was not executed."
-                } else if record.ok {
-                    "The call completed successfully."
-                } else if matches!(
-                    record.error_kind,
-                    Some(
-                        astra_core::ErrorKind::Cancelled
-                            | astra_core::ErrorKind::ToolTimeout
-                            | astra_core::ErrorKind::ToolOutcomeUnknown
-                    )
-                ) {
-                    "The call started, but its effects could not be confirmed."
-                } else if record.execution_ok == Some(true) {
-                    "The call completed successfully, but its full result could not be delivered."
-                } else if record.execution_ok == Some(false) {
-                    "The call failed, and its full result could not be delivered."
-                } else {
-                    "The call failed."
-                }
-            })
-            .unwrap_or("The execution outcome is unavailable.");
         let required_advisory = entry.as_ref().and_then(|entry| entry.advisory.as_deref());
-        if bound_canonical_tool_result(message, budget, result_status, required_advisory) {
+        if bound_canonical_tool_result(
+            message,
+            budget,
+            record_index.map(|index| &tool_call_records[index]),
+            required_advisory,
+        ) {
             let delivery_failed = record_index.is_some_and(|index| !tool_call_records[index].ok);
             if let Some(index) = result_index {
                 let result = &mut tool_results[index];
@@ -854,6 +827,7 @@ fn tool_outcome_advisory(record: &ToolCallRecord, result: Option<&Value>) -> Opt
                 serde_json::from_value::<astra_core::ToolFailureEvidence>(value.clone()).ok()
             })
     });
+    let side_effects_maybe = field("side_effects_maybe").and_then(Value::as_bool);
     let mut facts = serde_json::json!({
         "disposition": disposition,
         "execution": execution,
@@ -861,9 +835,10 @@ fn tool_outcome_advisory(record: &ToolCallRecord, result: Option<&Value>) -> Opt
         "error_kind": record.error_kind.map(|kind| kind.as_str()),
         "detail": detail,
         "retryable": field("retryable").and_then(Value::as_bool),
+        "side_effects_maybe": side_effects_maybe,
         "recovery_evidence": evidence,
     });
-    if execution == "unknown" {
+    if execution == "unknown" && side_effects_maybe != Some(false) {
         // The invocation ledger prevents automatic redelivery, but only the
         // model can use operation-specific evidence to decide what happened.
         facts["guidance"] = serde_json::json!(
@@ -917,7 +892,7 @@ fn available_canonical_result_budget(remaining: u64, later_reservations: u64) ->
 fn bound_canonical_tool_result(
     message: &mut Value,
     budget: u64,
-    result_status: &str,
+    record: Option<&ToolCallRecord>,
     required_advisory: Option<&str>,
 ) -> bool {
     if astra_turn_types::json_serialized_fits(message, budget).unwrap_or(false) {
@@ -929,16 +904,21 @@ fn bound_canonical_tool_result(
         session_tool_result_artifact_uri_for_descriptor, tool_result_artifact_descriptor,
     };
     let descriptor = tool_result_artifact_descriptor(message);
-    let content = if let Some(descriptor) = descriptor.as_ref() {
-        format!(
-            "{result_status} The result exceeded the available context budget. Retrieve the retained result with its artifact handle: {}. Check the recorded outcome before repeating any action.",
-            session_tool_result_artifact_uri_for_descriptor(descriptor)
-        )
-    } else {
-        format!(
-            "{result_status} The result exceeded the available context budget. Inspect the recorded outcome before repeating any action."
-        )
+    // The advisory already carries failure, cancellation and effect evidence.
+    // Compaction only supplies the status for messages without that advisory.
+    let status = match record {
+        _ if required_advisory.is_some() => "",
+        Some(record) if !record.was_executed() => "The call was not executed. ",
+        Some(record) if record.ok => "The call completed successfully. ",
+        _ => "The execution outcome is unavailable. ",
     };
+    let mut content = format!("{status}The result exceeded the available context budget.");
+    if let Some(descriptor) = descriptor.as_ref() {
+        content.push_str(&format!(
+            " Retrieve the retained result with its artifact handle: {}.",
+            session_tool_result_artifact_uri_for_descriptor(descriptor)
+        ));
+    }
     if let Some(object) = message.as_object_mut() {
         object.retain(|key, _| {
             matches!(
@@ -1066,19 +1046,21 @@ mod tests {
         let mut message = json!({"role":"tool", "tool_call_id":"call-1", "content":full});
         mark_tool_result_run_id(&mut message, Some("run-1")).unwrap();
         mark_tool_result_artifact_descriptor(&mut message, Some(&persisted.descriptor)).unwrap();
+        let record = ToolCallRecord {
+            disposition: Some(astra_services::session_journal::ToolCallDisposition::Executed),
+            ok: true,
+            ..Default::default()
+        };
         assert!(bound_canonical_tool_result(
             &mut message,
             8192,
-            "The call completed successfully.",
-            None,
+            Some(&record),
+            None
         ));
         assert!(astra_turn_types::json_serialized_fits(&message, 8192).unwrap());
-        assert!(
-            message["content"]
-                .as_str()
-                .unwrap()
-                .contains("artifact://session/tool-result/")
-        );
+        let content = message["content"].as_str().unwrap();
+        assert!(content.contains("completed successfully"));
+        assert!(content.contains("artifact://session/tool-result/"));
         let descriptor = tool_result_artifact_descriptor(&message).unwrap();
         assert_eq!(
             read_verified_persisted_result(dir.path(), &descriptor, 100_000).unwrap(),
@@ -1087,9 +1069,41 @@ mod tests {
         assert!(!bound_canonical_tool_result(
             &mut message,
             8192,
-            "The call completed successfully.",
-            None,
+            Some(&record),
+            None
         ));
+    }
+
+    #[test]
+    fn compacted_cancelled_read_preserves_execution_evidence_in_the_model_message() {
+        use astra_services::session_journal::ToolCallDisposition;
+
+        let record = ToolCallRecord {
+            name: "grep".into(),
+            disposition: Some(ToolCallDisposition::Executed),
+            error_kind: Some(astra_core::ErrorKind::Cancelled),
+            ok: false,
+            ..Default::default()
+        };
+        let result = json!({"execution_fact": "executed", "side_effects_maybe": false});
+        let fact = tool_outcome_advisory(&record, Some(&result)).unwrap();
+        let mut message = json!({
+            "role": "tool", "tool_call_id": "grep", "content": "match\n".repeat(5000)
+        });
+        set_tool_outcome_advisory(&mut message, fact.clone(), false);
+        assert!(bound_canonical_tool_result(
+            &mut message,
+            8192,
+            Some(&record),
+            Some(&fact)
+        ));
+        astra_turn_core::tool::result::advisory::project_advisories(&mut message);
+        let content = message["content"].as_str().unwrap();
+        assert!(content.contains("\"execution\":\"failed\""));
+        assert!(content.contains("\"error_kind\":\"cancelled\""));
+        assert!(content.contains("\"side_effects_maybe\":false"));
+        assert!(!content.contains("effects could not be confirmed"));
+        assert!(!content.contains("before repeating"));
     }
 
     #[test]
@@ -1100,12 +1114,7 @@ mod tests {
         let second_reservation = canonical_result_reservation(&second);
         for (message, later) in [(&mut first, second_reservation), (&mut second, 0)] {
             let budget = available_canonical_result_budget(remaining, later);
-            assert!(!bound_canonical_tool_result(
-                message,
-                budget,
-                "The call completed successfully.",
-                None,
-            ));
+            assert!(!bound_canonical_tool_result(message, budget, None, None));
             remaining -= astra_turn_types::json_serialized_len(message).unwrap()
                 + astra_core::runtime_limits::CANONICAL_TOOL_RESULT_PROVENANCE_BYTES;
         }
@@ -1233,6 +1242,16 @@ mod tests {
         let facts: Value =
             serde_json::from_str(advisory.strip_prefix("Tool outcome: ").unwrap()).unwrap();
         assert_eq!(facts["execution"], "unknown");
+        let advisory = tool_outcome_advisory(
+            &record,
+            Some(&json!({"execution_fact": "unknown", "side_effects_maybe": false})),
+        )
+        .unwrap();
+        let facts: Value =
+            serde_json::from_str(advisory.strip_prefix("Tool outcome: ").unwrap()).unwrap();
+        assert_eq!(facts["execution"], "unknown");
+        assert_eq!(facts["side_effects_maybe"], false);
+        assert!(facts.get("guidance").is_none());
         let ok = ToolCallRecord {
             disposition: Some(Disposition::Executed),
             ok: true,
@@ -1263,7 +1282,7 @@ mod tests {
         assert!(bound_canonical_tool_result(
             &mut message,
             8192,
-            "The result was unavailable.",
+            None,
             Some(&fact)
         ));
         assert!(astra_turn_types::json_serialized_fits(&message, 8192).unwrap());

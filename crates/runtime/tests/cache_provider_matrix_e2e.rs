@@ -536,10 +536,7 @@ async fn matrix_runtime_injections_keep_canonical_history_and_delivery_policy() 
         // are deliberately replaced at the provider boundary.
         state.max_turn_input_tokens = 100_000;
         state.pinned_tool_schema_tokens = 80_000;
-        state.push_volatile(
-            VolatileKind::ToolBatchCoaching,
-            "tool-batch-coaching-sentinel-512",
-        );
+        state.push_volatile(VolatileKind::CircuitBreaker, "circuit-breaker-sentinel-512");
         state.push_volatile(
             VolatileKind::BehaviorAdvisory,
             "behavior-evidence-sentinel-438",
@@ -567,7 +564,7 @@ async fn matrix_runtime_injections_keep_canonical_history_and_delivery_policy() 
         assert!(
             !serde_json::to_string(&state.messages)
                 .unwrap()
-                .contains("tool-batch-coaching-sentinel-512")
+                .contains("circuit-breaker-sentinel-512")
         );
         ledger.assert_quiescent();
         assert_eq!(ledger.attempt_count(), 1);
@@ -579,9 +576,9 @@ async fn matrix_runtime_injections_keep_canonical_history_and_delivery_policy() 
             .cache_capability
             .is_some_and(|cache| cache.volatile_delivery == VolatileDeliveryPolicy::RequiredOnly);
         assert_eq!(
-            wire.contains("tool-batch-coaching-sentinel-512"),
+            wire.contains("circuit-breaker-sentinel-512"),
             !required_only,
-            "{} optional batch coaching delivery",
+            "{} optional circuit breaker delivery",
             case.label
         );
         assert_eq!(
