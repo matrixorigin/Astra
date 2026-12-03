@@ -403,7 +403,7 @@ impl RunLifecycleService for RecordingLifecycle {
             session_id: "capture-session".into(),
             run_id,
             events: delta.events,
-            event_rx,
+            event_rx: event_rx.map(Into::into),
         })
     }
 

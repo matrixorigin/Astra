@@ -209,8 +209,27 @@ pub fn build_recovery_message_with_evidence(
                 );
             }
             astra_core::ToolFailureCause::InputTooLarge => {
+                use astra_core::ToolRecoveryAction;
+                let mut steps = Vec::new();
+                for action in &evidence.recovery_actions {
+                    match action {
+                        ToolRecoveryAction::ReadTargetedRange => {
+                            steps.push("use a targeted line/range read")
+                        }
+                        ToolRecoveryAction::SearchBeforeRead => {
+                            steps.push("search for the relevant content")
+                        }
+                        ToolRecoveryAction::NarrowScope => steps.push("narrow the path or query"),
+                        _ => {}
+                    }
+                }
+                let guidance = if steps.is_empty() {
+                    "use a smaller input".to_string()
+                } else {
+                    steps.join(" or ")
+                };
                 return format!(
-                    "⚠ {tool_name} rejected an oversized input. Use a targeted line/range read, narrow the path or query, or search for the relevant location before reading full content. This is structured recovery evidence; do not repeat the identical call."
+                    "⚠ {tool_name} rejected an oversized input. To continue, {guidance}."
                 );
             }
             astra_core::ToolFailureCause::ScopeTooBroad => {
@@ -1022,6 +1041,31 @@ mod tests {
             assert!(message.contains("side effects may be partial"), "{message}");
             assert!(!message.contains("nonzero command status"), "{message}");
         }
+    }
+
+    #[test]
+    fn oversized_workspace_read_recommends_only_supported_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::File::create(root.path().join("large.txt"))
+            .unwrap()
+            .set_len(11 * 1024 * 1024)
+            .unwrap();
+        let result = astra_tools::fs_ops::read_file(
+            root.path(),
+            &serde_json::json!({"path": "large.txt", "start_line": 1, "end_line": 1}),
+        );
+        assert!(result.is_error);
+        let evidence: astra_core::ToolFailureEvidence =
+            serde_json::from_value(result.metadata.unwrap()["recovery_evidence"].clone()).unwrap();
+        let message = build_recovery_message_with_evidence(
+            "read_file",
+            &result.output,
+            evidence.kind,
+            &[],
+            Some(&evidence),
+        );
+        assert!(message.contains("search"), "{message}");
+        assert!(!message.contains("range"), "{message}");
     }
 
     #[test]

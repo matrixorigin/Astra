@@ -607,8 +607,7 @@ async fn stream_chat_sse_inner(
         incremental_state: p.incremental_state.take(),
         request_session_execution_lease: p.request_session_execution_lease.take(),
         remote_cancel_required: false,
-        callback_client_detached: false,
-        callback_error_kind: None,
+        callback_failure: None,
         remote_cancel_run_id: None,
         last_physical_run_id: None,
         observed_run_terminal: None,
@@ -790,6 +789,13 @@ async fn stream_chat_sse_inner(
     let loop_result = consume_remote_turn(&mut host, &mut state).await;
     let failure_kind = loop_result.as_ref().err().map(|error| error.kind);
     let loop_failure = match loop_result {
+        // The callback diagnostic already identifies the delivery failure.
+        // An opaque HTTP response has no more specific producer error code.
+        Err(error)
+            if host.callback_failure.is_some() && error.kind == astra_core::ErrorKind::Unknown =>
+        {
+            Some(error.message)
+        }
         Err(error) => Some(error.to_string()),
         Ok(_) => host
             .output_transport_failure
@@ -922,8 +928,7 @@ async fn stream_chat_sse_inner(
                 observed_run_terminal: host.observed_run_terminal.take(),
                 run_transcript_messages: state.take_run_transcript_capture(),
                 remote_cancel_required: host.remote_cancel_required,
-                callback_client_detached: host.callback_client_detached,
-                callback_error_kind: host.callback_error_kind,
+                callback_failure: host.callback_failure,
                 remote_cancel_run_id: host.remote_cancel_run_id,
                 output_transport_failure: host.output_transport_failure,
                 interruption: state.interruption.as_ref().map(|i| i.to_json()),

@@ -985,14 +985,21 @@ pub(crate) async fn ensure_state_default_model(
         return Ok(Some(selection.name.clone()));
     }
     if let Some(model) = normalize_model_override(state.model.as_deref()).map(str::to_string) {
+        let pinned = state.pinned_model_offering();
         match resolve_server_model_selection(
             api,
             token,
-            &model,
+            pinned.unwrap_or(&model),
             astra_core::model_wire::purpose::ModelCatalogPurpose::Chat,
         )
         .await
         {
+            Ok(selection) if pinned.is_some_and(|id| id != selection.offering_id) => {
+                return Err(astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::InvalidRequest,
+                    "The saved model offering is unavailable. Select another with /model.",
+                ));
+            }
             Ok(mut selection) => {
                 selection.name = model.clone();
                 state.model = Some(super::session_state::SessionModelChoice::Selected(
@@ -1006,6 +1013,7 @@ pub(crate) async fn ensure_state_default_model(
                     );
                 }
             }
+            Err(error) if pinned.is_some() => return Err(error),
             Err(error) => {
                 tracing::warn!(
                     target: "astra_cli::model_selection",
@@ -1454,6 +1462,119 @@ impl AdmittedAuth {
             Self::Static(bearer) if rejected != Some(bearer.as_ref()) => Some(bearer.to_string()),
             Self::Static(_) => None,
         }
+    }
+}
+
+pub(crate) async fn session_execution_status(
+    api: &astra_thin_client::ThinClient,
+    token: &str,
+    profile: Option<&str>,
+    id: &str,
+    run: bool,
+) -> Result<String, String> {
+    use crate::cli::cli_config::cli_utils::map_thin_err;
+    use astra_services::session_context_coordinator::SessionExecutionBlocker;
+
+    astra_core::session_id::validate(id)?;
+    let encoded = urlencoding::encode(id);
+    let (id_field, observation) = if run {
+        (
+            "run_id",
+            api.get_run_execution_settlement(Some(token), &encoded)
+                .await,
+        )
+    } else {
+        (
+            "session_id",
+            api.get_session_execution_settlement_text(token, &encoded)
+                .await
+                .and_then(|body| Ok(serde_json::from_str(&body)?)),
+        )
+    };
+    let observation = observation.map_err(|error| {
+        let Some(recovery) = error.cancellation_recovery() else {
+            return map_thin_err(error);
+        };
+        let owner_session = if run {
+            recovery
+                .get("metadata")
+                .filter(|m| m["run_id"] == id)
+                .and_then(|m| m["session_id"].as_str())
+        } else {
+            Some(id)
+        };
+        let mut cli = String::from("astra");
+        if let Some(profile) = profile {
+            cli.push_str(&format!(" --profile={}", shell_words::quote(profile)));
+        }
+        // A copied recovery command must target the server that answered this read.
+        let url = api.base_url();
+        let endpoint = url.as_str().trim_end_matches('/');
+        let mut detail = map_thin_err(error);
+        if crate::cli::native_auth::active().is_none()
+            && crate::cli::config_manager::resolve_api_url(None).ok().as_deref() != Some(endpoint)
+        {
+            if url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+            {
+                cli.push_str(&format!(" --api-url={}", shell_words::quote(endpoint)));
+            } else {
+                detail.push_str("\nUse the same --api-url option for the following commands.");
+            }
+        }
+        match crate::cli::stream::streaming_types::session_cancel_and_resume_commands(&cli, owner_session) {
+            Some((cancel, resume)) => format!(
+                "{detail}\nTo stop outstanding execution, run {cancel}. Then use {resume} to continue."
+            ),
+            None => format!("{detail}\nUse `{cli} session list` to locate the owning session."),
+        }
+    })?;
+    if observation[id_field].as_str() != Some(id) {
+        return Err(format!(
+            "The server did not confirm the requested {id_field}."
+        ));
+    }
+    match observation["execution_settled"].as_bool() {
+        Some(true) if run => match observation["status"].as_str() {
+            Some(status) => Ok(format!("Run {id} has finished ({status}).")),
+            None => Ok(format!("Run {id} has finished.")),
+        },
+        Some(true) if observation["status"] == "active" => {
+            Ok(format!("Session {id} is ready for your next message."))
+        }
+        Some(true) => match observation["status"].as_str() {
+            Some(status) => Ok(format!(
+                "Session {id} is {status}. Its previous work has finished."
+            )),
+            None => Ok(format!("Session {id} has no outstanding execution.")),
+        },
+        Some(false) if run => match observation["status"].as_str() {
+            Some(
+                status @ (astra_core::STATUS_RUNNING
+                | astra_core::STATUS_WAITING
+                | astra_core::STATUS_PAUSED),
+            ) => Ok(format!("Run {id} is {status}.")),
+            Some(status) => Ok(format!(
+                "Run {id} reports {status}. Its execution has not settled."
+            )),
+            None => Ok(format!("Run {id} has outstanding execution.")),
+        },
+        Some(false) => match serde_json::from_value::<SessionExecutionBlocker>(
+            observation["execution_blocker"].clone(),
+        ) {
+            Ok(blocker) => Ok(format!(
+                "Session {id} is waiting because {}.",
+                blocker.explanation()
+            )),
+            Err(_) => Ok(format!(
+                "Execution for {id} has not finished or could not be confirmed."
+            )),
+        },
+        None => Err(format!(
+            "The server did not provide execution status for {id}."
+        )),
     }
 }
 
@@ -2963,6 +3084,46 @@ mod tests {
         assert!(
             error.message.contains("cursor without offerings"),
             "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_picker_offering_preserves_identity_with_duplicate_names() {
+        use astra_turn_types::{ModelSelector, RequestedModelPolicy};
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(catalog_page(vec![
+                catalog_entry("first", "shared", true, 32_000),
+                catalog_entry("second", "shared", true, 96_000),
+                catalog_entry("unrelated", "removed-id", true, 32_000),
+            ])))
+            .mount(&mock)
+            .await;
+        let api = astra_thin_client::ThinClient::new(&mock.uri(), None).unwrap();
+        let requested = |id: &str| {
+            let mut state = SessionState {
+                model: Some("shared(thinking:high)".into()),
+                ..Default::default()
+            };
+            state.cli_context.requested_model_policy = Some(RequestedModelPolicy::Fixed {
+                selector: ModelSelector::OfferingId {
+                    offering_id: id.to_owned(),
+                },
+            });
+            state
+        };
+        let mut state = requested("second");
+        let name = ensure_state_default_model(&api, "token", &mut state)
+            .await
+            .unwrap();
+        assert_eq!(name.as_deref(), Some("shared(thinking:high)"));
+        assert_eq!(state.model.as_ref().unwrap().offering_id(), Some("second"));
+        assert_eq!(state.context_budget.model_limit, 96_000);
+        assert!(
+            ensure_state_default_model(&api, "token", &mut requested("removed-id"))
+                .await
+                .is_err()
         );
     }
 

@@ -3261,6 +3261,12 @@ impl BottomPane {
         if key.code == KeyCode::BackTab {
             return BottomPaneAction::CyclePermissionMode;
         }
+        if key.code == KeyCode::Char('s')
+            && key.modifiers == KeyModifiers::ALT
+            && !self.composer.is_history_search_active()
+        {
+            return BottomPaneAction::SubmitInput("/session status".into());
+        }
         self.route_to_composer(key, now, history)
     }
 

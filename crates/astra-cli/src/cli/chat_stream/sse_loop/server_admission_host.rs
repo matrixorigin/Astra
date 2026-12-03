@@ -336,12 +336,8 @@ pub(crate) struct CliServerAdmissionHost<'a> {
     /// needs settlement. The outer owner distinguishes explicit cancellation
     /// from a lost observation or callback acknowledgement.
     pub remote_cancel_required: bool,
-    /// Set when an edge callback acknowledgement failed. Distinct from other
-    /// reasons `remote_cancel_required` becomes true, so settlement does not
-    /// turn a lost callback acknowledgement into a user cancellation.
-    pub callback_client_detached: bool,
-    /// The callback's category, independent of a concurrent lease or root failure.
-    pub callback_error_kind: Option<astra_core::ErrorKind>,
+    /// Local callback failure, retained across physical SSE rounds.
+    pub callback_failure: Option<astra_core::ClassifiedError>,
     /// Exact durable owner to cancel. Callback failures may name a projected
     /// child; physical-stream failures use the immutable root owner.
     pub remote_cancel_run_id: Option<String>,
@@ -1255,9 +1251,8 @@ impl CliServerAdmissionHost<'_> {
         }
         let unsettled_physical_owner_run_id =
             crate::cli::stream::streaming_types::unsettled_physical_owner_run_id(&turn_result.core);
-        self.callback_client_detached |= turn_result.callback_error_kind.is_some();
-        if turn_result.callback_error_kind.is_some() {
-            self.callback_error_kind = turn_result.callback_error_kind;
+        if let Some(failure) = turn_result.callback_failure.take() {
+            self.callback_failure = Some(failure);
         }
         self.remote_cancel_required |=
             turn_result.delivery_failure.is_some() || unsettled_physical_owner_run_id.is_some();

@@ -1,3 +1,4 @@
+pub(crate) mod model_preferences;
 pub mod session_cleanup;
 pub mod session_continuation;
 pub(crate) mod session_execution_lease;

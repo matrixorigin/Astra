@@ -123,6 +123,7 @@ enum ModelCatalogEffect {
         owner: crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
         attachment_epoch: u64,
         requested: Option<crate::cli::session::session_state::SessionModelChoice>,
+        pinned: Option<String>,
         model: Result<PostAuthModel, String>,
     },
     Ready {
@@ -692,6 +693,10 @@ enum SlashBackgroundReadEffect {
     SaveSessionContinuation {
         session_id: String,
         result: Result<(), String>,
+    },
+    SessionStatus {
+        attachment_epoch: u64,
+        result: Result<String, String>,
     },
     Worktrees(Vec<crate::tui::worktrees::model::WorktreeEntry>),
     Timeline {
@@ -1336,17 +1341,24 @@ impl SlashBackgroundReadCompletion {
     /// cross-session facts; ordinary reads must still match their generation.
     fn accept(
         self,
-        generation: u64,
-        in_flight: &mut usize,
+        reads: &mut SlashBackgroundReads,
         pending_work_retries: &mut BTreeMap<String, slash_dispatch::PendingWorkContinue>,
         settled_work_continue_requests: &mut BTreeSet<String>,
     ) -> Option<SlashBackgroundReadEffect> {
-        if !matches!(&self.effect, SlashBackgroundReadEffect::WorkContinue(_))
-            && self.generation != generation
-        {
+        if self.generation == reads.generation {
+            reads.in_flight = reads.in_flight.saturating_sub(1);
+            if let SlashBackgroundReadEffect::SessionStatus {
+                attachment_epoch, ..
+            } = &self.effect
+            {
+                if reads.status_attachment != Some(*attachment_epoch) {
+                    return None;
+                }
+                reads.status_attachment = None;
+            }
+        } else if !matches!(&self.effect, SlashBackgroundReadEffect::WorkContinue(_)) {
             return None;
         }
-        *in_flight = in_flight.saturating_sub(1);
         if let SlashBackgroundReadEffect::WorkContinue(Ok(surface)) = &self.effect {
             settled_work_continue_requests.insert(surface.request_id.clone());
             if matches!(&surface.outcome, WorkContinueOutcome::Unknown(_)) {
@@ -1641,11 +1653,13 @@ fn apply_model_catalog_effect(
             owner,
             attachment_epoch,
             requested,
+            pinned,
             model,
         } => {
             if attachment_epoch == state.session_attachment_epoch
                 && owner.is_current()
                 && state.model == requested
+                && state.pinned_model_offering() == pinned.as_deref()
             {
                 let view_was_open = bottom_pane.has_active_view();
                 apply_model_after_auth(model, state, bottom_pane, chat_widget);
@@ -1930,27 +1944,66 @@ async fn send_work_continue_completion(
         .await;
 }
 
-fn dispatch_slash_background_action(
-    action: slash_dispatch::SlashBackgroundRead,
+#[derive(Default)]
+struct SlashBackgroundReads {
     generation: u64,
-    effect_tx: tokio::sync::mpsc::Sender<SlashBackgroundReadCompletion>,
-    progress_tx: tokio::sync::mpsc::Sender<WorkContinueProgress>,
-    tasks: &mut tokio::task::JoinSet<()>,
-    work_continue_tasks: &mut tokio::task::JoinSet<()>,
-) {
-    if matches!(
-        &action,
-        slash_dispatch::SlashBackgroundRead::WorkContinue { .. }
+    in_flight: usize,
+    tasks: tokio::task::JoinSet<()>,
+    status_attachment: Option<u64>,
+}
+
+impl SlashBackgroundReads {
+    fn invalidate(&mut self) {
+        self.tasks.abort_all();
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight = 0;
+        self.status_attachment = None;
+    }
+
+    fn dispatch(
+        &mut self,
+        action: slash_dispatch::SlashBackgroundRead,
+        effect_tx: tokio::sync::mpsc::Sender<SlashBackgroundReadCompletion>,
+        progress_tx: tokio::sync::mpsc::Sender<WorkContinueProgress>,
+        work_continue_tasks: &mut tokio::task::JoinSet<()>,
+        chat: &mut chat_widget::ChatWidget,
     ) {
-        dispatch_work_continue(
-            action,
-            generation,
-            effect_tx,
-            progress_tx,
-            work_continue_tasks,
-        );
-    } else {
-        dispatch_slash_background_read(action, generation, effect_tx, tasks);
+        if let slash_dispatch::SlashBackgroundRead::SessionStatus {
+            session_id,
+            attachment_epoch,
+            ..
+        } = &action
+        {
+            if session_id.is_empty() {
+                chat.commit_concurrent_system(history_cell::system::SystemCell::response(
+                    "This conversation has no confirmed server session yet.",
+                ));
+                return;
+            }
+            if self.status_attachment == Some(*attachment_epoch) {
+                return;
+            }
+            self.status_attachment = Some(*attachment_epoch);
+            chat.commit_concurrent_system(history_cell::system::SystemCell::response(
+                "Checking session status…",
+            ));
+        }
+        self.in_flight += 1;
+        if matches!(
+            &action,
+            slash_dispatch::SlashBackgroundRead::WorkContinue { .. }
+        ) {
+            dispatch_work_continue(
+                action,
+                self.generation,
+                effect_tx,
+                progress_tx,
+                work_continue_tasks,
+            );
+        } else {
+            while self.tasks.try_join_next().is_some() {}
+            dispatch_slash_background_read(action, self.generation, effect_tx, &mut self.tasks);
+        }
     }
 }
 
@@ -2001,6 +2054,15 @@ fn dispatch_slash_background_read(
             } => {
                 let result = save_session_continuation(&api, &auth, &session_id).await;
                 SlashBackgroundReadEffect::SaveSessionContinuation { session_id, result }
+            }
+            slash_dispatch::SlashBackgroundRead::SessionStatus { api, auth, session_id, attachment_epoch, profile } => {
+                let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        let auth = auth.ok_or("Sign in with /login to check this session.")?;
+                        let token = auth.access_token(&api, None).await
+                            .ok_or("The selected account is no longer available.")?;
+                        crate::cli::session::session_runtime::session_execution_status(&api, &token, profile.as_deref(), &session_id, false).await
+                    }).await.unwrap_or_else(|_| Err("Session status is still unknown. Press Alt+S to check again.".into()));
+                SlashBackgroundReadEffect::SessionStatus { attachment_epoch, result }
             }
             slash_dispatch::SlashBackgroundRead::Worktrees => {
                 match tokio::task::spawn_blocking(load_worktree_entries).await {
@@ -2393,12 +2455,25 @@ fn apply_memory_read_effect(
 
 fn apply_slash_background_read_effect(
     _selection_available: bool,
-    _current_attachment_epoch: u64,
+    current_attachment_epoch: u64,
     effect: SlashBackgroundReadEffect,
     bottom_pane: &mut BottomPane,
     chat_widget: &mut chat_widget::ChatWidget,
 ) {
     match effect {
+        SlashBackgroundReadEffect::SessionStatus {
+            attachment_epoch,
+            result,
+        } => {
+            if attachment_epoch != current_attachment_epoch {
+                return;
+            }
+            let cell = match result {
+                Ok(status) => history_cell::system::SystemCell::response(status),
+                Err(error) => history_cell::system::SystemCell::error(error),
+            };
+            chat_widget.commit_concurrent_system(cell);
+        }
         SlashBackgroundReadEffect::SaveSessionContinuation { session_id, result } => {
             let cell = match result {
                 Ok(()) => history_cell::system::SystemCell::response(format!(
@@ -2959,6 +3034,7 @@ async fn load_model_after_auth(
     api: &astra_thin_client::ThinClient,
     token: &str,
     requested: Option<&str>,
+    pinned: Option<&str>,
 ) -> Result<PostAuthModel, String> {
     use crate::cli::session::session_runtime as runtime;
     let pinned_api = api.clone().without_bearer_provider();
@@ -2967,12 +3043,15 @@ async fn load_model_after_auth(
             .await
             .map_err(|error| error.to_string())?;
         return Ok(
-            match runtime::resolve_server_model_selection_from_catalog(name, &catalog) {
-                Ok(mut selection) => {
+            match runtime::resolve_server_model_selection_from_catalog(
+                pinned.unwrap_or(name),
+                &catalog,
+            ) {
+                Ok(mut selection) if pinned.is_none_or(|id| id == selection.offering_id) => {
                     selection.name = name.to_owned();
                     PostAuthModel::Selected(selection)
                 }
-                Err(_) => PostAuthModel::Choose(catalog),
+                _ => PostAuthModel::Choose(catalog),
             },
         );
     }
@@ -3059,6 +3138,7 @@ fn spawn_post_auth_sync(
     let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
     let attachment_epoch = state.session_attachment_epoch;
     let requested = state.model.clone();
+    let pinned = state.pinned_model_offering().map(str::to_owned);
     let baseline = crate::cli::cloud_sync::cloud_preference_snapshot(state);
     let cloud_tx = tx.clone();
     let cloud_owner = owner.clone();
@@ -3074,12 +3154,14 @@ fn spawn_post_auth_sync(
             .await;
     });
     tasks.spawn(async move {
-        let model = load_model_after_auth(&api, &token, requested.as_deref()).await;
+        let model =
+            load_model_after_auth(&api, &token, requested.as_deref(), pinned.as_deref()).await;
         let _ = tx
             .send(ModelCatalogEffect::PostAuthModel {
                 owner,
                 attachment_epoch,
                 requested,
+                pinned,
                 model,
             })
             .await;
@@ -3094,7 +3176,13 @@ async fn sync_default_model_after_auth(
     pane: &mut BottomPane,
     widget: &mut chat_widget::ChatWidget,
 ) -> Option<String> {
-    let result = load_model_after_auth(api, token, state.model.as_deref()).await;
+    let result = load_model_after_auth(
+        api,
+        token,
+        state.model.as_deref(),
+        state.pinned_model_offering(),
+    )
+    .await;
     apply_model_after_auth(result, state, pane, widget)
 }
 
@@ -9463,6 +9551,14 @@ fn surface_tui_file_write_errors(
 ) {
     while let Ok(event) = errors.try_recv() {
         let error = match event {
+            super::file_writer::TuiFileWriteEvent::ModelPreferenceFailed(error) => {
+                let detail = error.user_message();
+                if reported.insert(error) {
+                    chat_widget.commit_ephemeral_warning(format!("{detail}. You can keep chatting with your current model. Select it again with /model to retry saving."));
+                    frame_requester.schedule_frame();
+                }
+                continue;
+            }
             super::file_writer::TuiFileWriteEvent::Failed(error) => {
                 if !error.path.as_os_str().is_empty() {
                     state.session_persistence_error = Some(error.user_message());
@@ -9734,6 +9830,7 @@ pub(crate) async fn run_tui_session(
     bottom_pane.set_tips_enabled(astra_config::RuntimeConfig::cached().tui.show_tips());
     bottom_pane.set_session_attachment(state.session_id.as_deref(), state.session_attachment_epoch);
     bottom_pane.set_file_writer(file_writer.clone());
+    state.preference_writer = Some(file_writer.clone());
     // ── Enter TUI ───────────────────────────────────────────────────────
     let (draw_tx, draw_rx) = tokio::sync::mpsc::channel(1);
     let frame_requester = FrameRequester::new(draw_tx);
@@ -9823,7 +9920,7 @@ pub(crate) async fn run_tui_session(
     // lossy progress must never fill the queue and hide a terminal outcome.
     let (work_continue_progress_tx, mut work_continue_progress_rx) =
         tokio::sync::mpsc::channel::<WorkContinueProgress>(32);
-    let mut slash_background_read_tasks = tokio::task::JoinSet::new();
+    let mut background_reads = SlashBackgroundReads::default();
     // Work turns are long-lived writes with controller cleanup obligations.
     // Keep them on a separate task set so changing the local Session or
     // pressing Ctrl-C only stops waiting for read-only actions; an accepted
@@ -9832,8 +9929,6 @@ pub(crate) async fn run_tui_session(
     let mut pending_work_retries: BTreeMap<String, slash_dispatch::PendingWorkContinue> =
         BTreeMap::new();
     let mut settled_work_continue_requests = BTreeSet::new();
-    let mut slash_background_read_count = 0usize;
-    let mut slash_background_read_generation = 0u64;
     let (work_start_tx, mut work_start_rx) = tokio::sync::mpsc::channel::<WorkStartCompletion>(2);
     let mut work_start_tasks = tokio::task::JoinSet::new();
     let mut work_start_in_flight = false;
@@ -10057,6 +10152,10 @@ pub(crate) async fn run_tui_session(
     );
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result: Result<(), String> = 'main: loop {
+        if let Some(message) = state.model_preference_warning.take() {
+            chat_widget.commit_ephemeral_warning(message);
+            frame_requester.schedule_frame();
+        }
         // Preserve teardown when the event loop reports an error.
         macro_rules! loop_try {
             ($result:expr) => {
@@ -10323,9 +10422,7 @@ pub(crate) async fn run_tui_session(
                         while model_catalog_rx.try_recv().is_ok() {}
                         bottom_pane.clear_model_catalog();
                         model_catalog_loading = false;
-                        slash_background_read_tasks.abort_all();
-                        slash_background_read_count = 0;
-                        slash_background_read_generation = slash_background_read_generation.wrapping_add(1);
+                        background_reads.invalidate();
                         recover_queued_followups_after_cancelled_read(
                             &mut queued_followup_submissions,
                             &mut bottom_pane,
@@ -10367,9 +10464,7 @@ pub(crate) async fn run_tui_session(
                             while model_catalog_rx.try_recv().is_ok() {}
                             bottom_pane.clear_model_catalog();
                             model_catalog_loading = false;
-                            slash_background_read_tasks.abort_all();
-                            slash_background_read_count = 0;
-                            slash_background_read_generation = slash_background_read_generation.wrapping_add(1);
+                            background_reads.invalidate();
                         }
                         let preparation = result.and_then(|authentication| spawn_password_preparation(
                             &mut login_tasks, profile, context, authentication, &mut state,
@@ -10426,6 +10521,9 @@ pub(crate) async fn run_tui_session(
                         server_agent_projection_sequence = None;
                         plan_task_projection_sequence = None;
                         let authenticated = result.is_ok();
+                        if let Err(error) = state.initialize_model_preferences(api) {
+                            chat_widget.commit_ephemeral_warning(error);
+                        }
                         spawn_post_auth_sync(&mut model_catalog_tasks, model_catalog_tx.clone(), api.clone(), prepared.token.clone(), profile.map(str::to_owned), &state);
                         model_catalog_loading = true;
                         match result {
@@ -10440,7 +10538,7 @@ pub(crate) async fn run_tui_session(
                         let handoff = authentication_followup_handoff(
                             &mut queued_followup_submissions, &mut bottom_pane, &mut chat_widget, &mut followup_replay_armed,
                             authenticated.then(|| followup_gate_after_auth(context.session_id.as_deref(), context.attachment_epoch,
-                                state.session_id.as_deref(), state.session_attachment_epoch, model_catalog_loading, slash_background_read_count)),
+                                state.session_id.as_deref(), state.session_attachment_epoch, model_catalog_loading, background_reads.in_flight)),
                         );
                         schedule_queued_handoff(&handoff, &state, |event| event_stream.push_front(event), &mut followup_replay_armed);
                     }
@@ -10483,6 +10581,9 @@ pub(crate) async fn run_tui_session(
                                 plan_task_observer = crate::tui::plan_task_observer::PlanTaskObserver::new(api.clone(), profile, None);
                                 server_agent_projection_sequence = None;
                                 plan_task_projection_sequence = None;
+                                if let Err(error) = state.initialize_model_preferences(api) {
+                                    chat_widget.commit_ephemeral_warning(error);
+                                }
                                 spawn_post_auth_sync(&mut model_catalog_tasks, model_catalog_tx.clone(), api.clone(), token.clone(), profile.map(str::to_owned), &state);
                                 model_catalog_loading = true;
                                 match registration {
@@ -10574,8 +10675,7 @@ pub(crate) async fn run_tui_session(
             }
             Some(completion) = slash_background_read_rx.recv() => {
                 let Some(effect) = completion.accept(
-                    slash_background_read_generation,
-                    &mut slash_background_read_count,
+                    &mut background_reads,
                     &mut pending_work_retries,
                     &mut settled_work_continue_requests,
                 ) else {
@@ -10595,7 +10695,7 @@ pub(crate) async fn run_tui_session(
                     &mut event_stream,
                     &state,
                     &mut followup_replay_armed,
-                    followup_release_gate(model_catalog_loading, slash_background_read_count),
+                    followup_release_gate(model_catalog_loading, background_reads.in_flight),
                 );
                 let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
                 flush_chat_widget(&mut guard, &mut chat_widget, width);
@@ -10836,7 +10936,7 @@ pub(crate) async fn run_tui_session(
                     &mut event_stream,
                     &state,
                     &mut followup_replay_armed,
-                    followup_release_gate(model_catalog_loading, slash_background_read_count),
+                    followup_release_gate(model_catalog_loading, background_reads.in_flight),
                 );
                 frame_requester.schedule_frame();
             }
@@ -10854,7 +10954,7 @@ pub(crate) async fn run_tui_session(
                     &mut event_stream,
                     &state,
                     &mut followup_replay_armed,
-                    followup_release_gate(model_catalog_loading, slash_background_read_count),
+                    followup_release_gate(model_catalog_loading, background_reads.in_flight),
                 );
                 frame_requester.schedule_frame();
             }
@@ -10938,7 +11038,7 @@ pub(crate) async fn run_tui_session(
                         let queued_replay = matches!(event, TuiEvent::QueuedSubmission(_));
                         let (continuation, bottom_pane_action) = match event {
                             TuiEvent::QueuedSubmission(context) => {
-                                let mut gate = followup_release_gate(model_catalog_loading, slash_background_read_count);
+                                let mut gate = followup_release_gate(model_catalog_loading, background_reads.in_flight);
                                 gate.foreground_busy = !login_tasks.is_empty();
                                 let next = consume_queued_handoff(
                                     context, (state.session_id.as_deref(), state.session_attachment_epoch),
@@ -11019,13 +11119,10 @@ pub(crate) async fn run_tui_session(
                                 .contains(crossterm::event::KeyModifiers::CONTROL)
                             && bottom_pane.composer.is_empty()
                             && !bottom_pane.has_active_view()
-                            && slash_background_read_count > 0
+                            && background_reads.in_flight > 0
                         {
-                            let dismissed = slash_background_read_count;
-                            slash_background_read_tasks.abort_all();
-                            slash_background_read_count = 0;
-                            slash_background_read_generation =
-                                slash_background_read_generation.wrapping_add(1);
+                            let dismissed = background_reads.in_flight;
+                            background_reads.invalidate();
                             recover_queued_followups_after_cancelled_read(
                                 &mut queued_followup_submissions,
                                 &mut bottom_pane,
@@ -11523,14 +11620,12 @@ pub(crate) async fn run_tui_session(
                                                 // reach the UI again.
                                                 settled_work_continue_requests.remove(request_id);
                                             }
-                                            slash_background_read_count += 1;
-                                            dispatch_slash_background_action(
+                                            background_reads.dispatch(
                                                 *action,
-                                                slash_background_read_generation,
                                                 slash_background_read_tx.clone(),
                                                 work_continue_progress_tx.clone(),
-                                                &mut slash_background_read_tasks,
                                                 &mut work_continue_tasks,
+                                                &mut chat_widget,
                                             );
                                         }
                                         slash_dispatch::SlashResult::Exit => { break 'main Ok(()); }
@@ -11562,10 +11657,7 @@ pub(crate) async fn run_tui_session(
                                         // the generation before rebinding the
                                         // widgets, so multi-session resumes
                                         // cannot leak stale observations.
-                                        slash_background_read_tasks.abort_all();
-                                        slash_background_read_count = 0;
-                                        slash_background_read_generation =
-                                            slash_background_read_generation.wrapping_add(1);
+                                        background_reads.invalidate();
                                         if let Some(ref new_sid) = state.session_id
                                             && !new_sid.is_empty()
                                         {
@@ -11615,7 +11707,7 @@ pub(crate) async fn run_tui_session(
                                         || state.session_attachment_epoch != pre_attachment_epoch;
                                     let mut followup_gate = followup_release_gate(
                                         model_catalog_loading,
-                                        slash_background_read_count,
+                                        background_reads.in_flight,
                                     );
                                     followup_gate.session_rebound = session_changed;
                                     if session_changed
@@ -11747,6 +11839,7 @@ pub(crate) async fn run_tui_session(
                                     let mut staged_model: Option<NextModelSelection> = None;
                                     let mut pending_active_plan: Option<PendingActivePlan> = None;
                                     let mut applied_active_plan = false;
+                                    let mut delivery_details_requested = false;
 
                                     let mut permission_control = super::permission_control::ActivePermissionControl::new(
                                         api.clone(), turn_model_owner.clone(), active_remote_run_rx.clone(),
@@ -12106,8 +12199,7 @@ pub(crate) async fn run_tui_session(
                                                 }
                                                 Some(completion) = slash_background_read_rx.recv() => {
                                                     let Some(effect) = completion.accept(
-                                                        slash_background_read_generation,
-                                                        &mut slash_background_read_count,
+                                                        &mut background_reads,
                                                         &mut pending_work_retries,
                                                         &mut settled_work_continue_requests,
                                                     ) else {
@@ -12115,7 +12207,7 @@ pub(crate) async fn run_tui_session(
                                                     };
                                                     apply_slash_background_read_effect(
                                                         false,
-                                                        turn_session_attachment_epoch,
+                                                        live_session_attachment_epoch,
                                                         effect,
                                                         &mut bottom_pane,
                                                         &mut chat_widget,
@@ -12509,29 +12601,40 @@ pub(crate) async fn run_tui_session(
                                                                                 continue;
                                                                             }
                                                                         }
+                                                                        if slash_dispatch::requests_tool_delivery_details(&queued_text) {
+                                                                            if !delivery_details_requested {
+                                                                                delivery_details_requested = true;
+                                                                                commit_submission_projection(&mut chat_widget, &queued_text);
+                                                                                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
+                                                                                    "Delivery details will appear here when this turn finishes.",
+                                                                                ));
+                                                                                flush_chat_widget(&mut guard, &mut chat_widget, w);
+                                                                                frame_requester.schedule_frame();
+                                                                            }
+                                                                            continue;
+                                                                        }
                                                                         if let Some(action) =
                                                                             slash_dispatch::active_run_concurrent_read(
                                                                                 &queued_text,
                                                                                 &active_session_hub_snapshot,
+                                                                                || {
+                                                                                    let session_id = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session).clone().unwrap_or_default();
+                                                                                    let auth = preinstalled_run_control.admitted_auth().borrow().clone()
+                                                                                        .or_else(|| crate::cli::session::session_runtime::capture_presented_auth(profile, &turn_model_owner));
+                                                                                    slash_dispatch::session_status_read(api, session_id, live_session_attachment_epoch, profile, auth)
+                                                                                },
                                                                             )
                                                                         {
                                                                             commit_submission_projection(
                                                                                 &mut chat_widget,
                                                                                 &queued_text,
                                                                             );
-                                                                            chat_widget.commit_concurrent_system(
-                                                                                history_cell::system::SystemCell::response(
-                                                                                    "Loading requested view…",
-                                                                                ),
-                                                                            );
-                                                                            slash_background_read_count += 1;
-                                                                            dispatch_slash_background_action(
+                                                                            background_reads.dispatch(
                                                                                 action,
-                                                                                slash_background_read_generation,
                                                                                 slash_background_read_tx.clone(),
                                                                                 work_continue_progress_tx.clone(),
-                                                                                &mut slash_background_read_tasks,
                                                                                 &mut work_continue_tasks,
+                                                                                &mut chat_widget,
                                                                             );
                                                                             flush_chat_widget(
                                                                                 &mut guard,
@@ -12937,7 +13040,7 @@ pub(crate) async fn run_tui_session(
                                 }
                                                         }
                                                         TuiEvent::QueuedSubmission(context) => {
-                                                            let mut gate = followup_release_gate(model_catalog_loading, slash_background_read_count);
+                                                            let mut gate = followup_release_gate(model_catalog_loading, background_reads.in_flight);
                                                             gate.foreground_busy = true;
                                                             let _ = consume_queued_handoff(
                                                                 context, (turn_session_id.as_deref(), turn_session_attachment_epoch),
@@ -13573,6 +13676,9 @@ pub(crate) async fn run_tui_session(
                                         state.session_id.as_deref(), state.session_attachment_epoch,
                                         first_bound_session.as_deref().unwrap_or(""),
                                     );
+                                    if delivery_details_requested && same_turn_scope {
+                                        chat_widget.commit_concurrent_system(slash_dispatch::tool_delivery_details_cell(&state));
+                                    }
                                     if same_turn_scope && let Some(Ok(mode)) = permission_control.reconcile(&perm_mode_mirror) {
                                         bottom_pane.clear_staged_permission_mode();
                                         if let Some(plan) = pending_active_plan.as_ref() {
@@ -13876,7 +13982,7 @@ pub(crate) async fn run_tui_session(
                                         &mut bottom_pane,
                                         &mut chat_widget,
                                         model_catalog_loading,
-                                        slash_background_read_count,
+                                        background_reads.in_flight,
                                     );
                                     schedule_queued_handoff(&handoff, &state, |event| event_stream.push_front(event), &mut followup_replay_armed);
                                     if matches!(
@@ -13991,7 +14097,7 @@ pub(crate) async fn run_tui_session(
                     &mut followup_replay_armed,
                                             followup_release_gate(
                                                 model_catalog_loading,
-                                                slash_background_read_count,
+                                                background_reads.in_flight,
                                             ),
                                         );
                                         let w = guard.terminal.size().map(|s| s.width).unwrap_or(80);
@@ -14060,7 +14166,7 @@ pub(crate) async fn run_tui_session(
                     &mut followup_replay_armed,
                                             followup_release_gate(
                                                 model_catalog_loading,
-                                                slash_background_read_count,
+                                                background_reads.in_flight,
                                             ),
                                         );
                                         let w = guard.terminal.size().map(|s| s.width).unwrap_or(80);
@@ -14115,7 +14221,7 @@ pub(crate) async fn run_tui_session(
                                             resume_queued_followups_after_modal(
                                                 &mut queued_followup_submissions, &mut bottom_pane,
                                                 &mut chat_widget, &mut event_stream, &state, &mut followup_replay_armed,
-                                                followup_release_gate(model_catalog_loading, slash_background_read_count),
+                                                followup_release_gate(model_catalog_loading, background_reads.in_flight),
                                             );
                                         }
                                         bottom_pane.sync_popups();
@@ -14132,18 +14238,16 @@ pub(crate) async fn run_tui_session(
                                                 "Loading older Work…",
                                             ),
                                         );
-                                        slash_background_read_count += 1;
-                                        dispatch_slash_background_action(
+                                        background_reads.dispatch(
                                             slash_dispatch::SlashBackgroundRead::WorkCatalog {
                                                 api: api.clone(),
                                                 profile: profile.map(str::to_owned),
                                                 cursor: Some(cursor.clone()),
                                             },
-                                            slash_background_read_generation,
                                             slash_background_read_tx.clone(),
                                             work_continue_progress_tx.clone(),
-                                            &mut slash_background_read_tasks,
                                             &mut work_continue_tasks,
+                                            &mut chat_widget,
                                         );
                                         bottom_pane.sync_popups();
                                         frame_requester.schedule_frame();
@@ -14288,7 +14392,7 @@ pub(crate) async fn run_tui_session(
                                             resume_queued_followups_after_modal(
                                                 &mut queued_followup_submissions, &mut bottom_pane,
                                                 &mut chat_widget, &mut event_stream, &state, &mut followup_replay_armed,
-                                                followup_release_gate(model_catalog_loading, slash_background_read_count),
+                                                followup_release_gate(model_catalog_loading, background_reads.in_flight),
                                             );
                                             bottom_pane.sync_popups();
                                             frame_requester.schedule_frame();
@@ -14436,14 +14540,12 @@ pub(crate) async fn run_tui_session(
                                         } = action.as_ref() {
                                             settled_work_continue_requests.remove(request_id);
                                         }
-                                        slash_background_read_count += 1;
-                                        dispatch_slash_background_action(
+                                        background_reads.dispatch(
                                             *action,
-                                            slash_background_read_generation,
                                             slash_background_read_tx.clone(),
                                             work_continue_progress_tx.clone(),
-                                            &mut slash_background_read_tasks,
                                             &mut work_continue_tasks,
+                                            &mut chat_widget,
                                         );
                                     }
                                     flush_chat_widget(&mut guard, &mut chat_widget, w);
@@ -14460,7 +14562,7 @@ pub(crate) async fn run_tui_session(
                     &mut followup_replay_armed,
                                     FollowupReleaseGate {
                                         model_catalog_loading,
-                                        background_reads_in_flight: slash_background_read_count > 0,
+                                        background_reads_in_flight: background_reads.in_flight > 0,
                                         foreground_busy: false,
                                         session_rebound: followup_session_rebound,
                                     },
@@ -14678,7 +14780,7 @@ pub(crate) async fn run_tui_session(
                         &mut event_stream,
                         &state,
                         &mut followup_replay_armed,
-                        followup_release_gate(model_catalog_loading, slash_background_read_count),
+                        followup_release_gate(model_catalog_loading, background_reads.in_flight),
                     );
                 }
                 if bottom_pane.pre_draw_session_tick(std::time::Instant::now(), chat_widget.history()) {
@@ -15197,8 +15299,8 @@ pub(crate) async fn run_tui_session(
         external_skill_discovery.abort();
         let _ = external_skill_discovery.await;
     }
-    slash_background_read_tasks.abort_all();
-    while slash_background_read_tasks.join_next().await.is_some() {}
+    background_reads.tasks.abort_all();
+    while background_reads.tasks.join_next().await.is_some() {}
     // A Work continuation owns a possible controller and is deliberately not
     // aborted with read-only actions. Give its stream a short graceful window
     // to observe a terminal event and release the controller. If the remote
@@ -17220,8 +17322,12 @@ mod tests {
         assert_eq!(retry_branch, "branch-first");
 
         // Both UI loops share this acceptance boundary: stale ordinary reads
-        // do not consume a newer generation's count, but Work settlement does.
-        let mut in_flight = 3;
+        // and late Work settlements do not consume a newer generation's count.
+        let mut reads = SlashBackgroundReads {
+            generation: 2,
+            in_flight: 3,
+            ..Default::default()
+        };
         let mut pending = BTreeMap::from([(
             "request-1".into(),
             slash_dispatch::PendingWorkContinue {
@@ -17238,9 +17344,9 @@ mod tests {
                 generation,
                 effect: SlashBackgroundReadEffect::Worktrees(Vec::new()),
             }
-            .accept(2, &mut in_flight, &mut pending, &mut settled);
+            .accept(&mut reads, &mut pending, &mut settled);
             assert_eq!(accepted.is_some(), generation == 2);
-            assert_eq!(in_flight, if generation == 1 { 3 } else { 2 });
+            assert_eq!(reads.in_flight, if generation == 1 { 3 } else { 2 });
             assert!(settled.is_empty());
         }
         for (outcome, remains_pending) in [
@@ -17259,7 +17365,7 @@ mod tests {
                     cleanup_error: None,
                 })),
             }
-            .accept(2, &mut in_flight, &mut pending, &mut settled);
+            .accept(&mut reads, &mut pending, &mut settled);
             assert!(
                 matches!(effect, Some(SlashBackgroundReadEffect::WorkContinue(Ok(surface))) if surface.response == "retained output")
             );
@@ -17275,7 +17381,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(in_flight, 0);
+        assert_eq!(reads.in_flight, 2);
     }
 
     #[tokio::test]
@@ -17573,11 +17679,11 @@ mod tests {
                 work_id: "work-1".into(), branch_id: None, message: "continue".into(),
                 request_id: "request-3".into(), attachment_request_id: "attach-request-3".into(),
             })]);
-            let mut in_flight = 1;
+            let mut reads = SlashBackgroundReads { generation: 1, in_flight: 1, ..Default::default() };
             SlashBackgroundReadCompletion {
                 generation: 1, effect: SlashBackgroundReadEffect::WorkContinue(Ok(surface)),
-            }.accept(1, &mut in_flight, &mut pending, &mut BTreeSet::new());
-            assert_eq!(in_flight, 0);
+            }.accept(&mut reads, &mut pending, &mut BTreeSet::new());
+            assert_eq!(reads.in_flight, 0);
             assert_eq!(pending.contains_key("request-3"), !rejected);
             if !rejected {
                 assert_eq!(pending["request-3"].branch_id.as_deref(), Some("branch-1"));
@@ -17596,10 +17702,10 @@ mod tests {
                     attachment_request_id: &retained.attachment_request_id,
                 }, &progress_tx).await.unwrap();
                 assert!(matches!(retried.outcome, WorkContinueOutcome::Unknown(_)));
-                in_flight = 1;
+                reads.in_flight = 1;
                 assert!(SlashBackgroundReadCompletion {
                     generation: 1, effect: SlashBackgroundReadEffect::WorkContinue(Ok(retried)),
-                }.accept(1, &mut in_flight, &mut pending, &mut BTreeSet::new()).is_some());
+                }.accept(&mut reads, &mut pending, &mut BTreeSet::new()).is_some());
                 assert!(pending.contains_key("request-3"), "the original attempt remains uncertain");
                 let replay = server.received_requests().await.unwrap();
                 assert_eq!(replay.len(), 6, "second POST only after explicit same-ID retry");
@@ -30256,6 +30362,122 @@ mod tests {
         observer.await.unwrap();
     }
 
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn model_picker_choice_survives_restart_and_other_sessions() {
+        use crate::cli::{
+            session::session_state::SessionState, slash::slash_session::restore_session_into_state,
+        };
+        use crate::tui::chat_widget::ChatWidget;
+        use astra_services::session_journal::{JournalEvent, JournalWriter};
+        let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
+        let _creds = crate::tests::isolate_credentials();
+        let _token = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let server = wiremock::MockServer::start().await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let session = format!("model-choice-{}", uuid::Uuid::new_v4());
+        let writer = JournalWriter::new(&session).unwrap();
+        writer
+            .append(&JournalEvent::session_start(Some(&session), None))
+            .unwrap();
+        writer
+            .append(&JournalEvent::turn(
+                Some(&session),
+                1,
+                Some("kimi"),
+                "hi",
+                "hi",
+                0,
+                15,
+                7,
+                8,
+            ))
+            .unwrap();
+        let start = || {
+            let mut state = SessionState::default();
+            state.initialize_model_preferences(&api).unwrap();
+            state
+        };
+        let mut first = start();
+
+        let mut pane = BottomPane::new();
+        let mut widget = ChatWidget::new("test");
+        slash_dispatch::apply_model_selection(
+            &mut first,
+            &mut pane,
+            &mut widget,
+            crate::cli::session::session_runtime::ServerModelSelection {
+                name: "kimi(thinking:high)".into(),
+                offering_id: "offer-kimi".into(),
+                context_window: None,
+                pricing: None,
+            },
+        );
+        first.set_session_id(session.clone());
+        first.remember_bound_session_model(&session);
+        let mut second = start();
+        assert_eq!(second.model.as_deref(), Some("kimi(thinking:high)"));
+        slash_dispatch::apply_requested_model(
+            &mut second,
+            &mut pane,
+            &mut widget,
+            Some("deepseek"),
+        );
+        let mut resumed = start();
+        assert_eq!(resumed.model.as_deref(), Some("deepseek"));
+        restore_session_into_state(&session, None, &api, &mut resumed)
+            .await
+            .unwrap();
+        assert_eq!(resumed.model.as_deref(), Some("kimi(thinking:high)"));
+        assert!(matches!(resumed.cli_context.requested_model_policy,
+            Some(astra_turn_types::RequestedModelPolicy::Fixed { selector:
+                astra_turn_types::ModelSelector::OfferingId { ref offering_id } }) if offering_id == "offer-kimi"));
+        let mut flagged = SessionState {
+            model: Some("flag-model".into()),
+            ..Default::default()
+        };
+        flagged.cli_context.select_model(Some("flag-model"));
+        flagged.initialize_model_preferences(&api).unwrap();
+        restore_session_into_state(&session, None, &api, &mut flagged)
+            .await
+            .unwrap();
+        assert_eq!(flagged.model.as_deref(), Some("flag-model"));
+        assert_eq!(start().model.as_deref(), Some("deepseek"));
+
+        let mut other_deployment = SessionState::default();
+        let other_api = astra_thin_client::ThinClient::new("https://other.invalid", None).unwrap();
+        other_deployment
+            .initialize_model_preferences(&other_api)
+            .unwrap();
+        assert!(other_deployment.model.is_none());
+
+        slash_dispatch::apply_requested_model(&mut second, &mut pane, &mut widget, None);
+        assert!(start().model.is_none());
+        restore_session_into_state(&session, None, &api, &mut resumed)
+            .await
+            .unwrap();
+        assert_eq!(resumed.model.as_deref(), Some("kimi(thinking:high)"));
+
+        {
+            let _other_account =
+                crate::cli::cli_config::cli_utils::install_cli_profile_identity_for_test(
+                    "other",
+                    Some("other-account"),
+                )
+                .unwrap();
+            assert!(start().model.is_none());
+            let old_model = resumed.model.clone();
+            slash_dispatch::apply_requested_model(
+                &mut resumed,
+                &mut pane,
+                &mut widget,
+                Some("stale"),
+            );
+            assert_eq!(resumed.model, old_model);
+            assert!(start().model.is_none());
+        }
+    }
+
     #[test]
     #[serial_test::serial]
     fn personal_responses_picker_allows_unverified_efforts() {
@@ -31801,7 +32023,12 @@ mod tests {
         state.model = Some("old-model".into());
         let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
         let requested = state.model.clone();
-        let mut pending = Box::pin(load_model_after_auth(&api, "token", Some("old-model")));
+        let mut pending = Box::pin(load_model_after_auth(
+            &api,
+            "token",
+            Some("old-model"),
+            None,
+        ));
         tokio::select! {
             _ = &mut pending => panic!("catalog response is held"),
             ready = tokio::time::timeout(Duration::from_secs(10),reached.notified()) => ready.unwrap(),
@@ -31820,6 +32047,7 @@ mod tests {
                 owner,
                 attachment_epoch: state.session_attachment_epoch,
                 requested,
+                pinned: None,
                 model,
             },
             &mut state,
@@ -33064,7 +33292,7 @@ mod tests {
             session_state::{SessionModelChoice, SessionState},
         };
         let _creds = crate::tests::isolate_credentials();
-        for stale in ["identity", "session", "choice"] {
+        for stale in ["identity", "session", "choice", "same-name-new-selector"] {
             let _identity =
                 install_cli_profile_identity_for_test("default", Some("alice")).unwrap();
             let owner = cli_owner_auth_snapshot();
@@ -33081,13 +33309,23 @@ mod tests {
             if stale == "choice" {
                 state.model = Some(SessionModelChoice::Requested("new-choice".into()));
             }
+            let requested = if stale == "same-name-new-selector" {
+                // The user typed the same name while discovery for a saved Offering was pending.
+                state.model = Some(SessionModelChoice::Requested("old-default".into()));
+                state.cli_context.select_model(Some("old-default"));
+                state.model.clone()
+            } else {
+                None
+            };
+            let expected = state.model.clone();
             let mut pane = BottomPane::new();
             let mut widget = chat_widget::ChatWidget::new("");
             apply_model_catalog_effect(
                 ModelCatalogEffect::PostAuthModel {
                     owner,
                     attachment_epoch: epoch,
-                    requested: None,
+                    requested,
+                    pinned: (stale == "same-name-new-selector").then(|| "old-offering".to_owned()),
                     model: Ok(PostAuthModel::Selected(ServerModelSelection {
                         name: "old-default".into(),
                         context_window: Some(8192),
@@ -33099,7 +33337,7 @@ mod tests {
                 &mut pane,
                 &mut widget,
             );
-            assert_ne!(state.model.as_deref(), Some("old-default"));
+            assert_eq!(state.model, expected);
             assert!(widget.history().is_empty());
         }
     }

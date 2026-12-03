@@ -25,8 +25,8 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::HistoryCell;
+use crate::cli::cli_config::cli_formatting::humanize_tool_name;
 use crate::cli::tool_result_status::tool_result_status_is_success;
-use crate::tui::history_cell::tool::humanize_tool_name;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TaskStatus {

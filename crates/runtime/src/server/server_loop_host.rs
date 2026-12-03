@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use astra_turn_core::edge_ledger::ToolReceiptWait;
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Map, Value, json};
@@ -75,7 +76,7 @@ use astra_services::multi_agent::EdgeDispatchService;
 use astra_services::runs::ExecutionTimeBudget;
 use astra_services::runs::{
     ExecutionDeadlineAuthority, RequestedTurnInteractionMode, SkillAutoRouteExecutionPolicy,
-    TurnIntentExecutionPolicy,
+    TurnIntentExecutionPolicy, WorkInvocationAttribution,
 };
 use astra_services::session_journal::{ToolCallDisposition, ToolCallRecord};
 use astra_services::{AdmittedModelExecution, SessionArtifactStore};
@@ -3898,6 +3899,7 @@ pub struct ServerAgenticLoopHost {
     /// requests use that lane; ordinary child output stays on the typed live
     /// mirror.
     prefer_client_tool_delivery: bool,
+    pub(super) client_executor_disconnected: Option<CancellationToken>,
     /// Low-latency explicit run cancellation token.
     client_cancel_token: Option<Arc<CancellationToken>>,
 
@@ -5018,18 +5020,6 @@ pub(crate) trait HostInteractionSink: Send + Sync {
     /// run ledger rather than an in-process test/projection lane.
     fn has_shared_edge_approval_authority(&self) -> bool {
         false
-    }
-
-    /// Resolve a previously committed Edge approval when newer durable
-    /// guidance supersedes its not-yet-started action. Implementations must
-    /// return only after the durable resolution and run-resume facts commit;
-    /// callers keep execution denied on every error.
-    async fn resolve_superseded_approval(
-        &self,
-        _request_id: &str,
-        _tool_name: &str,
-    ) -> Result<(), String> {
-        Err("interaction sink cannot durably resolve superseded approvals".to_string())
     }
 }
 
@@ -6729,6 +6719,7 @@ impl ServerAgenticLoopHostBuilder {
             streaming_turn_started: false,
             interaction_sink: None,
             prefer_client_tool_delivery: false,
+            client_executor_disconnected: None,
             client_cancel_token: None,
             progress_rx,
             progress_filter,
@@ -7069,26 +7060,6 @@ fn provider_work_execution_context(
     _primary_attempt_active: bool,
 ) -> Option<astra_runtime_env::WorkExecutionContext> {
     delegated_attempt.then_some(astra_runtime_env::WorkExecutionContext::DelegatedAttempt)
-}
-
-fn append_tool_calls_unique_by_id(target: &mut Vec<Value>, candidates: Vec<Value>) {
-    let mut seen = target
-        .iter()
-        .filter_map(|call| call.get("id").and_then(Value::as_str))
-        .map(str::to_string)
-        .collect::<HashSet<_>>();
-    for call in candidates {
-        let Some(id) = call
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        else {
-            continue;
-        };
-        if seen.insert(id.to_string()) {
-            target.push(call);
-        }
-    }
 }
 
 impl Drop for ServerAgenticLoopHost {
@@ -8691,6 +8662,7 @@ impl ServerAgenticLoopHost {
             });
             let client_catalog_ready = self.runtime_declared_tool_names.contains(name)
                 && self.has_client_tool_delivery_lane()
+                && !self.client_executor_is_disconnected()
                 && !state.skills.client_pipeline_skills.is_empty();
             if name == crate::turn::skill_tool::DISCOVER_SKILLS_TOOL_NAME
                 && !state.skills.client_pipeline_skills.is_empty()
@@ -14076,6 +14048,12 @@ impl ServerAgenticLoopHost {
     }
 
     fn edge_executor_offline_blocks_tool(&self, tool_name: &str) -> bool {
+        if !matches!(
+            self.executor_binding.status,
+            ExecutorStatus::Offline | ExecutorStatus::Unknown
+        ) {
+            return false;
+        }
         let registry = astra_runtime_env::ToolRegistry::builtins();
         // A client may advertise the schema of a builtin that is executed by
         // the server (including deferred agent tools). Its declaration must
@@ -14089,10 +14067,6 @@ impl ServerAgenticLoopHost {
             && matches!(
                 self.workspace_binding.kind,
                 WorkspaceBindingKind::EdgeWorkspace
-            )
-            && matches!(
-                self.executor_binding.status,
-                ExecutorStatus::Offline | ExecutorStatus::Unknown
             )
         {
             return true;
@@ -14173,32 +14147,6 @@ impl ServerAgenticLoopHost {
         }
     }
 
-    fn offline_edge_results_for_tool_calls(
-        &mut self,
-        tool_calls: &[Value],
-    ) -> Result<
-        Vec<astra_turn_core::sse_stream_host::EdgeToolExecResult>,
-        astra_turn_core::headless_tool_assembly::ProviderToolBatchError,
-    > {
-        if tool_calls.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        use astra_turn_core::headless_tool_assembly::parse_flat_tool_call_event;
-
-        let ordered_tool_calls = self.canonical_provider_tool_calls(tool_calls)?;
-        let mut results = Vec::new();
-        for tc in ordered_tool_calls.iter() {
-            let (request_id, tool_name, args) = parse_flat_tool_call_event(tc);
-            if !self.edge_executor_offline_blocks_tool(&tool_name) {
-                continue;
-            }
-            self.valid_tools.insert(tool_name.clone());
-            results.push(self.edge_executor_offline_result(&request_id, &tool_name, &args));
-        }
-        Ok(results)
-    }
-
     fn canonical_provider_tool_calls(
         &self,
         tool_calls: &[Value],
@@ -14226,17 +14174,6 @@ impl ServerAgenticLoopHost {
             }
             self.emit_progress_event(event);
         }
-    }
-
-    fn warn_non_object_tool_call(&self, route: &'static str, tool_call: &Value) {
-        tracing::warn!(
-            target: "astra.tool_routing",
-            session_id = %self.session_id,
-            user_id = %self.user_id,
-            route,
-            value_type = %json_value_type(tool_call),
-            "ignoring malformed non-object tool call"
-        );
     }
 
     fn emit_edge_executor_offline_events(
@@ -14333,6 +14270,12 @@ impl ServerAgenticLoopHost {
         )));
     }
 
+    fn client_executor_is_disconnected(&self) -> bool {
+        self.client_executor_disconnected
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+
     fn has_client_tool_delivery_lane(&self) -> bool {
         self.event_tx.is_some() || self.interaction_sink.is_some()
     }
@@ -14375,8 +14318,8 @@ impl ServerAgenticLoopHost {
         tool_calls: &[Value],
         resolved_deferred_activations: &HashMap<String, astra_turn_types::DeferredToolActivation>,
     ) -> AdmittedToolCallOutcome {
-        let mut results = match self.offline_edge_results_for_tool_calls(tool_calls) {
-            Ok(results) => results,
+        let ordered = match self.canonical_provider_tool_calls(tool_calls) {
+            Ok(calls) => calls,
             Err(error) => {
                 tracing::error!(
                     target: "astra::tool_admission",
@@ -14392,135 +14335,124 @@ impl ServerAgenticLoopHost {
                 };
             }
         };
-        let client_pipeline_calls = self.client_pipeline_tool_calls(state, tool_calls);
-        let client_pipeline_call_ids = client_pipeline_calls
-            .iter()
-            .filter_map(|call| call.get("id").and_then(Value::as_str))
-            .map(str::to_string)
-            .collect::<HashSet<_>>();
-        let deliver_edge_runtime = self.should_deliver_edge_bound_tools_via_client_ledger(state);
-
-        if !deliver_edge_runtime && client_pipeline_calls.is_empty() {
-            if self.event_tx.is_some()
-                && state.runtime_tool_executor.is_some()
-                && !tool_calls.is_empty()
-            {
-                tracing::debug!(
-                    session_id = %self.session_id,
-                    user_id = %self.user_id,
-                    tool_call_count = tool_calls.len(),
-                    "skip browser edge-tool ledger because runtime tool executor is available"
-                );
-            }
-            return results.into();
-        }
-        let mut ledger_tool_calls = if deliver_edge_runtime {
-            self.edge_ledger_tool_calls_for_delivery_with_activations(
-                tool_calls,
-                resolved_deferred_activations,
-            )
+        let selected = if self.should_deliver_edge_bound_tools_via_client_ledger(state) {
+            self.selected_edge_ledger_tools(&ordered)
         } else {
-            Vec::new()
+            HashSet::new()
         };
-        append_tool_calls_unique_by_id(&mut ledger_tool_calls, client_pipeline_calls);
-        let ledger_tool_calls = ledger_tool_calls
-            .into_iter()
-            .filter(|tool_call| {
-                if !tool_call.is_object() {
-                    return false;
-                }
-                let (_, tool_name, _) =
-                    astra_turn_core::headless_tool_assembly::parse_flat_tool_call_event(tool_call);
-                !self.edge_executor_offline_blocks_tool(&tool_name)
-            })
-            .collect::<Vec<_>>();
+        let scope = state
+            .current_run_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .map(|run| {
+                (
+                    run,
+                    state
+                        .canonical_turn_chain_id
+                        .as_deref()
+                        .filter(|id| !id.trim().is_empty())
+                        .unwrap_or(run),
+                )
+            });
+        let ledger_binding = self.executor_binding.transport == ToolTransportKind::EdgeLedger;
+        let mut results = Vec::new();
+        let mut ledger_tool_calls = Vec::new();
+        let mut client_pipeline_call_ids = HashSet::new();
+        for call in ordered {
+            let id = call["id"].as_str().expect("canonical tool call");
+            let name = call["function"]["name"]
+                .as_str()
+                .expect("canonical tool name");
+            let offline = self.edge_executor_offline_blocks_tool(name);
+            let pipeline = self.is_client_pipeline_tool_call(state, &call);
+            if pipeline {
+                client_pipeline_call_ids.insert(id.to_owned());
+            }
+            // A live offer controls new execution. A withdrawn offer can still
+            // have an earlier dispatch for this exact run and request.
+            if (!offline && (pipeline || selected.contains(name)))
+                || (ledger_binding
+                    && scope.is_some_and(|(run, chain)| {
+                        if offline {
+                            return true;
+                        }
+                        let identity = astra_services::multi_agent::EdgeDispatchIdentity::new(
+                            &self.user_id,
+                            &self.session_id,
+                            run,
+                            chain,
+                            id,
+                        );
+                        astra_turn_core::edge_ledger::has_tool_dispatch_evidence(
+                            &self.edge_callback_ledger,
+                            &astra_turn_core::edge_ledger::tool_callback_key(&identity),
+                        )
+                    }))
+            {
+                ledger_tool_calls.push(call);
+            } else if offline {
+                let (id, name, args) =
+                    astra_turn_core::headless_tool_assembly::parse_flat_tool_call_event(&call);
+                self.valid_tools.insert(name.clone());
+                results.push(self.edge_executor_offline_result(&id, &name, &args));
+            }
+        }
         if ledger_tool_calls.is_empty() {
             return results.into();
         }
-        let Some(run_id) = state
-            .current_run_id
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        else {
-            tracing::warn!(
-                session_id = %self.session_id,
-                user_id = %self.user_id,
-                tool_call_count = ledger_tool_calls.len(),
-                "skip browser edge-tool ledger because current run id is missing"
-            );
+        let Some((run_id, turn_chain_id)) = scope else {
             return results.into();
         };
-        let turn_chain_id = state
-            .canonical_turn_chain_id
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or(run_id);
-        let Some(run_control) = state.run_control.as_ref() else {
-            let mut blocked = self.edge_action_blocked_results(
-                &ledger_tool_calls,
-                "action_admission_unavailable",
-                "Durable action authority is unavailable; the tool was not executed.",
+        let authority = state
+            .run_control
+            .as_ref()
+            .ok_or("Durable action authority is unavailable.")
+            .and_then(|control| {
+                state
+                    .current_run_owner_generation
+                    .map(|generation| (control, generation))
+                    .ok_or("Durable run owner generation is unavailable.")
+            });
+        let action_context =
+            authority.map(
+                |(run_control, expected_owner_generation)| EdgeActionAdmissionContext {
+                    run_control: run_control.clone(),
+                    user_id: state
+                        .owner_user_id
+                        .clone()
+                        .unwrap_or_else(|| self.user_id.clone()),
+                    run_id: run_id.to_string(),
+                    control_cursor: state.user_intents.user_intent_cursor(),
+                    session_id: state
+                        .current_session_id
+                        .clone()
+                        .unwrap_or_else(|| self.session_id.clone()),
+                    permission_revision: state
+                        .applied_permission_mode
+                        .as_ref()
+                        .map_or(-1, |mode| mode.revision),
+                    expected_control_epoch: i64::try_from(state.user_intents.user_intent_cursor())
+                        .unwrap_or(i64::MAX),
+                    expected_owner_generation,
+                    session_turn: state.session_turn,
+                    llm_round: state
+                        .turn_event_buffer
+                        .as_ref()
+                        .map(|buffer| buffer.current_round())
+                        .unwrap_or_default(),
+                },
             );
-            results.append(&mut blocked);
-            return AdmittedToolCallOutcome {
-                results,
-                control: AdmittedToolCallControl::FailedClosed,
-                ..AdmittedToolCallOutcome::default()
-            };
-        };
-        let Some(expected_owner_generation) = state.current_run_owner_generation else {
-            let mut blocked = self.edge_action_blocked_results(
-                &ledger_tool_calls,
-                "action_admission_unavailable",
-                "Durable run owner generation is unavailable; the tool was not executed.",
-            );
-            results.append(&mut blocked);
-            return AdmittedToolCallOutcome {
-                results,
-                control: AdmittedToolCallControl::FailedClosed,
-                ..AdmittedToolCallOutcome::default()
-            };
-        };
-        let action_context = EdgeActionAdmissionContext {
-            run_control: run_control.clone(),
-            user_id: state
-                .owner_user_id
-                .clone()
-                .unwrap_or_else(|| self.user_id.clone()),
-            run_id: run_id.to_string(),
-            control_cursor: state.user_intents.user_intent_cursor(),
-            session_id: state
-                .current_session_id
-                .clone()
-                .unwrap_or_else(|| self.session_id.clone()),
-            permission_revision: state
-                .applied_permission_mode
-                .as_ref()
-                .map_or(-1, |mode| mode.revision),
-            expected_control_epoch: i64::try_from(state.user_intents.user_intent_cursor())
-                .unwrap_or(i64::MAX),
-            expected_owner_generation,
-            session_turn: state.session_turn,
-            llm_round: state
-                .turn_event_buffer
-                .as_ref()
-                .map(|buffer| buffer.current_round())
-                .unwrap_or_default(),
-        };
-        let mut delivered =
-            // Selection already happened above and includes both ordinary
-            // EdgeBound calls and client-owned pipeline calls. Re-running the
-            // EdgeBound-only selector here would silently discard the latter.
-            self.deliver_edge_tools_via_ledger_with_activations(
+        let mut delivered = self
+            .deliver_canonical_edge_tools(
                 run_id,
                 turn_chain_id,
                 &ledger_tool_calls,
-                &action_context,
+                action_context.as_ref().map_err(|reason| *reason),
                 resolved_deferred_activations,
                 &state.skills.client_pipeline_skills,
                 state.runtime_tool_executor.as_deref(),
             )
-                .await;
+            .await;
         for result in &mut delivered.results {
             let fields = result.tool_result_fields.get_or_insert_with(Map::new);
             // The client cannot self-assert this route. It is derived from the
@@ -14572,6 +14504,7 @@ impl ServerAgenticLoopHost {
         })
     }
 
+    #[cfg(test)]
     fn client_pipeline_tool_calls(
         &self,
         state: &AgenticLoopState,
@@ -14597,39 +14530,21 @@ impl ServerAgenticLoopHost {
             })
     }
 
-    fn edge_ledger_tool_calls_for_delivery_with_activations(
-        &self,
-        tool_calls: &[Value],
-        resolved_deferred_activations: &HashMap<String, astra_turn_types::DeferredToolActivation>,
-    ) -> Vec<Value> {
+    fn selected_edge_ledger_tools(&self, calls: &[Value]) -> HashSet<String> {
         let registry = astra_runtime_env::ToolRegistry::builtins();
-        let admission_schemas = self.current_admission_schemas();
-        let snapshot = self.admission_snapshot(&admission_schemas, &registry);
-        tool_calls
+        let schemas = self.current_admission_schemas();
+        let snapshot = self.admission_snapshot(&schemas, &registry);
+        calls
             .iter()
-            .filter_map(|tool_call| {
-                if !tool_call.is_object() {
-                    self.warn_non_object_tool_call(
-                        "edge_ledger_tool_calls_for_delivery",
-                        tool_call,
-                    );
-                    return None;
-                }
-                let call_id = tool_call
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let (_, tool_name, _) =
-                    astra_turn_core::headless_tool_assembly::parse_flat_tool_call_event(tool_call);
-                let decision = snapshot.decision(&tool_name);
-                let selected_edge = decision.visible
+            .filter_map(astra_turn_core::tool::args::shape::tool_call_name)
+            .filter(|name| {
+                let decision = snapshot.decision(name);
+                decision.visible
                     && decision.selected_offer.as_ref().is_some_and(|offer| {
                         matches!(offer.route, ToolExecutionRouteKind::EdgeBound)
-                    });
-                let deferred_edge =
-                    resolved_deferred_activations.contains_key(call_id) && selected_edge;
-                (selected_edge || deferred_edge).then(|| tool_call.clone())
+                    })
             })
+            .map(str::to_owned)
             .collect()
     }
 
@@ -14924,89 +14839,54 @@ impl ServerAgenticLoopHost {
         }
     }
 
-    async fn close_edge_approvals_superseded_by_guidance(
-        &self,
-        tool_calls: &[&Value],
-    ) -> Result<(), String> {
-        let Some(sink) = self.interaction_sink.as_ref() else {
-            // Direct host tests can use an in-process event channel without a
-            // durable interaction. There is nothing durable to close there.
-            return Ok(());
-        };
-        let mut failures = Vec::new();
-        for tool_call in tool_calls {
-            if !astra_turn_core::cloud_tool_delivery::cloud_tool_requires_approval_for_delivery(
-                tool_call,
-            ) {
-                continue;
-            }
-            let (request_id, tool_name, _) =
-                astra_turn_core::headless_tool_assembly::parse_flat_tool_call_event(tool_call);
-            if let Err(error) = sink
-                .resolve_superseded_approval(&request_id, &tool_name)
-                .await
-            {
-                failures.push(format!("{request_id}: {error}"));
-            }
-        }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
-                "superseded approval could not be closed durably: {}",
-                failures.join("; ")
-            ))
-        }
-    }
-
     async fn close_unstarted_edge_approvals(
         &self,
-        tool_calls: &[Value],
-        started_call_ids: &HashSet<String>,
+        approvals: &[astra_turn_core::cloud_tool_delivery::ApprovalBatchItem],
+        possibly_dispatched: &HashSet<String>,
         reason: &str,
     ) -> Result<(), String> {
         let Some(sink) = self.interaction_sink.as_ref() else {
             return Ok(());
         };
-        let mut failures = Vec::new();
-        for tool_call in tool_calls {
-            if !astra_turn_core::cloud_tool_delivery::cloud_tool_requires_approval_for_delivery(
-                tool_call,
-            ) {
-                continue;
-            }
-            let (request_id, tool_name, _) =
-                astra_turn_core::headless_tool_assembly::parse_flat_tool_call_event(tool_call);
-            if started_call_ids.contains(&request_id) {
-                continue;
-            }
-            match sink.load_edge_approval_resolution(&request_id).await {
-                Ok(Some(_)) => continue,
-                Ok(None) => {}
-                Err(error) => {
-                    failures.push(format!("{request_id}: resolution lookup failed: {error}"));
+        let close = async {
+            let mut failures = Vec::new();
+            for item in approvals {
+                if possibly_dispatched.contains(&item.request_id) {
                     continue;
                 }
+                // The resolver preserves any previously committed decision.
+                if let Err(error) = sink
+                    .resolve_edge_approval(
+                        &item.request_id,
+                        &item.tool_name,
+                        EdgeApprovalSettlement::Deny,
+                        Some(reason),
+                    )
+                    .await
+                {
+                    failures.push(format!("{}: {error}", item.request_id));
+                }
             }
-            if let Err(error) = sink
-                .resolve_edge_approval(
-                    &request_id,
-                    &tool_name,
-                    EdgeApprovalSettlement::Deny,
-                    Some(reason),
-                )
-                .await
-            {
-                failures.push(format!("{request_id}: {error}"));
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "unstarted approvals could not be closed durably: {}",
+                    failures.join("; ")
+                ))
             }
-        }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
-                "unstarted approvals could not be closed durably: {}",
-                failures.join("; ")
-            ))
+        };
+        let Some(disconnected) = &self.client_executor_disconnected else {
+            return close.await;
+        };
+        tokio::pin!(close);
+        tokio::select! {
+            biased;
+            result = &mut close => result,
+            _ = disconnected.cancelled() => {
+                tokio::time::timeout(astra_turn_core::edge_ledger::TOOL_RESULT_DELIVERY_GRACE, close)
+                    .await.map_err(|_| "approval cleanup was not confirmed before the disconnect deadline".to_owned())?
+            }
         }
     }
 
@@ -15068,11 +14948,7 @@ impl ServerAgenticLoopHost {
             String,
             astra_turn_core::sse_stream_host::EdgeToolExecResult,
         >,
-        tool_calls: &[Value],
-        control: &mut crate::turn::agentic_loop::host::AdmittedToolCallControl,
-    ) {
-        use crate::turn::agentic_loop::host::AdmittedToolCallControl;
-
+    ) -> Result<(), String> {
         let fallback_output = match requested {
             EdgeApprovalSettlement::Timeout => "approval deadline elapsed",
             EdgeApprovalSettlement::Deny | EdgeApprovalSettlement::Allow => {
@@ -15089,7 +14965,7 @@ impl ServerAgenticLoopHost {
         self.finish_reconciled_edge_approval_wait(approval_wait_node, &authority);
         if matches!(authority, Ok(EdgeApprovalSettlement::Allow)) {
             executable_calls.push(tool_call);
-            return;
+            return Ok(());
         }
         let presentation = match authority.as_ref() {
             Ok(settlement) => authoritative_unapproved_delivery(local, *settlement, tool_call),
@@ -15128,26 +15004,10 @@ impl ServerAgenticLoopHost {
                 duration_ms: 0,
             },
         );
-        let Some(error) = resolution_error else {
-            return;
-        };
-        let remaining = tool_calls
-            .iter()
-            .filter(|call| {
-                let (id, _, _) =
-                    astra_turn_core::headless_tool_assembly::parse_flat_tool_call_event(call);
-                !results_by_id.contains_key(&id)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        for result in self.edge_action_blocked_results(
-            &remaining,
-            "approval_resolution_failed",
-            &format!("{resolution_failure}: {error}"),
-        ) {
-            results_by_id.insert(result.request_id.clone(), result);
+        match resolution_error {
+            Some(error) => Err(format!("{resolution_failure}: {error}")),
+            None => Ok(()),
         }
-        *control = AdmittedToolCallControl::FailedClosed;
     }
 
     fn edge_action_blocked_results(
@@ -15156,7 +15016,10 @@ impl ServerAgenticLoopHost {
         error_kind: &str,
         reason: &str,
     ) -> Vec<astra_turn_core::sse_stream_host::EdgeToolExecResult> {
-        self.blocked_action_results(tool_calls, error_kind, reason, true)
+        tool_calls
+            .iter()
+            .map(|call| self.blocked_action_result(call, error_kind, reason, true))
+            .collect()
     }
 
     fn server_preflight_blocked_results(
@@ -15165,71 +15028,69 @@ impl ServerAgenticLoopHost {
         error_kind: &str,
         reason: &str,
     ) -> Vec<astra_turn_core::sse_stream_host::EdgeToolExecResult> {
-        self.blocked_action_results(tool_calls, error_kind, reason, false)
+        tool_calls
+            .iter()
+            .map(|call| self.blocked_action_result(call, error_kind, reason, false))
+            .collect()
     }
 
-    fn blocked_action_results(
+    fn blocked_action_result(
         &mut self,
-        tool_calls: &[Value],
+        tool_call: &Value,
         error_kind: &str,
         reason: &str,
         emit_edge_terminal: bool,
-    ) -> Vec<astra_turn_core::sse_stream_host::EdgeToolExecResult> {
+    ) -> astra_turn_core::sse_stream_host::EdgeToolExecResult {
         use astra_turn_core::headless_tool_assembly::parse_flat_tool_call_event;
         use astra_turn_core::sse_stream_host::EdgeToolExecResult;
         use astra_turn_core::stream_events::build_tool_call_end_event;
 
-        tool_calls
-            .iter()
-            .map(|tool_call| {
-                let (request_id, tool_name, args) = parse_flat_tool_call_event(tool_call);
-                let retryable = !matches!(
-                    error_kind,
-                    "action_superseded"
-                        | "execution_time_budget_exhausted"
-                        | "invalid_delegation_model_scope"
-                        | "delegation_model_scope_unresolved"
-                        | "delegation_model_assessment_unavailable"
-                        | "delegation_model_unavailable"
-                );
-                let result = json!({
-                    "status": "blocked",
-                    "error_kind": error_kind,
-                    "retryable": retryable,
-                    "advisory": {"executed": false},
-                    "output": reason,
-                });
-                if emit_edge_terminal {
-                    self.emit_progress_event(Value::Object(build_tool_call_end_event(
-                        &request_id,
-                        result,
-                    )));
-                }
-                let mut fields =
-                    self.edge_result_fields_with_runtime(&request_id, &tool_name, &args, None);
-                fields.insert(
-                    "error_kind".to_string(),
-                    Value::String(error_kind.to_string()),
-                );
-                fields.insert("retryable".to_string(), Value::Bool(retryable));
-                fields.insert("executed".to_string(), Value::Bool(false));
-                // The headless journal uses this canonical execution-boundary
-                // field to distinguish a rejected request from a failed
-                // executor run. `executed` is only a model-visible hint.
-                fields.insert("execution_started".to_string(), Value::Bool(false));
-                EdgeToolExecResult {
-                    work_attribution: None,
-                    execution_completion: None,
-                    request_id,
-                    tool: tool_name,
-                    args,
-                    output: reason.to_string(),
-                    tool_result_fields: Some(fields),
-                    status: "blocked".to_string(),
-                    duration_ms: 0,
-                }
-            })
-            .collect()
+        let (request_id, tool_name, args) = parse_flat_tool_call_event(tool_call);
+        let retryable = !matches!(
+            error_kind,
+            "action_superseded"
+                | "permission_denied"
+                | "execution_time_budget_exhausted"
+                | "invalid_delegation_model_scope"
+                | "delegation_model_scope_unresolved"
+                | "delegation_model_assessment_unavailable"
+                | "delegation_model_unavailable"
+        );
+        let result = json!({
+            "status": "blocked",
+            "error_kind": error_kind,
+            "retryable": retryable,
+            "advisory": {"executed": false},
+            "output": reason,
+        });
+        if emit_edge_terminal {
+            self.emit_progress_event(Value::Object(build_tool_call_end_event(
+                &request_id,
+                result,
+            )));
+        }
+        let mut fields = self.edge_result_fields_with_runtime(&request_id, &tool_name, &args, None);
+        fields.insert(
+            "error_kind".to_string(),
+            Value::String(error_kind.to_string()),
+        );
+        fields.insert("retryable".to_string(), Value::Bool(retryable));
+        fields.insert("executed".to_string(), Value::Bool(false));
+        // The headless journal uses this canonical execution-boundary
+        // field to distinguish a rejected request from a failed
+        // executor run. `executed` is only a model-visible hint.
+        fields.insert("execution_started".to_string(), Value::Bool(false));
+        EdgeToolExecResult {
+            work_attribution: None,
+            execution_completion: None,
+            request_id,
+            tool: tool_name,
+            args,
+            output: reason.to_string(),
+            tool_result_fields: Some(fields),
+            status: "blocked".to_string(),
+            duration_ms: 0,
+        }
     }
 
     fn edge_deferred_descriptor_stale_result(
@@ -15276,31 +15137,43 @@ impl ServerAgenticLoopHost {
         &mut self,
         tool_call: &Value,
         output: &str,
+        original_dispatch_work: Option<WorkInvocationAttribution>,
     ) -> astra_turn_core::sse_stream_host::EdgeToolExecResult {
         use astra_turn_core::headless_tool_assembly::parse_flat_tool_call_event;
         use astra_turn_core::sse_stream_host::EdgeToolExecResult;
         use astra_turn_core::stream_events::build_tool_call_end_event;
 
         let (request_id, tool_name, args) = parse_flat_tool_call_event(tool_call);
-        self.emit_progress_event(Value::Object(build_tool_call_end_event(
+        // Only a matching original dispatch can prove which tool's effects to classify.
+        let side_effects_maybe = original_dispatch_work.is_none()
+            || !astra_turn_core::tool::categories::registry()
+                .is_read_only_for_recovery(&tool_name, Some(&args));
+        let mut end = build_tool_call_end_event(
             &request_id,
             json!({
                 "status": "unknown",
                 "error_kind": "action_outcome_unknown",
                 "retryable": false,
+                "side_effects_maybe": side_effects_maybe,
                 "advisory": {"executed": Value::Null},
                 "output": output,
             }),
-        )));
+        );
+        end.insert("side_effects_maybe".into(), Value::Bool(side_effects_maybe));
+        self.emit_progress_event(Value::Object(end));
         let mut fields = self.edge_result_fields_with_runtime(&request_id, &tool_name, &args, None);
         fields.insert(
             "error_kind".to_string(),
             Value::String("action_outcome_unknown".to_string()),
         );
-        fields.insert("retryable".to_string(), Value::Bool(false));
+        astra_tools::execution_outcome::insert_unknown_execution_fact(&mut fields);
         fields.insert("executed".to_string(), Value::Null);
+        fields.insert(
+            "side_effects_maybe".to_string(),
+            Value::Bool(side_effects_maybe),
+        );
         EdgeToolExecResult {
-            work_attribution: None,
+            work_attribution: original_dispatch_work,
             execution_completion: None,
             request_id,
             tool: tool_name,
@@ -15320,11 +15193,17 @@ impl ServerAgenticLoopHost {
         tool_calls: &[Value],
         action_context: &EdgeActionAdmissionContext,
     ) -> AdmittedToolCallOutcome {
-        self.deliver_edge_tools_via_ledger_with_activations(
+        let Ok(calls) = self.canonical_provider_tool_calls(tool_calls) else {
+            return AdmittedToolCallOutcome {
+                control: AdmittedToolCallControl::FailedClosed,
+                ..Default::default()
+            };
+        };
+        self.deliver_canonical_edge_tools(
             run_id,
             turn_chain_id,
-            tool_calls,
-            action_context,
+            &calls,
+            Ok(action_context),
             &HashMap::new(),
             &[],
             None,
@@ -15332,21 +15211,24 @@ impl ServerAgenticLoopHost {
         .await
     }
 
-    async fn deliver_edge_tools_via_ledger_with_activations(
+    async fn deliver_canonical_edge_tools(
         &mut self,
         run_id: &str,
         turn_chain_id: &str,
-        tool_calls: &[Value],
-        action_context: &EdgeActionAdmissionContext,
+        ordered_tool_calls: &[Value],
+        action_context: Result<&EdgeActionAdmissionContext, &str>,
         resolved_deferred_activations: &HashMap<String, astra_turn_types::DeferredToolActivation>,
         client_pipeline_skills: &[astra_turn_types::SkillCatalogIdentity],
         runtime_tool_executor: Option<&crate::server::runtime_tool_executor::RuntimeToolExecutor>,
     ) -> AdmittedToolCallOutcome {
         use astra_turn_core::cloud_tool_delivery::{
-            cloud_tool_requires_approval_for_delivery, collect_approval_batches,
+            cloud_tool_requires_approval_for_delivery, collect_approval_items,
             sse_maps_through_tool_request,
         };
-        use astra_turn_core::edge_ledger::{expect_ledger_entry, tool_callback_key};
+        use astra_turn_core::edge_ledger::{
+            ToolDispatchReplay, expect_ledger_entry, remember_tool_dispatch, tool_callback_key,
+            tool_dispatch_replay,
+        };
         use astra_turn_core::headless_tool_assembly::parse_flat_tool_call_event;
         use astra_turn_core::sse_stream_host::EdgeToolExecResult;
         use astra_turn_core::stream_events::{
@@ -15360,28 +15242,15 @@ impl ServerAgenticLoopHost {
         let approval_wait = Duration::from_secs(300);
         let mut results_by_id: HashMap<String, EdgeToolExecResult> = HashMap::new();
         let registry = astra_runtime_env::ToolRegistry::builtins();
-        let ordered_tool_calls = match self.canonical_provider_tool_calls(tool_calls) {
-            Ok(tool_calls) => tool_calls,
-            Err(error) => {
-                tracing::error!(
-                    target: "astra::tool_admission",
-                    session_id = %self.session_id,
-                    user_id = %self.user_id,
-                    error = %error,
-                    "refusing malformed admitted provider tool batch before ledger mutation"
-                );
-                return AdmittedToolCallOutcome {
-                    results: Vec::new(),
-                    control: AdmittedToolCallControl::FailedClosed,
-                    ..AdmittedToolCallOutcome::default()
-                };
-            }
-        };
+        let disconnected = self
+            .client_executor_disconnected
+            .clone()
+            .unwrap_or_default();
         let selected_edge_agent_id = match self.selected_edge_ledger_executor_id() {
             Ok(edge_agent_id) => edge_agent_id.to_string(),
             Err(error) => {
                 let results = self.edge_action_blocked_results(
-                    &ordered_tool_calls,
+                    ordered_tool_calls,
                     "edge_executor_custody_missing",
                     &error,
                 );
@@ -15412,29 +15281,132 @@ impl ServerAgenticLoopHost {
         // descriptor, route, and policy immediately before dispatch.
         let mut admitted_edge_offers = HashMap::new();
 
-        // Initial batch admission shares one immutable projection. Approval
-        // below is followed by a fresh policy/offer check before durable dispatch.
-        let initial_decisions = {
+        let ledger = self.edge_callback_ledger.clone();
+        let dispatch = self.edge_dispatch_service.clone();
+        let fallback_limit = tokio::sync::Semaphore::new(1);
+        let receipt_stop = self
+            .client_cancel_token
+            .as_deref()
+            .map(CancellationToken::child_token)
+            .unwrap_or_default();
+        let mut waits = FuturesUnordered::new();
+        let mut possibly_dispatched = HashSet::new();
+        let mut approval_wait_node = None;
+
+        let wait_for_receipt = |tc,
+                                identity: astra_services::multi_agent::EdgeDispatchIdentity,
+                                role,
+                                deadline: Instant,
+                                work| {
+            let (ledger, dispatch, limit, stop) =
+                (&ledger, dispatch.as_deref(), &fallback_limit, &receipt_stop);
+            async move {
+                let started = Instant::now();
+                let receipt = Self::wait_tool_result_with_dispatch(
+                    (dispatch, limit),
+                    ledger,
+                    tc,
+                    &identity,
+                    role,
+                    deadline.saturating_duration_since(started),
+                    Some(stop),
+                )
+                .await;
+                (tc, receipt, work, role, started.elapsed())
+            }
+        };
+        let observe_recorded = |host: &mut Self,
+                                tc,
+                                results: &mut HashMap<String, EdgeToolExecResult>,
+                                waits: &mut FuturesUnordered<_>,
+                                submitted: &mut HashSet<String>| {
+            let tc: &Value = tc;
+            let id = tc["id"].as_str().expect("canonical tool call");
+            let identity = astra_services::multi_agent::EdgeDispatchIdentity::new(
+                &host.user_id,
+                &host.session_id,
+                run_id,
+                turn_chain_id,
+                id,
+            );
+            let Some(record) = tool_dispatch_replay(
+                &ledger,
+                &tool_callback_key(&identity),
+                &selected_edge_agent_id,
+                tc,
+            ) else {
+                return false;
+            };
+            let result = match record {
+                ToolDispatchReplay::Submitted(work) => {
+                    let (_, name, args) = parse_flat_tool_call_event(tc);
+                    let budget = Duration::from_millis(host.edge_execution_timeout_ms(&name, &args))
+                        + astra_turn_core::edge_ledger::TOOL_RESULT_DELIVERY_GRACE;
+                    waits.push(wait_for_receipt(
+                        tc,
+                        identity,
+                        ToolReceiptWait::Observer(&selected_edge_agent_id),
+                        Instant::now() + budget,
+                        work,
+                    ));
+                    submitted.insert(id.to_owned());
+                    return true;
+                }
+                ToolDispatchReplay::Rejected(reason) => {
+                    host.blocked_action_result(tc, "action_admission_failed", &reason, true)
+                }
+                ToolDispatchReplay::Unverified => host.edge_action_outcome_unknown_result(
+                    tc,
+                    "The original tool, arguments or executor could not be verified. Check earlier effects before retrying.",
+                    None,
+                ),
+            };
+            results.insert(id.to_owned(), result);
+            true
+        };
+        let mut fresh_calls = Vec::new();
+        for tc in ordered_tool_calls {
+            if observe_recorded(
+                self,
+                tc,
+                &mut results_by_id,
+                &mut waits,
+                &mut possibly_dispatched,
+            ) {
+                continue;
+            }
+            if !disconnected.is_cancelled() {
+                fresh_calls.push(tc);
+            }
+        }
+
+        // Resolve each fresh tool name once. Replays consume their original execution facts.
+        let mut initial_decisions = HashMap::new();
+        if !fresh_calls.is_empty() {
             let schemas = self.current_admission_schemas();
             let snapshot = self.admission_snapshot(&schemas, &registry);
-            ordered_tool_calls
-                .iter()
-                .map(|call| {
-                    let (_, name, _) = parse_flat_tool_call_event(call);
-                    let decision = snapshot.decision(&name);
-                    (name, decision)
-                })
-                .collect::<HashMap<_, _>>()
-        };
-
-        for tc in ordered_tool_calls.iter() {
+            for tc in &fresh_calls {
+                let name = tc["function"]["name"]
+                    .as_str()
+                    .expect("canonical tool name");
+                initial_decisions
+                    .entry(name)
+                    .or_insert_with(|| snapshot.decision(name));
+            }
+        }
+        for tc in fresh_calls {
+            if disconnected.is_cancelled() {
+                break;
+            }
             let (request_id, tool_name, args) = parse_flat_tool_call_event(tc);
             if self.edge_executor_offline_blocks_tool(&tool_name) {
-                self.valid_tools.insert(tool_name.clone());
-                results_by_id.insert(
-                    request_id.clone(),
-                    self.edge_executor_offline_result(&request_id, &tool_name, &args),
+                self.valid_tools.insert(tool_name);
+                let result = self.edge_action_outcome_unknown_result(
+                    tc,
+                    "The local executor is offline. This attempt sent no request. Verify any earlier effects before retrying.",
+                    None,
                 );
+                results_by_id.insert(request_id, result);
                 continue;
             }
 
@@ -15459,7 +15431,7 @@ impl ServerAgenticLoopHost {
                 continue;
             }
 
-            let current_decision = &initial_decisions[&tool_name];
+            let current_decision = &initial_decisions[tool_name.as_str()];
             let edge_bound_current = matches!(
                 current_decision.selected_route(),
                 ToolExecutionRouteKind::EdgeBound
@@ -15614,7 +15586,7 @@ impl ServerAgenticLoopHost {
             for result in self.edge_action_blocked_results(
                 &denied_calls,
                 "permission_denied",
-                "The tool was not executed because this run does not allow interactive approval.",
+                "The current approval policy blocked this attempt.",
             ) {
                 results_by_id.insert(result.request_id.clone(), result);
             }
@@ -15629,8 +15601,17 @@ impl ServerAgenticLoopHost {
                 |_| None,
                 cloud_tool_requires_approval_for_delivery,
             );
-        let mut control = AdmittedToolCallControl::Continue;
-        let mut started_call_ids = HashSet::new();
+        let mut stopped = action_context
+            .as_ref()
+            .err()
+            .filter(|_| !tool_calls.is_empty())
+            .map(|reason| {
+                (
+                    AdmittedToolCallControl::FailedClosed,
+                    "action_admission_unavailable",
+                    reason.to_string(),
+                )
+            });
         let mut concurrent_edge_batches = HashMap::new();
 
         // Registration is a durable truth phase, not an execution phase.
@@ -15638,15 +15619,17 @@ impl ServerAgenticLoopHost {
         // batch before waiting for any sibling result. This lets an earlier
         // read-only segment dispatch immediately while later writes are
         // already actionable in the UI.
-        let approval_items = if auto_approve_edge_actions {
+        let approval_items = if action_context.is_err()
+            || auto_approve_edge_actions
+            || disconnected.is_cancelled()
+        {
             Vec::new()
         } else {
-            collect_approval_batches(&tool_calls)
-                .into_iter()
-                .flat_map(|batch| batch.items)
-                .collect::<Vec<_>>()
+            collect_approval_items(&tool_calls)
         };
-        if !approval_items.is_empty() {
+        if let Ok(action_context) = action_context
+            && !approval_items.is_empty()
+        {
             let event = if approval_items.len() == 1 {
                 let item = &approval_items[0];
                 Value::Object(build_approval_required_event(
@@ -15671,52 +15654,41 @@ impl ServerAgenticLoopHost {
                     .collect::<Vec<_>>();
                 Value::Object(build_approval_batch_required_event(&requests))
             };
-            if let Err(error) = self
-                .emit_committed_approval_batch(
+            if let Some(Err(error)) = disconnected
+                .run_until_cancelled(self.emit_committed_approval_batch(
                     event,
                     action_context.expected_control_epoch,
                     action_context.expected_owner_generation,
-                )
+                ))
                 .await
             {
-                let cleanup_error = self
-                    .close_unstarted_edge_approvals(
-                        &tool_calls,
-                        &started_call_ids,
-                        "approval batch registration did not return authoritative success",
-                    )
-                    .await
-                    .err();
-                let failure = cleanup_error.map_or_else(
-                    || format!("Approval request delivery failed: {error}"),
-                    |cleanup_error| {
-                        format!(
-                            "Approval request delivery failed: {error}; durable cleanup needs recovery: {cleanup_error}"
-                        )
-                    },
-                );
-                for result in self.edge_action_blocked_results(
-                    &tool_calls,
+                stopped = Some((
+                    AdmittedToolCallControl::FailedClosed,
                     "approval_delivery_failed",
-                    &failure,
-                ) {
-                    results_by_id.insert(result.request_id.clone(), result);
-                }
-                return AdmittedToolCallOutcome {
-                    results: ordered_tool_calls
-                        .iter()
-                        .filter_map(|call| {
-                            let (id, _, _) = parse_flat_tool_call_event(call);
-                            results_by_id.remove(&id)
-                        })
-                        .collect(),
-                    control: AdmittedToolCallControl::FailedClosed,
-                    ..AdmittedToolCallOutcome::default()
-                };
+                    format!("Approval request delivery failed: {error}"),
+                ));
             }
         }
 
-        'batches: for (batch_number, batch) in batches.into_iter().enumerate() {
+        let mut batches = batches.into_iter().enumerate();
+        loop {
+            // Dropping `next()` leaves every in-flight receipt in its owning collection.
+            while let Some(Some((tc, receipt, work, role, elapsed))) =
+                disconnected.run_until_cancelled(waits.next()).await
+            {
+                let result =
+                    self.collected_edge_tool_result(run_id, tc, receipt, work, role, elapsed);
+                results_by_id.insert(result.request_id.clone(), result);
+            }
+            let Some((batch_number, batch)) = batches.next() else {
+                break;
+            };
+            let Ok(action_context) = action_context else {
+                break;
+            };
+            if stopped.is_some() || disconnected.is_cancelled() {
+                break;
+            }
             let batch_indices = match batch {
                 crate::turn::agentic::headless_round::ToolBatch::Concurrent(indices) => indices,
                 crate::turn::agentic::headless_round::ToolBatch::Serial(index) => vec![index],
@@ -15725,340 +15697,195 @@ impl ServerAgenticLoopHost {
                 .iter()
                 .filter_map(|index| tool_calls.get(*index))
                 .collect::<Vec<_>>();
-            if batch_calls.is_empty() {
-                continue;
-            }
-
             let mut executable_calls = Vec::with_capacity(batch_calls.len());
-            for tc in &batch_calls {
-                let (request_id, tool_name, args) = parse_flat_tool_call_event(tc);
-                if results_by_id.contains_key(&request_id) {
-                    continue;
-                }
-                if auto_approve_edge_actions || !cloud_tool_requires_approval_for_delivery(tc) {
-                    executable_calls.push(*tc);
-                    continue;
-                }
-                let Some(effective_approval_wait) = self.clamp_execution_timeout(approval_wait)
-                else {
-                    let remaining = tool_calls
-                        .iter()
-                        .filter(|call| {
-                            let (id, _, _) = parse_flat_tool_call_event(call);
-                            !results_by_id.contains_key(&id)
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    for result in self.edge_action_blocked_results(
-                        &remaining,
-                        "execution_time_budget_exhausted",
-                        "The run wall-clock budget expired before approval; the tool was not executed.",
-                    ) {
-                        results_by_id.insert(result.request_id.clone(), result);
+            let approve = async {
+                for tc in &batch_calls {
+                    let (request_id, tool_name, args) = parse_flat_tool_call_event(tc);
+                    if results_by_id.contains_key(&request_id) {
+                        continue;
                     }
-                    control = AdmittedToolCallControl::FailedClosed;
-                    break 'batches;
-                };
-                if let Some(sink) = self.interaction_sink.as_ref()
-                    && let Err(error) = sink
-                        .begin_edge_approval_wait(
-                            &request_id,
-                            action_context.expected_control_epoch,
-                            action_context.expected_owner_generation,
-                        )
-                        .await
-                {
-                    let remaining = tool_calls
-                        .iter()
-                        .filter(|call| {
-                            let (id, _, _) = parse_flat_tool_call_event(call);
-                            !results_by_id.contains_key(&id)
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    for result in self.edge_action_blocked_results(
-                        &remaining,
-                        "approval_frontier_failed",
-                        &format!("Approval execution frontier could not be opened: {error}"),
-                    ) {
-                        results_by_id.insert(result.request_id.clone(), result);
+                    if auto_approve_edge_actions || !cloud_tool_requires_approval_for_delivery(tc) {
+                        executable_calls.push(*tc);
+                        continue;
                     }
-                    control = AdmittedToolCallControl::FailedClosed;
-                    break 'batches;
-                }
-                let approval_wait_node =
-                    self.start_explain_analyze_approval_wait(&request_id, &tool_name);
-                let approval_result = self
-                    .wait_edge_approval_or_guidance(action_context, tc, effective_approval_wait)
-                    .await;
-                // Cancellation and supersession are terminal without a durable
-                // approval settlement. Allow, deny, and timeout stay open until
-                // resolve_completed_edge_approval returns the authoritative decision.
-                let local_wait_outcome = match &approval_result {
-                    EdgeApprovalWait::Superseded
-                    | EdgeApprovalWait::PermissionModeChanged
-                    | EdgeApprovalWait::Cancelled => {
-                        Some(astra_turn_types::ExplainAnalyzeOutcomeV1::Cancelled)
+                    let Some(effective_approval_wait) = self.clamp_execution_timeout(approval_wait)
+                    else {
+                        stopped = Some((
+                            AdmittedToolCallControl::FailedClosed,
+                            "execution_time_budget_exhausted",
+                            "The run wall-clock budget expired before approval; the tool was not executed.".into(),
+                        ));
+                        return;
+                    };
+                    if let Some(sink) = self.interaction_sink.as_ref()
+                        && let Err(error) = sink
+                            .begin_edge_approval_wait(
+                                &request_id,
+                                action_context.expected_control_epoch,
+                                action_context.expected_owner_generation,
+                            )
+                            .await
+                    {
+                        stopped = Some((
+                            AdmittedToolCallControl::FailedClosed,
+                            "approval_frontier_failed",
+                            format!("Approval execution frontier could not be opened: {error}"),
+                        ));
+                        return;
                     }
-                    EdgeApprovalWait::FailedClosed(_) => {
-                        Some(astra_turn_types::ExplainAnalyzeOutcomeV1::Failed)
+                    approval_wait_node =
+                        self.start_explain_analyze_approval_wait(&request_id, &tool_name);
+                    let approval_result = self
+                        .wait_edge_approval_or_guidance(action_context, tc, effective_approval_wait)
+                        .await;
+                    // Cancellation and supersession are terminal without a durable
+                    // approval settlement. Allow, deny, and timeout stay open until
+                    // resolve_completed_edge_approval returns the authoritative decision.
+                    let local_wait_outcome = match &approval_result {
+                        EdgeApprovalWait::Superseded
+                        | EdgeApprovalWait::PermissionModeChanged
+                        | EdgeApprovalWait::Cancelled => {
+                            Some(astra_turn_types::ExplainAnalyzeOutcomeV1::Cancelled)
+                        }
+                        EdgeApprovalWait::FailedClosed(_) => {
+                            Some(astra_turn_types::ExplainAnalyzeOutcomeV1::Failed)
+                        }
+                        EdgeApprovalWait::Allowed
+                        | EdgeApprovalWait::Denied(_)
+                        | EdgeApprovalWait::TimedOut(_) => None,
+                    };
+                    if let Some(outcome) = local_wait_outcome
+                        && let Some(node_id) = approval_wait_node.as_deref()
+                    {
+                        self.finish_explain_analyze_timed_node(node_id, outcome, Instant::now());
                     }
-                    EdgeApprovalWait::Allowed
-                    | EdgeApprovalWait::Denied(_)
-                    | EdgeApprovalWait::TimedOut(_) => None,
-                };
-                if let Some(outcome) = local_wait_outcome
-                    && let Some(node_id) = approval_wait_node.as_deref()
-                {
-                    self.finish_explain_analyze_timed_node(node_id, outcome, Instant::now());
-                }
-                match approval_result {
-                    EdgeApprovalWait::Allowed => {
-                        let authority = self
-                            .resolve_completed_edge_approval(
+                    match approval_result {
+                        EdgeApprovalWait::Allowed => {
+                            let authority = self
+                                .resolve_completed_edge_approval(
+                                    &request_id,
+                                    &tool_name,
+                                    EdgeApprovalSettlement::Allow,
+                                    None,
+                                )
+                                .await;
+                            self.finish_reconciled_edge_approval_wait(
+                                approval_wait_node.as_deref(),
+                                &authority,
+                            );
+                            match authority {
+                                Ok(EdgeApprovalSettlement::Allow) => executable_calls.push(*tc),
+                                Ok(settlement) => {
+                                    let (error_kind, reason) = match settlement {
+                                        EdgeApprovalSettlement::Timeout => (
+                                            "approval_timeout",
+                                            "approval deadline elapsed; the tool was not executed",
+                                        ),
+                                        EdgeApprovalSettlement::Deny
+                                        | EdgeApprovalSettlement::Allow => (
+                                            "capability_denied",
+                                            "approval was denied; the tool was not executed",
+                                        ),
+                                    };
+                                    let result =
+                                        self.blocked_action_result(tc, error_kind, reason, true);
+                                    results_by_id.insert(request_id.clone(), result);
+                                }
+                                Err(error) => {
+                                    stopped = Some((
+                                        AdmittedToolCallControl::FailedClosed,
+                                        "approval_resolution_failed",
+                                        format!(
+                                            "Approval was received but its durable run wait could not be released: {error}"
+                                        ),
+                                    ));
+                                    return;
+                                }
+                            }
+                        }
+                        EdgeApprovalWait::Denied(denied) => {
+                            if let Err(reason) = self.finish_unapproved_edge_approval(
+                                tc,
                                 &request_id,
                                 &tool_name,
-                                EdgeApprovalSettlement::Allow,
-                                None,
+                                &args,
+                                EdgeApprovalSettlement::Deny,
+                                &denied,
+                                "error",
+                                "Approval was denied, but its durable run wait could not be released",
+                                approval_wait_node.as_deref(),
+                                &mut executable_calls,
+                                &mut results_by_id,
                             )
-                            .await;
-                        self.finish_reconciled_edge_approval_wait(
-                            approval_wait_node.as_deref(),
-                            &authority,
-                        );
-                        match authority {
-                            Ok(EdgeApprovalSettlement::Allow) => executable_calls.push(*tc),
-                            Ok(settlement) => {
-                                let (error_kind, reason) = match settlement {
-                                    EdgeApprovalSettlement::Timeout => (
-                                        "approval_timeout",
-                                        "approval deadline elapsed; the tool was not executed",
-                                    ),
-                                    EdgeApprovalSettlement::Deny
-                                    | EdgeApprovalSettlement::Allow => (
-                                        "capability_denied",
-                                        "approval was denied; the tool was not executed",
-                                    ),
-                                };
-                                let blocked_call = vec![(*tc).clone()];
-                                results_by_id.insert(
-                                    request_id.clone(),
-                                    self.edge_action_blocked_results(
-                                        &blocked_call,
-                                        error_kind,
-                                        reason,
-                                    )
-                                    .pop()
-                                    .expect("one blocked approval result"),
-                                );
-                            }
-                            Err(error) => {
-                                let remaining = tool_calls
-                                    .iter()
-                                    .filter(|call| {
-                                        let (id, _, _) = parse_flat_tool_call_event(call);
-                                        !results_by_id.contains_key(&id)
-                                    })
-                                    .cloned()
-                                    .collect::<Vec<_>>();
-                                for result in self.edge_action_blocked_results(
-                                &remaining,
-                                "approval_resolution_failed",
-                                &format!(
-                                    "Approval was received but its durable run wait could not be released: {error}"
-                                ),
-                            ) {
-                                results_by_id.insert(result.request_id.clone(), result);
-                            }
-                                control = AdmittedToolCallControl::FailedClosed;
-                                break 'batches;
-                            }
-                        }
-                    }
-                    EdgeApprovalWait::Denied(denied) => {
-                        self.finish_unapproved_edge_approval(
-                            tc,
-                            &request_id,
-                            &tool_name,
-                            &args,
-                            EdgeApprovalSettlement::Deny,
-                            &denied,
-                            "error",
-                            "Approval was denied, but its durable run wait could not be released",
-                            approval_wait_node.as_deref(),
-                            &mut executable_calls,
-                            &mut results_by_id,
-                            &tool_calls,
-                            &mut control,
-                        )
-                        .await;
-                        if control == AdmittedToolCallControl::FailedClosed {
-                            break 'batches;
-                        }
-                    }
-                    EdgeApprovalWait::TimedOut(timed_out) => {
-                        self.finish_unapproved_edge_approval(
-                            tc,
-                            &request_id,
-                            &tool_name,
-                            &args,
-                            EdgeApprovalSettlement::Timeout,
-                            &timed_out,
-                            "timed_out",
-                            "Approval timed out, but its durable run wait could not be released",
-                            approval_wait_node.as_deref(),
-                            &mut executable_calls,
-                            &mut results_by_id,
-                            &tool_calls,
-                            &mut control,
-                        )
-                        .await;
-                        if control == AdmittedToolCallControl::FailedClosed {
-                            break 'batches;
-                        }
-                    }
-                    EdgeApprovalWait::PermissionModeChanged => {
-                        // A requested mode is not yet applied authority. Close only
-                        // unstarted approvals and return to the next model boundary;
-                        // completed calls retain their exact results and current
-                        // in-flight work is never reclassified or auto-approved.
-                        let reason = "A permission-mode change is pending for the next model round; this unstarted tool was not executed.";
-                        let unstarted = batch_calls
-                            .iter()
-                            .map(|call| (**call).clone())
-                            .collect::<Vec<_>>();
-                        let completed = results_by_id.keys().cloned().collect::<HashSet<_>>();
-                        let close = self
-                            .close_unstarted_edge_approvals(&unstarted, &completed, reason)
-                            .await;
-                        let remaining = tool_calls
-                            .iter()
-                            .filter(|call| {
-                                let (id, _, _) = parse_flat_tool_call_event(call);
-                                !results_by_id.contains_key(&id)
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        for result in self.edge_action_blocked_results(
-                            &remaining,
-                            "permission_mode_pending",
-                            reason,
-                        ) {
-                            results_by_id.insert(result.request_id.clone(), result);
-                        }
-                        control = if close.is_ok() {
-                            AdmittedToolCallControl::PermissionModePending
-                        } else {
-                            AdmittedToolCallControl::FailedClosed
-                        };
-                        break 'batches;
-                    }
-                    EdgeApprovalWait::Superseded => {
-                        let close_error = self
-                            .close_edge_approvals_superseded_by_guidance(&batch_calls)
                             .await
-                            .err();
-                        let reason = close_error.map_or_else(
-                            || {
-                                "Newer user guidance superseded this pending action; the tool was not executed."
-                                    .to_string()
-                            },
-                            |error| {
-                                format!(
-                                    "Newer user guidance superseded this pending action; execution was denied, but the approval close needs recovery: {error}"
-                                )
-                            },
-                        );
-                        let remaining = tool_calls
-                            .iter()
-                            .filter(|call| {
-                                let (id, _, _) = parse_flat_tool_call_event(call);
-                                !results_by_id.contains_key(&id)
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        for result in self.edge_action_blocked_results(
-                            &remaining,
-                            "action_superseded",
-                            &reason,
-                        ) {
-                            results_by_id.insert(result.request_id.clone(), result);
-                        }
-                        control = AdmittedToolCallControl::Superseded;
-                        break 'batches;
-                    }
-                    EdgeApprovalWait::Cancelled => {
-                        let remaining = tool_calls
-                            .iter()
-                            .filter(|call| {
-                                let (id, _, _) = parse_flat_tool_call_event(call);
-                                !results_by_id.contains_key(&id)
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        let mut resolution_failures = Vec::new();
-                        for call in &batch_calls {
-                            if !cloud_tool_requires_approval_for_delivery(call) {
-                                continue;
-                            }
-                            let (id, name, _) = parse_flat_tool_call_event(call);
-                            if let Err(error) = self
-                                .resolve_completed_edge_approval(
-                                    &id,
-                                    &name,
-                                    EdgeApprovalSettlement::Deny,
-                                    Some("run cancellation superseded the pending approval"),
-                                )
-                                .await
                             {
-                                resolution_failures.push(format!("{id}: {error}"));
+                                stopped = Some((AdmittedToolCallControl::FailedClosed, "approval_resolution_failed", reason));
+                                return;
                             }
                         }
-                        let reason = if resolution_failures.is_empty() {
-                            "Run cancellation superseded this pending approval; the tool was not executed."
-                                .to_string()
-                        } else {
-                            format!(
-                                "Run cancellation denied execution, but durable approval closure needs recovery: {}",
-                                resolution_failures.join("; ")
+                        EdgeApprovalWait::TimedOut(timed_out) => {
+                            if let Err(reason) = self.finish_unapproved_edge_approval(
+                                tc,
+                                &request_id,
+                                &tool_name,
+                                &args,
+                                EdgeApprovalSettlement::Timeout,
+                                &timed_out,
+                                "timed_out",
+                                "Approval timed out, but its durable run wait could not be released",
+                                approval_wait_node.as_deref(),
+                                &mut executable_calls,
+                                &mut results_by_id,
                             )
-                        };
-                        for result in self.edge_action_blocked_results(
-                            &remaining,
-                            "action_cancelled",
-                            &reason,
-                        ) {
-                            results_by_id.insert(result.request_id.clone(), result);
+                            .await
+                            {
+                                stopped = Some((AdmittedToolCallControl::FailedClosed, "approval_resolution_failed", reason));
+                                return;
+                            }
                         }
-                        control = AdmittedToolCallControl::FailedClosed;
-                        break 'batches;
-                    }
-                    EdgeApprovalWait::FailedClosed(error) => {
-                        let remaining = tool_calls
-                            .iter()
-                            .filter(|call| {
-                                let (id, _, _) = parse_flat_tool_call_event(call);
-                                !results_by_id.contains_key(&id)
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        for result in self.edge_action_blocked_results(
-                            &remaining,
-                            "action_admission_failed",
-                            &format!("Action authority could not be established: {error}"),
-                        ) {
-                            results_by_id.insert(result.request_id.clone(), result);
+                        EdgeApprovalWait::PermissionModeChanged => {
+                            // A requested mode is not yet applied authority. Close only
+                            // unstarted approvals and return to the next model boundary;
+                            // completed calls retain their exact results and current
+                            // in-flight work is never reclassified or auto-approved.
+                            let reason = "A permission-mode change is pending for the next model round; this unstarted tool was not executed.";
+                            stopped = Some((
+                                AdmittedToolCallControl::PermissionModePending,
+                                "permission_mode_pending",
+                                reason.into(),
+                            ));
+                            return;
                         }
-                        control = AdmittedToolCallControl::FailedClosed;
-                        break 'batches;
+                        EdgeApprovalWait::Superseded => {
+                            stopped = Some((
+                                AdmittedToolCallControl::Superseded,
+                                "action_superseded",
+                                "Newer user guidance superseded this pending action; the tool was not executed.".into(),
+                            ));
+                            return;
+                        }
+                        EdgeApprovalWait::Cancelled => {
+                            stopped = Some((
+                                AdmittedToolCallControl::FailedClosed,
+                                "action_cancelled",
+                                "Run cancellation superseded the pending approval; the tool was not executed.".into(),
+                            ));
+                            return;
+                        }
+                        EdgeApprovalWait::FailedClosed(error) => {
+                            stopped = Some((
+                                AdmittedToolCallControl::FailedClosed,
+                                "action_admission_failed",
+                                format!("Action authority could not be established: {error}"),
+                            ));
+                            return;
+                        }
                     }
                 }
+            };
+            if disconnected.run_until_cancelled(approve).await.is_none() || stopped.is_some() {
+                break;
             }
-
-            if executable_calls.is_empty() {
-                continue;
-            }
-
             // Each call owns its own durable linearization point. Concurrency
             // is only a scheduling optimization: guidance may commit after A
             // but before B, in which case A remains started and B plus every
@@ -16067,9 +15894,7 @@ impl ServerAgenticLoopHost {
             // dynamic read results without an Edge-provided version token;
             // the headless context cache and the Edge's validated local cache
             // already provide dedup at boundaries that can prove freshness.
-            let mut delivered_calls = Vec::with_capacity(executable_calls.len());
             let mut projected = Vec::with_capacity(executable_calls.len());
-            let mut stop_after_started_calls = false;
             for tc in executable_calls {
                 let (request_id, tool_name, args) = parse_flat_tool_call_event(tc);
                 let identity = astra_services::multi_agent::EdgeDispatchIdentity::new(
@@ -16089,25 +15914,32 @@ impl ServerAgenticLoopHost {
                 // from `self`: the mutable result/projection paths below
                 // still need `&mut self`, while the read lease must survive
                 // through the durable commit itself.
+                if disconnected.is_cancelled() {
+                    break;
+                }
                 let policy_leases = if !is_turn_pipeline_tool(&tool_name) {
-                    Some((
-                        self.disabled_tool_offers.clone().read_owned().await,
-                        self.provider_allowed_tools.clone().read_owned().await,
-                    ))
+                    let Some(leases) = disconnected
+                        .run_until_cancelled(async {
+                            (
+                                self.disabled_tool_offers.clone().read_owned().await,
+                                self.provider_allowed_tools.clone().read_owned().await,
+                            )
+                        })
+                        .await
+                    else {
+                        break;
+                    };
+                    Some(leases)
                 } else {
                     None
                 };
                 if !is_turn_pipeline_tool(&tool_name) {
                     let Some(expected_offer) = admitted_edge_offers.get(&request_id) else {
-                        for result in self.edge_action_blocked_results(
-                            &[(*tc).clone()],
+                        stopped = Some((
+                            AdmittedToolCallControl::FailedClosed,
                             "tool_offer_missing",
-                            "The tool was not executed because its selected provider offer was not retained through approval.",
-                        ) {
-                            results_by_id.insert(result.request_id.clone(), result);
-                        }
-                        control = AdmittedToolCallControl::FailedClosed;
-                        stop_after_started_calls = true;
+                            "The batch stopped because a selected provider offer was not retained through approval.".into(),
+                        ));
                         break;
                     };
                     // Policy reads are an authority lease, not advisory
@@ -16145,13 +15977,11 @@ impl ServerAgenticLoopHost {
                                 "The tool was not executed because its provider offer or policy changed before durable dispatch.",
                             )
                         };
-                        for result in
-                            self.edge_action_blocked_results(&[(*tc).clone()], error_kind, reason)
-                        {
-                            results_by_id.insert(result.request_id.clone(), result);
-                        }
-                        control = AdmittedToolCallControl::FailedClosed;
-                        stop_after_started_calls = true;
+                        stopped = Some((
+                            AdmittedToolCallControl::FailedClosed,
+                            error_kind,
+                            reason.into(),
+                        ));
                         break;
                     }
                 }
@@ -16159,23 +15989,11 @@ impl ServerAgenticLoopHost {
                 let Some(execution_timeout_ms) =
                     self.clamped_edge_execution_timeout_ms(&tool_name, &args)
                 else {
-                    let remaining = tool_calls
-                        .iter()
-                        .filter(|call| {
-                            let (id, _, _) = parse_flat_tool_call_event(call);
-                            !results_by_id.contains_key(&id) && !started_call_ids.contains(&id)
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    for result in self.edge_action_blocked_results(
-                        &remaining,
+                    stopped = Some((
+                        AdmittedToolCallControl::FailedClosed,
                         "execution_time_budget_exhausted",
-                        Self::EDGE_EXECUTION_WINDOW_REJECTION,
-                    ) {
-                        results_by_id.insert(result.request_id.clone(), result);
-                    }
-                    control = AdmittedToolCallControl::FailedClosed;
-                    stop_after_started_calls = true;
+                        Self::EDGE_EXECUTION_WINDOW_REJECTION.into(),
+                    ));
                     break;
                 };
                 let mut execution_deadline =
@@ -16210,23 +16028,11 @@ impl ServerAgenticLoopHost {
                     }
                 }
                 let Some(tool_request_event) = tool_request_event else {
-                    let remaining = tool_calls
-                        .iter()
-                        .filter(|call| {
-                            let (id, _, _) = parse_flat_tool_call_event(call);
-                            !results_by_id.contains_key(&id) && !started_call_ids.contains(&id)
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    for result in self.edge_action_blocked_results(
-                        &remaining,
+                    stopped = Some((
+                        AdmittedToolCallControl::FailedClosed,
                         "action_admission_failed",
-                        "Action authority could not be established: tool request projection was missing.",
-                    ) {
-                        results_by_id.insert(result.request_id.clone(), result);
-                    }
-                    control = AdmittedToolCallControl::FailedClosed;
-                    stop_after_started_calls = true;
+                        "Action authority could not be established: tool request projection was missing.".into(),
+                    ));
                     break;
                 };
                 let mut tool_request_event = tool_request_event;
@@ -16280,45 +16086,22 @@ impl ServerAgenticLoopHost {
                     }
                 }
                 let Some(interaction_sink) = self.interaction_sink.clone() else {
-                    let remaining = tool_calls
-                        .iter()
-                        .filter(|call| {
-                            let (id, _, _) = parse_flat_tool_call_event(call);
-                            !results_by_id.contains_key(&id) && !started_call_ids.contains(&id)
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    for result in self.edge_action_blocked_results(
-                        &remaining,
+                    stopped = Some((
+                        AdmittedToolCallControl::FailedClosed,
                         "action_admission_failed",
-                        "Action authority could not be established: no durable interaction owner.",
-                    ) {
-                        results_by_id.insert(result.request_id.clone(), result);
-                    }
-                    control = AdmittedToolCallControl::FailedClosed;
-                    stop_after_started_calls = true;
+                        "Action authority could not be established: no durable interaction owner."
+                            .into(),
+                    ));
                     break;
                 };
                 let action_id = match Self::edge_action_id(action_context, tc) {
                     Ok(action_id) => action_id,
                     Err(error) => {
-                        let remaining = tool_calls
-                            .iter()
-                            .filter(|call| {
-                                let (id, _, _) = parse_flat_tool_call_event(call);
-                                !results_by_id.contains_key(&id) && !started_call_ids.contains(&id)
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        for result in self.edge_action_blocked_results(
-                            &remaining,
+                        stopped = Some((
+                            AdmittedToolCallControl::FailedClosed,
                             "action_admission_failed",
-                            &format!("Action authority could not be established: {error}"),
-                        ) {
-                            results_by_id.insert(result.request_id.clone(), result);
-                        }
-                        control = AdmittedToolCallControl::FailedClosed;
-                        stop_after_started_calls = true;
+                            format!("Action authority could not be established: {error}"),
+                        ));
                         break;
                     }
                 };
@@ -16326,14 +16109,19 @@ impl ServerAgenticLoopHost {
                 // Persist the canonical request, not the host's later
                 // transient "already committed" projection marker.
                 let mut dispatch_event = tool_request_event.clone();
-                let admission = interaction_sink
-                    .commit_guarded_tool_request(GuardedToolRequestCommit {
-                        action_id,
-                        expected_control_epoch: action_context.expected_control_epoch,
-                        expected_owner_generation: action_context.expected_owner_generation,
-                        event: tool_request_event,
-                    })
-                    .await;
+                let Some(admission) = disconnected
+                    .run_until_cancelled(interaction_sink.commit_guarded_tool_request(
+                        GuardedToolRequestCommit {
+                            action_id,
+                            expected_control_epoch: action_context.expected_control_epoch,
+                            expected_owner_generation: action_context.expected_owner_generation,
+                            event: tool_request_event,
+                        },
+                    ))
+                    .await
+                else {
+                    break;
+                };
                 // `commit_guarded_tool_request` is the durable linearization
                 // point for this dispatch. Release the policy lease only
                 // after it returns; otherwise a concurrent policy mutation
@@ -16371,64 +16159,62 @@ impl ServerAgenticLoopHost {
                         | GuardedToolRequestCommitOutcome::AckRecoveredCommitted { event },
                     ) => Some(event),
                     Ok(GuardedToolRequestCommitOutcome::AlreadyCommitted { .. }) => {
-                        // A durable request is not proof that Edge received it.
-                        // Re-projecting without client-side durable dedupe can
-                        // repeat writes or shell commands. Only reattach when
-                        // this process can prove an existing callback waiter or
-                        // result; otherwise close with an explicit unknown
-                        // outcome and leave later calls unstarted.
-                        if self.edge_request_has_custody_or_result(&identity).await {
+                        // A replay can observe the original result, but cannot publish the request again.
+                        if Self::edge_request_has_local_custody(
+                            &ledger,
+                            &callback_key,
+                            &selected_edge_agent_id,
+                        )
+                        .await
+                        {
                             None
                         } else {
+                            remember_tool_dispatch(
+                                &ledger,
+                                &callback_key,
+                                &selected_edge_agent_id,
+                                tc,
+                                Ok(&frozen_work_attribution),
+                            );
+                            let (_, receipt, work, _, _) = wait_for_receipt(
+                                tc,
+                                identity,
+                                ToolReceiptWait::Observer(&selected_edge_agent_id),
+                                Instant::now(),
+                                frozen_work_attribution.clone(),
+                            )
+                            .await;
+                            possibly_dispatched.insert(request_id.clone());
+                            if !receipt.receipt_missing {
+                                let result =
+                                    self.edge_result_from_delivery(run_id, tc, receipt, work);
+                                results_by_id.insert(request_id, result);
+                                continue;
+                            }
                             let unknown = self.edge_action_outcome_unknown_result(
                                 tc,
                                 "This tool request was durably committed before recovery, but no result or active callback custody could be proven. It was not dispatched again because doing so could repeat a side effect.",
+                                Some(frozen_work_attribution),
                             );
                             results_by_id.insert(unknown.request_id.clone(), unknown);
-                            let remaining = tool_calls
-                                .iter()
-                                .filter(|call| {
-                                    let (id, _, _) = parse_flat_tool_call_event(call);
-                                    id != request_id
-                                        && !results_by_id.contains_key(&id)
-                                        && !started_call_ids.contains(&id)
-                                })
-                                .cloned()
-                                .collect::<Vec<_>>();
-                            for result in self.edge_action_blocked_results(
-                                &remaining,
-                                "action_admission_failed",
-                                "A preceding tool request has an unknown execution outcome; later actions were not started.",
-                            ) {
-                                results_by_id.insert(result.request_id.clone(), result);
-                            }
-                            control = AdmittedToolCallControl::FailedClosed;
-                            stop_after_started_calls = true;
+                            stopped = Some((
+                                AdmittedToolCallControl::FailedClosed,
+                                "action_outcome_unknown",
+                                "The batch stopped before sending this request on this attempt. Verify any earlier effects before retrying.".into(),
+                            ));
                             break;
                         }
                     }
                     Ok(GuardedToolRequestCommitOutcome::Superseded {
                         user_intent_event_index,
                     }) => {
-                        let remaining = tool_calls
-                            .iter()
-                            .filter(|call| {
-                                let (id, _, _) = parse_flat_tool_call_event(call);
-                                !results_by_id.contains_key(&id) && !started_call_ids.contains(&id)
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        for result in self.edge_action_blocked_results(
-                            &remaining,
+                        stopped = Some((
+                            AdmittedToolCallControl::Superseded,
                             "action_superseded",
-                            &format!(
+                            format!(
                                 "Newer user guidance at durable event {user_intent_event_index} superseded this action; the tool was not executed."
                             ),
-                        ) {
-                            results_by_id.insert(result.request_id.clone(), result);
-                        }
-                        control = AdmittedToolCallControl::Superseded;
-                        stop_after_started_calls = true;
+                        ));
                         break;
                     }
                     Ok(outcome) => {
@@ -16452,72 +16238,49 @@ impl ServerAgenticLoopHost {
                             GuardedToolRequestCommitOutcome::Committed { .. }
                             | GuardedToolRequestCommitOutcome::AckRecoveredCommitted { .. }
                             | GuardedToolRequestCommitOutcome::AlreadyCommitted { .. }
-                            | GuardedToolRequestCommitOutcome::Superseded { .. } => unreachable!(),
+                            | GuardedToolRequestCommitOutcome::Superseded { .. } => {
+                                unreachable!()
+                            }
                         };
-                        let remaining = tool_calls
-                            .iter()
-                            .filter(|call| {
-                                let (id, _, _) = parse_flat_tool_call_event(call);
-                                !results_by_id.contains_key(&id) && !started_call_ids.contains(&id)
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        for result in self.edge_action_blocked_results(
-                            &remaining,
+                        stopped = Some((
+                            AdmittedToolCallControl::FailedClosed,
                             "action_admission_failed",
-                            &format!("Action authority could not be established: {reason}"),
-                        ) {
-                            results_by_id.insert(result.request_id.clone(), result);
-                        }
-                        control = AdmittedToolCallControl::FailedClosed;
-                        stop_after_started_calls = true;
+                            format!("Action authority could not be established: {reason}"),
+                        ));
                         break;
                     }
                     Err(error) => {
-                        let remaining = tool_calls
-                            .iter()
-                            .filter(|call| {
-                                let (id, _, _) = parse_flat_tool_call_event(call);
-                                !results_by_id.contains_key(&id) && !started_call_ids.contains(&id)
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        for result in self.edge_action_blocked_results(
-                            &remaining,
+                        let reason = format!(
+                            "The server could not verify this tool request ({error}). Check earlier effects before retrying."
+                        );
+                        let unknown = self.edge_action_outcome_unknown_result(tc, &reason, None);
+                        results_by_id.insert(request_id.clone(), unknown);
+                        stopped = Some((
+                            AdmittedToolCallControl::FailedClosed,
                             "action_admission_failed",
-                            &format!("Action authority could not be established: {error}"),
-                        ) {
-                            results_by_id.insert(result.request_id.clone(), result);
-                        }
-                        control = AdmittedToolCallControl::FailedClosed;
-                        stop_after_started_calls = true;
+                            format!("Action authority could not be established: {error}"),
+                        ));
                         break;
                     }
                 };
-                if let Err(error) = expect_ledger_entry(
-                    &self.edge_callback_ledger,
-                    &callback_key,
-                    &selected_edge_agent_id,
-                ) {
-                    let remaining = tool_calls
-                        .iter()
-                        .filter(|call| {
-                            let (id, _, _) = parse_flat_tool_call_event(call);
-                            !results_by_id.contains_key(&id) && !started_call_ids.contains(&id)
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    for result in self.edge_action_blocked_results(
-                        &remaining,
-                        "edge_executor_custody_conflict",
-                        &format!("Edge callback custody could not be established: {error}"),
-                    ) {
-                        results_by_id.insert(result.request_id.clone(), result);
+                let wait = if committed_event.is_some() {
+                    if disconnected.is_cancelled() {
+                        break;
                     }
-                    control = AdmittedToolCallControl::FailedClosed;
-                    stop_after_started_calls = true;
-                    break;
-                }
+                    if let Err(error) =
+                        expect_ledger_entry(&ledger, &callback_key, &selected_edge_agent_id)
+                    {
+                        stopped = Some((
+                            AdmittedToolCallControl::FailedClosed,
+                            "edge_executor_custody_conflict",
+                            format!("Edge callback custody could not be established: {error}"),
+                        ));
+                        break;
+                    }
+                    ToolReceiptWait::DispatchOwner(&selected_edge_agent_id)
+                } else {
+                    ToolReceiptWait::Observer(&selected_edge_agent_id)
+                };
                 // Explicit local-only hosts retain callback delivery without
                 // durable proof. A configured durable owner may not silently
                 // downgrade to that mode after an admission failure.
@@ -16527,47 +16290,32 @@ impl ServerAgenticLoopHost {
                     use astra_services::multi_agent::{
                         EdgeDirectDispatchAdmission, EdgeDispatchAdmissionError,
                     };
-                    let dispatch_admission = service
-                        .admit_and_claim_direct_dispatch(
+                    let dispatch_admission = disconnected
+                        .run_until_cancelled(service.admit_and_claim_direct_dispatch(
                             &identity,
                             &selected_edge_agent_id,
                             &dispatch_event,
-                        )
+                        ))
                         .await;
                     let dispatch_error = match dispatch_admission {
-                        Ok(EdgeDirectDispatchAdmission::Claimed) => None,
-                        Ok(EdgeDirectDispatchAdmission::Observing) => {
+                        Some(Ok(EdgeDirectDispatchAdmission::Claimed)) => None,
+                        None | Some(Ok(EdgeDirectDispatchAdmission::Observing)) => {
                             committed_event = None;
                             None
                         }
-                        Ok(EdgeDirectDispatchAdmission::Terminal(result_json)) => {
-                            match canonical_edge_dispatch_result(
-                                &identity,
-                                &selected_edge_agent_id,
-                                &result_json,
-                            ) {
-                                Ok((body, execution_completion)) => {
-                                    self.edge_callback_ledger
-                                        .lock()
-                                        .await
-                                        .entry(callback_key.clone())
-                                        .or_insert_with(|| {
-                                            json!({
-                                                "kind": "tool_result", "user_id": self.user_id,
-                                                "session_id": self.session_id, "run_id": run_id,
-                                                "turn_chain_id": turn_chain_id, "body": body,
-                                                "execution_completion": execution_completion,
-                                            })
-                                        });
+                        Some(Ok(EdgeDirectDispatchAdmission::Terminal(result_json))) => {
+                            match Self::durable_tool_receipt(&identity, &selected_edge_agent_id, &result_json) {
+                                Some(entry) => {
+                                    self.edge_callback_ledger.lock().await.entry(callback_key.clone()).or_insert(entry);
                                     committed_event = None;
                                     None
                                 }
-                                Err(_) => Some(EdgeDispatchAdmissionError::OutcomeUnknown(
+                                None => Some(EdgeDispatchAdmissionError::OutcomeUnknown(
                                     astra_services::multi_agent::EdgeDispatchFailureStage::TerminalResult.into(),
                                 )),
                             }
                         }
-                        Err(error) => Some(error),
+                        Some(Err(error)) => Some(error),
                     };
                     if let Some(error) = dispatch_error {
                         astra_turn_core::edge_ledger::cancel_expected_ledger_entry(
@@ -16576,6 +16324,13 @@ impl ServerAgenticLoopHost {
                         );
                         match &error {
                             EdgeDispatchAdmissionError::OutcomeUnknown(failure) => {
+                                remember_tool_dispatch(
+                                    &ledger,
+                                    &callback_key,
+                                    &selected_edge_agent_id,
+                                    tc,
+                                    Ok(&frozen_work_attribution),
+                                );
                                 tracing::warn!(
                                     target: "astra::tool_admission",
                                     run_id,
@@ -16587,42 +16342,59 @@ impl ServerAgenticLoopHost {
                                 let unknown = self.edge_action_outcome_unknown_result(
                                     tc,
                                     &format!("Tool admission could not be confirmed during {failure}. The execution outcome is unknown; the request was not dispatched again because that could repeat a side effect."),
+                                    Some(frozen_work_attribution),
                                 );
                                 results_by_id.insert(unknown.request_id.clone(), unknown);
                             }
                             EdgeDispatchAdmissionError::Rejected(_) => {
-                                for result in self.edge_action_blocked_results(
-                                    std::slice::from_ref(tc),
+                                let reason = format!(
+                                    "Durable Edge dispatch could not be established: {error}"
+                                );
+                                let result = self.blocked_action_result(
+                                    tc,
                                     "action_admission_failed",
-                                    &format!(
-                                        "Durable Edge dispatch could not be established: {error}"
-                                    ),
-                                ) {
-                                    results_by_id.insert(result.request_id.clone(), result);
-                                }
+                                    &reason,
+                                    true,
+                                );
+                                remember_tool_dispatch(
+                                    &ledger,
+                                    &callback_key,
+                                    &selected_edge_agent_id,
+                                    tc,
+                                    Err(&reason),
+                                );
+                                results_by_id.insert(request_id.clone(), result);
                             }
                         }
-                        let remaining = tool_calls
-                            .iter()
-                            .filter(|call| {
-                                let (id, _, _) = parse_flat_tool_call_event(call);
-                                !results_by_id.contains_key(&id) && !started_call_ids.contains(&id)
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        for result in self.edge_action_blocked_results(
-                            &remaining,
+                        stopped = Some((
+                            AdmittedToolCallControl::FailedClosed,
                             "action_admission_failed",
-                            "The batch stopped at a preceding tool request; this request was not started.",
-                        ) {
-                            results_by_id.insert(result.request_id.clone(), result);
-                        }
-                        control = AdmittedToolCallControl::FailedClosed;
-                        stop_after_started_calls = true;
+                            "The batch stopped at a preceding tool request; this request was not started.".into(),
+                        ));
                         break;
                     }
                 }
-                started_call_ids.insert(request_id.to_string());
+                remember_tool_dispatch(
+                    &ledger,
+                    &callback_key,
+                    &selected_edge_agent_id,
+                    tc,
+                    Ok(&frozen_work_attribution),
+                );
+                let deadline = execution_deadline
+                    .checked_add(astra_turn_core::edge_ledger::TOOL_RESULT_DELIVERY_GRACE)
+                    .unwrap_or(execution_deadline);
+                waits.push(wait_for_receipt(
+                    tc,
+                    identity,
+                    wait,
+                    deadline,
+                    frozen_work_attribution,
+                ));
+                possibly_dispatched.insert(request_id.clone());
+                if disconnected.is_cancelled() {
+                    break;
+                }
                 if committed_event.is_some() {
                     for event in progress_events {
                         // Admission projects the tool-call event once; transport
@@ -16633,144 +16405,80 @@ impl ServerAgenticLoopHost {
                         let _ = self.try_emit_progress_event(event);
                     }
                 }
-                if let Some(committed_event) = committed_event {
-                    match self.project_committed_tool_request(committed_event).await {
-                        Ok(()) => projected.push(request_id),
-                        Err(error) => tracing::warn!(
+                if let Some(event) = committed_event {
+                    match disconnected
+                        .run_until_cancelled(self.project_committed_tool_request(event))
+                        .await
+                    {
+                        Some(Ok(())) => projected.push(request_id),
+                        Some(Err(error)) => tracing::warn!(
                             target: "astra_runtime::server_loop_host",
                             run_id,
                             request_id,
                             error = %error,
                             "durable tool request projection failed; callback remains recoverable from committed run truth"
                         ),
+                        None => break,
                     }
                 }
-                delivered_calls.push((tc, execution_deadline, frozen_work_attribution));
             }
             if projected.len() > 1 {
                 concurrent_edge_batches.extend(projected.into_iter().map(|id| (id, batch_number)));
             }
-
-            // Consume each result as it arrives; the final model-facing batch
-            // is already assembled in request order below.
-            let mut waits = FuturesUnordered::new();
-            // Retain the existing per-batch fallback concurrency while local
-            // waiters continue to be polled during a slow durable lookup.
-            let fallback_limit = Arc::new(tokio::sync::Semaphore::new(1));
-            for (tc, execution_deadline, work_attribution) in delivered_calls {
-                let (id, tool_name, args) = parse_flat_tool_call_event(tc);
-                let identity = astra_services::multi_agent::EdgeDispatchIdentity::new(
-                    &self.user_id,
-                    &self.session_id,
-                    run_id,
-                    turn_chain_id,
-                    &id,
-                );
-                let ledger = Arc::clone(&self.edge_callback_ledger);
-                let cancel = self.client_cancel_token.clone();
-                let edge_agent_id = selected_edge_agent_id.clone();
-                let dispatch_service = self.edge_dispatch_service.clone();
-                let fallback_limit = fallback_limit.clone();
-                waits.push(async move {
-                    let started = std::time::Instant::now();
-                    let delivery = Self::wait_tool_result_with_dispatch(
-                        (dispatch_service.as_deref(), &fallback_limit),
-                        &ledger,
-                        tc,
-                        &identity,
-                        &edge_agent_id,
-                        execution_deadline
-                            .checked_add(astra_turn_core::edge_ledger::TOOL_RESULT_DELIVERY_GRACE)
-                            .unwrap_or(execution_deadline)
-                            .saturating_duration_since(Instant::now()),
-                        cancel.as_deref(),
-                    )
-                    .await;
-                    (
-                        work_attribution,
-                        id,
-                        tool_name,
-                        args,
-                        delivery,
-                        started.elapsed(),
-                    )
-                });
-            }
-            while let Some((work_attribution, id, tool_name, args, delivery, elapsed)) =
-                waits.next().await
-            {
-                let duration_ms = elapsed.as_millis() as u64;
-                let delivery_sse_maps = delivery.sse_maps.clone();
-                // Preserve the raw edge observation until the canonical
-                // headless record/model boundary. `tool_messages` is already
-                // a bounded presentation for direct cloud-delivery callers;
-                // ingesting it here would compress twice and discard the only
-                // source from which a session artifact can be created.
-                let output = delivery
-                    .raw_tool_output(0)
-                    .or_else(|| {
-                        delivery
-                            .tool_messages
-                            .first()
-                            .and_then(|message| message.get("content"))
-                            .and_then(Value::as_str)
-                    })
-                    .unwrap_or("")
-                    .to_string();
-                let tool_result = delivery.tool_results.first().cloned();
-                let execution_completion = tool_result
-                    .as_ref()
-                    .and_then(|result| result.execution_completion.clone());
-                let status = tool_result
-                    .as_ref()
-                    .map(|result| result.status.clone())
-                    .unwrap_or_else(|| "unknown".to_string());
-                let tool_result_fields = self.edge_result_fields_with_runtime(
-                    &id,
-                    &tool_name,
-                    &args,
-                    tool_result.and_then(|result| result.tool_result_fields),
-                );
-
-                for m in delivery_sse_maps {
-                    if let Err(error) = self.try_emit_progress_event(Value::Object(m)) {
-                        tracing::error!(
-                            target: "astra_runtime::server_loop_host",
-                            run_id,
-                            error = %error,
-                            "delivery SSE map violated the event-lane contract; terminal fault is latched and remaining maps will not be delivered"
-                        );
-                        break;
-                    }
-                }
-
-                results_by_id.insert(
-                    id.clone(),
-                    EdgeToolExecResult {
-                        work_attribution: Some(work_attribution),
-                        execution_completion,
-                        request_id: id,
-                        tool: tool_name,
-                        args,
-                        output,
-                        tool_result_fields: Some(tool_result_fields),
-                        status,
-                        duration_ms,
-                    },
-                );
-            }
-            if stop_after_started_calls {
-                break 'batches;
-            }
+        }
+        let receipt_deadline =
+            tokio::time::Instant::now() + astra_turn_core::edge_ledger::TOOL_RESULT_DELIVERY_GRACE;
+        if disconnected.is_cancelled()
+            && let Some(node) = approval_wait_node.as_deref()
+        {
+            self.finish_explain_analyze_timed_node(
+                node,
+                astra_turn_types::ExplainAnalyzeOutcomeV1::Failed,
+                Instant::now(),
+            );
         }
 
-        // Auto mode deliberately skips durable approval registration.  Its
-        // failed-closed tail still produces typed tool outcomes, but there is
-        // no approval frontier to resolve.  Calling the durable resolver here
-        // would turn an intentional non-interactive path into a misleading
-        // `MissingRequest` cleanup warning.  Only the interactive path owns
-        // unstarted-approval cleanup.
-        if !auto_approve_edge_actions && !matches!(control, AdmittedToolCallControl::Continue) {
+        // A fence stops new dispatch. Resolve each remaining identity against its own
+        // receipt before interpreting the batch stop as an unstarted result.
+        if stopped.is_some() || disconnected.is_cancelled() {
+            for tc in ordered_tool_calls {
+                let id = tc["id"].as_str().expect("canonical tool call");
+                if possibly_dispatched.contains(id) || results_by_id.contains_key(id) {
+                    continue;
+                }
+                if observe_recorded(
+                    self,
+                    tc,
+                    &mut results_by_id,
+                    &mut waits,
+                    &mut possibly_dispatched,
+                ) {
+                    continue;
+                }
+                let result = match &stopped {
+                    Some((_, "action_outcome_unknown", reason)) => {
+                        self.edge_action_outcome_unknown_result(tc, reason, None)
+                    }
+                    Some((_, kind, reason)) => self.blocked_action_result(tc, kind, reason, true),
+                    None => self.edge_action_outcome_unknown_result(
+                        tc,
+                        "The local executor disconnected. No request was sent on this attempt. Verify earlier effects before retrying.",
+                        None,
+                    ),
+                };
+                results_by_id.insert(id.to_owned(), result);
+            }
+        }
+        let mut control = stopped
+            .as_ref()
+            .map_or(AdmittedToolCallControl::Continue, |(control, _, _)| {
+                *control
+            });
+        const APPROVAL_CLEANUP_UNCONFIRMED: &str = "The server could not confirm that all pending approvals closed. Check the session status before retrying.";
+        let mut approval_cleanup_unconfirmed = false;
+        if !approval_items.is_empty()
+            && (control != AdmittedToolCallControl::Continue || disconnected.is_cancelled())
+        {
             let reason = match &control {
                 AdmittedToolCallControl::Superseded => {
                     "newer user guidance superseded the unstarted approval"
@@ -16778,15 +16486,29 @@ impl ServerAgenticLoopHost {
                 AdmittedToolCallControl::PermissionModePending => {
                     "a permission-mode change is pending for the next model round"
                 }
+                AdmittedToolCallControl::FailedClosed
+                    if self
+                        .client_cancel_token
+                        .as_deref()
+                        .is_some_and(CancellationToken::is_cancelled) =>
+                {
+                    "run cancellation superseded the pending approval"
+                }
                 AdmittedToolCallControl::FailedClosed => {
                     "the provider batch stopped before this approved action could start"
                 }
-                AdmittedToolCallControl::Continue => unreachable!(),
+                AdmittedToolCallControl::Continue => {
+                    "the local executor disconnected before dispatch"
+                }
             };
             if let Err(error) = self
-                .close_unstarted_edge_approvals(&tool_calls, &started_call_ids, reason)
+                .close_unstarted_edge_approvals(&approval_items, &possibly_dispatched, reason)
                 .await
             {
+                approval_cleanup_unconfirmed = true;
+                if control == AdmittedToolCallControl::PermissionModePending {
+                    control = AdmittedToolCallControl::FailedClosed;
+                }
                 tracing::warn!(
                     target: "astra::tool_admission",
                     run_id,
@@ -16796,26 +16518,130 @@ impl ServerAgenticLoopHost {
             }
         }
 
-        let mut results = Vec::with_capacity(ordered_tool_calls.len());
-        for tc in ordered_tool_calls.iter() {
-            let Some(tc_map) = tc.as_object() else {
-                continue;
-            };
-            let request_id = tc_map
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if let Some(result) = results_by_id.remove(&request_id) {
-                results.push(result);
+        while !waits.is_empty() {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(receipt_deadline), if !receipt_stop.is_cancelled() => receipt_stop.cancel(),
+                Some((tc, receipt, work, role, elapsed)) = waits.next() => {
+                    let result = self.collected_edge_tool_result(run_id, tc, receipt, work, role, elapsed);
+                    results_by_id.insert(result.request_id.clone(), result);
+                }
             }
         }
+        if approval_cleanup_unconfirmed {
+            for item in &approval_items {
+                if !possibly_dispatched.contains(&item.request_id)
+                    && let Some(result) = results_by_id.get_mut(&item.request_id)
+                {
+                    result.output.push(' ');
+                    result.output.push_str(APPROVAL_CLEANUP_UNCONFIRMED);
+                }
+            }
+        }
+        let results = ordered_tool_calls
+            .iter()
+            .filter_map(|tc| results_by_id.remove(tc["id"].as_str()?))
+            .collect();
 
         AdmittedToolCallOutcome {
             results,
             control,
             concurrent_edge_batches,
             ..AdmittedToolCallOutcome::default()
+        }
+    }
+
+    fn collected_edge_tool_result(
+        &mut self,
+        run_id: &str,
+        tc: &Value,
+        receipt: astra_turn_core::cloud_tool_delivery::EdgeToolRoundDelivery,
+        work: WorkInvocationAttribution,
+        role: ToolReceiptWait<'_>,
+        elapsed: Duration,
+    ) -> astra_turn_core::sse_stream_host::EdgeToolExecResult {
+        let disconnected = self.client_executor_is_disconnected();
+        let mut result = if !receipt.receipt_missing
+            || self
+                .client_cancel_token
+                .as_deref()
+                .is_some_and(CancellationToken::is_cancelled)
+            || (matches!(role, ToolReceiptWait::DispatchOwner(_)) && !disconnected)
+        {
+            self.edge_result_from_delivery(run_id, tc, receipt, work)
+        } else {
+            let reason = if disconnected {
+                "The local executor disconnected after submission. The tool result could not be confirmed."
+            } else {
+                "This tool was submitted. Its result could not be confirmed."
+            };
+            self.edge_action_outcome_unknown_result(tc, reason, Some(work))
+        };
+        result.duration_ms = elapsed.as_millis() as u64;
+        result
+    }
+
+    fn edge_result_from_delivery(
+        &mut self,
+        run_id: &str,
+        tc: &Value,
+        delivery: astra_turn_core::cloud_tool_delivery::EdgeToolRoundDelivery,
+        work: WorkInvocationAttribution,
+    ) -> astra_turn_core::sse_stream_host::EdgeToolExecResult {
+        use astra_turn_core::headless_tool_assembly::parse_flat_tool_call_event;
+        use astra_turn_core::sse_stream_host::EdgeToolExecResult;
+
+        let (id, tool_name, args) = parse_flat_tool_call_event(tc);
+        // Preserve the raw edge observation until the canonical
+        // headless record/model boundary. `tool_messages` is already
+        // a bounded presentation for direct cloud-delivery callers;
+        // ingesting it here would compress twice and discard the only
+        // source from which a session artifact can be created.
+        let output = delivery
+            .raw_tool_output(0)
+            .or_else(|| {
+                delivery
+                    .tool_messages
+                    .first()
+                    .and_then(|message| message.get("content"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("")
+            .to_string();
+        let (status, execution_completion, fields) = match delivery.tool_results.into_iter().next()
+        {
+            Some(result) => (
+                result.status,
+                result.execution_completion,
+                result.tool_result_fields,
+            ),
+            None => ("unknown".into(), None, None),
+        };
+        let tool_result_fields =
+            self.edge_result_fields_with_runtime(&id, &tool_name, &args, fields);
+
+        for m in delivery.sse_maps {
+            if let Err(error) = self.try_emit_progress_event(Value::Object(m)) {
+                tracing::error!(
+                    target: "astra_runtime::server_loop_host",
+                    run_id,
+                    error = %error,
+                    "delivery SSE map violated the event-lane contract; terminal fault is latched and remaining maps will not be delivered"
+                );
+                break;
+            }
+        }
+
+        EdgeToolExecResult {
+            work_attribution: Some(work),
+            execution_completion,
+            request_id: id,
+            tool: tool_name,
+            args,
+            output,
+            tool_result_fields: Some(tool_result_fields),
+            status,
+            duration_ms: 0,
         }
     }
 
@@ -16940,105 +16766,81 @@ impl ServerAgenticLoopHost {
         edge_callback_ledger: &Arc<TokioMutex<HashMap<String, Value>>>,
         tc: &Value,
         identity: &astra_services::multi_agent::EdgeDispatchIdentity,
-        edge_agent_id: &str,
+        wait: ToolReceiptWait<'_>,
         budget: Duration,
         cancel: Option<&CancellationToken>,
     ) -> astra_turn_core::cloud_tool_delivery::EdgeToolRoundDelivery {
-        let delivery =
-            astra_turn_core::cloud_tool_delivery::wait_tool_result_ledger_for_tool_with_cancel(
+        let key = astra_turn_core::edge_ledger::tool_callback_key(identity);
+        let (local, cancelled) =
+            astra_turn_core::cloud_tool_delivery::receive_expected_tool_receipt(
                 edge_callback_ledger,
-                edge_agent_id,
-                identity,
-                tc,
+                &key,
+                wait,
                 budget,
                 cancel,
             )
             .await;
-        Self::resolve_tool_result_dispatch_fallback(
-            dispatch.0,
-            edge_callback_ledger,
-            (dispatch.1, cancel),
+        let entry = if local
+            .as_ref()
+            .is_none_or(|entry| entry["kind"] == astra_turn_core::edge_ledger::TOOL_RESULT_SUMMARY)
+        {
+            Self::recover_durable_tool_receipt(
+                dispatch.0,
+                edge_callback_ledger,
+                (dispatch.1, cancel),
+                identity,
+                wait,
+                cancelled || matches!(wait, ToolReceiptWait::Observer(_)),
+            )
+            .await
+            .or(local)
+        } else {
+            local
+        };
+        astra_turn_core::cloud_tool_delivery::tool_result_from_ledger_entry(
             tc,
-            identity,
-            edge_agent_id,
-            delivery,
+            entry.as_ref(),
+            cancelled,
         )
-        .await
     }
 
-    async fn resolve_tool_result_dispatch_fallback(
+    async fn recover_durable_tool_receipt(
         dispatch_service: Option<&dyn EdgeDispatchService>,
-        edge_callback_ledger: &Arc<TokioMutex<HashMap<String, Value>>>,
+        ledger: &Arc<TokioMutex<HashMap<String, Value>>>,
         wait_control: (&tokio::sync::Semaphore, Option<&CancellationToken>),
-        tc: &Value,
         identity: &astra_services::multi_agent::EdgeDispatchIdentity,
-        edge_agent_id: &str,
-        delivery: astra_turn_core::cloud_tool_delivery::EdgeToolRoundDelivery,
-    ) -> astra_turn_core::cloud_tool_delivery::EdgeToolRoundDelivery {
-        let cancelled_unknown = delivery.tool_results.iter().any(|result| {
-            result.status == "cancelled"
-                && result
-                    .tool_result_fields
-                    .as_ref()
-                    .and_then(|fields| fields.get("execution_fact"))
-                    .and_then(Value::as_str)
-                    == Some("unknown")
-        });
-        if !edge_tool_delivery_timed_out(&delivery) && !cancelled_unknown {
-            return delivery;
-        }
-
-        let Some(dispatch_service) = dispatch_service else {
-            return delivery;
-        };
+        role: ToolReceiptWait<'_>,
+        bounded_queue: bool,
+    ) -> Option<Value> {
+        let dispatch_service = dispatch_service?;
         // On cancellation, bound both queueing and the lookup so a batch of
         // stuck lookups cannot keep a stopped run alive. A normal timeout must
         // still get its own chance to recover an already durable result.
         let (fallback_limit, cancel) = wait_control;
-        let cancellation = async {
-            match cancel {
-                Some(cancel) => cancel.cancelled().await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::pin!(cancellation);
-        let lookup_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        let permit = if cancelled_unknown {
-            match tokio::time::timeout_at(lookup_deadline, fallback_limit.acquire()).await {
-                Ok(Ok(permit)) => permit,
-                _ => return delivery,
-            }
+        let read_budget = Duration::from_secs(1);
+        let deadline = tokio::time::Instant::now() + read_budget;
+        let queued = fallback_limit.acquire();
+        let permit = if bounded_queue {
+            tokio::time::timeout_at(deadline, queued).await.ok()?.ok()?
+        } else if let Some(cancel) = cancel {
+            cancel.run_until_cancelled(queued).await?.ok()?
         } else {
-            tokio::select! {
-                biased;
-                _ = &mut cancellation => return delivery,
-                permit = fallback_limit.acquire() => match permit {
-                    Ok(permit) => permit,
-                    Err(_) => return delivery,
-                },
-            }
+            queued.await.ok()?
         };
-        let lookup_deadline = if cancelled_unknown {
-            lookup_deadline
+        let deadline = if bounded_queue {
+            deadline
         } else {
-            tokio::time::Instant::now() + Duration::from_secs(1)
+            tokio::time::Instant::now() + read_budget
         };
+        // Once issued, the exact read owns its result through this deadline.
         let lookup = tokio::time::timeout_at(
-            lookup_deadline,
+            deadline,
             dispatch_service.wait_result(identity, Some(Duration::ZERO)),
-        );
-        let lookup = if cancelled_unknown {
-            lookup.await
-        } else {
-            tokio::select! {
-                biased;
-                result = lookup => result,
-                _ = &mut cancellation => return delivery,
-            }
-        };
-        let result_json = match lookup {
-            Ok(Ok(Some(result_json))) => result_json,
-            Ok(Ok(None)) | Err(_) => return delivery,
+        )
+        .await;
+        let result = match lookup {
+            Ok(Ok(result)) => result?,
+            Err(_) => return None,
             Ok(Err(error)) => {
                 tracing::warn!(
                     target: "astra_runtime::server_loop_host",
@@ -17050,34 +16852,30 @@ impl ServerAgenticLoopHost {
                     error = %error,
                     "edge tool result was unconfirmed and dispatch fallback failed"
                 );
-                return delivery;
+                return None;
             }
         };
-
         drop(permit);
-        Self::project_tool_result_dispatch(
-            edge_callback_ledger,
-            tc,
-            identity,
-            edge_agent_id,
-            &result_json,
-        )
-        .await
-        .unwrap_or(delivery)
+        let entry = Self::durable_tool_receipt(identity, role.executor(), &result)?;
+        let key = astra_turn_core::edge_ledger::tool_callback_key(identity);
+        match role {
+            ToolReceiptWait::DispatchOwner(_) => {
+                astra_turn_core::edge_ledger::acknowledge_ledger_entry(ledger, &key, Some(&entry))
+                    .await;
+            }
+            ToolReceiptWait::Observer(_) => {
+                astra_turn_core::edge_ledger::remember_observed_tool_receipt(ledger, &key, &entry)
+            }
+        }
+        Some(entry)
     }
 
-    /// Project an authenticated durable result through the same canonical
-    /// validation and local-ledger consumer used by the final recovery read.
-    async fn project_tool_result_dispatch(
-        edge_callback_ledger: &Arc<TokioMutex<HashMap<String, Value>>>,
-        tc: &Value,
+    /// Keep only evidence authenticated for the exact dispatch and executor.
+    fn durable_tool_receipt(
         identity: &astra_services::multi_agent::EdgeDispatchIdentity,
         edge_agent_id: &str,
         result_json: &str,
-    ) -> Option<astra_turn_core::cloud_tool_delivery::EdgeToolRoundDelivery> {
-        use astra_turn_core::cloud_tool_delivery::wait_tool_result_ledger_for_tool_with_cancel;
-        use astra_turn_core::edge_ledger::tool_callback_key;
-
+    ) -> Option<Value> {
         let (body, execution_completion) =
             match canonical_edge_dispatch_result(identity, edge_agent_id, result_json) {
                 Ok(body) => body,
@@ -17095,119 +16893,26 @@ impl ServerAgenticLoopHost {
                     return None;
                 }
             };
-        let key = tool_callback_key(identity);
-        {
-            let mut ledger = edge_callback_ledger.lock().await;
-            ledger.entry(key).or_insert_with(|| {
-                json!({
-                    "kind": "tool_result",
-                    "user_id": identity.user_id.as_str(),
-                    "session_id": identity.session_id.as_str(),
-                    "run_id": identity.run_id.as_str(),
-                    "turn_chain_id": identity.turn_chain_id.as_str(),
-                    "body": body,
-                    "execution_completion": execution_completion,
-                })
-            });
-        }
-
-        Some(
-            wait_tool_result_ledger_for_tool_with_cancel(
-                edge_callback_ledger,
-                edge_agent_id,
-                identity,
-                tc,
-                Duration::ZERO,
-                // The authenticated durable result is already available; do
-                // not replace it with a synthetic cancellation in this read.
-                None,
-            )
-            .await,
-        )
+        Some(json!({
+            "kind": "tool_result", "user_id": identity.user_id, "session_id": identity.session_id,
+            "run_id": identity.run_id, "turn_chain_id": identity.turn_chain_id, "body": body,
+            "execution_completion": execution_completion,
+        }))
     }
 
-    /// Prove that an already-committed Edge request still has process-local
-    /// callback custody or a recoverable result. Durable request existence by
-    /// itself is deliberately insufficient: the client does not yet provide
-    /// an exactly-once execution key for arbitrary effectful tools.
-    async fn edge_request_has_custody_or_result(
-        &self,
-        identity: &astra_services::multi_agent::EdgeDispatchIdentity,
+    async fn edge_request_has_local_custody(
+        ledger: &Arc<TokioMutex<HashMap<String, Value>>>,
+        key: &str,
+        agent: &str,
     ) -> bool {
-        use astra_turn_core::edge_ledger::{ledger_entry_is_expected, tool_callback_key};
-
-        let key = tool_callback_key(identity);
-        let Ok(edge_agent_id) = self.selected_edge_ledger_executor_id() else {
-            return false;
-        };
-        let exact_local_result = self
-            .edge_callback_ledger
-            .lock()
-            .await
-            .get(&key)
+        let entries = ledger.lock().await;
+        match entries
+            .get(key)
             .and_then(|entry| entry.pointer("/body/edge_agent_id"))
             .and_then(Value::as_str)
-            == Some(edge_agent_id);
-        if exact_local_result
-            || ledger_entry_is_expected(&self.edge_callback_ledger, &key, edge_agent_id)
         {
-            return true;
-        }
-        let Some(dispatch_service) = &self.edge_dispatch_service else {
-            return false;
-        };
-        match dispatch_service
-            .wait_result(identity, Some(Duration::from_millis(0)))
-            .await
-        {
-            Ok(Some(result_json)) => {
-                let (body, execution_completion) = match canonical_edge_dispatch_result(
-                    identity,
-                    edge_agent_id,
-                    &result_json,
-                ) {
-                    Ok(body) => body,
-                    Err(error) => {
-                        tracing::warn!(
-                            target: "astra_runtime::server_loop_host",
-                            user_id = %self.user_id,
-                            session_id = %self.session_id,
-                            run_id = %identity.run_id,
-                            turn_chain_id = %identity.turn_chain_id,
-                            request_id = %identity.request_id,
-                            error = %error,
-                            "durable Edge result cannot prove custody because its protocol is invalid"
-                        );
-                        return false;
-                    }
-                };
-                self.edge_callback_ledger.lock().await.insert(
-                    key,
-                    json!({
-                        "kind": "tool_result",
-                        "user_id": self.user_id.as_str(),
-                        "session_id": self.session_id.as_str(),
-                        "run_id": identity.run_id.as_str(),
-                        "turn_chain_id": identity.turn_chain_id.as_str(),
-                        "body": body,
-                        "execution_completion": execution_completion,
-                    }),
-                );
-                true
-            }
-            Ok(None) => false,
-            Err(error) => {
-                tracing::warn!(
-                    target: "astra_runtime::server_loop_host",
-                    user_id = %self.user_id,
-                    session_id = %self.session_id,
-                    run_id = %identity.run_id,
-                    request_id = %identity.request_id,
-                    error = %error,
-                    "could not prove custody or a durable result for an already-committed Edge request"
-                );
-                false
-            }
+            Some(owner) => owner == agent,
+            None => astra_turn_core::edge_ledger::ledger_entry_is_expected(ledger, key, agent),
         }
     }
 
@@ -17476,6 +17181,7 @@ impl ServerAgenticLoopHost {
                 match admission.selected_route() {
                     ToolExecutionRouteKind::EdgeBound => {
                         !self.edge_executor_offline_blocks_tool(name)
+                            && !self.client_executor_is_disconnected()
                     }
                     ToolExecutionRouteKind::GatewayRelay
                     | ToolExecutionRouteKind::SandboxResidentAgent => matches!(
@@ -23544,17 +23250,6 @@ fn server_tool_terminal_event(run_id: Option<&str>, record: &ToolCallRecord) -> 
     Some(event)
 }
 
-fn json_value_type(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "bool",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
 pub(crate) fn agent_live_event_kind_from_server_sse(event: &Value) -> Option<AgentLiveEventKind> {
     let event_type = event.get("type").and_then(Value::as_str)?;
     match event_type {
@@ -27073,11 +26768,11 @@ mod tests {
             test_edge_action_context("u-completion-edge-budget", "run-completion-edge-budget")
                 .await;
         let outcome = host
-            .deliver_edge_tools_via_ledger_with_activations(
+            .deliver_canonical_edge_tools(
                 "run-completion-edge-budget",
                 "chain-completion-edge-budget",
                 &[call],
-                &context,
+                Ok(&context),
                 &HashMap::new(),
                 &[],
                 None,
@@ -31609,10 +31304,9 @@ mod tests {
                 EdgeApprovalSettlement::Deny,
                 "batch cleanup can only deny unstarted approvals"
             );
-            self.resolved
-                .lock()
-                .expect("resolved approvals")
-                .insert(request_id.to_string());
+            if !self.resolved.lock().unwrap().insert(request_id.to_owned()) {
+                return Ok(settlement);
+            }
             self.denials.lock().expect("approval denials").push((
                 request_id.to_string(),
                 tool_name.to_string(),
@@ -31642,6 +31336,16 @@ mod tests {
 
         fn has_shared_edge_approval_authority(&self) -> bool {
             true
+        }
+
+        async fn resolve_edge_approval(
+            &self,
+            _: &str,
+            _: &str,
+            _: EdgeApprovalSettlement,
+            _: Option<&str>,
+        ) -> Result<EdgeApprovalSettlement, String> {
+            std::future::pending().await
         }
     }
 
@@ -31711,13 +31415,11 @@ mod tests {
             settlement: EdgeApprovalSettlement,
             _reason: Option<&str>,
         ) -> Result<EdgeApprovalSettlement, String> {
-            assert_eq!(
-                settlement,
-                EdgeApprovalSettlement::Allow,
-                "the recorded durable decision is allow"
-            );
-            self.approval_releases.fetch_add(1, Ordering::SeqCst);
-            Ok(settlement)
+            if self.approval_releases.fetch_add(1, Ordering::SeqCst) == 0 {
+                assert_eq!(settlement, EdgeApprovalSettlement::Allow);
+            }
+            // A later cleanup request observes the already committed allow.
+            Ok(EdgeApprovalSettlement::Allow)
         }
 
         async fn load_edge_approval_resolution(
@@ -31955,8 +31657,12 @@ mod tests {
             self.events.lock().expect("host events").push("admit");
             match self.mode {
                 HostAdmissionFixture::Claimed => {
-                    self.admitted.store(true, Ordering::SeqCst);
-                    Ok(astra_services::multi_agent::EdgeDirectDispatchAdmission::Claimed)
+                    use astra_services::multi_agent::EdgeDirectDispatchAdmission;
+                    Ok(if self.admitted.swap(true, Ordering::SeqCst) {
+                        EdgeDirectDispatchAdmission::Observing
+                    } else {
+                        EdgeDirectDispatchAdmission::Claimed
+                    })
                 }
                 HostAdmissionFixture::Rejected => Err(
                     astra_services::multi_agent::EdgeDispatchAdmissionError::Rejected(
@@ -32017,6 +31723,10 @@ mod tests {
             _identity: &astra_services::multi_agent::EdgeDispatchIdentity,
             _timeout: Option<Duration>,
         ) -> Result<Option<String>, String> {
+            assert!(
+                !matches!(self.mode, HostAdmissionFixture::Rejected),
+                "a definitively refused dispatch has no durable receipt to read"
+            );
             Ok(self.result_json.lock().expect("durable result").clone())
         }
 
@@ -33093,11 +32803,11 @@ mod tests {
         let invalid_context =
             test_edge_action_context("u-edge-contract", "run-invalid-weather").await;
         let invalid_outcome = host
-            .deliver_edge_tools_via_ledger_with_activations(
+            .deliver_canonical_edge_tools(
                 "run-invalid-weather",
                 "chain-invalid-weather",
                 std::slice::from_ref(&invalid_call),
-                &invalid_context,
+                Ok(&invalid_context),
                 &HashMap::from([(
                     "invalid-weather".to_string(),
                     state.deferred_tool_activations[0].clone(),
@@ -34747,14 +34457,11 @@ mod tests {
         );
 
         assert!(host.valid_tool_names().contains("mcp__tools__query"));
-        let selected = host.edge_ledger_tool_calls_for_delivery_with_activations(
-            &[json!({
-                "id": "mcp-1",
-                "type": "function",
-                "function": {"name": "mcp__tools__query", "arguments": r#"{"query":"docs"}"#}
-            })],
-            &HashMap::new(),
-        );
+        let selected = host.selected_edge_ledger_tools(&[json!({
+            "id": "mcp-1",
+            "type": "function",
+            "function": {"name": "mcp__tools__query", "arguments": r#"{"query":"docs"}"#}
+        })]);
         assert!(
             selected.is_empty(),
             "request-scoped MCP tools must not be delivered to the edge ledger"
@@ -34908,28 +34615,19 @@ mod tests {
         );
 
         assert!(host.valid_tool_names().contains("mcp__tools__query"));
-        let selected = host.edge_ledger_tool_calls_for_delivery_with_activations(
-            &[
-                json!({
-                    "id": "read-1",
-                    "type": "function",
-                    "function": {"name": "read_file", "arguments": r#"{"path":"README.md"}"#}
-                }),
-                json!({
-                    "id": "mcp-1",
-                    "type": "function",
-                    "function": {"name": "mcp__tools__query", "arguments": r#"{"query":"docs"}"#}
-                }),
-            ],
-            &HashMap::new(),
-        );
-        let selected_names = selected
-            .iter()
-            .map(|tool_call| {
-                astra_turn_core::headless_tool_assembly::parse_flat_tool_call_event(tool_call).1
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(selected_names, vec!["read_file"]);
+        let selected = host.selected_edge_ledger_tools(&[
+            json!({
+                "id": "read-1",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": r#"{"path":"README.md"}"#}
+            }),
+            json!({
+                "id": "mcp-1",
+                "type": "function",
+                "function": {"name": "mcp__tools__query", "arguments": r#"{"query":"docs"}"#}
+            }),
+        ]);
+        assert_eq!(selected, ["read_file"].map(str::to_owned).into());
     }
 
     #[test]
@@ -34967,16 +34665,11 @@ mod tests {
             }),
         ];
 
-        let selected =
-            host.edge_ledger_tool_calls_for_delivery_with_activations(&tool_calls, &HashMap::new());
-        let names = selected
-            .iter()
-            .map(|tool_call| {
-                astra_turn_core::headless_tool_assembly::parse_flat_tool_call_event(tool_call).1
-            })
-            .collect::<Vec<_>>();
-
-        assert_eq!(names, vec!["read_file", "web_fetch"]);
+        let selected = host.selected_edge_ledger_tools(&tool_calls);
+        assert_eq!(
+            selected,
+            ["read_file", "web_fetch"].map(str::to_owned).into()
+        );
     }
 
     #[test]
@@ -34991,14 +34684,11 @@ mod tests {
             "edge-bound runtime tools should be visible when the edge provider is explicitly bound"
         );
 
-        let selected = host.edge_ledger_tool_calls_for_delivery_with_activations(
-            &[json!({
-                "id": "read-1",
-                "type": "function",
-                "function": {"name": "read_file", "arguments": r#"{"path":"README.md"}"#}
-            })],
-            &HashMap::new(),
-        );
+        let selected = host.selected_edge_ledger_tools(&[json!({
+            "id": "read-1",
+            "type": "function",
+            "function": {"name": "read_file", "arguments": r#"{"path":"README.md"}"#}
+        })]);
 
         assert_eq!(selected.len(), 1);
     }
@@ -35017,11 +34707,7 @@ mod tests {
             "function": {"name": "read_file", "arguments": r#"{"path":"README.md"}"#}
         });
         assert_eq!(
-            host.edge_ledger_tool_calls_for_delivery_with_activations(
-                &[tool_call],
-                &HashMap::new()
-            )
-            .len(),
+            host.selected_edge_ledger_tools(&[tool_call]).len(),
             1,
             "read_file remains an edge-bound runtime tool"
         );
@@ -37401,14 +37087,17 @@ mod tests {
         }
         assert!(host.edge_executor_offline_blocks_tool("custom_edge_tool"));
         let results = host
-            .offline_edge_results_for_tool_calls(&[json!({
-                "id": "call-fanout",
-                "type": "function",
-                "function": {"name": "agent_fanout", "arguments": "{}"}
-            })])
-            .expect("well-formed provider call");
+            .maybe_deliver_edge_bound_tools_via_ledger(
+                &create_test_state(),
+                &[json!({
+                    "id": "call-fanout",
+                    "type": "function",
+                    "function": {"name": "agent_fanout", "arguments": "{}"}
+                })],
+            )
+            .await;
         assert!(
-            results.is_empty(),
+            results.results.is_empty(),
             "server-owned fanout must not acquire an edge terminal"
         );
         assert!(host.edge_executor_offline_blocks_tool("bash"));
@@ -42180,14 +41869,14 @@ mod tests {
 
         assert_eq!(outcome.control, AdmittedToolCallControl::FailedClosed);
         assert_eq!(outcome.results.len(), 1);
-        assert_eq!(outcome.results[0].status, "blocked");
+        assert_eq!(outcome.results[0].status, "unknown");
         assert_eq!(
             outcome.results[0]
                 .tool_result_fields
                 .as_ref()
                 .and_then(|fields| fields.get("error_kind"))
                 .and_then(Value::as_str),
-            Some("action_admission_failed")
+            Some("action_outcome_unknown")
         );
         assert_eq!(
             sink.projected_tool_requests.load(Ordering::SeqCst),
@@ -42303,6 +41992,8 @@ mod tests {
             .with_execution_binding_snapshot(cli_edge_ledger_snapshot())
             .with_edge_dispatch_service(dispatch)
             .build();
+            let detached = CancellationToken::new();
+            host.client_executor_disconnected = Some(detached.clone());
             host.install_runtime_tool_schemas(
                 vec![json!({
                     "type": "function",
@@ -42395,67 +42086,113 @@ mod tests {
                 ["admit"],
                 "failed or ambiguous durable admission must not project"
             );
+            if matches!(mode, HostAdmissionFixture::Rejected) {
+                detached.cancel();
+                let replay = host
+                    .deliver_edge_tools_via_ledger(
+                        "run-host-denied",
+                        "chain-host-denied",
+                        &calls,
+                        &context,
+                    )
+                    .await;
+                assert_eq!(replay.results[0].status, "blocked");
+                assert_eq!(
+                    replay.results[0].tool_result_fields.as_ref().unwrap()["execution_started"],
+                    false
+                );
+            }
         }
     }
 
-    #[tokio::test]
-    async fn already_committed_edge_request_without_custody_fails_closed_without_redelivery() {
-        let mut host = ServerAgenticLoopHostBuilder::new(
-            mock_matrixone(),
-            mock_encryptor(),
-            "u-edge-recovery".to_string(),
-            "s-edge-recovery".to_string(),
-        )
-        .with_execution_binding_snapshot(cli_edge_ledger_snapshot())
-        .build();
-        host.install_runtime_tool_schemas(
-            vec![json!({
-                "type": "function",
-                "function": {
-                    "name": "read_file",
-                    "description": "Read a file",
-                    "parameters": {"type": "object", "properties": {}}
-                }
-            })],
-            Default::default(),
+    #[tokio::test(start_paused = true)]
+    async fn stopped_batch_preserves_sibling_results_and_recovers_a_late_receipt_without_redelivery()
+     {
+        let store = Arc::new(RecordingHostEdgeDispatch {
+            mode: HostAdmissionFixture::Claimed,
+            events: Default::default(),
+            admitted: std::sync::atomic::AtomicBool::new(true),
+            result_json: Default::default(),
+        });
+        let mut host = test_host_builder("owner", "session")
+            .with_interaction_mode(Some(RequestedTurnInteractionMode::Auto))
+            .with_execution_binding_snapshot(edge_ledger_runtime_snapshot())
+            .with_edge_dispatch_service(store.clone())
+            .build();
+        let journal = Arc::new(AlreadyCommittedInteractionSink::default());
+        host.set_interaction_sink(journal.clone());
+        let disconnected = CancellationToken::new();
+        host.client_executor_disconnected = Some(disconnected.clone());
+        let calls = [
+            json!({"id":"missing","type":"function","function":{"name":"read_file","arguments":r#"{"path":"note"}"#}}),
+            json!({"id":"written","type":"function","function":{"name":"write_file","arguments":r#"{"path":"log","content":"one"}"#}}),
+        ];
+        let calls = host.canonical_provider_tool_calls(&calls).unwrap();
+        let ctx = test_edge_action_context("owner", "test-run").await;
+        astra_turn_core::edge_ledger::remember_tool_dispatch(
+            &host.edge_callback_ledger,
+            &tool_callback_key("owner", "session", "written"),
+            "edge-1",
+            &calls[1],
+            Ok(&WorkInvocationAttribution::Unbound),
         );
-        let sink = Arc::new(AlreadyCommittedInteractionSink::default());
-        host.set_interaction_sink(sink.clone());
-        let calls = vec![json!({
-            "id": "read-before-crash",
-            "type": "function",
-            "function": {
-                "name": "read_file",
-                "arguments": r#"{"path":"a.txt"}"#
-            }
-        })];
-        let context = test_edge_action_context("u-edge-recovery", "run-edge-recovery").await;
+        host.edge_callback_ledger.lock().await.insert(
+            tool_callback_key("owner", "session", "written"),
+            json!({"kind":"tool_result","body":{"edge_agent_id":"edge-1","status":"completed","output":"written once"}}),
+        );
 
-        let outcome = host
-            .deliver_edge_tools_via_ledger(
-                "run-edge-recovery",
-                "chain-edge-recovery",
-                &calls,
-                &context,
-            )
+        let first = host
+            .deliver_edge_tools_via_ledger("test-run", "test-chain", &calls, &ctx)
             .await;
+        assert_eq!(first.control, AdmittedToolCallControl::FailedClosed);
+        let [missing, written] = first.results.as_slice() else {
+            panic!("expected both results")
+        };
+        assert_eq!(missing.status, "unknown");
+        assert_eq!(
+            missing.tool_result_fields.as_ref().unwrap()["error_kind"],
+            "action_outcome_unknown"
+        );
+        assert_eq!(
+            missing.tool_result_fields.as_ref().unwrap()["retryable"],
+            false
+        );
+        assert_eq!(
+            missing.tool_result_fields.as_ref().unwrap()["side_effects_maybe"],
+            false
+        );
+        assert_eq!(written.status, "completed");
+        assert_eq!(written.output, "written once");
 
-        assert_eq!(outcome.control, AdmittedToolCallControl::FailedClosed);
-        assert_eq!(outcome.results.len(), 1);
-        assert_eq!(outcome.results[0].status, "unknown");
-        assert_eq!(
-            outcome.results[0]
-                .tool_result_fields
-                .as_ref()
-                .and_then(|fields| fields.get("error_kind"))
-                .and_then(Value::as_str),
-            Some("action_outcome_unknown")
+        let id = test_dispatch_identity("owner", "session", "missing");
+        let late = astra_thin_client::ToolResultRequest::new_with_hash(
+            astra_thin_client::ToolResultRequestParts {
+                session_id: id.session_id.clone(),
+                run_id: id.run_id.clone(),
+                turn_chain_id: id.turn_chain_id.clone(),
+                request_id: id.request_id.clone(),
+                edge_agent_id: "edge-1".into(),
+                status: "completed".into(),
+                output: "late read".into(),
+                duration_ms: 1,
+                tool_result_fields: None,
+            },
         );
-        assert_eq!(
-            sink.projected_tool_requests.load(Ordering::SeqCst),
-            0,
-            "an already-committed request without exactly-once client custody must not be sent again"
+        assert!(
+            store
+                .deliver_result(&id, "edge-1", &serde_json::to_string(&late).unwrap())
+                .await
+                .unwrap()
         );
+        disconnected.cancel();
+        let replay = host
+            .deliver_edge_tools_via_ledger("test-run", "test-chain", &calls, &ctx)
+            .await;
+        assert_eq!(replay.results.len(), 2);
+        assert_eq!(replay.results[0].output, "late read");
+        assert_eq!(replay.results[1].output, written.output);
+        assert_eq!(journal.projected_tool_requests.load(Ordering::SeqCst), 0);
+        assert_eq!(store.events.lock().unwrap().as_slice(), ["deliver"]);
     }
 
     #[tokio::test]
@@ -42571,12 +42308,13 @@ mod tests {
         let calls = host
             .canonical_provider_tool_calls(&calls)
             .expect("canonical approval batch");
-        let started = HashSet::from(["approval-b".to_string()]);
+        let approvals = astra_turn_core::cloud_tool_delivery::collect_approval_items(&calls);
+        let started = HashSet::from(["approval-b".to_owned()]);
 
-        host.close_unstarted_edge_approvals(&calls, &started, "provider batch aborted")
+        host.close_unstarted_edge_approvals(&approvals, &started, "provider batch aborted")
             .await
             .expect("all unresolved unstarted approvals close durably");
-        host.close_unstarted_edge_approvals(&calls, &started, "provider batch aborted")
+        host.close_unstarted_edge_approvals(&approvals, &started, "provider batch aborted")
             .await
             .expect("cleanup replay remains idempotent");
 
@@ -42702,6 +42440,482 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnected_executor_settles_partial_batch_without_starting_later_tools() {
+        let mut host = test_host_builder("owner", "session")
+            .with_interaction_mode(Some(RequestedTurnInteractionMode::Auto))
+            .with_execution_binding_snapshot(edge_ledger_runtime_snapshot())
+            .build();
+        let sink = install_in_memory_interaction_sink(&mut host);
+        let disconnected = CancellationToken::new();
+        host.client_executor_disconnected = Some(disconnected.clone());
+        let ledger = host.edge_callback_ledger.clone();
+        let calls = [
+            ("first", "read_file", json!({"path":"a"})),
+            ("second", "read_file", json!({"path":"b"})),
+            ("later", "write_file", json!({"path":"c","content":"x"})),
+        ].map(|(id,name,args)| json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}));
+        let context = test_edge_action_context("owner", "test-run").await;
+        let outcome = {
+            let delivery =
+                host.deliver_edge_tools_via_ledger("test-run", "test-chain", &calls, &context);
+            tokio::pin!(delivery);
+            assert!(futures_util::poll!(&mut delivery).is_pending());
+            assert_eq!(
+                sink.committed
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|ev| ev["type"] == "tool_request")
+                    .count(),
+                2
+            );
+            disconnected.cancel();
+            ledger.lock().await.insert(
+                tool_callback_key("owner", "session", "second"),
+                json!({"kind":"tool_result","body":{"status":"completed","output":"verified"}}),
+            );
+            tokio::time::timeout(
+                astra_turn_core::edge_ledger::TOOL_RESULT_DELIVERY_GRACE + Duration::from_secs(1),
+                delivery,
+            )
+            .await
+            .expect("one settlement window for the whole batch")
+        };
+        assert_eq!(outcome.control, AdmittedToolCallControl::Continue);
+        let [missing, received, unstarted] = outcome.results.as_slice() else {
+            panic!("expected all three tool outcomes")
+        };
+        assert_eq!(
+            missing.tool_result_fields.as_ref().unwrap()["execution_fact"],
+            "unknown"
+        );
+        assert_eq!(
+            missing.tool_result_fields.as_ref().unwrap()["retryable"],
+            false
+        );
+        assert_eq!(received.output, "verified");
+        assert_eq!(
+            unstarted.tool_result_fields.as_ref().unwrap()["execution_fact"],
+            "unknown"
+        );
+        let next = host
+            .deliver_edge_tools_via_ledger("test-run", "test-chain", &calls[2..], &context)
+            .await;
+        assert_eq!(next.control, AdmittedToolCallControl::Continue);
+        assert_eq!(
+            sink.committed
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|ev| ev["type"] == "tool_request")
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_keeps_the_original_exact_receipt_read() {
+        let identity = test_dispatch_identity("owner", "session", "write");
+        let call = [
+            json!({"id":"write", "type":"function", "function":{"name":"write_file", "arguments":r#"{"path":"note","content":"one"}"#}}),
+        ];
+        let body = astra_thin_client::ToolResultRequest::new_with_hash(
+            astra_thin_client::ToolResultRequestParts {
+                session_id: identity.session_id.clone(),
+                run_id: identity.run_id.clone(),
+                turn_chain_id: identity.turn_chain_id.clone(),
+                request_id: identity.request_id.clone(),
+                edge_agent_id: "edge-1".into(),
+                status: "completed".into(),
+                output: "written once".into(),
+                duration_ms: 1,
+                tool_result_fields: None,
+            },
+        );
+        for active_waiter in [false, true] {
+            let release = Arc::new(tokio::sync::Notify::new());
+            let dispatch = Arc::new(StaticWaitResultEdgeDispatch {
+                wait_gate: Some((Default::default(), release.clone())),
+                result_json: Some(serde_json::to_string(&body).unwrap()),
+                ..Default::default()
+            });
+            let mut host = test_host_builder("owner", "session")
+                .with_interaction_mode(Some(RequestedTurnInteractionMode::Auto))
+                .with_execution_binding_snapshot(edge_ledger_runtime_snapshot())
+                .with_edge_dispatch_service(dispatch.clone())
+                .build();
+            let journal = Arc::new(AlreadyCommittedInteractionSink::default());
+            host.set_interaction_sink(journal.clone());
+            let detached = CancellationToken::new();
+            host.client_executor_disconnected = Some(detached.clone());
+            if active_waiter {
+                astra_turn_core::edge_ledger::expect_ledger_entry(
+                    &host.edge_callback_ledger,
+                    &astra_turn_core::edge_ledger::tool_callback_key(&identity),
+                    "edge-1",
+                )
+                .unwrap();
+            }
+            let ctx = test_edge_action_context("owner", &identity.run_id).await;
+            let run = host.deliver_edge_tools_via_ledger(
+                &identity.run_id,
+                &identity.turn_chain_id,
+                &call,
+                &ctx,
+            );
+            tokio::pin!(run);
+            assert!(futures_util::poll!(&mut run).is_pending());
+            if active_waiter {
+                assert_eq!(dispatch.wait_count.load(Ordering::SeqCst), 0);
+                tokio::time::advance(Duration::from_secs(24 * 3600)).await;
+                assert!(futures_util::poll!(&mut run).is_pending());
+            }
+            assert_eq!(dispatch.wait_count.load(Ordering::SeqCst), 1);
+            detached.cancel();
+            assert!(futures_util::poll!(&mut run).is_pending());
+            release.notify_one();
+            let outcome = run.await;
+            assert_eq!(outcome.results[0].status, "completed");
+            assert_eq!(outcome.results[0].output, "written once");
+            assert_eq!(dispatch.wait_count.load(Ordering::SeqCst), 1);
+            assert_eq!(journal.projected_tool_requests.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replay_observes_the_original_call_across_permission_changes_and_disconnect() {
+        let mut host = test_host_builder("owner", "session")
+            .with_interaction_mode(Some(RequestedTurnInteractionMode::Auto))
+            .with_execution_binding_snapshot(edge_ledger_runtime_snapshot())
+            .build();
+        let ledger = host.edge_callback_ledger.clone();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        host.set_interaction_sink(Arc::new(RecordingProjectionInteractionSink {
+            events: events.clone(),
+            callback_ledger: ledger.clone(),
+            durable_delivery: None,
+        }));
+        let disconnected = CancellationToken::new();
+        host.client_executor_disconnected = Some(disconnected.clone());
+        let call = |id: &str, path: &str| {
+            json!({"id":id,"type":"function","function":{
+                "name":"write_file","arguments":json!({"path":path,"content":"one"}).to_string()
+            }})
+        };
+        let calls = [call("written", "blue"), call("unseen", "green")];
+        let context = test_edge_action_context("owner", "test-run").await;
+        let identity = test_dispatch_identity("owner", "session", "written");
+        let body = astra_thin_client::ToolResultRequest::new_with_hash(
+            astra_thin_client::ToolResultRequestParts {
+                session_id: identity.session_id.clone(),
+                run_id: identity.run_id.clone(),
+                turn_chain_id: identity.turn_chain_id.clone(),
+                request_id: identity.request_id.clone(),
+                edge_agent_id: "edge-1".into(),
+                status: "completed".into(),
+                output: "wrote blue once".into(),
+                duration_ms: 1,
+                tool_result_fields: None,
+            },
+        );
+        let entry = ServerAgenticLoopHost::durable_tool_receipt(
+            &identity,
+            "edge-1",
+            &serde_json::to_string(&body).unwrap(),
+        )
+        .unwrap();
+        {
+            let first =
+                host.deliver_edge_tools_via_ledger("test-run", "test-chain", &calls[..1], &context);
+            tokio::pin!(first);
+            assert!(futures_util::poll!(&mut first).is_pending());
+            assert_eq!(*events.lock().unwrap(), ["project"]);
+            ledger.lock().await.insert(
+                astra_turn_core::edge_ledger::tool_callback_key(&identity),
+                entry,
+            );
+            assert_eq!(first.await.results[0].status, "completed");
+        }
+        let dispatch = Arc::new(StaticWaitResultEdgeDispatch::default());
+        host.edge_dispatch_service = Some(dispatch.clone());
+        host.apply_permission_mode(astra_turn_types::PermissionMode::Deny)
+            .unwrap();
+        for detached in [false, true] {
+            if detached {
+                disconnected.cancel();
+            }
+            let replay = host
+                .deliver_edge_tools_via_ledger("test-run", "test-chain", &calls, &context)
+                .await;
+            assert_eq!(replay.results[0].output, "wrote blue once");
+            assert!(replay.results[0].execution_completion.is_some());
+            assert_eq!(
+                replay.results[1].status,
+                if detached { "unknown" } else { "blocked" }
+            );
+            let conflict = host
+                .deliver_edge_tools_via_ledger(
+                    "test-run",
+                    "test-chain",
+                    &[call("written", "green")],
+                    &context,
+                )
+                .await;
+            assert_eq!(conflict.results[0].status, "unknown");
+            assert!(!conflict.results[0].output.contains("wrote blue once"));
+            assert!(conflict.results[0].execution_completion.is_none());
+            assert_eq!(
+                conflict.results[0].tool_result_fields.as_ref().unwrap()["retryable"],
+                false
+            );
+        }
+        host.executor_binding.status = ExecutorStatus::Offline;
+        let mut state = create_test_state();
+        state.current_run_id = Some("test-run".into());
+        state.canonical_turn_chain_id = Some("test-chain".into());
+        state.current_run_owner_generation = None;
+        let observed = host
+            .maybe_deliver_edge_bound_tools_via_ledger(&state, &calls[..1])
+            .await;
+        assert_eq!(observed.results[0].output, "wrote blue once");
+        assert_eq!(observed.control, AdmittedToolCallControl::Continue);
+        host.edge_callback_ledger = Default::default();
+        host.client_executor_disconnected = None;
+        let cold = host
+            .maybe_deliver_edge_bound_tools_via_ledger(&state, &calls[..1])
+            .await;
+        assert_eq!(cold.results[0].status, "unknown");
+        assert_eq!(
+            cold.results[0].tool_result_fields.as_ref().unwrap()["retryable"],
+            false
+        );
+        assert_eq!(*events.lock().unwrap(), ["project"]);
+        assert_eq!(dispatch.wait_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnected_executor_closes_waiting_approval_without_dispatch() {
+        for storage_stalled in [false, true] {
+            let mut host = test_host_builder("owner", "session")
+                .with_interaction_mode(Some(RequestedTurnInteractionMode::Prompt))
+                .with_execution_binding_snapshot(edge_ledger_runtime_snapshot())
+                .build();
+            host.set_approval_audit_context(test_approval_audit_context("owner", "session"));
+            let sink = Arc::new(RecordingApprovalCleanupSink::default());
+            if storage_stalled {
+                host.set_interaction_sink(Arc::new(PendingApprovalInteractionSink));
+            } else {
+                host.set_interaction_sink(sink.clone());
+            }
+            let token = CancellationToken::new();
+            host.client_executor_disconnected = Some(token.clone());
+            let calls = [
+                json!({"id":"write","type":"function","function":{"name":"write_file","arguments":r#"{"path":"notes","content":"one"}"#}}),
+            ];
+            let context = test_edge_action_context("owner", "test-run").await;
+            let delivery =
+                host.deliver_edge_tools_via_ledger("test-run", "test-chain", &calls, &context);
+            tokio::pin!(delivery);
+            assert!(futures_util::poll!(&mut delivery).is_pending());
+            token.cancel();
+            let outcome = tokio::time::timeout(
+                astra_turn_core::edge_ledger::TOOL_RESULT_DELIVERY_GRACE + Duration::from_secs(1),
+                delivery,
+            )
+            .await
+            .expect("leave the approval wait promptly");
+            assert_eq!(outcome.control, AdmittedToolCallControl::Continue);
+            assert!(outcome.results[0].output.contains("No request was sent"));
+            assert_eq!(
+                sink.resolved.lock().unwrap().contains("write"),
+                !storage_stalled
+            );
+            assert_eq!(
+                outcome.results[0]
+                    .output
+                    .contains("could not confirm that all pending approvals closed"),
+                storage_stalled
+            );
+        }
+    }
+
+    struct PausedEdgeInteraction {
+        events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl HostInteractionSink for PausedEdgeInteraction {
+        async fn commit_approval_batch_and_deliver(
+            &self,
+            _: Value,
+            _: i64,
+            _: u64,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn begin_edge_approval_wait(&self, _: &str, _: i64, _: u64) -> Result<(), String> {
+            self.events.lock().unwrap().push("approval");
+            self.release.notified().await;
+            Ok(())
+        }
+
+        async fn commit_guarded_tool_request(
+            &self,
+            mut request: GuardedToolRequestCommit,
+        ) -> Result<GuardedToolRequestCommitOutcome, String> {
+            self.events.lock().unwrap().push("commit");
+            self.release.notified().await;
+            request.event["work_attribution"] = json!({"state":"attempt","producer_run_id":"run","binding":{
+                "work_id":"work","branch_id":"branch","item":{"item_id":"item","item_revision":1,"attempt_id":"attempt"}
+            }});
+            Ok(GuardedToolRequestCommitOutcome::Committed {
+                event: request.event,
+            })
+        }
+
+        async fn deliver_committed_tool_request(&self, _: Value) -> Result<(), String> {
+            self.events.lock().unwrap().push("project");
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_at_approval_or_write_commit_preserves_dispatch_and_replay_facts() {
+        for (mode, last_stage) in [
+            (RequestedTurnInteractionMode::Prompt, "approval"),
+            (RequestedTurnInteractionMode::Auto, "commit"),
+            (RequestedTurnInteractionMode::Auto, "admit"),
+            (RequestedTurnInteractionMode::Auto, "project"),
+        ] {
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = Arc::new(PausedEdgeInteraction {
+                events: events.clone(),
+                release: Default::default(),
+            });
+            let dispatch = Arc::new(RecordingHostEdgeDispatch {
+                mode: HostAdmissionFixture::Claimed,
+                events: events.clone(),
+                admitted: std::sync::atomic::AtomicBool::new(last_stage == "admit"),
+                result_json: Default::default(),
+            });
+            let mut host = test_host_builder("owner", "session")
+                .with_interaction_mode(Some(mode))
+                .with_execution_binding_snapshot(edge_ledger_runtime_snapshot())
+                .with_edge_dispatch_service(dispatch.clone())
+                .build();
+            host.set_approval_audit_context(test_approval_audit_context("owner", "session"));
+            host.set_interaction_sink(sink.clone());
+            let disconnected = CancellationToken::new();
+            host.client_executor_disconnected = Some(disconnected.clone());
+            let calls = [
+                json!({"id":"write","type":"function","function":{"name":"write_file","arguments":r#"{"path":"notes","content":"one"}"#}}),
+            ];
+            let context = test_edge_action_context("owner", "run").await;
+            if matches!(last_stage, "admit" | "project") {
+                sink.release.notify_one();
+            }
+            let first = {
+                let delivery = host.deliver_edge_tools_via_ledger("run", "chain", &calls, &context);
+                tokio::pin!(delivery);
+                assert!(futures_util::poll!(&mut delivery).is_pending());
+                assert_eq!(events.lock().unwrap().last(), Some(&last_stage));
+                disconnected.cancel();
+                // Have the storage response and the disconnect ready in the same poll.
+                if last_stage == "commit" {
+                    sink.release.notify_one();
+                }
+                tokio::time::timeout(Duration::from_secs(12), delivery)
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(first.control, AdmittedToolCallControl::Continue);
+            assert_eq!(first.results[0].status, "unknown");
+            if matches!(last_stage, "approval" | "commit") {
+                assert_eq!(events.lock().unwrap().as_slice(), [last_stage]);
+                continue;
+            }
+            let identity = astra_services::multi_agent::EdgeDispatchIdentity::new(
+                "owner", "session", "run", "chain", "write",
+            );
+            assert!(
+                astra_turn_core::edge_ledger::take_cancelled_callback_ack_expectation(
+                    &host.edge_callback_ledger,
+                    &astra_turn_core::edge_ledger::tool_callback_key(&identity),
+                    "edge-1"
+                ),
+                "the local registration expires even when another executor already owns the durable claim"
+            );
+            let body = astra_thin_client::ToolResultRequest::new_with_hash(
+                astra_thin_client::ToolResultRequestParts {
+                    session_id: "session".into(),
+                    run_id: "run".into(),
+                    turn_chain_id: "chain".into(),
+                    request_id: "write".into(),
+                    edge_agent_id: "edge-1".into(),
+                    status: "completed".into(),
+                    output: "file written once".into(),
+                    duration_ms: 1,
+                    tool_result_fields: None,
+                },
+            );
+            assert!(
+                dispatch
+                    .deliver_result(&identity, "edge-1", &serde_json::to_string(&body).unwrap())
+                    .await
+                    .unwrap()
+            );
+            let replay = host
+                .deliver_edge_tools_via_ledger("run", "chain", &calls, &context)
+                .await;
+            let result = &replay.results[0];
+            assert_eq!(result.status, "completed");
+            assert_eq!(result.output, "file written once");
+            assert!(
+                matches!(&result.work_attribution, Some(astra_services::runs::WorkInvocationAttribution::Attempt{binding,..}) if binding.item.as_ref().unwrap().attempt_id == "attempt")
+            );
+            assert_eq!(result.work_attribution, first.results[0].work_attribution);
+            assert_eq!(
+                events.lock().unwrap().as_slice(),
+                if last_stage == "project" {
+                    &["commit", "admit", "project", "deliver"][..]
+                } else {
+                    &["commit", "admit", "deliver"][..]
+                }
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn new_guidance_survives_executor_disconnect_with_an_unconfirmed_sibling() {
+        let mut host = test_host_builder("review-owner", "review-session")
+            .with_interaction_mode(Some(RequestedTurnInteractionMode::Auto))
+            .with_execution_binding_snapshot(edge_ledger_runtime_snapshot())
+            .build();
+        let sink = Arc::new(PartiallySupersedingInteractionSink::default());
+        host.set_interaction_sink(sink.clone());
+        let token = CancellationToken::new();
+        host.client_executor_disconnected = Some(token.clone());
+        let calls = ["a","b"].map(|id| json!({"id":id,"type":"function","function":{"name":"read_file","arguments":r#"{"path":"notes"}"#}}));
+        let context = test_edge_action_context("review-owner", "test-run").await;
+        let deliver =
+            host.deliver_edge_tools_via_ledger("test-run", "test-chain", &calls, &context);
+        tokio::pin!(deliver);
+        assert!(futures_util::poll!(&mut deliver).is_pending());
+        assert_eq!(sink.commit_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(sink.projected_request_ids.lock().unwrap().as_slice(), ["a"]);
+        token.cancel();
+        let outcome = deliver.await;
+        assert_eq!(outcome.results[0].status, "unknown");
+        assert_eq!(
+            outcome.results[1].tool_result_fields.as_ref().unwrap()["error_kind"],
+            "action_superseded"
+        );
+        assert_eq!(outcome.control, AdmittedToolCallControl::Superseded);
     }
 
     #[tokio::test]
@@ -43498,31 +43712,36 @@ mod tests {
             "type": "function",
             "function": {"name": "read_file", "arguments": r#"{"path":"a.rs"}"#}
         });
-        // A local result must finish without any durable read.
-        let local_ledger = Arc::new(TokioMutex::new(HashMap::new()));
-        local_ledger.lock().await.insert(
-            astra_turn_core::edge_ledger::tool_callback_key(&identity),
-            json!({"kind": "tool_result", "body": &body}),
-        );
-        let local = ServerAgenticLoopHost::wait_tool_result_with_dispatch(
-            (Some(&dispatch), &fallback_limit),
-            &local_ledger,
-            &tool_call,
-            &identity,
-            "edge-1",
-            Duration::from_secs(1),
-            None,
-        )
-        .await;
-        assert_eq!(local.tool_results[0].status, "completed");
-        assert_eq!(dispatch.wait_count.load(Ordering::SeqCst), 0);
+        // A tool can itself time out or be cancelled with uncertain effects.
+        // Receiving that result settles delivery without a database lookup.
+        for status in ["completed", "timed_out", "cancelled"] {
+            let local_ledger = Arc::new(TokioMutex::new(HashMap::new()));
+            let received = json!({"status": status, "output": "from this executor", "execution_fact": "unknown"});
+            local_ledger.lock().await.insert(
+                astra_turn_core::edge_ledger::tool_callback_key(&identity),
+                json!({"kind": "tool_result", "body": received}),
+            );
+            let local = ServerAgenticLoopHost::wait_tool_result_with_dispatch(
+                (Some(&dispatch), &fallback_limit),
+                &local_ledger,
+                &tool_call,
+                &identity,
+                ToolReceiptWait::DispatchOwner("edge-1"),
+                Duration::from_secs(1),
+                None,
+            )
+            .await;
+            assert_eq!(local.tool_results[0].status, status);
+            assert!(!local.receipt_missing);
+            assert_eq!(dispatch.wait_count.load(Ordering::SeqCst), 0);
+        }
 
         let wait = ServerAgenticLoopHost::wait_tool_result_with_dispatch(
             (Some(&dispatch), &fallback_limit),
             &ledger,
             &tool_call,
             &identity,
-            "edge-1",
+            ToolReceiptWait::DispatchOwner("edge-1"),
             Duration::from_secs(1),
             None,
         );
@@ -43544,7 +43763,7 @@ mod tests {
         assert_eq!(dispatch.wait_count.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn wait_tool_result_dispatch_fallback_preserves_durable_result_after_timeout_or_cancel() {
         let identity = astra_services::multi_agent::EdgeDispatchIdentity::new(
             "u-dispatch",
@@ -43553,6 +43772,7 @@ mod tests {
             "test-chain",
             "r1",
         );
+        let output = "x".repeat(8192);
         let body = astra_thin_client::ToolResultRequest::new_with_hash(
             astra_thin_client::ToolResultRequestParts {
                 session_id: identity.session_id.clone(),
@@ -43561,7 +43781,7 @@ mod tests {
                 request_id: "r1".to_string(),
                 edge_agent_id: "edge-1".to_string(),
                 status: "completed".to_string(),
-                output: "from dispatch".to_string(),
+                output: output.clone(),
                 duration_ms: 17,
                 tool_result_fields: None,
             },
@@ -43590,44 +43810,57 @@ mod tests {
                 cancel.cancel();
                 host.set_client_cancel(cancel);
             }
-            let local =
-                astra_turn_core::cloud_tool_delivery::wait_tool_result_ledger_for_tool_with_cancel(
-                    &host.edge_callback_ledger,
-                    "edge-1",
-                    &identity,
-                    &tool_call,
-                    Duration::from_millis(1),
-                    host.client_cancel_token.as_deref(),
-                )
-                .await;
-            let delivery = ServerAgenticLoopHost::resolve_tool_result_dispatch_fallback(
-                host.edge_dispatch_service.as_deref(),
+            let delivery = ServerAgenticLoopHost::wait_tool_result_with_dispatch(
+                (
+                    host.edge_dispatch_service.as_deref(),
+                    &tokio::sync::Semaphore::new(1),
+                ),
                 &host.edge_callback_ledger,
-                (&tokio::sync::Semaphore::new(1), None),
                 &tool_call,
                 &identity,
-                "edge-1",
-                local,
+                ToolReceiptWait::DispatchOwner("edge-1"),
+                Duration::from_millis(1),
+                host.client_cancel_token.as_deref(),
             )
             .await;
 
-            let tool_message = delivery
-                .tool_messages
-                .first()
-                .and_then(|message| message.get("content"))
-                .and_then(Value::as_str)
-                .expect("tool message content");
-            assert_eq!(tool_message, "from dispatch");
-            let tool_result = delivery.tool_results.first().expect("structured result");
-            assert_eq!(tool_result.status, "completed");
-            assert_eq!(
-                delivery
-                    .sse_maps
-                    .first()
-                    .and_then(|event| event.get("result"))
-                    .and_then(Value::as_str),
-                Some("from dispatch")
-            );
+            assert_eq!(delivery.raw_tool_output(0), Some(output.as_str()));
+            assert_eq!(delivery.tool_results[0].status, "completed");
+            assert!(delivery.tool_results[0].execution_completion.is_some());
+            let limit = tokio::sync::Semaphore::new(1);
+            let local = StaticWaitResultEdgeDispatch {
+                wait_delay: Duration::from_secs(2),
+                result_json: Some(result_json.clone()),
+                ..Default::default()
+            };
+            for (store, full) in [
+                (host.edge_dispatch_service.as_deref(), true),
+                (Some(&local as &dyn EdgeDispatchService), false),
+            ] {
+                let replay = ServerAgenticLoopHost::wait_tool_result_with_dispatch(
+                    (store, &limit),
+                    &host.edge_callback_ledger,
+                    &tool_call,
+                    &identity,
+                    ToolReceiptWait::DispatchOwner("edge-1"),
+                    Duration::ZERO,
+                    None,
+                )
+                .await;
+                assert_eq!(replay.tool_results[0].status, "completed");
+                assert_eq!(
+                    replay.tool_results[0].execution_completion,
+                    delivery.tool_results[0].execution_completion
+                );
+                if full {
+                    assert_eq!(replay.raw_tool_output(0), Some(output.as_str()));
+                } else {
+                    assert_eq!(
+                        replay.tool_results[0].tool_result_fields.as_ref().unwrap()["output_omitted"],
+                        true
+                    );
+                }
+            }
             assert!(
                 host.edge_callback_ledger.lock().await.is_empty(),
                 "dispatch fallback should consume the synthesized ledger entry"
@@ -43660,30 +43893,20 @@ mod tests {
             if initially_cancelled {
                 cancel.cancel();
             }
-            let local =
-                astra_turn_core::cloud_tool_delivery::wait_tool_result_ledger_for_tool_with_cancel(
+            let limit = tokio::sync::Semaphore::new(1);
+            let batch = futures_util::future::join_all((0..12).map(|_| {
+                ServerAgenticLoopHost::wait_tool_result_with_dispatch(
+                    (Some(&dispatch), &limit),
                     &ledger,
-                    "edge-1",
-                    &identity,
                     &call,
+                    &identity,
+                    ToolReceiptWait::DispatchOwner("edge-1"),
                     if initially_cancelled {
                         Duration::from_secs(10)
                     } else {
                         Duration::ZERO
                     },
                     Some(&cancel),
-                )
-                .await;
-            let limit = tokio::sync::Semaphore::new(1);
-            let batch = futures_util::future::join_all((0..12).map(|_| {
-                ServerAgenticLoopHost::resolve_tool_result_dispatch_fallback(
-                    Some(&dispatch),
-                    &ledger,
-                    (&limit, Some(&cancel)),
-                    &call,
-                    &identity,
-                    "edge-1",
-                    local.clone(),
                 )
             }));
             tokio::pin!(batch);
@@ -43717,7 +43940,6 @@ mod tests {
         let ledger = Arc::new(TokioMutex::new(HashMap::new()));
         let mut identities = Vec::new();
         let mut calls = Vec::new();
-        let mut local_results = Vec::new();
         let mut durable_results = HashMap::new();
         for index in 0..12 {
             let request_id = format!("r{index}");
@@ -43749,19 +43971,8 @@ mod tests {
                 identity.request_id.clone(),
                 serde_json::to_string(&body).unwrap(),
             );
-            let local =
-                astra_turn_core::cloud_tool_delivery::wait_tool_result_ledger_for_tool_with_cancel(
-                    &ledger,
-                    "edge-1",
-                    &identity,
-                    &call,
-                    Duration::ZERO,
-                    None,
-                )
-                .await;
             identities.push(identity);
             calls.push(call);
-            local_results.push(local);
         }
         let dispatch = StaticWaitResultEdgeDispatch {
             results_by_request: durable_results,
@@ -43770,14 +43981,14 @@ mod tests {
         };
         let limit = tokio::sync::Semaphore::new(1);
         let results = futures_util::future::join_all((0..12).map(|index| {
-            ServerAgenticLoopHost::resolve_tool_result_dispatch_fallback(
-                Some(&dispatch),
+            ServerAgenticLoopHost::wait_tool_result_with_dispatch(
+                (Some(&dispatch), &limit),
                 &ledger,
-                (&limit, None),
                 &calls[index],
                 &identities[index],
-                "edge-1",
-                local_results[index].clone(),
+                ToolReceiptWait::DispatchOwner("edge-1"),
+                Duration::ZERO,
+                None,
             )
         }))
         .await;
@@ -43825,26 +44036,16 @@ mod tests {
             ..Default::default()
         };
         let ledger = Arc::new(TokioMutex::new(HashMap::new()));
-        let local =
-            astra_turn_core::cloud_tool_delivery::wait_tool_result_ledger_for_tool_with_cancel(
-                &ledger,
-                "edge-1",
-                &identity,
-                &call,
-                Duration::ZERO,
-                None,
-            )
-            .await;
         let limit = tokio::sync::Semaphore::new(1);
         let cancel = CancellationToken::new();
-        let fallback = ServerAgenticLoopHost::resolve_tool_result_dispatch_fallback(
-            Some(&dispatch),
+        let fallback = ServerAgenticLoopHost::wait_tool_result_with_dispatch(
+            (Some(&dispatch), &limit),
             &ledger,
-            (&limit, Some(&cancel)),
             &call,
             &identity,
-            "edge-1",
-            local,
+            ToolReceiptWait::DispatchOwner("edge-1"),
+            Duration::ZERO,
+            Some(&cancel),
         );
         tokio::pin!(fallback);
         tokio::select! {
@@ -43909,22 +44110,17 @@ mod tests {
                     host.set_client_cancel(cancel);
                 }
 
-                assert!(
-                    !host.edge_request_has_custody_or_result(&identity).await,
-                    "invalid durable result must not prove callback custody"
-                );
-                let local = astra_turn_core::cloud_tool_delivery::wait_tool_result_ledger_for_tool_with_cancel(
-                    &host.edge_callback_ledger, "edge-1", &identity, &tool_call,
-                    Duration::from_millis(1), host.client_cancel_token.as_deref(),
-                ).await;
-                let delivery = ServerAgenticLoopHost::resolve_tool_result_dispatch_fallback(
-                    host.edge_dispatch_service.as_deref(),
+                let delivery = ServerAgenticLoopHost::wait_tool_result_with_dispatch(
+                    (
+                        host.edge_dispatch_service.as_deref(),
+                        &tokio::sync::Semaphore::new(1),
+                    ),
                     &host.edge_callback_ledger,
-                    (&tokio::sync::Semaphore::new(1), None),
                     &tool_call,
                     &identity,
-                    "edge-1",
-                    local,
+                    ToolReceiptWait::DispatchOwner("edge-1"),
+                    Duration::from_millis(1),
+                    host.client_cancel_token.as_deref(),
                 )
                 .await;
                 assert_eq!(
@@ -51201,6 +51397,13 @@ mod tests {
                 .all(|event| { event.get("type").and_then(Value::as_str) != Some("tool_call") }),
             "an Edge-bound turn must execute from the committed tool_request, not a lossy provider request"
         );
+        let token = CancellationToken::new();
+        token.cancel();
+        host.client_executor_disconnected = Some(token);
+        let available = astra_turn_core::tool::schema::tool_names_from_schemas(
+            &host.visible_turn_tools(&mut state),
+        );
+        assert!(!available.contains(crate::turn::skill_tool::SKILL_TOOL_NAME));
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -3762,9 +3762,13 @@ async fn user_cancel_during_callback_failures_preserves_scoped_evidence() {
         failure.partial.failure_kind,
         Some(astra_core::ErrorKind::Cancelled)
     );
-    assert!(failure.partial.callback_client_detached);
+    assert!(failure.partial.callback_failure.is_some());
     assert_eq!(
-        failure.partial.callback_error_kind,
+        failure
+            .partial
+            .callback_failure
+            .as_ref()
+            .map(|failure| failure.kind),
         Some(astra_core::ErrorKind::Auth)
     );
     assert!(failure.error.contains("req-one"), "{}", failure.error);
@@ -3878,9 +3882,13 @@ async fn callback_failure_and_authoritative_terminal_are_both_retained() {
                 .expect("terminal and callback must settle")
                 .expect_err("a failed callback must remain observable with a terminal");
         assert!(failure.error.contains("req-terminal"), "{}", failure.error);
-        assert!(failure.partial.callback_client_detached);
+        assert!(failure.partial.callback_failure.is_some());
         assert_eq!(
-            failure.partial.callback_error_kind,
+            failure
+                .partial
+                .callback_failure
+                .as_ref()
+                .map(|failure| failure.kind),
             Some(astra_core::ErrorKind::Unknown)
         );
         if malformed {
@@ -3902,6 +3910,7 @@ async fn callback_failure_and_authoritative_terminal_are_both_retained() {
             .expect("the authoritative root terminal is retained");
         assert_eq!(root.run_id, "terminal-run");
         if completed {
+            assert!(!failure.error.contains("[unknown]"), "{}", failure.error);
             assert_eq!(
                 root.status,
                 astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus::Completed
@@ -3956,8 +3965,7 @@ async fn session_lease_failure_is_not_reported_as_a_callback_failure() {
         .expect("identity failure must settle")
         .expect_err("changed session must fail");
     assert!(lease.failure().is_some());
-    assert!(!failure.partial.callback_client_detached);
-    assert!(failure.partial.callback_error_kind.is_none());
+    assert!(failure.partial.callback_failure.is_none());
     assert!(failure.partial.remote_cancel_required);
     assert!(
         failure.error.contains("session identity"),

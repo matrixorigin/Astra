@@ -189,6 +189,47 @@ pub fn insert_started_execution_fact(metadata: &mut serde_json::Map<String, Valu
     metadata.insert("side_effects_maybe".into(), Value::Bool(true));
 }
 
+/// Preserve producer-owned execution facts when tool metadata exceeds a transport budget.
+/// Order puts uncertainty, effects and recovery ahead of optional result classification.
+pub fn compact_execution_fields(fields: &Map<String, Value>, max_bytes: u64) -> Map<String, Value> {
+    let mut retained = Map::new();
+    let mut remaining = max_bytes.saturating_sub(2);
+    for key in [
+        "execution_fact",
+        "execution_started",
+        "outcome_certainty",
+        "side_effects_maybe",
+        "cleanup_authoritative",
+        "cleanup_unsettled",
+        "disposition",
+        "retryable",
+        "error_kind",
+        "stage",
+        "executed",
+        "exit_code",
+        "exit_semantics",
+        "result_class",
+        "cancelled",
+        "timed_out",
+        "execution_ok",
+    ] {
+        let Some(value) = fields.get(key) else {
+            continue;
+        };
+        if value.is_object() || value.is_array() || value.as_str().is_some_and(|s| s.len() > 128) {
+            continue;
+        }
+        // A JSON tuple conservatively bounds the object's entry and separator.
+        if let Ok(bytes) = astra_turn_types::json_serialized_len(&(key, value))
+            && bytes <= remaining
+        {
+            remaining -= bytes;
+            retained.insert(key.into(), value.clone());
+        }
+    }
+    retained
+}
+
 /// A known result may have effects. Only an explicit executor or transport
 /// fact means that its outcome is unknown.
 pub fn outcome_is_unknown(metadata: Option<&serde_json::Map<String, Value>>) -> bool {

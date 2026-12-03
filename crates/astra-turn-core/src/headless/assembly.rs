@@ -59,16 +59,6 @@ pub fn resolve_headless_tool_slot(
     HeadlessResolvedToolSlot { id, name, args }
 }
 
-fn tool_call_ids_are_unique(tool_calls: &[Value]) -> bool {
-    let mut ids = HashSet::with_capacity(tool_calls.len());
-    tool_calls.iter().all(|tool_call| {
-        tool_call
-            .get("id")
-            .and_then(Value::as_str)
-            .is_some_and(|id| ids.insert(id))
-    })
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProviderToolBatchError {
     #[error("provider tool call at index {index} is invalid: {detail}")]
@@ -86,10 +76,6 @@ pub enum ProviderToolBatchError {
 pub fn canonicalize_provider_tool_batch(
     tool_calls: &[Value],
 ) -> Result<std::borrow::Cow<'_, [Value]>, ProviderToolBatchError> {
-    let all_exact = tool_calls.iter().all(|tool_call| {
-        canonicalize_tool_call_for_execution(tool_call)
-            .is_ok_and(|canonical| canonical == *tool_call)
-    });
     let canonical = tool_calls
         .iter()
         .enumerate()
@@ -108,7 +94,7 @@ pub fn canonicalize_provider_tool_batch(
             return Err(ProviderToolBatchError::DuplicateIdentity { id: id.to_string() });
         }
     }
-    if all_exact && tool_call_ids_are_unique(tool_calls) {
+    if canonical == tool_calls {
         Ok(std::borrow::Cow::Borrowed(tool_calls))
     } else {
         Ok(std::borrow::Cow::Owned(canonical))

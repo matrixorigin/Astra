@@ -35,6 +35,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as TokioMutex, OwnedSemaphorePermit, RwLock, broadcast, mpsc, oneshot};
 
+use crate::orchestration::agent_tool::ClientToolDeliverySender;
 use astra_server_types::ws_progress_callback::ProgressEvent;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -756,6 +757,7 @@ fn attached_stream_event_is_terminal(event: &Value) -> bool {
 struct AttachedStreamDelivery {
     sender: Option<mpsc::Sender<Value>>,
     dropped_progress: u64,
+    executor_disconnect: Option<tokio_util::sync::DropGuard>,
 }
 
 impl AttachedStreamDelivery {
@@ -763,7 +765,13 @@ impl AttachedStreamDelivery {
         Self {
             sender: Some(sender),
             dropped_progress: 0,
+            executor_disconnect: None,
         }
+    }
+
+    fn detach(&mut self) {
+        self.sender = None;
+        self.executor_disconnect.take();
     }
 
     #[cfg(test)]
@@ -776,6 +784,7 @@ impl AttachedStreamDelivery {
         Self {
             sender: None,
             dropped_progress: 0,
+            executor_disconnect: None,
         }
     }
 }
@@ -857,7 +866,7 @@ async fn send_attached_stream_event(
                 Err(mpsc::error::TrySendError::Closed(_))
             )
         {
-            delivery.sender = None;
+            delivery.detach();
         }
         // Saturation must not manufacture a repair gap for this lossy hint.
         return;
@@ -895,7 +904,7 @@ async fn send_attached_stream_event(
         match attached.try_send(stream_delivery_gap_event(run_id, delivery.dropped_progress)) {
             Ok(()) => delivery.dropped_progress = 0,
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                delivery.sender = None;
+                delivery.detach();
                 return;
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -912,7 +921,7 @@ async fn send_attached_stream_event(
                 run_id,
                 "SSE observer disconnected; durable run continues detached"
             );
-            delivery.sender = None;
+            delivery.detach();
         }
         Err(mpsc::error::TrySendError::Full(_)) => {
             delivery.dropped_progress = delivery.dropped_progress.saturating_add(1);
@@ -936,7 +945,7 @@ async fn send_reliable_attached_stream_event(
                 run_id,
                 "SSE observer disconnected while delivering a reliable boundary; durable replay remains available"
             );
-            delivery.sender = None;
+            delivery.detach();
         }
         Err(_) => {
             // Keeping a full attached queue alive while dropping a human-input
@@ -948,7 +957,7 @@ async fn send_reliable_attached_stream_event(
                 grace_ms = ATTACHED_INTERACTION_DELIVERY_GRACE.as_millis() as u64,
                 "SSE observer stayed full at a reliable boundary; closing the stale delivery lane for durable replay"
             );
-            delivery.sender = None;
+            delivery.detach();
         }
     }
 }
@@ -1902,21 +1911,6 @@ impl server_loop_host::HostInteractionSink for DurableHostInteractionSink {
 
     fn has_shared_edge_approval_authority(&self) -> bool {
         true
-    }
-
-    async fn resolve_superseded_approval(
-        &self,
-        request_id: &str,
-        tool_name: &str,
-    ) -> Result<(), String> {
-        self.resolve_edge_approval_durably(
-            request_id,
-            tool_name,
-            server_loop_host::EdgeApprovalSettlement::Deny,
-            Some("newer user guidance superseded this pending action"),
-        )
-        .await
-        .map(|_| ())
     }
 }
 const ACTIVE_RUN_DURABLE_CONTROL_WATCH_INTERVAL: Duration = Duration::from_secs(2);
@@ -4612,47 +4606,11 @@ impl DurableAgentReconciler for ServerDurableAgentReconciler {
                             astra_text_utils::credential_redaction::redact_credentials_in_json_field(value, key);
                         }
                     }
-                    let metadata_size = serde_json::to_vec(&metadata)
-                        .map_err(|_| "invalid tool result metadata".to_string())?
-                        .len();
-                    let metadata = if metadata_size <= 512 {
-                        metadata
-                    } else {
-                        metadata.map(|mut fields| {
-                            let mut retained = Map::new();
-                            let mut bytes = 2_usize;
-                            // Preserve concise execution facts before optional diagnostics.
-                            for key in [
-                                "execution_fact",
-                                "execution_started",
-                                "outcome_certainty",
-                                "side_effects_maybe",
-                                "cleanup_authoritative",
-                                "cleanup_unsettled",
-                                "disposition",
-                                "retryable",
-                                "error_kind",
-                                "stage",
-                            ] {
-                                let Some(value) = fields.remove(key) else {
-                                    continue;
-                                };
-                                if !value.is_boolean()
-                                    && !value.as_str().is_some_and(|text| text.len() <= 128)
-                                {
-                                    continue;
-                                }
-                                // A JSON tuple is a conservative bound for an object entry.
-                                let entry_bytes = serde_json::to_vec(&(key, &value))
-                                    .map_or(usize::MAX, |encoded| encoded.len() + 1);
-                                if bytes.saturating_add(entry_bytes) <= 512 {
-                                    bytes += entry_bytes;
-                                    retained.insert(key.to_string(), value);
-                                }
-                            }
-                            retained
-                        })
-                    };
+                    let metadata_omitted = !astra_turn_types::json_serialized_fits(&metadata, 512)
+                        .map_err(|_| "invalid tool result metadata".to_string())?;
+                    if metadata_omitted {
+                        metadata = metadata.as_ref().map(|fields| astra_tools::execution_outcome::compact_execution_fields(fields, 512));
+                    }
                     let output = astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(
                         &canonical.output,
                     )
@@ -4663,7 +4621,7 @@ impl DurableAgentReconciler for ServerDurableAgentReconciler {
                     ).ok();
                     observation["result"] = json!({
                         "status": canonical.status, "duration_ms": canonical.duration_ms,
-                        "tool_result_fields": metadata, "metadata_omitted": metadata_size > 512,
+                        "tool_result_fields": metadata, "metadata_omitted": metadata_omitted,
                     });
                     if output.is_none() {
                         observation["result"]["output_status"] = json!("unavailable");
@@ -5444,7 +5402,7 @@ struct OwnedBackgroundExecution {
 /// Live delivery resources travel together with their execution owner.
 /// They do not decide admission, cancellation, or terminal status.
 struct OwnedStreamDelivery {
-    event_tx: mpsc::Sender<Value>,
+    client: ClientToolDeliverySender,
     fanout_control_tx: mpsc::Sender<DurableLiveFanoutControl>,
     emitted_tool_terminals: EmittedToolTerminalTracker,
     host_event_bridge: tokio::task::JoinHandle<()>,
@@ -5457,7 +5415,7 @@ struct OwnedStreamDelivery {
 enum NewRunPreparation {
     Owned {
         execution: Box<OwnedBackgroundExecution>,
-        event_rx: Option<mpsc::Receiver<Value>>,
+        event_rx: Option<astra_services::runs::ChatEventReceiver>,
     },
     Existing {
         run_id: String,
@@ -7676,8 +7634,7 @@ impl AgenticRunLifecycleService {
         completion_checks: &astra_turn_types::StopHookObligations,
         execution_owner_generation: u64,
         workspace: &std::path::Path,
-        work_surface_event_tx: Option<mpsc::Sender<Value>>,
-        work_surface_gap_tracker: Option<WorkSurfaceAgentLiveGapTracker>,
+        delivery: Option<&OwnedStreamDelivery>,
         pause_flag: Option<Arc<AtomicBool>>,
         cancel_token: Option<Arc<CancellationToken>>,
         #[cfg(feature = "harness")] harness_sink: Option<Arc<dyn astra_harness::SnapshotSink>>,
@@ -7766,8 +7723,7 @@ impl AgenticRunLifecycleService {
             executor,
             runtime_context,
             agent_context,
-            work_surface_event_tx,
-            work_surface_gap_tracker,
+            delivery,
         )
         .await
     }
@@ -7782,8 +7738,7 @@ impl AgenticRunLifecycleService {
         executor: &mut runtime_tool_executor::RuntimeToolExecutor,
         mut runtime_context: ServerSpawnRuntimeContext,
         mut agent_context: AgentToolContext,
-        work_surface_event_tx: Option<mpsc::Sender<Value>>,
-        work_surface_gap_tracker: Option<WorkSurfaceAgentLiveGapTracker>,
+        delivery: Option<&OwnedStreamDelivery>,
     ) -> Result<ServerDynamicAgentToolsWiring, String> {
         let user_id = runtime_context.user_id.clone();
         let session_id = runtime_context.session_id.clone();
@@ -7833,17 +7788,14 @@ impl AgenticRunLifecycleService {
         agent_context.spawner = Arc::clone(&entry.spawner);
         agent_context.fanout_admission = entry.spawner.attach_fanout_parent(&run_id).await;
         agent_context.execution_metadata = execution_metadata.clone();
-        agent_context.live_event_sink = work_surface_event_tx
-            .clone()
-            .zip(work_surface_gap_tracker)
-            .map(|(tx, gap_tracker)| {
-                Arc::new(WorkSurfaceAgentLiveEventSink::new(
-                    tx,
-                    execution_metadata,
-                    gap_tracker,
-                )) as SharedAgentLiveEventSink
-            });
-        agent_context.client_tool_delivery_tx = work_surface_event_tx;
+        if let Some(delivery) = delivery {
+            agent_context.live_event_sink = Some(Arc::new(WorkSurfaceAgentLiveEventSink::new(
+                delivery.client.events.clone(),
+                execution_metadata,
+                delivery.agent_live_gap_tracker.clone(),
+            )));
+            agent_context.client_tool_delivery_tx = Some(delivery.client.clone());
+        }
         executor.set_agent_tool_context(agent_context);
         let active_work_registry = entry.active_work_registry.clone();
         Ok(ServerDynamicAgentToolsWiring {
@@ -14573,7 +14525,7 @@ impl AgenticRunLifecycleService {
             mut progress_bridge,
         ) = match delivery {
             Some(delivery) => (
-                Some(delivery.event_tx),
+                Some(delivery.client.events),
                 Some(delivery.fanout_control_tx),
                 Some(delivery.emitted_tool_terminals),
                 Some(delivery.host_event_bridge),
@@ -16945,6 +16897,9 @@ impl AgenticRunLifecycleService {
                 state.session_turn,
             );
             if streaming {
+                if uses_client_tool_delivery(execution_bindings.as_ref()) {
+                    host.client_executor_disconnected = Some(CancellationToken::new());
+                }
                 let (stream_delivery, receiver) = self.prepare_stream_delivery(
                     &user_id,
                     &session_id,
@@ -17100,10 +17055,7 @@ impl AgenticRunLifecycleService {
                         &completion_checks,
                         execution_owner_generation,
                         agent_working_dir.as_path(),
-                        event_tx.clone(),
-                        delivery
-                            .as_ref()
-                            .map(|delivery| delivery.agent_live_gap_tracker.clone()),
+                        delivery.as_ref(),
                         Some(pause_flag.clone()),
                         Some(llm_cancel_token.clone()),
                         #[cfg(feature = "harness")]
@@ -17580,10 +17532,11 @@ impl RunLifecycleService for AgenticRunLifecycleService {
         if !status.is_terminal() && execution_stopped {
             // A read cannot seize an expired owner. Ask the caller to reissue
             // the existing exact-generation cancellation command instead.
-            return Err(error_response_coded(
+            return Err(error_response_coded_with_metadata(
                 StatusCode::CONFLICT,
-                "Cancellation requires owner recovery; repeat the cancellation command",
+                "The run's execution owner has expired before recording a terminal result.",
                 "cancellation_recovery_required",
+                json!({"session_id": control.session_id, "run_id": run_id}),
             ));
         }
         let execution_settled = status.is_terminal() && execution_stopped;
@@ -18213,7 +18166,7 @@ impl RunLifecycleService for AgenticRunLifecycleService {
             session_id,
             run_id,
             events: Vec::new(),
-            event_rx: Some(event_rx),
+            event_rx: Some(event_rx.into()),
         })
     }
 
@@ -20586,7 +20539,7 @@ impl ServerSpawnAgentExecutor {
     fn build_subrun_executor(
         &self,
         inherited_permissions: InheritedPermissions,
-        client_tool_delivery_tx: Option<mpsc::Sender<Value>>,
+        client_tool_delivery_tx: Option<ClientToolDeliverySender>,
         admitted_model_execution: Option<&astra_services::AdmittedModelExecution>,
         edge_tools: Arc<Vec<Value>>,
     ) -> ServerSubRunExecutor {
@@ -23078,14 +23031,8 @@ impl ServerSpawnAgentExecutor {
     }
 }
 
-fn child_uses_client_tool_delivery(
-    parent_delivery_available: bool,
-    bindings: Option<&ExecutionBindingSnapshot>,
-) -> bool {
-    parent_delivery_available
-        && bindings.is_some_and(|snapshot| {
-            matches!(snapshot.executor.transport, ToolTransportKind::EdgeLedger)
-        })
+fn uses_client_tool_delivery(bindings: Option<&ExecutionBindingSnapshot>) -> bool {
+    bindings.is_some_and(|snapshot| snapshot.executor.transport == ToolTransportKind::EdgeLedger)
 }
 
 fn inherited_provider_run_owner(
@@ -23138,7 +23085,7 @@ pub struct ServerSubRunExecutor {
     /// engine sub-runs can omit it; dynamic children must receive the same
     /// session-owned spawner so they can create governed grandchildren.
     /// Parent-owned delivery lane for browser/edge callback tool execution.
-    client_tool_delivery_tx: Option<mpsc::Sender<Value>>,
+    client_tool_delivery_tx: Option<ClientToolDeliverySender>,
     /// Parent-admitted request-scoped schemas. The child's request constraints
     /// narrow this catalog before it reaches the model.
     edge_tools: Arc<Vec<Value>>,
@@ -23280,7 +23227,7 @@ impl ServerSubRunExecutor {
         self
     }
 
-    fn with_client_tool_delivery_tx(mut self, tx: Option<mpsc::Sender<Value>>) -> Self {
+    fn with_client_tool_delivery_tx(mut self, tx: Option<ClientToolDeliverySender>) -> Self {
         self.client_tool_delivery_tx = tx;
         self
     }
@@ -25749,10 +25696,8 @@ impl SubRunExecutor for ServerSubRunExecutor {
         // server-to-edge dispatch service and must use RuntimeToolExecutor;
         // routing it through the browser callback lane waits forever because
         // the browser is not the selected workspace executor.
-        let client_tool_delivery_available = child_uses_client_tool_delivery(
-            self.client_tool_delivery_tx.is_some(),
-            execution_bindings.as_ref(),
-        );
+        let client_tool_delivery = self.client_tool_delivery_tx.as_ref()
+            .filter(|_| uses_client_tool_delivery(execution_bindings.as_ref()));
 
         // Build the host with agent-specific configuration.
         let mut builder = ServerAgenticLoopHostBuilder::new(
@@ -25847,7 +25792,7 @@ impl SubRunExecutor for ServerSubRunExecutor {
                 sink,
             );
         }
-        if client_tool_delivery_available {
+        if let Some(lane) = client_tool_delivery {
             let run_engine = self.run_engine.clone().ok_or_else(|| {
                 "thin-client child interaction delivery requires a durable run engine".to_string()
             })?;
@@ -25858,13 +25803,10 @@ impl SubRunExecutor for ServerSubRunExecutor {
                 run_id: config.run_id.clone(),
                 session_id: config.session_id.clone(),
                 agent_id: Some(config.agent_profile.agent_id.clone()),
-                event_tx: Some(
-                    self.client_tool_delivery_tx
-                        .clone()
-                        .expect("availability checked above"),
-                ),
+                event_tx: Some(lane.events.clone()),
             }));
             host.prefer_client_tool_delivery();
+            host.client_executor_disconnected = lane.executor_disconnected.clone();
         }
 
         // Build the task prompt, incorporating previous output if pipeline.
@@ -26082,7 +26024,7 @@ impl SubRunExecutor for ServerSubRunExecutor {
                         run_engine.clone(),
                         interaction_runs.clone(),
                         None,
-                        self.client_tool_delivery_tx.clone(),
+                        self.client_tool_delivery_tx.as_ref().map(|lane| lane.events.clone()),
                     )
                     .with_interaction_mode(config.interaction_mode)
                     .with_inherited_permissions()
