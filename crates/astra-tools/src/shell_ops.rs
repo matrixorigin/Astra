@@ -2037,6 +2037,13 @@ pub fn command_has_background_operator(command: &str) -> bool {
 
 /// Search files with bounded, cancellable subprocess execution.
 pub async fn grep(ctx: &crate::ToolContext, args: &Value) -> ToolResult {
+    if ctx
+        .cancel_token
+        .as_deref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        return crate::cancelled_tool_result("grep", false);
+    }
     let requested_path = args.get("path").and_then(Value::as_str).unwrap_or(".");
     let resolved = match resolve_existing_search_path(&ctx.workspace_root, requested_path) {
         Ok(path) => path,
@@ -2053,6 +2060,13 @@ pub async fn grep_at_authorized_path(
     args: &Value,
     resolved: &Path,
 ) -> ToolResult {
+    if ctx
+        .cancel_token
+        .as_deref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        return crate::cancelled_tool_result("grep", false);
+    }
     grep_at_authorized_path_with_rg(ctx, args, resolved, "rg", ripgrep_available()).await
 }
 
@@ -2465,15 +2479,23 @@ fn search_process_result(
         .with_exit_semantics(exit_semantics)
         .with_result_class(result_class)
         .with_exit_code(exit_code);
-    if exit_semantics == ExitSemantics::TimedOut {
-        result.with_failure_evidence(astra_core::ToolFailureEvidence::new(
-            astra_core::ErrorKind::ToolTimeout,
-            astra_core::ToolFailureCause::ScopeTooBroad,
-            false,
-            vec![astra_core::ToolRecoveryAction::NarrowScope],
-        ))
-    } else {
-        result
+    match exit_semantics {
+        ExitSemantics::TimedOut => {
+            result.with_failure_evidence(astra_core::ToolFailureEvidence::new(
+                astra_core::ErrorKind::ToolTimeout,
+                astra_core::ToolFailureCause::ScopeTooBroad,
+                false,
+                vec![astra_core::ToolRecoveryAction::NarrowScope],
+            ))
+        }
+        ExitSemantics::Cancelled => {
+            let mut result = result;
+            let fields = result.metadata.get_or_insert_default();
+            fields.extend(crate::cancelled_tool_result_fields(true));
+            fields.insert("side_effects_maybe".into(), serde_json::Value::Bool(false));
+            result
+        }
+        _ => result,
     }
 }
 
@@ -2506,6 +2528,13 @@ fn grep_result_class(exit_semantics: ExitSemantics) -> CommandResultClass {
 
 /// Find files matching a glob pattern without blocking the async executor.
 pub async fn glob(ctx: &crate::ToolContext, args: &Value) -> ToolResult {
+    if ctx
+        .cancel_token
+        .as_deref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        return crate::cancelled_tool_result("glob", false);
+    }
     glob_with_rg(ctx, args, "rg", ripgrep_available()).await
 }
 
@@ -5192,6 +5221,18 @@ mod tests {
             compacted.len() < long_json_line.len(),
             "compaction must reduce token pressure"
         );
+    }
+
+    #[test]
+    fn cancelled_search_preserves_the_observed_execution_and_partial_output() {
+        let result = search_process_result("partial matches".into(), -1, false, true);
+        assert!(result.is_error);
+        assert_eq!(result.output, "partial matches");
+        let fields = result.metadata.unwrap();
+        assert_eq!(fields["error_kind"], "cancelled");
+        assert_eq!(fields["execution_fact"], "executed");
+        assert_eq!(fields["side_effects_maybe"], false);
+        assert!(!crate::execution_outcome::outcome_is_unknown(Some(&fields)));
     }
 
     #[tokio::test]

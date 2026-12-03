@@ -143,10 +143,13 @@ impl EdgeOutbound {
 }
 
 /// Delivery certainty is independent of receipt cleanup or socket liveness.
-/// Only NotSent permits the invocation owner to record non-execution.
+/// A failure before enqueue or an explicit unsent receipt establishes
+/// non-execution by this invocation owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EdgeInvocationDeliveryError {
     NotSent(&'static str),
+    CancelledBeforeEnqueue,
+    CancelledAfterEnqueue,
     Unknown(&'static str),
 }
 
@@ -1231,9 +1234,7 @@ impl EdgeConnectionPool {
             tracestate,
         } = invocation;
         if cancel_token.is_some_and(CancellationToken::is_cancelled) {
-            return Err(EdgeInvocationDeliveryError::NotSent(
-                "cancelled before enqueue",
-            ));
+            return Err(EdgeInvocationDeliveryError::CancelledBeforeEnqueue);
         }
         // Public callers include server integrations outside the runtime plan.
         // Clamp finite command budgets defensively. Only a selected execution
@@ -1411,7 +1412,7 @@ impl EdgeConnectionPool {
         let sent = if let Some(token) = cancel_token {
             tokio::select! {
                 biased;
-                _ = token.cancelled() => false,
+                _ = token.cancelled() => return Err(EdgeInvocationDeliveryError::CancelledBeforeEnqueue),
                 result = sending => matches!(result, Ok(Ok(()))),
             }
         } else {
@@ -1424,9 +1425,7 @@ impl EdgeConnectionPool {
                 request_id = %request_id,
                 "edge_dispatch: channel send failed or admitted work deadline expired"
             );
-            return Err(EdgeInvocationDeliveryError::NotSent(
-                "enqueue failed or cancelled",
-            ));
+            return Err(EdgeInvocationDeliveryError::NotSent("enqueue failed"));
         }
         custody.cancel_on_drop = true;
         if let Some(dispatch) = provider_stage_dispatch {
@@ -1487,7 +1486,7 @@ impl EdgeConnectionPool {
                 biased;
                 result = wait => result,
                 _ = token.cancelled() => {
-                    return Err(EdgeInvocationDeliveryError::Unknown("cancelled after enqueue"));
+                    return Err(EdgeInvocationDeliveryError::CancelledAfterEnqueue);
                 }
             }
         } else {
@@ -2412,18 +2411,18 @@ mod tests {
                 timeout_secs.map_or(0, |timeout| timeout - 5) + EDGE_TOOL_RESULT_GRACE_SECS;
             tokio::time::advance(Duration::from_secs(remaining - 1)).await;
             assert!(!caller.is_finished());
-            let reason = if cancelled {
+            let error = if cancelled {
                 cancel.cancel();
-                "cancelled after enqueue"
+                EdgeInvocationDeliveryError::CancelledAfterEnqueue
             } else {
                 tokio::time::advance(Duration::from_secs(1)).await;
-                "terminal result not received"
+                EdgeInvocationDeliveryError::Unknown("terminal result not received")
             };
             tokio::task::yield_now().await;
             assert!(caller.is_finished());
             assert!(matches!(
                 caller.await.unwrap(),
-                Err(EdgeInvocationDeliveryError::Unknown(actual)) if actual == reason
+                Err(actual) if actual == error
             ));
             assert!(
                 pool.pending_requests

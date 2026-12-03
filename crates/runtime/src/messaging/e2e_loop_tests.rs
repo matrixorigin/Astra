@@ -2589,7 +2589,7 @@ mod tests {
         let permissions = PermissionSyncContext::shared_root(mode);
         let session_id = "test-session".to_string();
         let has_executor = executor.is_some();
-        run_agentic_headless_tool_round(HeadlessToolRoundCtx {
+        Box::pin(run_agentic_headless_tool_round(HeadlessToolRoundCtx {
             provider_continuation: None,
             canonical_result_budget: 1024 * 1024,
             round_records_start: 0,
@@ -2637,7 +2637,7 @@ mod tests {
             turn_start: None,
             llm_round: 0,
             plan_mode_active: active,
-        })
+        }))
         .await;
         (messages, results, records)
     }

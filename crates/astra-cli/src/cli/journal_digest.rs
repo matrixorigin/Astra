@@ -334,7 +334,7 @@ pub struct ToolGroupRow {
     pub round: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_id: Option<String>,
-    pub parallel: bool,
+    pub parallel: Option<bool>,
     pub call_count: usize,
     pub ok_count: usize,
     pub fail_count: usize,
@@ -672,6 +672,7 @@ pub(super) fn root_tool_observation_coverage(
 
 fn is_effective_failure(c: &session_journal::ToolCallRecord) -> bool {
     tool_call_groups::observed_outcome(c) == Some(false)
+        || c.error_kind == Some(astra_core::ErrorKind::Cancelled)
 }
 
 /// Count skill re-entry short-circuits in a turn's tool-call record slice.
@@ -705,6 +706,8 @@ pub enum ErrorCategory {
     SafetyGuard,
     /// Permission denied by security policy.
     PermissionDenied,
+    /// The tool attempt was cancelled.
+    Cancelled,
     /// General tool execution error.
     ToolError,
     /// Unknown or unrecognized error.
@@ -717,6 +720,7 @@ impl std::fmt::Display for ErrorCategory {
         match self {
             ErrorCategory::SafetyGuard => write!(f, "safety_guard"),
             ErrorCategory::PermissionDenied => write!(f, "permission_denied"),
+            ErrorCategory::Cancelled => write!(f, "cancelled"),
             ErrorCategory::ToolError => write!(f, "tool_error"),
             ErrorCategory::Unknown => write!(f, "unknown"),
         }
@@ -776,6 +780,7 @@ fn classify_tool_record(call: &session_journal::ToolCallRecord) -> ErrorCategory
             ErrorCategory::SafetyGuard
         }
         Some(astra_core::ErrorKind::PolicyDenied) => ErrorCategory::PermissionDenied,
+        Some(astra_core::ErrorKind::Cancelled) => ErrorCategory::Cancelled,
         Some(astra_core::ErrorKind::ToolOutcomeUnknown) => ErrorCategory::Unknown,
         Some(astra_core::ErrorKind::Unknown) | None => text_category,
         Some(_) => ErrorCategory::ToolError,
@@ -3500,7 +3505,7 @@ pub fn print_text(d: &JournalDigest) {
                 if let Some(batch_id) = group.batch_id.as_deref() {
                     scope.push_str(&format!(" · {batch_id}"));
                 }
-                if group.parallel || group.call_count > 1 {
+                if group.parallel == Some(true) || group.call_count > 1 {
                     scope.push_str(&format!(" · {} calls", group.call_count));
                 }
                 let mut status = if group.fail_count > 0 {
@@ -3920,19 +3925,24 @@ mod tests {
 
         let sid = "test-digest-groups-00000000-0000-0000-0000-000000000003";
         write_test_journal(journal_path_for_test(sid),
-            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"read_file","ok":true,"ms":10,"args_preview":"src/lib.rs","batch_id":"b-0-0","parallel":true,"round":0},{"name":"grep","ok":true,"ms":11,"args_preview":"SessionState","batch_id":"b-0-0","parallel":true,"round":0},{"name":"bash","ok":false,"ms":20,"round":1,"error":"boom"}]}
+            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"read_file","ok":true,"ms":10,"args_preview":"src/lib.rs","batch_id":"b-0-0","parallel":true,"round":0},{"name":"grep","ok":true,"ms":11,"args_preview":"SessionState","batch_id":"b-0-0","parallel":true,"round":0},{"name":"bash","ok":false,"ms":20,"parallel":false,"round":1,"error":"boom"},{"name":"list_dir","ok":true,"ms":5}]}
 "#,
         )
         .expect("write journal");
 
         let d = build_digest(sid, DigestFocus::All).expect("digest");
         assert_eq!(d.turns.len(), 1);
-        assert_eq!(d.turns[0].tool_groups.len(), 2);
+        assert_eq!(d.turns[0].tool_groups.len(), 3);
         assert_eq!(d.turns[0].tool_groups[0].batch_id.as_deref(), Some("b-0-0"));
-        assert!(d.turns[0].tool_groups[0].parallel);
+        assert_eq!(d.turns[0].tool_groups[0].parallel, Some(true));
         assert_eq!(d.turns[0].tool_groups[0].call_count, 2);
         assert_eq!(d.turns[0].tool_groups[1].round, Some(1));
         assert_eq!(d.turns[0].tool_groups[1].fail_count, 1);
+        let digest = serde_json::to_value(&d).unwrap();
+        let groups = digest["turns"][0]["tool_groups"].as_array().unwrap();
+        assert_eq!(groups[0]["parallel"], true);
+        assert_eq!(groups[1]["parallel"], false);
+        assert_eq!(groups[2].get("parallel"), Some(&serde_json::Value::Null));
     }
 
     #[test]
@@ -4009,7 +4019,7 @@ mod tests {
         assert!(
             turn.tool_groups.iter().any(|group| {
                 group.round == Some(2)
-                    && group.parallel
+                    && group.parallel == Some(true)
                     && group.call_count == 4
                     && group
                         .tools
@@ -5167,14 +5177,14 @@ mod tests {
 
         let sid = "test-failed-tools-00000000-0000-0000-0000-000000000010";
         write_test_journal(journal_path_for_test(sid),
-            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"bash","ok":false,"ms":0,"error":"Error: blocked by safety guard 'shell_obfuscation': shell command contains command substitution","args_preview":"node -e \"const x = hi\""},{"name":"bash","ok":false,"ms":0,"error":"Error: Dangerous command\nSafe alternative: ...","args_preview":"ls && grep file"},{"name":"write_file","ok":true,"ms":5,"args_preview":"/tmp/out.txt"}]}"#,
+            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"bash","ok":false,"ms":0,"error":"Error: blocked by safety guard 'shell_obfuscation': shell command contains command substitution","args_preview":"node -e \"const x = hi\""},{"name":"bash","ok":false,"ms":0,"error":"Error: Dangerous command\nSafe alternative: ...","args_preview":"ls && grep file"},{"name":"read_file","ok":false,"ms":0,"error_kind":"cancelled","disposition":"rejected"},{"name":"list_dir","ok":false,"ms":5,"error_kind":"cancelled","disposition":"unknown"},{"name":"write_file","ok":true,"ms":5,"args_preview":"/tmp/out.txt"}]}"#,
         )
         .expect("write journal");
 
         let d = build_digest(sid, DigestFocus::All).expect("digest");
-        assert_eq!(d.aggregates.observed_root_tool_failures, 2);
+        assert_eq!(d.aggregates.observed_root_tool_failures, 4);
         assert_eq!(d.aggregates.safety_guard_blocks, 1);
-        assert_eq!(d.failed_tool_calls.len(), 2);
+        assert_eq!(d.failed_tool_calls.len(), 4);
 
         let safety = d
             .failed_tool_calls
@@ -5196,6 +5206,19 @@ mod tests {
             .expect("permission_denied entry");
         assert_eq!(perm.tool, "bash");
         assert!(perm.error_preview.contains("Dangerous command"));
+        let cancelled: Vec<_> = d
+            .failed_tool_calls
+            .iter()
+            .filter(|f| f.error_category == ErrorCategory::Cancelled)
+            .map(|f| (f.tool.as_str(), f.disposition))
+            .collect();
+        assert_eq!(
+            cancelled,
+            [
+                ("read_file", session_journal::ToolCallDisposition::Rejected),
+                ("list_dir", session_journal::ToolCallDisposition::Unknown),
+            ]
+        );
     }
 
     #[test]
