@@ -1,3 +1,4 @@
+import { sendSelectedMessage } from './cdp-navigation.mjs'
 import { access, mkdir, writeFile } from 'node:fs/promises'
 
 await mkdir(new URL('../test-evidence/', import.meta.url), { recursive: true })
@@ -173,14 +174,14 @@ const created = await evaluate('window.astraDesktop.createWorkspace("QA 工作�
 await evaluate(`window.astraDesktop.activateWorkspace(${JSON.stringify(created.id)})`, apiContext)
 const conversation = await evaluate('window.astraDesktop.newConversation()', apiContext)
 await waitFor(`document.querySelector('.workspace-group-select[aria-current="page"]')?.getAttribute('aria-label') === '切换工作区 QA 工作区'`)
-await evaluate('window.astraDesktop.sendMessage("请只回复 QA，不要使用任何工具。")', apiContext)
+await sendSelectedMessage((expression) => evaluate(expression, apiContext), "请只回复 QA，不要使用任何工具。")
 await waitFor(`window.astraDesktop.getSnapshot().then((value) => (value.conversations.find((item) => item.id === ${JSON.stringify(conversation.id)})?.messages.length || 0) > 0)`, 60_000)
 await evaluate('window.astraDesktop.interrupt()', apiContext)
 await waitFor(`window.astraDesktop.getSnapshot().then((value) => !value.runningConversationIds.includes(${JSON.stringify(conversation.id)}))`, 60_000)
 for (let index = 0; index < 5; index += 1) {
   await evaluate('window.astraDesktop.newConversation()', apiContext)
   const previewConversation = await evaluate(`window.astraDesktop.getSnapshot().then((value) => value.conversations.find((item) => item.id === value.settings.activeConversationId))`, apiContext)
-  await evaluate(`window.astraDesktop.sendMessage(${JSON.stringify('QA preview conversation')})`, apiContext)
+  await sendSelectedMessage((expression) => evaluate(expression, apiContext), 'QA preview conversation')
   await waitFor(`window.astraDesktop.getSnapshot().then((value) => (value.conversations.find((item) => item.id === ${JSON.stringify(previewConversation.id)})?.messages.length || 0) > 0)`, 60_000)
   await evaluate('window.astraDesktop.interrupt()', apiContext)
   await waitFor(`window.astraDesktop.getSnapshot().then((value) => !value.runningConversationIds.includes(${JSON.stringify(previewConversation.id)}))`, 60_000)

@@ -6,7 +6,7 @@ import net from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import electron from 'electron'
-import { openAppNavigation } from './cdp-navigation.mjs'
+import { openAppNavigation, sendSelectedMessage } from './cdp-navigation.mjs'
 
 const worktree = fileURLToPath(new URL('../', import.meta.url))
 const repo = process.env.QA_REPO
@@ -260,7 +260,7 @@ try {
   assert.match(rejected.error, /身份验证失败/)
 
   await evaluate('window.astraDesktop.selectConversation("origin-a")')
-  await evaluate('window.astraDesktop.sendMessage("[collaboration-cli-list]")')
+  await sendSelectedMessage(evaluate, "[collaboration-cli-list]")
   await waitFor(`window.astraDesktop.getSnapshot().then((value) => {
     const conversation = value.conversations.find((item) => item.id === 'origin-a');
     return conversation?.messages.some((message) => message.role === 'assistant' && message.status === 'completed' && message.text.includes('"self": true'));

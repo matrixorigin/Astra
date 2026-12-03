@@ -9,7 +9,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import electron from 'electron'
-import { openAppNavigation } from './cdp-navigation.mjs'
+import { openAppNavigation, sendSelectedMessage } from './cdp-navigation.mjs'
 
 const execute = promisify(execFile)
 const root = fileURLToPath(new URL('..', import.meta.url))
@@ -144,7 +144,7 @@ try {
   await waitFor('document.body.innerText.includes("Codex 历史可查看，工作目录不可用")')
   assert(await evaluate(`document.querySelector('[aria-label="发送消息"]')?.disabled`))
   await evaluate('window.astraDesktop.selectConversation("codex:reset-fixture")')
-  await evaluate('window.astraDesktop.sendMessage("接续 Git worktree")')
+  await sendSelectedMessage(evaluate, "接续 Git worktree")
   await waitFor('document.body.innerText.includes("已完成测试任务。")')
   const worktreeTurn = JSON.parse((await readFile(turnLog, 'utf8')).trim())
   assert.equal(worktreeTurn.cwd, await realpath(importedWorktree.path))

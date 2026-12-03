@@ -79,11 +79,11 @@ export class ConversationPersistence {
         : astraConversationPath(conversation.id)
       let result = await readAstraConversationSnapshot(snapshotPath)
       if (result.kind === 'missing') {
-        const journalPath = conversation.sourcePath && isAstraJournalPath(conversation.sourcePath)
-          ? conversation.sourcePath
-          : await findAstraJournal(conversation.id)
-        const journal = journalPath ? await readAstraJournal(journalPath) : null
         try {
+          const journalPath = conversation.sourcePath && isAstraJournalPath(conversation.sourcePath)
+            ? conversation.sourcePath
+            : await findAstraJournal(conversation.runtimeId || conversation.id)
+          const journal = journalPath ? await readAstraJournal(journalPath, { strict: true }) : null
           snapshotPath = await saveAstraConversationSnapshot(journal ? {
             ...conversation,
             title: journal.title,

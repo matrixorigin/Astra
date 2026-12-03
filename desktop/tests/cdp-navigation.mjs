@@ -20,3 +20,12 @@ export async function openAppNavigation(evaluate, waitFor, label) {
     return true;
   })()`)
 }
+
+// Scripted callers take the same explicit destination as the composer.
+export async function sendSelectedMessage(evaluate, text, files = []) {
+  const result = await evaluate(`window.astraDesktop.getSnapshot().then(({ settings }) =>
+    window.astraDesktop.sendMessage({
+      workspaceId: settings.activeWorkspaceId, conversationId: settings.activeConversationId ?? null,
+    }, ${JSON.stringify(text)}, ${JSON.stringify(files)}))`)
+  if (!result.ok) throw new Error(result.error)
+}

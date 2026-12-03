@@ -1,7 +1,8 @@
+import { sendSelectedMessage } from './cdp-navigation.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
@@ -16,6 +17,7 @@ const workspace = path.join(root, 'workspace')
 const stateRoot = path.join(root, 'astra')
 const gate = path.join(root, 'bind-gate')
 const turnLog = path.join(root, 'turns.jsonl')
+const terminalGate = path.join(root, 'terminal-gate')
 const astraSnapshots = path.join(userData, 'conversations', 'astra')
 await Promise.all([mkdir(workspace), mkdir(astraSnapshots, { recursive: true })])
 const git = (...args) => execFileSync('git', ['-C', workspace, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
@@ -49,7 +51,7 @@ const child = spawn(electron, ['.', `--remote-debugging-port=${port}`, `--user-d
     ...process.env, TMPDIR: root,
     ASTRA_DESKTOP_BIN: path.join(appRoot, 'tests', 'fixtures', 'fake-notifications-astra.mjs'),
     ASTRA_LOCAL_STATE_ROOT: stateRoot, CODEX_HOME: path.join(root, 'codex'),
-    ASTRA_QA_TURN_LOG: turnLog, ASTRA_QA_BIND_GATE: gate,
+    ASTRA_QA_TURN_LOG: turnLog, ASTRA_QA_BIND_GATE: gate, ASTRA_QA_TERMINAL_GATE: terminalGate,
   },
   stdio: ['ignore', 'ignore', 'pipe'],
 })
@@ -112,10 +114,10 @@ try {
   const loggedTurns = async () => (await readFile(turnLog, 'utf8')).trim().split('\n').map((line) => JSON.parse(line)[0].text)
 
   await waitFor(async () => (await evaluate('window.astraDesktop?.getSnapshot().then((value) => value.auth.signedIn)')), 'connected CLI fixture')
-  await call('sendMessage', '需要审批以保持第一轮运行')
+  await sendSelectedMessage(evaluate, '需要审批以保持第一轮运行')
   const approval = await waitFor(async () => (await snapshot()).approvals[0], 'first turn approval')
-  await call('sendMessage', '草稿甲，准备取消')
-  await call('sendMessage', '草稿乙的旧内容')
+  await sendSelectedMessage(evaluate, '草稿甲，准备取消')
+  await sendSelectedMessage(evaluate, '草稿乙的旧内容')
   const [cancelled, edited] = (await conversation()).messages.filter((message) => message.status === 'queued')
   assert.ok(cancelled && edited)
   const untracked = path.join(workspace, 'untracked.txt')
@@ -130,7 +132,19 @@ try {
   await writeFile(`${gate}.${firstGate}`, '')
   const secondGate = await waitingBind(1)
   await call('updateQueuedMessage', fixtureChat.id, edited.id, '草稿乙的最新内容')
-  await writeFile(`${gate}.${secondGate}`, '')
+  const snapshotPath = (await conversation()).sourcePath
+  await rename(snapshotPath, `${snapshotPath}.backup`)
+  await mkdir(snapshotPath)
+  try {
+    await writeFile(`${gate}.${secondGate}`, '')
+    await waitFor(async () => (await conversation()).messages.some((message) => (
+      message.role === 'system' && message.text.includes('Astra 已接收这条消息，但本地会话保存失败')
+    )), 'the CLI admission and the local-only save error')
+  } finally {
+    await rm(snapshotPath, { recursive: true })
+    await rename(`${snapshotPath}.backup`, snapshotPath)
+  }
+  await writeFile(terminalGate, '')
   const settled = await finished(fixtureChat.id, 2)
   await rm(gate)
   const sent = await loggedTurns()
@@ -153,15 +167,15 @@ try {
   const originalHistory = `${record(transcript[0].text, transcript[1].text)}\n${record(transcript[2].text, transcript[3].text)}\n`
   await writeFile(journal, originalHistory)
   assert.deepEqual(await call('importHistory', [journal]), { imported: 0, updated: 0 })
-  assert.deepEqual((await conversation()).messages.map((message) => message.id), transcript.map((message) => message.id))
+  assert.deepEqual((await conversation()).messages.filter((message) => message.role !== 'system').map((message) => message.id), transcript.map((message) => message.id))
   await writeFile(journal, `${originalHistory}${record('New CLI question', 'New CLI answer')}\n`)
   assert.deepEqual(await call('importHistory', [journal]), { imported: 0, updated: 1 })
-  assert.deepEqual((await conversation()).messages.slice(0, transcript.length).map((message) => message.id), transcript.map((message) => message.id))
+  assert.deepEqual((await conversation()).messages.filter((message) => message.role !== 'system').slice(0, transcript.length).map((message) => message.id), transcript.map((message) => message.id))
 
   const branch = await call('branchFromTaskCheckpoint', fixtureChat.id, checkpoint.id)
   assert.equal(branch.messages.at(-1).id, checkpoint.messageId)
   await call('attachConversationReferences', branch.id, [reference.id])
-  await call('sendMessage', '这是分支首轮的用户输入')
+  await sendSelectedMessage(evaluate, '这是分支首轮的用户输入')
   const branchProgress = await waitFor(async () => {
     const state = await snapshot()
     const approval = state.approvals.find((item) => item.conversationId === branch.id)
@@ -175,7 +189,7 @@ try {
   assert.ok(firstBranchInput.includes('草稿乙的最新内容'))
   assert.ok(firstBranchInput.includes('这是分支首轮的用户输入'))
   console.log(JSON.stringify({
-    cancelledDraftNotSent: true, editedDraftSentOnce: true, reimportKeptCheckpoint: true,
+    cancelledDraftNotSent: true, editedDraftSentOnce: true, admittedTurnSurvivedSaveFailure: true, reimportKeptCheckpoint: true,
     branchSentExplicitReference: true, untrackedBlobAbsentFromWorkspaceObjects: true,
   }))
 } finally {

@@ -1,6 +1,7 @@
-import type { RunStep, RunStepKind, ToolStatus } from '@shared/types'
+import type { ChatMessage, RunStep, RunStepKind, ToolStatus } from '@shared/types'
 
 const MAX_DETAIL_CHARS = 2000
+const anonymousCompletions = new WeakMap<ChatMessage, Map<string, number>>()
 
 export function stepDefinitionForTool(name: string): { kind: RunStepKind; title: string } {
   const normalized = name.toLowerCase()
@@ -35,7 +36,7 @@ export function startToolStep(
   now: string,
   id: string,
 ): RunStep {
-  completeRunningSteps(steps, 'completed', now, 'subagent')
+  closePresentationSteps(steps, now)
   const definition = stepDefinitionForTool(name)
   const step: RunStep = {
     id,
@@ -50,15 +51,40 @@ export function startToolStep(
   return step
 }
 
-export function completeToolStep(
-  steps: RunStep[],
+function closePresentationSteps(steps: RunStep[], now: string): void {
+  for (const step of steps) {
+    if (step.status === 'running' && (step.kind === 'thinking' || step.kind === 'message')) {
+      finishStep(step, 'completed', now)
+    }
+  }
+}
+
+export function completeToolCall(
+  message: ChatMessage,
   name: string,
   durationMs: number | undefined,
   now: string,
-  status: ToolStatus = 'completed',
 ): void {
-  const step = [...steps].reverse().find((item) => item.toolName === name && item.status === 'running')
-  if (step) finishStep(step, status, now, durationMs)
+  const tools = message.tools.filter((tool) => tool.name === name && tool.status === 'running')
+  if (tools.length === 0) return
+  const completions = anonymousCompletions.get(message) ?? new Map<string, number>()
+  const received = (completions.get(name) ?? 0) + 1
+  // The CLI omits call IDs. Wait for the full same-name group before updating individual rows.
+  if (received < tools.length) {
+    completions.set(name, received)
+    anonymousCompletions.set(message, completions)
+    return
+  }
+  completions.delete(name)
+  const measuredDuration = tools.length === 1 ? durationMs : undefined
+  for (const tool of tools) {
+    tool.status = 'completed'
+    tool.durationMs = measuredDuration
+    const step = message.steps?.find((item) => item.id === tool.id)
+    if (step && step.kind !== 'subagent' && step.status === 'running') {
+      finishStep(step, 'completed', now, measuredDuration)
+    }
+  }
 }
 
 export function updateThinkingStep(steps: RunStep[], delta: string, now: string, id: string): RunStep {
@@ -72,7 +98,7 @@ export function updateThinkingStep(steps: RunStep[], delta: string, now: string,
 }
 
 export function startMessageStep(steps: RunStep[], now: string, id: string): void {
-  completeRunningSteps(steps, 'completed', now, 'subagent')
+  closePresentationSteps(steps, now)
   if (!steps.some((item) => item.kind === 'message' && item.status === 'running')) {
     steps.push({ id, kind: 'message', title: '生成回答', status: 'running', startedAt: now })
   }
@@ -83,14 +109,14 @@ export function completeMessageStep(steps: RunStep[], now: string): void {
   if (step) finishStep(step, 'completed', now)
 }
 
-export function completeRunningSteps(steps: RunStep[], status: ToolStatus, now: string, excludeKind?: RunStepKind): void {
+export function completeRunningSteps(steps: RunStep[], status: ToolStatus, now: string): void {
   for (const step of steps) {
-    if (step.status === 'running' && step.kind !== excludeKind) finishStep(step, status, now)
+    if (step.status === 'running') finishStep(step, status, now)
   }
 }
 
 function finishStep(step: RunStep, status: ToolStatus, now: string, durationMs?: number): void {
   step.status = status
   step.completedAt = now
-  step.durationMs = durationMs ?? Math.max(0, new Date(now).getTime() - new Date(step.startedAt).getTime())
+  step.durationMs = step.toolName ? durationMs : durationMs ?? Math.max(0, new Date(now).getTime() - new Date(step.startedAt).getTime())
 }

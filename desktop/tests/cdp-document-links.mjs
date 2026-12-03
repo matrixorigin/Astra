@@ -1,3 +1,4 @@
+import { sendSelectedMessage } from './cdp-navigation.mjs'
 import { execFile } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -121,7 +122,7 @@ await writeFile(path.join(created.path, '表格.xlsx'), 'binary fixture')
 await writeFile(path.join(path.dirname(created.path), 'outside.md'), 'outside fixture')
 await evaluate(`window.astraDesktop.activateWorkspace(${JSON.stringify(created.id)})`, apiContext)
 const conversation = await evaluate('window.astraDesktop.newConversation()', apiContext)
-await evaluate('window.astraDesktop.sendMessage("请只回复下面这一行，不要调用任何工具，也不要添加其他文字：\\n[下载《验收文档》](./验收文档.md)")', apiContext)
+await sendSelectedMessage((expression) => evaluate(expression, apiContext), "请只回复下面这一行，不要调用任何工具，也不要添加其他文字：\\n[下载《验收文档》](./验收文档.md)")
 await waitFor(`Boolean(${chatDocumentLink()})`, 90_000)
 await waitFor(`window.astraDesktop.getSnapshot().then((value) => !value.runningConversationIds.includes(${JSON.stringify(conversation.id)}))`, 90_000)
 

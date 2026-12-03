@@ -15,6 +15,11 @@ export type {
 export const PERMISSION_MODES = ['prompt', 'accept_edits', 'plan', 'deny', 'auto', 'bypass'] as const
 export type PermissionMode = (typeof PERMISSION_MODES)[number]
 export const VISIBLE_PERMISSION_MODES = ['prompt', 'auto', 'bypass'] as const
+export interface SendMessageTarget {
+  workspaceId: string
+  conversationId: string | null
+}
+
 export type SendMessageResult =
   | { ok: true }
   | { ok: false; error: string; recorded: boolean }
@@ -956,7 +961,7 @@ export type DesktopApi = {
   branchFromMessage(conversationId: string, messageId: string): Promise<Conversation>
   resendMessage(conversationId: string, messageId: string, text: string): Promise<void>
   regenerateMessage(conversationId: string, messageId: string): Promise<void>
-  sendMessage(text: string, files?: FileAttachmentInput[]): Promise<SendMessageResult>
+  sendMessage(target: SendMessageTarget, text: string, files?: FileAttachmentInput[]): Promise<SendMessageResult>
   updateQueuedMessage(conversationId: string, messageId: string, text: string): Promise<void>
   cancelQueuedMessage(conversationId: string, messageId: string): Promise<void>
   flushQueuedMessages(conversationId: string): Promise<void>

@@ -247,3 +247,5 @@ jobs:
         run: pnpm test
       - name: Build
         run: pnpm build
+      - name: Verify desktop send routing with a local CLI fixture
+        run: node tests/cdp-review-hardening.mjs --send-routing-only

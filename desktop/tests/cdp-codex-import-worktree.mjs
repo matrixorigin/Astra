@@ -8,7 +8,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import electron from 'electron'
-import { openAppNavigation } from './cdp-navigation.mjs'
+import { openAppNavigation, sendSelectedMessage } from './cdp-navigation.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const temporary = await mkdtemp(path.join(os.tmpdir(), 'astra-codex-import-worktree-ui-'))
@@ -225,7 +225,7 @@ try {
   await assert.rejects(lstat(path.join(userData, 'workspaces', 'codex')), { code: 'ENOENT' })
   await clickText('.import-header button[aria-label="返回聊天"]', '')
   await evaluate('window.astraDesktop.selectConversation("codex:selected-0")')
-  await evaluate('window.astraDesktop.sendMessage("接续普通项目")')
+  await sendSelectedMessage(evaluate, "接续普通项目")
   await waitFor('document.body.innerText.includes("已完成测试任务。")')
   const localTurn = JSON.parse((await readFile(turnLog, 'utf8')).trim())
   assert.equal(localTurn.cwd, await realpath(selectedSource))

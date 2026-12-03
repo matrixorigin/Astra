@@ -1,5 +1,5 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { openAppNavigation } from './cdp-navigation.mjs'
+import { openAppNavigation, sendSelectedMessage } from './cdp-navigation.mjs'
 
 const port = process.env.CDP_PORT || '9334'
 const currentWorkspace = process.env.TEST_WORKSPACE
@@ -91,7 +91,7 @@ async function escape() {
   await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
 }
 async function sendThroughApi(text) {
-  await evaluate(`window.astraDesktop.sendMessage(${JSON.stringify(text)})`)
+  await sendSelectedMessage(evaluate, text)
   await waitFor('window.astraDesktop.getSnapshot().then((snapshot) => snapshot.runningConversationIds.length === 0)')
 }
 

@@ -806,10 +806,25 @@ interface WorkspaceAppProps {
 function WorkspaceApp({ resolvedMode, onAppearanceChange }: WorkspaceAppProps) {
   const { message, modal } = AntApp.useApp()
   const [snapshot, setSnapshot] = useState<DesktopSnapshot | null>(null)
-  const [draft, setDraft] = useState('')
-  // Selected or pasted files stay in the composer until the message is sent.
-  const [pendingFiles, setPendingFiles] = useState<FileAttachmentInput[]>([])
-  const [sending, setSending] = useState(false)
+  const [drafts, setDrafts] = useState<Record<string, { text: string; files: FileAttachmentInput[] }>>({})
+  const [submitting, setSubmitting] = useState<Record<string, true>>({})
+  const workspaceId = snapshot?.settings.activeWorkspaceId
+  const conversationId = snapshot?.settings.activeConversationId ?? null
+  const composerKey = JSON.stringify([workspaceId, conversationId])
+  const { text: draft, files: pendingFiles } = drafts[composerKey] ?? { text: '', files: [] }
+  const sending = Boolean(submitting[composerKey])
+  const setDraft = useCallback((value: string | ((current: string) => string)) => {
+    setDrafts((current) => {
+      const composer = current[composerKey] ?? { text: '', files: [] }
+      return { ...current, [composerKey]: { ...composer, text: typeof value === 'function' ? value(composer.text) : value } }
+    })
+  }, [composerKey])
+  const setPendingFiles = useCallback((value: FileAttachmentInput[] | ((current: FileAttachmentInput[]) => FileAttachmentInput[])) => {
+    setDrafts((current) => {
+      const composer = current[composerKey] ?? { text: '', files: [] }
+      return { ...current, [composerKey]: { ...composer, files: typeof value === 'function' ? value(composer.files) : value } }
+    })
+  }, [composerKey])
   const [error, setError] = useState('')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [workspaceCreatorOpen, setWorkspaceCreatorOpen] = useState(false)
@@ -947,8 +962,6 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange }: WorkspaceAppProps) {
   useEffect(() => {
     setSelectedIds((current) => current.filter((id) => conversations.some((conversation) => conversation.id === id)))
   }, [conversations])
-
-  useEffect(() => setPendingFiles([]), [conversation?.id])
 
   const handleChatScroll = useCallback(() => {
     const element = scrollRef.current
@@ -1235,7 +1248,7 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange }: WorkspaceAppProps) {
     setDraft(template.prompt)
     setSlashIndex(0)
     inputRef.current?.focus()
-  }, [])
+  }, [setDraft])
 
   const selectConversationById = useCallback((id: string) => {
     setView('chat')
@@ -1579,13 +1592,17 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange }: WorkspaceAppProps) {
 
   async function submit() {
     const text = draft.trim()
-    if (conversationReadOnly || (!text && pendingFiles.length === 0) || sending || checkpointBusy) return
+    if (!workspaceId || conversationReadOnly || (!text && pendingFiles.length === 0) || sending || checkpointBusy) return
     const files = pendingFiles
-    setDraft('')
-    setPendingFiles([])
-    setSending(true)
+    setDrafts((current) => {
+      const next = { ...current }
+      delete next[composerKey]
+      return next
+    })
+    setSubmitting((current) => ({ ...current, [composerKey]: true }))
     followLatestRef.current = true
     setError('')
+    inputRef.current?.focus()
     const restoreDraft = () => {
       setDraft((current) => current ? [draft, current].filter(Boolean).join('\n') : draft)
       setPendingFiles((current) => [...files, ...current].slice(0, MAX_FILE_ATTACHMENTS))
@@ -1595,7 +1612,7 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange }: WorkspaceAppProps) {
       message.error(errorText)
     }
     try {
-      const result = await window.astraDesktop.sendMessage(text, files)
+      const result = await window.astraDesktop.sendMessage({ workspaceId, conversationId }, text, files)
       if (!result.ok) {
         if (!result.recorded) restoreDraft()
         reportFailure(result.error)
@@ -1604,8 +1621,11 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange }: WorkspaceAppProps) {
       restoreDraft()
       reportFailure(cause instanceof Error ? cause.message : String(cause))
     } finally {
-      setSending(false)
-      inputRef.current?.focus()
+      setSubmitting((current) => {
+        const next = { ...current }
+        delete next[composerKey]
+        return next
+      })
     }
   }
 

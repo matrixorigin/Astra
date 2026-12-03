@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import readline from 'node:readline'
 
@@ -31,6 +31,19 @@ if (args[0] === 'work' && args[1] === 'start') {
 }
 
 let sequence = 0
+let scheduledTurn
+const threadGate = process.env.ASTRA_QA_THREAD_GATE
+const scheduledGate = process.env.ASTRA_QA_SCHEDULE_GATE
+const logEvent = (file, value) => appendFileSync(`${file}.log`, `${JSON.stringify(value)}\n`)
+const waitGate = (file, accept) => {
+  const timer = setInterval(() => {
+    if (!existsSync(file)) return
+    const value = readFileSync(file, 'utf8')
+    if (!value) return
+    clearInterval(timer)
+    accept(value)
+  }, 20)
+}
 const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
 const send = (frame) => process.stdout.write(`${JSON.stringify(frame)}\n`)
 const complete = (turnId) => {
@@ -44,17 +57,44 @@ input.on('line', (line) => {
   if (!line.trim()) return
   const frame = JSON.parse(line)
   if (frame.method === 'thread/start' || frame.method === 'thread/resume') {
-    send({ jsonrpc: '2.0', id: frame.id, result: { thread: { id: `review-thread-${randomUUID()}` } } })
+    const accept = (outcome) => {
+      if (outcome === 'deny') {
+        send({ jsonrpc: '2.0', id: frame.id, error: { code: -32000, message: 'Fixture rejected thread creation' } })
+      } else {
+        send({ jsonrpc: '2.0', id: frame.id, result: { thread: { id: `review-thread-${randomUUID()}` } } })
+      }
+    }
+    if (frame.method === 'thread/start' && threadGate && existsSync(threadGate)) {
+      logEvent(threadGate, { cwd: process.cwd() })
+      waitGate(`${threadGate}.release`, accept)
+    } else accept('allow')
+    return
+  }
+  if (frame.method === 'turn/interrupt' && scheduledTurn) {
+    logEvent(scheduledGate, { method: frame.method, ...frame.params })
+    if (scheduledTurn.rejectInterrupt) {
+      scheduledTurn.rejectInterrupt = false
+      send({ jsonrpc: '2.0', id: frame.id, error: { code: -32000, message: 'Fixture rejected interrupt' } })
+    } else {
+      send({ jsonrpc: '2.0', id: frame.id, result: {} })
+      send({ jsonrpc: '2.0', method: 'turn/completed', params: { status: 'interrupted', turn: { id: scheduledTurn.turnId } } })
+    }
     return
   }
   if (frame.method === 'turn/start') {
-    if (process.env.ASTRA_QA_TURN_LOG) appendFileSync(process.env.ASTRA_QA_TURN_LOG, `${JSON.stringify(frame.params)}\n`)
+    if (process.env.ASTRA_QA_TURN_LOG) appendFileSync(process.env.ASTRA_QA_TURN_LOG, `${JSON.stringify({ ...frame.params, cwd: process.cwd() })}\n`)
     const prompt = (frame.params?.input || []).map((item) => item.text || '').join('\n')
     if (prompt.includes('[reject-turn]')) {
       send({ jsonrpc: '2.0', id: frame.id, error: { code: -32000, message: 'Fixture rejected turn admission' } })
       return
     }
     const turnId = `review-turn-${++sequence}`
+    if (scheduledGate && prompt.includes('[scheduled-cancel]')) {
+      scheduledTurn = { turnId, rejectInterrupt: prompt.includes('[interrupt-reject-once]') }
+      logEvent(scheduledGate, { method: frame.method, threadId: frame.params.threadId, turnId })
+      waitGate(scheduledGate, () => send({ jsonrpc: '2.0', id: frame.id, result: { turn: { id: turnId } } }))
+      return
+    }
     send({ jsonrpc: '2.0', id: frame.id, result: { turn: { id: turnId } } })
     if (prompt.includes('[disconnect]')) {
       setTimeout(() => process.exit(2), 30)

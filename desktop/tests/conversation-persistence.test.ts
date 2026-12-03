@@ -21,6 +21,7 @@ describe('Codex conversation persistence', () => {
   })
 
   afterEach(async () => {
+    vi.unstubAllEnvs()
     await rm(root, { recursive: true, force: true })
   })
 
@@ -55,5 +56,42 @@ describe('Codex conversation persistence', () => {
     await persistence.hydrate()
     expect(store.getCurrent().conversations[0].snapshotReadError).toBeUndefined()
     expect(store.getCurrent().conversations[0].messages[0].text).toBe('Recovered text')
+  })
+
+  it.each(['unreadable', 'malformed', 'missing previously known'])('retries a %s Astra journal without writing an empty snapshot', async (failure) => {
+    const cliRoot = path.join(root, 'astra')
+    vi.stubEnv('ASTRA_LOCAL_STATE_ROOT', cliRoot)
+    const journalDir = path.join(cliRoot, 'sessions', 'v1', 'users', 'fixture', 'sessions')
+    const journal = path.join(journalDir, 'runtime.jsonl')
+    const now = new Date().toISOString()
+    await mkdir(journalDir, { recursive: true })
+    await mkdir(state.userData, { recursive: true })
+    if (failure === 'unreadable') await mkdir(journal)
+    if (failure === 'malformed') await writeFile(journal, '{malformed')
+    await writeFile(path.join(state.userData, 'workspace.json'), JSON.stringify({
+      workspaces: [{ id: 'workspace', path: root, name: 'project' }],
+      conversations: [{
+        id: 'desktop', runtimeId: 'runtime', workspaceId: 'workspace', title: 'CLI history',
+        model: 'test', messages: [], createdAt: now, updatedAt: now, source: 'astra', sourcePath: journal,
+      }],
+      settings: { model: 'test', permissionMode: 'prompt', activeWorkspaceId: 'workspace', activeConversationId: 'desktop' },
+    }))
+    const firstStore = new DesktopStore()
+    const first = new ConversationPersistence(firstStore, () => false)
+    await first.hydrate()
+    expect(firstStore.getCurrent().conversations[0].snapshotReadError).toContain('原文件已保留')
+    const desktopSnapshot = path.join(state.userData, 'conversations', 'astra', 'desktop.json')
+    await expect(readFile(desktopSnapshot, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
+
+    if (failure === 'unreadable') await rm(journal, { recursive: true })
+    const history = JSON.stringify({ type: 'turn', ts: now, user_input: 'Original', assistant_output: 'Recovered' })
+    await writeFile(journal, history)
+    const restartedStore = new DesktopStore()
+    await new ConversationPersistence(restartedStore, () => false).hydrate()
+    expect(restartedStore.getCurrent().conversations[0]).toMatchObject({
+      messages: [expect.objectContaining({ text: 'Original' }), expect.objectContaining({ text: 'Recovered' })],
+    })
+    expect(restartedStore.getCurrent().conversations[0].snapshotReadError).toBeUndefined()
+    expect(await readFile(journal, 'utf8')).toBe(history)
   })
 })

@@ -44,7 +44,7 @@ import { configureMcpCredential as configureMcpCredentialConfig, configureWechat
 import { authorizeAndSaveMcpOAuth } from './mcp-oauth'
 import { CapabilityEventStore } from './capability-events'
 import { readCapabilityCenter } from './capability-center'
-import { completeMessageStep, completeRunningSteps, completeToolStep, startMessageStep, startToolStep, updateThinkingStep } from './run-steps'
+import { completeMessageStep, completeRunningSteps, completeToolCall, startMessageStep, startToolStep, updateThinkingStep } from './run-steps'
 import { applySubagentInspection, applySubagentStatusToParentStep, isSubagentControlAction, linkSubagentStep, messagesForRun, parseAstraSessionInspection } from './subagents'
 import { attachmentRoot, isAttachmentPath, registerAttachmentProtocol, saveFileAttachments } from './attachments'
 import { withFilePrompt } from './file-policy'
@@ -91,13 +91,13 @@ import type {
   ScheduledTaskRun,
   ScheduledTaskRunStatus,
   TaskCheckpoint,
-  ToolCall,
   WorkContinueInput,
   WorkRecord,
   WorkStartInput,
   Workspace,
   WorkspaceChangeSet,
   SendMessageResult,
+  SendMessageTarget,
 } from '@shared/types'
 
 protocol.registerSchemesAsPrivileged([{
@@ -128,6 +128,8 @@ let automationBridge: AutomationBridge | null = null
 let voiceInputService: VoiceInputService | null = null
 let scheduledTaskService: ScheduledTaskService | null = null
 const scheduledRunWaiters = new Map<string, () => void>()
+const scheduledAdmissions = new Map<string, Promise<void>>()
+const scheduledCancellations = new Map<string, Promise<ScheduledTaskRun>>()
 let executable = ''
 let version = ''
 let auth: AuthInfo = { signedIn: false, summary: '正在检查 Astra CLI…', loginState: 'idle' }
@@ -475,9 +477,11 @@ const TERMINAL_SCHEDULED_STATUSES = new Set<ScheduledTaskRunStatus>([
   'skipped',
 ])
 
-async function assertScheduledRunActive(runId: string): Promise<void> {
+function assertScheduledRunActive(runId: string): void {
   const run = store.getCurrent().scheduledRuns.find((item) => item.id === runId)
-  if (!run || TERMINAL_SCHEDULED_STATUSES.has(run.status)) throw new Error('定时任务运行已取消或结束。')
+  if (!run || TERMINAL_SCHEDULED_STATUSES.has(run.status) || scheduledCancellations.has(runId)) {
+    throw new Error('定时任务运行已取消或结束。')
+  }
 }
 
 function waitForScheduledRun(runId: string): Promise<void> {
@@ -493,7 +497,7 @@ async function launchScheduledTask(task: ScheduledTask, run: ScheduledTaskRun): 
   if (workspace.available === false) throw new Error(`项目目录不存在：${workspace.path}`)
   const execution = scheduledTaskExecution(task, run.id)
   const threadId = await startNativeThreadId(workspace, execution)
-  await assertScheduledRunActive(run.id)
+  assertScheduledRunActive(run.id)
   const now = new Date().toISOString()
   const conversation: Conversation = {
     id: threadId,
@@ -672,10 +676,6 @@ function streamingMessage(conversation: Conversation): ChatMessage {
 function messageSteps(message: ChatMessage): NonNullable<ChatMessage['steps']> {
   message.steps ||= []
   return message.steps
-}
-
-function runningTool(conversation: Conversation, name: string): ToolCall | undefined {
-  return [...conversation.messages].reverse().flatMap((message) => message.tools).reverse().find((tool) => tool.name === name && tool.status === 'running')
 }
 
 function clearApprovals(conversationId: string): void {
@@ -928,14 +928,7 @@ async function handleNotification(conversationId: string, current: AstraProcess,
     } else if (item?.type === 'dynamicToolCall') {
       const name = item.name || item.tool || ''
       const message = streamingMessage(conversation)
-      const tool = runningTool(conversation, name)
-      if (tool) {
-        tool.status = 'completed'
-        tool.durationMs = item.durationMs
-      }
-      const steps = messageSteps(message)
-      const latest = [...steps].reverse().find((step) => step.toolName === name && step.status === 'running')
-      if (latest?.kind !== 'subagent') completeToolStep(steps, name, item.durationMs, now)
+      if (message?.role === 'assistant') completeToolCall(message, name, item.durationMs, now)
     }
   } else if (method === 'turn/runtimeFeedback') {
     const feedback = params.runtimeFeedback as { identity?: { run_id?: string } } | undefined
@@ -980,6 +973,9 @@ async function handleNotification(conversationId: string, current: AstraProcess,
       else if (interrupted) message.status = 'interrupted'
       else if (message.status === 'streaming') message.status = 'interrupted'
       completeRunningSteps(messageSteps(message), status === 'completed' ? 'completed' : 'failed', now)
+      for (const tool of message.tools) {
+        if (tool.status === 'running') tool.status = status === 'completed' ? 'completed' : 'failed'
+      }
     }
     if (status !== 'completed') {
       const detail = params.error as { message?: string } | undefined
@@ -1721,9 +1717,15 @@ async function recoverCollaborationTasksAfterRestart(): Promise<void> {
   await Promise.allSettled(plan.resumeConversationIds.map((conversationId) => drainQueuedMessages(conversationId)))
 }
 
-async function createConversation(): Promise<Conversation> {
+async function createConversation(workspaceId?: string, activate = true): Promise<Conversation> {
   const data = await store.load()
-  const workspace = activeWorkspace()
+  const workspace = workspaceId ? data.workspaces.find((item) => item.id === workspaceId) : activeWorkspace()
+  if (!workspace) throw new Error('目标工作区已不存在。')
+  const select = (id: string) => {
+    if (activate && data.settings.activeWorkspaceId === workspace.id) {
+      data.settings.activeConversationId = id
+    }
+  }
   const pending = conversationCreations.get(workspace.id)
   if (pending) return pending
   const creation = (async (): Promise<Conversation> => {
@@ -1732,13 +1734,13 @@ async function createConversation(): Promise<Conversation> {
     const empty = findEmptyConversation(data.conversations, workspace.id, data.settings.activeConversationId, busyIds)
     if (empty) {
       empty.unread = false
-      data.settings.activeWorkspaceId = workspace.id
-      data.settings.activeConversationId = empty.id
+      select(empty.id)
       await store.save()
       await broadcast()
       return empty
     }
     const id = await startNativeThreadId(workspace)
+    if (!data.workspaces.includes(workspace)) throw new Error('目标工作区已不存在。')
     const now = new Date().toISOString()
     const conversation: Conversation = {
       id,
@@ -1752,8 +1754,7 @@ async function createConversation(): Promise<Conversation> {
       resumeUnavailable: false,
     }
     data.conversations.unshift(conversation)
-    data.settings.activeWorkspaceId = workspace.id
-    data.settings.activeConversationId = id
+    select(id)
     await store.save()
     await broadcast()
     return conversation
@@ -1791,11 +1792,13 @@ async function startTurn(
   let assistantMessage: ChatMessage | undefined
   let turnCheckpointId: string | undefined
   let changeBaseline: WorkspaceTreeSnapshot | null = null
+  const scheduledRunId = execution?.scheduledRunId
+  let finishAdmission: (() => void) | undefined
   let baselineTransferred = false
   try {
     const data = await store.load()
     const effectiveExecution = resolveTurnExecutionContext(data.settings, execution)
-    if (effectiveExecution.scheduledRunId) await assertScheduledRunActive(effectiveExecution.scheduledRunId)
+    if (effectiveExecution.scheduledRunId) assertScheduledRunActive(effectiveExecution.scheduledRunId)
     const collaborationTaskId = queuedMessage?.collaborationTaskId
     const continuationTaskId = queuedMessage?.continuationOfTaskId
     const collaborationTask = collaborationTaskId ? data.collaborationTasks.find((task) => task.id === collaborationTaskId) : undefined
@@ -1906,7 +1909,7 @@ async function startTurn(
       }
       const bound = await bindConversation(conversation, freshRuntime, effectiveExecution)
       current = bound.current
-      if (effectiveExecution.scheduledRunId) await assertScheduledRunActive(effectiveExecution.scheduledRunId)
+      if (effectiveExecution.scheduledRunId) assertScheduledRunActive(effectiveExecution.scheduledRunId)
       if (queuedMessageId && !assistantMessage) {
         // Keep the draft editable during preparation. Claim the current value at the RPC boundary.
         queuedMessage = findDraft()
@@ -1933,6 +1936,12 @@ async function startTurn(
         return withReferences(requestText)
       }
       const turnText = withFilePrompt(promptWithHistory(), attachments)
+      if (scheduledRunId) {
+        assertScheduledRunActive(scheduledRunId)
+        if (!finishAdmission) {
+          scheduledAdmissions.set(scheduledRunId, new Promise<void>((resolve) => { finishAdmission = resolve }))
+        }
+      }
       const admission = current.request('turn/start', turnParams(bound.threadId, turnText, {
         model: effectiveExecution.model,
         permissionMode: effectiveExecution.permissionMode,
@@ -1945,14 +1954,27 @@ async function startTurn(
       if (queuedMessageId) queuedPersistence ??= persistRecordedTurn(assistantMessage!)
       // Finish the draft write before retrying or recording an admission failure.
       const [result, persistence] = await Promise.allSettled([admission, queuedPersistence])
-      if (persistence.status === 'rejected') throw persistence.reason
       if (result.status === 'rejected') throw result.reason
       const id = (result.value.turn as { id?: string })?.id
       if (!id) throw new Error('Astra did not return a task ID.')
-      return { ...bound, turnId: id }
+      return {
+        ...bound,
+        turnId: id,
+        localSaveError: persistence.status === 'rejected' ? errorText(persistence.reason) : undefined,
+      }
     })
     if (!dispatched) return
-    const { turnId, notifications, current: acceptedProcess, threadId } = dispatched
+    const { turnId, notifications, current: acceptedProcess, threadId, localSaveError } = dispatched
+    if (localSaveError !== undefined) {
+      conversation.messages.push({
+        id: crypto.randomUUID(),
+        role: 'system',
+        text: `Astra 已接收这条消息，但本地会话保存失败：${localSaveError}`,
+        createdAt: new Date().toISOString(),
+        status: 'failed',
+        tools: [],
+      })
+    }
     activeTurns.set(conversationId, {
       conversationId,
       workspaceId: conversation.workspaceId,
@@ -1983,15 +2005,23 @@ async function startTurn(
     }
   } catch (error) {
     startingTurns.delete(conversationId)
+    if (scheduledRunId && (scheduledCancellations.has(scheduledRunId)
+      || store.getCurrent().scheduledRuns.some((run) => run.id === scheduledRunId && run.status === 'interrupted'))) {
+      interruptedTurns.add(conversationId)
+    }
     await failTurn(conversationId, describeTurnError(error), { assistantMessageId: assistantMessage?.id })
     await finishCollaborationTask(queuedMessage?.collaborationTaskId, 'failed', undefined, describeTurnError(error))
     if (current) await stopProcessInstance(current)
     throw error
   } finally {
-    const cancelledBeforeDispatch = startingTurns.delete(conversationId)
+    if (scheduledRunId && finishAdmission) {
+      scheduledAdmissions.delete(scheduledRunId)
+      finishAdmission()
+    }
+    startingTurns.delete(conversationId)
     startingTurnBaselines.delete(conversationId)
-    if (!baselineTransferred) await disposeWorkspaceTree(changeBaseline).catch(() => undefined)
-    if (cancelledBeforeDispatch) {
+    if (!baselineTransferred) {
+      await disposeWorkspaceTree(changeBaseline).catch(() => undefined)
       setRunning()
       void broadcast()
     }
@@ -2053,25 +2083,36 @@ async function drainQueuedMessages(conversationId: string): Promise<void> {
   }
 }
 
-async function sendMessage(text: string, files: FileAttachmentInput[] = []): Promise<SendMessageResult> {
+async function sendMessage(target: SendMessageTarget, text: string, files: FileAttachmentInput[] = []): Promise<SendMessageResult> {
   let recorded = false
-  const markRecorded = () => { recorded = true }
   try {
     const prompt = text.trim()
     if (!prompt && files.length === 0) throw new Error('Enter a message or attach a file first.')
     await conversationPersistence.hydrate()
-    let conversation = activeConversation()
+    const data = store.getCurrent()
+    const { workspaceId, conversationId } = target
+    if (!data.workspaces.some((item) => item.id === workspaceId)) throw new Error('目标工作区已不存在。')
+    let conversation = data.conversations.find((item) => item.id === conversationId && item.workspaceId === workspaceId)
+    if (conversationId !== null && !conversation) throw new Error('目标会话已删除或移出该工作区。')
     if (conversation?.snapshotReadError) throw new Error(conversation.snapshotReadError)
-    if (!conversation || (conversation.source !== 'codex' && conversation.resumeUnavailable)) conversation = await createConversation()
-    if (conversation.source === 'codex' && conversation.resumeUnavailable) {
+    if (conversation?.source === 'codex' && conversation.resumeUnavailable) {
       throw new Error('此 Codex 会话仅可查看。可重新导入该工作区后续聊。')
+    }
+    const attachments = await saveFileAttachments(files)
+    if (!conversation || conversation.resumeUnavailable) conversation = await createConversation(workspaceId, false)
+    if (!data.conversations.includes(conversation)) throw new Error('目标会话已不存在。')
+    const resolvedId = conversation.id
+    const markRecorded = () => {
+      recorded = true
+      if (data.settings.activeWorkspaceId === workspaceId && data.settings.activeConversationId === conversationId) {
+        data.settings.activeConversationId = resolvedId
+      }
     }
     if (conversation.archivedAt) {
       delete conversation.archivedAt
       await conversationPersistence.save(conversation)
       await store.save()
     }
-    const attachments = await saveFileAttachments(files)
     const shouldQueue = isConversationBusy(conversation.id)
       || conversation.messages.some((message) => message.role === 'user' && message.status === 'queued')
     if (shouldQueue) {
@@ -2932,7 +2973,7 @@ function desktopCommands(): DesktopCommands {
       await store.save()
       await broadcast()
     },
-    newConversation: createConversation,
+    newConversation: () => createConversation(),
     getWorkspaceBriefing,
     getUsageSummary,
     startWork,
@@ -3239,15 +3280,30 @@ function requireScheduledTaskService(): ScheduledTaskService {
 }
 
 async function cancelScheduledRun(runId: string): Promise<ScheduledTaskRun> {
+  const pending = scheduledCancellations.get(runId)
+  if (pending) return pending
   const service = requireScheduledTaskService()
-  const run = service.listRuns().find((item) => item.id === runId)
-  if (!run) throw new Error('定时任务运行不存在。')
-  if (TERMINAL_SCHEDULED_STATUSES.has(run.status)) return run
-  const cancelled = await service.cancelRun(runId)
-  if (run.conversationId && activeTurns.has(run.conversationId)) {
-    await interruptConversation(run.conversationId).catch(() => undefined)
+  const operation = (async () => {
+    // A dispatched RPC may already be running. Wait for its ID before deciding how to cancel.
+    const admission = scheduledAdmissions.get(runId)
+    if (admission) await admission
+    const run = service.listRuns().find((item) => item.id === runId)
+    if (!run) throw new Error('定时任务运行不存在。')
+    if (TERMINAL_SCHEDULED_STATUSES.has(run.status)) return run
+    const active = run.conversationId ? activeTurns.get(run.conversationId) : undefined
+    if (active?.scheduledRunId !== runId) return service.cancelRun(runId)
+    if (!interruptedTurns.has(active.conversationId)) {
+      await active.process.request('turn/interrupt', { threadId: active.threadId, turnId: active.turnId })
+      if (activeTurns.get(active.conversationId) === active) interruptedTurns.add(active.conversationId)
+    }
+    return service.listRuns().find((item) => item.id === runId) ?? run
+  })()
+  scheduledCancellations.set(runId, operation)
+  try {
+    return await operation
+  } finally {
+    scheduledCancellations.delete(runId)
   }
-  return cancelled
 }
 
 async function createWindow(): Promise<void> {
