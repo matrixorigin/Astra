@@ -2204,7 +2204,11 @@ async fn grep_at_authorized_path_with_rg(
         after_context_lines,
         // In any one file, matches beyond the end of the sorted page (plus one
         // for the continuation notice) cannot contribute to this response.
-        max_matches: if directory_content && effective_limit.is_some() {
+        max_matches: if !multiline
+            && output_mode == SearchOutputMode::Content
+            && effective_limit.is_some()
+            && (directory_content || resolved.is_file())
+        {
             let needed = offset
                 .saturating_add(page_size)
                 .saturating_add(1)
@@ -2429,12 +2433,17 @@ async fn sorted_grep_page(
                 .await
                 .map_err(ToolResult::error)?;
             let (replay, output, _) =
-                match sorted_grep_records(ctx, request, sort_mode, output, backend).await {
-                    Ok(result) => result,
-                    Err(result) if !result.is_error => {
-                        return Err(grep_page_changed());
+                if output.stdout.is_empty() && (output.timed_out || output.cancelled) {
+                    // The index can still supply a verified prefix from earlier files.
+                    (Vec::new(), output, -1)
+                } else {
+                    match sorted_grep_records(ctx, request, sort_mode, output, backend).await {
+                        Ok(result) => result,
+                        Err(result) if !result.is_error => {
+                            return Err(grep_page_changed());
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Err(error) => return Err(error),
                 };
             if output.exit_code > 1 && !output.cancelled && !output.timed_out {
                 return Err(search_process_result(
@@ -2486,7 +2495,11 @@ async fn sorted_grep_page(
             delivered += 1;
         }
         if command_output.stdout_capped || command_output.cancelled || command_output.timed_out {
-            lines.truncate(delivered);
+            if delivered == offset && (command_output.cancelled || command_output.timed_out) {
+                lines.clear();
+            } else {
+                lines.truncate(delivered);
+            }
         }
     }
     Ok((lines, command_output, effective_exit_code))
@@ -2576,7 +2589,7 @@ async fn sorted_grep_records(
 
     let mut lines = if vcs_filtered {
         stdout
-            .lines()
+            .split_terminator('\n')
             .map(|line| normalize_grep_output_line(line, output_mode))
             .collect()
     } else {
@@ -4119,11 +4132,11 @@ async fn run_grep_with_grep_program(
     cancel_token: Option<&CancellationToken>,
 ) -> Result<ReadOnlyCommandOutput, String> {
     let deadline = request.deadline;
-    let mut enumerated =
-        enumerate_search_files(request, cancel_token, deadline, SEARCH_FILE_LIST_LIMIT).await?;
-    if let grep_capture::Projection::PageLocations(page) = &request.projection {
-        enumerated.files.retain(|path| page.paths.contains(path));
-    }
+    let enumerated = if let grep_capture::Projection::PageLocations(page) = &request.projection {
+        selected_replay_files(request, page, cancel_token).await?
+    } else {
+        enumerate_search_files(request, cancel_token, deadline, SEARCH_FILE_LIST_LIMIT).await?
+    };
     let mut stdout = String::new();
     let mut stderr = String::new();
     let mut stdout_capped = false;
@@ -4174,7 +4187,8 @@ async fn run_grep_with_grep_program(
         cmd.current_dir(request.workspace_root).kill_on_drop(true);
         match request.output_mode {
             SearchOutputMode::Content => {
-                cmd.arg(if request.fixed_strings { "-nH" } else { "-nHE" });
+                cmd.arg("--null")
+                    .arg(if request.fixed_strings { "-nH" } else { "-nHE" });
             }
             SearchOutputMode::FilesWithMatches => {
                 cmd.arg(if request.fixed_strings { "-lH" } else { "-lHE" });
@@ -4377,6 +4391,70 @@ async fn run_grep_multiline_locally(
         scope_quarantined: false,
         descendants_terminated: false,
     })
+}
+
+// Only open regular files that a fresh find under the original target could visit.
+// An indexed name may have disappeared or gained a symlink ancestor since the scan.
+async fn selected_replay_files(
+    request: &GrepRequest<'_>,
+    page: &grep_capture::PageLocations,
+    cancel_token: Option<&CancellationToken>,
+) -> Result<EnumeratedSearchFiles, String> {
+    let target = request.workspace_root.join(request.target);
+    let validate = async {
+        let mut files = Vec::new();
+        for name in &page.paths {
+            let path = request.workspace_root.join(name);
+            if !path.starts_with(&target)
+                || request.ignores_path(name)
+                || !matches_search_file_filters(name, &request.include_globs)
+            {
+                continue;
+            }
+            let mut valid = true;
+            for ancestor in path.ancestors() {
+                let metadata = match tokio::fs::symlink_metadata(ancestor).await {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        valid = false;
+                        break;
+                    }
+                    Err(error) => {
+                        return Err(format!(
+                            "Error: could not recheck selected search file: {error}"
+                        ));
+                    }
+                };
+                if (ancestor == path && !metadata.is_file())
+                    || (ancestor != path && !metadata.is_dir())
+                {
+                    valid = false;
+                    break;
+                }
+                if ancestor == target {
+                    break;
+                }
+            }
+            if valid {
+                files.push(name.clone());
+            }
+        }
+        filter_enumerated_search_files(
+            request.workspace_root,
+            files,
+            cancel_token,
+            request.deadline,
+        )
+        .await
+    };
+    tokio::select! {
+        result = validate => result,
+        _ = tokio::time::sleep_until(request.deadline) => Ok(EnumeratedSearchFiles { files: Vec::new(), timed_out: true, cancelled: false }),
+        _ = async { match cancel_token {
+            Some(token) => token.cancelled().await,
+            None => std::future::pending().await,
+        }} => Ok(EnumeratedSearchFiles { files: Vec::new(), timed_out: false, cancelled: true }),
+    }
 }
 
 async fn enumerate_search_files(
@@ -5807,6 +5885,34 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn fallback_content_pages_preserve_colons_in_filenames() {
+        let dir = tempdir().unwrap();
+        let name = "log-12:34:56.txt";
+        std::fs::write(dir.path().join(name), "hit alpha\nhit bravo\nhit gamma\n").unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        for (offset, limit, expected) in [
+            (1, 1, vec!["2:hit bravo"]),
+            (0, 3, vec!["1:hit alpha", "2:hit bravo", "3:hit gamma"]),
+        ] {
+            let args = serde_json::json!({"pattern":"hit","output_mode":"content","offset":offset,"head_limit":limit});
+            let result =
+                grep_at_authorized_path_with_rg(&ctx, &args, dir.path(), "rg", false).await;
+            assert!(!result.is_error, "{}", result.output);
+            assert_eq!(
+                result
+                    .output
+                    .lines()
+                    .take_while(|l| !l.is_empty())
+                    .collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .map(|suffix| format!("{name}:{suffix}"))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn small_directory_serves_later_page_in_one_native_scan() {
@@ -5850,25 +5956,28 @@ rg "$@" | tee -a "$0.output""#,
         let row = format!("hit outcome=failed {}\n", "x".repeat(16340));
         std::fs::write(dir.path().join("events.jsonl"), row.repeat(512)).unwrap();
         let ctx = crate::ToolContext::test(dir.path());
-        let args =
-            serde_json::json!({"path":".","pattern":"hit","output_mode":"content","head_limit":1});
-        let result =
-            grep_at_authorized_path_with_rg(&ctx, &args, dir.path(), rg.to_str().unwrap(), true)
-                .await;
-        assert!(
-            result
-                .output
-                .starts_with("events.jsonl:1:hit outcome=failed")
-        );
-        assert!(result.output.contains("Results limited"));
-        assert_eq!(
-            std::fs::read_to_string(rg.with_extension("calls")).unwrap(),
-            "scan\n"
-        );
-        let bytes = std::fs::metadata(rg.with_extension("output"))
-            .unwrap()
-            .len();
-        assert!(bytes > 0 && bytes < 33_000, "{bytes} native stdout bytes");
+        for target in [dir.path().to_owned(), dir.path().join("events.jsonl")] {
+            let args = serde_json::json!({"path":".","pattern":"hit","output_mode":"content","head_limit":1});
+            let result =
+                grep_at_authorized_path_with_rg(&ctx, &args, &target, rg.to_str().unwrap(), true)
+                    .await;
+            assert!(
+                result
+                    .output
+                    .starts_with("events.jsonl:1:hit outcome=failed")
+            );
+            assert!(result.output.contains("Results limited"));
+            assert_eq!(
+                std::fs::read_to_string(rg.with_extension("calls")).unwrap(),
+                "scan\n"
+            );
+            let bytes = std::fs::metadata(rg.with_extension("output"))
+                .unwrap()
+                .len();
+            assert!(bytes > 0 && bytes < 33_000, "{bytes} native stdout bytes");
+            std::fs::remove_file(rg.with_extension("output")).unwrap();
+            std::fs::remove_file(rg.with_extension("calls")).unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -5927,7 +6036,11 @@ fi
 exec rg "$@""#,
         );
         let row = format!("hit {}", "x".repeat(1000));
-        std::fs::write(dir.path().join("events.log"), format!("{row}\n").repeat(35)).unwrap();
+        std::fs::write(
+            dir.path().join("events.log"),
+            format!("{row}\r\n").repeat(35),
+        )
+        .unwrap();
         let ctx = crate::ToolContext::test(dir.path());
         let args = serde_json::json!({"path":".","pattern":"hit","output_mode":"content",
             "sort_by":"path","offset":28,"head_limit":2});
@@ -5982,6 +6095,25 @@ exec rg "$@""#,
                 result.output.trim(),
                 format!("visible.log:1:{row}\nvisible.log:2:{row}")
             );
+            assert_eq!(
+                std::fs::read_to_string(Path::new(&bin).join("grep.calls")).unwrap(),
+                "scan\n"
+            );
+            std::fs::write(
+                dir.path().join("visible.log"),
+                format!("{row}\n").repeat(45),
+            )
+            .unwrap();
+            std::fs::create_dir(dir.path().join("unrelated")).unwrap();
+            std::fs::write(dir.path().join(".check-replay"), "").unwrap();
+            let args = serde_json::json!({"pattern":"hit","output_mode":"content","include":"visible.log","offset":39,"head_limit":1});
+            let result =
+                grep_at_authorized_path_with_rg(&ctx, &args, dir.path(), "rg", false).await;
+            assert!(
+                !result.is_error && result.output.starts_with(&format!("visible.log:40:{row}")),
+                "{}",
+                result.output
+            );
             return;
         }
 
@@ -5996,6 +6128,15 @@ exec rg "$@""#,
 command -p grep "$@""#,
         );
         std::fs::rename(wrapper, bin.path().join("grep")).unwrap();
+        let find = write_fake_rg_script(
+            bin.path(),
+            r#"if [[ -e .check-replay ]]; then
+    [[ ! -e "$0.walked" ]] || { echo 'unrelated subtree unavailable' >&2; exit 1; }
+    touch "$0.walked"
+fi
+command -p find "$@""#,
+        );
+        std::fs::rename(find, bin.path().join("find")).unwrap();
         let path = std::env::var_os("PATH").unwrap();
         let search_path =
             std::iter::once(bin.path().to_owned()).chain(std::env::split_paths(&path));
@@ -6009,10 +6150,64 @@ command -p grep "$@""#,
             .status()
             .unwrap();
         assert!(status.success());
-        assert_eq!(
-            std::fs::read_to_string(bin.path().join("grep.calls")).unwrap(),
-            "scan\n"
-        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interrupted_replay_delivers_only_the_verified_prefix() {
+        if !ripgrep_available() {
+            return;
+        }
+        for offset in [0, 1] {
+            let dir = tempdir().unwrap();
+            let scripts = tempdir().unwrap();
+            std::fs::write(dir.path().join("alpha.log"), "hit alpha verified\n").unwrap();
+            let row = format!("hit {}\n", "z".repeat(944));
+            std::fs::write(dir.path().join("zeta.log"), row.repeat(40)).unwrap();
+            let ready = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = ready.local_addr().unwrap().port();
+            let rg = write_fake_rg_script(
+                scripts.path(),
+                &format!(
+                    r#"if [[ -e "$0.called" ]]; then
+    exec 3<>/dev/tcp/127.0.0.1/{port}
+    read -r <&3
+    exit 0
+fi
+touch "$0.called"
+exec rg --sort path "$@""#
+                ),
+            );
+            let cancel = std::sync::Arc::new(CancellationToken::new());
+            let mut ctx = crate::ToolContext::test(dir.path());
+            ctx.cancel_token = Some(cancel.clone());
+            let args = serde_json::json!({"pattern":"hit","output_mode":"content","sort_by":"path","head_limit":32,"offset":offset});
+            let search = grep_at_authorized_path_with_rg(
+                &ctx,
+                &args,
+                dir.path(),
+                rg.to_str().unwrap(),
+                true,
+            );
+            tokio::pin!(search);
+            let connection = tokio::select! {
+                result = &mut search => panic!("expected a replay, got {}", result.output),
+                connection = ready.accept() => connection.unwrap(),
+            };
+            cancel.cancel();
+            let result = search.await;
+            drop(connection);
+            assert_eq!(result.exit_semantics, Some(ExitSemantics::Cancelled));
+            assert_eq!(
+                result.output.contains("alpha.log:1:hit alpha verified"),
+                offset == 0,
+                "{}",
+                result.output
+            );
+            assert!(!result.output.contains("zeta.log:"));
+        }
     }
 
     #[cfg(unix)]
@@ -6579,7 +6774,7 @@ printf 'probe.txt\0%s\n' '1:needle'
             output.stdout, output.stderr
         );
         assert!(
-            output.stdout.contains("sample.txt:1:needle"),
+            output.stdout.contains("sample.txt\x001:needle"),
             "expected fallback grep output, got: {}",
             output.stdout
         );

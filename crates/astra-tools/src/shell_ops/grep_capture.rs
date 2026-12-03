@@ -138,6 +138,9 @@ impl GrepCapture {
                 self.oversized |= keep < body.len();
             }
             if part.ends_with('\n') {
+                if !self.oversized && self.record.ends_with('\r') {
+                    self.record.pop();
+                }
                 if let Some(projected) = self.project() {
                     output.push_str(&projected);
                     output.push('\n');
