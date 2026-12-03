@@ -16,6 +16,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 #[derive(Clone, Copy, PartialEq)]
 enum Scenario {
     Success,
+    OfflineGrantDeclined,
     BadNonce,
     PrepareFailure,
     CancelPending,
@@ -82,6 +83,7 @@ async fn journey(scenario: Scenario) {
             "issuer": issuer, "authorization_endpoint": environment.authorization_endpoint,
             "token_endpoint": environment.token_endpoint, "revocation_endpoint": environment.revocation_endpoint,
             "jwks_uri": environment.jwks_uri,
+            "astra_cli_offline_access_supported": matches!(scenario, Scenario::Success | Scenario::OfflineGrantDeclined),
             "device_authorization_endpoint": format!("{issuer}/protocol/openid-connect/auth/device")
         })))
         .expect(1).mount(&server).await;
@@ -94,6 +96,13 @@ async fn journey(scenario: Scenario) {
                 .into_owned()
                 .collect::<BTreeMap<_, _>>();
             assert_eq!(parsed["client_id"], "astra-cli");
+            let expected_scope =
+                if matches!(scenario, Scenario::Success | Scenario::OfflineGrantDeclined) {
+                    "openid profile email astra:user aistudio:user offline_access"
+                } else {
+                    "openid profile email astra:user aistudio:user"
+                };
+            assert_eq!(parsed["scope"], expected_scope);
             assert_eq!(parsed["code_challenge_method"], "S256");
             assert!(!parsed["nonce"].is_empty());
             *request_form.lock().unwrap() = parsed;
@@ -131,6 +140,7 @@ async fn journey(scenario: Scenario) {
             header.kid = Some("synthetic".into());
             let response = ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "access_token": "new-access", "refresh_token": "new-refresh", "token_type": "Bearer", "expires_in": 300,
+                "scope": if scenario == Scenario::OfflineGrantDeclined { "openid profile email astra:user aistudio:user" } else { &saved["scope"] },
                 "id_token": jsonwebtoken::encode(&header, &claims, &encoding).unwrap()
             }));
             if matches!(scenario, Scenario::CancelInFlight | Scenario::DeadlineInFlight) {
@@ -329,6 +339,9 @@ async fn journey(scenario: Scenario) {
         } else {
             assert_eq!(*revoked.lock().unwrap(), vec!["new-refresh"]);
         }
+        if scenario == Scenario::OfflineGrantDeclined {
+            assert!(output.contains("did not grant offline access"), "{output}");
+        }
         if scenario == Scenario::LockTimeout {
             assert!(output.contains("Timed out waiting to publish"));
         }
@@ -344,6 +357,10 @@ async fn journey(scenario: Scenario) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn device_login_public_success_verifies_nonce_pkce_and_publishes() {
     journey(Scenario::Success).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_login_public_declined_offline_grant_preserves_previous_session() {
+    journey(Scenario::OfflineGrantDeclined).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn device_login_public_bad_nonce_preserves_previous_session() {
