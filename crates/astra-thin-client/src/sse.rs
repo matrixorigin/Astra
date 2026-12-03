@@ -4,6 +4,14 @@ use crate::error::ThinClientError;
 use crate::protocol::{StreamEvent, classify_stream_event};
 use serde_json::Value;
 
+/// One public Run observation frame. An indexed end proves the Server
+/// covered that durable position, rather than merely closing the socket.
+#[derive(Debug, PartialEq)]
+pub enum RunStreamFrame {
+    Event(Value),
+    End { next_index: Option<u32> },
+}
+
 /// Accumulates bytes and emits complete SSE events.
 #[derive(Debug, Default, Clone)]
 pub struct SseParser {
@@ -36,6 +44,13 @@ impl SseParser {
         &mut self,
         input: &mut &[u8],
     ) -> Result<Option<StreamEvent>, ThinClientError> {
+        classify(self.next_wire_frame(input)?)
+    }
+
+    pub(crate) fn next_wire_frame(
+        &mut self,
+        input: &mut &[u8],
+    ) -> Result<Option<RunStreamFrame>, ThinClientError> {
         while !self.finished && !input.is_empty() {
             let block = self
                 .frames
@@ -54,7 +69,7 @@ impl SseParser {
         Ok(None)
     }
 
-    fn decode_block(&mut self, block: &str) -> Result<Option<StreamEvent>, ThinClientError> {
+    fn decode_block(&mut self, block: &str) -> Result<Option<RunStreamFrame>, ThinClientError> {
         let Some(data) = astra_core::sse_blocks::event_data(block) else {
             return Ok(None);
         };
@@ -63,11 +78,13 @@ impl SseParser {
         }
         if data == "[DONE]" {
             self.finished = true;
-            return Ok(None);
+            let next_index = block
+                .split(['\r', '\n'])
+                .find_map(|line| line.strip_prefix("id:"))
+                .and_then(|value| value.trim().parse().ok());
+            return Ok(Some(RunStreamFrame::End { next_index }));
         }
-        Ok(Some(classify_stream_event(serde_json::from_str::<Value>(
-            &data,
-        )?)?))
+        Ok(Some(RunStreamFrame::Event(serde_json::from_str(&data)?)))
     }
 
     /// Collect a bounded body atomically. Streaming callers use `next_event`.
@@ -85,6 +102,10 @@ impl SseParser {
 
     /// A clean EOF completes a final Astra control event without a blank line.
     pub fn finish(&mut self) -> Result<Option<StreamEvent>, ThinClientError> {
+        classify(self.finish_wire_frame()?)
+    }
+
+    pub(crate) fn finish_wire_frame(&mut self) -> Result<Option<RunStreamFrame>, ThinClientError> {
         if self.finished {
             return Ok(None);
         }
@@ -93,6 +114,13 @@ impl SseParser {
             .take_buf()
             .map_err(|error| ThinClientError::SseParse(error.to_string()))?;
         self.decode_block(&tail)
+    }
+}
+
+fn classify(frame: Option<RunStreamFrame>) -> Result<Option<StreamEvent>, ThinClientError> {
+    match frame {
+        Some(RunStreamFrame::Event(value)) => classify_stream_event(value).map(Some),
+        Some(RunStreamFrame::End { .. }) | None => Ok(None),
     }
 }
 

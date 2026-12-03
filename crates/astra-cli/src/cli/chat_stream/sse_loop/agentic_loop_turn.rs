@@ -1297,6 +1297,7 @@ fn inject_runtime_turn_overrides(
 // ─── Fetch: payload → POST → consume_turn_sse ─────────────────────────────────
 
 pub(crate) struct ChatTurnSseFetchRequest<'a> {
+    pub(crate) client_action_id: Option<uuid::Uuid>,
     pub(crate) attached_session_cursor: Option<(
         &'a astra_turn_types::SessionCursorV1,
         &'a crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
@@ -1428,6 +1429,7 @@ fn chat_turn_sse_fetch_ui(
 /// The caller must drop [`ChatTurnPrepLineGuard`] when entering SSE consume (`consume_turn_sse`)
 /// or on early error after reading the body, so the stderr status line stays through TTFB.
 struct ChatTurnPostPayloadRequest<'a> {
+    client_action_id: Option<uuid::Uuid>,
     pub(crate) attached_session_cursor: Option<(
         &'a astra_turn_types::SessionCursorV1,
         &'a crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
@@ -1503,6 +1505,7 @@ async fn chat_turn_post_payload_after_prepare(
     astra_core::ClassifiedError,
 > {
     let ChatTurnPostPayloadRequest {
+        client_action_id,
         attached_session_cursor,
         server_admission_dispatched,
         prior_admission_ambiguous,
@@ -1535,6 +1538,9 @@ async fn chat_turn_post_payload_after_prepare(
         execution_time_budget,
     )
     .map_err(str::to_string)?;
+    if let Some(action_id) = client_action_id {
+        server_payload["client_action_id"] = json!(action_id);
+    }
     if let Some((cursor, _)) = attached_session_cursor {
         server_payload["attached_session_cursor"] =
             serde_json::to_value(cursor).map_err(|error| error.to_string())?;
@@ -1619,6 +1625,16 @@ async fn chat_turn_post_payload_after_prepare(
         }
         other => other.to_string(),
     })?;
+    if let (Some(action_id), Some(tx)) = (client_action_id, stream_event_tx)
+        && resp.status().is_success()
+        && resp
+            .headers()
+            .get(astra_server_types::CHAT_ACTION_HEADER)
+            .and_then(|header| header.to_str().ok())
+            == Some(action_id.to_string().as_str())
+    {
+        let _ = tx.try_send(crate::cli::chat_stream::StreamEvent::ChatActionAdmitted);
+    }
     if ui.timing {
         eprintln!(
             "{}",
@@ -1636,6 +1652,7 @@ pub(crate) async fn fetch_chat_turn_sse(
     ctx: ChatTurnSseFetchRequest<'_>,
 ) -> Result<TurnResult, astra_core::ClassifiedError> {
     let ChatTurnSseFetchRequest {
+        client_action_id,
         attached_session_cursor,
         server_admission_dispatched,
         prior_admission_ambiguous,
@@ -1700,6 +1717,7 @@ pub(crate) async fn fetch_chat_turn_sse(
 
     let (resp, prep_line, stream_json_exchange) =
         chat_turn_post_payload_after_prepare(ChatTurnPostPayloadRequest {
+            client_action_id,
             attached_session_cursor,
             server_admission_dispatched,
             prior_admission_ambiguous,

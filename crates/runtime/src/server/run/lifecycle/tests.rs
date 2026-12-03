@@ -13719,6 +13719,132 @@ async fn db_opening_wake_preserves_prebind_and_remote_guidance() {
     }
 }
 
+fn gated_chat_request(
+    llm: &GatedTerminalTestLlm,
+    message: &str,
+    session_id: &str,
+) -> ChatRequestData {
+    let mut request = prepared_test_request(message);
+    request.session_id = Some(session_id.to_string());
+    request.provider_runtime_authorized = true;
+    request.admitted_model_execution = None;
+    request.runtime_auth = Some(RuntimeAuthRequest {
+        authorization: "Bearer gated-test-provider".to_string(),
+    });
+    request.capability_descriptors =
+        Some(astra_services::runs::RuntimeCapabilityDescriptorsRequest {
+            model_gateway: Some(test_runtime_descriptor(
+                "gated-test-gateway",
+                "model_gateway",
+                &format!("{}/chat/completions", llm.base_url),
+            )),
+            ..Default::default()
+        });
+    request.execution_policy.skill_auto_route =
+        astra_services::runs::SkillAutoRouteExecutionPolicy::Disabled;
+    request
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
+async fn chat_action_admits_once_and_observes_the_canonical_result_after_disconnect() {
+    let pool = setup_lifecycle_run_db_it().await;
+    let user = format!("chat-action-user-{}", Uuid::new_v4());
+    let session = format!("chat-action-session-{}", Uuid::new_v4());
+    let run = RunStartIdempotency::chat_action_run_id(&user, &session, Uuid::new_v4());
+    crate::server::run::insert_active_run_session_fixture(&pool, &user, &session).await;
+    let service = db_backed_test_service(&pool, "chat-action-owner");
+    let llm = spawn_gated_terminal_test_llm().await;
+    let request = |fingerprint: &str| {
+        let mut request = gated_chat_request(&llm, "Recover this chat action.", &session);
+        request.run_start_idempotency = Some(
+            RunStartIdempotency::new(RunStartIdempotencyKind::ChatAction, &run, fingerprint)
+                .unwrap(),
+        );
+        request
+    };
+
+    let (first, concurrent) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(
+            service.stream_chat(user.clone(), request(&"12".repeat(32))),
+            service.stream_chat(user.clone(), request(&"12".repeat(32)))
+        )
+    })
+    .await
+    .expect("bounded concurrent start");
+    let (started, duplicate) = match (first, concurrent) {
+        (Ok(started), Err(duplicate)) | (Err(duplicate), Ok(started)) => (started, duplicate),
+        _ => panic!("exactly one original executor must win admission"),
+    };
+    assert_eq!(started.run_id, run);
+    assert_eq!(
+        duplicate.1.0.error_code.as_deref(),
+        Some("chat_action_admitted")
+    );
+    drop(started);
+    let changed = err(service
+        .stream_chat(user.clone(), request(&"34".repeat(32)))
+        .await);
+    assert_eq!(
+        changed.1.0.error_code.as_deref(),
+        Some("idempotency_mismatch")
+    );
+    let mut resumed = ok(service
+        .stream_run_live(run.clone(), user.clone(), 0, RunAttachmentMode::ChatAction)
+        .await);
+    let live = resumed
+        .event_rx
+        .as_mut()
+        .expect("a running action has a live observation");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = live.recv().await {
+            if event["type"] == "text_snapshot" {
+                assert_eq!(event["text"], "done");
+                return;
+            }
+        }
+        panic!("the observation closed before its preview");
+    })
+    .await
+    .expect("active progress must be observable without an execution attachment");
+    assert_eq!(llm.requests.load(Ordering::SeqCst), 1);
+
+    llm.release_blocked.notify_one();
+    let events = tokio::time::timeout(Duration::from_secs(20), collect_chat_stream(resumed))
+        .await
+        .expect("canonical result should settle");
+    let projected =
+        crate::server::run::handlers::transform_stream_run_events_for_client(&run, events);
+    let terminal = projected
+        .iter()
+        .find(|event| event["type"] == "run_finished")
+        .unwrap();
+    assert_eq!(terminal["status"], "completed");
+    assert_eq!(terminal["tool_ledger_receipt"]["run_id"], run);
+    let reader = db_backed_test_service(&pool, "chat-action-observer");
+    let cold = ok(reader
+        .stream_run_live(run.clone(), user.clone(), 0, RunAttachmentMode::ChatAction)
+        .await);
+    let cold = crate::server::run::handlers::transform_stream_run_events_for_client(
+        &run,
+        collect_chat_stream(cold).await,
+    );
+    assert!(
+        cold.iter()
+            .any(|event| event["type"] == "text_done" && event["full_text"] == "done")
+    );
+    assert_eq!(
+        cold.iter()
+            .filter(|event| event["type"] == "run_finished")
+            .count(),
+        1
+    );
+    assert_eq!(llm.requests.load(Ordering::SeqCst), 1);
+    assert!(service.drain_background_tasks(Duration::from_secs(5)).await);
+    cleanup_lifecycle_run_fixture(&pool, &user, &run).await;
+    crate::server::run::cleanup_run_session_fixture(&pool, &user, &session).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
 async fn db_multi_user_sessions_keep_provider_capacity_isolated_and_reusable() {
@@ -13751,27 +13877,8 @@ async fn db_multi_user_sessions_keep_provider_capacity_isolated_and_reusable() {
     );
     let llm = spawn_gated_terminal_test_llm().await;
 
-    let authorized_request = |message: &str, session_id: &str| {
-        let mut request = prepared_test_request(message);
-        request.session_id = Some(session_id.to_string());
-        request.provider_runtime_authorized = true;
-        request.admitted_model_execution = None;
-        request.runtime_auth = Some(RuntimeAuthRequest {
-            authorization: "Bearer gated-test-provider".to_string(),
-        });
-        request.capability_descriptors =
-            Some(astra_services::runs::RuntimeCapabilityDescriptorsRequest {
-                model_gateway: Some(test_runtime_descriptor(
-                    "gated-test-gateway",
-                    "model_gateway",
-                    &format!("{}/chat/completions", llm.base_url),
-                )),
-                ..Default::default()
-            });
-        request.execution_policy.skill_auto_route =
-            astra_services::runs::SkillAutoRouteExecutionPolicy::Disabled;
-        request
-    };
+    let authorized_request =
+        |message: &str, session_id: &str| gated_chat_request(&llm, message, session_id);
 
     let blocked_stream = ok(tokio::time::timeout(
         Duration::from_secs(5),
@@ -22792,6 +22899,7 @@ fn active_run_live_event_projection_excludes_transient_agent_activity() {
         input_wake: tokio::sync::watch::channel(-1).0,
         guidance_wake: tokio::sync::watch::channel(-1).0,
         live_tx: None,
+        live_text: None,
         attached_event_tx: None,
         waiting_for: None,
         execution_live: true,
@@ -23240,6 +23348,7 @@ fn merge_cancelled_run_events_preserves_order_and_usage() {
         input_wake: tokio::sync::watch::channel(-1).0,
         guidance_wake: tokio::sync::watch::channel(-1).0,
         live_tx: None,
+        live_text: None,
         attached_event_tx: None,
         waiting_for: None,
         execution_live: false,

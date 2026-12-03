@@ -1836,6 +1836,190 @@ async fn db_manual_pause_discards_losing_evaluation_from_live_and_replay() {
     paused_evaluation_journey(Some(astra_core::SharedPool::new(&settings).await.unwrap())).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires disposable MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
+async fn db_chat_action_recovers_after_the_original_http_response_is_lost() {
+    use astra_server_types::CHAT_ACTION_HEADER;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    init_env();
+    let settings = test_support::require_db_it_env();
+    let catalog =
+        std::env::var("ASTRA_DATABASE_BOOTSTRAP_CATALOG").unwrap_or_else(|_| "mysql".into());
+    astra_services::ensure_core_schema(&settings, &catalog)
+        .await
+        .unwrap();
+    let pool = astra_core::SharedPool::new(&settings).await.unwrap();
+    let session = format!("action-recovery-{}", uuid::Uuid::new_v4());
+    let action = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO agent_sessions (session_id,user_id,agent_id,title,status,metadata,created_at,updated_at) VALUES (?,?,'run-test-agent','action recovery','active','{}',NOW(6),NOW(6))")
+        .bind(&session).bind(USER_ID).execute(pool.get()).await.unwrap();
+    const MESSAGE: &str = "Return the response from the original action.";
+    const ANSWER: &str = "The response was recovered.";
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gateway = ProviderGateway::start(vec![ProviderScript::new(
+        "one inference for the persisted action",
+        |request| primary_request_for(request, MESSAGE),
+        vec![ProviderResponse::Stream {
+            content_type: "text/event-stream",
+            chunks: vec![
+                format!("data: {}\n\n", json!({"id":"action","model":"test-model","choices":[{"index":0,"delta":{"content":ANSWER},"finish_reason":null}]})).into_bytes(),
+                format!("data: {}\n\n", json!({"id":"action","model":"test-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})).into_bytes(),
+                b"data: [DONE]\n\n".to_vec(),
+            ],
+            release_before_chunk: Some((1, release.clone())),
+        }],
+    )]).await;
+    let models = Arc::new(TestModelService {
+        judgment_base_url: Some(format!("{}/v1", gateway.base_url)),
+    });
+    let base = AppState::new(ServiceInfo::default(), Arc::new(StubHealth))
+        .with_auth_service(Arc::new(StubAuth))
+        .with_session_service(Arc::new(StubSession));
+    let store = Arc::new(
+        astra_services::DatabaseRunStateStore::new(pool.clone())
+            .with_owner_pod_id("chat-action-http-owner"),
+    );
+    let lifecycle = astra_runtime::AgenticRunLifecycleService::new(
+        settings,
+        test_fernet_encryptor("web-e2e-fernet-key-32-chars!!!"),
+        base.edge_callback_ledger(),
+        astra_runtime::RunEngine::new(store),
+    );
+    let lifecycle = astra_runtime::server::provider_test_support::configure_workspace_provider(
+        lifecycle,
+        Arc::new(tempfile::tempdir().unwrap()),
+        "chat-action-http-executor",
+    )
+    .with_pool(pool.clone())
+    .with_model_service(models)
+    .with_auxiliary_event_writer(Arc::new(NoopAuxiliaryEventWriter));
+    let app = build_app(base.with_run_lifecycle_service(Arc::new(lifecycle)));
+
+    // A real socket sends the first POST. Hold its response before returning
+    // HTTP headers so the client can lose the entire admission acknowledgement.
+    let claim_finished = Arc::new(tokio::sync::Notify::new());
+    let release_response = Arc::new(tokio::sync::Notify::new());
+    let held_app = app.clone().layer(axum::middleware::from_fn({
+        let claim_finished = claim_finished.clone();
+        let release_response = release_response.clone();
+        move |request: Request<Body>, next: axum::middleware::Next| {
+            let claim_finished = claim_finished.clone();
+            let release_response = release_response.clone();
+            async move {
+                let result = next.run(request).await;
+                claim_finished.notify_one();
+                release_response.notified().await;
+                result
+            }
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, held_app).await.unwrap();
+    });
+    let body = normalize_chat_stream_payload(json!({
+        "message":MESSAGE, "session_id":session, "client_action_id":action,
+        "context":{"edge_profile":{"git_branch":"original","environment_volatile":"clean"}},
+        "model_selection":{"offering_id":DEFAULT_MODEL_OFFERING_ID},
+        "execution_policy":{"turn_intent":"fixed_default","skill_auto_route":"disabled"}
+    }));
+    let mut producer = tokio::net::TcpStream::connect(address).await.unwrap();
+    let payload = body.to_string();
+    let request = format!(
+        "POST /chat/stream HTTP/1.1\r\nHost: {address}\r\nAuthorization: {TOKEN}\r\nx-astra-e2e-test-secret: {SECRET}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    producer.write_all(request.as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), claim_finished.notified())
+        .await
+        .expect("first POST must reach the durable admission");
+    drop(producer);
+    release_response.notify_one();
+
+    let read_error = |response: axum::response::Response| async move {
+        let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let wire = String::from_utf8(bytes.to_vec()).unwrap();
+        wire.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|json| serde_json::from_str::<Value>(json).ok())
+            .find(|event| event["type"] == "error")
+            .unwrap_or_else(|| panic!("expected an error frame, received {wire}"))
+    };
+    let mut refreshed = body.clone();
+    refreshed["context"]["edge_profile"]["git_branch"] = json!("new-branch");
+    refreshed["context"]["edge_profile"]["environment_volatile"] = json!("modified");
+    let duplicate = read_error(chat_stream_start(&app, refreshed).await).await;
+    assert_eq!(
+        duplicate["error_code"], "chat_action_admitted",
+        "{duplicate}"
+    );
+    let mut changed = body.clone();
+    changed["message"] = json!("This payload belongs to a different action.");
+    let conflict = read_error(chat_stream_start(&app, changed).await).await;
+    assert_eq!(conflict["error_code"], "idempotency_mismatch");
+
+    let observe = |scope: &str| {
+        Request::builder()
+            .uri(format!(
+                "/chat/runs/{action}/stream?action_session_id={scope}"
+            ))
+            .header("authorization", TOKEN)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let foreign_session =
+        read_error(app.clone().oneshot(observe("other-session")).await.unwrap()).await;
+    assert_eq!(foreign_session["error_code"], "chat_action_not_visible");
+    let response = app.clone().oneshot(observe(&session)).await.unwrap();
+    assert_eq!(response.headers()[CHAT_ACTION_HEADER], action.to_string());
+    let (mut rx, reader) = spawn_sse_reader(response.into_body()).await;
+    let identity = wait_for_sse(&mut rx, "session_info", 10).await;
+    assert_eq!(identity["session_id"], session);
+    assert_eq!(
+        identity["run_id"],
+        astra_services::runs::RunStartIdempotency::chat_action_run_id(USER_ID, &session, action)
+    );
+    let preview = wait_for_sse(&mut rx, "text_snapshot", 10).await;
+    assert_eq!(preview["text"], ANSWER);
+    release.notify_one();
+    let events = tokio::time::timeout(Duration::from_secs(20), reader)
+        .await
+        .unwrap()
+        .unwrap();
+    let terminals = find_event_type(&events, "run_finished");
+    assert_eq!(terminals.len(), 1);
+    assert_eq!(terminals[0]["status"], "completed");
+    assert_eq!(
+        terminals[0]["tool_ledger_receipt"]["run_id"],
+        identity["run_id"]
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "text_done" && event["full_text"] == ANSWER)
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["type"] == "turn_complete" || event["type"] == "tool_request")
+    );
+    let runs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM agent_runs WHERE user_id=? AND session_id=?")
+            .bind(USER_ID)
+            .bind(&session)
+            .fetch_one(pool.get())
+            .await
+            .unwrap();
+    assert_eq!(runs, 1);
+    gateway.assert_complete();
+    server.abort();
+}
+
 async fn paused_evaluation_journey(pool: Option<astra_core::SharedPool>) {
     use futures_util::FutureExt;
     init_env();

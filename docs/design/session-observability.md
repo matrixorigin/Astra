@@ -552,6 +552,31 @@ Actual append/durability failures, uncertain settlement and invalid continuation
 still fail closed. The stdio app-server requires durable local thread
 continuation and rejects this policy before admitting a turn.
 
+## Recovering a stdio chat action
+
+A frontend can submit a bound chat turn with a version 4 `actionId`. The
+app-server uses that ID for its RPC turn and passes it to `POST /chat/stream`.
+An admitted Run is keyed by the authenticated user, Session, and action. The
+Server compares the request with the existing admission and accepts at most one
+executor. Workspace observations such as Git branch and dirty state may change
+between attempts. The winner retains the context that arrived with its request.
+
+The frontend owns its local outbox. It saves each queued draft before dispatch
+and keeps its frozen input and action ID until the Server confirms settlement.
+After a process restart it invokes `turn/observe` with the original `threadId`
+and `actionId`. The app-server uses the existing durable Run stream and its
+cursor. `turn/admitted` confirms the binding, `turn/status` reports connection
+or stop progress, and `turn/completed` carries the Run result. A
+`turn/deferred` notification retires a local attempt while keeping its action
+pending. An action that is not yet visible may be resubmitted under the same ID.
+
+Reconnect uses a read-only stream. Indexed terminal facts and final text can be
+replayed across Server owners. The owner pod can also supply a bounded live
+text preview without storing token deltas. A pending Stop targets the exact Run
+only after the Server establishes its binding. A temporarily missing Run
+leaves Stop pending. An incomplete tool ledger leaves the related effects
+unconfirmed while the recovered answer remains available.
+
 ## User-facing diagnostics
 
 The stdio app-server forwards system diagnostics as `warning` notifications

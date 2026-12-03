@@ -619,6 +619,40 @@ pub(crate) async fn stream_run_handler(
         }
     };
 
+    let (run_id, action) = if let Some(session_id) = query.action_session_id.as_deref() {
+        let action_id = uuid::Uuid::parse_str(&run_id)
+            .ok()
+            .filter(|id| id.get_version_num() == 4);
+        let Some(action_id) = action_id.filter(|_| {
+            !principal.is_provider_authorized_request()
+                && !query.replay_only
+                && !query.reconcile_pause
+                && astra_services::validate_persisted_session_id(session_id).is_ok()
+        }) else {
+            return sse_error_response_from_error_with_request_id(
+                StatusCode::BAD_REQUEST,
+                error_response_coded(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid chat action observation",
+                    "chat_action_invalid",
+                )
+                .1
+                .0,
+                request_id.as_deref(),
+            );
+        };
+        (
+            astra_services::runs::RunStartIdempotency::chat_action_run_id(
+                &principal.user.user_id,
+                session_id,
+                action_id,
+            ),
+            Some((session_id, action_id)),
+        )
+    } else {
+        (run_id, None)
+    };
+
     if let Err((status, error)) = authorize_provider_run_session(&state, &principal, &run_id).await
     {
         return sse_error_response_from_error_with_context(
@@ -703,14 +737,16 @@ pub(crate) async fn stream_run_handler(
         return sse_run_response_body(Body::from_stream(stream));
     }
 
-    match state
+    let mut response = match state
         .execution
         .run_lifecycle_service
         .stream_run_live(
             run_id.clone(),
             principal.user.user_id,
             query.last_index,
-            if query.reconcile_pause {
+            if action.is_some() {
+                RunAttachmentMode::ChatAction
+            } else if query.reconcile_pause {
                 RunAttachmentMode::ReconcilePause
             } else {
                 RunAttachmentMode::UntilPause
@@ -718,7 +754,11 @@ pub(crate) async fn stream_run_handler(
         )
         .await
     {
-        Ok(mut stream) => {
+        Ok(mut stream)
+            if action.is_none_or(|(session_id, _)| {
+                stream.session_id == session_id && stream.run_id == run_id
+            }) =>
+        {
             if let Some(event_rx) = stream.event_rx.take() {
                 crate::server::http_helpers::sse_run_stream_response(
                     stream.session_id,
@@ -741,6 +781,27 @@ pub(crate) async fn stream_run_handler(
                 crate::server::http_helpers::sse_replay_response(events, through)
             }
         }
+        Ok(_) => sse_error_response_from_error_with_request_id(
+            StatusCode::NOT_FOUND,
+            error_response(StatusCode::NOT_FOUND, "Run not found").1.0,
+            request_id.as_deref(),
+        ),
+        Err((StatusCode::NOT_FOUND, _)) if action.is_some() => {
+            sse_error_response_from_error_with_context(
+                StatusCode::NOT_FOUND,
+                error_response_coded(
+                    StatusCode::NOT_FOUND,
+                    "Chat action is not visible",
+                    "chat_action_not_visible",
+                )
+                .1
+                .0,
+                SseErrorContext {
+                    request_id: request_id.as_deref(),
+                    ..SseErrorContext::default()
+                },
+            )
+        }
         Err((status, error)) => sse_error_response_from_error_with_context(
             status,
             error.0,
@@ -750,7 +811,15 @@ pub(crate) async fn stream_run_handler(
                 ..SseErrorContext::default()
             },
         ),
+    };
+    if let Some((_, action_id)) = action {
+        response.headers_mut().insert(
+            astra_server_types::CHAT_ACTION_HEADER,
+            axum::http::HeaderValue::from_str(&action_id.to_string())
+                .expect("UUID is a valid header value"),
+        );
     }
+    response
 }
 
 pub(crate) async fn get_run_execution_settlement_handler(

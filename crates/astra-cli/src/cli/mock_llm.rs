@@ -30,6 +30,8 @@ pub enum MockScenario {
     ForegroundThenQuestion,
     /// Agent delays 3s before responding (tests timeout/progress display).
     Slow,
+    /// A Server-owned Run loses its execution stream after the first output.
+    InterruptedStream,
     /// Root activates and launches one asynchronous child, then acknowledges its launch receipt.
     AgentThenComplete,
     /// Server launches three slots; tests release the same stream after observing the active run.
@@ -45,6 +47,7 @@ impl MockScenario {
             Self::BackgroundThenQuestion => "background shell, then a user decision",
             Self::ForegroundThenQuestion => "foreground shell, then a user decision",
             Self::Slow => "3s delay before response (tests progress display)",
+            Self::InterruptedStream => "stream interrupted after partial output",
             Self::AgentThenComplete => "one asynchronous child agent, then launch acknowledgement",
             Self::FanoutThenComplete => "Server-owned three-slot fanout with streamed completion",
             Self::FanoutPartialThenComplete => {
@@ -393,6 +396,8 @@ struct ServerState {
     received_requests: Arc<Mutex<Vec<Value>>>,
     issued_tool_requests: Arc<Mutex<Vec<IssuedToolRequestIdentity>>>,
     tool_results: Arc<Mutex<Vec<Value>>>,
+    lose_next_tool_ack: Arc<AtomicBool>,
+    tool_result_retries: Arc<AtomicU32>,
     completed_fanout_children: Arc<AtomicU8>,
     cancellation_requests: Arc<Mutex<Vec<String>>>,
     completed_slow_runs: Arc<Mutex<Vec<String>>>,
@@ -872,6 +877,47 @@ async fn handle_chat_turn(
         return orchestration_response(state, request_body);
     }
 
+    if state.scenario == MockScenario::InterruptedStream {
+        use futures_util::StreamExt;
+        // Exercise a genuine rejected admission with no Run or session_info.
+        if turn == 1 && request_body["message"] == "wait for the session slot" {
+            let error = sse_line(&serde_json::json!({
+                "type": "error",
+                "message": "session already has an active run",
+                "http_status": 409,
+                "error_code": "session_execution_slot_occupied",
+                "metadata": {"admission_state":"rejected"}
+            }));
+            return Response::builder()
+                .header("content-type", "text/event-stream")
+                .header(
+                    astra_server_types::AGENT_INTERACTION_API_MAJOR_HEADER,
+                    astra_server_types::AGENT_INTERACTION_API_MAJOR,
+                )
+                .body(axum::body::Body::from(error))
+                .unwrap();
+        }
+        let prefix = format!("{}{}", session_info("mock-run-1"), text_delta("partial"));
+        let stream = futures_util::stream::once(async move { Ok::<_, std::io::Error>(prefix) })
+            .chain(futures_util::stream::once(async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                Err::<String, _>(std::io::Error::other("fixture disconnected"))
+            }));
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .header(
+                astra_server_types::CHAT_ACTION_HEADER,
+                request_body["client_action_id"].as_str().unwrap(),
+            )
+            .header(
+                astra_server_types::AGENT_INTERACTION_API_MAJOR_HEADER,
+                astra_server_types::AGENT_INTERACTION_API_MAJOR,
+            )
+            .body(axum::body::Body::from_stream(stream))
+            .expect("fixture stream");
+    }
+
     let sse_body = match state.scenario {
         MockScenario::AgentThenComplete
         | MockScenario::FanoutThenComplete
@@ -899,6 +945,7 @@ async fn handle_chat_turn(
                 .push(format!("mock-run-{turn}"));
             body
         }
+        MockScenario::InterruptedStream => unreachable!("interrupted fixture returned above"),
     };
     // Callback authority is the exact request identity this mock emitted,
     // rather than a second scenario-name allowlist that can drift from the
@@ -1089,11 +1136,20 @@ async fn handle_tool_result(
                     ),
                 ));
             }
+            state.tool_result_retries.fetch_add(1, Ordering::Relaxed);
         } else {
             if records.len() == MAX_RECORDED_TOOL_RESULTS {
                 records.remove(0);
             }
             records.push(value);
+            if state.lose_next_tool_ack.swap(false, Ordering::AcqRel) {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    axum::Json(serde_json::json!({
+                        "error": "callback response lost after the receipt was recorded"
+                    })),
+                ));
+            }
         }
     }
     state.callback_ready.notify_waiters();
@@ -1225,6 +1281,7 @@ async fn handle_cancel_run(
             | MockScenario::BackgroundThenQuestion
             | MockScenario::ForegroundThenQuestion
     ) && run_id == "mock-run-tool"
+        || (state.scenario == MockScenario::InterruptedStream && run_id == "mock-run-1")
     {
         state
             .cancellation_requests
@@ -1394,6 +1451,8 @@ pub struct MockLlmServer {
     pub base_url: String,
     received_requests: Arc<Mutex<Vec<Value>>>,
     tool_results: Arc<Mutex<Vec<Value>>>,
+    lose_next_tool_ack: Arc<AtomicBool>,
+    tool_result_retries: Arc<AtomicU32>,
     completed_fanout_children: Arc<AtomicU8>,
     cancellation_requests: Arc<Mutex<Vec<String>>>,
     held_response_release: Option<Arc<tokio::sync::Notify>>,
@@ -1459,6 +1518,8 @@ impl MockLlmServer {
         let received_requests = Arc::new(Mutex::new(Vec::new()));
         let issued_tool_requests = Arc::new(Mutex::new(Vec::new()));
         let tool_results = Arc::new(Mutex::new(Vec::new()));
+        let lose_next_tool_ack = Arc::new(AtomicBool::new(false));
+        let tool_result_retries = Arc::new(AtomicU32::new(0));
         let completed_fanout_children = Arc::new(AtomicU8::new(0));
         let cancellation_requests = Arc::new(Mutex::new(Vec::new()));
         let held_response_release = hold_response.then(|| Arc::new(tokio::sync::Notify::new()));
@@ -1471,6 +1532,8 @@ impl MockLlmServer {
             received_requests: received_requests.clone(),
             issued_tool_requests,
             tool_results: tool_results.clone(),
+            lose_next_tool_ack: lose_next_tool_ack.clone(),
+            tool_result_retries: tool_result_retries.clone(),
             completed_fanout_children: completed_fanout_children.clone(),
             cancellation_requests: cancellation_requests.clone(),
             completed_slow_runs: Arc::new(Mutex::new(Vec::new())),
@@ -1520,6 +1583,8 @@ impl MockLlmServer {
             base_url,
             received_requests,
             tool_results,
+            lose_next_tool_ack,
+            tool_result_retries,
             completed_fanout_children,
             cancellation_requests,
             held_response_release,
@@ -1547,6 +1612,14 @@ impl MockLlmServer {
     /// Return the bounded callback bodies accepted by the mock server.
     /// Server-owned turns deliver tool outcomes through `/tools/result`, not
     /// through client-supplied conversation history.
+    pub fn lose_next_tool_result_ack(&self) {
+        self.lose_next_tool_ack.store(true, Ordering::Release);
+    }
+
+    pub fn tool_result_retries(&self) -> u32 {
+        self.tool_result_retries.load(Ordering::Acquire)
+    }
+
     pub fn tool_results(&self) -> Vec<Value> {
         self.tool_results
             .lock()

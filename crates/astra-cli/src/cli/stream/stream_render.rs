@@ -215,7 +215,7 @@ fn server_tool_terminal_execution_fact(
     })
 }
 
-fn server_tool_completion_is_authoritative(
+pub(crate) fn server_tool_completion_is_authoritative(
     event: &Value,
     tool: &str,
     output: &str,
@@ -596,7 +596,7 @@ fn server_tool_event_is_execution_evidence(event: &Value) -> bool {
     )
 }
 
-fn server_tool_start_fields(event: &Value) -> Option<(Option<String>, String, Value)> {
+pub(crate) fn server_tool_start_fields(event: &Value) -> Option<(Option<String>, String, Value)> {
     let nested = event.get("tool_call").and_then(Value::as_object);
     let function = nested
         .and_then(|call| call.get("function"))
@@ -674,7 +674,7 @@ fn normalized_fanout_start_status(event: &Value, output: &str) -> String {
     }
 }
 
-fn server_tool_completion_output(event: &Value) -> String {
+pub(crate) fn server_tool_completion_output(event: &Value) -> String {
     // Some transport projections reserve `output` but leave it null while
     // carrying the canonical receipt in `result`. Presence is not evidence:
     // select the first meaningful payload so a null compatibility field
@@ -712,11 +712,15 @@ fn server_tool_completion_id(event: &Value) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn normalized_server_tool_completion_status(state: &ServerToolCallState, event: &Value) -> String {
-    if state.name == "agent_fanout"
-        && state.args.get("action").and_then(Value::as_str) == Some("start")
-    {
-        normalized_fanout_start_status(event, &server_tool_completion_output(event))
+pub(crate) fn normalized_server_tool_completion_status(
+    tool: &str,
+    args: &Value,
+    event: &Value,
+    output: &str,
+) -> String {
+    if tool == "agent_fanout" && args["action"] == "start" {
+        // The launch can succeed while the group it created is still running.
+        normalized_fanout_start_status(event, output)
     } else {
         server_tool_completion_status(event)
     }
@@ -2920,10 +2924,17 @@ impl CliSseObserver<'_> {
         if self.server_tool_completed_ids.contains(&id) {
             if let Some(expected) = self.server_tool_completed_terminals.get(&id) {
                 let state = self.server_tool_completed_calls.get(&id);
-                let status = state
-                    .map(|state| normalized_server_tool_completion_status(state, event))
-                    .unwrap_or_else(|| server_tool_completion_status(event));
                 let output = server_tool_completion_output(event);
+                let status = state
+                    .map(|state| {
+                        normalized_server_tool_completion_status(
+                            &state.name,
+                            &state.args,
+                            event,
+                            &output,
+                        )
+                    })
+                    .unwrap_or_else(|| server_tool_completion_status(event));
                 let tool = state
                     .map(|state| state.name.as_str())
                     .or_else(|| event.get("tool").and_then(Value::as_str))
@@ -2990,17 +3001,8 @@ impl CliSseObserver<'_> {
             self.server_tool_calls.insert(id, state);
             return;
         }
-        let status = if state.name == "agent_fanout"
-            && state.args.get("action").and_then(Value::as_str) == Some("start")
-        {
-            // For an accepted control action, receipt lifecycle values such
-            // as `launched`/`running` mean the launch call succeeded. A
-            // typed non-executed/unknown envelope instead owns its explicit
-            // terminal status and must not be flattened to generic failure.
-            normalized_fanout_start_status(event, &output)
-        } else {
-            server_tool_completion_status(event)
-        };
+        let status =
+            normalized_server_tool_completion_status(&state.name, &state.args, event, &output);
         let duration_ms = event
             .get("duration_ms")
             .and_then(Value::as_u64)

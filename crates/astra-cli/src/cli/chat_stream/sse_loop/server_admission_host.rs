@@ -238,6 +238,7 @@ impl Drop for SandboxPolicyGuard<'_> {
 
 /// Client dependencies for one Server execution stream and its local callbacks.
 pub(crate) struct CliServerAdmissionHost<'a> {
+    pub client_action_id: Option<uuid::Uuid>,
     /// Sticky request-local evidence that admission dispatch may have begun.
     pub attached_session_cursor: Option<(
         &'a mut astra_turn_types::SessionCursorV1,
@@ -944,6 +945,7 @@ impl CliServerAdmissionHost<'_> {
         macro_rules! fetch_turn_sse {
             () => {
                 fetch_chat_turn_sse(ChatTurnSseFetchRequest {
+                    client_action_id: self.client_action_id,
                     attached_session_cursor: self
                         .attached_session_cursor
                         .as_ref()

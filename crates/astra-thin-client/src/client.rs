@@ -31,7 +31,7 @@ use crate::protocol::{
     SessionUpdateRequest, StreamEvent, ToolInteractionRequest, ToolResultRequest,
     UserPromptRespondRequest,
 };
-use crate::sse::SseParser;
+use crate::sse::{RunStreamFrame, SseParser};
 use crate::work::{WorkCatalogCursorV1, WorkCatalogPageV1, WorkTaskGraphPageV2};
 
 const HTTP_STREAM_CONNECT_TIMEOUT_SECS: u64 = 60;
@@ -118,6 +118,19 @@ fn sse_response_events(
     resp: Response,
     max_frame_bytes: Option<usize>,
 ) -> impl Stream<Item = Result<StreamEvent, ThinClientError>> + Send + 'static {
+    sse_response_frames(resp, max_frame_bytes).filter_map(|frame| {
+        std::future::ready(match frame {
+            Ok(RunStreamFrame::Event(event)) => Some(crate::protocol::classify_stream_event(event)),
+            Ok(RunStreamFrame::End { .. }) => None,
+            Err(error) => Some(Err(error)),
+        })
+    })
+}
+
+fn sse_response_frames(
+    resp: Response,
+    max_frame_bytes: Option<usize>,
+) -> impl Stream<Item = Result<RunStreamFrame, ThinClientError>> + Send + 'static {
     stream! {
         let mut parser = max_frame_bytes.map_or_else(SseParser::new, SseParser::with_max_frame_bytes);
         let mut byte_stream = resp.bytes_stream();
@@ -131,7 +144,7 @@ fn sse_response_events(
             };
             let mut input = chunk.as_ref();
             while !input.is_empty() {
-                match parser.next_event(&mut input) {
+                match parser.next_wire_frame(&mut input) {
                     Ok(Some(event)) => {
                         yield Ok(event);
                     }
@@ -146,7 +159,7 @@ fn sse_response_events(
                 break;
             }
         }
-        match parser.finish() {
+        match parser.finish_wire_frame() {
             Ok(Some(event)) => yield Ok(event),
             Ok(None) => {},
             Err(error) => yield Err(error),
@@ -2332,6 +2345,56 @@ impl ThinClient {
         bearer_override: Option<&str>,
     ) -> impl Stream<Item = Result<StreamEvent, ThinClientError>> + Send + '_ {
         self.stream_run_with_replay(run_id, last_index, bearer_override, true)
+    }
+
+    /// Observe the Run claimed by this action in its Session. Keep wire indexes
+    /// even for presentation events this client does not interpret.
+    pub fn observe_chat_action(
+        &self,
+        id: &str,
+        action_session_id: &str,
+        next_index: u32,
+        token: &str,
+    ) -> impl Stream<Item = Result<RunStreamFrame, ThinClientError>> + Send + '_ {
+        let id = id.to_owned();
+        let action_session_id = action_session_id.to_owned();
+        let token = token.to_owned();
+        stream! {
+            let request = async {
+                if !paths::is_safe_path_segment(&id) {
+                    return Err(ThinClientError::InvalidInput("invalid Run observation identifier".into()));
+                }
+                let url = self.url(&paths::chat_run_stream(&id))?;
+                let response = self.http_stream.get(url)
+                    .query(&[("last_index", next_index)])
+                    .query(&[("action_session_id", &action_session_id)])
+                    .headers(self.auth_headers_for(Some(&token)).await?)
+                    .send().await?;
+                if !response.status().is_success() {
+                    return Err(Self::bounded_api_error(response, tokio::time::Instant::now() + Duration::from_secs(1)).await);
+                }
+                Ok(response)
+            };
+            let response = match request.await {
+                Ok(response) => response,
+                Err(error) => { yield Err(error); return; }
+            };
+            let bound = response.headers().get(astra_server_types::CHAT_ACTION_HEADER)
+                    .and_then(|value| value.to_str().ok()) == Some(id.as_str());
+            // A canonical answer can be larger than a progress frame. Use
+            // the existing Context batch limit plus the SSE envelope.
+            let limit = astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_BATCH_BYTES as usize + 1024;
+            let mut events = Box::pin(sse_response_frames(response, Some(limit)));
+            while let Some(frame) = events.next().await {
+                if !bound && matches!(&frame, Ok(RunStreamFrame::Event(event))
+                    if event["type"] != "error" || event["error_code"] == "chat_action_not_visible"
+                ) {
+                    yield Err(ThinClientError::SseParse("Server did not confirm the requested chat action".into()));
+                    return;
+                }
+                yield frame;
+            }
+        }.boxed()
     }
 
     fn stream_run_with_replay(

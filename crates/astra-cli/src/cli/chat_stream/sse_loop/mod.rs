@@ -556,6 +556,7 @@ async fn stream_chat_sse_inner(
 
     // ─── Build host + state ──────────────────────────────────────────────
     let mut host = CliServerAdmissionHost {
+        client_action_id: p.client_action_id,
         attached_session_cursor: p.attached_session_cursor.take(),
         server_admission_dispatched,
         prior_admission_ambiguous: false,

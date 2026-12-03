@@ -96,6 +96,7 @@ pub type ChatSessionCreation<'a> = futures_util::future::BoxFuture<
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunAttachmentMode {
     UntilPause,
+    ChatAction,
     Follow,
     ReconcilePause,
 }
@@ -1266,6 +1267,7 @@ impl WorkInvocationAttribution {
 pub enum RunStartIdempotencyKind {
     ProviderTask,
     WorkTurn,
+    ChatAction,
 }
 
 /// Selects who owns model choice for one internal run-start request.
@@ -1295,6 +1297,23 @@ pub struct RunStartIdempotency {
 }
 
 impl RunStartIdempotency {
+    /// Resolve an interactive action in the authenticated account and Session.
+    /// The global Run key prevents a second admission of that action.
+    pub fn chat_action_run_id(user_id: &str, session_id: &str, action_id: Uuid) -> String {
+        let mut digest = Sha256::new();
+        digest.update(b"astra.chat-action.v1\0");
+        for component in [
+            user_id.as_bytes(),
+            session_id.as_bytes(),
+            action_id.as_bytes(),
+        ] {
+            digest.update((component.len() as u64).to_be_bytes());
+            digest.update(component);
+        }
+        let digest = format!("{:x}", digest.finalize());
+        format!("act_{}", &digest[..60])
+    }
+
     pub fn new(
         kind: RunStartIdempotencyKind,
         run_id: impl Into<String>,
@@ -27844,6 +27863,7 @@ const EXTERNAL_CLIENT_ALLOWLIST: &[&str] = &[
     // Streaming assistant content.
     "text_delta",
     "text_done",
+    "text_snapshot",
     "thinking_delta",
     "thinking_done",
     "reasoning_delta",
@@ -28118,6 +28138,21 @@ fn terminal_error_code_from_transition(
         .or_else(|| terminal_error_code_from_message(status, error_message))
 }
 
+fn validated_tool_ledger_receipt(
+    data: &serde_json::Map<String, serde_json::Value>,
+) -> Option<&serde_json::Value> {
+    let value = data.get("tool_ledger_receipt")?;
+    let receipt: astra_turn_types::tool_ledger_receipt::ToolLedgerReceipt =
+        serde_json::from_value(value.clone()).ok()?;
+    (receipt.validate().is_ok()
+        && data.get("run_id").and_then(serde_json::Value::as_str) == Some(receipt.run_id.as_str())
+        && data
+            .get("owner_generation")
+            .and_then(serde_json::Value::as_u64)
+            == Some(receipt.owner_generation))
+    .then_some(value)
+}
+
 pub fn transform_run_event_for_client(event: serde_json::Value) -> serde_json::Value {
     // Already-client-ready shape (`{"type": ..., ...}`): allowlist the
     // `type` value. Drop anything not explicitly safe for external
@@ -28152,6 +28187,16 @@ pub fn transform_run_event_for_client(event: serde_json::Value) -> serde_json::V
                 project_stream_gap(event)
             } else if is_execution_binding {
                 project_execution_binding(event)
+            } else if client_type == "run_finished" {
+                let valid_receipt = event
+                    .as_object()
+                    .and_then(validated_tool_ledger_receipt)
+                    .is_some();
+                let mut event = event;
+                if !valid_receipt && let Some(data) = event.as_object_mut() {
+                    data.remove("tool_ledger_receipt");
+                }
+                event
             } else {
                 event
             };
@@ -28435,6 +28480,12 @@ pub fn transform_run_event_for_client(event: serde_json::Value) -> serde_json::V
                     "waiting_for",
                 ] {
                     insert_if_present(obj, &data, key);
+                }
+                // C0 already persists the exact tool ledger with the terminal.
+                // Preserve that proof on replay without granting it to another
+                // run or generation (or manufacturing a live turn_complete).
+                if let Some(value) = validated_tool_ledger_receipt(&data) {
+                    obj.insert("tool_ledger_receipt".to_string(), value.clone());
                 }
                 if let Some(mut interruption) = data
                     .get("interruption")
@@ -45561,6 +45612,50 @@ mod tests {
             json!({"event_type":"text_done", "data":{"full_text":"all"}}),
         );
         assert!(event.get("partial").is_none());
+    }
+
+    #[test]
+    fn terminal_replay_exposes_only_the_matching_valid_tool_ledger_receipt() {
+        let receipt = astra_turn_types::tool_ledger_receipt::ToolLedgerReceipt::empty("run-1", 7);
+        let valid = json!(receipt);
+        for (run_id, generation, ledger, expected) in [
+            ("run-1", json!(7), valid.clone(), true),
+            ("other-run", json!(7), valid.clone(), false),
+            ("run-1", json!(8), valid.clone(), false),
+            ("run-1", json!(null), valid.clone(), false),
+            ("run-1", json!(7), json!({"run_id":"run-1"}), false),
+            (
+                "run-1",
+                json!(7),
+                json!({
+                    "run_id":"run-1", "owner_generation":7, "attempted":1,
+                    "terminal":0, "unresolved":1, "result_classes":valid["result_classes"],
+                    "watermark":0, "ledger_root":valid["ledger_root"],
+                    "consistent":true, "digest":valid["digest"]
+                }),
+                false,
+            ),
+        ] {
+            let data = json!({"run_id":run_id, "owner_generation":generation,
+                "status":"completed", "tool_ledger_receipt":ledger});
+            let mut client_event = data.clone();
+            client_event["type"] = json!("run_finished");
+            for event in [
+                json!({"event_type":"run_finished", "index":42, "data":data}),
+                client_event,
+            ] {
+                let event = transform_run_event_for_client(event);
+                assert_eq!(event["type"], "run_finished");
+                assert_eq!(
+                    event.get("tool_ledger_receipt").is_some(),
+                    expected,
+                    "{event}"
+                );
+                if expected {
+                    assert_eq!(event["tool_ledger_receipt"], valid);
+                }
+            }
+        }
     }
 
     #[test]

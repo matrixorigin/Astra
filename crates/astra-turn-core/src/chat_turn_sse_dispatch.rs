@@ -520,6 +520,16 @@ pub enum DurableRunTerminalStatus {
 }
 
 impl DurableRunTerminalStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+            Self::Delegated => "delegated",
+            Self::Paused => "paused",
+        }
+    }
+
     pub fn from_wire(value: &str) -> Option<Self> {
         match value {
             "completed" => Some(Self::Completed),
@@ -5810,33 +5820,26 @@ mod tests {
     }
 
     #[test]
-    fn text_done_replaces_a_divergent_streamed_prefix() {
-        let a_default = ChatTurnSseAccum::default();
-        let mut a = ChatTurnSseAccum {
-            full_text: "already set".to_string(),
-            ..a_default
-        };
-        let effects = dispatch_chat_turn_sse_event_block(
-            &sse("text_done", ",\"full_text\":\"should not overwrite\""),
-            &mut a,
-            &mut vec![],
-        );
-        assert_eq!(a.full_text, "should not overwrite");
-        assert!(
-            effects.is_empty(),
-            "text_done after streamed deltas must not duplicate the answer"
-        );
-    }
-
-    #[test]
-    fn text_done_fills_empty_full_text() {
-        let mut a = ChatTurnSseAccum::default();
-        dispatch_chat_turn_sse_event_block(
-            &sse("text_done", ",\"full_text\":\"complete response\""),
-            &mut a,
-            &mut vec![],
-        );
-        assert_eq!(a.full_text, "complete response");
+    fn text_done_repairs_the_answer_without_repeating_streamed_text() {
+        for (prefix, render_replay) in [("", true), ("divergent prefix", false)] {
+            let mut accum = ChatTurnSseAccum {
+                full_text: prefix.to_string(),
+                ..Default::default()
+            };
+            let effects = dispatch_chat_turn_sse_event_block(
+                &sse("text_done", ",\"full_text\":\"complete response\""),
+                &mut accum,
+                &mut vec![],
+            );
+            assert_eq!(accum.full_text, "complete response");
+            assert_eq!(
+                effects
+                    .iter()
+                    .any(|effect| matches!(effect, SseRenderEffect::StreamText { .. })),
+                render_replay,
+                "a replay fills an empty display but must not append to an existing prefix"
+            );
+        }
     }
 
     // ── Additional edge-case tests ─────────────────────────────────────────

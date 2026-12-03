@@ -4,6 +4,8 @@
 //! long-lived gateway integrations: JSON-RPC lines on stdin/stdout, with turn
 //! progress emitted as notifications.
 
+mod observation;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -204,7 +206,14 @@ struct TurnRequest {
     params: Value,
     developer_instructions: Option<String>,
     permission_mode: PermissionMode,
+    action_id: Option<uuid::Uuid>,
     cancel: Arc<CancellationToken>,
+}
+
+#[derive(Debug)]
+enum TurnOutcome {
+    Terminal(Value),
+    Deferred(&'static str),
 }
 
 pub(crate) async fn run_stdio_app_server(
@@ -277,7 +286,8 @@ async fn run_app_server_lines(
                         "serverInfo": {
                             "name": "astra-cli",
                             "version": env!("CARGO_PKG_VERSION"),
-                        }
+                        },
+                        "capabilities": {"resumableChatActions": true}
                     }),
                 )
                 .await?;
@@ -369,7 +379,14 @@ async fn run_app_server_lines(
                     write_response_error(&writer, id, "turn/start missing input text").await?;
                     continue;
                 };
-                let turn_id = uuid::Uuid::new_v4().to_string();
+                let action_id = match requested_action_id(&params) {
+                    Ok(action_id) => action_id,
+                    Err(error) => {
+                        write_response_error(&writer, id, error).await?;
+                        continue;
+                    }
+                };
+                let turn_id = action_id.unwrap_or_else(uuid::Uuid::new_v4).to_string();
                 let cancel = Arc::new(CancellationToken::new());
                 let requested = match requested_thread_id(&params) {
                     Ok(id) => id,
@@ -424,9 +441,64 @@ async fn run_app_server_lines(
                         params,
                         developer_instructions: turn_developer_instructions,
                         permission_mode,
+                        action_id,
                         cancel,
                     },
                 ));
+            }
+            "turn/observe" => {
+                let (thread_id, action_id) =
+                    match (requested_thread_id(&params), requested_action_id(&params)) {
+                        (Ok(Some(thread_id)), Ok(Some(action_id)))
+                            if astra_core::session_id::validate(&thread_id).is_ok() =>
+                        {
+                            (thread_id, action_id.to_string())
+                        }
+                        _ => {
+                            write_response_error(
+                                &writer,
+                                id,
+                                "turn/observe requires a valid threadId and actionId",
+                            )
+                            .await?;
+                            continue;
+                        }
+                    };
+                let stop = Arc::new(CancellationToken::new());
+                if params["stopPending"] == true {
+                    stop.cancel();
+                }
+                let admission = activate_turn(
+                    &mut *state.lock().await,
+                    "turn/observe",
+                    &thread_id,
+                    &action_id,
+                    stop.clone(),
+                );
+                if let Err(failure) = admission {
+                    write_response_failure(&writer, id, &failure).await?;
+                    continue;
+                }
+                write_response(&writer, id, serde_json::json!({"turn": {"id": action_id}})).await?;
+
+                let ctx = ctx.clone();
+                let state = state.clone();
+                let writer = writer.clone();
+                let admitted = params["admitted"] == true;
+                tokio::spawn(async move {
+                    let result = observe_saved_action(
+                        &ctx,
+                        &writer,
+                        observation::Observation {
+                            thread_id: &thread_id,
+                            action_id: &action_id,
+                            stop: &stop,
+                            admitted,
+                        },
+                    )
+                    .await;
+                    finish_turn_task(&state, &writer, &thread_id, &action_id, result).await;
+                });
             }
             "turn/interrupt" => {
                 let turn_id = {
@@ -440,10 +512,15 @@ async fn run_app_server_lines(
                         continue;
                     }
                 };
-                if let Some(turn_id) = turn_id {
-                    deny_pending_approvals_for_turn(&state, &turn_id).await;
+                if let Some(turn_id) = turn_id.as_deref() {
+                    deny_pending_approvals_for_turn(&state, turn_id).await;
                 }
-                write_response(&writer, id, serde_json::json!({"ok": true})).await?;
+                write_response(
+                    &writer,
+                    id,
+                    serde_json::json!({"ok": true, "pending": turn_id.is_some()}),
+                )
+                .await?;
             }
             "approval/respond" => {
                 let approval_id = match params
@@ -489,24 +566,26 @@ async fn execute_turn_task(ctx: ServerContext, writer: JsonWriter, request: Turn
     let state = request.state.clone();
     let turn_id = request.turn_id.clone();
     let thread_id = request.thread_id.clone();
-    if let Err(failure) = run_turn(ctx, writer.clone(), request).await {
-        let terminal_thread_id = failure
-            .canonical_session_id
-            .as_deref()
-            .unwrap_or(&thread_id);
-        let _ = write_notification(
-            &writer,
-            "error",
-            turn_failure_params(&failure, &turn_id, terminal_thread_id),
-        )
-        .await;
-        let _ = write_notification(
-            &writer,
-            "turn/completed",
-            turn_failed_params(&turn_id, terminal_thread_id, &failure),
-        )
-        .await;
+    let retrying_action = request.action_id.is_some() && request.params["retryingAction"] == true;
+    let mut result = run_turn(ctx, writer.clone(), request).await;
+    if retrying_action && let Err(error) = &result {
+        tracing::debug!(
+            code = error.code,
+            "chat action retry could not confirm the original admission"
+        );
+        result = Ok(TurnOutcome::Deferred("observation_unavailable"));
     }
+    finish_turn_task(&state, &writer, &thread_id, &turn_id, result).await;
+}
+
+async fn finish_turn_task(
+    state: &Mutex<AppState>,
+    writer: &JsonWriter,
+    thread_id: &str,
+    turn_id: &str,
+    result: Result<TurnOutcome, AppServerFailure>,
+) {
+    // Release the local owner before telling clients to drain their next turn.
     let mut guard = state.lock().await;
     if guard
         .active_turn
@@ -514,7 +593,98 @@ async fn execute_turn_task(ctx: ServerContext, writer: JsonWriter, request: Turn
         .is_some_and(|active| active.turn_id == turn_id)
     {
         guard.active_turn = None;
+        if matches!(&result, Ok(TurnOutcome::Terminal(params)) if params["refreshThread"] == true)
+            && guard.thread_id.as_deref() == Some(thread_id)
+        {
+            guard.thread_id = None;
+        }
     }
+    drop(guard);
+
+    let (method, params) = match result {
+        Ok(TurnOutcome::Terminal(params)) => ("turn/completed", params),
+        Ok(TurnOutcome::Deferred(reason)) => (
+            "turn/deferred",
+            serde_json::json!({"threadId": thread_id, "turnId": turn_id, "reason": reason}),
+        ),
+        Err(failure) => {
+            let thread_id = failure.canonical_session_id.as_deref().unwrap_or(thread_id);
+            let _ = write_notification(
+                writer,
+                "error",
+                turn_failure_params(&failure, turn_id, thread_id),
+            )
+            .await;
+            (
+                "turn/completed",
+                turn_failed_params(turn_id, thread_id, &failure),
+            )
+        }
+    };
+    let _ = write_notification(writer, method, params).await;
+}
+
+async fn observe_saved_action(
+    ctx: &ServerContext,
+    writer: &JsonWriter,
+    observation: observation::Observation<'_>,
+) -> Result<TurnOutcome, AppServerFailure> {
+    let Ok(_lease) = acquire_execution_lease(observation.thread_id) else {
+        return Ok(TurnOutcome::Deferred("observation_unavailable"));
+    };
+    observe_action_with_auth(ctx, writer, observation).await
+}
+
+async fn observe_action_with_auth(
+    ctx: &ServerContext,
+    writer: &JsonWriter,
+    observation: observation::Observation<'_>,
+) -> Result<TurnOutcome, AppServerFailure> {
+    let Ok((_, _, _, token)) = get_profile_and_token(ctx.auth_profile.as_deref()) else {
+        return Ok(TurnOutcome::Deferred("credentials_unavailable"));
+    };
+    let owner =
+        session_runtime::capture_admitted_auth_owner(&ctx.api, ctx.auth_profile.as_deref(), &token)
+            .await;
+    if owner.is_none() && crate::cli::native_auth::active().is_some() {
+        return Ok(TurnOutcome::Deferred("credentials_unavailable"));
+    }
+    follow_action(&ctx.api, writer, observation, &token, owner).await
+}
+
+async fn follow_action(
+    api: &astra_thin_client::ThinClient,
+    writer: &JsonWriter,
+    observation: observation::Observation<'_>,
+    token: &str,
+    owner: Option<CliOwnerAuthSnapshot>,
+) -> Result<TurnOutcome, AppServerFailure> {
+    let (thread_id, turn_id) = (observation.thread_id, observation.action_id);
+    match observation.follow(api, writer, token, owner).await? {
+        observation::Outcome::NotVisible => Ok(TurnOutcome::Deferred("action_not_visible")),
+        observation::Outcome::Settled { status, error } => {
+            let mut params = turn_completed_params(turn_id, thread_id, status.as_str());
+            params["refreshThread"] = Value::Bool(true);
+            if let Some(error) = error {
+                params["error"] = serde_json::json!({"message":error});
+            }
+            Ok(TurnOutcome::Terminal(params))
+        }
+    }
+}
+
+fn acquire_execution_lease(
+    thread_id: &str,
+) -> Result<astra_services::session_journal::SessionExecutionLease, AppServerFailure> {
+    use astra_services::session_journal::{SessionExecutionLease, SessionExecutionLeaseError};
+    SessionExecutionLease::try_acquire(thread_id).map_err(|error| match error {
+        SessionExecutionLeaseError::Conflict { .. } => {
+            AppServerFailure::session_execution_conflict(thread_id)
+        }
+        error => AppServerFailure::turn_failed(format!(
+            "failed to acquire session execution lease for `{thread_id}`: {error}"
+        )),
+    })
 }
 
 async fn register_edge_before_chat(
@@ -541,12 +711,19 @@ async fn register_edge_before_chat(
             Ok(Err(TurnRegistrationError::Workspace { code, message })) => {
                 Err(AppServerFailure::local_workspace(code, message))
             }
-            Ok(Err(TurnRegistrationError::Other(error))) => Err(AppServerFailure::turn_failed(
-                format!("Edge registration failed before chat: {error}"),
-            )),
-            Err(_) => Err(AppServerFailure::turn_failed(
-                "Edge registration timed out before chat",
-            )),
+            Ok(Err(TurnRegistrationError::Other(error))) => {
+                let mut failure = AppServerFailure::turn_failed(format!("Edge registration failed before chat: {error}"));
+                failure.retryable = error.is_transport() || matches!(&error,
+                    astra_thin_client::ThinClientError::Api { status, .. }
+                        if status.is_server_error() || matches!(status.as_u16(), 408 | 429)
+                );
+                Err(failure)
+            }
+            Err(_) => {
+                let mut failure = AppServerFailure::turn_failed("Edge registration timed out before chat");
+                failure.retryable = true;
+                Err(failure)
+            }
         },
     }
 }
@@ -585,7 +762,7 @@ async fn run_turn(
     ctx: ServerContext,
     writer: JsonWriter,
     request: TurnRequest,
-) -> Result<(), AppServerFailure> {
+) -> Result<TurnOutcome, AppServerFailure> {
     let TurnRequest {
         state,
         thread_id,
@@ -594,23 +771,12 @@ async fn run_turn(
         params,
         developer_instructions,
         permission_mode,
+        action_id,
         cancel,
     } = request;
 
-    let execution_lease =
-        match astra_services::session_journal::SessionExecutionLease::try_acquire(&thread_id) {
-            Ok(lease) => lease,
-            Err(astra_services::session_journal::SessionExecutionLeaseError::Conflict {
-                ..
-            }) => {
-                return Err(AppServerFailure::session_execution_conflict(&thread_id));
-            }
-            Err(error) => {
-                return Err(AppServerFailure::turn_failed(format!(
-                    "failed to acquire session execution lease for `{thread_id}`: {error}"
-                )));
-            }
-        };
+    let retrying_action = action_id.is_some() && params["retryingAction"] == true;
+    let execution_lease = acquire_execution_lease(&thread_id)?;
 
     write_notification(
         &writer,
@@ -623,7 +789,33 @@ async fn run_turn(
     // advertise this checkout as an Edge executor. Register its stable
     // materialization before asking the Server to admit a turn, as one-shot
     // chat does.
-    let (token, auth_owner) = prepare_turn_auth(&ctx, &cancel).await?;
+    let (token, auth_owner) = match prepare_turn_auth(&ctx, &cancel).await {
+        Ok(auth) => auth,
+        Err(_) if retrying_action => {
+            return observe_action_with_auth(
+                &ctx,
+                &writer,
+                observation::Observation {
+                    thread_id: &thread_id,
+                    action_id: &turn_id,
+                    stop: &cancel,
+                    admitted: false,
+                },
+            )
+            .await;
+        }
+        Err(_) if action_id.is_some() && cancel.is_cancelled() => {
+            return Ok(TurnOutcome::Terminal(turn_completed_params(
+                &turn_id,
+                &thread_id,
+                "cancelled",
+            )));
+        }
+        Err(failure) if action_id.is_some() && failure.retryable => {
+            return Ok(TurnOutcome::Deferred("preflight_unavailable"));
+        }
+        Err(failure) => return Err(failure),
+    };
     // A damaged local continuation must not silently start a turn with an
     // empty or older conversation.
     let continuation = try_load_session_continuation_for_recovery(&thread_id)?;
@@ -636,9 +828,20 @@ async fn run_turn(
         .or(ctx.default_model.clone());
     let (stream_tx, mut stream_rx) = crate::cli::chat_stream::stream_event_channel();
     let event_writer = writer.clone();
+    let event_thread_id = thread_id.clone();
+    let event_turn_id = turn_id.clone();
+    let admitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let event_admitted = admitted.clone();
     let event_task = tokio::spawn(async move {
         while let Some(event) = stream_rx.recv().await {
-            if let Err(error) = write_stream_notification(&event_writer, event).await {
+            let result = if action_id.is_some() && matches!(event, StreamEvent::ChatActionAdmitted)
+            {
+                event_admitted.store(true, std::sync::atomic::Ordering::Relaxed);
+                write_admitted(&event_writer, &event_thread_id, &event_turn_id).await
+            } else {
+                write_stream_notification(&event_writer, event).await
+            };
+            if let Err(error) = result {
                 eprintln!("app-server stream observer unavailable: {error}");
                 break;
             }
@@ -704,7 +907,7 @@ async fn run_turn(
     let chat_ctx = BasicCliChatContext {
         mcp_manager: None,
         api: &ctx.api,
-        auth_owner,
+        auth_owner: auth_owner.clone(),
         message: &message,
         offering_id: None,
         model: model.as_deref(),
@@ -744,7 +947,8 @@ async fn run_turn(
         pre_loaded_messages: continuation_messages,
         deferred_tool_activations,
         append_system_prompt,
-        cancel_token: Some(cancel),
+        cancel_token: Some(cancel.clone()),
+        client_action_id: action_id,
         approval_request_tx: Some(approval_tx.clone()),
         ..Default::default()
     };
@@ -764,16 +968,56 @@ async fn run_turn(
     deny_pending_approvals_for_turn(&state, &turn_id).await;
     let mut sr = match result {
         Ok(sr) => sr,
+        Err(failure) if action_id.is_some() => {
+            let partial = &failure.partial;
+            if !retrying_action
+                && (partial.server_admission_not_dispatched
+                    || (partial.admission_rejected
+                        && partial
+                            .error_code
+                            .as_deref()
+                            .is_some_and(|code| code != "chat_action_admitted")))
+            {
+                if cancel.is_cancelled() {
+                    return Ok(TurnOutcome::Terminal(turn_completed_params(
+                        &turn_id,
+                        &thread_id,
+                        "cancelled",
+                    )));
+                }
+                if matches!(
+                    partial.failure_kind,
+                    Some(
+                        astra_core::ErrorKind::Network
+                            | astra_core::ErrorKind::StreamTransport
+                            | astra_core::ErrorKind::StreamIdle
+                    )
+                ) || partial.error_code.as_deref() == Some("session_execution_slot_occupied")
+                {
+                    return Ok(TurnOutcome::Deferred("preflight_unavailable"));
+                }
+                return Err(AppServerFailure::turn_failed(
+                    crate::cli::turn::turn_failure_reporting::turn_failure_diagnostic(&failure),
+                ));
+            }
+            return follow_action(
+                &ctx.api,
+                &writer,
+                observation::Observation {
+                    thread_id: &thread_id,
+                    action_id: &turn_id,
+                    stop: &cancel,
+                    admitted: admitted.load(std::sync::atomic::Ordering::Relaxed)
+                        || partial.error_code.as_deref() == Some("chat_action_admitted"),
+                },
+                &token,
+                auth_owner,
+            )
+            .await;
+        }
         Err(err) => {
             let error = crate::cli::turn::turn_failure_reporting::turn_failure_diagnostic(&err);
-            write_notification(&writer, "error", serde_json::json!({"message": error})).await?;
-            write_notification(
-                &writer,
-                "turn/completed",
-                turn_completed_params(&turn_id, &thread_id, "failed"),
-            )
-            .await?;
-            return Ok(());
+            return Err(AppServerFailure::turn_failed(error));
         }
     };
     let next_thread_id = match persist_app_server_turn(
@@ -795,8 +1039,25 @@ async fn run_turn(
         }
     };
     state.lock().await.thread_id = Some(next_thread_id.clone());
-    write_turn_result(&writer, &thread_id, &next_thread_id, &turn_id, &sr).await?;
-    Ok(())
+    if next_thread_id != thread_id {
+        write_notification(
+            &writer,
+            "thread/started",
+            thread_started_params(&next_thread_id, Some(&thread_id)),
+        )
+        .await?;
+    }
+    write_turn_output(
+        &writer,
+        Some(&sr.full_text),
+        Some((sr.prompt_tokens, sr.completion_tokens)),
+    )
+    .await?;
+    Ok(TurnOutcome::Terminal(turn_completed_params(
+        &turn_id,
+        &next_thread_id,
+        "completed",
+    )))
 }
 
 fn begin_turn(
@@ -806,13 +1067,6 @@ fn begin_turn(
     cancel: Arc<CancellationToken>,
     requested_developer_instructions: Option<String>,
 ) -> Result<(String, Option<String>), AppServerFailure> {
-    if let Some(active) = state.active_turn.as_ref() {
-        return Err(AppServerFailure::turn_conflict(
-            "turn/start",
-            &active.turn_id,
-        ));
-    }
-
     let bound_thread_id = state.thread_id.clone().ok_or_else(|| {
         AppServerFailure::turn_failed("turn/start requires thread/start or thread/resume")
     })?;
@@ -826,12 +1080,26 @@ fn begin_turn(
     }
     let turn_developer_instructions =
         requested_developer_instructions.or_else(|| state.developer_instructions.clone());
+    activate_turn(state, "turn/start", &bound_thread_id, turn_id, cancel)?;
+    Ok((bound_thread_id, turn_developer_instructions))
+}
+
+fn activate_turn(
+    state: &mut AppState,
+    method: &str,
+    thread_id: &str,
+    turn_id: &str,
+    cancel: Arc<CancellationToken>,
+) -> Result<(), AppServerFailure> {
+    if let Some(active) = state.active_turn.as_ref() {
+        return Err(AppServerFailure::turn_conflict(method, &active.turn_id));
+    }
     state.active_turn = Some(ActiveTurn {
-        thread_id: bound_thread_id.clone(),
+        thread_id: thread_id.to_string(),
         turn_id: turn_id.to_string(),
         cancel,
     });
-    Ok((bound_thread_id, turn_developer_instructions))
+    Ok(())
 }
 
 fn set_thread_if_idle(
@@ -990,6 +1258,19 @@ fn requested_thread_id(params: &Value) -> Result<Option<String>, String> {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty());
     Ok(thread_id.map(str::to_string))
+}
+
+fn requested_action_id(params: &Value) -> Result<Option<uuid::Uuid>, &'static str> {
+    params
+        .get("actionId")
+        .map(|value| {
+            value
+                .as_str()
+                .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                .filter(|id| id.get_version_num() == 4)
+                .ok_or("actionId must be a version 4 UUID")
+        })
+        .transpose()
 }
 
 fn next_thread_id_after_turn(thread_id: &str, session_id: Option<&str>) -> String {
@@ -1168,46 +1449,37 @@ fn approval_response_from_params(params: &Value) -> Result<ApprovalResponse, Str
     }
 }
 
-async fn write_turn_result(
+async fn write_admitted(writer: &JsonWriter, thread_id: &str, turn_id: &str) -> Result<(), String> {
+    write_notification(
+        writer,
+        "turn/admitted",
+        serde_json::json!({"threadId":thread_id, "turnId":turn_id}),
+    )
+    .await
+}
+
+async fn write_turn_output(
     writer: &JsonWriter,
-    requested_thread_id: &str,
-    current_thread_id: &str,
-    turn_id: &str,
-    sr: &StreamResult,
+    text: Option<&str>,
+    usage: Option<(u64, u64)>,
 ) -> Result<(), String> {
-    if current_thread_id != requested_thread_id {
+    if let Some(text) = text {
         write_notification(
             writer,
-            "thread/started",
-            thread_started_params(current_thread_id, Some(requested_thread_id)),
+            "item/completed",
+            serde_json::json!({"item": {"type": "agentMessage", "text": text}}),
         )
         .await?;
     }
-    write_notification(
-        writer,
-        "item/completed",
-        serde_json::json!({"item": {"type": "agentMessage", "text": sr.full_text}}),
-    )
-    .await?;
-    write_notification(
-        writer,
-        "thread/tokenUsage/updated",
-        serde_json::json!({
-            "tokenUsage": {
-                "last": {
-                    "inputTokens": sr.prompt_tokens,
-                    "outputTokens": sr.completion_tokens,
-                }
-            }
-        }),
-    )
-    .await?;
-    write_notification(
-        writer,
-        "turn/completed",
-        turn_completed_params(turn_id, current_thread_id, "completed"),
-    )
-    .await
+    if let Some((input, output)) = usage {
+        write_notification(
+            writer,
+            "thread/tokenUsage/updated",
+            serde_json::json!({"tokenUsage": {"last": {"inputTokens": input, "outputTokens": output}}}),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 fn thread_started_params(thread_id: &str, previous_thread_id: Option<&str>) -> Value {
@@ -1242,6 +1514,13 @@ fn turn_failed_params(turn_id: &str, thread_id: &str, failure: &AppServerFailure
         params["sessionId"] = Value::String(session_id.clone());
     }
     params
+}
+
+fn tool_completion_params(id: &str, name: &str, status: &str, duration_ms: Option<u64>) -> Value {
+    serde_json::json!({"item": {
+        "type":"dynamicToolCall", "id":id, "name":name, "tool":name,
+        "status":status, "durationMs": duration_ms,
+    }})
 }
 
 async fn write_stream_notification(writer: &JsonWriter, event: StreamEvent) -> Result<(), String> {
@@ -1283,12 +1562,16 @@ fn stream_event_notification(event: &StreamEvent) -> Option<(&'static str, Value
             Some(("warning", serde_json::json!({"message": message})))
         }
         StreamEvent::ToolStarted {
-            name, description, ..
+            name,
+            description,
+            tool_use_id,
+            ..
         } => Some((
             "item/started",
             serde_json::json!({
                 "item": {
                     "type": "dynamicToolCall",
+                    "id": tool_use_id,
                     "tool": name,
                     "name": name,
                     "arguments": {"description": description},
@@ -1296,35 +1579,15 @@ fn stream_event_notification(event: &StreamEvent) -> Option<(&'static str, Value
                 }
             }),
         )),
-        StreamEvent::AgentControlStarted { action, label, .. } => Some((
-            "item/started",
-            serde_json::json!({
-                "item": {
-                    "type": "dynamicToolCall",
-                    "tool": action,
-                    "name": action,
-                    "arguments": {"description": label},
-                    "input": {"description": label},
-                }
-            }),
-        )),
         StreamEvent::ToolCompleted {
-            name, duration_ms, ..
-        }
-        | StreamEvent::AgentControlCompleted {
-            action: name,
+            name,
+            status,
             duration_ms,
+            tool_use_id,
             ..
         } => Some((
             "item/completed",
-            serde_json::json!({
-                "item": {
-                    "type": "dynamicToolCall",
-                    "tool": name,
-                    "name": name,
-                    "durationMs": duration_ms,
-                }
-            }),
+            tool_completion_params(tool_use_id, name, status, Some(*duration_ms)),
         )),
         StreamEvent::ArtifactPublication(outcome) => {
             Some(("turn/artifactPublication", outcome.to_wire()))
@@ -1812,6 +2075,7 @@ mod tests {
                 params: serde_json::json!({}),
                 developer_instructions: None,
                 permission_mode: PermissionMode::Auto,
+                action_id: None,
                 cancel: Arc::new(CancellationToken::new()),
             },
         )
@@ -2540,6 +2804,7 @@ mod tests {
                 params: serde_json::json!({}),
                 developer_instructions: None,
                 permission_mode: PermissionMode::Auto,
+                action_id: None,
                 cancel: cancel.clone(),
             },
         ));

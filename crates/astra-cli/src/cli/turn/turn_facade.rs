@@ -444,6 +444,7 @@ pub(crate) fn is_settled_stdout_closure(failure: &TurnFailure) -> bool {
 
 #[derive(Clone, Default)]
 pub(crate) struct BasicCliTurnOptions {
+    pub(crate) client_action_id: Option<uuid::Uuid>,
     pub(crate) pre_loaded_messages: Option<Vec<serde_json::Value>>,
     pub(crate) deferred_tool_activations: Vec<astra_turn_types::DeferredToolActivation>,
     pub(crate) append_system_prompt: Option<String>,
@@ -469,6 +470,7 @@ pub(crate) async fn execute_basic_cli_turn<'a>(
     mut options: BasicCliTurnOptions,
 ) -> Result<StreamResult, TurnFailure> {
     let mut params = ChatTurnParams::basic_cli(ctx, token, session_id, perm_manager);
+    params.client_action_id = options.client_action_id;
     // Use the single owner snapshot captured when the BasicCliChatContext was
     // built; every retry and cancellation re-entry of this submitted turn
     // shares that one immutable captured owner. Never recapture a later login.
@@ -487,6 +489,12 @@ pub(crate) async fn execute_basic_cli_turn<'a>(
     if let Some(turn_index) = options.turn_index {
         params.turn_index = turn_index.max(1);
     }
+    let result = stream_chat_sse(params).await;
+    if options.client_action_id.is_some() {
+        // App-server observes and stops the action using its Server-verified
+        // binding. The stream can fail before giving us a physical Run ID.
+        return result;
+    }
     settle_request_session_binding_failure(
         ctx.api,
         token,
@@ -494,7 +502,7 @@ pub(crate) async fn execute_basic_cli_turn<'a>(
         options.request_session_execution_lease.as_deref(),
         options.incremental_state.as_deref(),
         user_cancel.as_deref(),
-        stream_chat_sse(params).await,
+        result,
     )
     .await
 }

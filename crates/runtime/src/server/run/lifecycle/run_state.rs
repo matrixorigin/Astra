@@ -685,6 +685,17 @@ pub fn push_active_run_live_event(run: &mut RunState, event: Value) {
         live_delta_event_for_persistence(event)
             || durable_event_type(event) == Some("tool_call_end")
     }
+    if let Some(text) = run.live_text.as_mut()
+        && event.get("type").and_then(Value::as_str) == Some("text_delta")
+        && event
+            .get("run_id")
+            .and_then(Value::as_str)
+            .is_none_or(|id| id == run.run_id)
+        && event.get("parent_tool_use_id").is_none_or(Value::is_null)
+        && let Some(content) = event.get("content").and_then(Value::as_str)
+    {
+        text.append(content);
+    }
     if !retained(&event) {
         return;
     }
@@ -694,6 +705,26 @@ pub fn push_active_run_live_event(run: &mut RunState, event: Value) {
             break;
         };
         run.events.remove(oldest_live_event);
+    }
+}
+
+/// Display preview retained on the owner pod. The canonical answer is stored
+/// with the durable terminal. Streaming tokens never go through SQL.
+#[derive(Default)]
+pub struct LiveRunText {
+    pub prefix: String,
+    truncated: bool,
+}
+
+impl LiveRunText {
+    fn append(&mut self, text: &str) {
+        const MAX_BYTES: usize = 128 * 1024;
+        if self.truncated {
+            return;
+        }
+        let count = text.floor_char_boundary(MAX_BYTES - self.prefix.len());
+        self.prefix.push_str(&text[..count]);
+        self.truncated = count < text.len();
     }
 }
 
@@ -714,6 +745,7 @@ pub struct RunState {
     pub guidance_wake: watch::Sender<i64>,
     /// Live fanout for clients that reattach to an active run after navigating away.
     pub live_tx: Option<broadcast::Sender<Value>>,
+    pub live_text: Option<LiveRunText>,
     /// Weak reference to the original POST stream's delivery lane.
     ///
     /// Durable terminal control facts use this lane after their storage CAS has
@@ -739,6 +771,7 @@ impl RunState {
             self.status = status;
             self.waiting_for = None;
             self.live_tx = None;
+            self.live_text = None;
         }
     }
 }
@@ -763,6 +796,7 @@ mod tests {
             input_wake,
             guidance_wake,
             live_tx: Some(live_tx),
+            live_text: None,
             attached_event_tx: None,
             waiting_for: Some("ask_user".into()),
             execution_live: true,
