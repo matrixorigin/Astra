@@ -3183,6 +3183,24 @@ mod resume_tests {
         assert!(matches!(resumed.cli_context.requested_model_policy,
             Some(astra_turn_types::RequestedModelPolicy::Fixed { selector:
                 astra_turn_types::ModelSelector::ConfiguredName { ref model_name, .. } }) if model_name == "kimi"));
+        server.verify().await;
+        server.reset().await;
+        mock_canonical_resume(&server, session_id, 1).await;
+        first.remember_model_selection(None).unwrap();
+        let mut second = start();
+        second.set_session_id("other-session");
+        second
+            .remember_model_selection(Some(&"deepseek".into()))
+            .unwrap();
+        let mut resumed = start();
+        assert_eq!(resumed.model.as_deref(), Some("deepseek"));
+        restore_session_into_state(session_id, None, &api, &mut resumed)
+            .await
+            .unwrap();
+        assert!(matches!(
+            resumed.cli_context.requested_model_policy,
+            Some(astra_turn_types::RequestedModelPolicy::Inherit)
+        ));
     }
 
     #[serial_test::serial]

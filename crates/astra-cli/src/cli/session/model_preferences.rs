@@ -49,15 +49,17 @@ struct LastSelection {
     choice: Option<ModelPreference>,
 }
 
-fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     match fs::File::open(path) {
-        Ok(file) => serde_json::from_reader(io::BufReader::new(file)).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{}: {e}", path.display()),
-            )
-        }),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
+        Ok(file) => serde_json::from_reader(io::BufReader::new(file))
+            .map(Some)
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{}: {e}", path.display()),
+                )
+            }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
     }
 }
@@ -114,7 +116,7 @@ impl InteractiveModelPreferences {
 
     fn save(&self, session: Option<&str>, choice: Option<ModelPreference>) -> io::Result<()> {
         let _lock = self.writer()?;
-        let previous: LastSelection = read_json(&self.path)?;
+        let previous: LastSelection = read_json(&self.path)?.unwrap_or_default();
         if let Some(id) = previous
             .session
             .as_deref()
@@ -141,10 +143,11 @@ impl InteractiveModelPreferences {
     }
 
     fn load(&self, session: Option<&str>) -> io::Result<Option<ModelPreference>> {
-        let last: LastSelection = read_json(self.path().map_err(io::Error::other)?)?;
+        let last: LastSelection =
+            read_json(self.path().map_err(io::Error::other)?)?.unwrap_or_default();
         if let Some(id) = session.filter(|id| Some(*id) != last.session.as_deref()) {
-            let saved: Option<ModelPreference> = read_json(&self.session_file(id)?)?;
-            if saved.is_some() {
+            // An existing JSON null records an explicit /model clear.
+            if let Some(saved) = read_json(&self.session_file(id)?)? {
                 return Ok(saved);
             }
         }
@@ -153,7 +156,7 @@ impl InteractiveModelPreferences {
 
     fn snapshot(&self, id: &str, choice: &ModelPreference) -> io::Result<()> {
         let _lock = self.writer()?;
-        let last: LastSelection = read_json(&self.path)?;
+        let last: LastSelection = read_json(&self.path)?.unwrap_or_default();
         let file = self.session_file(id)?;
         if last.session.as_deref() != Some(id)
             && read_json::<Option<ModelPreference>>(&file)?.is_none()
