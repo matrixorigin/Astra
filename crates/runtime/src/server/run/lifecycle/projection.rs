@@ -709,7 +709,10 @@ impl super::AgenticRunLifecycleService {
         run_state: &mut super::RunState,
         host: &mut server_loop_host::ServerAgenticLoopHost,
         event_channel: (mpsc::Sender<Value>, mpsc::Receiver<Value>),
-    ) -> (super::OwnedStreamDelivery, mpsc::Receiver<Value>) {
+    ) -> (
+        super::OwnedStreamDelivery,
+        astra_services::runs::ChatEventReceiver,
+    ) {
         let user_id = user_id.to_owned();
         let session_id = session_id.to_owned();
         let run_id = run_id.to_owned();
@@ -745,9 +748,6 @@ impl super::AgenticRunLifecycleService {
                 tokio::pin!(flush_deadline);
                 loop {
                     tokio::select! {
-                        _ = client_event_tx_for_fanout.executor_closed(), if client_event_tx_for_fanout.executor_disconnect.is_some() => {
-                            client_event_tx_for_fanout.detach();
-                        }
                         event = fanout_rx.recv() => {
                             let Some(event) = event else {
                                 if let Err(error) = flush_durable_live_events(
@@ -1037,7 +1037,10 @@ impl super::AgenticRunLifecycleService {
                 progress_bridge,
                 agent_live_gap_tracker,
             },
-            event_rx,
+            astra_services::runs::ChatEventReceiver::new(
+                event_rx,
+                host.client_executor_disconnected.clone(),
+            ),
         )
     }
 }

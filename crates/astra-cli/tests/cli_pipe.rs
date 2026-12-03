@@ -2,6 +2,48 @@
 #[path = "support/device_login.rs"]
 mod device_login;
 
+#[tokio::test]
+async fn session_status_uses_the_chat_bearer_and_reports_the_observed_state() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    let credentials = tempfile::tempdir().unwrap();
+    for status in ["waiting", "paused"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/chat/runs/{status}/cancel")))
+            .and(header("authorization", "Bearer session-status-test"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"run_id":status,"status":status,"execution_settled":false}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
+            .env_clear()
+            .current_dir(credentials.path())
+            .env("ASTRA_API_URL", server.uri())
+            .env("ASTRA_ACCESS_TOKEN", "session-status-test")
+            .env("ASTRA_CLI_CREDENTIALS_DIR", credentials.path())
+            .env("MOI_AUTH_DIR", credentials.path())
+            .env("ASTRA_DISABLE_AUTO_UPGRADE", "1")
+            .env("NO_COLOR", "1")
+            .args(["session", "status", "--run", status])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            format!("Run {status} is {status}.")
+        );
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
 #[cfg(unix)]
 #[test]
 fn completion_stops_quietly_when_the_consumer_closes_stdout() {

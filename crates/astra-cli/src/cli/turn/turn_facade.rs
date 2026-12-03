@@ -129,7 +129,7 @@ pub(crate) async fn cancel_exact_run_until_settled_with_deadline(
                 last_error = None;
             }
             Ok(Err(error)) => match &error {
-                _ if cancellation_accepted && error.cancellation_recovery_required() => {
+                _ if cancellation_accepted && error.cancellation_recovery().is_some() => {
                     cancellation_accepted = false;
                     last_error = Some(error.to_string());
                 }

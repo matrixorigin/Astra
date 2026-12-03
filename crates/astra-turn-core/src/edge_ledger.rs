@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use astra_services::multi_agent::EdgeDispatchIdentity;
+use astra_services::runs::WorkInvocationAttribution;
 use serde::Serialize;
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde_json::{Value, json};
@@ -114,15 +115,41 @@ fn valid_edge_agent_custody(edge_agent_id: &str) -> bool {
         && !edge_agent_id.chars().any(char::is_control)
 }
 
-/// A short-lived receipt for a callback that was already consumed by the
-/// runtime. The active ledger is intentionally destructive, but HTTP retries
-/// can arrive after the waiter removes an entry. Keeping a content digest
-/// lets the handler distinguish an idempotent replay from an unknown/spoofed
-/// callback without reopening the delivery lane.
+/// Bounded replay evidence. HTTP idempotency uses the digest of an accepted payload.
+/// The dispatch record identifies the call that may receive that result.
 struct LedgerReplayReceipt {
     ledger: Weak<CallbackLedger>,
-    digest: [u8; 32],
-    consumed_at: Instant,
+    dispatch: Option<RecordedToolDispatch>,
+    digest: Option<[u8; 32]>,
+    local_result: Option<Arc<[u8]>>,
+    recorded_at: Instant,
+}
+
+/// Immutable request facts supplied by the guarded dispatch owner.
+#[derive(Clone)]
+struct RecordedToolDispatch {
+    executor: Arc<str>,
+    function_digest: [u8; 32],
+    admission: Result<WorkInvocationAttribution, Arc<str>>,
+}
+
+/// What the ledger can establish about this particular call.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ToolDispatchReplay {
+    Submitted(WorkInvocationAttribution),
+    Rejected(Arc<str>),
+    Unverified,
+}
+
+const LOCAL_TOOL_REPLAY_BYTES: usize = 4096;
+/// Process-local projection of a confirmed result whose full payload did not fit.
+pub const TOOL_RESULT_SUMMARY: &str = "tool_result_summary";
+
+impl LedgerReplayReceipt {
+    fn belongs_to(&self, ledger: &Arc<CallbackLedger>) -> bool {
+        self.ledger.as_ptr() == Arc::as_ptr(ledger)
+            && self.recorded_at.elapsed() <= MAX_LEDGER_ENTRY_AGE
+    }
 }
 
 /// Process-local callback expectations, scoped to the exact ledger instance.
@@ -199,43 +226,179 @@ fn callback_digest(value: &Value) -> [u8; 32] {
     digest.finalize().into()
 }
 
-/// Retain an accepted callback for idempotent replay. The caller must hold
-/// the ledger lock so receipt publication and custody changes are atomic.
-pub fn remember_acknowledged_ledger_entry(ledger: &Arc<CallbackLedger>, key: &str, value: &Value) {
-    let digest = callback_digest(value);
+fn update_replay_receipt(
+    ledger: &Arc<CallbackLedger>,
+    key: &str,
+    update: impl FnOnce(&mut LedgerReplayReceipt),
+) {
     let key = ledger_replay_key(ledger, key);
-    if let Ok(mut replays) = ledger_replays().lock() {
-        // Lookups do not promote entries, so expiry follows insertion order.
-        while replays.peek_lru().is_some_and(|(_, receipt)| {
-            receipt.ledger.strong_count() == 0
-                || receipt.consumed_at.elapsed() > MAX_LEDGER_ENTRY_AGE
-        }) {
-            replays.pop_lru();
-        }
-        if let Some(existing) = replays.peek(&key)
-            && Weak::ptr_eq(&existing.ledger, &Arc::downgrade(ledger))
-            && existing.consumed_at.elapsed() <= MAX_LEDGER_ENTRY_AGE
-        {
-            if existing.digest != digest {
-                tracing::warn!("conflicting consumed callback did not replace its replay receipt");
-            }
-            return;
-        }
-        replays.put(
-            key,
-            LedgerReplayReceipt {
-                ledger: Arc::downgrade(ledger),
-                digest,
-                consumed_at: Instant::now(),
-            },
-        );
+    let Ok(mut replays) = ledger_replays().lock() else {
+        return;
+    };
+    while replays.peek_lru().is_some_and(|(_, entry)| {
+        entry.ledger.strong_count() == 0 || entry.recorded_at.elapsed() > MAX_LEDGER_ENTRY_AGE
+    }) {
+        replays.pop_lru();
     }
+    if replays
+        .peek(&key)
+        .is_some_and(|old| !old.belongs_to(ledger))
+    {
+        replays.pop(&key);
+    }
+    let receipt = replays.get_or_insert_mut(key, || LedgerReplayReceipt {
+        ledger: Arc::downgrade(ledger),
+        dispatch: None,
+        digest: None,
+        local_result: None,
+        recorded_at: Instant::now(),
+    });
+    update(receipt);
 }
 
-/// Return whether a consumed callback is an exact replay (`Some(true)`) or a
-/// divergent reuse of an already-consumed callback key (`Some(false)`).
-/// `None` means this ledger has no consumed receipt for the key. Receipts are
-/// scoped to the exact ledger instance and expire with the normal ledger age.
+/// Record the original call once. Neither a callback nor a replay can rebind it.
+pub fn remember_tool_dispatch(
+    ledger: &Arc<CallbackLedger>,
+    key: &str,
+    executor: &str,
+    call: &Value,
+    admission: Result<&WorkInvocationAttribution, &str>,
+) {
+    let function_digest = callback_digest(&call["function"]);
+    let admission = admission.cloned().map_err(|reason| {
+        Arc::from(if reason.len() <= LOCAL_TOOL_REPLAY_BYTES {
+            reason
+        } else {
+            "Durable Edge dispatch rejected this tool before execution."
+        })
+    });
+    update_replay_receipt(ledger, key, |receipt| {
+        receipt
+            .dispatch
+            .get_or_insert_with(|| RecordedToolDispatch {
+                executor: Arc::from(executor),
+                function_digest,
+                admission,
+            });
+    });
+}
+
+pub fn has_tool_dispatch_evidence(ledger: &Arc<CallbackLedger>, key: &str) -> bool {
+    read_replay_receipt(ledger, ledger_replay_key(ledger, key), |_| Some(())).is_some()
+}
+
+/// Canonical provider functions contain the normalized name and arguments.
+/// An authenticated callback alone does not bind those inputs to its result.
+pub fn tool_dispatch_replay(
+    ledger: &Arc<CallbackLedger>,
+    key: &str,
+    executor: &str,
+    call: &Value,
+) -> Option<ToolDispatchReplay> {
+    let dispatch = read_replay_receipt(ledger, ledger_replay_key(ledger, key), |r| {
+        Some(r.dispatch.clone())
+    })?;
+    Some(match dispatch {
+        Some(record)
+            if record.executor.as_ref() == executor
+                && record.function_digest == callback_digest(&call["function"]) =>
+        {
+            match record.admission {
+                Ok(work) => ToolDispatchReplay::Submitted(work),
+                Err(reason) => ToolDispatchReplay::Rejected(reason),
+            }
+        }
+        _ => ToolDispatchReplay::Unverified,
+    })
+}
+
+// The existing 4096-entry cache retains at most 16 MiB of callback payloads.
+// Keep a large result's confirmed status when its original output cannot fit.
+fn bounded_local_receipt(entry: &Value) -> Option<Arc<[u8]>> {
+    let mut bytes = [0u8; LOCAL_TOOL_REPLAY_BYTES];
+    let mut writer = io::Cursor::new(&mut bytes[..]);
+    if entry
+        .pointer("/body/output")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.len() > LOCAL_TOOL_REPLAY_BYTES)
+        || serde_json::to_writer(&mut writer, entry).is_err()
+    {
+        let body = entry.get("body")?;
+        let agent = body["edge_agent_id"]
+            .as_str()
+            .filter(|agent| valid_edge_agent_custody(agent))?;
+        let status = body["status"]
+            .as_str()
+            .filter(|status| status.len() <= 64)?;
+        let mut fields = serde_json::json!({"output_omitted":true, "retryable":false});
+        if let Some(started) = body
+            .pointer("/tool_result_fields/execution_started")
+            .and_then(Value::as_bool)
+        {
+            fields["execution_started"] = Value::Bool(started);
+        }
+        let mut summary = serde_json::json!({"kind": TOOL_RESULT_SUMMARY, "body": {"edge_agent_id":agent, "status":status,
+            "output":"The tool result was confirmed. Its original output exceeded the local replay limit.", "tool_result_fields":fields}});
+        if let Some(reference) = entry.get("execution_completion") {
+            summary["execution_completion"] = reference.clone();
+        }
+        writer.set_position(0);
+        if serde_json::to_writer(&mut writer, &summary).is_err() {
+            summary.as_object_mut()?.remove("execution_completion");
+            writer.set_position(0);
+            serde_json::to_writer(&mut writer, &summary).ok()?;
+        }
+    }
+    let len = writer.position() as usize;
+    Some(Arc::from(&bytes[..len]))
+}
+
+fn cached_tool_receipt(
+    ledger: &Arc<CallbackLedger>,
+    key: LedgerReplayKey,
+    agent: &str,
+) -> Option<Value> {
+    let bytes = read_replay_receipt(ledger, key, |r| r.local_result.clone())?;
+    let entry: Value = serde_json::from_slice(&bytes).ok()?;
+    (entry.pointer("/body/edge_agent_id")?.as_str()? == agent).then_some(entry)
+}
+
+/// Retain an accepted callback for idempotent replay. The caller holds the ledger lock.
+pub fn remember_acknowledged_ledger_entry(ledger: &Arc<CallbackLedger>, key: &str, value: &Value) {
+    record_callback_receipt(ledger, key, value, false);
+}
+
+/// Retain a verified receipt without taking custody from its live owner.
+pub fn remember_observed_tool_receipt(ledger: &Arc<CallbackLedger>, key: &str, value: &Value) {
+    record_callback_receipt(ledger, key, value, true);
+}
+
+fn record_callback_receipt(
+    ledger: &Arc<CallbackLedger>,
+    key: &str,
+    value: &Value,
+    retain_local: bool,
+) {
+    let local = (retain_local && is_tool_result(value))
+        .then(|| bounded_local_receipt(value))
+        .flatten();
+    let digest = callback_digest(value);
+    update_replay_receipt(ledger, key, |receipt| match receipt.digest {
+        None => {
+            receipt.digest = Some(digest);
+            receipt.local_result = local;
+            receipt.recorded_at = Instant::now();
+        }
+        Some(previous) if previous != digest => {
+            tracing::warn!("conflicting callback did not replace its replay receipt");
+        }
+        Some(_) if local.is_some() => {
+            receipt.local_result = local;
+        }
+        Some(_) => {}
+    });
+}
+
 pub fn callback_content_eq(left: &Value, right: &Value) -> bool {
     if !is_tool_result(left) || !is_tool_result(right) {
         return left == right;
@@ -256,19 +419,23 @@ pub fn ledger_replay_status(
     key: &str,
     value: &Value,
 ) -> Option<bool> {
-    let key = ledger_replay_key(ledger, key);
+    // Hash the callback outside the cache lock.
+    let digest = read_replay_receipt(ledger, ledger_replay_key(ledger, key), |r| r.digest)?;
+    Some(digest == callback_digest(value))
+}
+
+fn read_replay_receipt<T>(
+    ledger: &Arc<CallbackLedger>,
+    key: LedgerReplayKey,
+    read: impl FnOnce(&LedgerReplayReceipt) -> Option<T>,
+) -> Option<T> {
     let mut replays = ledger_replays().lock().ok()?;
-    let current = Arc::downgrade(ledger);
     let receipt = replays.peek(&key)?;
-    if !Weak::ptr_eq(&receipt.ledger, &current)
-        || receipt.consumed_at.elapsed() > MAX_LEDGER_ENTRY_AGE
-    {
+    if !receipt.belongs_to(ledger) {
         replays.pop(&key);
         return None;
     }
-    let digest = receipt.digest;
-    drop(replays);
-    Some(digest == callback_digest(value))
+    read(receipt)
 }
 
 fn clear_ledger_expectation(ledger: &Arc<CallbackLedger>, key: &str) {
@@ -722,29 +889,86 @@ pub async fn take_ledger_entry(
     key: &str,
     timeout: Duration,
 ) -> Option<Value> {
-    let started = Instant::now();
+    take_callback_receipt(ledger, key, timeout, None).await
+}
+
+/// Only the waiter that registered callback custody can expire it.
+#[derive(Clone, Copy)]
+pub enum ToolReceiptWait<'a> {
+    DispatchOwner(&'a str),
+    Observer(&'a str),
+}
+
+impl<'a> ToolReceiptWait<'a> {
+    pub fn executor(self) -> &'a str {
+        match self {
+            Self::DispatchOwner(agent) | Self::Observer(agent) => agent,
+        }
+    }
+}
+
+pub(crate) async fn take_callback_receipt(
+    ledger: &Arc<CallbackLedger>,
+    key: &str,
+    timeout: Duration,
+    wait: Option<ToolReceiptWait<'_>>,
+) -> Option<Value> {
+    let tool_executor = wait.map(ToolReceiptWait::executor);
+    let started = tokio::time::Instant::now();
+    let replay = tool_executor.map(|agent| (ledger_replay_key(ledger, key), agent));
     let mut retries: u32 = 0;
     loop {
         {
             let mut g = ledger.lock().await;
-            if let Some(v) = g.remove(key) {
-                let timestamp = ledger_timestamps()
+            if let Some(entry) = g.get(key) {
+                if let Some(agent) = tool_executor
+                    && let Some(owner) =
+                        entry.pointer("/body/edge_agent_id").and_then(Value::as_str)
+                    && owner != agent
+                {
+                    return None;
+                }
+                let mut timestamps = ledger_timestamps()
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(key);
-                let expired =
-                    timestamp.is_some_and(|created| created.elapsed() > MAX_LEDGER_ENTRY_AGE);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let expired = timestamps
+                    .get(key)
+                    .is_some_and(|created| created.elapsed() > MAX_LEDGER_ENTRY_AGE);
+                if !expired && matches!(wait, Some(ToolReceiptWait::Observer(_))) {
+                    drop(timestamps);
+                    let observed = entry.clone();
+                    drop(g);
+                    // An HTTP retry can be acknowledged as soon as the accepted
+                    // receipt is observed. Its full payload still belongs to the owner.
+                    remember_observed_tool_receipt(ledger, key, &observed);
+                    return Some(observed);
+                }
+                timestamps.remove(key);
+                drop(timestamps);
+                let value = g.remove(key).expect("entry held under the ledger lock");
                 if !expired {
-                    remember_acknowledged_ledger_entry(ledger, key, &v);
+                    record_callback_receipt(ledger, key, &value, true);
                     clear_ledger_expectation(ledger, key);
-                    // Write tombstone for crash recovery.
                     if let Some(p) = ledger_persistence() {
                         let _ = p.write_op("remove", key);
                     }
-                    return Some(v);
+                    return Some(value);
                 }
             }
-            if started.elapsed() >= timeout {
+            // Another waiter can consume the callback between polls. Its immutable
+            // receipt remains observable without reopening callback custody.
+            if let Some((replay_key, agent)) = replay
+                && let Some(entry) = cached_tool_receipt(ledger, replay_key, agent)
+            {
+                return Some(entry);
+            }
+            let timed_out = started.elapsed() >= timeout;
+            if let Some(ToolReceiptWait::Observer(agent)) = wait
+                && (timed_out || !ledger_entry_is_expected(ledger, key, agent))
+            {
+                return None;
+            }
+            if timed_out {
                 // Clear the authorization boundary while holding the ledger
                 // lock. A callback handler takes the same lock before checking
                 // the expectation, so it cannot enqueue an orphan in the
@@ -763,6 +987,8 @@ pub async fn take_ledger_entry(
                         let now = Instant::now();
                         for candidate in candidates.iter_mut() {
                             if Weak::ptr_eq(&candidate.ledger, &weak)
+                                && tool_executor
+                                    .is_none_or(|agent| agent == candidate.edge_agent_id)
                                 && candidate.cancelled_at.is_none()
                             {
                                 candidate.cancelled_at = Some(now);
@@ -788,25 +1014,18 @@ pub async fn take_ledger_entry(
     }
 }
 
-/// Acknowledge a callback whose payload is already carried by the canonical
-/// continuation request.
-///
-/// Edge tool execution deliberately has one prompt-facing authority:
-/// `tool_results` on the next chat-turn request. The callback remains useful
-/// as an authenticated delivery receipt and for retry idempotency, but keeping
-/// its duplicate payload in this ledger after the continuation is accepted
-/// leaks both the entry and its authorization expectation. This operation is
-/// therefore a non-waiting consume: callers use it only after receiving the
-/// canonical continuation payload.
+/// Close custody and retain the replay digest when another authoritative path
+/// supplies the receipt. A verified durable receipt can outlive the local payload.
 pub async fn acknowledge_ledger_entry(
     ledger: &Arc<tokio::sync::Mutex<HashMap<String, Value>>>,
     key: &str,
+    confirmed: Option<&Value>,
 ) -> bool {
     let removed = {
         let mut entries = ledger.lock().await;
         let removed = entries.remove(key);
-        if let Some(value) = removed.as_ref() {
-            remember_acknowledged_ledger_entry(ledger, key, value);
+        if let Some(value) = confirmed.or(removed.as_ref()) {
+            record_callback_receipt(ledger, key, value, true);
         }
         // Keep expectation teardown under the ledger lock. Callback handlers
         // take the same lock before authorizing an insert, so a late duplicate
@@ -1336,6 +1555,138 @@ mod tests {
         assert!(persist_value_for_ledger_tool_result(&tc, None, true).is_none());
     }
 
+    #[test]
+    fn remembering_a_dispatch_does_not_acknowledge_or_authorize_its_callback() {
+        let ledger = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let key = "scoped-dispatch";
+        let callback = json!({"kind":"tool_result","body":{"output":"done"}});
+        let call = json!({"function":{"name":"read_file","arguments":r#"{"path":"note"}"#}});
+        remember_acknowledged_ledger_entry(&ledger, "unbound", &callback);
+        assert_eq!(
+            tool_dispatch_replay(&ledger, "unbound", "edge-a", &call),
+            Some(ToolDispatchReplay::Unverified)
+        );
+        remember_tool_dispatch(
+            &ledger,
+            key,
+            "edge-a",
+            &call,
+            Ok(&WorkInvocationAttribution::Unbound),
+        );
+        assert!(!ledger_entry_is_expected(&ledger, key, "edge-a"));
+        assert_eq!(ledger_replay_status(&ledger, key, &callback), None);
+        assert_eq!(
+            tool_dispatch_replay(&ledger, key, "edge-b", &call),
+            Some(ToolDispatchReplay::Unverified)
+        );
+        remember_acknowledged_ledger_entry(&ledger, key, &callback);
+        assert_eq!(ledger_replay_status(&ledger, key, &callback), Some(true));
+        assert_eq!(
+            tool_dispatch_replay(&ledger, key, "edge-a", &call),
+            Some(ToolDispatchReplay::Submitted(
+                WorkInvocationAttribution::Unbound
+            ))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn matching_waiters_share_one_receipt_without_reopening_custody() {
+        let ledger = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let key = "shared-write";
+        expect_ledger_entry(&ledger, key, "edge-a").unwrap();
+        let owner = ToolReceiptWait::DispatchOwner("edge-a");
+        let observer = ToolReceiptWait::Observer("edge-a");
+        let other = ToolReceiptWait::Observer("edge-b");
+        let take = |wait, timeout| take_callback_receipt(&ledger, key, timeout, Some(wait));
+        assert!(take(observer, Duration::ZERO).await.is_none());
+        assert!(ledger_entry_is_expected(&ledger, key, "edge-a"));
+        let expired_key = "expired-original";
+        expect_ledger_entry(&ledger, expired_key, "edge-a").unwrap();
+        let following = take_callback_receipt(
+            &ledger,
+            expired_key,
+            Duration::from_secs(60),
+            Some(observer),
+        );
+        tokio::pin!(following);
+        assert!(futures_util::poll!(&mut following).is_pending());
+        take_callback_receipt(&ledger, expired_key, Duration::ZERO, Some(owner)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), following)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let first = take(owner, Duration::from_secs(1));
+        let second = take(observer, Duration::from_secs(1));
+        tokio::pin!(first, second);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        let entry = json!({"kind":"tool_result","body":{"edge_agent_id":"edge-a","status":"completed","output":"written once"}});
+        ledger.lock().await.insert(key.into(), entry.clone());
+        assert!(take(other, Duration::ZERO).await.is_none());
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(first.as_ref(), Some(&entry));
+        assert_eq!(second, first);
+        assert!(take(other, Duration::ZERO).await.is_none());
+        assert_eq!(take(observer, Duration::ZERO).await, first);
+        assert!(!ledger_entry_is_expected(&ledger, key, "edge-a"));
+        assert_eq!(ledger_replay_status(&ledger, key, &entry), Some(true));
+    }
+
+    #[tokio::test]
+    async fn large_local_receipt_replays_its_status_and_acknowledges_only_the_original_body() {
+        let ledger = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let key = "large-local-result";
+        let entry = json!({"kind":"tool_result", "body":{"edge_agent_id":"edge-a", "status":"failed", "output":"x".repeat(8192)}});
+        ledger.lock().await.insert(key.into(), entry.clone());
+        let observed = take_callback_receipt(
+            &ledger,
+            key,
+            Duration::ZERO,
+            Some(ToolReceiptWait::Observer("edge-a")),
+        )
+        .await;
+        assert_eq!(observed.as_ref(), Some(&entry));
+        assert_eq!(ledger_replay_status(&ledger, key, &entry), Some(true));
+        assert!(ledger.lock().await.contains_key(key));
+        assert_eq!(
+            take_callback_receipt(
+                &ledger,
+                key,
+                Duration::ZERO,
+                Some(ToolReceiptWait::DispatchOwner("edge-a"))
+            )
+            .await,
+            Some(entry.clone())
+        );
+        let replay = take_callback_receipt(
+            &ledger,
+            key,
+            Duration::ZERO,
+            Some(ToolReceiptWait::Observer("edge-a")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay["body"]["status"], "failed");
+        assert_eq!(
+            replay.pointer("/body/tool_result_fields/output_omitted"),
+            Some(&json!(true))
+        );
+        assert!(
+            take_callback_receipt(
+                &ledger,
+                key,
+                Duration::ZERO,
+                Some(ToolReceiptWait::Observer("edge-b"))
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(ledger_replay_status(&ledger, key, &entry), Some(true));
+        assert_eq!(ledger_replay_status(&ledger, key, &replay), Some(false));
+    }
+
     #[tokio::test]
     async fn take_ledger_entry_immediate_remove() {
         let ledger = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
@@ -1460,10 +1811,10 @@ mod tests {
             .await
             .insert(key.clone(), json!({"body": {"output": "done"}}));
 
-        assert!(acknowledge_ledger_entry(&ledger, &key).await);
+        assert!(acknowledge_ledger_entry(&ledger, &key, None).await);
         assert!(!ledger.lock().await.contains_key(&key));
         assert!(!ledger_entry_is_expected(&ledger, &key, "edge-a"));
-        assert!(!acknowledge_ledger_entry(&ledger, &key).await);
+        assert!(!acknowledge_ledger_entry(&ledger, &key, None).await);
     }
 
     #[tokio::test]

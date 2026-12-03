@@ -2152,19 +2152,6 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             ));
         }
 
-        if admitted_tool_call_control == super::host::AdmittedToolCallControl::ExecutorDropped {
-            use astra_turn_core::interruption::{
-                InterruptionKind, InterruptionRecord, ResumeAction,
-            };
-            state.interruption = Some(InterruptionRecord::new(
-                InterruptionKind::ExecutorDropped,
-                ResumeAction::ContinueImmediately,
-                super::lifecycle::interruption_state_summary(state, None),
-            ));
-            state.step_recorder.end_turn(false);
-            return Ok(TurnToolPhaseControl::Return(AgenticLoopOutcome::Completed));
-        }
-
         if let Some(error) = verification_error {
             super::execution_phase::finish_unavailable_verification(state, error);
             state.step_recorder.end_turn(false);

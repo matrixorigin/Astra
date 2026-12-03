@@ -508,38 +508,58 @@ pub(crate) struct PartialTurnData {
     pub interruption: Option<serde_json::Value>,
 }
 
-fn session_cancel_and_resume_commands(session_id: Option<&str>) -> (String, String) {
-    match session_id.map(str::trim).filter(|id| !id.is_empty()) {
-        Some(session_id) => (
-            format!("`astra session cancel {session_id}`"),
-            format!("`astra --resume {session_id}`"),
-        ),
-        None => (
-            "`astra session cancel <session_id>`".to_string(),
-            "`astra --resume <session_id>`".to_string(),
-        ),
+fn positional_id(id: &str) -> String {
+    let quoted = shell_words::quote(id);
+    if id.starts_with('-') {
+        format!("-- {quoted}")
+    } else {
+        quoted.into_owned()
     }
+}
+
+pub(crate) fn session_cancel_and_resume_commands(
+    session_id: Option<&str>,
+) -> Option<(String, String)> {
+    let id = session_id.filter(|id| astra_core::session_id::validate(id).is_ok())?;
+    let separator = if id.starts_with('-') { "=" } else { " " };
+    Some((
+        format!("`astra session cancel {}`", positional_id(id)),
+        format!("`astra --resume{separator}{}`", shell_words::quote(id)),
+    ))
 }
 
 /// Session cancellation settles the Session to `cancelled`. The same interactive
 /// process keeps its current session id and does not resume, so a later turn
 /// cannot be admitted until the user resumes the Session back to `active`.
 pub(crate) fn session_stop_then_resume(session_id: Option<&str>) -> String {
-    let (cancel_command, resume_command) = session_cancel_and_resume_commands(session_id);
+    let (cancel_command, resume_command) = session_cancel_and_resume_commands(session_id)
+        .unwrap_or_else(|| {
+            (
+                "`astra session cancel <session_id>`".into(),
+                "`astra --resume <session_id>`".into(),
+            )
+        });
     format!(
         "Wait for it to finish, or stop it with {cancel_command}, then run {resume_command} before sending another message."
     )
 }
 
 /// Checking a live owner is read-only and preserves the current session and draft.
-pub(crate) fn session_execution_recovery(session_id: Option<&str>) -> String {
-    let session = session_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("<session_id>");
-    format!(
-        "Check progress with `astra session show {session} --execution`. Continue in this session when the run ends."
-    )
+pub(crate) fn session_execution_recovery(session_id: Option<&str>, run_id: Option<&str>) -> String {
+    let valid_id = |id: &&str| astra_core::session_id::validate(id).is_ok();
+    if let Some(session) = session_id.filter(valid_id) {
+        return format!(
+            "Check `astra session status {}`. Continue here once the session has no outstanding execution.",
+            positional_id(session)
+        );
+    }
+    if let Some(run) = run_id.filter(valid_id) {
+        return format!(
+            "Check this run with `astra session status --run {}`. Use `astra session status <session_id>` to check when you can continue.",
+            positional_id(run)
+        );
+    }
+    "Use `astra session status <session_id>` to check when you can continue.".into()
 }
 
 /// Headless DELETE was attempted, but its settlement was not observed.

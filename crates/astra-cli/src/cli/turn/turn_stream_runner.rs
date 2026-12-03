@@ -415,6 +415,7 @@ pub(crate) fn note_interactive_callback_detach(failure: &mut crate::TurnFailure)
     }
     let recovery = crate::cli::stream::streaming_types::session_execution_recovery(
         failure.partial.session_id.as_deref(),
+        failure.partial.run_id.as_deref(),
     );
     if !failure.error.is_empty() {
         failure.error.push(' ');
@@ -1506,6 +1507,8 @@ mod tests {
             ),
             partial: crate::PartialTurnData {
                 session_id: Some("sess-active".into()),
+                run_id: Some("run-root".into()),
+                remote_cancel_run_id: Some("run-child".into()),
                 callback_client_detached: true,
                 remote_cancel_required: true,
                 ..Default::default()
@@ -1515,14 +1518,20 @@ mod tests {
         note_interactive_callback_detach(&mut failure);
 
         assert!(failure.error.contains("This client detached"));
-        assert!(
-            failure
-                .error
-                .contains("astra session show sess-active --execution")
-        );
+        assert!(failure.error.contains("astra session status sess-active"));
+        assert!(!failure.error.contains("--run"));
         assert!(!failure.error.contains("astra session cancel"));
         assert!(!failure.error.contains("cancellation settled"));
         assert!(!failure.error.contains("will be cancelled"));
+        failure.error.clear();
+        failure.partial.session_id = None;
+        note_interactive_callback_detach(&mut failure);
+        assert!(
+            failure
+                .error
+                .contains("astra session status --run run-root")
+        );
+        assert!(failure.error.contains("astra session status <session_id>"));
     }
 
     #[test]

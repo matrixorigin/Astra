@@ -184,7 +184,7 @@ impl InterruptionKind {
             Self::HarnessPaused => "The execution harness paused the run.",
             Self::Interrupted => "The run stopped before it completed.",
             Self::ExecutionIncomplete => "Some work remains unverified.",
-            Self::ExecutorDropped => "The connection to the execution worker was lost.",
+            Self::ExecutorDropped => "The execution worker stopped before returning a result.",
         }
     }
 }
@@ -453,7 +453,7 @@ impl InterruptionRecord {
                 summary.error_detail.as_ref().map(|_| {
                     let cause = match kind {
                         InterruptionKind::ExecutorDropped => {
-                            "the worker’s final result could not be confirmed"
+                            "the execution worker stopped before terminal evidence was delivered"
                         }
                         InterruptionKind::Interrupted => {
                             "the run ended while its terminal state was being reconciled"

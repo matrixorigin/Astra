@@ -37,7 +37,7 @@ const HISTORY_ANCESTRY_BATCH_GENERATIONS: u64 = 32;
 /// cancellation or provider handoff can be considered complete. Session
 /// history is never a blocker, and another Session using the same physical
 /// workspace is not a blocker either.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionExecutionBlocker {
     ActiveRun,
@@ -75,17 +75,13 @@ impl SessionExecutionBlocker {
     }
 
     pub fn user_message(self, owner: &str) -> String {
-        let action = match self.recovery_action() {
-            "wait_or_cancel_session" => format!(
-                "Wait for it to finish, or stop it with `astra session cancel {owner}` and retry"
-            ),
-            "retry_session" => "Retry after the current admission settles".to_string(),
-            _ => format!(
-                "Inspect it with `astra session show {owner}` and resolve the outstanding execution state before retrying"
-            ),
+        let action = match self {
+            Self::ActiveRun => "Wait for the current run to finish.",
+            Self::WriterOrReservation => "Retry after the current write finishes.",
+            _ => "Check the session execution status before retrying.",
         };
         format!(
-            "Session {owner} still has execution state to settle: {}. {action}. Session history is preserved and another session may use the same workspace.",
+            "Session {owner} is busy because {}. {action} Session history is preserved.",
             self.explanation()
         )
     }

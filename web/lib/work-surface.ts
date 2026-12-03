@@ -1240,7 +1240,7 @@ const CANONICAL_AGENT_INTERRUPTION_PRESENTATIONS: Record<
   },
   executor_dropped: {
     label: "Needs continuation",
-    detail: "The connection to the execution worker was lost.",
+    detail: "The execution worker stopped before returning a result.",
     tone: "warning",
   },
 };

@@ -417,6 +417,91 @@ fn validated_cli_session_arg(session_id: &str) -> Result<&str, String> {
     Ok(session_id)
 }
 
+async fn session_execution_status(
+    api: &astra_thin_client::ThinClient,
+    token: &str,
+    id: &str,
+    run: bool,
+) -> Result<String, String> {
+    use astra_services::session_context_coordinator::SessionExecutionBlocker;
+
+    astra_core::session_id::validate(id)?;
+    let encoded = urlencoding::encode(id);
+    let (subject, id_field, observation) = if run {
+        (
+            "Run",
+            "run_id",
+            api.get_run_execution_settlement(Some(token), &encoded)
+                .await,
+        )
+    } else {
+        (
+            "Session",
+            "session_id",
+            api.get_session_execution_settlement_text(token, &encoded)
+                .await
+                .and_then(|body| Ok(serde_json::from_str(&body)?)),
+        )
+    };
+    let observation = observation.map_err(|error| {
+        let Some(recovery) = error.cancellation_recovery() else {
+            return map_thin_err(error);
+        };
+        let owner_session = if run {
+            recovery
+                .get("metadata")
+                .filter(|m| m["run_id"] == id)
+                .and_then(|m| m["session_id"].as_str())
+        } else {
+            Some(id)
+        };
+        let detail = map_thin_err(error);
+        match crate::cli::stream::streaming_types::session_cancel_and_resume_commands(owner_session) {
+            Some((cancel, resume)) => format!(
+                "{detail}\nTo stop outstanding execution, run {cancel}. Then use {resume} to continue."
+            ),
+            None => format!("{detail}\nUse `astra session list` to locate the owning session."),
+        }
+    })?;
+    if observation[id_field].as_str() != Some(id) {
+        return Err(format!(
+            "The server did not confirm the requested {id_field}."
+        ));
+    }
+    match observation["execution_settled"].as_bool() {
+        Some(true) if run => match observation["status"].as_str() {
+            Some(status) => Ok(format!("Run {id} has finished ({status}).")),
+            None => Ok(format!("Run {id} has finished.")),
+        },
+        Some(true) => Ok(format!("Session {id} has no outstanding execution.")),
+        Some(false) if run => match observation["status"].as_str() {
+            Some(
+                status @ (astra_core::STATUS_RUNNING
+                | astra_core::STATUS_WAITING
+                | astra_core::STATUS_PAUSED),
+            ) => Ok(format!("Run {id} is {status}.")),
+            Some(status) => Ok(format!(
+                "Run {id} reports {status}. Its execution has not settled."
+            )),
+            None => Ok(format!("Run {id} has outstanding execution.")),
+        },
+        Some(false) => match serde_json::from_value::<SessionExecutionBlocker>(
+            observation["execution_blocker"].clone(),
+        ) {
+            Ok(blocker) => Ok(format!(
+                "{subject} {id} is waiting because {}.",
+                blocker.explanation()
+            )),
+            Err(_) => Ok(format!(
+                "Execution for {id} has not finished or could not be confirmed."
+            )),
+        },
+        None => Err(format!(
+            "The server did not provide execution status for {id}."
+        )),
+    }
+}
+
 async fn delete_session_and_local_history(
     api: &astra_thin_client::ThinClient,
     token: &str,
@@ -1238,6 +1323,118 @@ mod native_session_deadline_tests {
     use std::time::Duration;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn session_status_observes_only_the_requested_owner() {
+        use crate::cli::cli_config::cli_args::{Cli, Command, SessionCmd};
+        use clap::Parser;
+        use serde_json::json;
+        use wiremock::matchers::header;
+        let server = MockServer::start().await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        for (args, route, response, expected) in [
+            (
+                vec!["astra", "session", "status", "s1"],
+                "/sessions/s1/cancel",
+                json!({"session_id":"s1","status":"cancellation_requested","execution_settled":false,"execution_blocker":"active_run"}),
+                "a run or child task has not stopped",
+            ),
+            (
+                vec!["astra", "session", "status", "--run", "live"],
+                "/chat/runs/live/cancel",
+                json!({"run_id":"live","status":"running","execution_settled":false}),
+                "Run live is running.",
+            ),
+            (
+                vec!["astra", "session", "status", "--run", "r1"],
+                "/chat/runs/r1/cancel",
+                json!({"run_id":"r1","status":"completed","execution_settled":true}),
+                "Run r1 has finished (completed).",
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .and(header("authorization", "Bearer test-token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let Some(Command::Session(SessionCmd::Status { id, run })) =
+                Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("expected execution status")
+            };
+            let output = super::session_execution_status(&api, "test-token", &id, run)
+                .await
+                .unwrap();
+            assert!(output.contains(expected), "{output}");
+        }
+        let recovery = |run, session| {
+            ResponseTemplate::new(409).set_body_json(json!({
+                "error_code": "cancellation_recovery_required",
+                "detail": "The execution owner expired.",
+                "metadata": { "run_id": run, "session_id": session }
+            }))
+        };
+        for (id, run, route, response, expected) in [
+            (
+                "recover",
+                true,
+                "/chat/runs/recover/cancel",
+                recovery("recover", "-a b"),
+                &[
+                    "The execution owner expired.",
+                    "astra session cancel -- '-a b'",
+                    "astra --resume='-a b'",
+                ][..],
+            ),
+            (
+                "s2",
+                false,
+                "/sessions/s2/cancel",
+                recovery("r2", "s2"),
+                &[
+                    "The execution owner expired.",
+                    "astra session cancel s2",
+                    "astra --resume s2",
+                ],
+            ),
+            (
+                "mismatch",
+                true,
+                "/chat/runs/mismatch/cancel",
+                recovery("other", "unrelated"),
+                &["The execution owner expired.", "astra session list"],
+            ),
+            (
+                "foreign",
+                true,
+                "/chat/runs/foreign/cancel",
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"run_id":"other","execution_settled":true})),
+                &["did not confirm the requested run_id"],
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let message = super::session_execution_status(&api, "test-token", id, run)
+                .await
+                .unwrap_err();
+            assert!(
+                expected.iter().all(|part| message.contains(part)),
+                "{message}"
+            );
+            assert!(
+                !message.contains("astra session cancel unrelated"),
+                "{message}"
+            );
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 7);
+    }
 
     #[tokio::test]
     async fn native_session_creation_observes_the_request_wall_deadline() {
@@ -3188,6 +3385,12 @@ async fn execute_cli_command_impl(
                 .await
                 .map_err(map_thin_err)?;
             print_json_or_raw(&body);
+            Ok(ExitCode::Success)
+        }
+
+        Some(Command::Session(SessionCmd::Status { id, run })) => {
+            let token = fresh_access_token_or_error(api, profile.as_deref()).await?;
+            stdout_println!("{}", session_execution_status(api, &token, &id, run).await?);
             Ok(ExitCode::Success)
         }
 

@@ -152,23 +152,43 @@ the local ledger.
 
 The Server consumes callbacks as they arrive and assembles each batch in request
 order. A received timeout or cancellation is a confirmed tool result. Only a
-missing receipt can trigger the existing exact durable recovery read. Normal
-waiting performs no database reads.
+missing or locally truncated receipt needs an exact durable recovery read.
+Normal waiting performs no database reads. An observer can read a live callback
+while the original execution retains its full output and callback window.
 
-For an interactive `edge_ledger` binding, the original execution stream also
-carries local tool requests for the run and its delegated children. When that
-stream closes, new calls on it are recorded as unstarted. Already dispatched
-calls share the existing ten-second receipt grace. At expiry, each missing receipt has up to one second for both queueing and
-lookup on the existing shared recovery permit. Confirmed results keep their original outcomes. An outstanding
-call without a receipt retains unknown effects. If the run needs the missing
-executor, it records the round, settles with `executor_dropped`, and releases
-the session for the next message. A server-only turn or a separately connected
-User Runner can continue when its observer disconnects.
+For an interactive `edge_ledger` binding, the original execution stream carries
+tool requests for the run and its delegated children. Dropping its receiver
+signals disconnection immediately, including while event persistence is pending.
+It stops further approval, admission and live delivery. An outbox commit may
+already have taken effect when its acknowledgement is lost. Execution requires
+separate evidence. Previously published requests share a ten-second receipt
+window. The approval owner closes registered, unstarted approvals within that
+window and reports any unconfirmed closure with the result.
+
+The existing bounded replay cache binds each submitted call to its executor,
+canonical tool and arguments, and original Work attribution. Recovery checks
+these facts before applying current approval policy to fresh calls. A conflicting
+call, or a callback with no proof of its original request, yields an unknown
+outcome with automatic retry disabled. A late callback can settle the original
+dispatch.
+A confirmed refusal stays unstarted. An exact receipt read already in flight
+continues across disconnection. Replaying a known request uses its local
+receipt or one exact durable lookup with a one-second deadline covering both
+queueing and storage. New requests on a closed binding perform no durable
+lookup. Only a confirmed callback digest can acknowledge an HTTP retry. When
+evidence has expired, effects remain unknown.
+
+A batch stop prevents new dispatch. Each sibling retains its own result,
+including when an earlier request stops the batch. The model receives confirmed
+results and explicit uncertainty for missing receipts. It may answer from that
+evidence or use other available tools. User guidance keeps its normal priority.
+Other observers and independently connected User Runners keep their own lifetimes.
 
 On an attached stream, independent tool deadlines can still expire at
 different times. Each ordinary timeout gets its own one-second final read.
-In local-only mode the bounded replay cache can evict a consumed receipt
-before its HTTP retry arrives under load.
+The existing replay cache retains up to 4 KiB per consumed tool receipt.
+A larger receipt keeps its confirmed status. A durable replay retrieves the
+full output when available and identifies omitted output when the read times out. Eviction or process restart can remove this process-local evidence.
 
 The Rust client sends approval, user-prompt, and provider-interaction answers
 with their original request IDs. If the connection breaks before a required

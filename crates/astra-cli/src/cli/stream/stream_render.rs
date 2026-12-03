@@ -16762,69 +16762,41 @@ mod tests {
     #[tokio::test]
     async fn closed_edge_admission_stops_only_unstarted_tools_and_preserves_callbacks() {
         let (fixture, mut arrivals) = ParallelBatchFixture::new().await;
-        let sem = astra_turn_core::parallel_tool_exec::shared_tool_semaphore();
-        let capacity = astra_turn_core::parallel_tool_exec::max_concurrent_tool_executions();
-        let _held = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            sem.acquire_many_owned(u32::try_from(capacity - 2).unwrap()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let _held_capacity = hold_all_but_one_tool_execution_slot().await;
         let workspace = tempdir().unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
         let mut host = fixture.host(workspace.path(), Some(&cancel));
         let (observer, edge) = host.split();
-        let requests = ["one", "two", "three", "four"]
-            .into_iter()
-            .map(|id| parallel_recall("owner", id))
-            .collect();
-        let mut batch = Box::pin(edge.execute_tools_batch(requests));
-        let mut started = Vec::new();
-        let mut releases = Vec::new();
-        for _ in 0..2 {
-            let (id, release) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                tokio::select! {
-                    _ = &mut batch => panic!("two tools must start"),
-                    arrival = arrivals.recv() => arrival.unwrap(),
-                }
-            })
-            .await
-            .unwrap();
-            started.push(id);
-            releases.push(release);
-        }
+        let requests: Vec<_> = ["one", "two"].map(|id| parallel_recall("owner", id)).into();
+        let mut batch = Box::pin(edge.execute_tools_batch(requests.clone()));
+        let (started, release) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                _ = &mut batch => panic!("the active tool must still hold its execution slot"),
+                arrival = arrivals.recv() => arrival.unwrap(),
+            }
+        })
+        .await
+        .expect("first tool reaches its executor");
         observer.on_edge_admission_closed();
-        assert!(
-            !cancel.is_cancelled(),
-            "stream observation and started work retain their owner"
-        );
-        for release in releases {
-            release.send(()).unwrap();
-        }
+        assert!(!cancel.is_cancelled());
+        release.send(()).unwrap();
         let results = tokio::time::timeout(std::time::Duration::from_secs(5), batch)
             .await
-            .expect("started tools and all callbacks must settle");
-        assert!(
-            arrivals.try_recv().is_err(),
-            "queued tools must not start after a final run error"
-        );
+            .expect("both callbacks settle");
+        fixture.assert_settlements(&requests, &results).await;
         for result in &results {
-            if started.contains(&result.request_id) {
+            if result.request_id == started {
                 assert_eq!(result.status, "completed");
             } else {
                 assert_eq!(
-                    result
-                        .tool_result_fields
-                        .as_ref()
-                        .and_then(|fields| fields.get("execution_started")),
-                    Some(&Value::Bool(false))
+                    result.tool_result_fields.as_ref().unwrap()["execution_started"],
+                    false
                 );
             }
         }
-        assert_eq!(
-            fixture.callbacks.received_requests().await.unwrap().len(),
-            4
+        assert!(
+            arrivals.try_recv().is_err(),
+            "the queued tool never reached its executor"
         );
         assert!(!cancel.is_cancelled());
     }
@@ -18331,6 +18303,8 @@ mod tests {
         }
     }
 
+    // This barrier needs two process-wide tool permits at the same time.
+    #[serial_test::serial]
     #[tokio::test]
     async fn failed_callback_preserves_completions_for_backpressured_observer() {
         let (fixture, mut arrivals) = ParallelBatchFixture::new().await;

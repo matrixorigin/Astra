@@ -1662,7 +1662,7 @@ mod chat_stream_lifecycle_tests {
                 session_id: "s-live-stream".to_string(),
                 run_id: "run-live-stream".to_string(),
                 events: Vec::new(),
-                event_rx: Some(event_rx),
+                event_rx: Some(event_rx.into()),
             })
         }
 

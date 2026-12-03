@@ -112,43 +112,50 @@ pub(crate) fn report_admission_rejection(
         ui.show_error(&message);
         return;
     }
-    let metadata = failure.partial.error_metadata.as_ref();
+    let code = failure.partial.error_code.as_deref();
     if matches!(
-        failure.partial.error_code.as_deref(),
-        Some("session_writer_conflict" | "session_execution_slot_occupied")
+        code,
+        Some(
+            "session_writer_conflict"
+                | "session_execution_slot_occupied"
+                | "session_execution_busy"
+        )
     ) {
+        use astra_services::session_context_coordinator::SessionExecutionBlocker;
+        let metadata = failure.partial.error_metadata.as_ref();
         let session_id = metadata
-            .and_then(|value| value.get("session_id"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.trim().is_empty())
+            .and_then(|m| m["session_id"].as_str())
+            .or(failure.partial.session_id.as_deref())
             .or(state.session_id.as_deref());
-        let cursor_only = metadata
-            .and_then(|value| value.get("recovery_action"))
-            .and_then(serde_json::Value::as_str)
-            == Some("retry_session");
-        let mut message = if cursor_only {
-            String::from("The session cursor changed before this turn was admitted\n")
+        let blocker = metadata.and_then(|m| {
+            serde_json::from_value::<SessionExecutionBlocker>(m["execution_blocker"].clone()).ok()
+        });
+        let cursor_changed = code == Some("session_writer_conflict")
+            && metadata.and_then(|m| m["recovery_action"].as_str()) == Some("retry_session");
+        let mut message = if let Some(blocker) = blocker {
+            format!("This session is busy because {}.\n", blocker.explanation())
+        } else if cursor_changed {
+            "The session cursor changed before this turn was admitted.\n".into()
+        } else if code == Some("session_execution_busy") {
+            "This session is busy.\n".into()
         } else {
-            String::from("Another run still owns this session\n")
+            "Another run still owns this session.\n".into()
         };
-        if draft_restored {
-            message.push_str("  Your message was not sent; the draft is back in the composer.\n");
-        } else if cursor_only {
-            message.push_str("  Your message was not sent; retry it.\n");
+        message.push_str(if draft_restored {
+            "  Your message was not sent. The draft is back in the composer.\n"
         } else {
-            message.push_str(
-                "  Your message was not sent; retry it after the active run releases this session.\n",
-            );
-        }
-        if cursor_only {
-            message.push_str("  No run is holding this session, so do not cancel it.\n");
+            "  Your message was not sent.\n"
+        });
+        let recovery = if blocker == Some(SessionExecutionBlocker::WriterOrReservation) {
+            "Retry after the current write finishes.".to_owned()
+        } else if cursor_changed {
+            "Send the draft again in this session.".to_owned()
         } else {
-            message.push_str("  ");
-            message.push_str(
-                &crate::cli::stream::streaming_types::session_execution_recovery(session_id),
-            );
-            message.push('\n');
-        }
+            crate::cli::stream::streaming_types::session_execution_recovery(session_id, None)
+        };
+        message.push_str("  ");
+        message.push_str(&recovery);
+        message.push('\n');
         message.push_str("  No model or tool ran.");
         ui.show_error(&message);
         return;
@@ -830,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn writer_conflict_names_the_active_session_and_explicit_cancel() {
+    fn writer_conflict_names_the_active_session_and_keeps_the_draft() {
         let mut state = SessionState {
             session_id: Some("sess-from-state".into()),
             ..SessionState::default()
@@ -856,7 +863,7 @@ mod tests {
         assert_eq!(ui.restored_inputs, vec!["list workspaces"]);
         let shown = ui.errors.join("\n");
         assert!(shown.contains("Another run still owns this session"));
-        assert!(shown.contains("astra session show sess-active --execution"));
+        assert!(shown.contains("astra session status sess-active"));
         assert!(!shown.contains("astra session cancel"));
         assert!(!shown.contains("invalid_request"));
         assert!(!shown.contains("will be cancelled"));
@@ -884,7 +891,7 @@ mod tests {
 
         let shown = ui.errors.join("\n");
         assert!(shown.contains("session cursor changed"));
-        assert!(shown.contains("do not cancel"));
+        assert!(shown.contains("Send the draft again"));
         assert!(!shown.contains("astra session cancel"));
         assert!(!shown.contains("astra --resume"));
     }
@@ -970,26 +977,47 @@ mod tests {
     }
 
     #[test]
-    fn occupied_execution_has_the_same_explicit_recovery_as_writer_conflict() {
-        let mut state = SessionState {
-            session_id: Some("session-blocked".into()),
-            ..Default::default()
-        };
-        let failure = crate::TurnFailure {
-            error: "conflict".into(),
-            partial: crate::PartialTurnData {
-                error_code: Some("session_execution_slot_occupied".into()),
-                admission_rejected: true,
+    fn occupied_execution_preserves_the_draft_and_reports_the_observed_blocker() {
+        for (code, blocker, reason, hint) in [
+            (
+                "session_execution_slot_occupied",
+                None,
+                "Another run still owns",
+                "astra session status session-blocked",
+            ),
+            (
+                "session_execution_busy",
+                Some("unresolved_tool"),
+                "no confirmed outcome",
+                "astra session status session-blocked",
+            ),
+            (
+                "session_execution_busy",
+                Some("writer_or_reservation"),
+                "write or turn admission",
+                "Retry after the current write",
+            ),
+        ] {
+            let mut state = SessionState {
+                session_id: Some("session-blocked".into()),
                 ..Default::default()
-            },
-        };
-        let mut ui = crate::tests::TestUi::default();
-        report_admission_rejection(&mut state, "synthetic request", &failure, &mut ui);
-        assert_eq!(ui.restored_inputs, vec!["synthetic request"]);
-        let shown = ui.errors.join("\n");
-        assert!(shown.contains("Another run still owns this session"));
-        assert!(shown.contains("astra session show session-blocked --execution"));
-        assert!(!shown.contains("astra session cancel"));
+            };
+            let failure = crate::TurnFailure {
+                error: "conflict".into(),
+                partial: crate::PartialTurnData {
+                    error_code: Some(code.into()),
+                    admission_rejected: true,
+                    error_metadata: Some(serde_json::json!({"execution_blocker":blocker})),
+                    ..Default::default()
+                },
+            };
+            let mut ui = crate::tests::TestUi::default();
+            report_admission_rejection(&mut state, "continue", &failure, &mut ui);
+            assert_eq!(ui.restored_inputs, vec!["continue"]);
+            let shown = ui.errors.join("\n");
+            assert!(shown.contains(reason) && shown.contains(hint), "{shown}");
+            assert!(!shown.contains("astra session cancel"));
+        }
     }
 
     #[test]

@@ -774,12 +774,6 @@ impl AttachedStreamDelivery {
         self.executor_disconnect.take();
     }
 
-    async fn executor_closed(&self) {
-        if let Some(sender) = &self.sender {
-            sender.closed().await;
-        }
-    }
-
     #[cfg(test)]
     fn is_attached(&self) -> bool {
         self.sender.is_some()
@@ -1917,21 +1911,6 @@ impl server_loop_host::HostInteractionSink for DurableHostInteractionSink {
 
     fn has_shared_edge_approval_authority(&self) -> bool {
         true
-    }
-
-    async fn resolve_superseded_approval(
-        &self,
-        request_id: &str,
-        tool_name: &str,
-    ) -> Result<(), String> {
-        self.resolve_edge_approval_durably(
-            request_id,
-            tool_name,
-            server_loop_host::EdgeApprovalSettlement::Deny,
-            Some("newer user guidance superseded this pending action"),
-        )
-        .await
-        .map(|_| ())
     }
 }
 const ACTIVE_RUN_DURABLE_CONTROL_WATCH_INTERVAL: Duration = Duration::from_secs(2);
@@ -5472,7 +5451,7 @@ struct OwnedStreamDelivery {
 enum NewRunPreparation {
     Owned {
         execution: Box<OwnedBackgroundExecution>,
-        event_rx: Option<mpsc::Receiver<Value>>,
+        event_rx: Option<astra_services::runs::ChatEventReceiver>,
     },
     Existing {
         run_id: String,
@@ -17589,10 +17568,11 @@ impl RunLifecycleService for AgenticRunLifecycleService {
         if !status.is_terminal() && execution_stopped {
             // A read cannot seize an expired owner. Ask the caller to reissue
             // the existing exact-generation cancellation command instead.
-            return Err(error_response_coded(
+            return Err(error_response_coded_with_metadata(
                 StatusCode::CONFLICT,
-                "Cancellation requires owner recovery; repeat the cancellation command",
+                "The run's execution owner has expired before recording a terminal result.",
                 "cancellation_recovery_required",
+                json!({"session_id": control.session_id, "run_id": run_id}),
             ));
         }
         let execution_settled = status.is_terminal() && execution_stopped;
@@ -18222,7 +18202,7 @@ impl RunLifecycleService for AgenticRunLifecycleService {
             session_id,
             run_id,
             events: Vec::new(),
-            event_rx: Some(event_rx),
+            event_rx: Some(event_rx.into()),
         })
     }
 
