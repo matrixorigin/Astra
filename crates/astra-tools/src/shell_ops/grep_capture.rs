@@ -1,15 +1,13 @@
 //! Compact complete content records before the shared subprocess output budget.
 //! Keep the native filename/line delimiter for subsequent ignore checks and paging.
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use astra_text_utils::live_redaction::LiveRedactor;
 use regex::Regex;
 
-use super::{
-    GREP_MAX_RENDERED_LINE_CHARS, RAW_GREP_OUTPUT_LIMIT, SearchOutputMode,
-    extract_search_result_path, grep_match_excerpt,
-};
+use super::{GREP_MAX_RENDERED_LINE_CHARS, RAW_GREP_OUTPUT_LIMIT, grep_match_excerpt};
 
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 
@@ -30,6 +28,23 @@ pub(super) struct PageLocations {
 }
 
 impl PageLocations {
+    /// Only these directories lead to an indexed file. External targets may
+    /// have system aliases above their explicitly authorized root.
+    pub(super) fn directories(&self, target: &Path) -> BTreeSet<&Path> {
+        let mut directories = BTreeSet::new();
+        for file in &self.paths {
+            for dir in Path::new(file).ancestors().skip(1) {
+                if dir.as_os_str().is_empty()
+                    || (target.is_absolute() && !dir.starts_with(target))
+                    || !directories.insert(dir)
+                {
+                    break;
+                }
+            }
+        }
+        directories
+    }
+
     pub(super) fn for_replayed_files(
         paths: BTreeSet<String>,
         selected: &[String],
@@ -37,8 +52,9 @@ impl PageLocations {
     ) -> Self {
         let mut keys = HashSet::new();
         for key in selected.iter().filter_map(|row| content_prefix(row)) {
-            if extract_search_result_path(key, SearchOutputMode::Content)
-                .is_some_and(|path| paths.contains(&path))
+            if key
+                .split_once('\0')
+                .is_some_and(|(path, _)| paths.contains(path))
             {
                 // A replacement may have identical line numbers and lengths. Drop
                 // even cached rows so a partial replay cannot mix file revisions.
@@ -51,8 +67,7 @@ impl PageLocations {
 }
 
 pub(super) fn content_prefix(line: &str) -> Option<&str> {
-    let path = extract_search_result_path(line, SearchOutputMode::Content)?;
-    let rest = line.get(path.len() + 1..)?;
+    let (path, rest) = line.split_once('\0')?;
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
     if digits == 0 || !matches!(rest.as_bytes().get(digits), Some(b':' | b'-')) {
         return None;
@@ -138,6 +153,7 @@ impl GrepCapture {
                 self.oversized |= keep < body.len();
             }
             if part.ends_with('\n') {
+                // Normalize the completed record before caching, sizing or replaying it.
                 if !self.oversized && self.record.ends_with('\r') {
                     self.record.pop();
                 }
@@ -157,13 +173,7 @@ impl GrepCapture {
     }
 
     fn project(&mut self) -> Option<String> {
-        let line = &self.record;
-        if matches!(self.projection, Projection::Full | Projection::SkipFirst(0))
-            && !self.oversized
-            && line.chars().nth(GREP_MAX_RENDERED_LINE_CHARS).is_none()
-        {
-            return Some(line.clone());
-        }
+        let line = self.record.strip_prefix("./").unwrap_or(&self.record);
         let skip = if let Projection::SkipFirst(left) = &mut self.projection
             && *left > 0
         {
@@ -180,17 +190,16 @@ impl GrepCapture {
             // Preserve invalid native framing for the existing parser to reject.
             return Some(line.chars().take(GREP_MAX_RENDERED_LINE_CHARS).collect());
         };
-        let key = prefix.strip_prefix("./").unwrap_or(prefix);
         if skip {
             return Some(prefix.to_owned());
         }
         if let Projection::PageLocations(selected) = &self.projection
-            && !selected.keys.contains(key)
+            && !selected.keys.contains(prefix)
         {
             return None;
         }
         let row = if !self.oversized && line.chars().nth(GREP_MAX_RENDERED_LINE_CHARS).is_none() {
-            line.clone()
+            line.to_owned()
         } else {
             let notice = if self.oversized {
                 format!(" [matching record exceeds {MAX_RECORD_BYTES} bytes]")
@@ -205,16 +214,9 @@ impl GrepCapture {
             format!("{prefix}{excerpt}{notice}")
         };
         if let Projection::Index(cache) = &self.projection {
-            let normalized = row.strip_prefix("./").unwrap_or(&row);
-            cache
-                .lock()
-                .expect("grep cache lock")
-                .insert(key, normalized);
+            cache.lock().expect("grep cache lock").insert(prefix, &row);
             // Charge the native framing too, including its record terminator.
-            return Some(format!("{prefix}{}", normalized.len() + 1));
-        }
-        if matches!(self.projection, Projection::PageLocations(_)) && row.starts_with("./") {
-            return Some(row[2..].to_owned());
+            return Some(format!("{prefix}{}", row.len() + 1));
         }
         Some(row)
     }
@@ -228,7 +230,7 @@ mod tests {
     fn credentials_remain_redacted_across_record_and_pipe_boundaries() {
         let mut capture = GrepCapture::new(Some(Regex::new("needle").unwrap()), Projection::Full);
         let stream = format!(
-            "file:1:-----BEGIN PRIVATE KEY-----\nfile:2:{}needle sensitive-body\nfile:3:-----END PRIVATE KEY-----\nfile:4:needle public\n",
+            "file\x001:-----BEGIN PRIVATE KEY-----\nfile\x002:{}needle sensitive-body\nfile\x003:-----END PRIVATE KEY-----\nfile\x004:needle public\n",
             "x".repeat(1600)
         );
         let mut result = String::new();
@@ -237,7 +239,7 @@ mod tests {
         }
         result.push_str(&capture.finish(""));
         assert!(!result.contains("sensitive-body"));
-        assert!(result.contains("file:4:needle public"));
+        assert!(result.contains("file\x004:needle public"));
     }
 
     #[test]

@@ -2177,16 +2177,12 @@ async fn grep_at_authorized_path_with_rg(
         None => Some(GREP_DEFAULT_HEAD_LIMIT),
     };
     let page_size = effective_limit.unwrap_or(usize::MAX);
-    let directory_content =
-        !multiline && output_mode == SearchOutputMode::Content && resolved.is_dir();
+    let native_content = !multiline && output_mode == SearchOutputMode::Content;
+    let directory_content = native_content && resolved.is_dir();
     let mut request = GrepRequest {
         projection: if directory_content {
             grep_capture::Projection::Index(Default::default())
-        } else if offset > 0
-            && !multiline
-            && output_mode == SearchOutputMode::Content
-            && resolved.is_file()
-        {
+        } else if native_content && offset > 0 && resolved.is_file() {
             grep_capture::Projection::SkipFirst(offset)
         } else {
             grep_capture::Projection::Full
@@ -2204,11 +2200,7 @@ async fn grep_at_authorized_path_with_rg(
         after_context_lines,
         // In any one file, matches beyond the end of the sorted page (plus one
         // for the continuation notice) cannot contribute to this response.
-        max_matches: if !multiline
-            && output_mode == SearchOutputMode::Content
-            && effective_limit.is_some()
-            && (directory_content || resolved.is_file())
-        {
+        max_matches: if native_content && effective_limit.is_some() {
             let needed = offset
                 .saturating_add(page_size)
                 .saturating_add(1)
@@ -2221,7 +2213,7 @@ async fn grep_at_authorized_path_with_rg(
         multiline,
     };
 
-    let (mut lines, command_output, effective_exit_code) = match sorted_grep_page(
+    let (lines, command_output) = match sorted_grep_page(
         ctx,
         program,
         &mut request,
@@ -2242,69 +2234,49 @@ async fn grep_at_authorized_path_with_rg(
         stdout_capped,
         ..
     } = command_output;
+    if offset >= lines.len() {
+        let interrupted = timed_out || cancelled;
+        let message = if lines.is_empty() || interrupted {
+            let subject = if interrupted && offset > 0 {
+                "matches on the requested page"
+            } else {
+                "matches"
+            };
+            no_visible_results_message(subject, timed_out, cancelled, stdout_capped, stderr.trim())
+        } else {
+            no_more_results_message(offset, lines.len(), "lines", false, false, stdout_capped)
+        };
+        return search_process_result(message, exit_code, timed_out, cancelled);
+    }
+    let paged_lines = &lines[offset..];
+    let was_truncated_by_limit = paged_lines.len() > page_size;
+    let output_limit = per_tool_output_limit("grep").min(ctx.sandbox.max_output_bytes);
+    let mut pre_truncate_text = String::new();
     let display_regex = std::cell::OnceCell::new();
-    for line in lines.iter_mut().skip(offset).take(page_size) {
-        let rendered = render_grep_result_line(line, output_mode);
-        *line = if output_mode == SearchOutputMode::Content
-            && rendered.chars().nth(GREP_MAX_RENDERED_LINE_CHARS).is_some()
-        {
+    let mut scopes = std::collections::HashMap::new();
+    for (index, record) in paged_lines.iter().take(page_size).enumerate() {
+        if index > 0 {
+            pre_truncate_text.push('\n');
+        }
+        let rendered = render_grep_result_line(record, output_mode);
+        let mut line = if rendered.chars().nth(GREP_MAX_RENDERED_LINE_CHARS).is_none() {
+            rendered.into_owned()
+        } else if output_mode == SearchOutputMode::Content {
             let regex = display_regex.get_or_init(|| build_search_regex(&request, multiline).ok());
-            compact_matching_grep_line(
-                &rendered,
-                extract_search_result_path(line, output_mode).as_deref(),
-                regex.as_ref(),
-            )
+            compact_matching_grep_line(&rendered, record, regex.as_ref())
         } else {
             compact_grep_output_line(&rendered)
         };
-    }
-    if lines.is_empty() {
-        return search_process_result(
-            no_visible_results_message(
-                "matches",
-                timed_out,
-                cancelled,
-                stdout_capped,
-                stderr.trim(),
-            ),
-            effective_exit_code,
-            timed_out,
-            cancelled,
-        );
-    }
-    let paged_lines = if offset > 0 {
-        if offset >= lines.len() {
-            return search_process_result(
-                no_more_results_message(
-                    offset,
-                    lines.len(),
-                    "lines",
-                    timed_out,
-                    cancelled,
-                    stdout_capped,
-                ),
-                exit_code,
-                timed_out,
-                cancelled,
-            );
+        if scope_context
+            && output_mode == SearchOutputMode::Content
+            && pre_truncate_text.len() + line.len() < output_limit
+            && let Some(scope) = grep_match_scope(record, workspace_root, &mut scopes)
+        {
+            let end = line.find('\n').unwrap_or(line.len());
+            line.insert_str(end, &format!("  // in {scope}"));
         }
-        &lines[offset..]
-    } else {
-        lines.as_slice()
-    };
-
-    let (visible_lines, was_truncated_by_limit) = if let Some(limit) = effective_limit {
-        if paged_lines.len() > limit {
-            (&paged_lines[..limit], true)
-        } else {
-            (paged_lines, false)
-        }
-    } else {
-        (paged_lines, false)
-    };
-
-    let pre_truncate_text = visible_lines.join("\n");
-    let output_limit = per_tool_output_limit("grep").min(ctx.sandbox.max_output_bytes);
+        pre_truncate_text.push_str(&line);
+    }
     let was_truncated_by_output_limit = pre_truncate_text.len() > output_limit;
     let mut result_text = truncate_output(pre_truncate_text, output_limit);
 
@@ -2350,10 +2322,6 @@ async fn grep_at_authorized_path_with_rg(
         ));
     }
 
-    if scope_context && output_mode == SearchOutputMode::Content {
-        result_text = annotate_grep_with_scope(&result_text, workspace_root);
-    }
-
     search_process_result(result_text, exit_code, timed_out, cancelled)
 }
 
@@ -2364,14 +2332,18 @@ async fn sorted_grep_page(
     prefer_rg: bool,
     sort_mode: SearchSortMode,
     page: std::ops::Range<usize>,
-) -> Result<(Vec<String>, ReadOnlyCommandOutput, i32), ToolResult> {
+) -> Result<(Vec<String>, ReadOnlyCommandOutput), ToolResult> {
     let cancel_token = ctx.cancel_token.as_deref();
-    let (output, backend) =
+    let (mut command_output, backend) =
         run_grep_with_preferred_backend_program(program, request, cancel_token, prefer_rg)
             .await
             .map_err(ToolResult::error)?;
-    let (mut lines, mut command_output, effective_exit_code) =
-        sorted_grep_records(ctx, request, sort_mode, output, backend).await?;
+    let mut groups =
+        visible_grep_groups(request, &mut command_output, backend, cancel_token).await?;
+    sort_search_paths(&mut groups, request.workspace_root, sort_mode, |group| {
+        group.path.as_deref()
+    });
+    let mut lines: Vec<_> = groups.into_iter().flat_map(|group| group.lines).collect();
     if let grep_capture::Projection::Index(cache) = &request.projection {
         let offset = page.start;
         let page_size = page.len();
@@ -2407,7 +2379,6 @@ async fn sorted_grep_page(
                 if end == offset {
                     return Err(grep_page_resource_limit());
                 }
-                command_output.stdout_capped = true;
                 break;
             }
             used += cost;
@@ -2415,7 +2386,8 @@ async fn sorted_grep_page(
             if key != "--" && !bodies.contains_key(key) {
                 replay_paths.insert(
                     extract_search_result_path(key, SearchOutputMode::Content)
-                        .expect("validated location"),
+                        .expect("validated location")
+                        .to_owned(),
                 );
             }
         }
@@ -2427,35 +2399,12 @@ async fn sorted_grep_page(
             );
             request.projection =
                 grep_capture::Projection::PageLocations(std::sync::Arc::new(selected));
-            // The selected location keys use the index backend's native framing.
-            let output = backend
+            // Replay with the same matcher and file-selection semantics as the index.
+            let mut output = backend
                 .run(request, cancel_token)
                 .await
                 .map_err(ToolResult::error)?;
-            let (replay, output, _) =
-                if output.stdout.is_empty() && (output.timed_out || output.cancelled) {
-                    // The index can still supply a verified prefix from earlier files.
-                    (Vec::new(), output, -1)
-                } else {
-                    match sorted_grep_records(ctx, request, sort_mode, output, backend).await {
-                        Ok(result) => result,
-                        Err(result) if !result.is_error => {
-                            return Err(grep_page_changed());
-                        }
-                        Err(error) => return Err(error),
-                    }
-                };
-            if output.exit_code > 1 && !output.cancelled && !output.timed_out {
-                return Err(search_process_result(
-                    format!(
-                        "grep could not read the requested page: {}",
-                        format_search_warning(&output.stderr)
-                    ),
-                    output.exit_code,
-                    false,
-                    false,
-                ));
-            }
+            let replay = visible_grep_groups(request, &mut output, backend, cancel_token).await?;
             if !output.stderr.trim().is_empty() {
                 command_output.stderr = output.stderr;
             }
@@ -2465,48 +2414,48 @@ async fn sorted_grep_page(
                 command_output.exit_code = output.exit_code;
             }
             command_output.stdout_capped |= output.stdout_capped;
-            for row in replay {
+            for row in replay.into_iter().flat_map(|group| group.lines) {
                 if let Some(key) = grep_capture::content_prefix(&row) {
                     bodies.insert(key.to_owned(), row);
                 }
             }
         }
         let mut delivered = offset.min(lines.len());
-        for row in lines.iter_mut().take(end).skip(offset) {
-            if row != "--" {
-                let key = grep_capture::content_prefix(row).expect("validated location");
-                let Some(body) = bodies.remove(key) else {
-                    if command_output.cancelled || command_output.timed_out {
-                        break;
-                    }
-                    if command_output.stdout_capped {
-                        if delivered == offset {
-                            return Err(grep_page_resource_limit());
-                        }
-                        break;
-                    }
-                    return Err(grep_page_changed());
-                };
-                if row[key.len()..].parse::<usize>() != Ok(body.len() + 1) {
-                    return Err(grep_page_changed());
+        for (index, row) in lines.iter_mut().enumerate().take(end).skip(offset) {
+            if row == "--" {
+                continue;
+            }
+            let key = grep_capture::content_prefix(row).expect("validated location");
+            let Some(body) = bodies.remove(key) else {
+                if command_output.cancelled || command_output.timed_out {
+                    break;
                 }
-                *row = body;
+                if command_output.stdout_capped {
+                    if delivered == offset {
+                        return Err(grep_page_resource_limit());
+                    }
+                    break;
+                }
+                return Err(unverified_grep_page());
+            };
+            if row[key.len()..].parse::<usize>() != Ok(body.len() + 1) {
+                return Err(unverified_grep_page());
             }
-            delivered += 1;
+            *row = body;
+            delivered = index + 1;
         }
+        // The page budget explains omitted rows beyond end, never a missing body inside it.
+        command_output.stdout_capped |= end < page.end.min(lines.len());
         if command_output.stdout_capped || command_output.cancelled || command_output.timed_out {
-            if delivered == offset && (command_output.cancelled || command_output.timed_out) {
-                lines.clear();
-            } else {
-                lines.truncate(delivered);
-            }
+            lines.truncate(delivered);
         }
     }
-    Ok((lines, command_output, effective_exit_code))
+    Ok((lines, command_output))
 }
 
-fn grep_page_changed() -> ToolResult {
-    ToolResult::error("Search results changed during pagination. Retry the search.".into())
+fn unverified_grep_page() -> ToolResult {
+    ToolResult::error("grep could not verify the requested rows on its second scan. Search again or narrow 'path' to one file.".into())
+        .with_result_class(CommandResultClass::Inconclusive)
 }
 
 fn grep_page_resource_limit() -> ToolResult {
@@ -2519,133 +2468,92 @@ fn grep_page_resource_limit() -> ToolResult {
         ))
 }
 
-async fn sorted_grep_records(
-    ctx: &crate::ToolContext,
+async fn visible_grep_groups(
     request: &GrepRequest<'_>,
-    sort_mode: SearchSortMode,
-    command_output: ReadOnlyCommandOutput,
+    output: &mut ReadOnlyCommandOutput,
     backend: GrepBackend<'_>,
-) -> Result<(Vec<String>, ReadOnlyCommandOutput, i32), ToolResult> {
+    cancel_token: Option<&CancellationToken>,
+) -> Result<Vec<SearchResultGroup>, ToolResult> {
     let output_mode = request.output_mode;
-    let workspace_root = request.workspace_root;
     let vcs_filtered = backend.filters_before_scan();
-
-    let &ReadOnlyCommandOutput {
-        ref stdout,
-        ref stderr,
-        exit_code,
-        timed_out,
-        cancelled,
-        stdout_capped,
-        ..
-    } = &command_output;
-    let incomplete = stdout_capped || timed_out || cancelled;
-    let stdout = if vcs_filtered {
-        complete_search_records(stdout, incomplete, '\n')
-    } else {
-        stdout.as_str()
-    };
-
-    if exit_code == 1 && stdout.trim().is_empty() {
-        let output = no_visible_results_message(
-            "matches",
-            timed_out,
-            cancelled,
-            stdout_capped,
-            stderr.trim(),
-        );
-        return Err(search_process_result(
-            output, exit_code, timed_out, cancelled,
-        ));
-    }
-
-    if stdout.trim().is_empty() && exit_code != 0 {
-        if cancelled {
-            return Err(search_process_result(
-                "Error: grep was cancelled before returning results.".into(),
-                exit_code,
-                timed_out,
-                cancelled,
-            ));
-        }
-        if timed_out {
-            return Err(search_process_result(
-                "Error: grep timed out with no results. Narrow the search with 'path', 'include'/'glob', 'type', or a more specific pattern.".into(),
-                exit_code,
-                timed_out,
-                cancelled,
-            ));
-        }
-
-        let output = if stderr.trim().is_empty() {
-            "Error: grep failed".into()
+    let interrupted = output.timed_out || output.cancelled;
+    let replay = matches!(
+        request.projection,
+        grep_capture::Projection::PageLocations(_)
+    );
+    if !interrupted
+        && !matches!(output.exit_code, 0 | 1)
+        && (replay || output.stdout.trim().is_empty())
+    {
+        let action = if replay {
+            "grep could not read the requested page"
         } else {
-            format!("Error: {}", stderr.trim())
+            "grep failed"
+        };
+        let reason = if output.stderr.trim().is_empty() {
+            format!("exit code {}", output.exit_code)
+        } else {
+            output.stderr.trim().to_owned()
         };
         return Err(search_process_result(
-            output, exit_code, timed_out, cancelled,
+            format!("Error: {action}: {reason}"),
+            output.exit_code,
+            false,
+            false,
         ));
     }
 
-    let mut lines = if vcs_filtered {
-        stdout
-            .split_terminator('\n')
-            .map(|line| normalize_grep_output_line(line, output_mode))
-            .collect()
-    } else {
-        match framed_rg_lines(stdout, output_mode, incomplete) {
-            Ok(lines) => lines,
-            Err(error) => {
-                let code = if timed_out || cancelled {
-                    exit_code
-                } else {
-                    -1
-                };
-                return Err(search_process_result(error, code, timed_out, cancelled));
-            }
-        }
-    };
+    let mut lines = grep_output_lines(
+        &output.stdout,
+        output_mode,
+        output.stdout_capped || interrupted,
+        backend,
+    )
+    .map_err(|error| {
+        let code = if interrupted { output.exit_code } else { -1 };
+        search_process_result(error, code, output.timed_out, output.cancelled)
+    })?;
 
-    // Count mode with all-zero results should report as no matches (exit 1)
-    let effective_exit_code = if output_mode == SearchOutputMode::Count {
+    if output_mode == SearchOutputMode::Count {
         if vcs_filtered {
             lines.retain(|line| !line.ends_with(":0"));
         } else {
             lines.retain(|line| !matches!(line.split_once('\0'), Some((_, "0"))));
         }
-        if lines.is_empty() && exit_code == 0 {
-            1
-        } else {
-            exit_code
+        if lines.is_empty() && output.exit_code == 0 {
+            output.exit_code = 1;
         }
-    } else {
-        exit_code
-    };
+    }
 
-    let gitignored_paths = if vcs_filtered {
-        // Fallbacks filter file candidates before opening them. A second
-        // subprocess would delay delivery and can discard safe partial output.
-        std::collections::HashSet::new()
-    } else {
-        let grep_paths = lines
+    let mut groups = group_grep_result_lines(lines, output_mode);
+    // Fallbacks apply both sets of ignore rules before opening the files.
+    if !vcs_filtered {
+        groups.retain(|group| {
+            group
+                .path
+                .as_deref()
+                .is_none_or(|path| !request.ignores_path(path))
+        });
+        let paths = groups
             .iter()
-            .filter_map(|line| extract_search_result_path(line, output_mode))
-            .filter(|path| !request.ignores_path(path))
+            .filter_map(|group| group.path.clone())
             .collect::<Vec<_>>();
-        match filter_captured_search_paths(
-            workspace_root,
-            &grep_paths,
-            ctx.cancel_token.as_deref(),
-            cancelled,
+        let ignored = filter_captured_search_paths(
+            request.workspace_root,
+            &paths,
+            cancel_token,
+            output.cancelled,
         )
         .await
-        {
-            Ok(paths) => paths,
-            Err(error) => return Err(error.into_captured_search_result(cancelled, exit_code)),
-        }
-    };
-    sort_grep_result_lines(&mut lines, request, sort_mode, &gitignored_paths);
-    Ok((lines, command_output, effective_exit_code))
+        .map_err(|error| error.into_captured_search_result(output.cancelled, output.exit_code))?;
+        groups.retain(|group| {
+            group
+                .path
+                .as_ref()
+                .is_none_or(|path| !ignored.contains(path))
+        });
+    }
+    Ok(groups)
 }
 
 fn complete_search_records(output: &str, incomplete: bool, delimiter: char) -> &str {
@@ -2658,16 +2566,29 @@ fn complete_search_records(output: &str, incomplete: bool, delimiter: char) -> &
     }
 }
 
-// Keep the producer's filename boundary through ignore checks and sorting.
-// Native ripgrep emits only a NUL after a filename, and a newline after the
-// count or content suffix. Fallback output has already been VCS-filtered.
-fn framed_rg_lines(
+// Keep the producer's filename boundary through filtering, sorting and rendering.
+fn grep_output_lines(
     mut output: &str,
     mode: SearchOutputMode,
     incomplete: bool,
+    backend: GrepBackend<'_>,
 ) -> Result<Vec<String>, String> {
+    let prefiltered = backend.filters_before_scan();
+    if prefiltered && mode != SearchOutputMode::Content {
+        return Ok(complete_search_records(output, incomplete, '\n')
+            .lines()
+            .map(strip_current_dir_prefix)
+            .collect());
+    }
     let mut lines = Vec::new();
     while !output.is_empty() {
+        // System grep and the multiline matcher can emit a context separator
+        // between groups. Their file enumeration has already rejected newlines in paths.
+        if prefiltered && let Some(rest) = output.strip_prefix("--\n") {
+            lines.push("--".to_owned());
+            output = rest;
+            continue;
+        }
         let Some((path, rest)) = output.split_once('\0') else {
             if incomplete {
                 break;
@@ -2904,7 +2825,9 @@ async fn glob_with_rg(
     };
     files.retain(|line| !gitignored_paths.contains(line));
     dedup_preserve_order(&mut files);
-    sort_search_paths(&mut files, workspace_root, sort_mode);
+    sort_search_paths(&mut files, workspace_root, sort_mode, |path| {
+        Some(path.as_str())
+    });
 
     if files.is_empty() {
         // `rg --files -g <pattern>` may report process success even when its
@@ -3029,9 +2952,6 @@ fn probe_ripgrep_command(program: &str) -> bool {
                 "--no-context-separator",
                 "--color",
                 "never",
-                "--max-columns",
-                "500",
-                "--max-columns-preview",
                 "-e",
                 "needle",
                 "--",
@@ -3355,20 +3275,6 @@ fn dedup_preserve_order(values: &mut Vec<String>) {
     values.retain(|value| seen.insert(value.clone()));
 }
 
-fn sort_search_paths(paths: &mut [String], workspace_root: &Path, sort_mode: SearchSortMode) {
-    match sort_mode {
-        SearchSortMode::Path => paths.sort(),
-        SearchSortMode::Mtime => {
-            let mut cache = std::collections::HashMap::new();
-            paths.sort_by(|left, right| {
-                search_path_mtime_ms(workspace_root, right, &mut cache)
-                    .cmp(&search_path_mtime_ms(workspace_root, left, &mut cache))
-                    .then(left.cmp(right))
-            });
-        }
-    }
-}
-
 fn search_path_mtime_ms(
     workspace_root: &Path,
     path: &str,
@@ -3390,55 +3296,28 @@ fn search_path_mtime_ms(
     value
 }
 
-fn sort_grep_result_lines(
-    lines: &mut Vec<String>,
-    request: &GrepRequest<'_>,
+fn sort_search_paths<T>(
+    entries: &mut [T],
+    workspace_root: &Path,
     sort_mode: SearchSortMode,
-    gitignored_paths: &std::collections::HashSet<String>,
+    path: impl Fn(&T) -> Option<&str>,
 ) {
-    if lines.len() < 2 {
-        lines.retain(|line| {
-            extract_search_result_path(line, request.output_mode).is_none_or(|path| {
-                !request.ignores_path(&path) && !gitignored_paths.contains(&path)
-            })
-        });
-        return;
-    }
-
-    let mut groups = group_grep_result_lines(lines, request.output_mode);
-    groups.retain(|group| {
-        group
-            .path
-            .as_ref()
-            .is_none_or(|path| !request.ignores_path(path) && !gitignored_paths.contains(path))
-    });
     let mut cache = std::collections::HashMap::new();
-    groups.sort_by(|left, right| match (&left.path, &right.path) {
+    entries.sort_by(|left, right| match (path(left), path(right)) {
         (Some(left_path), Some(right_path)) => match sort_mode {
             SearchSortMode::Path => left_path.cmp(right_path),
-            SearchSortMode::Mtime => {
-                search_path_mtime_ms(request.workspace_root, right_path, &mut cache)
-                    .cmp(&search_path_mtime_ms(
-                        request.workspace_root,
-                        left_path,
-                        &mut cache,
-                    ))
-                    .then(left_path.cmp(right_path))
-            }
+            SearchSortMode::Mtime => search_path_mtime_ms(workspace_root, right_path, &mut cache)
+                .cmp(&search_path_mtime_ms(workspace_root, left_path, &mut cache))
+                .then_with(|| left_path.cmp(right_path)),
         },
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => std::cmp::Ordering::Equal,
     });
-
-    *lines = groups
-        .into_iter()
-        .flat_map(|group| group.lines)
-        .collect::<Vec<_>>();
 }
 
 fn group_grep_result_lines(
-    lines: &[String],
+    lines: Vec<String>,
     output_mode: SearchOutputMode,
 ) -> Vec<SearchResultGroup> {
     let mut groups: Vec<SearchResultGroup> = Vec::new();
@@ -3448,64 +3327,51 @@ fn group_grep_result_lines(
     for line in lines {
         if line == "--" {
             if let Some(index) = current_group {
-                groups[index].lines.push(line.clone());
+                groups[index].lines.push(line);
             }
             continue;
         }
 
-        let Some(path) = extract_search_result_path(line, output_mode) else {
+        let Some(path) = extract_search_result_path(&line, output_mode) else {
             groups.push(SearchResultGroup {
                 path: None,
-                lines: vec![line.clone()],
+                lines: vec![line],
             });
             current_group = None;
             continue;
         };
 
-        let index = if let Some(index) = index_by_path.get(&path).copied() {
+        let index = if let Some(index) = index_by_path.get(path).copied() {
             index
         } else {
             let index = groups.len();
             groups.push(SearchResultGroup {
-                path: Some(path.clone()),
+                path: Some(path.to_owned()),
                 lines: Vec::new(),
             });
-            index_by_path.insert(path, index);
+            index_by_path.insert(path.to_owned(), index);
             index
         };
-        groups[index].lines.push(line.clone());
+        groups[index].lines.push(line);
         current_group = Some(index);
     }
 
     groups
 }
 
-fn extract_search_result_path(line: &str, output_mode: SearchOutputMode) -> Option<String> {
+fn extract_search_result_path(line: &str, output_mode: SearchOutputMode) -> Option<&str> {
     if let Some((path, _)) = line.split_once('\0') {
-        return Some(path.into());
+        return Some(path);
     }
-    static CONTENT_MATCH_RE: OnceLock<Regex> = OnceLock::new();
-    static CONTENT_CONTEXT_RE: OnceLock<Regex> = OnceLock::new();
-    static COUNT_RE: OnceLock<Regex> = OnceLock::new();
-
     match output_mode {
-        SearchOutputMode::FilesWithMatches => Some(line.to_string()),
-        SearchOutputMode::Count => COUNT_RE
-            .get_or_init(|| Regex::new(r"^(.+?):\d+$").expect("valid count regex"))
-            .captures(line)
-            .and_then(|captures| captures.get(1))
-            .map(|path| path.as_str().to_string()),
-        SearchOutputMode::Content => CONTENT_MATCH_RE
-            .get_or_init(|| Regex::new(r"^(.+?):\d+:").expect("valid content regex"))
-            .captures(line)
-            .and_then(|captures| captures.get(1))
-            .or_else(|| {
-                CONTENT_CONTEXT_RE
-                    .get_or_init(|| Regex::new(r"^(.+?)-\d+-").expect("valid context regex"))
-                    .captures(line)
-                    .and_then(|captures| captures.get(1))
+        SearchOutputMode::Content => None,
+        SearchOutputMode::FilesWithMatches => Some(line),
+        SearchOutputMode::Count => line
+            .rsplit_once(':')
+            .filter(|(path, count)| {
+                !path.is_empty() && !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit())
             })
-            .map(|path| path.as_str().to_string()),
+            .map(|(path, _)| path),
     }
 }
 
@@ -3528,31 +3394,15 @@ fn render_grep_result_line(line: &str, mode: SearchOutputMode) -> std::borrow::C
     format!("{path}{separator}{suffix}").into()
 }
 
-fn normalize_grep_output_line(line: &str, output_mode: SearchOutputMode) -> String {
-    if line == "--" {
-        return line.to_string();
-    }
-
-    match output_mode {
-        SearchOutputMode::FilesWithMatches => strip_current_dir_prefix(line),
-        SearchOutputMode::Content | SearchOutputMode::Count => {
-            line.strip_prefix("./").unwrap_or(line).to_string()
-        }
-    }
-}
-
 /// Both backends pass their capture through live redaction before rendering.
-fn compact_matching_grep_line(line: &str, path: Option<&str>, regex: Option<&Regex>) -> String {
-    let Some((prefix, contents)) = path.and_then(|path| {
-        let suffix = line.strip_prefix(path)?.strip_prefix(':')?;
-        let (line_number, contents) = suffix.split_once(':')?;
-        if !line_number.bytes().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        Some((&line[..line.len() - contents.len()], contents))
-    }) else {
+fn compact_matching_grep_line(line: &str, record: &str, regex: Option<&Regex>) -> String {
+    let Some(location) =
+        grep_capture::content_prefix(record).filter(|prefix| prefix.ends_with(':'))
+    else {
         return compact_grep_output_line(line);
     };
+    // Rendering replaces the one-byte filename delimiter with a colon.
+    let (prefix, contents) = line.split_at(location.len());
     format!(
         "{prefix}{}\n[grep line truncated around the match]",
         grep_match_excerpt(
@@ -4001,14 +3851,21 @@ async fn run_grep_with_rg_program(
         cmd.arg("-m").arg(max.to_string());
     }
     if let grep_capture::Projection::PageLocations(page) = &request.projection {
-        // Traverse the original root so replay retains rg's symlink policy.
-        // Each candidate was filtered in the first scan; match its path literally.
-        for path in &page.paths {
-            let mut glob = if Path::new(path).is_absolute() {
+        // Walk from the same root so rg keeps its symlink policy, pruning siblings.
+        cmd.arg("-g").arg("!*");
+        let root = Path::new(request.target);
+        for path in page
+            .directories(root)
+            .into_iter()
+            .filter(|dir| *dir != root)
+            .chain(page.paths.iter().map(Path::new))
+        {
+            let mut glob = if path.is_absolute() {
                 String::from("**/")
             } else {
                 String::from("/")
             };
+            let path = path.to_str().expect("UTF-8 grep record");
             for c in path.trim_start_matches('/').chars() {
                 if matches!(c, '\\' | '*' | '?' | '[' | ']' | '{' | '}') {
                     glob.push('\\');
@@ -4132,11 +3989,8 @@ async fn run_grep_with_grep_program(
     cancel_token: Option<&CancellationToken>,
 ) -> Result<ReadOnlyCommandOutput, String> {
     let deadline = request.deadline;
-    let enumerated = if let grep_capture::Projection::PageLocations(page) = &request.projection {
-        selected_replay_files(request, page, cancel_token).await?
-    } else {
-        enumerate_search_files(request, cancel_token, deadline, SEARCH_FILE_LIST_LIMIT).await?
-    };
+    let enumerated =
+        enumerate_search_files(request, cancel_token, deadline, SEARCH_FILE_LIST_LIMIT).await?;
     let mut stdout = String::new();
     let mut stderr = String::new();
     let mut stdout_capped = false;
@@ -4393,70 +4247,6 @@ async fn run_grep_multiline_locally(
     })
 }
 
-// Only open regular files that a fresh find under the original target could visit.
-// An indexed name may have disappeared or gained a symlink ancestor since the scan.
-async fn selected_replay_files(
-    request: &GrepRequest<'_>,
-    page: &grep_capture::PageLocations,
-    cancel_token: Option<&CancellationToken>,
-) -> Result<EnumeratedSearchFiles, String> {
-    let target = request.workspace_root.join(request.target);
-    let validate = async {
-        let mut files = Vec::new();
-        for name in &page.paths {
-            let path = request.workspace_root.join(name);
-            if !path.starts_with(&target)
-                || request.ignores_path(name)
-                || !matches_search_file_filters(name, &request.include_globs)
-            {
-                continue;
-            }
-            let mut valid = true;
-            for ancestor in path.ancestors() {
-                let metadata = match tokio::fs::symlink_metadata(ancestor).await {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        valid = false;
-                        break;
-                    }
-                    Err(error) => {
-                        return Err(format!(
-                            "Error: could not recheck selected search file: {error}"
-                        ));
-                    }
-                };
-                if (ancestor == path && !metadata.is_file())
-                    || (ancestor != path && !metadata.is_dir())
-                {
-                    valid = false;
-                    break;
-                }
-                if ancestor == target {
-                    break;
-                }
-            }
-            if valid {
-                files.push(name.clone());
-            }
-        }
-        filter_enumerated_search_files(
-            request.workspace_root,
-            files,
-            cancel_token,
-            request.deadline,
-        )
-        .await
-    };
-    tokio::select! {
-        result = validate => result,
-        _ = tokio::time::sleep_until(request.deadline) => Ok(EnumeratedSearchFiles { files: Vec::new(), timed_out: true, cancelled: false }),
-        _ = async { match cancel_token {
-            Some(token) => token.cancelled().await,
-            None => std::future::pending().await,
-        }} => Ok(EnumeratedSearchFiles { files: Vec::new(), timed_out: false, cancelled: true }),
-    }
-}
-
 async fn enumerate_search_files(
     request: &GrepRequest<'_>,
     cancel_token: Option<&CancellationToken>,
@@ -4464,81 +4254,124 @@ async fn enumerate_search_files(
     max_bytes: usize,
 ) -> Result<EnumeratedSearchFiles, String> {
     let target_path = request.workspace_root.join(request.target);
-    if target_path.is_file() {
+    let files = if let grep_capture::Projection::PageLocations(page) = &request.projection {
+        let token = cancel_token.cloned().unwrap_or_default();
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => Vec::new(),
+            _ = tokio::time::sleep_until(deadline) => Vec::new(),
+            files = checked_grep_replay_files(request, page) => files?,
+        }
+    } else if target_path.is_file() {
         let relative = relative_search_target(request.workspace_root, &target_path);
         if relative.contains('\n') || relative.contains('\r') || relative.contains('\u{fffd}') {
             return Err("Error: the search filename cannot be represented safely.".into());
         }
-        let files = if matches_search_file_filters(&relative, &request.include_globs)
+        if matches_search_file_filters(&relative, &request.include_globs)
             && !request.ignores_path(&relative)
         {
             vec![relative]
         } else {
             Vec::new()
-        };
-        return filter_enumerated_search_files(
+        }
+    } else {
+        let listed = run_search_file_listing_with_find(
             request.workspace_root,
-            files,
+            request.target,
             cancel_token,
-            deadline,
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+            max_bytes,
         )
-        .await;
-    }
-
-    let listed = run_search_file_listing_with_find(
-        request.workspace_root,
-        request.target,
-        cancel_token,
-        deadline.saturating_duration_since(tokio::time::Instant::now()),
-        max_bytes,
-    )
-    .await?;
-    if listed.timed_out || listed.cancelled {
-        return Ok(EnumeratedSearchFiles {
-            files: Vec::new(),
-            timed_out: listed.timed_out,
-            cancelled: listed.cancelled,
-        });
-    }
-    if listed.stdout_capped {
-        return Err("Error: search file list exceeded its limit. Narrow 'path' or use ripgrep for a complete search.".into());
-    }
-    if listed.exit_code != 0 {
-        return Err(format!(
-            "Error: could not list search files: {}",
-            format_search_warning(&listed.stderr)
-        ));
-    }
-    if !listed.stdout.is_empty()
-        && (!listed.stdout.ends_with('\0') || listed.stdout.contains('\u{fffd}'))
-    {
-        return Err("Error: search encountered an incomplete or unsupported filename. Narrow 'path' or use ripgrep.".into());
-    }
-    let includes = request
-        .include_globs
-        .iter()
-        .filter_map(|glob| glob_pattern_regex(glob).ok().map(|regex| (glob, regex)))
-        .collect::<Vec<_>>();
-    let files = listed
-        .stdout
-        .split('\0')
-        .map(strip_current_dir_prefix)
-        .filter(|line| !line.is_empty())
-        .filter(|line| {
-            request.include_globs.is_empty()
-                || includes
-                    .iter()
-                    .any(|(glob, regex)| glob_regex_matches_path(glob, regex, line))
-        })
-        .filter(|line| !request.ignores_path(line))
-        .collect::<Vec<_>>();
-    if files
-        .iter()
-        .any(|path| path.contains('\n') || path.contains('\r'))
-    {
-        return Err("Error: a search filename contains a newline and cannot be represented safely. Narrow 'path'.".into());
-    }
+        .await?;
+        if listed.timed_out || listed.cancelled {
+            return Ok(EnumeratedSearchFiles {
+                files: Vec::new(),
+                timed_out: listed.timed_out,
+                cancelled: listed.cancelled,
+            });
+        }
+        if listed.stdout_capped {
+            return Err("Error: search file list exceeded its limit. Narrow 'path' or use ripgrep for a complete search.".into());
+        }
+        if listed.exit_code != 0 {
+            return Err(format!(
+                "Error: could not list search files: {}",
+                format_search_warning(&listed.stderr)
+            ));
+        }
+        if !listed.stdout.is_empty()
+            && (!listed.stdout.ends_with('\0') || listed.stdout.contains('\u{fffd}'))
+        {
+            return Err("Error: search encountered an incomplete or unsupported filename. Narrow 'path' or use ripgrep.".into());
+        }
+        let includes = request
+            .include_globs
+            .iter()
+            .filter_map(|glob| glob_pattern_regex(glob).ok().map(|regex| (glob, regex)))
+            .collect::<Vec<_>>();
+        let files = listed
+            .stdout
+            .split('\0')
+            .map(strip_current_dir_prefix)
+            .filter(|line| !line.is_empty())
+            .filter(|line| {
+                request.include_globs.is_empty()
+                    || includes
+                        .iter()
+                        .any(|(glob, regex)| glob_regex_matches_path(glob, regex, line))
+            })
+            .filter(|line| !request.ignores_path(line))
+            .collect::<Vec<_>>();
+        if files
+            .iter()
+            .any(|path| path.contains('\n') || path.contains('\r'))
+        {
+            return Err("Error: a search filename contains a newline and cannot be represented safely. Narrow 'path'.".into());
+        }
+        files
+    };
     filter_enumerated_search_files(request.workspace_root, files, cancel_token, deadline).await
+}
+
+async fn checked_grep_replay_files(
+    request: &GrepRequest<'_>,
+    page: &grep_capture::PageLocations,
+) -> Result<Vec<String>, String> {
+    let target = request.workspace_root.join(request.target);
+    // find's physical walk selected regular files without following links.
+    // Recheck those files and their ancestors without reading unrelated directories.
+    let directories = page.directories(Path::new(request.target));
+    let paths = directories
+        .into_iter()
+        .map(|path| (path, true))
+        .chain(page.paths.iter().map(|file| (Path::new(file), false)));
+    for (path, directory) in paths {
+        let absolute = request.workspace_root.join(path);
+        if path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+            || (!directory && !absolute.starts_with(&target))
+        {
+            return Err("Error: indexed grep path is outside the search target.".into());
+        }
+        let metadata = tokio::fs::symlink_metadata(&absolute)
+            .await
+            .map_err(|error| {
+                format!(
+                    "Error: cannot inspect selected grep path '{}': {error}",
+                    path.display()
+                )
+            })?;
+        let expected_type = if directory {
+            metadata.is_dir()
+        } else {
+            metadata.is_file()
+        };
+        if !expected_type {
+            return Ok(Vec::new());
+        }
+    }
+    Ok(page.paths.iter().cloned().collect())
 }
 
 async fn filter_enumerated_search_files(
@@ -4640,7 +4473,7 @@ fn render_multiline_matches(
             let separator = if is_match { ':' } else { '-' };
             let line_text = lines.get(line_number - 1).copied().unwrap_or("");
             rendered.push(format!(
-                "{relative_path}{separator}{line_number}{separator}{line_text}"
+                "{relative_path}\0{line_number}{separator}{line_text}"
             ));
         }
     }
@@ -5427,59 +5260,30 @@ fn append_capped(output: &mut String, chunk: &str, max_bytes: usize, capped: &mu
     output.push_str(chunk);
 }
 
-fn annotate_grep_with_scope(grep_output: &str, workspace_root: &Path) -> String {
-    use std::collections::HashMap;
-
-    let mut file_cache: HashMap<String, Option<(String, crate::code_intel::Language)>> =
-        HashMap::new();
-    let mut result = String::with_capacity(grep_output.len() + grep_output.len() / 10);
-
-    for line in grep_output.lines() {
-        if let Some((file_part, rest)) = line.split_once(':')
-            && let Some((line_number, _content)) = rest.split_once(':')
-            && let Ok(line_number) = line_number.trim().parse::<usize>()
-        {
-            let file_path = if Path::new(file_part).is_absolute() {
-                file_part.to_string()
-            } else {
-                workspace_root.join(file_part).to_string_lossy().to_string()
-            };
-
-            let cached = file_cache.entry(file_path.clone()).or_insert_with(|| {
-                let path = Path::new(&file_path);
-                let language = crate::code_intel::detect_language(path)?;
-                let source = std::fs::read_to_string(path).ok()?;
-                Some((source, language))
-            });
-
-            if let Some((source, language)) = cached {
-                let scope = crate::code_intel::scope_at_line(source, *language, line_number);
-                let scope_name = if scope.breadcrumbs.len() > 1 {
-                    scope.breadcrumbs.join(" > ")
-                } else if let Some(symbol) = scope.symbol {
-                    symbol.name
-                } else {
-                    String::new()
-                };
-                if !scope_name.is_empty() {
-                    result.push_str(line);
-                    result.push_str("  // in ");
-                    result.push_str(&scope_name);
-                    result.push('\n');
-                    continue;
-                }
-            }
-        }
-
-        result.push_str(line);
-        result.push('\n');
+fn grep_match_scope<'a>(
+    record: &'a str,
+    workspace_root: &Path,
+    files: &mut std::collections::HashMap<&'a str, Option<Vec<crate::code_intel::Symbol>>>,
+) -> Option<String> {
+    let (path, number) = grep_capture::content_prefix(record)?
+        .strip_suffix(':')?
+        .split_once('\0')?;
+    let line = number.parse().ok()?;
+    let symbols = files
+        .entry(path)
+        .or_insert_with(|| {
+            let path = workspace_root.join(path);
+            let language = crate::code_intel::detect_language(&path)?;
+            let source = crate::fs_ops::read_symbol_source(&path).ok()?;
+            Some(crate::code_intel::extract_symbols(&source, language))
+        })
+        .as_ref()?;
+    let scope = crate::code_intel::scope_from_symbols(symbols, line);
+    if scope.breadcrumbs.len() > 1 {
+        Some(scope.breadcrumbs.join(" > "))
+    } else {
+        scope.symbol.map(|symbol| symbol.name)
     }
-
-    if result.ends_with('\n') {
-        result.pop();
-    }
-
-    result
 }
 
 fn contains_path_traversal(pattern: &str) -> bool {
@@ -5638,7 +5442,15 @@ mod tests {
     fn framed_grep_rejects_unrepresentable_filenames() {
         for path in ["a\nb", "a\rb", "a\u{fffd}b", "api_key=[REDACTED:C6]"] {
             let output = format!("{path}\0{}\n", "1:needle");
-            assert!(framed_rg_lines(&output, SearchOutputMode::Content, true).is_err());
+            assert!(
+                grep_output_lines(
+                    &output,
+                    SearchOutputMode::Content,
+                    true,
+                    GrepBackend::Ripgrep("rg")
+                )
+                .is_err()
+            );
         }
     }
 
@@ -5885,40 +5697,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn fallback_content_pages_preserve_colons_in_filenames() {
-        let dir = tempdir().unwrap();
-        let name = "log-12:34:56.txt";
-        std::fs::write(dir.path().join(name), "hit alpha\nhit bravo\nhit gamma\n").unwrap();
-        let ctx = crate::ToolContext::test(dir.path());
-        for (offset, limit, expected) in [
-            (1, 1, vec!["2:hit bravo"]),
-            (0, 3, vec!["1:hit alpha", "2:hit bravo", "3:hit gamma"]),
-        ] {
-            let args = serde_json::json!({"pattern":"hit","output_mode":"content","offset":offset,"head_limit":limit});
-            let result =
-                grep_at_authorized_path_with_rg(&ctx, &args, dir.path(), "rg", false).await;
-            assert!(!result.is_error, "{}", result.output);
-            assert_eq!(
-                result
-                    .output
-                    .lines()
-                    .take_while(|l| !l.is_empty())
-                    .collect::<Vec<_>>(),
-                expected
-                    .iter()
-                    .map(|suffix| format!("{name}:{suffix}"))
-                    .collect::<Vec<_>>()
-            );
-        }
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn small_directory_serves_later_page_in_one_native_scan() {
-        if !ripgrep_available() {
-            return;
-        }
         let dir = tempdir().unwrap();
         let bin = tempdir().unwrap();
         let rg = write_fake_rg_script(
@@ -5926,22 +5707,46 @@ mod tests {
             r#"echo scan >> "$0.calls"
 exec rg "$@""#,
         );
-        std::fs::write(dir.path().join("sample.log"), "hit first\nhit second\n").unwrap();
+        let name = "log-12:34:56.txt";
+        std::fs::write(dir.path().join(name), "hit alpha\nhit bravo\nhit gamma\n").unwrap();
         let ctx = crate::ToolContext::test(dir.path());
-        let args = serde_json::json!({"path":".","pattern":"hit","output_mode":"content","head_limit":1,"offset":1});
-        let result =
-            grep_at_authorized_path_with_rg(&ctx, &args, dir.path(), rg.to_str().unwrap(), true)
+        for prefer_rg in [false, true] {
+            if prefer_rg && !ripgrep_available() {
+                continue;
+            }
+            for (offset, limit, expected) in [
+                (
+                    0,
+                    3,
+                    format!("{name}:1:hit alpha\n{name}:2:hit bravo\n{name}:3:hit gamma"),
+                ),
+                (1, 1, format!("{name}:2:hit bravo")),
+            ] {
+                let args = serde_json::json!({"pattern":"hit","head_limit":limit,"offset":offset});
+                let result = grep_at_authorized_path_with_rg(
+                    &ctx,
+                    &args,
+                    dir.path(),
+                    rg.to_str().unwrap(),
+                    prefer_rg,
+                )
                 .await;
-        assert_eq!(result.output.trim(), "sample.log:2:hit second");
-        assert_eq!(
-            std::fs::read_to_string(rg.with_extension("calls")).unwrap(),
-            "scan\n"
-        );
+                assert!(!result.is_error, "{}", result.output);
+                assert_eq!(result.output.split("\n\n").next(), Some(expected.as_str()));
+                assert_eq!(result.output.contains("Results limited"), offset == 1);
+            }
+            if prefer_rg {
+                assert_eq!(
+                    std::fs::read_to_string(rg.with_extension("calls")).unwrap(),
+                    "scan\nscan\n"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn one_row_from_large_directory_log_limits_native_scans_and_bytes() {
+    async fn one_row_limits_native_output_for_a_file_or_its_directory() {
         if !ripgrep_available() {
             return;
         }
@@ -5951,32 +5756,112 @@ exec rg "$@""#,
             bin.path(),
             r#"set -o pipefail
 echo scan >> "$0.calls"
-rg "$@" | tee -a "$0.output""#,
+rg "$@" | tee "$0.output""#,
         );
         let row = format!("hit outcome=failed {}\n", "x".repeat(16340));
         std::fs::write(dir.path().join("events.jsonl"), row.repeat(512)).unwrap();
         let ctx = crate::ToolContext::test(dir.path());
-        for target in [dir.path().to_owned(), dir.path().join("events.jsonl")] {
-            let args = serde_json::json!({"path":".","pattern":"hit","output_mode":"content","head_limit":1});
-            let result =
-                grep_at_authorized_path_with_rg(&ctx, &args, &target, rg.to_str().unwrap(), true)
-                    .await;
+        for target in [".", "events.jsonl"] {
+            let args = serde_json::json!({"path":target,"pattern":"hit","head_limit":1});
+            let result = grep_at_authorized_path_with_rg(
+                &ctx,
+                &args,
+                &dir.path().join(target),
+                rg.to_str().unwrap(),
+                true,
+            )
+            .await;
             assert!(
                 result
                     .output
                     .starts_with("events.jsonl:1:hit outcome=failed")
             );
             assert!(result.output.contains("Results limited"));
-            assert_eq!(
-                std::fs::read_to_string(rg.with_extension("calls")).unwrap(),
-                "scan\n"
-            );
             let bytes = std::fs::metadata(rg.with_extension("output"))
                 .unwrap()
                 .len();
-            assert!(bytes > 0 && bytes < 33_000, "{bytes} native stdout bytes");
-            std::fs::remove_file(rg.with_extension("output")).unwrap();
-            std::fs::remove_file(rg.with_extension("calls")).unwrap();
+            assert!(
+                bytes > 0 && bytes < 33_000,
+                "{target}: {bytes} native stdout bytes"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(rg.with_extension("calls")).unwrap(),
+            "scan\nscan\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interrupted_replay_delivers_only_the_verified_prefix() {
+        if !ripgrep_available() {
+            return;
+        }
+        let dir = tempdir().unwrap();
+        for (name, body, age) in [
+            ("a", "hit first\n".into(), 3),
+            ("b", format!("hit {}\n", "b".repeat(995)).repeat(38), 1),
+            ("z", format!("hit {}\n", "z".repeat(1020)).repeat(2), 2),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000 + age))
+                .unwrap();
+        }
+        // Native traversal sees a, b, z. The requested order is a, z, b.
+        for (offset, emit_one) in [(0, false), (0, true), (1, false)] {
+            let bin = tempdir().unwrap();
+            let rg = write_fake_rg_script(
+                bin.path(),
+                r#"
+if [[ ! -e "$0.indexed" ]]; then touch "$0.indexed"; exec rg --sort path "$@"; fi
+if [[ -e "$0.emit" ]]; then rg "$@" | head -n 1; fi
+touch "$0.stop"
+exec sleep 15"#,
+            );
+            if emit_one {
+                std::fs::write(rg.with_extension("emit"), []).unwrap();
+            }
+            let mut ctx = crate::ToolContext::test(dir.path());
+            let token = Arc::new(CancellationToken::new());
+            ctx.cancel_token = Some(token.clone());
+            let args = serde_json::json!({"pattern":"hit","sort_by":"mtime","offset":offset,"head_limit":32});
+            let stop = rg.with_extension("stop");
+            let (result, ()) = tokio::join!(
+                grep_at_authorized_path_with_rg(
+                    &ctx,
+                    &args,
+                    dir.path(),
+                    rg.to_str().unwrap(),
+                    true
+                ),
+                async {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while !stop.exists() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .expect("replay did not start");
+                    token.cancel();
+                },
+            );
+            assert_eq!(result.exit_semantics, Some(ExitSemantics::Cancelled));
+            assert_eq!(
+                result.output.contains("a:1:hit first"),
+                offset == 0,
+                "{result:?}"
+            );
+            assert_eq!(result.output.contains("z:1:hit"), emit_one, "{result:?}");
+            assert!(!result.output.contains("b:1:hit"), "{result:?}");
+            if offset > 0 {
+                assert!(
+                    result.output.contains("on the requested page"),
+                    "{result:?}"
+                );
+            }
         }
     }
 
@@ -5996,10 +5881,13 @@ rg "$@" | tee -a "$0.output""#,
         )
         .unwrap();
         std::fs::write(nested.join("q1.log"), "hit unrelated\n").unwrap();
+        std::fs::create_dir(nested.join("assets")).unwrap();
         let rg = write_fake_rg_script(
             bin.path(),
             r#"set -o pipefail
 if [[ -e "$0.called" ]]; then
+    chmod 000 logs/assets
+    trap 'chmod 700 logs/assets' EXIT
     rg "$@" | tee "$0.replay"
 else
     touch "$0.called"
@@ -6029,10 +5917,8 @@ fi"#,
         let bin = tempdir().unwrap();
         let rg = write_fake_rg_script(
             bin.path(),
-            r#"if [[ ! -e "$0.called" ]]; then
-    touch "$0.called"
-    exit 2
-fi
+            r#"echo scan >> "$0.calls"
+if [[ $(wc -l < "$0.calls") -eq 1 ]]; then exit 2; fi
 exec rg "$@""#,
         );
         let row = format!("hit {}", "x".repeat(1000));
@@ -6060,11 +5946,15 @@ exec rg "$@""#,
                 format!("events.log:30:{row}")
             ]
         );
+        assert_eq!(
+            std::fs::read_to_string(rg.with_extension("calls")).unwrap(),
+            "scan\n"
+        );
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn fallback_serves_a_cacheable_page_in_one_grep_scan() {
+    async fn fallback_lists_files_once_for_cached_and_replayed_pages() {
         const FIXTURE: &str = "ASTRA_TEST_GREP_FALLBACK_BIN";
         if let Some(bin) = std::env::var_os(FIXTURE) {
             let dir = tempdir().unwrap();
@@ -6104,15 +5994,13 @@ exec rg "$@""#,
                 format!("{row}\n").repeat(45),
             )
             .unwrap();
-            std::fs::create_dir(dir.path().join("unrelated")).unwrap();
-            std::fs::write(dir.path().join(".check-replay"), "").unwrap();
-            let args = serde_json::json!({"pattern":"hit","output_mode":"content","include":"visible.log","offset":39,"head_limit":1});
+            let args = serde_json::json!({"pattern":"hit","offset":40,"head_limit":1});
             let result =
                 grep_at_authorized_path_with_rg(&ctx, &args, dir.path(), "rg", false).await;
-            assert!(
-                !result.is_error && result.output.starts_with(&format!("visible.log:40:{row}")),
-                "{}",
-                result.output
+            assert!(!result.is_error, "{}", result.output);
+            assert_eq!(
+                result.output.lines().next(),
+                Some(format!("visible.log:41:{row}").as_str())
             );
             return;
         }
@@ -6128,86 +6016,32 @@ exec rg "$@""#,
 command -p grep "$@""#,
         );
         std::fs::rename(wrapper, bin.path().join("grep")).unwrap();
-        let find = write_fake_rg_script(
+        let wrapper = write_fake_rg_script(
             bin.path(),
-            r#"if [[ -e .check-replay ]]; then
-    [[ ! -e "$0.walked" ]] || { echo 'unrelated subtree unavailable' >&2; exit 1; }
-    touch "$0.walked"
-fi
-command -p find "$@""#,
+            "echo scan >> \"$0.calls\"\ncommand -p find \"$@\"",
         );
-        std::fs::rename(find, bin.path().join("find")).unwrap();
+        std::fs::rename(wrapper, bin.path().join("find")).unwrap();
         let path = std::env::var_os("PATH").unwrap();
         let search_path =
             std::iter::once(bin.path().to_owned()).chain(std::env::split_paths(&path));
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "shell_ops::tests::fallback_serves_a_cacheable_page_in_one_grep_scan",
+                "shell_ops::tests::fallback_lists_files_once_for_cached_and_replayed_pages",
             ])
             .env(FIXTURE, bin.path())
             .env("PATH", std::env::join_paths(search_path).unwrap())
             .status()
             .unwrap();
         assert!(status.success());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn interrupted_replay_delivers_only_the_verified_prefix() {
-        if !ripgrep_available() {
-            return;
-        }
-        for offset in [0, 1] {
-            let dir = tempdir().unwrap();
-            let scripts = tempdir().unwrap();
-            std::fs::write(dir.path().join("alpha.log"), "hit alpha verified\n").unwrap();
-            let row = format!("hit {}\n", "z".repeat(944));
-            std::fs::write(dir.path().join("zeta.log"), row.repeat(40)).unwrap();
-            let ready = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-                .await
-                .unwrap();
-            let port = ready.local_addr().unwrap().port();
-            let rg = write_fake_rg_script(
-                scripts.path(),
-                &format!(
-                    r#"if [[ -e "$0.called" ]]; then
-    exec 3<>/dev/tcp/127.0.0.1/{port}
-    read -r <&3
-    exit 0
-fi
-touch "$0.called"
-exec rg --sort path "$@""#
-                ),
-            );
-            let cancel = std::sync::Arc::new(CancellationToken::new());
-            let mut ctx = crate::ToolContext::test(dir.path());
-            ctx.cancel_token = Some(cancel.clone());
-            let args = serde_json::json!({"pattern":"hit","output_mode":"content","sort_by":"path","head_limit":32,"offset":offset});
-            let search = grep_at_authorized_path_with_rg(
-                &ctx,
-                &args,
-                dir.path(),
-                rg.to_str().unwrap(),
-                true,
-            );
-            tokio::pin!(search);
-            let connection = tokio::select! {
-                result = &mut search => panic!("expected a replay, got {}", result.output),
-                connection = ready.accept() => connection.unwrap(),
-            };
-            cancel.cancel();
-            let result = search.await;
-            drop(connection);
-            assert_eq!(result.exit_semantics, Some(ExitSemantics::Cancelled));
-            assert_eq!(
-                result.output.contains("alpha.log:1:hit alpha verified"),
-                offset == 0,
-                "{}",
-                result.output
-            );
-            assert!(!result.output.contains("zeta.log:"));
-        }
+        assert_eq!(
+            std::fs::read_to_string(bin.path().join("grep.calls")).unwrap(),
+            "scan\nscan\nscan\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(bin.path().join("find.calls")).unwrap(),
+            "scan\nscan\n"
+        );
     }
 
     #[cfg(unix)]
@@ -6251,6 +6085,20 @@ exec rg "$@""#,
                 "logs/events.log:31:hit new"
             ]
         );
+
+        std::fs::remove_file(rg.with_extension("called")).unwrap();
+        std::fs::write(rg.with_extension("replacement"), "rotated\n").unwrap();
+        let args = serde_json::json!({"path":"logs", "pattern":"hit", "head_limit":35});
+        let result =
+            grep_at_authorized_path_with_rg(&ctx, &args, &logs, rg.to_str().unwrap(), true).await;
+        assert!(result.is_error, "{}", result.output);
+        assert!(
+            result
+                .output
+                .contains("could not verify the requested rows")
+        );
+        assert!(!result.output.contains("hit new"));
+        assert_eq!(result.metadata.unwrap()["result_class"], "inconclusive");
     }
 
     #[tokio::test]
@@ -6639,8 +6487,13 @@ exec rg "$@""#,
     async fn grep_scope_context_adds_symbol_annotation() {
         let dir = tempdir().unwrap();
         let ctx = crate::ToolContext::test(dir.path());
+        let name = if cfg!(unix) {
+            "log-12:34:56.rs"
+        } else {
+            "sample.rs"
+        };
         std::fs::write(
-            dir.path().join("sample.rs"),
+            dir.path().join(name),
             "fn alpha() {\n    let needle = 1;\n}\n",
         )
         .unwrap();
@@ -6969,7 +6822,7 @@ printf 'probe.txt\0%s\n' '1:needle'
         std::fs::write(workspace.path().join("sample.txt"), "needle\n").unwrap();
         let program = write_fake_rg_script(
             workspace.path(),
-            "printf 'sample.txt:1:needle\\n'\necho 'permission denied' >&2\nexit 2",
+            "printf 'sample.txt\\0%s\\n' '1:needle'\necho 'permission denied' >&2\nexit 2",
         );
         let request = GrepRequest {
             projection: Default::default(),
@@ -7650,7 +7503,7 @@ exec sleep 15
         let missing_rg = dir.path().join("missing-rg");
         let missing_rg = missing_rg.to_str().unwrap();
         for (program, prefer_rg) in [("rg", true), ("rg", false), (missing_rg, true)] {
-            let (output, backend) =
+            let (mut output, backend) =
                 run_grep_with_preferred_backend_program(program, &mut request, None, prefer_rg)
                     .await
                     .unwrap();
@@ -7658,17 +7511,10 @@ exec sleep 15
             if !prefer_rg || program == missing_rg {
                 assert!(backend.filters_before_scan());
             }
-            let mut lines = if backend.filters_before_scan() {
-                output.stdout.lines().map(str::to_owned).collect()
-            } else {
-                framed_rg_lines(&output.stdout, request.output_mode, false).unwrap()
-            };
-            sort_grep_result_lines(
-                &mut lines,
-                &request,
-                SearchSortMode::Path,
-                &std::collections::HashSet::new(),
-            );
+            let groups = visible_grep_groups(&request, &mut output, backend, None)
+                .await
+                .unwrap();
+            let lines: Vec<_> = groups.into_iter().flat_map(|group| group.lines).collect();
             assert_eq!(lines.len(), 1, "{lines:?}");
             assert!(
                 render_grep_result_line(&lines[0], request.output_mode)

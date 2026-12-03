@@ -263,25 +263,30 @@ window around a match before applying the shared result budget. Both external
 backends preserve credential redaction across pipe reads and records. A record
 above 1 MiB includes an excerpt of its retained redacted prefix and a clipping
 notice. If the display matcher cannot locate a native match, grep keeps the
-normal display prefix and marks any omitted suffix with an ellipsis. Directory
-searches rank a bounded index of locations after ignore filtering. The first
-scan caches redacted bodies and limits native matches per file to the requested
-page end plus one when a page limit applies. When a selected file has an
-uncached row, grep fetches all selected rows from that file in one replay under
-the same deadline, using the backend that produced the location index so that
-its row identifiers remain valid. Files whose selected rows are fully cached use the first
-scan. If the byte budget fills, grep returns the sorted prefix with a truncation
-notice. An
-incomplete location index yields a resource-limit error with a narrower-scope
-recovery action.
-Missing relative paths can trigger
-a candidate search. An async invocation yields during enumeration so a transport
-sharing its worker can deliver cancellation. The Server checks the invocation
-token again before publishing a prepared file mutation and recording it in the
-journal. This search visits at most 20,000 directory entries, checks
-a two-second budget between filesystem operations, and observes the invocation
-cancellation token when supplied. An exhausted search returns an error before
-any file mutation.
+normal display prefix and marks any omitted suffix with an ellipsis.
+
+Single-line content searches with a finite page limit ask the native matcher
+for at most the page end plus one match per file, for both file and directory
+targets. Both backends keep the filename delimiter and normalize CRLF before
+measuring or caching rows.
+Directory searches rank a bounded index of locations after ignore filtering.
+If a selected file needs a second scan, the same backend follows only the
+paths leading to the selected files under the original deadline. An interrupted
+second scan returns the verified prefix of the page with its cancellation or
+timeout status. If a completed scan cannot verify the requested rows, grep
+marks the result inconclusive and offers a narrower search. When the body
+budget fills, grep returns the sorted prefix with a truncation notice.
+An incomplete index returns a resource-limit error with guidance to narrow
+the scope. Optional scope labels use the matched filename and line number,
+the symbol reader's input limit, and the same output budget as the match.
+
+Missing relative paths can trigger a candidate search. An async invocation
+yields during enumeration so a transport sharing its worker can deliver
+cancellation. The Server checks the invocation token again before publishing a
+prepared file mutation and recording it in the journal. The search visits at
+most 20,000 directory entries, checks a two-second budget between filesystem
+operations, and observes the invocation cancellation token when supplied. An
+exhausted search returns an error before any file mutation.
 
 Bash command time is carried by the Server's `command_timeout_cap_ms` request
 metadata. The separate delivery deadline includes callback settlement time and
