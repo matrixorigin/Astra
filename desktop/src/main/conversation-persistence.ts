@@ -78,12 +78,21 @@ export class ConversationPersistence {
         ? conversation.sourcePath
         : astraConversationPath(conversation.id)
       let result = await readAstraConversationSnapshot(snapshotPath)
-      if (result.kind === 'missing') {
+      const hasKnownHistory = (conversation.messageCount ?? 0) > 0
+        || Boolean(conversation.checkpoints?.length || conversation.contextSeeded || conversation.branchSeed)
+      const emptyReplacement = result.kind === 'found' && result.snapshot.id === conversation.id
+        && result.snapshot.messages.length === 0 && hasKnownHistory
+      if (result.kind === 'missing' || emptyReplacement) {
         try {
           const journalPath = conversation.sourcePath && isAstraJournalPath(conversation.sourcePath)
             ? conversation.sourcePath
             : await findAstraJournal(conversation.runtimeId || conversation.id)
           const journal = journalPath ? await readAstraJournal(journalPath, { strict: true }) : null
+          // The workspace index strips messages, so an empty index entry is not proof of an empty chat.
+          if (!journal && conversation.messages.length === 0 && (hasKnownHistory || conversation.sourcePath || conversation.runtimeId)) {
+            conversation.snapshotReadError = conversationRecoveryHint
+            continue
+          }
           snapshotPath = await saveAstraConversationSnapshot(journal ? {
             ...conversation,
             title: journal.title,
@@ -91,7 +100,7 @@ export class ConversationPersistence {
             createdAt: journal.createdAt,
             updatedAt: journal.updatedAt,
             messages: journal.messages,
-          } : conversation, true)
+          } : conversation, emptyReplacement ? 'recover-empty' : 'if-missing')
           result = await readAstraConversationSnapshot(snapshotPath)
         } catch {
           result = { kind: 'unreadable' }

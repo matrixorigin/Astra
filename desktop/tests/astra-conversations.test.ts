@@ -90,6 +90,24 @@ describe('Astra conversation snapshots', () => {
     expect(result.kind === 'found' && result.snapshot.messages[0].text).toBe('new draft')
   })
 
+  it('does not overwrite history saved before a recovery write gets its turn', async () => {
+    const now = '2026-12-02T00:00:00.000Z'
+    const conversation: Conversation = {
+      id: 'recover', workspaceId: 'workspace-1', title: 'Existing history', model: 'test',
+      createdAt: now, updatedAt: now, source: 'astra', messages: [],
+    }
+    await saveAstraConversationSnapshot(conversation)
+    const saved = { id: 'saved', role: 'user', text: 'The desktop history', createdAt: now, tools: [] } as const
+    const liveWrite = saveAstraConversationSnapshot({ ...conversation, messages: [{ ...saved, tools: [] }] })
+    const recoveryWrite = saveAstraConversationSnapshot({
+      ...conversation, messages: [{ ...saved, id: 'recovery', text: 'Recovered CLI history', tools: [] }],
+    }, 'recover-empty')
+    await Promise.all([liveWrite, recoveryWrite])
+    expect(await readAstraConversationSnapshot(astraConversationPath(conversation.id))).toMatchObject({
+      kind: 'found', snapshot: { messages: [saved] },
+    })
+  })
+
   it('refuses to read a snapshot outside the desktop directory', async () => {
     const outside = path.join(state.userData, '..', 'outside.json')
     expect(await readAstraConversationSnapshot(outside)).toEqual({ kind: 'unreadable' })
