@@ -1430,6 +1430,7 @@ fn chat_turn_sse_fetch_ui(
 /// or on early error after reading the body, so the stderr status line stays through TTFB.
 struct ChatTurnPostPayloadRequest<'a> {
     client_action_id: Option<uuid::Uuid>,
+    auth_owner: Option<&'a crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
     pub(crate) attached_session_cursor: Option<(
         &'a astra_turn_types::SessionCursorV1,
         &'a crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
@@ -1506,6 +1507,7 @@ async fn chat_turn_post_payload_after_prepare(
 > {
     let ChatTurnPostPayloadRequest {
         client_action_id,
+        auth_owner,
         attached_session_cursor,
         server_admission_dispatched,
         prior_admission_ambiguous,
@@ -1579,7 +1581,9 @@ async fn chat_turn_post_payload_after_prepare(
                     "turn cancelled before Server admission dispatch".into(),
                 ));
             }
-            if attached_session_cursor.is_some_and(|(_, owner)| !owner.is_current()) {
+            if attached_session_cursor.is_some_and(|(_, owner)| !owner.is_current())
+                || client_action_id.is_some() && auth_owner.is_none_or(|owner| !owner.is_current())
+            {
                 return Err(astra_thin_client::ThinClientError::InvalidInput(
                     "Server attachment account changed before dispatch; restore the session again"
                         .into(),
@@ -1718,6 +1722,7 @@ pub(crate) async fn fetch_chat_turn_sse(
     let (resp, prep_line, stream_json_exchange) =
         chat_turn_post_payload_after_prepare(ChatTurnPostPayloadRequest {
             client_action_id,
+            auth_owner: auth_owner.as_ref(),
             attached_session_cursor,
             server_admission_dispatched,
             prior_admission_ambiguous,

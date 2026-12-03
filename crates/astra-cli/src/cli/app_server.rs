@@ -70,6 +70,48 @@ struct ServerContext {
     auto_approve: bool,
 }
 
+impl ServerContext {
+    async fn auth_snapshot(
+        &self,
+    ) -> Result<(String, Option<CliOwnerAuthSnapshot>), AppServerFailure> {
+        let (_, _, _, token) = get_profile_and_token(self.auth_profile.as_deref())?;
+        let owner = session_runtime::capture_admitted_auth_owner(
+            &self.api,
+            self.auth_profile.as_deref(),
+            &token,
+        )
+        .await;
+        Ok((token, owner))
+    }
+
+    async fn scoped_auth(
+        &self,
+        scope: &str,
+    ) -> Result<(String, CliOwnerAuthSnapshot), AppServerFailure> {
+        let Ok((token, Some(owner))) = self.auth_snapshot().await else {
+            return Err(AppServerFailure::action_credentials_unavailable());
+        };
+        if self.chat_action_scope(Some(&owner)).as_deref() != Some(scope) {
+            return Err(AppServerFailure::action_credentials_unavailable());
+        }
+        Ok((token, owner))
+    }
+
+    fn chat_action_scope(&self, owner: Option<&CliOwnerAuthSnapshot>) -> Option<String> {
+        use sha2::{Digest, Sha256};
+
+        let account = owner?.server_account_id.as_deref()?;
+        let route = self.api.base_url().join("./").ok()?;
+        let scope = Sha256::new()
+            .chain_update(b"astra.stdio-chat-action-scope.v1\0")
+            .chain_update(route.as_str())
+            .chain_update([0])
+            .chain_update(account)
+            .finalize();
+        Some(format!("{scope:x}"))
+    }
+}
+
 #[derive(Default)]
 struct AppState {
     thread_id: Option<String>,
@@ -94,6 +136,7 @@ const SESSION_PERSISTENCE_FAILED_CODE: &str = "session_persistence_failed";
 const SESSION_PROJECTION_FAILED_CODE: &str = "session_projection_failed";
 const SESSION_COMMIT_UNKNOWN_CODE: &str = "session_commit_unknown";
 const TURN_FAILED_CODE: &str = "turn_failed";
+const ACTION_CREDENTIALS_UNAVAILABLE: &str = "credentials_unavailable";
 const EDGE_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(30);
 // Leave headroom for gateway clients with a 30-second app-server RPC deadline.
 const SESSION_BIND_TIMEOUT: Duration = Duration::from_secs(25);
@@ -110,6 +153,13 @@ struct AppServerFailure {
 }
 
 impl AppServerFailure {
+    fn action_credentials_unavailable() -> Self {
+        Self {
+            code: ACTION_CREDENTIALS_UNAVAILABLE,
+            ..Self::turn_failed("Use the original Astra server and account to continue this task")
+        }
+    }
+
     fn turn_conflict(method: &str, active_turn_id: &str) -> Self {
         Self {
             code: TURN_CONFLICT_CODE,
@@ -279,6 +329,11 @@ async fn run_app_server_lines(
 
         match method {
             "initialize" => {
+                let scope = ctx
+                    .auth_snapshot()
+                    .await
+                    .ok()
+                    .and_then(|(_, owner)| ctx.chat_action_scope(owner.as_ref()));
                 write_response(
                     &writer,
                     id,
@@ -287,7 +342,7 @@ async fn run_app_server_lines(
                             "name": "astra-cli",
                             "version": env!("CARGO_PKG_VERSION"),
                         },
-                        "capabilities": {"resumableChatActions": true}
+                        "capabilities": {"resumableChatActions": scope.is_some(), "chatActionScope": scope}
                     }),
                 )
                 .await?;
@@ -309,19 +364,25 @@ async fn run_app_server_lines(
                     .await?;
                     continue;
                 }
-                let token = match get_profile_and_token(ctx.auth_profile.as_deref()) {
-                    Ok((_, _, _, token)) => token,
-                    Err(error) => {
-                        write_response_error(&writer, id, &error).await?;
-                        continue;
-                    }
-                };
-                let thread_id = with_thread_binding_deadline(
-                    "thread/start",
-                    session_bind_timeout,
-                    start_server_thread(&ctx.api, &token, &state, developer_instructions(&params)),
-                )
-                .await;
+                let thread_id =
+                    with_thread_binding_deadline("thread/start", session_bind_timeout, async {
+                        let api = ctx.api.clone().without_bearer_provider();
+                        let (api, token) = if let Some(scope) = params["actionScope"].as_str() {
+                            let (_, owner) = ctx.scoped_auth(scope).await?;
+                            let token = session_runtime::AdmittedAuth::Owner(owner)
+                                .access_token(&api, None)
+                                .await
+                                .ok_or_else(AppServerFailure::action_credentials_unavailable)?;
+                            (&api, token)
+                        } else {
+                            let (_, _, _, token) =
+                                get_profile_and_token(ctx.auth_profile.as_deref())?;
+                            (&ctx.api, token)
+                        };
+                        start_server_thread(api, &token, &state, developer_instructions(&params))
+                            .await
+                    })
+                    .await;
                 let thread_id = match thread_id {
                     Ok(thread_id) => thread_id,
                     Err(failure) => {
@@ -348,18 +409,23 @@ async fn run_app_server_lines(
                         continue;
                     }
                 };
-                let thread_id = with_thread_binding_deadline(
-                    "thread/resume",
-                    session_bind_timeout,
-                    resume_server_thread(
-                        &ctx.api,
-                        ctx.auth_profile.as_deref(),
-                        &state,
-                        thread_id,
-                        developer_instructions(&params),
-                    ),
-                )
-                .await;
+                let thread_id =
+                    with_thread_binding_deadline("thread/resume", session_bind_timeout, async {
+                        let auth = match params["actionScope"].as_str() {
+                            Some(scope) => Some(ctx.scoped_auth(scope).await?),
+                            None => None,
+                        };
+                        resume_server_thread(
+                            &ctx.api,
+                            ctx.auth_profile.as_deref(),
+                            &state,
+                            thread_id,
+                            developer_instructions(&params),
+                            auth.as_ref(),
+                        )
+                        .await
+                    })
+                    .await;
                 let thread_id = match thread_id {
                     Ok(thread_id) => thread_id,
                     Err(failure) => {
@@ -386,6 +452,15 @@ async fn run_app_server_lines(
                         continue;
                     }
                 };
+                if action_id.is_some() && params["actionScope"].as_str().is_none_or(str::is_empty) {
+                    write_response_error(
+                        &writer,
+                        id,
+                        "turn/start with actionId requires actionScope",
+                    )
+                    .await?;
+                    continue;
+                }
                 let turn_id = action_id.unwrap_or_else(uuid::Uuid::new_v4).to_string();
                 let cancel = Arc::new(CancellationToken::new());
                 let requested = match requested_thread_id(&params) {
@@ -447,6 +522,14 @@ async fn run_app_server_lines(
                 ));
             }
             "turn/observe" => {
+                let Some(scope) = params["actionScope"]
+                    .as_str()
+                    .filter(|scope| !scope.is_empty())
+                else {
+                    write_response_error(&writer, id, "turn/observe requires actionScope").await?;
+                    continue;
+                };
+                let scope = scope.to_owned();
                 let (thread_id, action_id) =
                     match (requested_thread_id(&params), requested_action_id(&params)) {
                         (Ok(Some(thread_id)), Ok(Some(action_id)))
@@ -495,6 +578,7 @@ async fn run_app_server_lines(
                             stop: &stop,
                             admitted,
                         },
+                        &scope,
                     )
                     .await;
                     finish_turn_task(&state, &writer, &thread_id, &action_id, result).await;
@@ -628,39 +712,34 @@ async fn observe_saved_action(
     ctx: &ServerContext,
     writer: &JsonWriter,
     observation: observation::Observation<'_>,
+    scope: &str,
 ) -> Result<TurnOutcome, AppServerFailure> {
     let Ok(_lease) = acquire_execution_lease(observation.thread_id) else {
         return Ok(TurnOutcome::Deferred("observation_unavailable"));
     };
-    observe_action_with_auth(ctx, writer, observation).await
+    observe_action_with_auth(ctx, writer, observation, scope).await
 }
 
 async fn observe_action_with_auth(
     ctx: &ServerContext,
     writer: &JsonWriter,
     observation: observation::Observation<'_>,
+    scope: &str,
 ) -> Result<TurnOutcome, AppServerFailure> {
-    let Ok((_, _, _, token)) = get_profile_and_token(ctx.auth_profile.as_deref()) else {
-        return Ok(TurnOutcome::Deferred("credentials_unavailable"));
+    let Ok((_, owner)) = ctx.scoped_auth(scope).await else {
+        return Ok(TurnOutcome::Deferred(ACTION_CREDENTIALS_UNAVAILABLE));
     };
-    let owner =
-        session_runtime::capture_admitted_auth_owner(&ctx.api, ctx.auth_profile.as_deref(), &token)
-            .await;
-    if owner.is_none() && crate::cli::native_auth::active().is_some() {
-        return Ok(TurnOutcome::Deferred("credentials_unavailable"));
-    }
-    follow_action(&ctx.api, writer, observation, &token, owner).await
+    follow_action(&ctx.api, writer, observation, owner).await
 }
 
 async fn follow_action(
     api: &astra_thin_client::ThinClient,
     writer: &JsonWriter,
     observation: observation::Observation<'_>,
-    token: &str,
-    owner: Option<CliOwnerAuthSnapshot>,
+    owner: CliOwnerAuthSnapshot,
 ) -> Result<TurnOutcome, AppServerFailure> {
     let (thread_id, turn_id) = (observation.thread_id, observation.action_id);
-    match observation.follow(api, writer, token, owner).await? {
+    match observation.follow(api, writer, owner).await? {
         observation::Outcome::NotVisible => Ok(TurnOutcome::Deferred("action_not_visible")),
         observation::Outcome::Settled { status, error } => {
             let mut params = turn_completed_params(turn_id, thread_id, status.as_str());
@@ -731,29 +810,42 @@ async fn register_edge_before_chat(
 async fn prepare_turn_auth(
     ctx: &ServerContext,
     cancel: &CancellationToken,
+    action_scope: Option<&str>,
 ) -> Result<(String, Option<CliOwnerAuthSnapshot>), AppServerFailure> {
-    let (_, _, _, token) = get_profile_and_token(ctx.auth_profile.as_deref())?;
-    // Registration's native bearer provider may rotate the selected token.
-    // Freeze its owner first; never recapture a later login from the old token.
-    let owner =
-        session_runtime::capture_admitted_auth_owner(&ctx.api, ctx.auth_profile.as_deref(), &token)
-            .await;
-    let unavailable =
-        || AppServerFailure::turn_failed("Sign-in changed or could not be refreshed before chat");
+    // Resolve the registered bearer with the owner captured before preflight.
+    let (token, owner) = if let Some(scope) = action_scope {
+        let (token, owner) = ctx.scoped_auth(scope).await?;
+        (token, Some(owner))
+    } else {
+        ctx.auth_snapshot().await?
+    };
+    let unavailable = || {
+        if action_scope.is_some() {
+            AppServerFailure::action_credentials_unavailable()
+        } else {
+            AppServerFailure::turn_failed("Sign-in changed or could not be refreshed before chat")
+        }
+    };
     if owner.is_none() && crate::cli::native_auth::active().is_some() {
         return Err(unavailable());
     }
-    register_edge_before_chat(&ctx.api, &token, cancel, EDGE_REGISTRATION_TIMEOUT).await?;
-    let token = if let Some(owner) = owner.as_ref() {
-        if !owner.is_current() {
-            return Err(unavailable());
-        }
-        session_runtime::owner_access_token(&ctx.api.clone().without_bearer_provider(), owner, None)
-            .await
-            .filter(|_| owner.is_current())
-            .ok_or_else(unavailable)?
+    let api = ctx.api.clone().without_bearer_provider();
+    let registration_api = if let Some(binding) = owner
+        .as_ref()
+        .and_then(|owner| owner.native_binding.clone())
+    {
+        api.clone().with_bearer_provider(binding)
     } else {
-        token
+        api.clone()
+    };
+    register_edge_before_chat(&registration_api, &token, cancel, EDGE_REGISTRATION_TIMEOUT).await?;
+    // Registration can refresh or lose the credential binding. Check its
+    // custody again before the workspace is used by the turn.
+    let auth = session_runtime::AdmittedAuth::new(&token, owner.clone());
+    let token = tokio::select! {
+        _ = cancel.cancelled() => return Err(AppServerFailure::turn_failed("Edge registration interrupted before chat")),
+        token = tokio::time::timeout(EDGE_REGISTRATION_TIMEOUT, auth.access_token(&api, None)) =>
+            token.ok().flatten().ok_or_else(unavailable)?,
     };
     Ok((token, owner))
 }
@@ -776,6 +868,7 @@ async fn run_turn(
     } = request;
 
     let retrying_action = action_id.is_some() && params["retryingAction"] == true;
+    let action_scope = action_id.map(|_| params["actionScope"].as_str().unwrap_or_default());
     let execution_lease = acquire_execution_lease(&thread_id)?;
 
     write_notification(
@@ -789,9 +882,15 @@ async fn run_turn(
     // advertise this checkout as an Edge executor. Register its stable
     // materialization before asking the Server to admit a turn, as one-shot
     // chat does.
-    let (token, auth_owner) = match prepare_turn_auth(&ctx, &cancel).await {
+    let (token, auth_owner) = match prepare_turn_auth(&ctx, &cancel, action_scope).await {
         Ok(auth) => auth,
-        Err(_) if retrying_action => {
+        Err(failure) if failure.code == ACTION_CREDENTIALS_UNAVAILABLE => {
+            return Ok(TurnOutcome::Deferred(ACTION_CREDENTIALS_UNAVAILABLE));
+        }
+        Err(_)
+            if let Some(scope) = action_scope
+                && (retrying_action || cancel.is_cancelled()) =>
+        {
             return observe_action_with_auth(
                 &ctx,
                 &writer,
@@ -801,15 +900,9 @@ async fn run_turn(
                     stop: &cancel,
                     admitted: false,
                 },
+                scope,
             )
             .await;
-        }
-        Err(_) if action_id.is_some() && cancel.is_cancelled() => {
-            return Ok(TurnOutcome::Terminal(turn_completed_params(
-                &turn_id,
-                &thread_id,
-                "cancelled",
-            )));
         }
         Err(failure) if action_id.is_some() && failure.retryable => {
             return Ok(TurnOutcome::Deferred("preflight_unavailable"));
@@ -894,8 +987,8 @@ async fn run_turn(
         }
     });
 
-    let _pipeline =
-        session_runtime::create_pipeline_modules_quiet(&ctx.api, ctx.auth_profile.as_deref()).await;
+    let scoped_api = action_id.map(|_| ctx.api.clone().without_bearer_provider());
+    let turn_api = scoped_api.as_ref().unwrap_or(&ctx.api);
     let mut pm = PermissionManager::with_load_policy(
         permission_mode,
         &std::env::current_dir().unwrap_or_default(),
@@ -906,7 +999,7 @@ async fn run_turn(
     let unified_skill_registry = astra_runtime::skills::default_unified_registry();
     let chat_ctx = BasicCliChatContext {
         mcp_manager: None,
-        api: &ctx.api,
+        api: turn_api,
         auth_owner: auth_owner.clone(),
         message: &message,
         offering_id: None,
@@ -968,9 +1061,22 @@ async fn run_turn(
     deny_pending_approvals_for_turn(&state, &turn_id).await;
     let mut sr = match result {
         Ok(sr) => sr,
-        Err(failure) if action_id.is_some() => {
+        Err(failure) if let (Some(_), Some(owner)) = (action_id, auth_owner.as_ref()) => {
+            if !owner.is_current() {
+                return Ok(TurnOutcome::Deferred(ACTION_CREDENTIALS_UNAVAILABLE));
+            }
             let partial = &failure.partial;
+            if partial.error_code.as_deref()
+                == Some(astra_server_types::CHAT_ACTION_STOPPED_BEFORE_ADMISSION)
+            {
+                return Ok(TurnOutcome::Terminal(turn_completed_params(
+                    &turn_id,
+                    &thread_id,
+                    "cancelled",
+                )));
+            }
             if !retrying_action
+                && !cancel.is_cancelled()
                 && (partial.server_admission_not_dispatched
                     || (partial.admission_rejected
                         && partial
@@ -978,13 +1084,6 @@ async fn run_turn(
                             .as_deref()
                             .is_some_and(|code| code != "chat_action_admitted")))
             {
-                if cancel.is_cancelled() {
-                    return Ok(TurnOutcome::Terminal(turn_completed_params(
-                        &turn_id,
-                        &thread_id,
-                        "cancelled",
-                    )));
-                }
                 if matches!(
                     partial.failure_kind,
                     Some(
@@ -1010,8 +1109,7 @@ async fn run_turn(
                     admitted: admitted.load(std::sync::atomic::Ordering::Relaxed)
                         || partial.error_code.as_deref() == Some("chat_action_admitted"),
                 },
-                &token,
-                auth_owner,
+                owner.clone(),
             )
             .await;
         }
@@ -1171,6 +1269,7 @@ async fn resume_server_thread(
     state: &Arc<Mutex<AppState>>,
     session_id: String,
     developer_instructions: Option<String>,
+    scoped_auth: Option<&(String, CliOwnerAuthSnapshot)>,
 ) -> Result<String, AppServerFailure> {
     {
         let guard = state.lock().await;
@@ -1181,20 +1280,37 @@ async fn resume_server_thread(
             ));
         }
     }
-    // Share the normal headless resume preflight: an ACK must mean that the
-    // canonical Server session and its ResumeBundle can actually be restored.
-    let routing = crate::cli::one_shot_session_routing::resolve_one_shot_session_routing(
-        api,
-        profile,
-        Some(session_id.clone()),
-        true,
-    )
-    .await
-    .map_err(AppServerFailure::turn_failed)?;
-    if routing.server_session_id.as_deref() != Some(session_id.as_str()) {
-        return Err(AppServerFailure::turn_failed(
-            "thread/resume did not return the requested Server session",
-        ));
+    // An ACK requires the canonical Session and its ResumeBundle.
+    if let Some((token, owner)) = scoped_auth {
+        let (restored, _) =
+            crate::cli::session::session_restore_client::fetch_cloud_session_snapshot_with_bearer(
+                api,
+                &session_id,
+                token,
+                Some(owner),
+                false,
+            )
+            .await
+            .map_err(AppServerFailure::turn_failed)?;
+        if restored.is_none_or(|session| session.resume_bundle.is_none()) {
+            return Err(AppServerFailure::turn_failed(format!(
+                "Server session {session_id} has no restorable canonical state"
+            )));
+        }
+    } else {
+        let routing = crate::cli::one_shot_session_routing::resolve_one_shot_session_routing(
+            api,
+            profile,
+            Some(session_id.clone()),
+            true,
+        )
+        .await
+        .map_err(AppServerFailure::turn_failed)?;
+        if routing.server_session_id.as_deref() != Some(session_id.as_str()) {
+            return Err(AppServerFailure::turn_failed(
+                "thread/resume did not return the requested Server session",
+            ));
+        }
     }
     let mut guard = state.lock().await;
     set_thread_if_idle(
@@ -2330,7 +2446,7 @@ mod tests {
         let failure = with_thread_binding_deadline(
             "thread/resume",
             Duration::from_secs(1),
-            resume_server_thread(&api, Some("default"), &state, resume_id, None),
+            resume_server_thread(&api, Some("default"), &state, resume_id, None, None),
         )
         .await
         .expect_err("stalled resume preflight must time out");
@@ -2400,7 +2516,7 @@ mod tests {
         let failure = with_thread_binding_deadline(
             "thread/resume",
             Duration::from_secs(1),
-            resume_server_thread(&api, Some("default"), &state, resume_id, None),
+            resume_server_thread(&api, Some("default"), &state, resume_id, None, None),
         )
         .await
         .expect_err("stalled restore must time out");
@@ -2581,7 +2697,7 @@ mod tests {
         }));
 
         assert!(
-            resume_server_thread(&api, Some("default"), &state, missing_id, None)
+            resume_server_thread(&api, Some("default"), &state, missing_id, None, None)
                 .await
                 .is_err()
         );
@@ -2712,7 +2828,7 @@ mod tests {
                 system_prompt: None,
                 auto_approve: false,
             };
-            let prepared = super::prepare_turn_auth(&ctx, &CancellationToken::new()).await;
+            let prepared = super::prepare_turn_auth(&ctx, &CancellationToken::new(), None).await;
             if transition == "rotation" {
                 let (token, owner) = prepared.expect("registration and confirmed rotation");
                 let owner =

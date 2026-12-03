@@ -7,19 +7,23 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 
 fn isolated_home() -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
+    save_fixture_login(&home, "stdio-fixture-owner", "stdio-e2e-token");
+    home
+}
+
+fn save_fixture_login(home: &tempfile::TempDir, account: &str, token: &str) {
     astra_credentials::CredentialStore::with_path(home.path().join(".astra/credentials.json"))
         .mutate(|credentials| {
             credentials.profiles.insert(
                 "stdio-e2e".into(),
                 astra_credentials::Profile {
-                    account_id: Some("stdio-fixture-owner".into()),
-                    access_token: Some("stdio-e2e-token".into()),
+                    account_id: Some(account.into()),
+                    access_token: Some(token.into()),
                     ..Default::default()
                 },
             );
         })
         .unwrap();
-    home
 }
 
 fn common_routes() -> axum::Router {
@@ -111,7 +115,7 @@ fn spawn_stdio(mock: &MockLlmServer, home: &tempfile::TempDir) -> tokio::process
         .env("XDG_CONFIG_HOME", home.path().join(".config"))
         .env("XDG_CACHE_HOME", home.path().join(".cache"))
         .env("XDG_DATA_HOME", home.path().join(".local/share"))
-        .env("ASTRA_ACCESS_TOKEN", "stdio-e2e-token")
+        .env_remove("ASTRA_ACCESS_TOKEN")
         .env("ASTRA_API_URL", &mock.base_url)
         .env("ASTRA_CLI_CREDENTIALS_DIR", home.path().join(".astra"))
         .env("NO_COLOR", "1")
@@ -121,6 +125,17 @@ fn spawn_stdio(mock: &MockLlmServer, home: &tempfile::TempDir) -> tokio::process
         .kill_on_drop(true)
         .spawn()
         .unwrap()
+}
+
+async fn initialize_chat_action_scope(
+    stdin: &mut tokio::process::ChildStdin,
+    lines: &mut Lines<BufReader<tokio::process::ChildStdout>>,
+) -> String {
+    send(stdin, 0, "initialize", json!({})).await;
+    let initialized = until(lines, |event| event["id"] == 0).await;
+    let capabilities = &initialized["result"]["capabilities"];
+    assert_eq!(capabilities["resumableChatActions"], true, "{initialized}");
+    capabilities["chatActionScope"].as_str().unwrap().to_owned()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -364,6 +379,7 @@ async fn interrupted_stdio_action_uses_its_original_run_after_transport_and_proc
         let mut child = spawn_stdio(&mock, &home);
         let mut stdin = child.stdin.take().unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let scope = initialize_chat_action_scope(&mut stdin, &mut lines).await;
         send(&mut stdin, 1, "thread/start", json!({})).await;
         let thread = until(&mut lines, |e| e["id"] == 1).await;
         let thread_id = thread["result"]["thread"]["id"].as_str().unwrap();
@@ -373,7 +389,8 @@ async fn interrupted_stdio_action_uses_its_original_run_after_transport_and_proc
             "wait for the session slot"
         };
         let mut start = json!({
-            "threadId":thread_id, "actionId":action, "input":[{"type":"text","text":prompt}],
+            "threadId":thread_id, "actionId":action, "actionScope":scope,
+            "input":[{"type":"text","text":prompt}],
         });
         send(&mut stdin, 2, "turn/start", start.clone()).await;
         let turn = until(&mut lines, |e| e["id"] == 2).await;
@@ -414,7 +431,8 @@ async fn interrupted_stdio_action_uses_its_original_run_after_transport_and_proc
                 1,
                 "turn/observe",
                 json!({
-                    "threadId":thread_id,"actionId":action,"admitted":true,"stopPending":true,
+                    "threadId":thread_id,"actionId":action,"actionScope":scope,
+                    "admitted":true,"stopPending":true,
                 }),
             )
             .await;
@@ -475,6 +493,152 @@ async fn interrupted_stdio_action_uses_its_original_run_after_transport_and_proc
         assert!(!home.path().join("must-not-exist").exists());
         child.kill().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarted_stdio_fences_stop_and_resubmission_to_the_original_account() {
+    use astra_server_types::CHAT_ACTION_HEADER;
+    use axum::{
+        Json,
+        extract::{Path, Query},
+        response::IntoResponse,
+        routing::{delete, get},
+    };
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed_requests = Arc::new(AtomicUsize::new(0));
+    let routes = common_routes()
+        .route(
+            "/chat/runs/{action}/stream",
+            get(|Path(id): Path<String>| async move {
+                let absent = json!({
+                    "type":"error", "error_code":"chat_action_not_visible", "http_status":404
+                });
+                (
+                    [(CHAT_ACTION_HEADER, id.as_str())],
+                    format!("data: {absent}\n\n"),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/chat/actions/{action}",
+            delete({
+                let attempts = attempts.clone();
+                move |Path(id): Path<String>,
+                      Query(query): Query<HashMap<String, String>>,
+                      headers: axum::http::HeaderMap| {
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        assert_eq!(headers["authorization"], "Bearer stdio-rotated-token");
+                        assert_eq!(query["session_id"], "mock-session");
+                        // An unrelated receipt cannot settle the pending Stop.
+                        Json(json!({
+                            "action_id":id, "stopped_before_admission":true,
+                            "session_id":if attempt == 0 { "other-session" } else { "mock-session" }
+                        }))
+                    }
+                }
+            }),
+        )
+        .route_layer(axum::middleware::from_fn({
+            let observed_requests = observed_requests.clone();
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                observed_requests.fetch_add(1, Ordering::SeqCst);
+                async move { next.run(request).await }
+            }
+        }));
+    let mock = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+        .await
+        .unwrap();
+    let home = isolated_home();
+    let mut child = spawn_stdio(&mock, &home);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let scope = initialize_chat_action_scope(&mut stdin, &mut lines).await;
+    child.kill().await.unwrap();
+
+    save_fixture_login(&home, "other-account", "stdio-other-token");
+    let mut child = spawn_stdio(&mock, &home);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_ne!(
+        initialize_chat_action_scope(&mut stdin, &mut lines).await,
+        scope
+    );
+    for (method, params) in [
+        ("thread/start", json!({"actionScope":scope})),
+        (
+            "thread/resume",
+            json!({"threadId":"mock-session","actionScope":scope}),
+        ),
+    ] {
+        send(&mut stdin, 1, method, params).await;
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let failure: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(failure["id"], 1);
+        assert_eq!(
+            failure["error"]["data"]["code"], "credentials_unavailable",
+            "{failure}"
+        );
+    }
+    send(&mut stdin, 1, "thread/start", json!({})).await;
+    let thread = until(&mut lines, |e| e["id"] == 1).await;
+    assert_eq!(thread["result"]["thread"]["id"], "mock-session");
+    let action = uuid::Uuid::new_v4().to_string();
+    let observe = json!({
+        "threadId":"mock-session","actionId":action,"actionScope":scope,"stopPending":true
+    });
+    let mut submit = observe.clone();
+    submit["input"] = json!([{"type":"text","text":"Do not send with the wrong account."}]);
+    submit["retryingAction"] = json!(true);
+    for (id, method, params) in [
+        (2, "turn/start", submit),
+        (3, "turn/observe", observe.clone()),
+    ] {
+        send(&mut stdin, id, method, params).await;
+        let deferred = until(&mut lines, |event| {
+            assert_ne!(event["method"], "turn/completed", "{event}");
+            event["method"] == "turn/deferred"
+        })
+        .await;
+        assert_eq!(deferred["params"]["reason"], "credentials_unavailable");
+    }
+    assert_eq!(observed_requests.load(Ordering::SeqCst), 0);
+    assert!(mock.received_requests().is_empty());
+    child.kill().await.unwrap();
+
+    save_fixture_login(&home, "stdio-fixture-owner", "stdio-rotated-token");
+    let mut child = spawn_stdio(&mock, &home);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(
+        initialize_chat_action_scope(&mut stdin, &mut lines).await,
+        scope
+    );
+    send(&mut stdin, 1, "turn/observe", observe).await;
+    let completed = until(&mut lines, |event| {
+        assert_ne!(event["method"], "turn/admitted", "{event}");
+        event["method"] == "turn/completed"
+    })
+    .await;
+    assert_eq!(completed["params"]["status"], "cancelled");
+    assert_eq!(completed["params"]["turn"]["id"], action);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(mock.received_requests().is_empty());
+    assert!(mock.cancellation_requests().is_empty());
+    child.kill().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

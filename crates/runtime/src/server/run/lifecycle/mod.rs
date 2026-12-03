@@ -320,6 +320,10 @@ fn root_stream_finished(events: &[Value], run_id: &str, previously_finished: boo
     })
 }
 
+fn chat_action_text_snapshot(run_id: &str, text: String) -> Value {
+    json!({"type":"text_snapshot", "run_id":run_id, "text":text})
+}
+
 async fn send_durable_live_attach_event(
     event_tx: &mpsc::Sender<Value>,
     event: Value,
@@ -16173,7 +16177,13 @@ impl AgenticRunLifecycleService {
                 // A losing request may fail a preflight before that INSERT;
                 // only its recovery path reads the exact winning Run.
                 if let Some(identity) = chat_action.as_ref()
-                    && error.1.0.error_code.as_deref() != Some("idempotency_mismatch")
+                    && !matches!(
+                        error.1.0.error_code.as_deref(),
+                        Some(
+                            "idempotency_mismatch"
+                                | astra_server_types::CHAT_ACTION_STOPPED_BEFORE_ADMISSION
+                        )
+                    )
                     && let Some(admission) = self
                         .run_engine
                         .load_run_admission(&user_id, identity.run_id())
@@ -16464,6 +16474,13 @@ impl AgenticRunLifecycleService {
                     &bound_session_id,
                 )?;
                 unreachable!("session mismatch must return a typed conflict");
+            }
+            DurableRunStartClaim::StoppedBeforeAdmission => {
+                return Err(error_response_coded(
+                    StatusCode::CONFLICT,
+                    "This turn was stopped before it started",
+                    astra_server_types::CHAT_ACTION_STOPPED_BEFORE_ADMISSION,
+                ));
             }
         };
 
@@ -17775,9 +17792,17 @@ impl RunLifecycleService for AgenticRunLifecycleService {
             .get(&run_id)
             .filter(|run| run.user_id == user_id)
             .and_then(|run| {
-                run.live_tx
-                    .as_ref()
-                    .map(|sender| (run.session_id.clone(), sender.subscribe()))
+                run.live_tx.as_ref().map(|sender| {
+                    let receiver = sender.subscribe();
+                    let preview = run
+                        .live_text
+                        .as_ref()
+                        .filter(|text| {
+                            mode == RunAttachmentMode::ChatAction && !text.prefix.is_empty()
+                        })
+                        .map(|text| text.prefix.clone());
+                    (run.session_id.clone(), receiver, preview)
+                })
             });
         // Ordinary live attachments need the opening and current owner, not
         // the entire event history. Explain needs its exceptional publication
@@ -17817,7 +17842,7 @@ impl RunLifecycleService for AgenticRunLifecycleService {
                 ));
             }
         };
-        let replay_events = initial.events;
+        let mut replay_events = initial.events;
         let mut event_cursor = after_event_idx.max(initial.through_event_idx);
         let mut has_more = event_cursor < admitted_run.last_event_idx.max(initial.last_event_idx);
         let status = &admitted_run.status;
@@ -17880,8 +17905,19 @@ impl RunLifecycleService for AgenticRunLifecycleService {
         // Follow the durable event cursor so the losing provider retry remains
         // attached instead of ending after the initial run_started replay.
         let session_id = initial.session_id;
-        let mut live_wake =
-            live_wake.and_then(|(scope, receiver)| (scope == session_id).then_some(receiver));
+        let (mut live_wake, initial_preview) = live_wake
+            .filter(|(scope, _, _)| *scope == session_id)
+            .map_or((None, None), |(_, receiver, preview)| {
+                (Some(receiver), preview)
+            });
+        // Text emitted before subscription is already in the local prefix.
+        // Expose it after the opening replay without waiting for a new event
+        // or performing another durable read.
+        let initial_preview = initial_preview.filter(|_| !root_finished && !has_more);
+        let mut sent_text = initial_preview.as_ref().map_or(0, String::len);
+        if let Some(text) = initial_preview {
+            replay_events.push(chat_action_text_snapshot(&run_id, text));
+        }
         let run_engine = self.run_engine.clone();
         let local_runs = self.runs.clone();
         let poll_user_id = user_id;
@@ -17902,7 +17938,6 @@ impl RunLifecycleService for AgenticRunLifecycleService {
                     }
                 }
                 let mut covered_through = initial.through_event_idx.min(initial.last_event_idx);
-                let mut sent_text = 0;
                 let mut poll_delay = if has_more {
                     Duration::ZERO
                 } else {
@@ -18175,8 +18210,7 @@ impl RunLifecycleService for AgenticRunLifecycleService {
                     };
                     if let Some(text) = preview {
                         sent_text = text.len();
-                        let event =
-                            json!({"type":"text_snapshot", "run_id":poll_run_id, "text":text});
+                        let event = chat_action_text_snapshot(&poll_run_id, text);
                         if !send_durable_live_attach_event(&event_tx, event, delivery_deadline)
                             .await
                         {
@@ -18841,6 +18875,30 @@ impl RunLifecycleService for AgenticRunLifecycleService {
 
     async fn stop_background_tasks_for_shutdown(&self, timeout: std::time::Duration) -> bool {
         self.stop_background_tasks_for_shutdown_impl(timeout).await
+    }
+
+    async fn stop_chat_action_before_admission(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        action_id: uuid::Uuid,
+    ) -> Result<bool, (StatusCode, Json<ErrorResponse>)> {
+        use astra_services::runs::RunAdmissionError;
+
+        self.run_engine
+            .store()
+            .stop_chat_action_before_admission(user_id, session_id, action_id)
+            .await
+            .map_err(|error| match error {
+                RunAdmissionError::SessionUnavailable => {
+                    error_response(StatusCode::NOT_FOUND, "Session not found")
+                }
+                RunAdmissionError::Unsupported => error_response(
+                    StatusCode::NOT_IMPLEMENTED,
+                    "Chat action stop is unavailable",
+                ),
+                _ => Self::durable_persist_error("chat action stop", error.to_string()),
+            })
     }
 
     async fn cancel_run(

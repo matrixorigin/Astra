@@ -579,6 +579,57 @@ async fn authorize_provider_run_session_with_requirement(
         .await
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct ChatActionStopQuery {
+    session_id: String,
+}
+
+pub(crate) async fn stop_chat_action_handler(
+    State(state): State<AppState>,
+    Path(action_id): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Query(ChatActionStopQuery { session_id }): Query<ChatActionStopQuery>,
+) -> Result<Json<astra_server_types::ChatActionStopResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let principal = state
+        .auth_service
+        .current_principal_for_request(
+            &headers,
+            external_request_descriptor(
+                &method,
+                &uri,
+                &headers,
+                "/chat/actions/{action_id}",
+                &Bytes::new(),
+            ),
+        )
+        .await?;
+    let action_id = uuid::Uuid::parse_str(&action_id)
+        .ok()
+        .filter(|id| id.get_version_num() == 4);
+    let Some(action_id) = action_id.filter(|_| {
+        !principal.is_provider_authorized_request()
+            && astra_services::validate_persisted_session_id(&session_id).is_ok()
+    }) else {
+        return Err(error_response_coded(
+            StatusCode::BAD_REQUEST,
+            "Invalid chat action stop",
+            "chat_action_invalid",
+        ));
+    };
+    let stopped_before_admission = state
+        .execution
+        .run_lifecycle_service
+        .stop_chat_action_before_admission(&principal.user.user_id, &session_id, action_id)
+        .await?;
+    Ok(Json(astra_server_types::ChatActionStopResponse {
+        action_id: action_id.to_string(),
+        session_id,
+        stopped_before_admission,
+    }))
+}
+
 pub(crate) async fn stream_run_handler(
     State(state): State<AppState>,
     trace: Option<axum::Extension<crate::server::RequestTrace>>,

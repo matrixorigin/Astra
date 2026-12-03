@@ -554,18 +554,23 @@ continuation and rejects this policy before admitting a turn.
 
 ## Recovering a stdio chat action
 
-A frontend can submit a bound chat turn with a version 4 `actionId`. The
-app-server uses that ID for its RPC turn and passes it to `POST /chat/stream`.
+A frontend can submit a bound chat turn with a version 4 `actionId` and the
+`chatActionScope` from `initialize`, passed as `actionScope`. App-server
+offers this capability when it can bind the configured API and a Server-issued
+account. It uses the action ID for its RPC turn and passes it to `POST /chat/stream`.
+Pass the same scope to `thread/start` or `thread/resume` when binding a Session
+for that action.
 An admitted Run is keyed by the authenticated user, Session, and action. The
 Server compares the request with the existing admission and accepts at most one
 executor. Workspace observations such as Git branch and dirty state may change
 between attempts. The winner retains the context that arrived with its request.
 
 The frontend owns its local outbox. It saves each queued draft before dispatch
-and keeps its frozen input and action ID until the Server confirms settlement.
+and keeps its frozen input, scope, and action ID until the Server confirms settlement.
 After a process restart it invokes `turn/observe` with the original `threadId`
-and `actionId`. The app-server uses the existing durable Run stream and its
-cursor. `turn/admitted` confirms the binding, `turn/status` reports connection
+with the same `actionId` and `actionScope`. When the current account or API
+differs, the action remains pending. App-server uses the existing durable Run
+stream and its cursor. `turn/admitted` confirms the binding, `turn/status` reports connection
 or stop progress, and `turn/completed` carries the Run result. A
 `turn/deferred` notification retires a local attempt while keeping its action
 pending. An action that is not yet visible may be resubmitted under the same ID.
@@ -573,9 +578,12 @@ pending. An action that is not yet visible may be resubmitted under the same ID.
 Reconnect uses a read-only stream. Indexed terminal facts and final text can be
 replayed across Server owners. The owner pod can also supply a bounded live
 text preview without storing token deltas. A pending Stop targets the exact Run
-only after the Server establishes its binding. A temporarily missing Run
-leaves Stop pending. An incomplete tool ledger leaves the related effects
-unconfirmed while the recovered answer remains available.
+once the Server establishes its binding. If the action has no visible Run yet,
+`DELETE /chat/actions/{action_id}?session_id=…` can record Stop in the existing
+opening key. A delayed admission rolls back when Stop won that key. The
+frontend confirms cancellation after receiving the scoped receipt and continues
+trying when the result remains uncertain. An incomplete tool ledger leaves
+the related effects unconfirmed while the recovered answer remains available.
 
 ## User-facing diagnostics
 

@@ -2251,6 +2251,38 @@ impl ThinClient {
         Self::json_or_error(resp).await
     }
 
+    /// Fence the action before admission. An admitted action uses exact Run cancellation.
+    pub async fn stop_chat_action_before_admission(
+        &self,
+        action_id: &str,
+        session_id: &str,
+        token: &str,
+    ) -> Result<astra_server_types::ChatActionStopResponse, ThinClientError> {
+        if !paths::is_safe_path_segment(action_id) {
+            return Err(ThinClientError::InvalidInput(
+                "invalid chat action identifier".into(),
+            ));
+        }
+        let url = self.url(&paths::chat_action(action_id))?;
+        let mut response = self
+            .http
+            .delete(url)
+            .query(&[("session_id", session_id)])
+            .headers(Self::bearer_headers(token)?)
+            .timeout(Duration::from_secs(35))
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(Self::bounded_api_error(
+                response,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+            )
+            .await);
+        }
+        let body = Self::bounded_response_body(&mut response, 4096).await?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
     /// `DELETE /chat/runs/{run_id}` — cancel a durable run.
     pub async fn cancel_run(
         &self,

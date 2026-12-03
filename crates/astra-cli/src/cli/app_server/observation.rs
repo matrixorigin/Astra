@@ -48,10 +48,9 @@ impl Observation<'_> {
         self,
         api: &ThinClient,
         writer: &JsonWriter,
-        token: &str,
-        owner: Option<CliOwnerAuthSnapshot>,
+        owner: CliOwnerAuthSnapshot,
     ) -> Result<Outcome, String> {
-        let auth = AdmittedAuth::new(token, owner.clone());
+        let auth = AdmittedAuth::Owner(owner.clone());
         let api = api.clone().without_bearer_provider();
         let mut rejected = None;
         let mut cursor = 0;
@@ -88,7 +87,7 @@ impl Observation<'_> {
                     &api,
                     &token,
                     run_id,
-                    owner.as_ref(),
+                    Some(&owner),
                     deadline,
                 )
                 .await
@@ -164,10 +163,39 @@ impl Observation<'_> {
                     Some("error") => {
                         if !self.admitted
                             && bound_run.is_none()
-                            && !self.stop.is_cancelled()
                             && event["error_code"] == "chat_action_not_visible"
                         {
-                            return Ok(Outcome::NotVisible);
+                            if !self.stop.is_cancelled() {
+                                return Ok(Outcome::NotVisible);
+                            }
+                            if !stopping || !owner.is_current() {
+                                break;
+                            }
+                            match api.stop_chat_action_before_admission(self.action_id, self.thread_id, &token).await {
+                                Ok(receipt)
+                                    if receipt.action_id == self.action_id && receipt.session_id == self.thread_id =>
+                                {
+                                    if receipt.stopped_before_admission {
+                                        return Ok(Outcome::Settled {
+                                            status: DurableRunTerminalStatus::Cancelled,
+                                            error: None,
+                                        });
+                                    }
+                                }
+                                Err(ThinClientError::Api { status, .. })
+                                    if matches!(status.as_u16(), 401 | 403) =>
+                                {
+                                    self.server_error(writer, status.as_u16(), &token, &mut rejected, &mut last_problem)
+                                        .await?;
+                                }
+                                _ => self.problem(
+                                    writer,
+                                    &mut last_problem,
+                                    "The Server has not confirmed stop. The request is still pending.",
+                                )
+                                .await?,
+                            }
+                            break;
                         }
                         if let Some(status) = event["http_status"]
                             .as_u64()

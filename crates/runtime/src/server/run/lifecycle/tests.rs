@@ -13772,7 +13772,7 @@ async fn chat_action_admits_once_and_observes_the_canonical_result_after_disconn
     })
     .await
     .expect("bounded concurrent start");
-    let (started, duplicate) = match (first, concurrent) {
+    let (mut started, duplicate) = match (first, concurrent) {
         (Ok(started), Err(duplicate)) | (Err(duplicate), Ok(started)) => (started, duplicate),
         _ => panic!("exactly one original executor must win admission"),
     };
@@ -13781,6 +13781,18 @@ async fn chat_action_admits_once_and_observes_the_canonical_result_after_disconn
         duplicate.1.0.error_code.as_deref(),
         Some("chat_action_admitted")
     );
+    let live = started.event_rx.as_mut().expect("original stream");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = live.recv().await {
+            if event["type"] == "text_delta" {
+                assert_eq!(event["content"], "done");
+                return;
+            }
+        }
+        panic!("the original stream closed before its first delta");
+    })
+    .await
+    .expect("text must be available before the observer subscribes");
     drop(started);
     let changed = err(service
         .stream_chat(user.clone(), request(&"34".repeat(32)))

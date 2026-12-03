@@ -379,6 +379,19 @@ pub trait RunLifecycleService: Send + Sync {
         })
     }
 
+    /// Record Stop for an exact chat action, or report that it already has a Run.
+    async fn stop_chat_action_before_admission(
+        &self,
+        _user_id: &str,
+        _session_id: &str,
+        _action_id: Uuid,
+    ) -> Result<bool, (StatusCode, Json<ErrorResponse>)> {
+        Err(error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "Chat action stop is unavailable",
+        ))
+    }
+
     async fn cancel_run(
         &self,
         run_id: String,
@@ -1297,6 +1310,8 @@ pub struct RunStartIdempotency {
 }
 
 impl RunStartIdempotency {
+    const CHAT_ACTION_PREFIX: &str = "act_";
+
     /// Resolve an interactive action in the authenticated account and Session.
     /// The global Run key prevents a second admission of that action.
     pub fn chat_action_run_id(user_id: &str, session_id: &str, action_id: Uuid) -> String {
@@ -1311,7 +1326,7 @@ impl RunStartIdempotency {
             digest.update(component);
         }
         let digest = format!("{:x}", digest.finalize());
-        format!("act_{}", &digest[..60])
+        format!("{}{}", Self::CHAT_ACTION_PREFIX, &digest[..60])
     }
 
     pub fn new(
@@ -3563,13 +3578,14 @@ pub enum DurableRunStartClaim {
     SessionMismatch {
         bound_session_id: String,
     },
+    StoppedBeforeAdmission,
 }
 
 impl DurableRunStartClaim {
     fn into_started_authority(self) -> Result<DurableRunStartAuthority, String> {
         match self {
             Self::Started { authority } => Ok(authority),
-            Self::Existing { .. } | Self::SessionMismatch { .. } => {
+            Self::Existing { .. } | Self::SessionMismatch { .. } | Self::StoppedBeforeAdmission => {
                 Err("run creation did not acquire fresh execution authority".into())
             }
         }
@@ -6879,6 +6895,16 @@ pub trait RunStateStore: Send + Sync {
         record: DurableRunRecord,
         requested_session_id: Option<&str>,
     ) -> Result<DurableRunStartClaim, String>;
+
+    /// Fence a still-unadmitted interactive action in its owned Session.
+    async fn stop_chat_action_before_admission(
+        &self,
+        _user_id: &str,
+        _session_id: &str,
+        _action_id: Uuid,
+    ) -> Result<bool, RunAdmissionError> {
+        Err(RunAdmissionError::Unsupported)
+    }
 
     /// Load a run owned by a user, with events no newer than the metadata's
     /// event watermark. Concurrent completion belongs to the next snapshot.
@@ -14783,6 +14809,30 @@ fn durable_run_start_receipt_matches(
         && expected.work_binding == actual.work_binding
 }
 
+// A negative opening occupies the same key as a Run's opening. It shares
+// Session cleanup and has no Run metadata, Context, or owner lease.
+const CHAT_ACTION_STOP_OPENING: &str =
+    r#"{"kind":"chat_action_stopped_before_admission","version":1}"#;
+
+async fn chat_action_stop_is_recorded<'e>(
+    executor: impl sqlx::Executor<'e, Database = MySql>,
+    user_id: &str,
+    session_id: &str,
+    run_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let context = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT opening_context_json FROM agent_run_openings
+         WHERE user_id = ? AND run_id = ? AND session_id = ?
+           AND opening_events_json IS NULL AND admitted_model_name IS NULL",
+    )
+    .bind(user_id)
+    .bind(run_id)
+    .bind(session_id)
+    .fetch_optional(executor)
+    .await?;
+    Ok(context.flatten().as_deref() == Some(CHAT_ACTION_STOP_OPENING))
+}
+
 impl DatabaseRunStateStore {
     async fn existing_run_start_claim(
         &self,
@@ -16395,7 +16445,7 @@ impl DatabaseRunStateStore {
             connection.release();
             return Err(RunAdmissionError::SessionBusy);
         }
-        sqlx::query(matrixone_statement_with_null_shape(
+        let opening_insert = sqlx::query(matrixone_statement_with_null_shape(
             "INSERT INTO agent_run_openings (user_id, run_id, session_id, opening_events_json, opening_context_json, admitted_model_name) VALUES (?, ?, ?, ?, ?, ?)",
             [encoded_opening.is_some(), encoded_opening.as_ref().is_some_and(|opening| opening.context_json.is_some()), encoded_opening.as_ref().is_some_and(|opening| opening.admitted_model_name.is_some())],
         ))
@@ -16403,8 +16453,32 @@ impl DatabaseRunStateStore {
         .bind(encoded_opening.as_ref().map(|opening| opening.events_json.as_str()))
         .bind(encoded_opening.as_ref().and_then(|opening| opening.context_json.as_deref()))
         .bind(encoded_opening.as_ref().and_then(|opening| opening.admitted_model_name.as_deref()))
-        .execute(&mut *tx).await
-        .map_err(|source| db_error("insert_run_opening", &record.run_id, source))?;
+        .execute(&mut *tx).await;
+        if let Err(source) = opening_insert {
+            if claim_existing
+                && record
+                    .run_id
+                    .starts_with(RunStartIdempotency::CHAT_ACTION_PREFIX)
+                && astra_core::is_duplicate_key_error(&source)
+            {
+                tx.rollback().await.map_err(|error| {
+                    db_error("rollback_stopped_chat_action", &record.run_id, error)
+                })?;
+                connection.release();
+                if chat_action_stop_is_recorded(
+                    self.pool.get(),
+                    &record.user_id,
+                    &record.session_id,
+                    &record.run_id,
+                )
+                .await
+                .map_err(|error| db_error("read_chat_action_stop", &record.run_id, error))?
+                {
+                    return Ok((DurableRunStartClaim::StoppedBeforeAdmission, None));
+                }
+            }
+            return Err(db_error("insert_run_opening", &record.run_id, source).into());
+        }
         Self::insert_run_event_rows_tx(
             &mut tx,
             &record.run_id,
@@ -18512,6 +18586,91 @@ impl RunStateStore for DatabaseRunStateStore {
     ) -> Result<DurableRunStartClaim, String> {
         self.insert_run_record(record, true, requested_session_id)
             .await
+    }
+
+    async fn stop_chat_action_before_admission(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        action_id: Uuid,
+    ) -> Result<bool, RunAdmissionError> {
+        use crate::session_fork_coordinator::{
+            ProviderSessionScopeRequirement, SessionForkCoordinatorError,
+            authorize_provider_fork_session,
+        };
+
+        let run_id = RunStartIdempotency::chat_action_run_id(user_id, session_id, action_id);
+        let operation = "stop_chat_action_before_admission";
+        let deadline = RunControlDeadline::after(FOREGROUND_RUN_CONTROL_DB_ATTEMPT_TIMEOUT);
+        tokio::time::timeout_at(deadline.at, async {
+            let mut connection = CancellationSafePoolConnection::acquire(self.pool.get())
+                .await
+                .map_err(|source| db_error(operation, &run_id, source))?;
+            let mut tx = connection
+                .begin()
+                .await
+                .map_err(|source| db_error(operation, &run_id, source))?;
+            crate::storage::admit_session_execution_write(&mut tx, session_id, user_id)
+                .await
+                .map_err(|source| match source {
+                    sqlx::Error::RowNotFound => RunAdmissionError::SessionUnavailable,
+                    _ => db_error(operation, &run_id, source).into(),
+                })?;
+            authorize_provider_fork_session(
+                &mut *tx,
+                user_id,
+                session_id,
+                None,
+                self.scope_encryptor.as_deref(),
+                ProviderSessionScopeRequirement::ExistingConversation,
+            )
+            .await
+            .map_err(|error| match error {
+                SessionForkCoordinatorError::Forbidden | SessionForkCoordinatorError::NotFound => {
+                    RunAdmissionError::SessionUnavailable
+                }
+                _ => RunAdmissionError::Persistence(error.to_string()),
+            })?;
+
+            // Order both outcomes with ordinary Run admission on the Session
+            // fence. An exact read of a missing Run alone cannot prove Stop.
+            let admitted_session = sqlx::query_scalar::<_, String>(
+                "SELECT session_id FROM agent_runs WHERE user_id = ? AND run_id = ? FOR UPDATE",
+            )
+            .bind(user_id)
+            .bind(&run_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|source| db_error(operation, &run_id, source))?;
+            if admitted_session.as_deref().is_some_and(|actual| actual != session_id) {
+                return Err(RunAdmissionError::SessionUnavailable);
+            }
+            let stopped = admitted_session.is_none();
+            if stopped
+                && !chat_action_stop_is_recorded(&mut *tx, user_id, session_id, &run_id)
+                    .await
+                    .map_err(|source| db_error(operation, &run_id, source))?
+            {
+                sqlx::query(
+                    "INSERT INTO agent_run_openings (user_id, run_id, session_id, opening_context_json)
+                     VALUES (?, ?, ?, ?)",
+                )
+                .bind(user_id)
+                .bind(&run_id)
+                .bind(session_id)
+                .bind(CHAT_ACTION_STOP_OPENING)
+                .execute(&mut *tx)
+                .await
+                .map_err(|source| db_error(operation, &run_id, source))?;
+            }
+            tx.commit()
+                .await
+                .map_err(|source| db_error(operation, &run_id, source))?;
+            connection.release();
+            Ok(stopped)
+        })
+        .await
+        .map_err(|_| RunAdmissionError::Persistence(deadline.timeout(operation, &run_id)))?
     }
 
     async fn request_run_cancellation(&self, user_id: &str, run_id: &str) -> Result<bool, String> {

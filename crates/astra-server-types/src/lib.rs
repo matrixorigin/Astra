@@ -58,6 +58,15 @@ pub const AGENT_INTERACTION_API_MAJOR_HEADER: &str = "x-astra-agent-interaction-
 pub const AGENT_INTERACTION_API_MAJOR: &str = "3";
 /// An observation resolved the requested chat action within its Session.
 pub const CHAT_ACTION_HEADER: &str = "x-astra-chat-action";
+pub const CHAT_ACTION_STOPPED_BEFORE_ADMISSION: &str = "chat_action_stopped_before_admission";
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct ChatActionStopResponse {
+    pub action_id: String,
+    pub session_id: String,
+    /// False means the action already owns a Run and uses exact Run cancellation.
+    pub stopped_before_admission: bool,
+}
 
 /// Read-only model catalog response format. Unversioned clients and explicit
 /// `2` retain the published 0.2.12 field set, including protocol-aware

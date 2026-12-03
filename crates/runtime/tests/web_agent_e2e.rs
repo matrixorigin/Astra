@@ -1838,8 +1838,10 @@ async fn db_manual_pause_discards_losing_evaluation_from_live_and_replay() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires disposable MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
-async fn db_chat_action_recovers_after_the_original_http_response_is_lost() {
-    use astra_server_types::CHAT_ACTION_HEADER;
+async fn db_chat_action_recovers_lost_responses_and_orders_stop_against_admission() {
+    use astra_server_types::{
+        CHAT_ACTION_HEADER, CHAT_ACTION_STOPPED_BEFORE_ADMISSION, ChatActionStopResponse,
+    };
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
 
@@ -1897,48 +1899,12 @@ async fn db_chat_action_recovers_after_the_original_http_response_is_lost() {
     .with_auxiliary_event_writer(Arc::new(NoopAuxiliaryEventWriter));
     let app = build_app(base.with_run_lifecycle_service(Arc::new(lifecycle)));
 
-    // A real socket sends the first POST. Hold its response before returning
-    // HTTP headers so the client can lose the entire admission acknowledgement.
-    let claim_finished = Arc::new(tokio::sync::Notify::new());
-    let release_response = Arc::new(tokio::sync::Notify::new());
-    let held_app = app.clone().layer(axum::middleware::from_fn({
-        let claim_finished = claim_finished.clone();
-        let release_response = release_response.clone();
-        move |request: Request<Body>, next: axum::middleware::Next| {
-            let claim_finished = claim_finished.clone();
-            let release_response = release_response.clone();
-            async move {
-                let result = next.run(request).await;
-                claim_finished.notify_one();
-                release_response.notified().await;
-                result
-            }
-        }
-    }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, held_app).await.unwrap();
-    });
     let body = normalize_chat_stream_payload(json!({
         "message":MESSAGE, "session_id":session, "client_action_id":action,
         "context":{"edge_profile":{"git_branch":"original","environment_volatile":"clean"}},
         "model_selection":{"offering_id":DEFAULT_MODEL_OFFERING_ID},
         "execution_policy":{"turn_intent":"fixed_default","skill_auto_route":"disabled"}
     }));
-    let mut producer = tokio::net::TcpStream::connect(address).await.unwrap();
-    let payload = body.to_string();
-    let request = format!(
-        "POST /chat/stream HTTP/1.1\r\nHost: {address}\r\nAuthorization: {TOKEN}\r\nx-astra-e2e-test-secret: {SECRET}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
-        payload.len()
-    );
-    producer.write_all(request.as_bytes()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(30), claim_finished.notified())
-        .await
-        .expect("first POST must reach the durable admission");
-    drop(producer);
-    release_response.notify_one();
-
     let read_error = |response: axum::response::Response| async move {
         let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
             .await
@@ -1950,6 +1916,107 @@ async fn db_chat_action_recovers_after_the_original_http_response_is_lost() {
             .find(|event| event["type"] == "error")
             .unwrap_or_else(|| panic!("expected an error frame, received {wire}"))
     };
+    let stop = |action_id: uuid::Uuid, scope: &str| {
+        let app = app.clone();
+        let request = Request::delete(format!("/chat/actions/{action_id}?session_id={scope}"))
+            .header("authorization", TOKEN)
+            .body(Body::empty())
+            .unwrap();
+        async move { app.oneshot(request).await.unwrap() }
+    };
+    let read_stop = |response: axum::response::Response| async move {
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        serde_json::from_slice::<ChatActionStopResponse>(&bytes).unwrap()
+    };
+
+    // Hold each handler's response after it returns so a real socket can
+    // disconnect before receiving either kind of durable acknowledgement.
+    let handler_finished = Arc::new(tokio::sync::Notify::new());
+    let release_response = Arc::new(tokio::sync::Notify::new());
+    let held_app = app.clone().layer(axum::middleware::from_fn({
+        let handler_finished = handler_finished.clone();
+        let release_response = release_response.clone();
+        move |request: Request<Body>, next: axum::middleware::Next| {
+            let handler_finished = handler_finished.clone();
+            let release_response = release_response.clone();
+            async move {
+                let result = next.run(request).await;
+                let release = release_response.notified();
+                handler_finished.notify_one();
+                release.await;
+                result
+            }
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, held_app).await.unwrap();
+    });
+    let send_without_ack = async |request: &str| {
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        socket.write_all(request.as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), handler_finished.notified())
+            .await
+            .expect("request handling must finish before its response is lost");
+        drop(socket);
+        release_response.notify_waiters();
+    };
+
+    let stopped_action = uuid::Uuid::new_v4();
+    assert_eq!(
+        stop(stopped_action, "other-session").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    send_without_ack(&format!(
+        "DELETE /chat/actions/{stopped_action}?session_id={session} HTTP/1.1\r\nHost: {address}\r\nAuthorization: {TOKEN}\r\nContent-Length: 0\r\n\r\n"
+    ))
+    .await;
+    let mut delayed = body.clone();
+    delayed["client_action_id"] = json!(stopped_action);
+    let (rejected, retried_stop) = tokio::join!(
+        chat_stream_start(&app, delayed),
+        stop(stopped_action, &session),
+    );
+    let rejected = read_error(rejected).await;
+    assert_eq!(
+        rejected["error_code"], CHAT_ACTION_STOPPED_BEFORE_ADMISSION,
+        "{rejected}"
+    );
+    let receipt = read_stop(retried_stop).await;
+    assert_eq!(receipt.action_id, stopped_action.to_string());
+    assert_eq!(receipt.session_id, session);
+    assert!(receipt.stopped_before_admission);
+    let context_heads: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM session_context_heads WHERE owner_user_id=? AND session_id=?",
+    )
+    .bind(USER_ID)
+    .bind(&session)
+    .fetch_one(pool.get())
+    .await
+    .unwrap();
+    assert_eq!(
+        context_heads, 0,
+        "a stopped action left an admitted Context"
+    );
+
+    let payload = body.to_string();
+    let request = format!(
+        "POST /chat/stream HTTP/1.1\r\nHost: {address}\r\nAuthorization: {TOKEN}\r\nx-astra-e2e-test-secret: {SECRET}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    send_without_ack(&request).await;
+
+    let admitted = read_stop(stop(action, &session).await).await;
+    assert_eq!(admitted.action_id, action.to_string());
+    assert_eq!(admitted.session_id, session);
+    assert!(
+        !admitted.stopped_before_admission,
+        "use the Run's existing exact Stop"
+    );
     let mut refreshed = body.clone();
     refreshed["context"]["edge_profile"]["git_branch"] = json!("new-branch");
     refreshed["context"]["edge_profile"]["environment_volatile"] = json!("modified");
