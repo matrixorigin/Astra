@@ -35,7 +35,9 @@ impl ToolCallGroup<'_> {
     }
 }
 
-pub(crate) fn group_tool_calls(calls: &[ToolCallRecord]) -> Vec<ToolCallGroup<'_>> {
+pub(crate) fn group_tool_calls<'a>(
+    calls: impl IntoIterator<Item = &'a ToolCallRecord>,
+) -> Vec<ToolCallGroup<'a>> {
     let mut groups: Vec<ToolCallGroup<'_>> = Vec::new();
     let mut batch_indices = HashMap::new();
 

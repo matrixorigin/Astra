@@ -124,6 +124,14 @@ root terminal zero is authoritative for the root; it does not establish child
 usage or executions. Missing
 scalars contribute no known executions. Digest's outcome counts may also include
 rejected or reused requests, so they need not equal tree's execution count.
+For a root error terminal, digest also shows unresolved tool calls observed in
+rounds for the same turn and run. A settled receipt in either carrier can resolve
+the other carrier's unknown outcome for the same canonical invocation. When
+run IDs are absent, a single tool-bearing legacy round can supply anonymous
+observations for the turn's sole, empty root error terminal. Competing attempts
+or conflicting producer IDs prevent that association. The digest reports such
+observations separately from the terminal's execution count.
+
 Diff's `prompt` and `completion` are fresh input and output; its `total`
 also includes cache reads and writes and is complete only when all four
 buckets are known. Known terminal totals do not
