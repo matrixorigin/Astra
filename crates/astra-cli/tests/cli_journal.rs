@@ -138,16 +138,27 @@ fn interrupted_digest_uses_the_receipt_in_either_carrier() {
     unknown["ok"] = json!(false);
     let mut failed = receipt.clone();
     failed["ok"] = json!(false);
-    // A success and a failure for the same key cannot settle the terminal.
-    for (round_calls, terminal_call, executions, ok, unresolved) in [
-        (json!([receipt]), &unknown, 0, 1, 0),
-        (json!([unknown]), &receipt, 1, 1, 0),
-        (json!([receipt, failed]), &unknown, 0, 0, 1),
+    let mut started_unknown = receipt.clone();
+    started_unknown["ok"] = json!(false);
+    started_unknown["error_kind"] = json!("tool_outcome_unknown");
+    for (round_calls, terminal_call, executions, ok, unresolved, ledger_unknown) in [
+        (json!([receipt]), &unknown, 0, 1, 0, 0),
+        (json!([unknown]), &receipt, 1, 1, 0, 0),
+        (json!([receipt]), &started_unknown, 1, 1, 0, 0),
+        // The other started invocation has no record or receipt.
+        (json!([receipt]), &started_unknown, 2, 1, 0, 1),
+        // Conflicting receipts cannot settle the terminal.
+        (json!([receipt, failed]), &unknown, 0, 0, 1, 1),
     ] {
         let round = json!({"type":"llm_round","ts":"t1","session_id":sid,"metadata":{"run_id":"first"},
             "turn":2,"round":0,"tool_calls":round_calls});
-        let terminal = json!({"type":"turn_error","ts":"t2","session_id":sid,"metadata":{"run_id":"first"},
+        let mut terminal = json!({"type":"turn_error","ts":"t2","session_id":sid,"metadata":{"run_id":"first"},
             "turn":2,"error":"user_interrupted","tool_count":executions,"tool_calls":[terminal_call]});
+        if terminal_call == &unknown || terminal_call == &started_unknown {
+            terminal["tool_outcomes"] = json!({"requested":executions.max(1),"executed":executions,"succeeded":0,
+                "failed":0,"started_unknown":executions,"unknown":u32::from(terminal_call == &unknown),"rejected":0,"reused":0,
+                "suppressed":0,"deferred":0});
+        }
         std::fs::write(&path, format!("{round}\n{terminal}\n")).unwrap();
         let output = run_journal(
             root.path(),
@@ -160,7 +171,7 @@ fn interrupted_digest_uses_the_receipt_in_either_carrier() {
         assert_eq!(group["unknown_count"], unresolved);
         assert_eq!(
             digest["aggregates"]["reported_root_tool_outcomes_unknown"],
-            unresolved
+            ledger_unknown
         );
         assert_eq!(digest["aggregates"]["reported_root_tool_calls"], executions);
     }

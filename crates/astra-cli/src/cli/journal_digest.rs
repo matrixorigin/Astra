@@ -2710,9 +2710,33 @@ fn build_digest_with_owners(
                 .as_ref()
                 .filter(|_| counts_known || terminal_execution_consistent(ev));
             let ledger_unknown = ledger.map_or(0, |outcomes| {
-                outcomes.unknown.saturating_add(outcomes.started_unknown)
+                let mut started = outcomes.started_unknown;
+                let mut unstarted = outcomes.unknown;
+                let mut settled = std::collections::HashSet::new();
+                // The terminal records form the prefix of the reconciled observations.
+                // A matching receipt settles only its own terminal ledger bucket.
+                if let (Some(original), Some(reconciled)) = (&ev.tool_calls, &error_calls) {
+                    for (before, after) in original.iter().zip(reconciled) {
+                        if before.outcome_is_unknown()
+                            && !after.outcome_is_unknown()
+                            && super::journal_diff::call_key(ev, before)
+                                .is_some_and(|key| settled.insert(key))
+                        {
+                            match before.effective_disposition() {
+                                session_journal::ToolCallDisposition::Executed => {
+                                    started = started.saturating_sub(1)
+                                }
+                                session_journal::ToolCallDisposition::Unknown => {
+                                    unstarted = unstarted.saturating_sub(1)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                u64::from(started) + u64::from(unstarted)
             });
-            reported_root_tool_outcomes_unknown += observed_unknown.max(u64::from(ledger_unknown));
+            reported_root_tool_outcomes_unknown += observed_unknown.max(ledger_unknown);
             reported_root_tool_calls += reported_executions(ev);
             reported_root_fresh_tool_calls += u64::from(semantic.fresh);
             reported_root_noop_or_cached_tool_calls += u64::from(semantic.noop_or_cached);
