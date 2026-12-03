@@ -4902,7 +4902,7 @@ async fn pending_relay_receipts_survive_replay_through_both_transports() {
         let direct = lane.starts_with("direct-");
         let pool = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let builder = ToolExecutionService::builder().edge_dispatch_service(dispatch);
+        let builder = ToolExecutionService::builder();
         let service = if direct {
             pool.register_with_capabilities(
                 "user-1",
@@ -4919,6 +4919,7 @@ async fn pending_relay_receipts_survive_replay_through_both_transports() {
                 agents: vec![edge_agent_record("edge-selected")],
             }))
         }
+        .edge_dispatch_service(dispatch.clone())
         .build();
         let local = CountingLocalTransport::new();
         let result = service.execute_with_cancel(request, &local, cancel).await;
@@ -4941,11 +4942,16 @@ async fn pending_relay_receipts_survive_replay_through_both_transports() {
         assert_eq!(fields["execution_fact"], "unknown");
         assert_eq!(fields["side_effects_maybe"], tool == "bash");
         if kind == ExpiredBeforeClaim {
+            assert_eq!(fields["exit_semantics"], "execution_error");
             assert_eq!(fields.contains_key("next_action"), tool == "bash");
-            assert_eq!(result.output.contains("Inspect the outcome"), tool == "bash");
+            assert_eq!(
+                result.output.contains("Inspect the outcome"),
+                tool == "bash"
+            );
         }
         assert_eq!(fields["retryable"], false);
         assert!(!fields.contains_key("execution_started"));
+        assert_eq!(dispatch.inserted_identities.lock().unwrap().len(), 1);
         assert_eq!(local.calls(), 0);
     }
 }

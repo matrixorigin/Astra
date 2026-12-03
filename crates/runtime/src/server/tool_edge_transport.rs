@@ -7,7 +7,7 @@ use astra_services::multi_agent::edge_dispatch::{
     EDGE_DISPATCH_CANCELLED_REASON, EDGE_EXACT_RESULT_READS, EdgeDispatchServerReceipt,
     EdgeDispatchServerReceiptKind, EdgeDispatchService,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
@@ -1061,14 +1061,16 @@ fn unclaimed_relay_result(
     .with_next_action(astra_runtime_env::RuntimeRecoveryAction::InspectEffectsBeforeRetry);
     error.retryable = false;
     attach_runtime_error_metadata(&mut metadata, &error, TOOL_ERROR_KIND_TOOL_TIMEOUT);
-    set_unknown_edge_execution(&mut metadata, side_effects_maybe);
     metadata.insert("dispatch_fact".into(), "expired_before_claim".into());
-    astra_tools::ToolResult {
+    let mut result = astra_tools::ToolResult {
         output: message,
         metadata: Some(metadata),
         is_error: true,
         exit_semantics: None,
     }
+    .with_execution_outcome_unknown();
+    set_edge_effect_risk(result.metadata.get_or_insert_default(), side_effects_maybe);
+    result
 }
 
 fn unconfirmed_execution_detail(side_effects_maybe: bool) -> &'static str {
@@ -1265,14 +1267,7 @@ pub(crate) fn edge_admission_rejected_result(
     }
 }
 
-fn set_unknown_edge_execution(
-    metadata: &mut serde_json::Map<String, Value>,
-    side_effects_maybe: bool,
-) {
-    // Neither a lost route nor an unclaimed relay row proves whether the tool started.
-    metadata.remove("execution_started");
-    metadata.remove("runtime_error");
-    astra_tools::execution_outcome::insert_unknown_execution_fact(metadata);
+fn set_edge_effect_risk(metadata: &mut Map<String, Value>, side_effects_maybe: bool) {
     metadata.insert("side_effects_maybe".into(), Value::Bool(side_effects_maybe));
     if !side_effects_maybe {
         metadata.remove("next_action");
@@ -1322,7 +1317,11 @@ fn edge_transport_failure_result(
         "Edge tool route failed"
     );
     if outcome_may_be_unknown {
-        set_unknown_edge_execution(&mut metadata, request.may_have_side_effects());
+        // A lost route does not prove that execution started.
+        metadata.remove("execution_started");
+        metadata.remove("runtime_error");
+        astra_tools::execution_outcome::insert_unknown_execution_fact(&mut metadata);
+        set_edge_effect_risk(&mut metadata, request.may_have_side_effects());
         metadata.insert(
             "outcome_certainty".to_string(),
             Value::String("unknown".to_string()),
