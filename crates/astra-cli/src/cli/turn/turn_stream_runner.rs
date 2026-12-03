@@ -344,9 +344,6 @@ async fn await_stream_with_interrupts(
                         &prepared.run_control,
                         &prepared.cancel_token,
                     );
-                    if failure.partial.callback_client_detached {
-                        note_interactive_callback_detach(failure);
-                    }
                     let fallback_run_id = prepared.incremental_state.snapshot().run_id;
                     report_server_run_detach_after_internal_failure(
                         failure
@@ -406,19 +403,6 @@ fn apply_stream_failure_local_cancellation(
         run_control.request_cancel_for_runtime();
         cancel_token.cancel();
     }
-}
-
-pub(crate) fn note_interactive_callback_detach(failure: &mut crate::TurnFailure) {
-    if !failure.partial.callback_client_detached {
-        return;
-    }
-    let recovery = crate::cli::stream::streaming_types::interactive_detach_recovery(
-        failure.partial.session_id.as_deref(),
-    );
-    if !failure.error.is_empty() {
-        failure.error.push(' ');
-    }
-    failure.error.push_str(&recovery);
 }
 
 pub(crate) fn report_server_run_detach_after_internal_failure(
@@ -857,7 +841,7 @@ pub(crate) async fn probe_admitted_retry_request_for_test(
 mod tests {
     use super::{
         PreparedTurnStreamState, TurnExecutionInput, apply_stream_failure_local_cancellation,
-        build_turn_stream_params, note_interactive_callback_detach, prepare_turn_stream_state,
+        build_turn_stream_params, prepare_turn_stream_state,
         report_server_run_detach_after_internal_failure,
     };
     use crate::cli::session::session_state::SessionState;
@@ -935,7 +919,10 @@ mod tests {
                         run_id: Some("run-owned".into()),
                         remote_cancel_required: true,
                         remote_cancel_run_id: Some("run-callback-child".into()),
-                        callback_client_detached: true,
+                        callback_failure: Some(astra_core::ClassifiedError::new(
+                            astra_core::ErrorKind::Unknown,
+                            "callback failed",
+                        )),
                         ..Default::default()
                     },
                 })
@@ -1487,51 +1474,16 @@ mod tests {
         assert!(!token.is_cancelled());
         assert_eq!(control.control_status("user", "run").await.unwrap(), None);
 
-        failure.partial.callback_client_detached = true;
+        failure.partial.callback_failure = Some(astra_core::ClassifiedError::new(
+            astra_core::ErrorKind::Unknown,
+            "callback failed",
+        ));
         apply_stream_failure_local_cancellation(&failure, &control, &token);
         assert!(token.is_cancelled());
         assert_eq!(
             control.control_status("user", "run").await.unwrap(),
             Some(RunControlStatus::Cancelled)
         );
-    }
-
-    #[test]
-    fn interactive_callback_detach_tells_the_user_the_server_run_remains() {
-        let mut failure = crate::TurnFailure {
-            error: crate::cli::stream::stream_render::edge_callback_detach_message(
-                "approval",
-                "after bounded transport retries",
-                &"HTTP error: error sending request",
-            ),
-            partial: crate::PartialTurnData {
-                session_id: Some("sess-active".into()),
-                callback_client_detached: true,
-                remote_cancel_required: true,
-                ..Default::default()
-            },
-        };
-
-        note_interactive_callback_detach(&mut failure);
-
-        assert!(failure.error.contains("This client detached"));
-        assert!(
-            failure
-                .error
-                .contains("not a cancellation of the server run")
-        );
-        let cancel_at = failure
-            .error
-            .find("astra session cancel sess-active")
-            .expect("cancel command");
-        let resume_at = failure
-            .error
-            .find("astra --resume sess-active")
-            .expect("resume after session cancel");
-        assert!(cancel_at < resume_at);
-        assert!(failure.error.contains("The server run was not cancelled."));
-        assert!(!failure.error.contains("cancellation settled"));
-        assert!(!failure.error.contains("will be cancelled"));
     }
 
     #[test]

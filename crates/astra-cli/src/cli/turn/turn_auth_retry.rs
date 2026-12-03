@@ -9,7 +9,7 @@ pub(crate) fn should_retry_after_auth_refresh(failure: &crate::TurnFailure) -> b
     partial.run_id.is_none()
         && !partial.remote_cancel_required
         && partial.remote_cancel_run_id.is_none()
-        && !partial.callback_client_detached
+        && partial.callback_failure.is_none()
         && partial.tool_calls_count == 0
         && partial.tool_call_records.is_empty()
         && partial.tools_used.is_empty()
@@ -103,7 +103,12 @@ mod tests {
             |p: &mut crate::PartialTurnData| p.remote_cancel_run_id = Some("child".into()),
             |p: &mut crate::PartialTurnData| p.tool_calls_count = 1,
             |p: &mut crate::PartialTurnData| p.tools_used.push("bash".into()),
-            |p: &mut crate::PartialTurnData| p.callback_client_detached = true,
+            |p: &mut crate::PartialTurnData| {
+                p.callback_failure = Some(astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::Unknown,
+                    "callback failed",
+                ))
+            },
             |p: &mut crate::PartialTurnData| {
                 p.interruption = Some(serde_json::json!({"kind":"stream_transport"}))
             },

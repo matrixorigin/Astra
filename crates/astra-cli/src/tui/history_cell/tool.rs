@@ -29,6 +29,7 @@ use std::time::Instant;
 use super::HistoryCell;
 use super::truncate_by_width;
 use crate::cli::cli_config::cli_formatting::extract_cli_diff_block;
+use crate::cli::cli_config::cli_formatting::friendly_tool_display_name;
 use crate::cli::tool_result_status::tool_result_status_is_success;
 use crate::tui::render::line_utils::sanitize_terminal_text;
 use crate::tui::turn_event::{ToolStatus as PersistStatus, TurnEvent};
@@ -237,7 +238,7 @@ impl ToolCell {
     }
 
     fn display_name(&self) -> String {
-        friendly_tool_display_name_for_context(&self.name, &self.description)
+        friendly_tool_display_name(&self.name)
     }
 
     fn preview_text(&self) -> Option<Cow<'_, str>> {
@@ -1046,25 +1047,6 @@ fn looks_like_inline_diff_header(line: &str) -> bool {
         && (line.contains('.') || line.contains('/') || line.contains('\\'))
 }
 
-pub(super) fn humanize_tool_name(name: &str) -> String {
-    let mut out = String::new();
-    for (i, part) in name.split('_').filter(|part| !part.is_empty()).enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        let mut chars = part.chars();
-        if let Some(first) = chars.next() {
-            out.push(first.to_ascii_uppercase());
-            out.extend(chars);
-        }
-    }
-    if out.is_empty() {
-        name.to_string()
-    } else {
-        out
-    }
-}
-
 fn non_empty_tool_text(value: Option<String>) -> Option<String> {
     value.filter(|text| !text.trim().is_empty())
 }
@@ -1083,7 +1065,7 @@ fn incomplete_terminal_detail_fallback(
     name: &str,
     description: &str,
 ) -> String {
-    let label = friendly_tool_display_name_for_context(name, description);
+    let label = friendly_tool_display_name(name);
     if name == "agent_fanout" {
         return if status == ToolStatus::Uncertain {
             "Fanout did not return a usable launch receipt.\nThe launch outcome is unconfirmed; Shift+↓ inspects any observed background work.".into()
@@ -1114,24 +1096,6 @@ fn incomplete_terminal_detail_fallback(
             "{label} reported failure without an error payload: {description}.\n\
              The failure was confirmed, but diagnostic details were not provided."
         )
-    }
-}
-
-fn friendly_tool_display_name_for_context(name: &str, _description: &str) -> String {
-    friendly_tool_display_name(name)
-}
-
-fn friendly_tool_display_name(name: &str) -> String {
-    match name {
-        "bash" => "Bash".into(),
-        "read" | "read_file" => "Read".into(),
-        "write_file" => "Write file".into(),
-        "str_replace" => "Replace text".into(),
-        "grep" | "glob" => "Search".into(),
-        "list_dir" => "List directory".into(),
-        "memory" => "Memory".into(),
-        "tool_search" => "Tool search".into(),
-        _ => humanize_tool_name(name),
     }
 }
 

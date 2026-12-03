@@ -6847,7 +6847,6 @@ async fn rejected_root_wiring_fails_before_installing_the_agent_provider() {
                 workspace.path(),
                 None,
                 None,
-                None,
                 Some(Arc::new(CancellationToken::new())),
                 #[cfg(feature = "harness")]
                 None,
@@ -6932,7 +6931,6 @@ async fn closed_root_publication_fence_returns_before_installing_the_agent_provi
             &Default::default(),
             execution_authority.owner_generation,
             workspace.path(),
-            None,
             None,
             None,
             Some(Arc::new(CancellationToken::new())),
@@ -7030,7 +7028,6 @@ async fn stale_root_wiring_preserves_the_current_owner_publication() {
             &Default::default(),
             old_owner.owner_generation,
             workspace.path(),
-            None,
             None,
             None,
             None,
@@ -19100,6 +19097,179 @@ fn native_edge_execution_request(executor_id: &str, root: &str) -> ChatRequestDa
     request
 }
 
+async fn streamed_ledger_fixture(
+    pool: &SharedPool,
+    gateway: &crate::server::provider_test_support::ProviderGateway,
+    owner: &str,
+    session: &str,
+    sender: astra_server_types::edge_connection_pool::EdgeWsSender,
+) -> (AgenticRunLifecycleService, ChatRequestData) {
+    let registrations = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
+    registrations.register_with_capabilities_registry_and_materialization_id(
+        owner,
+        "fixture-cli",
+        None,
+        Some("/edge".into()),
+        None,
+        None,
+        Some("fixture-registry".into()),
+        Some("fixture-materialization".into()),
+        sender,
+    );
+    let service = db_backed_test_service(pool, "fixture-pod")
+        .with_edge_connection_pool(registrations)
+        .with_fixture_workspace_provider(
+            Arc::new(tempfile::tempdir().unwrap()),
+            "fixture-control-plane",
+        )
+        .with_model_service(Arc::new(ActiveTestModelService::new(format!(
+            "{}/v1",
+            gateway.base_url
+        ))));
+    crate::server::run::insert_active_run_session_fixture(pool, owner, session).await;
+    let mut request = native_edge_execution_request("fixture-cli", "/edge");
+    request.session_id = Some(session.into());
+    request.interactive_client = true;
+    request.execution_policy.turn_intent =
+        astra_services::runs::TurnIntentExecutionPolicy::FixedDefault;
+    request.execution_policy.skill_auto_route =
+        astra_services::runs::SkillAutoRouteExecutionPolicy::Disabled;
+    (service, request)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1; provider is localhost fixture"]
+async fn disconnected_cli_executor_preserves_results_and_releases_session() {
+    use crate::server::provider_test_support::{ProviderGateway, ProviderResponse, ProviderScript};
+    let reads = ["verified", "missing"].map(|id| json!({
+        "id": id, "type":"function",
+        "function":{"name":"invoke_tool","arguments":json!({"name":"read_file","arguments":{"path":format!("{id}.txt")}}).to_string()}
+    }));
+    let answer = |content: &str| {
+        ProviderResponse::OpenAi(json!({"choices":[{
+            "message":{"role":"assistant","content":content},"finish_reason":"stop"
+        }]}))
+    };
+    let gateway = ProviderGateway::start(vec![ProviderScript::new(
+        "two local reads, synthesis, and a new user turn",
+        |req| req.path == "/v1/chat/completions" && req.body["stream"] == true,
+        vec![
+            ProviderResponse::OpenAi(json!({"choices": [{
+                "message": {"role": "assistant", "tool_calls": reads},
+                "finish_reason": "tool_calls"
+            }]})),
+            answer("The first note confirms blue. The second note could not be verified."),
+            answer("Ready."),
+        ],
+    )])
+    .await;
+    let pool = setup_lifecycle_run_db_it().await;
+    let owner = format!("cli-owner-{}", Uuid::new_v4());
+    let session = format!("cli-session-{}", Uuid::new_v4());
+    let (sender, _registration) = mpsc::channel(1);
+    let (svc, mut request) =
+        streamed_ledger_fixture(&pool, &gateway, &owner, &session, sender).await;
+    request.allow_tools = Some(vec!["read_file".into()]);
+    request.message = "Read both notes and summarize what you can confirm.".into();
+    let mut stream = ok(svc.stream_chat(owner.clone(), request.clone()).await);
+    let mut receiver = stream.event_rx.take().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut paths = std::collections::HashSet::new();
+        while let Some(event) = receiver.recv().await {
+            assert_ne!(event["type"], "run_error", "{event}");
+            if event["type"] != "tool_request" {
+                continue;
+            }
+            let path = event["args"]["path"].as_str().unwrap();
+            assert!(paths.insert(path.to_owned()), "duplicate dispatch for {path}");
+            if path == "verified.txt" {
+                let request_id = event["request_id"].as_str().unwrap();
+                let identity = astra_services::multi_agent::EdgeDispatchIdentity::new(
+                    &owner, &session, &stream.run_id, event["turn_chain_id"].as_str().unwrap(), request_id,
+                );
+                svc.edge_callback_ledger.lock().await.insert(
+                    astra_turn_core::edge_ledger::tool_callback_key(&identity),
+                    json!({"kind":"tool_result","body":{"request_id":request_id,"edge_agent_id":"fixture-cli","status":"completed","output":"verified color: blue"}}),
+                );
+            }
+            if paths.contains("verified.txt") && paths.contains("missing.txt") {
+                return;
+            }
+        }
+        panic!("stream ended before both tools were dispatched");
+    }).await.expect("tool dispatch");
+    drop(receiver);
+    let observer = ok(svc
+        .stream_run_live(
+            stream.run_id.clone(),
+            owner.clone(),
+            0,
+            RunAttachmentMode::UntilPause,
+        )
+        .await);
+    tokio::time::timeout(
+        astra_turn_core::edge_ledger::TOOL_RESULT_DELIVERY_GRACE + Duration::from_secs(5),
+        collect_chat_stream(observer),
+    )
+    .await
+    .expect("the original executor's detach must settle the run even with another observer");
+    let durable = svc
+        .run_engine
+        .load_run(&owner, &stream.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(durable.status, STATUS_COMPLETED, "{:?}", durable.events);
+    assert_eq!(
+        durable
+            .events
+            .iter()
+            .filter(|event| replay_event_type(event) == Some("tool_request"))
+            .count(),
+        2,
+        "{:?}",
+        durable.events
+    );
+    {
+        let requests = gateway.requests.lock().await;
+        assert_eq!(requests.len(), 2);
+        let messages = requests[1].body["messages"].as_array().unwrap();
+        let outputs = messages
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| m["content"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(outputs.len(), 2, "{outputs:?}");
+        assert!(
+            outputs.iter().any(|s| s.contains("verified color: blue")),
+            "{outputs:?}"
+        );
+        assert!(
+            outputs
+                .iter()
+                .any(|s| s.contains("disconnected") && s.contains("confirmed")),
+            "{outputs:?}"
+        );
+    }
+    request.message = "Continue".into();
+    let followup = ok(svc.stream_chat(owner.clone(), request).await);
+    let followup_run = followup.run_id.clone();
+    tokio::time::timeout(Duration::from_secs(10), collect_chat_stream(followup))
+        .await
+        .expect("the next message completes in the same session");
+    assert_eq!(
+        svc.run_engine
+            .load_run(&owner, &followup_run)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        STATUS_COMPLETED
+    );
+    gateway.assert_complete();
+    crate::server::run::cleanup_run_session_fixture(&pool, &owner, &session).await;
+}
+
 #[tokio::test]
 async fn missing_edge_registration_preserves_code_and_pre_admission_proof_in_sse() {
     let service = test_service().with_edge_connection_pool(
@@ -23190,55 +23360,11 @@ async fn streamed_edge_approval_reaches_current_observer_before_cancellation() {
     let pool = setup_lifecycle_run_db_it().await;
     let owner = format!("stream-approval-owner-{}", Uuid::new_v4());
     let session = format!("stream-approval-session-{}", Uuid::new_v4());
-    let edge_pool = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
-    let (edge_sender, _edge_receiver) = tokio::sync::mpsc::channel(1);
-    edge_pool.register_with_capabilities_registry_and_materialization_id(
-        &owner,
-        "approval-edge",
-        None,
-        Some("/edge".into()),
-        None,
-        None,
-        Some("approval-edge-registry".into()),
-        Some("approval-edge-materialization".into()),
-        edge_sender,
-    );
-    let svc = db_backed_test_service(&pool, "stream-approval-test")
-        .with_edge_connection_pool(edge_pool)
-        .with_fixture_workspace_provider(
-            Arc::new(tempfile::tempdir().unwrap()),
-            "stream-approval-control-plane",
-        )
-        .with_model_service(Arc::new(ActiveTestModelService::new(format!(
-            "{}/v1",
-            gateway.base_url
-        ))));
-    crate::server::run::insert_active_run_session_fixture(&pool, &owner, &session).await;
-    let mut request = test_request("write notes after approval");
-    request.session_id = Some(session.clone());
-    request.interactive_client = true;
+    let (sender, _registration) = mpsc::channel(1);
+    let (svc, mut request) =
+        streamed_ledger_fixture(&pool, &gateway, &owner, &session, sender).await;
+    request.message = "write notes after approval".into();
     request.allow_tools = Some(vec!["write_file".into()]);
-    request.edge_executor_id = Some("approval-edge".into());
-    request.workspace_binding = Some(astra_services::runs::WorkspaceBindingRequest {
-        kind: astra_services::runs::WorkspaceBindingRequestKind::EdgeWorkspace,
-        display_name: None,
-        root: Some("/edge".into()),
-        source: Some(astra_services::runs::WorkspaceSourceRequest::EdgePath {
-            path: "/edge".into(),
-        }),
-        authority: Some(astra_services::runs::WorkspaceAuthorityRequest::ReadWrite),
-    });
-    request.executor_binding = Some(astra_services::runs::ExecutorBindingRequest {
-        kind: astra_services::runs::ExecutorBindingRequestKind::EdgeAgent,
-        executor_id: Some("approval-edge".into()),
-        display_name: None,
-        transport: Some(astra_services::runs::ToolTransportKindRequest::EdgeLedger),
-        status: Some(astra_services::runs::ExecutorStatusRequest::Online),
-    });
-    request.execution_policy.turn_intent =
-        astra_services::runs::TurnIntentExecutionPolicy::FixedDefault;
-    request.execution_policy.skill_auto_route =
-        astra_services::runs::SkillAutoRouteExecutionPolicy::Disabled;
     let mut stream = ok(svc.stream_chat(owner.clone(), request).await);
     let mut receiver = stream.event_rx.take().unwrap();
     let approval = tokio::time::timeout(Duration::from_secs(5), async {
@@ -25867,6 +25993,8 @@ async fn production_fanout_sparse_timer_flushes_only_after_deadline_and_commit()
         "session".into(),
     )
     .build();
+    let disconnected = CancellationToken::new();
+    host.client_executor_disconnected = Some(disconnected.clone());
     let (tx, rx) = mpsc::channel(8);
     let (delivery, mut events) = svc.prepare_stream_delivery(
         "owner",
@@ -25876,6 +26004,7 @@ async fn production_fanout_sparse_timer_flushes_only_after_deadline_and_commit()
         &mut host,
         (tx.clone(), rx),
     );
+    let mut observer = run.live_tx.as_ref().unwrap().subscribe();
     svc.runs.write().await.insert("sparse-run".into(), run);
     let canary = json!({"type": "agent_spawned", "agent_id": "sparse-canary"});
     let before = store.counters.lock().unwrap().append_calls;
@@ -25891,15 +26020,21 @@ async fn production_fanout_sparse_timer_flushes_only_after_deadline_and_commit()
         events.try_recv().is_err(),
         "uncommitted event must remain private"
     );
+    assert_eq!(store.counters.lock().unwrap().append_calls, before + 1);
+    drop(events);
+    assert!(
+        disconnected.is_cancelled(),
+        "receiver closure is independent of storage"
+    );
     tokio::time::advance(append_delay).await;
-    let event = tokio::time::timeout(Duration::from_millis(1), events.recv())
+    let event = tokio::time::timeout(Duration::from_millis(1), observer.recv())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(event, canary);
     assert_eq!(store.counters.lock().unwrap().append_calls, before + 1);
     assert!(
-        events.try_recv().is_err(),
+        observer.try_recv().is_err(),
         "no terminal or capacity flush was injected"
     );
     delivery.host_event_bridge.abort();
@@ -29586,17 +29721,25 @@ async fn durable_edge_host_sink_closes_guidance_superseded_approval_wait() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(
-        Duration::from_secs(1),
-        crate::server::server_loop_host::HostInteractionSink::resolve_superseded_approval(
-            &sink,
-            "edge-approval-request",
-            "write_file",
-        ),
-    )
-    .await
-    .expect("guidance must fence the approval without waiting for the client deadline")
-    .expect("superseded approval must release its exact wait without allowing the tool");
+    for _ in 0..2 {
+        let decision = tokio::time::timeout(
+            Duration::from_secs(1),
+            crate::server::server_loop_host::HostInteractionSink::resolve_edge_approval(
+                &sink,
+                "edge-approval-request",
+                "write_file",
+                crate::server::server_loop_host::EdgeApprovalSettlement::Deny,
+                Some("newer user guidance superseded the unstarted approval"),
+            ),
+        )
+        .await
+        .expect("guidance must fence the approval without waiting for the client deadline")
+        .expect("the original approval must be closed durably");
+        assert_eq!(
+            decision,
+            crate::server::server_loop_host::EdgeApprovalSettlement::Deny
+        );
+    }
     let resumed = svc
         .run_engine
         .load_run("user-1", "edge-approval-guidance")
@@ -29605,10 +29748,17 @@ async fn durable_edge_host_sink_closes_guidance_superseded_approval_wait() {
         .unwrap();
     assert_eq!(resumed.status, STATUS_RUNNING);
     assert_eq!(resumed.waiting_for, None);
-    assert!(resumed.events.iter().any(|event| {
-        event.get("event_type").and_then(Value::as_str) == Some("approval_resolved")
-            && event.pointer("/data/outcome").and_then(Value::as_str) == Some("denied")
-    }));
+    assert_eq!(
+        resumed
+            .events
+            .iter()
+            .filter(|event| {
+                event.get("event_type").and_then(Value::as_str) == Some("approval_resolved")
+                    && event.pointer("/data/outcome").and_then(Value::as_str) == Some("denied")
+            })
+            .count(),
+        1
+    );
     assert_eq!(
         resumed
             .events
@@ -29628,6 +29778,7 @@ async fn durable_edge_host_sink_closes_guidance_superseded_approval_wait() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn serial_edge_approvals_each_own_a_complete_wait_resume_lifecycle() {
+    use crate::server::server_loop_host::{EdgeApprovalSettlement, HostInteractionSink};
     let svc = test_service();
     svc.run_engine
         .start_run("edge-serial-approvals", "user-1", "edge-serial-session")
@@ -29673,19 +29824,23 @@ async fn serial_edge_approvals_each_own_a_complete_wait_resume_lifecycle() {
         assert_eq!(waiting.status, STATUS_WAITING);
         assert_eq!(waiting.waiting_for.as_deref(), Some("tool_approval"));
 
-        crate::server::server_loop_host::HostInteractionSink::resolve_edge_approval(
-            &sink,
-            request_id,
-            "read_file",
-            if approved {
-                crate::server::server_loop_host::EdgeApprovalSettlement::Allow
-            } else {
-                crate::server::server_loop_host::EdgeApprovalSettlement::Deny
-            },
-            None,
-        )
-        .await
-        .unwrap();
+        let decision = if approved {
+            EdgeApprovalSettlement::Allow
+        } else {
+            EdgeApprovalSettlement::Deny
+        };
+        for requested in [decision, EdgeApprovalSettlement::Deny] {
+            let recorded = HostInteractionSink::resolve_edge_approval(
+                &sink,
+                request_id,
+                "read_file",
+                requested,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(recorded, decision);
+        }
         let resumed = svc
             .run_engine
             .load_run("user-1", "edge-serial-approvals")
@@ -40252,7 +40407,7 @@ fn child_edge_ws_uses_runtime_dispatch_while_thin_client_uses_callback_lane() {
         ),
     );
     assert!(
-        !child_uses_client_tool_delivery(true, Some(&edge_ws)),
+        !uses_client_tool_delivery(Some(&edge_ws)),
         "a connected edge executor must receive child tools through runtime dispatch"
     );
 
@@ -40269,11 +40424,8 @@ fn child_edge_ws_uses_runtime_dispatch_while_thin_client_uses_callback_lane() {
             ExecutorStatus::Online,
         ),
     );
-    assert!(child_uses_client_tool_delivery(true, Some(&thin_client)));
-    assert!(
-        !child_uses_client_tool_delivery(false, Some(&thin_client)),
-        "a callback transport is not executable when the parent has no delivery lane"
-    );
+    assert!(uses_client_tool_delivery(Some(&thin_client)));
+    assert!(!uses_client_tool_delivery(None));
 }
 
 #[tokio::test]
@@ -41272,6 +41424,10 @@ async fn db_cancel_observation_does_not_promote_stale_local_retirement_over_remo
     assert_eq!(
         error.error_code.as_deref(),
         Some("cancellation_recovery_required")
+    );
+    assert_eq!(
+        error.metadata,
+        Some(json!({"run_id": run, "session_id": session}))
     );
     let settled = service.cancel_run(run.clone(), user.clone()).await.unwrap();
     assert!(settled.execution_settled);

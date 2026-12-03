@@ -1210,7 +1210,7 @@ struct CliSseEdgeHost<'a> {
     tool_result_identities: std::collections::HashMap<String, ToolResultIdentity>,
     non_file_rollback: Option<(u32, u64, u64)>,
     auth_failure: bool,
-    callback_failure: Option<EdgeCallbackFailure>,
+    callback_failure: Option<astra_core::ClassifiedError>,
     callback_failure_run_id: Option<String>,
 }
 
@@ -1336,7 +1336,7 @@ fn is_edge_auth_failure(e: &astra_thin_client::ThinClientError) -> bool {
 
 fn apply_edge_callback_failure_result(
     accum: &mut ChatTurnSseAccum,
-    callback_failure: Option<EdgeCallbackFailure>,
+    callback_failure: Option<astra_core::ClassifiedError>,
 ) {
     if let Some(failure) = callback_failure {
         let selected_terminal = (accum.has_authoritative_failed_terminal()
@@ -1403,20 +1403,50 @@ fn apply_edge_callback_failure_result(
     }
 }
 
-#[derive(Clone, Debug)]
-struct EdgeCallbackFailure {
-    message: String,
-    kind: astra_core::ErrorKind,
-}
-
 pub(crate) fn edge_callback_detach_message(
-    operation: &str,
-    delivery: &str,
+    summary: &str,
     details: &impl std::fmt::Display,
 ) -> String {
     format!(
-        "Astra could not settle the {operation} callback {delivery}. This client detached; that is not a cancellation of the server run. An unacknowledged callback does not establish the server run's final state. Details: {details}"
+        "{summary}. This client detached.{}{details}",
+        crate::cli::ui_adapter::ERROR_DETAILS
     )
+}
+
+fn tool_result_delivery_summary(
+    error: &astra_thin_client::ThinClientError,
+    outcome: Option<(&ToolBatchRequest, &str)>,
+    single_failure: bool,
+) -> String {
+    use crate::cli::cli_config::cli_formatting::friendly_tool_display_name;
+    let receipt = if is_edge_auth_failure(error) {
+        EDGE_AUTH_FAILURE_MESSAGE
+    } else if !single_failure {
+        return "Some tool results need attention. Check what changed before repeating an action."
+            .into();
+    } else if matches!(
+        error,
+        astra_thin_client::ThinClientError::CallbackBookkeepingFailed(_)
+    ) {
+        return "The server received the tool result. Astra could not finish recording it on this device. Check what changed before repeating the action.".into();
+    } else {
+        "Astra could not confirm delivery of the result."
+    };
+    let Some((call, status)) = outcome else {
+        return format!("{receipt} Check what changed before repeating an action.");
+    };
+    let name = friendly_tool_display_name(&call.tool);
+    let name = name.escape_debug();
+    match status {
+        "completed" => format!(
+            "{name} reported success on this device. {receipt} Check what changed before running it again."
+        ),
+        "failed" => format!(
+            "{name} reported an error on this device. {receipt} Check what changed before running it again."
+        ),
+        "rejected" => format!("{name} was not started. {receipt}"),
+        _ => format!("{receipt} Check what changed before repeating an action."),
+    }
 }
 
 fn edge_callback_error_details(error: &astra_thin_client::ThinClientError) -> String {
@@ -3145,32 +3175,15 @@ impl CliSseEdgeHost<'_> {
 
     fn mark_edge_callback_failure(
         &mut self,
-        operation: &str,
+        summary: &str,
         run_id: &str,
         error: &astra_thin_client::ThinClientError,
     ) {
         if self.callback_failure.is_none() {
             let kind = edge_callback_error_kind(error);
-            let delivery = if error.is_transport() {
-                "after bounded transport retries"
-            } else if matches!(error, astra_thin_client::ThinClientError::Api { .. }) {
-                "because the callback endpoint returned an HTTP error"
-            } else {
-                "because the callback response could not be validated"
-            };
-            let message = if matches!(
-                error,
-                astra_thin_client::ThinClientError::CallbackBookkeepingFailed(_)
-            ) {
-                edge_callback_error_details(error)
-            } else {
-                edge_callback_detach_message(
-                    operation,
-                    delivery,
-                    &edge_callback_error_details(error),
-                )
-            };
-            self.callback_failure = Some(EdgeCallbackFailure { message, kind });
+            let message =
+                edge_callback_detach_message(summary, &edge_callback_error_details(error));
+            self.callback_failure = Some(astra_core::ClassifiedError::new(kind, message));
             self.callback_failure_run_id = (!run_id.trim().is_empty()).then(|| run_id.to_string());
         }
         if let Some(token) = self.cancel_token {
@@ -3178,71 +3191,59 @@ impl CliSseEdgeHost<'_> {
         }
     }
 
-    fn handle_post_tool_result_error(
-        &mut self,
-        run_id: &str,
-        e: &astra_thin_client::ThinClientError,
-    ) {
-        if is_edge_auth_failure(e) {
-            self.mark_edge_auth_failure(run_id);
-            return;
-        }
-        self.mark_edge_callback_failure("tool-result", run_id, e);
-    }
-
-    fn record_tool_result_callback_failures(
+    fn record_tool_result_callback_failures<'a>(
         &mut self,
         failures: &[(String, String, astra_thin_client::ThinClientError)],
+        outcomes: impl IntoIterator<Item = (&'a ToolBatchRequest, &'a str)>,
     ) {
-        let Some(primary) = failures
-            .iter()
-            .find(|(_, _, error)| is_edge_auth_failure(error))
-            .or_else(|| {
-                failures.iter().find(|(_, _, error)| {
-                    edge_callback_error_kind(error) == astra_core::ErrorKind::ContractViolation
-                })
-            })
-            .or_else(|| {
-                failures.iter().find(|(_, _, error)| {
-                    edge_callback_error_kind(error) == astra_core::ErrorKind::DatabaseError
-                })
-            })
-            .or_else(|| failures.first())
-        else {
+        if failures.is_empty() {
             return;
+        }
+        // Only describe a local run when this exact failed callback has a matching outcome.
+        let local_result = match failures {
+            [(run, request, _)] => outcomes
+                .into_iter()
+                .find(|(call, _)| call.run_id == *run && call.request_id == *request),
+            _ => None,
         };
-        let auth_failure = is_edge_auth_failure(&primary.2);
-        let kind = if auth_failure {
-            astra_core::ErrorKind::Auth
-        } else {
-            edge_callback_error_kind(&primary.2)
-        };
-        self.handle_post_tool_result_error(&primary.0, &primary.2);
-        let failure = self
-            .callback_failure
-            .get_or_insert_with(|| EdgeCallbackFailure {
-                message: EDGE_AUTH_FAILURE_MESSAGE.to_string(),
-                kind: astra_core::ErrorKind::Auth,
-            });
         let priority = |kind| match kind {
             astra_core::ErrorKind::Auth => 3,
             astra_core::ErrorKind::ContractViolation => 2,
             astra_core::ErrorKind::DatabaseError => 1,
             _ => 0,
         };
-        if priority(kind) > priority(failure.kind) {
-            failure.kind = kind;
-            if auth_failure {
-                failure
-                    .message
-                    .insert_str(0, &format!("{}\n", EDGE_AUTH_FAILURE_MESSAGE));
-            }
-            if !primary.0.trim().is_empty() {
-                self.callback_failure_run_id = Some(primary.0.clone());
-            }
-        }
-        failure.message.push_str("\nTool-result callback issues:");
         for (run_id, request_id, error) in failures {
+            let auth = is_edge_auth_failure(error);
+            let kind = if auth {
+                self.mark_edge_auth_failure(run_id);
+                astra_core::ErrorKind::Auth
+            } else {
+                edge_callback_error_kind(error)
+            };
+            if self
+                .callback_failure
+                .as_ref()
+                .is_none_or(|old| priority(kind) > priority(old.kind))
+                && !run_id.trim().is_empty()
+            {
+                self.callback_failure_run_id = Some(run_id.clone());
+            }
+            let failure = self.callback_failure.get_or_insert_with(|| {
+                let summary =
+                    tool_result_delivery_summary(error, local_result, failures.len() == 1);
+                astra_core::ClassifiedError::new(
+                    kind,
+                    summary + crate::cli::ui_adapter::ERROR_DETAILS,
+                )
+            });
+            if priority(kind) > priority(failure.kind) {
+                failure.kind = kind;
+                if auth {
+                    failure
+                        .message
+                        .insert_str(0, &format!("{EDGE_AUTH_FAILURE_MESSAGE}\n"));
+                }
+            }
             let safe_run =
                 astra_text_utils::credential_redaction::redact_credentials_for_display_streaming(
                     run_id,
@@ -3258,9 +3259,15 @@ impl CliSseEdgeHost<'_> {
                 .expect("unbounded callback identity projection")
                 .0;
             let details = edge_callback_error_details(error);
+            if !failure.message.ends_with('\n') {
+                failure.message.push('\n');
+            }
             failure.message.push_str(&format!(
-                "\nrun={safe_run:?}, request={safe_request:?}: {details}"
+                "run={safe_run:?}, request={safe_request:?}: {details}"
             ));
+        }
+        if let Some(token) = self.cancel_token {
+            token.cancel();
         }
     }
 
@@ -3276,14 +3283,17 @@ impl CliSseEdgeHost<'_> {
                 failure.message.push_str("\nApproval callback: ");
                 failure.message.push_str(&details);
             } else {
-                self.callback_failure = Some(EdgeCallbackFailure {
-                    message: format!("{EDGE_AUTH_FAILURE_MESSAGE}\nApproval callback: {details}"),
-                    kind: astra_core::ErrorKind::Auth,
-                });
+                self.callback_failure = Some(astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::Auth,
+                    format!(
+                        "{EDGE_AUTH_FAILURE_MESSAGE}{}Approval callback: {details}",
+                        crate::cli::ui_adapter::ERROR_DETAILS
+                    ),
+                ));
             }
             true
         } else {
-            self.mark_edge_callback_failure("approval", run_id, e);
+            self.mark_edge_callback_failure("The approval receipt is unconfirmed", run_id, e);
             false
         }
     }
@@ -3350,15 +3360,15 @@ impl CliSseEdgeHost<'_> {
     async fn post_tool_result_with_auth_retry(
         &mut self,
         body: &astra_thin_client::ToolResultRequest,
+        request: Option<&ToolBatchRequest>,
     ) -> Result<(), PostToolResultError> {
         match self.try_post_tool_result(body).await {
             Ok(()) => Ok(()),
             Err((result, error)) => {
-                self.record_tool_result_callback_failures(&[(
-                    body.run_id.clone(),
-                    body.request_id.clone(),
-                    error,
-                )]);
+                self.record_tool_result_callback_failures(
+                    &[(body.run_id.clone(), body.request_id.clone(), error)],
+                    request.map(|request| (request, body.status.as_str())),
+                );
                 Err(result)
             }
         }
@@ -3509,30 +3519,18 @@ impl CliSseEdgeHost<'_> {
                 ));
             }
         }
-        if let Some((run_id, request_id, error)) = failures.get(previous_failures) {
-            let redact = |value: &str| {
-                astra_text_utils::credential_redaction::redact_credentials_for_display_streaming(
-                    value,
-                    usize::MAX,
-                )
-                .expect("unbounded callback identity projection")
-                .0
-            };
-            let message = format!(
-                "Tool-result callback for run {} request {} could not be confirmed: {}. Settling started work.",
-                redact(run_id),
-                redact(request_id),
-                edge_callback_error_details(error),
-            );
+        if previous_failures == 0 && !failures.is_empty() {
+            let message =
+                "A tool result could not be confirmed. Finishing work already in progress.";
             // A full diagnostic channel or stderr must not prevent already
             // started callbacks from settling. The final failure retains the
             // same details even when this provisional warning cannot be sent.
             let delivered = self.stream_event_tx.as_ref().is_some_and(|tx| {
-                tx.try_send(chat_stream::StreamEvent::SystemWarning(message.clone()))
+                tx.try_send(chat_stream::StreamEvent::SystemWarning(message.to_owned()))
                     .is_ok()
             });
-            if !delivered && previous_failures == 0 {
-                let _ = crate::cli::stream::output_sink::try_write_stderr_line(&message);
+            if !delivered {
+                let _ = crate::cli::stream::output_sink::try_write_stderr_line(message);
             }
         }
     }
@@ -3846,7 +3844,7 @@ impl CliSseEdgeHost<'_> {
             self.tool_result_identities.remove(&request.request_id);
             let message = "Conflicting owner scope for an Edge tool request".to_string();
             self.mark_edge_callback_failure(
-                "tool identity",
+                "The tool request has conflicting owners",
                 "",
                 &astra_thin_client::ThinClientError::SseParse(message.clone()),
             );
@@ -4058,7 +4056,10 @@ impl CliSseEdgeHost<'_> {
         };
         let (_, delivery) = tokio::join!(publish, delivery);
         if let (Some(body), Err((_, error))) = (body, delivery) {
-            self.record_tool_result_callback_failures(&[(body.run_id, body.request_id, error)]);
+            self.record_tool_result_callback_failures(
+                &[(body.run_id, body.request_id, error)],
+                [(req, result.status.as_str())],
+            );
         }
         result
     }
@@ -4366,7 +4367,12 @@ impl CliSseEdgeHost<'_> {
                 duration_ms: 0,
             });
         }
-        self.record_tool_result_callback_failures(&failures);
+        self.record_tool_result_callback_failures(
+            &failures,
+            requests
+                .iter()
+                .zip(results.iter().map(|result| result.status.as_str())),
+        );
         results
     }
     fn effective_tool_cancel_token(&self) -> Option<tokio_util::sync::CancellationToken> {
@@ -4816,7 +4822,7 @@ async fn execute_server_budgeted(
 ) -> EdgeToolExecResult {
     if host.should_abort_edge_work() {
         let mut result = request.rejected_result(args, host.edge_dispatch_stop_reason().into());
-        settle_unexecuted_server_tool_result(host, &mut result).await;
+        settle_unexecuted_server_tool_result(host, request, &mut result).await;
         return result;
     }
     let deadline_at = host
@@ -4827,7 +4833,7 @@ async fn execute_server_budgeted(
         });
     if tokio::time::Instant::now() >= deadline_at {
         let mut result = request.rejected_result(args, EDGE_EXECUTION_DEADLINE_UNCONFIRMED.into());
-        settle_unexecuted_server_tool_result(host, &mut result).await;
+        settle_unexecuted_server_tool_result(host, request, &mut result).await;
         return result;
     }
     let cancellation = host
@@ -4857,6 +4863,7 @@ async fn execute_server_budgeted(
 /// tool, otherwise the server sees a misleading transport timeout.
 async fn settle_unexecuted_server_tool_result(
     host: &mut CliSseEdgeHost<'_>,
+    request: &ToolBatchRequest,
     result: &mut EdgeToolExecResult,
 ) {
     let fields = CliSseEdgeHost::tool_result_fields_with_cli_runtime(
@@ -4875,7 +4882,11 @@ async fn settle_unexecuted_server_tool_result(
         result.duration_ms,
         Some(fields),
     ) {
-        if host.post_tool_result_with_auth_retry(&body).await.is_ok() {
+        if host
+            .post_tool_result_with_auth_retry(&body, Some(request))
+            .await
+            .is_ok()
+        {
             crate::cli::edge_lifecycle::record_completed_request(result.request_id.clone());
         }
     } else {
@@ -5740,7 +5751,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
 
         if self.should_abort_edge_work() {
             let mut result = request.rejected_result(args, self.edge_dispatch_stop_reason().into());
-            settle_unexecuted_server_tool_result(self, &mut result).await;
+            settle_unexecuted_server_tool_result(self, request, &mut result).await;
             return result;
         }
 
@@ -6130,7 +6141,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
         }
         if self.should_abort_edge_work() {
             let mut result = request.rejected_result(args, self.edge_dispatch_stop_reason().into());
-            settle_unexecuted_server_tool_result(self, &mut result).await;
+            settle_unexecuted_server_tool_result(self, request, &mut result).await;
             return result;
         }
         let start = std::time::Instant::now();
@@ -7422,7 +7433,13 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
 
         // Publish completed facts before an internal failure cancels their
         // stream. An external cancellation retains its normal send semantics.
-        self.record_tool_result_callback_failures(&callback_failure);
+        self.record_tool_result_callback_failures(
+            &callback_failure,
+            conc_reqs
+                .iter()
+                .zip(&outputs)
+                .map(|((_, req), (outcome, _))| (*req, edge_tool_outcome_status(outcome))),
+        );
 
         // Callback tasks and their shared references are gone, so the one
         // existing outcome can move into the final result without another copy.
@@ -7475,7 +7492,7 @@ pub(crate) struct TurnResult {
     /// or authorize a user cancellation.
     pub(crate) delivery_failure: Option<astra_core::ClassifiedError>,
     /// Callback category remains separate when an independent lease failure is primary.
-    pub(crate) callback_error_kind: Option<astra_core::ErrorKind>,
+    pub(crate) callback_failure: Option<astra_core::ClassifiedError>,
     /// Exact durable callback owner when supplied by the producer. This is
     /// authoritative over the consuming stream's run identity.
     pub(crate) callback_failure_run_id: Option<String>,
@@ -7516,7 +7533,7 @@ impl TurnResult {
             edge_tool_round: Vec::new(),
             refreshed_token: None,
             delivery_failure: None,
-            callback_error_kind: None,
+            callback_failure: None,
             callback_failure_run_id: None,
             output_transport_failure: None,
             pending_reliable_stream_event: None,
@@ -9248,7 +9265,7 @@ pub(crate) async fn consume_turn_sse(
         let lw = host.render().lines_written;
         let md = host.render().md.take();
         let auth_failure = host.auth_failure;
-        let callback_failure = host.callback_failure.clone();
+        let callback_failure = host.callback_failure.take();
         let callback_failure_run_id = host.callback_failure_run_id.clone();
         let request_session_lease_failure =
             host.request_session_execution_lease
@@ -9328,34 +9345,23 @@ pub(crate) async fn consume_turn_sse(
     };
     let request_session_lease_failed = request_session_lease_failure.is_some();
     let callback_failure = callback_failure.or_else(|| {
-        auth_failure.then(|| EdgeCallbackFailure {
-            message: EDGE_AUTH_FAILURE_MESSAGE.to_string(),
-            kind: astra_core::ErrorKind::Auth,
+        auth_failure.then(|| {
+            astra_core::ClassifiedError::new(astra_core::ErrorKind::Auth, EDGE_AUTH_FAILURE_MESSAGE)
         })
     });
     // Preserve both observations if the lease and callback fail together.
-    let callback_error_kind = callback_failure.as_ref().map(|failure| failure.kind);
-    let delivery_failure = match (request_session_lease_failure, callback_failure) {
-        (Some(lease), Some(callback)) => Some(astra_core::ClassifiedError::new(
-            lease.kind,
-            format!("{}\n{}", lease.message, callback.message),
-        )),
-        (Some(lease), None) => Some(astra_core::ClassifiedError::new(lease.kind, lease.message)),
-        (None, Some(callback)) => Some(astra_core::ClassifiedError::new(
-            callback.kind,
-            callback.message,
-        )),
-        (None, None) => None,
+    let delivery_failure = match (request_session_lease_failure, callback_failure.as_ref()) {
+        (Some(lease), callback) => {
+            let mut message = lease.message;
+            if let Some(callback) = callback {
+                message.push('\n');
+                message.push_str(&callback.message);
+            }
+            Some(astra_core::ClassifiedError::new(lease.kind, message))
+        }
+        (None, callback) => callback.cloned(),
     };
-    apply_edge_callback_failure_result(
-        &mut sse_result.accum,
-        delivery_failure
-            .as_ref()
-            .map(|failure| EdgeCallbackFailure {
-                message: failure.message.clone(),
-                kind: failure.kind,
-            }),
-    );
+    apply_edge_callback_failure_result(&mut sse_result.accum, delivery_failure.clone());
     if let Some(failure) = observer_failure
         && delivery_failure.is_none()
         && output_transport_failure.is_none()
@@ -9390,7 +9396,7 @@ pub(crate) async fn consume_turn_sse(
         edge_tool_round,
         refreshed_token,
         delivery_failure,
-        callback_error_kind,
+        callback_failure,
         callback_failure_run_id,
         output_transport_failure,
         pending_reliable_stream_event,
@@ -9533,10 +9539,10 @@ mod mcp_result_tests;
 mod tests {
     use super::{
         ApprovalMemoryAction, ChatTurnEdgePending, ChatTurnSseAccum, CliSseStreamHost,
-        DEFAULT_TOOL_OUTPUT_EVENT_LIMIT, EdgeCallbackFailure, EdgeSseContext, EdgeToolExecResult,
-        PostApprovalError, PostToolResultError, RecordedApprovalDecision, RenderPolicy,
-        SseRenderEffect, StreamRenderState, ToolBatchRequest, ToolOutputSummary,
-        ToolOutputSummaryKind, ToolResultIdentity, TurnResult, append_skill_loaded_marker,
+        DEFAULT_TOOL_OUTPUT_EVENT_LIMIT, EdgeSseContext, EdgeToolExecResult, PostApprovalError,
+        PostToolResultError, RecordedApprovalDecision, RenderPolicy, SseRenderEffect,
+        StreamRenderState, ToolBatchRequest, ToolOutputSummary, ToolOutputSummaryKind,
+        ToolResultIdentity, TurnResult, append_skill_loaded_marker,
         apply_edge_callback_failure_result, approval_batch_group_key,
         approval_default_always_scope, approval_memory_action, approval_memory_preview,
         approval_scope_context_for_tool, approval_stale_revalidation_error,
@@ -9586,10 +9592,10 @@ mod tests {
             );
             apply_edge_callback_failure_result(
                 &mut accum,
-                Some(super::EdgeCallbackFailure {
-                    kind: astra_core::ErrorKind::DatabaseError,
-                    message: "The tool-result callback could not reach the database.".into(),
-                }),
+                Some(astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::DatabaseError,
+                    "The tool-result callback could not reach the database.",
+                )),
             );
             assert_eq!(accum.error_kind, Some(astra_core::ErrorKind::DatabaseError));
             let message = accum.error_message.unwrap();
@@ -9622,10 +9628,10 @@ mod tests {
             };
             apply_edge_callback_failure_result(
                 &mut accum,
-                Some(super::EdgeCallbackFailure {
-                    kind: callback,
-                    message: "callback details".into(),
-                }),
+                Some(astra_core::ClassifiedError::new(
+                    callback,
+                    "callback details",
+                )),
             );
             assert_eq!(accum.error_kind, Some(expected));
             assert!(
@@ -9659,10 +9665,10 @@ mod tests {
             );
             apply_edge_callback_failure_result(
                 &mut accum,
-                Some(super::EdgeCallbackFailure {
-                    kind: ErrorKind::DatabaseError,
-                    message: "callback details".into(),
-                }),
+                Some(astra_core::ClassifiedError::new(
+                    ErrorKind::DatabaseError,
+                    "callback details",
+                )),
             );
             assert_eq!(accum.error_kind, Some(ErrorKind::Unknown));
             let message = accum.error_message.unwrap();
@@ -12350,10 +12356,10 @@ mod tests {
         };
         apply_edge_callback_failure_result(
             &mut accum,
-            Some(EdgeCallbackFailure {
-                message: super::EDGE_AUTH_FAILURE_MESSAGE.into(),
-                kind: astra_core::ErrorKind::Auth,
-            }),
+            Some(astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::Auth,
+                super::EDGE_AUTH_FAILURE_MESSAGE,
+            )),
         );
         let error = accum.error_message.as_deref().unwrap_or_default();
         assert_eq!(error, super::EDGE_AUTH_FAILURE_MESSAGE);
@@ -12385,19 +12391,17 @@ mod tests {
             client.get(server.uri()).send().await.expect_err("timeout"),
         );
         let message = edge_callback_detach_message(
-            "approval",
-            "after bounded transport retries",
+            "The approval receipt is unconfirmed",
             &super::edge_callback_error_details(&error),
         );
 
-        assert!(message.contains("after bounded transport retries"));
         assert_eq!(
             edge_callback_error_kind(&error),
             astra_core::ErrorKind::Unknown
         );
         assert!(message.contains("This client detached"));
-        assert!(message.contains("not a cancellation of the server run"));
-        assert!(message.contains("does not establish the server run's final state"));
+        assert!(message.contains("receipt"));
+        assert!(message.contains("unconfirmed"));
         assert!(!message.contains("astra session cancel"));
         assert!(!message.contains("will be cancelled"));
         assert!(!message.contains("fail-closed"));
@@ -12478,12 +12482,11 @@ mod tests {
             };
             assert_eq!(edge_callback_error_kind(&error), kind, "{status}: {body}");
             let message = edge_callback_detach_message(
-                "tool-result",
-                "because the callback endpoint returned an HTTP error",
+                "The tool-result receipt is unconfirmed",
                 &super::edge_callback_error_details(&error),
             );
             assert!(message.contains(&status.to_string()));
-            assert!(message.contains("not a cancellation of the server run"));
+            assert!(message.contains("receipt"));
             assert!(!message.contains("rejected its durable lifecycle state"));
             assert!(!message.contains("<html>"));
             if kind == astra_core::ErrorKind::ContractViolation {
@@ -12624,7 +12627,7 @@ mod tests {
                             tool_result_fields: None,
                         },
                     );
-                    match host.post_tool_result_with_auth_retry(&body).await {
+                    match host.post_tool_result_with_auth_retry(&body, None).await {
                         Err(PostToolResultError::RequestFailed(message)) => message,
                         result => panic!("expected HTTP rejection: {result:?}"),
                     }
@@ -12644,8 +12647,11 @@ mod tests {
                 apply_edge_callback_failure_result(&mut accum, host.callback_failure.clone());
                 assert_eq!(accum.error_kind, Some(expected_kind));
                 let final_message = accum.error_message.unwrap();
-                assert!(final_message.contains("not a cancellation of the server run"));
-                assert!(final_message.contains("waf-test-123"));
+                assert!(
+                    final_message.contains(crate::cli::ui_adapter::ERROR_DETAILS),
+                    "{final_message}"
+                );
+                assert_eq!(final_message.matches("waf-test-123").count(), 1);
                 assert!(!final_message.contains("<html>"));
                 assert!(!final_message.contains("rejected its durable lifecycle state"));
             }
@@ -13025,10 +13031,10 @@ mod tests {
 
         apply_edge_callback_failure_result(
             &mut accum,
-            Some(EdgeCallbackFailure {
-                message: "edge approval callback could not be acknowledged".to_string(),
-                kind: astra_core::ErrorKind::StreamTransport,
-            }),
+            Some(astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::StreamTransport,
+                "edge approval callback could not be acknowledged",
+            )),
         );
 
         assert_eq!(
@@ -16495,7 +16501,13 @@ mod tests {
         if matches!(slow_id, "both" | "auth_and_denied" | "conflict_and_denied") {
             assert!(failure.message.contains("callback-1"));
             assert!(failure.message.contains("callback-2"));
+            assert!(!failure.message.contains("reported success"));
         } else {
+            assert!(
+                failure
+                    .message
+                    .starts_with("Read reported success on this device.")
+            );
             assert!(failure.message.contains(slow_id));
         }
         if slow_id == "auth_and_denied" {
@@ -16739,7 +16751,7 @@ mod tests {
         })
         .await
         .expect("callback failure must be observed while another tool runs");
-        assert!(warning.contains(&started[0]), "{warning}");
+        assert!(warning.contains("Finishing work"), "{warning}");
         assert!(
             !cancel.is_cancelled(),
             "started work retains its physical owner"
@@ -16805,69 +16817,41 @@ mod tests {
     #[tokio::test]
     async fn closed_edge_admission_stops_only_unstarted_tools_and_preserves_callbacks() {
         let (fixture, mut arrivals) = ParallelBatchFixture::new().await;
-        let sem = astra_turn_core::parallel_tool_exec::shared_tool_semaphore();
-        let capacity = astra_turn_core::parallel_tool_exec::max_concurrent_tool_executions();
-        let _held = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            sem.acquire_many_owned(u32::try_from(capacity - 2).unwrap()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let _held_capacity = hold_all_but_one_tool_execution_slot().await;
         let workspace = tempdir().unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
         let mut host = fixture.host(workspace.path(), Some(&cancel));
         let (observer, edge) = host.split();
-        let requests = ["one", "two", "three", "four"]
-            .into_iter()
-            .map(|id| parallel_recall("owner", id))
-            .collect();
-        let mut batch = Box::pin(edge.execute_tools_batch(requests));
-        let mut started = Vec::new();
-        let mut releases = Vec::new();
-        for _ in 0..2 {
-            let (id, release) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                tokio::select! {
-                    _ = &mut batch => panic!("two tools must start"),
-                    arrival = arrivals.recv() => arrival.unwrap(),
-                }
-            })
-            .await
-            .unwrap();
-            started.push(id);
-            releases.push(release);
-        }
+        let requests: Vec<_> = ["one", "two"].map(|id| parallel_recall("owner", id)).into();
+        let mut batch = Box::pin(edge.execute_tools_batch(requests.clone()));
+        let (started, release) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                _ = &mut batch => panic!("the active tool must still hold its execution slot"),
+                arrival = arrivals.recv() => arrival.unwrap(),
+            }
+        })
+        .await
+        .expect("first tool reaches its executor");
         observer.on_edge_admission_closed();
-        assert!(
-            !cancel.is_cancelled(),
-            "stream observation and started work retain their owner"
-        );
-        for release in releases {
-            release.send(()).unwrap();
-        }
+        assert!(!cancel.is_cancelled());
+        release.send(()).unwrap();
         let results = tokio::time::timeout(std::time::Duration::from_secs(5), batch)
             .await
-            .expect("started tools and all callbacks must settle");
-        assert!(
-            arrivals.try_recv().is_err(),
-            "queued tools must not start after a final run error"
-        );
+            .expect("both callbacks settle");
+        fixture.assert_settlements(&requests, &results).await;
         for result in &results {
-            if started.contains(&result.request_id) {
+            if result.request_id == started {
                 assert_eq!(result.status, "completed");
             } else {
                 assert_eq!(
-                    result
-                        .tool_result_fields
-                        .as_ref()
-                        .and_then(|fields| fields.get("execution_started")),
-                    Some(&Value::Bool(false))
+                    result.tool_result_fields.as_ref().unwrap()["execution_started"],
+                    false
                 );
             }
         }
-        assert_eq!(
-            fixture.callbacks.received_requests().await.unwrap().len(),
-            4
+        assert!(
+            arrivals.try_recv().is_err(),
+            "the queued tool never reached its executor"
         );
         assert!(!cancel.is_cancelled());
     }
@@ -17434,6 +17418,64 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
+    async fn callback_405_reports_what_happened_to_the_local_tool() {
+        let (fixture, _) = ParallelBatchFixture::new().await;
+        Mock::given(method("POST"))
+            .and(path("/tools/result"))
+            .respond_with(ResponseTemplate::new(405).set_body_string(
+                r#"<html><textarea>{"traceid":"callback-trace-42"}</textarea></html>"#,
+            ))
+            .with_priority(1)
+            .expect(2)
+            .mount(&fixture.callbacks)
+            .await;
+        let workspace = tempdir().unwrap();
+        for (id, expired, expected) in [
+            ("executed", false, "Bash reported success on this device."),
+            ("rejected", true, "Bash was not started."),
+        ] {
+            let mut host = fixture.host(workspace.path(), None);
+            let mut request = parallel_batch_request(
+                "owner",
+                id,
+                "bash",
+                serde_json::json!({"command":"printf x >> proof.txt"}),
+            );
+            if expired {
+                request.execution_deadline_at = tokio::time::Instant::now();
+                request.execution_deadline_unix_ms = 1;
+            }
+            let results = host.execute_tools_batch(vec![request]).await;
+            assert_eq!(
+                results[0].status,
+                if expired { "rejected" } else { "completed" },
+                "{}",
+                results[0].output
+            );
+            let failure = host.callback_failure.as_ref().unwrap();
+            let (shown, detail) = failure
+                .message
+                .split_once(crate::cli::ui_adapter::ERROR_DETAILS)
+                .unwrap();
+            assert!(shown.starts_with(expected), "{shown}");
+            assert!(
+                detail.contains("405") && detail.contains("callback-trace-42"),
+                "{detail}"
+            );
+            assert!(!detail.contains("<html>"));
+            assert_eq!(
+                std::fs::read_to_string(workspace.path().join("proof.txt")).unwrap(),
+                "x"
+            );
+        }
+        assert_eq!(
+            fixture.callbacks.received_requests().await.unwrap().len(),
+            2
+        );
+    }
+
+    #[tokio::test]
     async fn successive_callback_failures_keep_identity_and_strongest_category() {
         let (fixture, _) = ParallelBatchFixture::new().await;
         let workspace = tempdir().unwrap();
@@ -17472,7 +17514,7 @@ mod tests {
                 status: reqwest::StatusCode::from_u16(status).unwrap(),
                 body: body.into(),
             };
-            host.record_tool_result_callback_failures(&[(run.into(), request.into(), error)]);
+            host.record_tool_result_callback_failures(&[(run.into(), request.into(), error)], []);
             assert_eq!(host.callback_failure.as_ref().unwrap().kind, expected);
             assert_eq!(host.callback_failure_run_id.as_deref(), Some(run));
         }
@@ -17517,7 +17559,7 @@ mod tests {
             },
         );
         let result = {
-            let post = host.post_tool_result_with_auth_retry(&body);
+            let post = host.post_tool_result_with_auth_retry(&body, None);
             tokio::pin!(post);
             tokio::select! {
                 _ = arrived.notified() => physical.cancel(),
@@ -18374,6 +18416,8 @@ mod tests {
         }
     }
 
+    // This barrier needs two process-wide tool permits at the same time.
+    #[serial_test::serial]
     #[tokio::test]
     async fn failed_callback_preserves_completions_for_backpressured_observer() {
         let (fixture, mut arrivals) = ParallelBatchFixture::new().await;
@@ -18703,11 +18747,14 @@ mod tests {
         assert!(!after_ack.contains("before acknowledgement"));
         let (fixture, _) = ParallelBatchFixture::new().await;
         let mut host = fixture.host(workspace.path(), None);
-        host.record_tool_result_callback_failures(&[(
-            "child-run".into(),
-            "child-request".into(),
-            astra_thin_client::ThinClientError::CallbackBookkeepingFailed("synthetic".into()),
-        )]);
+        host.record_tool_result_callback_failures(
+            &[(
+                "child-run".into(),
+                "child-request".into(),
+                astra_thin_client::ThinClientError::CallbackBookkeepingFailed("synthetic".into()),
+            )],
+            [],
+        );
         let message = &host.callback_failure.as_ref().unwrap().message;
         assert!(message.contains("server acknowledged"));
         assert!(!message.contains("unacknowledged"));
@@ -20058,7 +20105,7 @@ mod tests {
                 result.is_ok()
             }
         } else if transition == "cancel_during_refresh" {
-            let post = host.post_tool_result_with_auth_retry(&body);
+            let post = host.post_tool_result_with_auth_retry(&body, None);
             tokio::pin!(post);
             tokio::select! {
                 _ = refresh_started.notified() => physical_cancel.cancel(),
@@ -20069,7 +20116,7 @@ mod tests {
                 .expect("cancellation must preserve the 401 without waiting for refresh")
                 .is_ok()
         } else if transition == "owner_during_refresh" {
-            let post = host.post_tool_result_with_auth_retry(&body);
+            let post = host.post_tool_result_with_auth_retry(&body, None);
             tokio::pin!(post);
             tokio::select! {
                 _ = refresh_started.notified() => {},
@@ -20105,17 +20152,18 @@ mod tests {
             let details = super::edge_callback_error_details(&error);
             assert!(details.contains("401"));
             assert!(details.contains("refresh did not settle"));
-            host.record_tool_result_callback_failures(&[(
-                body.run_id.clone(),
-                body.request_id.clone(),
-                error,
-            )]);
+            host.record_tool_result_callback_failures(
+                &[(body.run_id.clone(), body.request_id.clone(), error)],
+                [],
+            );
             let message = &host.callback_failure.as_ref().unwrap().message;
             assert!(message.contains("req-1"));
             assert!(message.contains("refresh did not settle"));
             false
         } else {
-            host.post_tool_result_with_auth_retry(&body).await.is_ok()
+            host.post_tool_result_with_auth_retry(&body, None)
+                .await
+                .is_ok()
         };
 
         assert_eq!(posted, should_post);
@@ -20286,7 +20334,7 @@ mod tests {
         );
 
         let err = host
-            .post_tool_result_with_auth_retry(&body)
+            .post_tool_result_with_auth_retry(&body, None)
             .await
             .expect_err("terminal auth failure");
 
@@ -21846,7 +21894,7 @@ mod tests {
         assert!(matches!(
             rx.recv().await,
             Some(chat_stream::StreamEvent::SystemWarning(message))
-                if message.contains("request") && message.contains("403")
+                if message.contains("Finishing work") && !message.contains("403")
         ));
     }
 

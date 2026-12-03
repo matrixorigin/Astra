@@ -949,7 +949,8 @@ impl ThinClient {
         Self::text_or_api(resp).await
     }
 
-    async fn get_session_execution_settlement_text(
+    /// Read the current session execution blocker without requesting cancellation.
+    pub async fn get_session_execution_settlement_text(
         &self,
         token: &str,
         session_id: &str,
@@ -998,7 +999,7 @@ impl ThinClient {
                 reason: reason.clone(),
             })?;
             let body = match body {
-                Err(error) if error.cancellation_recovery_required() => {
+                Err(error) if error.cancellation_recovery().is_some() => {
                     accepted = false;
                     reason = "session execution changed during cancellation".into();
                     tokio::time::sleep_until(

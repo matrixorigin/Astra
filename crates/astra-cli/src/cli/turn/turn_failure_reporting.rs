@@ -65,6 +65,30 @@ pub(crate) async fn reconcile_and_report_turn_failure(
     report_turn_failure(state, profile, line, failure, turn_start, ui);
 }
 
+fn workbench_status_hint(
+    ui: &dyn crate::cli::ui_adapter::ReplUiAdapter,
+    current_session: Option<&str>,
+    session: Option<&str>,
+) -> Option<&'static str> {
+    if session.is_some() && session == current_session {
+        ui.current_session_status_hint()
+    } else {
+        None
+    }
+}
+
+pub(crate) fn last_tool_delivery_details(state: &SessionState) -> Option<&str> {
+    let event = state.last_turn_event.as_ref()?;
+    if event.session_id != state.session_id {
+        return None;
+    }
+    event
+        .metadata
+        .as_ref()?
+        .get("tool_delivery_details")?
+        .as_str()
+}
+
 /// Render a server admission rejection without pretending that a model turn
 /// or durable Run existed. The HTTP request reached the server, but admission
 /// stopped it before any model or tool work ran. Keep the newly-created Session
@@ -112,44 +136,54 @@ pub(crate) fn report_admission_rejection(
         ui.show_error(&message);
         return;
     }
-    let metadata = failure.partial.error_metadata.as_ref();
+    let code = failure.partial.error_code.as_deref();
     if matches!(
-        failure.partial.error_code.as_deref(),
-        Some("session_writer_conflict" | "session_execution_slot_occupied")
+        code,
+        Some(
+            "session_writer_conflict"
+                | "session_execution_slot_occupied"
+                | "session_execution_busy"
+        )
     ) {
+        use astra_services::session_context_coordinator::SessionExecutionBlocker;
+        let metadata = failure.partial.error_metadata.as_ref();
         let session_id = metadata
-            .and_then(|value| value.get("session_id"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.trim().is_empty())
+            .and_then(|m| m["session_id"].as_str())
+            .or(failure.partial.session_id.as_deref())
             .or(state.session_id.as_deref());
-        let cursor_only = metadata
-            .and_then(|value| value.get("recovery_action"))
-            .and_then(serde_json::Value::as_str)
-            == Some("retry_session");
-        let mut message = if cursor_only {
-            String::from("The session cursor changed before this turn was admitted\n")
+        let blocker = metadata.and_then(|m| {
+            serde_json::from_value::<SessionExecutionBlocker>(m["execution_blocker"].clone()).ok()
+        });
+        let cursor_changed = code == Some("session_writer_conflict")
+            && metadata.and_then(|m| m["recovery_action"].as_str()) == Some("retry_session");
+        let mut message = if let Some(blocker) = blocker {
+            format!("This session is busy because {}.\n", blocker.explanation())
+        } else if cursor_changed {
+            "This conversation was updated before your message could be sent.\n".into()
+        } else if code == Some("session_execution_busy") {
+            "This session is busy.\n".into()
         } else {
-            String::from("Another run still owns this session\n")
+            "Another task is still using this conversation.\n".into()
         };
-        if draft_restored {
-            message.push_str("  Your message was not sent; the draft is back in the composer.\n");
-        } else if cursor_only {
-            message.push_str("  Your message was not sent; retry it.\n");
+        message.push_str(if draft_restored {
+            "Your new message was not sent. Your draft has been kept.\n"
         } else {
-            message.push_str(
-                "  Your message was not sent; retry it after the active run releases this session.\n",
-            );
-        }
-        if cursor_only {
-            message.push_str("  No run is holding this session, so do not cancel it.\n");
+            "Your new message was not sent.\n"
+        });
+        let recovery = if blocker == Some(SessionExecutionBlocker::WriterOrReservation) {
+            "Retry after the current write finishes.".to_owned()
+        } else if cursor_changed {
+            "Send the draft again in this session.".to_owned()
         } else {
-            message.push_str("  ");
-            message.push_str(
-                &crate::cli::stream::streaming_types::session_stop_then_resume(session_id),
-            );
-            message.push('\n');
-        }
-        message.push_str("  No model or tool ran.");
+            workbench_status_hint(ui, state.session_id.as_deref(), session_id)
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    crate::cli::stream::streaming_types::session_execution_recovery(
+                        session_id, None,
+                    )
+                })
+        };
+        message.push_str(&recovery);
         ui.show_error(&message);
         return;
     }
@@ -177,14 +211,50 @@ pub(crate) fn report_turn_failure(
     turn_start: Instant,
     ui: &mut dyn crate::cli::ui_adapter::ReplUiAdapter,
 ) {
+    // Only the callback owner can identify its diagnostics. A provider error
+    // may contain the same heading, including in the same failed turn.
+    let delivery = failure
+        .partial
+        .callback_failure
+        .as_ref()
+        .and_then(|callback| {
+            let (summary, details) = callback
+                .message
+                .split_once(crate::cli::ui_adapter::ERROR_DETAILS)?;
+            Some((
+                failure.error.replacen(&callback.message, summary, 1),
+                details,
+            ))
+        });
+    let user_error = delivery
+        .as_ref()
+        .map_or(failure.error.as_str(), |(summary, _)| summary);
     if failure.partial.prior_admission_ambiguous {
         ui.show_error("  Server execution state is unknown: a dispatched request may have run without a confirmed outcome. Inspect the session before retrying; do not resend the message until its execution state is confirmed.");
-    } else if failure.partial.callback_client_detached {
-        ui.show_error(&format!(
-            "  {} {}",
-            crate::cli::theme::icon_err(),
-            failure.error
-        ));
+    } else if failure.partial.callback_failure.is_some() {
+        // A freshly admitted first turn binds its server session below.
+        let session = failure.partial.session_id.as_deref();
+        let workbench = workbench_status_hint(ui, state.session_id.as_deref().or(session), session);
+        let mut message = user_error.to_owned();
+        if failure.partial.observed_run_terminal.is_none() {
+            message.push('\n');
+            let hint = workbench.map(str::to_owned).unwrap_or_else(|| {
+                crate::cli::stream::streaming_types::session_execution_recovery(
+                    session,
+                    failure.partial.run_id.as_deref(),
+                )
+            });
+            message.push_str(&hint);
+        }
+        if let Some((_, details)) = &delivery {
+            if workbench.is_some() {
+                message.push_str("\nFor technical details, use /session status details.");
+            } else {
+                message.push_str(crate::cli::ui_adapter::ERROR_DETAILS);
+                message.push_str(details);
+            }
+        }
+        ui.show_error(&message);
     } else if is_llm_provider_auth_error(&failure.error) {
         ui.show_error("  LLM provider credentials invalid — check model API key configuration.");
     } else if is_auth_error(&failure.error) {
@@ -244,7 +314,7 @@ pub(crate) fn report_turn_failure(
         state.turn + 1,
         astra_core::model_override::normalize_model_override(state.model.as_deref()),
         line,
-        &failure.error,
+        user_error,
         turn_start.elapsed().as_millis() as u64,
     );
     {
@@ -252,7 +322,7 @@ pub(crate) fn report_turn_failure(
             .partial
             .failure_kind
             .unwrap_or_else(|| astra_core::ClassifiedError::from(failure.error.clone()).kind);
-        err_event.metadata = Some(serde_json::json!({
+        let mut metadata = serde_json::json!({
             "error_kind": error_kind.as_str(),
             "retryable": error_kind.is_retryable(),
             "guidance": error_kind.guidance(),
@@ -260,8 +330,12 @@ pub(crate) fn report_turn_failure(
             "verdict_count": failure.partial.verdict_events.len(),
             "has_local_runtime_checkpoint": failure.partial.last_heavy_checkpoint.is_some(),
             "partial_tool_calls": failure.partial.tool_calls_count,
-            "tool_outcomes": failure.partial.tool_outcomes.clone(),
-        }));
+            "tool_outcomes": failure.partial.tool_outcomes,
+        });
+        if let Some((_, details)) = delivery {
+            metadata["tool_delivery_details"] = details.into();
+        }
+        err_event.metadata = Some(metadata);
     }
     crate::cli::stream::streaming_types::apply_partial_turn_data_to_error_event(
         &mut err_event,
@@ -307,7 +381,6 @@ pub(crate) fn report_turn_failure(
             "turn_failure_reporting:report_turn_failure",
         );
         schedule_journal_ingestion(journal);
-        state.last_turn_event = Some(err_event.clone());
 
         let transcript_events = crate::cli::stream::streaming_types::root_run_transcript_events(
             state.session_id.as_deref(),
@@ -330,6 +403,8 @@ pub(crate) fn report_turn_failure(
         }
     }
 
+    state.last_turn_event = Some(err_event);
+
     // A final failed settlement still consumed a user-visible turn. Keep the
     // local turn cursor aligned with the turn_error written above so the next
     // bridge request cannot reuse a stale explicit session_turn.
@@ -348,6 +423,89 @@ mod tests {
     use astra_services::session_journal;
     use std::time::Instant;
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn callback_recovery_keeps_diagnostics_local_and_scopes_the_next_action() {
+        use crate::tui::{TuiAppEvent, ui_adapter::TuiUiAdapter};
+        let (_sessions, _journal) = crate::tests::isolated_sessions_dir();
+        let _credentials = crate::tests::isolate_credentials();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut ui = TuiUiAdapter::new(tx, Default::default(), "submission", None);
+        let mut state = SessionState::default();
+        let raw = format!(
+            "Bash reported success on this device.{}HTTP 405 · request-id-42",
+            crate::cli::ui_adapter::ERROR_DETAILS
+        );
+        let mut failure = crate::TurnFailure {
+            error: format!(
+                "Provider diagnostic{}provider-only\n{raw}",
+                crate::cli::ui_adapter::ERROR_DETAILS
+            ),
+            partial: crate::PartialTurnData {
+                callback_failure: Some(astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::Unknown,
+                    raw,
+                )),
+                session_id: Some("session-1".into()),
+                run_id: Some("run-1".into()),
+                ..Default::default()
+            },
+        };
+        report_turn_failure(
+            &mut state,
+            None,
+            "original",
+            &failure,
+            Instant::now(),
+            &mut ui,
+        );
+        let TuiAppEvent::TurnError(feedback) = rx.try_recv().unwrap() else {
+            panic!("expected recovery");
+        };
+        assert!(feedback.contains("Bash reported success") && feedback.contains("provider-only"));
+        assert!(feedback.contains("Alt+S") && feedback.contains("/session status details"));
+        assert!(!feedback.contains("HTTP") && !feedback.contains("request-id-42"));
+        assert_eq!(
+            state.last_turn_event.as_ref().unwrap().error.as_deref(),
+            Some(
+                "Provider diagnostic\n\nTechnical details\nprovider-only\nBash reported success on this device."
+            )
+        );
+
+        assert_eq!(
+            super::last_tool_delivery_details(&state),
+            Some("HTTP 405 · request-id-42")
+        );
+        state.set_session_id("other-session");
+        assert_eq!(super::last_tool_delivery_details(&state), None);
+
+        // A shell user with only a run ID still gets a usable command and support evidence.
+        failure.partial.session_id = None;
+        let mut line = crate::tests::TestUi::default();
+        report_turn_failure(
+            &mut SessionState::default(),
+            None,
+            "original",
+            &failure,
+            Instant::now(),
+            &mut line,
+        );
+        assert!(line.errors[0].contains("astra session status --run run-1"));
+        assert!(line.errors[0].contains("HTTP 405 · request-id-42"));
+
+        failure.partial.callback_failure = None;
+        failure.partial.session_id = Some("other-session".into());
+        report_turn_failure(
+            &mut state,
+            None,
+            "ordinary provider failure",
+            &failure,
+            Instant::now(),
+            &mut line,
+        );
+        assert!(super::last_tool_delivery_details(&state).is_none());
+    }
+
     #[test]
     #[serial_test::serial]
     fn callback_auth_failure_keeps_scoped_details_in_user_output() {
@@ -357,7 +515,10 @@ mod tests {
         let failure = crate::TurnFailure {
             error: "HTTP 401: callback request=req-a was not confirmed".into(),
             partial: crate::PartialTurnData {
-                callback_client_detached: true,
+                callback_failure: Some(astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::Unknown,
+                    "callback failed",
+                )),
                 ..Default::default()
             },
         };
@@ -830,7 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn writer_conflict_names_the_active_session_and_explicit_cancel() {
+    fn writer_conflict_names_the_active_session_and_keeps_the_draft() {
         let mut state = SessionState {
             session_id: Some("sess-from-state".into()),
             ..SessionState::default()
@@ -855,17 +1016,9 @@ mod tests {
 
         assert_eq!(ui.restored_inputs, vec!["list workspaces"]);
         let shown = ui.errors.join("\n");
-        assert!(shown.contains("Another run still owns this session"));
-        let cancel_at = shown
-            .find("astra session cancel sess-active")
-            .expect("cancel command");
-        let resume_at = shown
-            .find("astra --resume sess-active")
-            .expect("resume command");
-        assert!(
-            cancel_at < resume_at,
-            "session cancel leaves the Session cancelled, so resume must follow it"
-        );
+        assert!(shown.contains("Another task is still using this conversation"));
+        assert!(shown.contains("astra session status sess-active"));
+        assert!(!shown.contains("astra session cancel"));
         assert!(!shown.contains("invalid_request"));
         assert!(!shown.contains("will be cancelled"));
     }
@@ -891,8 +1044,8 @@ mod tests {
         report_admission_rejection(&mut state, "list workspaces", &failure, &mut ui);
 
         let shown = ui.errors.join("\n");
-        assert!(shown.contains("session cursor changed"));
-        assert!(shown.contains("do not cancel"));
+        assert!(shown.contains("conversation was updated"));
+        assert!(shown.contains("Send the draft again"));
         assert!(!shown.contains("astra session cancel"));
         assert!(!shown.contains("astra --resume"));
     }
@@ -978,26 +1131,47 @@ mod tests {
     }
 
     #[test]
-    fn occupied_execution_has_the_same_explicit_recovery_as_writer_conflict() {
-        let mut state = SessionState {
-            session_id: Some("session-blocked".into()),
-            ..Default::default()
-        };
-        let failure = crate::TurnFailure {
-            error: "conflict".into(),
-            partial: crate::PartialTurnData {
-                error_code: Some("session_execution_slot_occupied".into()),
-                admission_rejected: true,
+    fn occupied_execution_preserves_the_draft_and_reports_the_observed_blocker() {
+        for (code, blocker, reason, hint) in [
+            (
+                "session_execution_slot_occupied",
+                None,
+                "Another task is still using",
+                "astra session status session-blocked",
+            ),
+            (
+                "session_execution_busy",
+                Some("unresolved_tool"),
+                "no confirmed outcome",
+                "astra session status session-blocked",
+            ),
+            (
+                "session_execution_busy",
+                Some("writer_or_reservation"),
+                "write or turn admission",
+                "Retry after the current write",
+            ),
+        ] {
+            let mut state = SessionState {
+                session_id: Some("session-blocked".into()),
                 ..Default::default()
-            },
-        };
-        let mut ui = crate::tests::TestUi::default();
-        report_admission_rejection(&mut state, "synthetic request", &failure, &mut ui);
-        assert_eq!(ui.restored_inputs, vec!["synthetic request"]);
-        let shown = ui.errors.join("\n");
-        assert!(shown.contains("Another run still owns this session"));
-        assert!(shown.contains("astra session cancel session-blocked"));
-        assert!(shown.contains("astra --resume session-blocked"));
+            };
+            let failure = crate::TurnFailure {
+                error: "conflict".into(),
+                partial: crate::PartialTurnData {
+                    error_code: Some(code.into()),
+                    admission_rejected: true,
+                    error_metadata: Some(serde_json::json!({"execution_blocker":blocker})),
+                    ..Default::default()
+                },
+            };
+            let mut ui = crate::tests::TestUi::default();
+            report_admission_rejection(&mut state, "continue", &failure, &mut ui);
+            assert_eq!(ui.restored_inputs, vec!["continue"]);
+            let shown = ui.errors.join("\n");
+            assert!(shown.contains(reason) && shown.contains(hint), "{shown}");
+            assert!(!shown.contains("astra session cancel"));
+        }
     }
 
     #[test]

@@ -235,6 +235,8 @@ astra chat -m "继续" --session-id <session_id> --model gpt-4o
 
 # Sessions
 astra session list [--agent-id AGENT] [--status open] [--limit 20] [--offset 0]
+astra session status <session_id>         # read the current execution blocker
+astra session status --run <run_id>       # check whether this specific run has finished
 astra session show <session_id> [--execution [--transcript] [--run-events]] # bounded read-only facts; optional transcript and recent run-event tails
 astra session close <session_id>
 astra session delete <session_id>
@@ -251,6 +253,19 @@ astra skill list [--limit 50] [--offset 0]
 astra skill show <skill_id> [--version 1.0.0]
 astra skill status [--per-group 50]
 ```
+
+Session status, list and cancel commands use the current chat credentials, including `ASTRA_ACCESS_TOKEN`.
+In the workbench, press `Alt+S` with the cursor in the composer or enter
+`/session status` to check whether you can send your next message. The shortcut
+keeps your draft in place. Repeated checks share the pending read for that session. If Astra
+cannot confirm delivery of a tool result, `/session status details` shows the last turn’s
+local delivery diagnostics even when the server is unreachable. If the turn is still running,
+the workbench shows those details when it finishes.
+From the shell, use `astra session status <session_id>` for the same status. It identifies outstanding
+work, including a tool from a finished run that still needs reconciliation.
+`astra session status --run <run_id>` reports that run's execution state,
+including `waiting` and `paused`. Recovery errors identify the owning session
+and give the applicable cancel and resume commands when ownership is confirmed.
 
 `astra login --username alice` explicitly selects password login. `astra login --manual` accepts a scoped connection key when browser handoff is unavailable. Older Servers returning 404 for `/auth/methods` retain the password journey; network errors do not silently select another provider. Browser addresses come from the target Server's `MEMORIA_WEB_URL`, not the CLI environment.
 

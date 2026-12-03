@@ -88,14 +88,17 @@ impl ThinClientError {
         }
     }
 
-    /// A read-only cancellation observation found an expired execution owner.
-    /// Recovery must use the existing mutation command, never a hidden GET write.
-    pub fn cancellation_recovery_required(&self) -> bool {
-        matches!(self, Self::Api { status, body }
-            if *status == reqwest::StatusCode::CONFLICT
-                && serde_json::from_str::<serde_json::Value>(body).ok()
-                    .and_then(|value| value.get("error_code").and_then(serde_json::Value::as_str).map(str::to_owned))
-                    .as_deref() == Some("cancellation_recovery_required"))
+    /// An execution observation may require the user to explicitly settle its owner.
+    pub fn cancellation_recovery(&self) -> Option<serde_json::Value> {
+        let Self::Api {
+            status: reqwest::StatusCode::CONFLICT,
+            body,
+        } = self
+        else {
+            return None;
+        };
+        let response: serde_json::Value = serde_json::from_str(body).ok()?;
+        (response["error_code"] == "cancellation_recovery_required").then_some(response)
     }
 
     /// Returns true if this error is a transport-level failure (connection reset,

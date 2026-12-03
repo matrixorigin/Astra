@@ -123,10 +123,11 @@ impl AgenticRunLifecycleService {
             .await?
         {
             if prepared {
-                return Err(error_response_coded(
+                return Err(error_response_coded_with_metadata(
                     StatusCode::CONFLICT,
-                    "Cancellation requires terminal tool reconciliation; repeat the cancellation command",
+                    "A tool from a finished run still needs reconciliation.",
                     "cancellation_recovery_required",
+                    json!({"session_id": session_id, "run_id": run_id}),
                 ));
             }
             let run = self

@@ -1538,6 +1538,42 @@ pub struct ChatRunRecord {
     pub explain: Option<serde_json::Value>,
 }
 
+/// The original CLI execution stream owns its executor binding until the receiver drops.
+/// Observer streams carry an ordinary receiver without that binding.
+#[derive(Debug)]
+pub struct ChatEventReceiver {
+    events: tokio::sync::mpsc::Receiver<serde_json::Value>,
+    _executor: Option<tokio_util::sync::DropGuard>,
+}
+
+impl From<tokio::sync::mpsc::Receiver<serde_json::Value>> for ChatEventReceiver {
+    fn from(events: tokio::sync::mpsc::Receiver<serde_json::Value>) -> Self {
+        Self::new(events, None)
+    }
+}
+
+impl ChatEventReceiver {
+    pub fn new(
+        events: tokio::sync::mpsc::Receiver<serde_json::Value>,
+        executor: Option<tokio_util::sync::CancellationToken>,
+    ) -> Self {
+        Self {
+            events,
+            _executor: executor.map(|token| token.drop_guard()),
+        }
+    }
+
+    pub async fn recv(&mut self) -> Option<serde_json::Value> {
+        self.events.recv().await
+    }
+
+    pub fn try_recv(
+        &mut self,
+    ) -> Result<serde_json::Value, tokio::sync::mpsc::error::TryRecvError> {
+        self.events.try_recv()
+    }
+}
+
 #[derive(Debug)]
 pub struct ChatStreamRecord {
     /// Highest durable position covered when the attachment finished.
@@ -1550,7 +1586,7 @@ pub struct ChatStreamRecord {
     pub events: Vec<serde_json::Value>,
     /// When present, SSE events are streamed incrementally through this
     /// channel. The HTTP handler converts this into a streaming response.
-    pub event_rx: Option<tokio::sync::mpsc::Receiver<serde_json::Value>>,
+    pub event_rx: Option<ChatEventReceiver>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -5877,14 +5913,15 @@ fn validate_existing_atomic_tool_request(
         object.remove("index");
     }
     let mut candidate = request.tool_request_event.clone();
-    // Work selection can advance after dispatch. Replay consumes the original
-    // producer-owned attribution; every other request fact remains immutable.
+    // A replay observes the original attribution and deadline. Neither a later
+    // Work selection nor a newly calculated wall-clock deadline grants a new dispatch.
     for event in [&mut durable, &mut candidate] {
         if let Some(data) = event
             .get_mut("data")
             .and_then(serde_json::Value::as_object_mut)
         {
             data.remove("work_attribution");
+            data.remove("execution_deadline_unix_ms");
         }
     }
     if durable != candidate {
@@ -47151,6 +47188,7 @@ mod tests {
         event["data"]["work_attribution"] = serde_json::json!({"state":"attempt", "producer_run_id":"guarded-edge-pair", "binding":{
             "work_id":"work", "branch_id":"branch", "item":{"item_id":"item","item_revision":1,"attempt_id":"original-attempt"}
         }});
+        event["data"]["execution_deadline_unix_ms"] = json!(1000);
         let original: WorkInvocationAttribution =
             serde_json::from_value(event["data"]["work_attribution"].clone()).unwrap();
         let request = guarded_tool_request("guarded-edge-pair", "turn:1:round:0:edge:a", &event);
@@ -47176,6 +47214,7 @@ mod tests {
             )
         ));
         let mut changed = event.clone();
+        changed["data"]["execution_deadline_unix_ms"] = json!(2000);
         changed["data"]["work_attribution"]["binding"]["item"]["attempt_id"] =
             serde_json::json!("next-attempt");
         let replay = store
@@ -47192,6 +47231,18 @@ mod tests {
             }
             other => panic!("unexpected replay: {other:?}"),
         }
+        changed["data"]["arguments"]["path"] = json!("/workspace/different.txt");
+        assert!(
+            store
+                .commit_guarded_tool_request(guarded_tool_request(
+                    "guarded-edge-pair",
+                    "turn:1:round:0:edge:a",
+                    &changed
+                ))
+                .await
+                .unwrap_err()
+                .contains("different immutable facts")
+        );
         let run = store
             .load_run("u1", "guarded-edge-pair")
             .await
