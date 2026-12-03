@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use astra_server_types::edge_connection_pool::EdgeInvocationDeliveryError;
+use astra_services::multi_agent::EdgeDispatchIdentity;
 use astra_services::multi_agent::edge_dispatch::{
     EDGE_DISPATCH_CANCELLED_REASON, EDGE_EXACT_RESULT_READS, EdgeDispatchServerReceipt,
     EdgeDispatchServerReceiptKind, EdgeDispatchService,
@@ -241,32 +242,22 @@ async fn recover_edge_result(
         .result_json
         .as_deref()
         .ok_or("retained outcome body unavailable")?;
-    let identity = astra_services::multi_agent::EdgeDispatchIdentity::new(
+    let identity = EdgeDispatchIdentity::new(
         &row.edge_owner_user_id,
         &request.session_id,
         &request.run_id,
         &row.turn_chain_id,
         &row.request_id,
     );
-    if let Some(receipt) =
-        EdgeDispatchServerReceipt::parse_matching(body, &identity, &row.edge_agent_id)
-    {
-        return Ok(Some(unclaimed_relay_result(request, binding, receipt.kind)));
+    EdgeDispatchReceipts {
+        request,
+        binding,
+        plan,
+        identity: &identity,
+        edge_agent_id: &row.edge_agent_id,
     }
-    let result = super::tool_execution_service::canonical_edge_completion(
-        &identity,
-        &row.edge_agent_id,
-        body,
-    )
-    .map_err(|_| "retained outcome body failed validation")?;
-    let is_error = astra_thin_client::tool_result_status_is_error(&result.status)
-        .expect("canonical result has a known status");
-    Ok(Some(plan.delivered_result_with_fields(
-        result.output,
-        is_error,
-        ToolTransportKind::EdgeLedger,
-        result.tool_result_fields,
-    )))
+    .decode(body, ToolTransportKind::EdgeLedger)
+    .map(Some)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -414,7 +405,7 @@ async fn try_edge_websocket(
         Err(reason) => return EdgeTransportAttempt::AdmissionRejected(reason),
     };
     let plan = &plan;
-    let dispatch_identity = astra_services::multi_agent::EdgeDispatchIdentity::new(
+    let dispatch_identity = EdgeDispatchIdentity::new(
         edge_owner_user_id,
         &request.session_id,
         &request.run_id,
@@ -429,30 +420,25 @@ async fn try_edge_websocket(
             )));
         }
     };
-    let deliver = |body: &str| {
-        delivered_dispatch_result(
-            request,
-            binding,
-            plan,
-            &dispatch_identity,
-            &edge.edge_agent_id,
-            body,
-        )
+    let receipts = EdgeDispatchReceipts {
+        request,
+        binding,
+        plan,
+        identity: &dispatch_identity,
+        edge_agent_id: &edge.edge_agent_id,
     };
     let cancelled_result = || {
         Box::pin(async {
-            recover_interrupted_edge_completion(
-                dispatch.as_ref(),
-                &dispatch_identity,
-                &edge.edge_agent_id,
-                plan,
-                ToolTransportKind::EdgeWs,
-                Instant::now() + EDGE_CANCELLATION_SETTLEMENT_BUDGET,
-            )
-            .await
-            .unwrap_or_else(|| {
-                edge_cancellation_result(request, binding, ToolTransportKind::EdgeWs, false)
-            })
+            receipts
+                .recover_interrupted(
+                    dispatch.as_ref(),
+                    ToolTransportKind::EdgeWs,
+                    Instant::now() + EDGE_CANCELLATION_SETTLEMENT_BUDGET,
+                )
+                .await
+                .unwrap_or_else(|| {
+                    edge_cancellation_result(request, binding, ToolTransportKind::EdgeWs, false)
+                })
         })
     };
     let admission = if let Some(connection_id) = connection_id {
@@ -513,7 +499,7 @@ async fn try_edge_websocket(
                 wait.await
             };
             return match result {
-                Ok(Some(result_json)) => deliver(&result_json),
+                Ok(Some(result_json)) => receipts.deliver(&result_json),
                 Ok(None) => {
                     EdgeTransportAttempt::TransportDisconnected("terminal result not received")
                 }
@@ -526,7 +512,7 @@ async fn try_edge_websocket(
         Ok(Some(astra_services::multi_agent::EdgeDirectDispatchAdmission::Terminal(
             result_json,
         ))) => {
-            return deliver(&result_json);
+            return receipts.deliver(&result_json);
         }
         Ok(None) => {
             tracing::debug!(
@@ -870,7 +856,7 @@ async fn try_edge_dispatch(
     // identity, not the request user_id. The edge relay polls its own user_id,
     // so sandbox service-account edges would never see rows keyed to the real
     // user. request.user_id is preserved in session/run/turn fields for tracing.
-    let identity = astra_services::multi_agent::EdgeDispatchIdentity::new(
+    let identity = EdgeDispatchIdentity::new(
         &agent.user_id,
         &request.session_id,
         &request.run_id,
@@ -891,15 +877,12 @@ async fn try_edge_dispatch(
             )));
         }
     };
-    let deliver = |body: &str| {
-        delivered_dispatch_result(
-            request,
-            binding,
-            plan,
-            &identity,
-            &agent.edge_agent_id,
-            body,
-        )
+    let receipts = EdgeDispatchReceipts {
+        request,
+        binding,
+        plan,
+        identity: &identity,
+        edge_agent_id: &agent.edge_agent_id,
     };
     match dispatch
         .admit_dispatch_with_wake_target(
@@ -914,7 +897,7 @@ async fn try_edge_dispatch(
     {
         Ok(astra_services::multi_agent::EdgeDispatchAdmission::Pending) => {}
         Ok(astra_services::multi_agent::EdgeDispatchAdmission::Terminal(result_json)) => {
-            return deliver(&result_json);
+            return receipts.deliver(&result_json);
         }
         Err(astra_services::multi_agent::EdgeDispatchAdmissionError::Rejected(error)) => {
             return EdgeTransportAttempt::AdmissionRejected(error);
@@ -946,8 +929,8 @@ async fn try_edge_dispatch(
                     }
                 };
                 if !cancelled_before_claim
-                    && let Some(result) = recover_interrupted_edge_completion(
-                        dispatch.as_ref(), &identity, &agent.edge_agent_id, plan, ToolTransportKind::EdgeLedger, deadline,
+                    && let Some(result) = receipts.recover_interrupted(
+                        dispatch.as_ref(), ToolTransportKind::EdgeLedger, deadline,
                     ).await
                 {
                     return EdgeTransportAttempt::Delivered(result);
@@ -1001,19 +984,8 @@ async fn try_edge_dispatch(
             Ok(Ok(TimeoutReconciliation::Terminal(
                 EdgeDispatchTerminal::UnvalidatedToolResult(body),
             ))) => {
-                if let Ok(result) = super::tool_execution_service::canonical_edge_completion(
-                    &identity,
-                    &agent.edge_agent_id,
-                    body.json(),
-                ) {
-                    let is_error = astra_thin_client::tool_result_status_is_error(&result.status)
-                        .expect("canonical result has a known status");
-                    return EdgeTransportAttempt::Delivered(plan.delivered_result_with_fields(
-                        result.output,
-                        is_error,
-                        ToolTransportKind::EdgeLedger,
-                        result.tool_result_fields,
-                    ));
+                if let Ok(result) = receipts.decode(body.json(), ToolTransportKind::EdgeLedger) {
+                    return EdgeTransportAttempt::Delivered(result);
                 }
             }
             Ok(Err(error)) => {
@@ -1039,7 +1011,7 @@ async fn try_edge_dispatch(
             "terminal result unconfirmed at the dispatch deadline",
         );
     };
-    deliver(&result_json)
+    receipts.deliver(&result_json)
 }
 
 fn edge_registry_lookup_failed(
@@ -1070,11 +1042,17 @@ fn unclaimed_relay_result(
         }
         EdgeDispatchServerReceiptKind::ExpiredBeforeClaim => {}
     }
+    let side_effects_maybe = request.may_have_side_effects();
+    let detail = unconfirmed_execution_detail(side_effects_maybe);
     let message = format!(
-        "Tool '{}' timed out before this Edge relay request was claimed. Execution through another delivery path has not been ruled out; inspect its effects before retrying.",
+        "Tool '{}' timed out before this Edge relay request was claimed. Execution through another delivery path has not been ruled out. {detail}",
         request.tool_name
     );
-    let mut metadata = binding_event_fields(&request.workspace, &request.executor);
+    let mut metadata = super::tool_transport_metadata::delivered_binding_event_fields(
+        &request.workspace,
+        &request.executor,
+        ToolTransportKind::EdgeLedger,
+    );
     attach_runtime_policy_metadata(&mut metadata, binding);
     let mut error = astra_runtime_env::RuntimeError::new(
         astra_runtime_env::RuntimeErrorKind::ToolTimeout,
@@ -1083,6 +1061,7 @@ fn unclaimed_relay_result(
     .with_next_action(astra_runtime_env::RuntimeRecoveryAction::InspectEffectsBeforeRetry);
     error.retryable = false;
     attach_runtime_error_metadata(&mut metadata, &error, TOOL_ERROR_KIND_TOOL_TIMEOUT);
+    set_unknown_edge_execution(&mut metadata, side_effects_maybe);
     metadata.insert("dispatch_fact".into(), "expired_before_claim".into());
     astra_tools::ToolResult {
         output: message,
@@ -1090,41 +1069,14 @@ fn unclaimed_relay_result(
         is_error: true,
         exit_semantics: None,
     }
-    .with_execution_outcome_unknown()
 }
 
-/// An interrupted waiter can lose the notification for an already committed
-/// result. Inspect this exact invocation once, with the existing read limit.
-async fn recover_interrupted_edge_completion(
-    dispatch: &dyn EdgeDispatchService,
-    identity: &astra_services::multi_agent::EdgeDispatchIdentity,
-    edge_agent_id: &str,
-    plan: &EdgeBoundExecutionPlan,
-    transport: ToolTransportKind,
-    deadline: Instant,
-) -> Option<astra_tools::ToolResult> {
-    if Instant::now() >= deadline {
-        return None;
+fn unconfirmed_execution_detail(side_effects_maybe: bool) -> &'static str {
+    if side_effects_maybe {
+        "The tool may have changed state. Inspect the outcome before retrying."
+    } else {
+        "The tool is read-only and may still be running."
     }
-    let _permit = EDGE_EXACT_RESULT_READS.try_acquire().ok()?;
-    let body = timeout_at(
-        deadline,
-        dispatch.wait_result(identity, Some(Duration::ZERO)),
-    )
-    .await
-    .ok()?
-    .ok()??;
-    let result =
-        super::tool_execution_service::canonical_edge_completion(identity, edge_agent_id, &body)
-            .ok()?;
-    let is_error = astra_thin_client::tool_result_status_is_error(&result.status)
-        .expect("canonical result has a known status");
-    Some(plan.delivered_result_with_fields(
-        result.output,
-        is_error,
-        transport,
-        result.tool_result_fields,
-    ))
 }
 
 fn edge_cancellation_result(
@@ -1134,11 +1086,7 @@ fn edge_cancellation_result(
     cancelled_before_claim: bool,
 ) -> astra_tools::ToolResult {
     let side_effects_maybe = request.may_have_side_effects();
-    let detail = if side_effects_maybe {
-        "The tool may have changed state. Inspect the outcome before retrying."
-    } else {
-        "The tool is read-only and may still be running."
-    };
+    let detail = unconfirmed_execution_detail(side_effects_maybe);
     let message = if cancelled_before_claim {
         format!(
             "Tool '{}' was cancelled before this Edge relay request was claimed. Execution through another delivery path has not been ruled out. {detail}",
@@ -1168,37 +1116,71 @@ fn edge_cancellation_result(
     result
 }
 
-fn delivered_dispatch_result(
-    request: &ToolExecutionRequest,
-    binding: &astra_runtime_env::RunBinding,
-    plan: &EdgeBoundExecutionPlan,
-    identity: &astra_services::multi_agent::EdgeDispatchIdentity,
-    edge_agent_id: &str,
-    result_json: &str,
-) -> EdgeTransportAttempt {
-    if let Some(receipt) =
-        EdgeDispatchServerReceipt::parse_matching(result_json, identity, edge_agent_id)
-    {
-        return EdgeTransportAttempt::Delivered(unclaimed_relay_result(
-            request,
-            binding,
-            receipt.kind,
-        ));
-    }
-    let transport = ToolTransportKind::EdgeLedger;
-    match serde_json::from_str::<astra_thin_client::ToolResultRequest>(result_json) {
-        Ok(request) => {
-            let is_error = astra_thin_client::tool_result_status_is_error(&request.status).unwrap_or(true);
-            EdgeTransportAttempt::Delivered(plan.delivered_result_with_fields(
-                request.output, is_error, transport, request.tool_result_fields,
-            ))
+/// All durable reads for this invocation share the same receipt validation.
+struct EdgeDispatchReceipts<'a> {
+    request: &'a ToolExecutionRequest,
+    binding: &'a astra_runtime_env::RunBinding,
+    plan: &'a EdgeBoundExecutionPlan,
+    identity: &'a EdgeDispatchIdentity,
+    edge_agent_id: &'a str,
+}
+
+impl EdgeDispatchReceipts<'_> {
+    fn decode(
+        &self,
+        body: &str,
+        transport: ToolTransportKind,
+    ) -> Result<astra_tools::ToolResult, &'static str> {
+        if let Some(receipt) =
+            EdgeDispatchServerReceipt::parse_matching(body, self.identity, self.edge_agent_id)
+        {
+            return Ok(unclaimed_relay_result(
+                self.request,
+                self.binding,
+                receipt.kind,
+            ));
         }
-        Err(error) => EdgeTransportAttempt::Delivered(
-            plan.delivered_result_with_fields(
-                format!("Error: the recorded dispatch result could not be decoded: {error}. The operation may have completed; inspect its effects before retrying."),
-                true, transport, None,
-            ).with_execution_outcome_unknown(),
-        ),
+        let result = super::tool_execution_service::canonical_edge_completion(
+            self.identity,
+            self.edge_agent_id,
+            body,
+        )
+        .map_err(|_| "retained outcome body failed validation")?;
+        let is_error = astra_thin_client::tool_result_status_is_error(&result.status)
+            .expect("canonical result has a known status");
+        Ok(self.plan.delivered_result_with_fields(
+            result.output,
+            is_error,
+            transport,
+            result.tool_result_fields,
+        ))
+    }
+
+    fn deliver(&self, body: &str) -> EdgeTransportAttempt {
+        match self.decode(body, ToolTransportKind::EdgeLedger) {
+            Ok(result) => EdgeTransportAttempt::Delivered(result),
+            Err(reason) => EdgeTransportAttempt::TransportDisconnected(reason),
+        }
+    }
+
+    async fn recover_interrupted(
+        &self,
+        dispatch: &dyn EdgeDispatchService,
+        transport: ToolTransportKind,
+        deadline: Instant,
+    ) -> Option<astra_tools::ToolResult> {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let _permit = EDGE_EXACT_RESULT_READS.try_acquire().ok()?;
+        let body = timeout_at(
+            deadline,
+            dispatch.wait_result(self.identity, Some(Duration::ZERO)),
+        )
+        .await
+        .ok()?
+        .ok()??;
+        self.decode(&body, transport).ok()
     }
 }
 
@@ -1283,6 +1265,20 @@ pub(crate) fn edge_admission_rejected_result(
     }
 }
 
+fn set_unknown_edge_execution(
+    metadata: &mut serde_json::Map<String, Value>,
+    side_effects_maybe: bool,
+) {
+    // Neither a lost route nor an unclaimed relay row proves whether the tool started.
+    metadata.remove("execution_started");
+    metadata.remove("runtime_error");
+    astra_tools::execution_outcome::insert_unknown_execution_fact(metadata);
+    metadata.insert("side_effects_maybe".into(), Value::Bool(side_effects_maybe));
+    if !side_effects_maybe {
+        metadata.remove("next_action");
+    }
+}
+
 fn edge_transport_failure_result(
     request: &ToolExecutionRequest,
     binding: &astra_runtime_env::RunBinding,
@@ -1326,15 +1322,7 @@ fn edge_transport_failure_result(
         "Edge tool route failed"
     );
     if outcome_may_be_unknown {
-        // An unconfirmed durable outcome does not prove that execution began.
-        metadata.remove("execution_started");
-        metadata.remove("runtime_error");
-        astra_tools::execution_outcome::insert_unknown_execution_fact(&mut metadata);
-        let side_effects_maybe = request.may_have_side_effects();
-        metadata.insert("side_effects_maybe".into(), Value::Bool(side_effects_maybe));
-        if !side_effects_maybe {
-            metadata.remove("next_action");
-        }
+        set_unknown_edge_execution(&mut metadata, request.may_have_side_effects());
         metadata.insert(
             "outcome_certainty".to_string(),
             Value::String("unknown".to_string()),

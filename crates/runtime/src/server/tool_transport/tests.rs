@@ -189,14 +189,15 @@ impl StaticEdgeDispatch {
         }
     }
 
-    fn terminal_admission(output: &str) -> Self {
+    fn terminal_admission(request: &ToolExecutionRequest, output: &str) -> Self {
+        let plan = EdgeBoundExecutionPlan::try_from_request(request).unwrap();
         let result = astra_thin_client::ToolResultRequest::new_with_hash(
             astra_thin_client::ToolResultRequestParts {
-                session_id: "session-1".to_string(),
-                run_id: "run-1".to_string(),
-                turn_chain_id: "turn-chain-1".to_string(),
-                request_id: "call-1".to_string(),
-                edge_agent_id: "edge-selected".to_string(),
+                session_id: request.session_id.clone(),
+                run_id: request.run_id.clone(),
+                turn_chain_id: request.turn_chain_id.clone(),
+                request_id: plan.dispatch_request_id().into(),
+                edge_agent_id: request.executor.executor_id.clone(),
                 status: "completed".to_string(),
                 output: output.to_string(),
                 duration_ms: 0,
@@ -447,7 +448,13 @@ impl astra_services::multi_agent::EdgeDispatchService for StaticEdgeDispatch {
                 run_id: identity.run_id.clone(),
                 turn_chain_id: identity.turn_chain_id.clone(),
                 request_id: identity.request_id.clone(),
-                edge_agent_id: "edge-selected".to_string(),
+                edge_agent_id: self
+                    .inserted_edge_agent_ids
+                    .lock()
+                    .unwrap()
+                    .first()
+                    .expect("the static route has an admitted executor")
+                    .clone(),
                 status: self.result_status.to_string(),
                 output: if self.result_status == "completed" {
                     "ledger-result".to_string()
@@ -3554,11 +3561,6 @@ async fn completed_authorized_dispatch_replays_without_provider_reauthorization(
         None,
         tx,
     );
-    let dispatch = Arc::new(StaticEdgeDispatch::terminal_admission("durable-result"));
-    let service = ToolExecutionService::builder()
-        .edge_connection_pool(pool)
-        .edge_dispatch_service(dispatch)
-        .build();
     let mut tool_request = request(
         "bash",
         WorkspaceBinding::edge_workspace("Runner", "/workspace", WorkspaceAuthority::ReadWrite),
@@ -3579,6 +3581,14 @@ async fn completed_authorized_dispatch_replays_without_provider_reauthorization(
     ));
     tool_request.runtime_edge_dispatch_authorization_required = true;
 
+    let dispatch = Arc::new(StaticEdgeDispatch::terminal_admission(
+        &tool_request,
+        "durable-result",
+    ));
+    let service = ToolExecutionService::builder()
+        .edge_connection_pool(pool)
+        .edge_dispatch_service(dispatch)
+        .build();
     let result = service
         .execute(tool_request, &CountingLocalTransport::new())
         .await;
@@ -3709,7 +3719,6 @@ async fn replayed_authorized_provider_executor_without_context_fails_before_disp
 #[tokio::test]
 async fn terminal_durable_dispatch_replays_without_socket_redispatch() {
     let pool = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
-    let dispatch = Arc::new(StaticEdgeDispatch::terminal_admission("durable-result"));
     let (tx, mut rx) =
         tokio::sync::mpsc::channel::<astra_server_types::edge_connection_pool::EdgeOutbound>(1);
     pool.register_with_capabilities(
@@ -3721,29 +3730,30 @@ async fn terminal_durable_dispatch_replays_without_socket_redispatch() {
         None,
         tx,
     );
+    let tool_request = request(
+        "bash",
+        WorkspaceBinding::edge_workspace(
+            "MacBook Pro",
+            "/Users/test/project",
+            WorkspaceAuthority::ReadWrite,
+        ),
+        ExecutorBinding::edge_agent(
+            "edge-selected",
+            "MacBook Pro",
+            ToolTransportKind::EdgeWs,
+            ExecutorStatus::Online,
+        ),
+    );
+    let dispatch = Arc::new(StaticEdgeDispatch::terminal_admission(
+        &tool_request,
+        "durable-result",
+    ));
     let service = ToolExecutionService::builder()
         .edge_connection_pool(pool)
         .edge_dispatch_service(dispatch)
         .build();
-
     let result = service
-        .execute(
-            request(
-                "bash",
-                WorkspaceBinding::edge_workspace(
-                    "MacBook Pro",
-                    "/Users/test/project",
-                    WorkspaceAuthority::ReadWrite,
-                ),
-                ExecutorBinding::edge_agent(
-                    "edge-selected",
-                    "MacBook Pro",
-                    ToolTransportKind::EdgeWs,
-                    ExecutorStatus::Online,
-                ),
-            ),
-            &CountingLocalTransport::new(),
-        )
+        .execute(tool_request, &CountingLocalTransport::new())
         .await;
 
     assert!(!result.is_error, "{result:?}");
@@ -4843,15 +4853,18 @@ async fn pending_relay_receipts_survive_replay_through_both_transports() {
     use astra_services::multi_agent::edge_dispatch::{
         EdgeDispatchServerReceipt, EdgeDispatchServerReceiptKind,
     };
-    for (lane, kind) in [
-        ("relay-admission", Cancelled),
-        ("relay-wait", Cancelled),
-        ("relay-timeout", Cancelled),
-        ("direct-admission", Cancelled),
-        ("direct-admission", ExpiredBeforeClaim),
+    for (lane, kind, tool) in [
+        ("relay-admission", Cancelled, "bash"),
+        ("relay-wait", Cancelled, "bash"),
+        ("relay-timeout", Cancelled, "bash"),
+        ("direct-admission", Cancelled, "bash"),
+        ("direct-admission", ExpiredBeforeClaim, "bash"),
+        ("relay-timeout", ExpiredBeforeClaim, "list_dir"),
+        ("relay-interrupted", ExpiredBeforeClaim, "list_dir"),
+        ("relay-interrupted", Cancelled, "bash"),
     ] {
         let request = request(
-            "bash",
+            tool,
             WorkspaceBinding::edge_workspace(
                 "MacBook Pro",
                 "/Users/test/project",
@@ -4877,10 +4890,13 @@ async fn pending_relay_receipts_survive_replay_through_both_transports() {
             edge_agent_id: "edge-selected".into(),
         };
         let body = serde_json::to_string(&receipt).unwrap();
+        let cancel = (lane == "relay-interrupted").then(|| Arc::new(CancellationToken::new()));
         let dispatch = Arc::new(StaticEdgeDispatch {
             terminal_admission_result: lane.ends_with("-admission").then(|| body.clone()),
-            wait_result_override: lane.ends_with("-wait").then_some(body),
+            wait_result_override: (lane.ends_with("-wait") || cancel.is_some()).then_some(body),
             timeout_server_receipt: (lane == "relay-timeout").then_some(kind),
+            cancel_before_wait_receipt: cancel.clone(),
+            fail_result: Ok(false),
             ..StaticEdgeDispatch::no_result()
         });
         let direct = lane.starts_with("direct-");
@@ -4905,7 +4921,7 @@ async fn pending_relay_receipts_survive_replay_through_both_transports() {
         }
         .build();
         let local = CountingLocalTransport::new();
-        let result = service.execute(request, &local).await;
+        let result = service.execute_with_cancel(request, &local, cancel).await;
         assert!(result.is_error, "{lane}");
         assert!(
             result
@@ -4923,6 +4939,11 @@ async fn pending_relay_receipts_survive_replay_through_both_transports() {
         assert_eq!(fields["error_kind"], error_kind);
         assert!(rx.try_recv().is_err(), "{lane} must not send new work");
         assert_eq!(fields["execution_fact"], "unknown");
+        assert_eq!(fields["side_effects_maybe"], tool == "bash");
+        if kind == ExpiredBeforeClaim {
+            assert_eq!(fields.contains_key("next_action"), tool == "bash");
+            assert_eq!(result.output.contains("Inspect the outcome"), tool == "bash");
+        }
         assert_eq!(fields["retryable"], false);
         assert!(!fields.contains_key("execution_started"));
         assert_eq!(local.calls(), 0);

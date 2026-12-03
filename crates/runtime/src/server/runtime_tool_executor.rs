@@ -4606,7 +4606,9 @@ impl RuntimeToolExecutor {
             Err(result) => return GovernableRuntimeToolResult::completed(result),
         };
         let mut dispatch_rejection = None;
-        use crate::server::tool_invocation_runtime::InvocationPreparationProbe;
+        use crate::server::tool_invocation_runtime::{
+            InvocationPreparationProbe, RuntimeToolInvocationLedger,
+        };
         let durable_invocation = if request.policy.permission_grant.is_some() && !is_observation {
             let identity = match astra_turn_types::ToolInvocationIdentity::new(
                 &request.user_id,
@@ -4783,23 +4785,36 @@ impl RuntimeToolExecutor {
                         };
                         // A missing probe can lose the prepare race to an
                         // already dispatched invocation. Use the returned record.
-                        let reconcile =
-                            record.state == astra_turn_types::ToolInvocationState::Dispatched;
-                        let resolve =
-                            ledger.prepared_record_disposition(&identity, record, validate);
-                        tokio::pin!(resolve);
-                        if reconcile && let Some(batch) = batch.as_deref_mut() {
-                            batch
-                                .read_receipt(&request, cancel_token.as_deref(), resolve)
-                                .await
+                        if record.state == astra_turn_types::ToolInvocationState::Dispatched
+                            && let Some(batch) = batch.as_deref_mut()
+                        {
+                            let refresh = ledger.reconcile_expired_dispatch(&identity);
+                            let refresh = batch
+                                .read_receipt(&request, cancel_token.as_deref(), refresh)
+                                .await?;
+                            let replay =
+                                RuntimeToolInvocationLedger::dispatched_replay(record, refresh);
+                            Ok(replay)
                         } else {
-                            Ok(resolve.await)
+                            let disposition = ledger
+                                .prepared_record_disposition(&identity, record, validate)
+                                .await;
+                            Ok(disposition)
                         }
                     })
                     .await;
                     match preparation {
                         Ok(result) => result,
-                        Err(result) => return GovernableRuntimeToolResult::completed(result),
+                        Err(result) => {
+                            // Only the refresh of an observed dispatch can be interrupted here.
+                            return GovernableRuntimeToolResult::completed_with_dispatch_control(
+                                result,
+                                RuntimeToolDispatchControl::FailedClosed {
+                                    reason: "dispatched predecessor has no confirmed outcome"
+                                        .into(),
+                                },
+                            );
+                        }
                     }
                 }
                 None => {

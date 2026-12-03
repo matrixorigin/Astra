@@ -997,17 +997,42 @@ impl RuntimeToolInvocationLedger {
         record: ToolInvocationRecord,
         validate_decision: impl FnOnce(&ToolInvocationDecision) -> Result<(), String>,
     ) -> Result<InvocationPrepareDisposition, RuntimeInvocationLedgerError> {
-        let record = match record.state {
+        match record.state {
             ToolInvocationState::Prepared => {
                 validate_decision(&record.decision)
                     .map_err(RuntimeInvocationLedgerError::InvalidDecision)?;
-                return Ok(InvocationPrepareDisposition::Prepared {
+                Ok(InvocationPrepareDisposition::Prepared {
                     decision: record.decision,
-                });
+                })
             }
-            ToolInvocationState::Dispatched => self.reconcile_expired_dispatch(identity).await?,
-            _ => record,
-        };
+            ToolInvocationState::Dispatched => {
+                let refresh = self.reconcile_expired_dispatch(identity).await;
+                Self::dispatched_replay(record, refresh)
+            }
+            _ => Self::replay_disposition(record),
+        }
+    }
+
+    pub(super) fn dispatched_replay(
+        observed: ToolInvocationRecord,
+        refresh: Result<ToolInvocationRecord, RuntimeInvocationLedgerError>,
+    ) -> Result<InvocationPrepareDisposition, RuntimeInvocationLedgerError> {
+        // A lease refresh can discover a terminal result, but a failed read
+        // cannot undo the dispatch that the first lookup already observed.
+        let record = refresh.unwrap_or_else(|error| {
+            tracing::warn!(
+                %error,
+                invocation_id = %observed.identity.invocation_id,
+                "could not refresh dispatched invocation"
+            );
+            observed
+        });
+        Self::replay_disposition(record)
+    }
+
+    fn replay_disposition(
+        record: ToolInvocationRecord,
+    ) -> Result<InvocationPrepareDisposition, RuntimeInvocationLedgerError> {
         let superseding_event_index = guidance_completion_event_index(&record);
         let Some(InvocationBeginDisposition::Return(result)) =
             disposition_for_existing_record(record)?
@@ -2691,7 +2716,20 @@ mod tests {
         let record = ledger.get(&identity).await.unwrap().unwrap();
         assert_eq!(prepared, record);
         assert_eq!(record.attempt_count, 1);
-        assert_eq!(record.dispatch_lease.unwrap().owner_id, owner);
+        assert_eq!(record.dispatch_lease.as_ref().unwrap().owner_id, owner);
+
+        // Once the dispatch was observed, even a missing row on the refresh
+        // must preserve that receipt and fence a second execution.
+        let missing = RuntimeToolInvocationLedger::new(None);
+        let disposition = missing
+            .prepared_record_disposition(&identity, prepared, |_| Ok(()))
+            .await
+            .unwrap();
+        let InvocationPrepareDisposition::Return(replay) = disposition else {
+            panic!("a failed refresh must replay the observed dispatch");
+        };
+        assert_eq!(replay.record.as_deref(), Some(&record));
+        assert_eq!(replay.result.metadata.as_ref(), Some(metadata));
     }
 
     #[tokio::test]
