@@ -9100,6 +9100,7 @@ async fn server_dynamic_child_controls_are_private_but_parent_cancellation_propa
                     provider_scope_id: "restricted".into(),
                     request_authorization_id: "authorization".into(),
                     edge_agent_id: Some("edge".into()),
+                    runner_terminal: None,
                 },
             ),
         },

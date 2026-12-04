@@ -1255,6 +1255,7 @@ mod tests {
                             provider_scope_id: scope.into(),
                             request_authorization_id: "test-request".into(),
                             edge_agent_id: None,
+                            runner_terminal: None,
                         },
                     ),
                 },

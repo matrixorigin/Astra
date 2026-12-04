@@ -190,6 +190,13 @@ session
 
 ## Session
 
+An isolated MOI Runner terminal can supply an Astra endpoint and a
+session-scoped credential through its private startup file. The CLI sends the
+credential to that endpoint. Astra revalidates it through the MOI provider
+before model discovery or session creation and requests a new, role-bound
+runtime grant for each turn. The CLI uses model-only admission for this credential.
+Astra stores these sessions in a namespace scoped to the terminal authorization.
+
 A session is the continuity boundary for user-visible conversation, context, memory references, provider bindings, and task board projection.
 
 A session may span Web, CLI, Edge, and multiple devices. Surface changes do not create a new backbone.
@@ -1110,7 +1117,10 @@ crash recovery requires a complete journal window since its checkpoint.
 existing optional `agent_id`, `title` and `metadata`. Authentication covers the
 request method, route and exact body. Provider requests create an empty session;
 they do not start a model or import history. First-party creation without a
-client reference retains the ordinary creation path.
+client reference retains the ordinary creation path. The interactive CLI supplies
+a per-creation reference when presenting a MOI bearer token. The server still
+checks the credential purpose, including rejecting Edge registration for
+provider session creation.
 
 The canonical session owner derives a 64-byte session ID from a domain-separated,
 length-delimited SHA-256 of the verified provider, subject, scope, user and client
