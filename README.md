@@ -313,6 +313,18 @@ If a command returns `401`, the access token has expired: run
 `astra refresh`. `astra doctor` checks the install, Server, and login in
 one go. Sessions and journals live under `~/.astra`.
 
+### Use Astra Desktop on macOS
+
+[Astra Desktop](https://github.com/matrixorigin/astra-desktop) is a local macOS
+workspace that uses the Astra CLI to run agent tasks. Use it to manage sessions
+across projects, review workspace changes, and continue from conversation
+checkpoints.
+
+[Download the latest DMG](https://github.com/matrixorigin/astra-desktop/releases/latest)
+for Apple Silicon or Intel. Astra Desktop requires Astra CLI 0.2.15 or later.
+See the [installation guide](https://github.com/matrixorigin/astra-desktop/blob/main/README.md)
+for setup and sign-in instructions.
+
 To run the Server yourself instead, use one of the two self-hosted paths
 below. Both end at the same CLI commands as the hosted path.
 
