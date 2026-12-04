@@ -54,10 +54,12 @@ next user input without automatically starting another model turn. Results that
 arrive while a turn is active remain available at its next model boundary.
 
 `task_output` returns a structured observation with separate task status,
-terminal flag, output and available execution facts; a successful observation
-does not imply that the task succeeded. It observes a bounded snapshot or waits for a terminal event. For
-interactive shells, `wake_on_output=true` also wakes the bounded wait for
-output. Pass the last live snapshot's `output_revision` as
+terminal flag, output and available execution facts. An observation can
+succeed even when the task fails. Structured shell output omits the task title,
+which can contain the original command. The local task panel and `task_list`
+provide task labels. The tool observes a bounded snapshot or waits for a
+terminal event. For interactive shells, `wake_on_output=true` also wakes the
+bounded wait for output. Pass the last live snapshot's `output_revision` as
 `after_output_revision` to wait for subsequent activity; without it, existing
 output returns immediately. The revision is an activity signal, not a byte
 cursor, and a concurrent write can result in a repeated snapshot. A live shell snapshot gives stdout and stderr separate bounded

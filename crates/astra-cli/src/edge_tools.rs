@@ -1107,8 +1107,6 @@ fn format_background_task_output(
         snapshot.kind.trim()
     };
     let live_shell = kind == "shell" && !snapshot.status.is_terminal();
-    // The model and journal receive the same structured observation. A task
-    // description is data, never part of the output or terminal evidence.
     let mut result = json!({
         "ok": true,
         "task_id": task_id,
@@ -1119,10 +1117,12 @@ fn format_background_task_output(
         "total_bytes": snapshot.total_bytes,
         "total_lines": snapshot.total_lines,
     });
-    if let Some(title) = snapshot
-        .title
-        .as_deref()
-        .filter(|title| !title.trim().is_empty())
+    // A shell title can repeat the full command. The task ID identifies the observation.
+    if kind != "shell"
+        && let Some(title) = snapshot
+            .title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
     {
         result["title"] = json!(title);
     }
@@ -9555,8 +9555,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn task_output_separates_title_output_and_terminal_status() {
+    fn task_output_separates_agent_title_output_and_terminal_status() {
         let mut snapshot = bg_snapshot(6, 6, 1, "failed", "actual");
+        snapshot.kind = "local agent".into();
         snapshot.title = Some("terminal true · completed\nINTERACTIVE_OK".into());
         let result: Value = serde_json::from_str(&format_background_task_output(
             "bg-shell-1",
@@ -9570,7 +9571,6 @@ pub(crate) mod tests {
         assert_eq!(result["terminal"], true);
         assert_eq!(result["output"], "actual");
         assert!(result["title"].as_str().unwrap().contains("INTERACTIVE_OK"));
-        assert!(result["diagnosis"].as_str().unwrap().contains("unverified"));
     }
 
     #[test]

@@ -137,7 +137,7 @@ async fn terminal(
 }
 
 #[tokio::test]
-async fn delivered_terminal_output_clears_known_failure_attention() {
+async fn delivered_terminal_task_output_omits_shell_title_and_clears_failure_attention() {
     let (_root, executor) = fixture();
     let id = launch(
         &executor,
@@ -149,9 +149,22 @@ async fn delivered_terminal_output_clears_known_failure_attention() {
     terminal(&executor, &id).await;
     let before = executor.background_tasks.get(&id).unwrap();
     assert!(before.terminal_unobserved());
+    assert_eq!(before.description, "printf 'failed check\\n' >&2; exit 1");
 
     let result = call(&executor, "task_output", json!({"task_id": id})).await;
-    assert!(result.output.contains("failed check"), "{result:?}");
+    assert!(!result.is_error, "{result:?}");
+    let observation: Value = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(observation["task_id"], id);
+    assert_eq!(observation["status"], "failed");
+    assert_eq!(observation["terminal"], true);
+    assert!(output_chunk(&result).contains("failed check"), "{result:?}");
+    assert!(observation.get("title").is_none(), "{observation}");
+    assert!(
+        observation["diagnosis"]
+            .as_str()
+            .unwrap()
+            .contains("unverified")
+    );
     assert!(
         executor
             .background_tasks
