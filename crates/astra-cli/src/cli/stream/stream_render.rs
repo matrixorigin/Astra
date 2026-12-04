@@ -9460,10 +9460,8 @@ fn turn_has_tool_work(result: &TurnResult) -> bool {
 
 fn sanitize_final_stream_text(result: &mut TurnResult) {
     let has_tool_work = turn_has_tool_work(result);
+    // Structured completions use the recorded Run text verbatim, like replay.
     sanitize_observed_stream_text(&mut result.full_text, has_tool_work);
-    if let Some(text) = result.core.recorded_run_output.text.as_mut() {
-        sanitize_observed_stream_text(text, has_tool_work);
-    }
 }
 
 fn sanitize_observed_stream_text(text: &mut String, has_tool_work: bool) {
@@ -21296,12 +21294,18 @@ mod tests {
 
         let mut tool_turn = TurnResult::new();
         tool_turn.core.has_tool_calls = true;
-        tool_turn.core.full_text = "I will call a tool.\n<invoke name=\"bash\">\n<parameter name=\"command\">pwd</parameter>".to_string();
+        let recorded_text = "I will call a tool.\n<invoke name=\"bash\">\n<parameter name=\"command\">pwd</parameter>";
+        tool_turn.core.full_text = recorded_text.to_owned();
+        tool_turn.core.recorded_run_output.text = Some(recorded_text.to_owned());
         sanitize_final_stream_text(&mut tool_turn);
         assert!(turn_has_tool_work(&tool_turn));
         assert!(!tool_turn.core.full_text.contains("<invoke"));
         assert!(!tool_turn.core.full_text.contains("<parameter"));
         assert!(!tool_turn.core.full_text.contains("pwd</parameter>"));
+        assert_eq!(
+            tool_turn.core.recorded_run_output.text.as_deref(),
+            Some(recorded_text)
+        );
     }
 
     // ── Edge-path skill execution tests ─────────────────────────────────────

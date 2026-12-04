@@ -30,6 +30,8 @@ pub enum MockScenario {
     ForegroundThenQuestion,
     /// Agent delays 3s before responding (tests timeout/progress display).
     Slow,
+    /// Slow response with an explicit first answer for the stdio recovery fixture.
+    SlowWithFirstAnswer(&'static str),
     /// A Server-owned Run loses its execution stream after the first output.
     InterruptedStream,
     /// A failed root terminal, with the current action receipt optionally omitted.
@@ -79,6 +81,7 @@ impl MockScenario {
             Self::BackgroundThenQuestion => "background shell, then a user decision",
             Self::ForegroundThenQuestion => "foreground shell, then a user decision",
             Self::Slow => "3s delay before response (tests progress display)",
+            Self::SlowWithFirstAnswer(_) => "slow response with an explicit first answer",
             Self::InterruptedStream => "stream interrupted after partial output",
             Self::FailedAction { .. } => "confirmed failed root for a stdio action",
             Self::CompletedAction { .. } => "confirmed completed root for a stdio action",
@@ -290,20 +293,15 @@ fn error_event(msg: &str) -> String {
 
 // ─── Scenario bodies ─────────────────────────────────────────────────────────
 
-fn body_complete(agent_id: &str, turn: u32, explain: bool) -> String {
-    let run_id = format!("mock-run-{turn}");
-    let msg = format!(
-        "Task completed by {agent_id} (turn {turn}). \
-         I have finished the assigned work successfully."
-    );
+fn body_complete(run_id: &str, text: &str, explain: bool) -> String {
     let mut s = String::new();
-    s.push_str(&session_info(&run_id));
-    s.push_str(&text_delta(&msg));
-    s.push_str(&text_done(&run_id, &msg));
+    s.push_str(&session_info(run_id));
+    s.push_str(&text_delta(text));
+    s.push_str(&text_done(run_id, text));
     if explain {
-        s.push_str(&mock_explain_facts(&run_id));
+        s.push_str(&mock_explain_facts(run_id));
     }
-    s.push_str(&server_terminal_event(&run_id, &msg, 200));
+    s.push_str(&server_terminal_event(run_id, text, 200));
     s
 }
 
@@ -389,13 +387,21 @@ async fn body_slow(
     agent_id: &str,
     turn: u32,
     held_response_release: Option<&tokio::sync::Notify>,
+    scenario: MockScenario,
     explain: bool,
 ) -> String {
     match held_response_release {
         Some(release) => release.notified().await,
         None => tokio::time::sleep(std::time::Duration::from_secs(3)).await,
     }
-    body_complete(agent_id, turn, explain)
+    let text = match (scenario, turn) {
+        (MockScenario::SlowWithFirstAnswer(text), 1) => text.to_owned(),
+        _ => format!(
+            "Task completed by {agent_id} (turn {turn}). \
+             I have finished the assigned work successfully."
+        ),
+    };
+    body_complete(&format!("mock-run-{turn}"), &text, explain)
 }
 
 fn server_message(body: &Value) -> Option<&str> {
@@ -1044,12 +1050,13 @@ async fn handle_chat_turn(
         | MockScenario::ForegroundThenQuestion => {
             unreachable!("tool scenarios use one orchestration stream")
         }
-        MockScenario::Slow => {
+        MockScenario::Slow | MockScenario::SlowWithFirstAnswer(_) => {
             let explain = request_body["explain"].as_bool() == Some(true);
             let body = body_slow(
                 &agent_id,
                 turn,
                 state.held_response_release.as_deref(),
+                state.scenario,
                 explain,
             )
             .await;
@@ -1410,12 +1417,14 @@ async fn handle_cancel_run(
     State(state): State<ServerState>,
     axum::extract::Path(run_id): axum::extract::Path<String>,
 ) -> Result<axum::Json<Value>, StatusCode> {
-    if state.scenario == MockScenario::Slow
-        && state
-            .completed_slow_runs
-            .lock()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .contains(&run_id)
+    if matches!(
+        state.scenario,
+        MockScenario::Slow | MockScenario::SlowWithFirstAnswer(_)
+    ) && state
+        .completed_slow_runs
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .contains(&run_id)
     {
         // Slow holds the HTTP response until the completed turn is released;
         // a later cancellation observes that already-settled exact run.
@@ -1655,6 +1664,20 @@ impl MockLlmServer {
     /// under test, so cancellation coverage cannot race a fixed sleep.
     pub async fn start_with_held_slow_response(read_routes: Router) -> Result<Self, String> {
         Self::start_inner(MockScenario::Slow, true, false, read_routes).await
+    }
+
+    /// Hold responses and use the given text for the first answer.
+    pub async fn start_with_held_slow_answer(
+        read_routes: Router,
+        first_answer: &'static str,
+    ) -> Result<Self, String> {
+        Self::start_inner(
+            MockScenario::SlowWithFirstAnswer(first_answer),
+            true,
+            false,
+            read_routes,
+        )
+        .await
     }
 
     async fn start_inner(

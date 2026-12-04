@@ -698,11 +698,16 @@ async fn wait_for_submission(
 async fn scoped_stdio_restores_first_message_and_reports_local_projection_failure_separately() {
     use astra_server_types::CHAT_ACTION_HEADER;
     use axum::{Json, extract::Path, http::HeaderMap, response::IntoResponse, routing::get};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    const FIRST_ANSWER: &str = "Based on the saved action, the first message was recovered.\n\n## Result\nThe session is ready for another turn.";
 
     for fail_local_projection in [false, true] {
         let action = uuid::Uuid::new_v4().to_string();
-        let original_answer = Arc::new(Mutex::new(None::<String>));
+        let action_completed = Arc::new(AtomicBool::new(false));
         let routes = common_routes()
             .route("/sessions/{id}", get(|Path(id): Path<String>, headers: HeaderMap| async move {
                 assert_eq!(headers["authorization"], "Bearer stdio-e2e-token");
@@ -710,18 +715,18 @@ async fn scoped_stdio_restores_first_message_and_reports_local_projection_failur
                 Json(json!({"session_id": id, "status": "active", "event_count": 0}))
             }))
             .route("/chat/runs/{id}/stream", get({
-                let original_answer = original_answer.clone();
+                let action_completed = action_completed.clone();
                 let action = action.clone();
                 move |Path(requested): Path<String>| {
                     assert_eq!(requested, action);
-                    let answer = original_answer.lock().unwrap().clone();
+                    let action_completed = action_completed.load(Ordering::Acquire);
                     async move {
-                        let events = if let Some(answer) = answer {
+                        let events = if action_completed {
                             let run = "mock-run-1";
                             let receipt = astra_turn_types::tool_ledger_receipt::ToolLedgerReceipt::empty(run, 1);
                             vec![
                                 json!({"type":"session_info","session_id":"mock-session","run_id":run}),
-                                json!({"type":"text_done","index":0,"run_id":run,"full_text":answer}),
+                                json!({"type":"text_done","index":0,"run_id":run,"full_text":FIRST_ANSWER}),
                                 json!({"type":"run_finished","index":1,"run_id":run,"owner_generation":1,
                                     "status":"completed","tool_ledger_receipt":receipt}),
                             ]
@@ -733,7 +738,7 @@ async fn scoped_stdio_restores_first_message_and_reports_local_projection_failur
                     }
                 }
             }));
-        let mock = MockLlmServer::start_with_held_slow_response(routes)
+        let mock = MockLlmServer::start_with_held_slow_answer(routes, FIRST_ANSWER)
             .await
             .unwrap();
         let home = isolated_home();
@@ -812,11 +817,7 @@ async fn scoped_stdio_restores_first_message_and_reports_local_projection_failur
         } else {
             (first, None)
         };
-        assert!(
-            answer["params"]["item"]["text"].as_str().is_some_and(
-                |text| text.contains("I have finished the assigned work successfully.")
-            )
-        );
+        assert_eq!(answer["params"]["item"]["text"], FIRST_ANSWER);
         let terminal = until(&mut lines, |event| event["method"] == "turn/completed").await;
         assert_eq!(terminal["params"]["status"], "completed", "{terminal}");
         assert_eq!(terminal["params"]["turn"]["id"], action);
@@ -835,8 +836,7 @@ async fn scoped_stdio_restores_first_message_and_reports_local_projection_failur
             assert!(persistence_error.is_none());
         }
 
-        let answer = answer["params"]["item"]["text"].as_str().unwrap();
-        *original_answer.lock().unwrap() = Some(answer.to_owned());
+        action_completed.store(true, Ordering::Release);
         child.kill().await.unwrap();
         child = spawn_stdio(&mock, &home);
         stdin = child.stdin.take().unwrap();
@@ -875,7 +875,7 @@ async fn scoped_stdio_restores_first_message_and_reports_local_projection_failur
             );
             assert_eq!(error["params"]["turnId"], next_action);
             let next_answer = until(&mut lines, is_final_answer).await;
-            assert_ne!(next_answer["params"]["item"]["text"], answer);
+            assert_ne!(next_answer["params"]["item"]["text"], FIRST_ANSWER);
             let completed = until(&mut lines, |event| event["method"] == "turn/completed").await;
             assert_eq!(completed["params"]["turn"]["id"], next_action);
             assert_eq!(completed["params"]["status"], "completed");
@@ -883,7 +883,7 @@ async fn scoped_stdio_restores_first_message_and_reports_local_projection_failur
         }
         send(&mut stdin, 7, "turn/observe", observe).await;
         let original = until(&mut lines, is_final_answer).await;
-        assert_eq!(original["params"]["item"]["text"], answer);
+        assert_eq!(original["params"]["item"]["text"], FIRST_ANSWER);
         let recovered = until(&mut lines, |event| event["method"] == "turn/completed").await;
         assert_eq!(recovered["params"]["turn"]["id"], action);
         assert_eq!(recovered["params"]["status"], terminal["params"]["status"]);
