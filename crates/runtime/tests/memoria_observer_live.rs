@@ -2,6 +2,9 @@
 //! Never enabled by ordinary CI or inherited service credentials alone.
 #![cfg(feature = "live-provider-tests")]
 
+#[path = "support/local_observer.rs"]
+mod local_observer;
+
 use astra_runtime::{
     DatabaseTurnObserverWorker, TurnObserverOutcome, TurnObserverRequest, TurnObserverWorker,
     turn::cloud::memoria_compact::HttpMemoriaPort,
@@ -12,31 +15,7 @@ use std::sync::Arc;
 #[tokio::test]
 #[ignore = "requires explicit opt-in and a dedicated local Memoria with owner-scoped auth"]
 async fn live_memoria_owner_observe() {
-    assert_eq!(
-        std::env::var("ASTRA_TEST_MEMORIA_OBSERVER_LIVE").as_deref(),
-        Ok("1")
-    );
-    let base = std::env::var("ASTRA_TEST_MEMORIA_OBSERVER_URL").expect("local test URL");
-    let url = reqwest::Url::parse(&base).expect("valid test URL");
-    assert_eq!(
-        url.scheme(),
-        "http",
-        "this smoke is for a dedicated local backend"
-    );
-    assert!(
-        url.host_str().is_some_and(|host| {
-            host == "localhost"
-                || host
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        }),
-        "remote backends are forbidden"
-    );
-    assert!(url.username().is_empty() && url.password().is_none());
-    assert!(url.query().is_none() && url.fragment().is_none() && url.path() == "/");
-    let key = std::env::var("ASTRA_TEST_MEMORIA_OBSERVER_KEY").expect("local test credential");
-    assert!(!key.is_empty());
-    let base = base.trim_end_matches('/');
+    let (base, key) = local_observer::local_observer_config();
     let unique = uuid::Uuid::new_v4().simple().to_string();
     let owner = format!("astra_obs_{unique}_a");
     let other = format!("astra_obs_{unique}_b");
@@ -65,6 +44,7 @@ async fn live_memoria_owner_observe() {
         key,
     ))));
     let result = worker.run(TurnObserverRequest {
+        standalone_guidance: false,
         user_id: owner.clone(),
         session_id: session.clone(),
         messages: vec![json!({"role": "user", "content": format!(
