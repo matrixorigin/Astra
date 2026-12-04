@@ -654,3 +654,146 @@ async fn browser_deadline_after_exchange_revokes_unpublished_offline_grant() {
             .is_err()
     );
 }
+
+#[tokio::test]
+#[serial_test::serial]
+async fn browser_exchange_deadline_settles_issued_grant_without_replacing_credentials() {
+    use astra_credentials::native::NativeSession;
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    use serde_json::json;
+    use std::sync::{Arc, atomic::AtomicUsize};
+    use tokio::sync::Notify;
+
+    let _home = crate::test_utils::HomeGuard::temp();
+    let _auth = crate::test_utils::ProcessEnvGuard::remove("MOI_AUTH_DIR");
+    for recoverable in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let issuer = format!("{origin}/realms/test");
+        let env = Environment {
+            issuer: issuer.clone(),
+            astra_url: origin.clone(),
+            moi_url: origin.clone(),
+            authorization_endpoint: format!("{origin}/authorize"),
+            token_endpoint: format!("{issuer}/protocol/openid-connect/token"),
+            revocation_endpoint: format!("{issuer}/protocol/openid-connect/revoke"),
+            jwks_uri: format!("{issuer}/protocol/openid-connect/certs"),
+        };
+        let store = NativeStore::new().unwrap();
+        let (old, _) = store
+            .publish(NativeSession {
+                environment: env.clone(),
+                generation: String::new(),
+                subject: "existing-user".into(),
+                session_id: "old-session".into(),
+                astra_user_id: "existing-astra".into(),
+                moi_principal_id: "existing-moi".into(),
+                catalog_user_id: "existing-catalog".into(),
+                access_token: "old-access".into(),
+                refresh_token: "old-refresh".into(),
+                expires_at: native::unix_now().unwrap() + 3600,
+                workspace_id: None,
+                role_id: None,
+                refresh_pending: false,
+            })
+            .unwrap();
+        let metadata = json!({
+            "issuer":env.issuer, "authorization_endpoint":env.authorization_endpoint,
+            "token_endpoint":env.token_endpoint,"revocation_endpoint":env.revocation_endpoint,
+            "jwks_uri":env.jwks_uri,"astra_cli_offline_access_supported":true
+        });
+        let exchange_started = Arc::new(Notify::new());
+        let release_exchange = Arc::new(Notify::new());
+        let exchanges = Arc::new(AtomicUsize::new(0));
+        let revoked = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/realms/test/.well-known/openid-configuration", get(move || async move { Json(metadata) }))
+            .route("/realms/test/protocol/openid-connect/token", post({
+                let (started, release, exchanges) = (exchange_started.clone(), release_exchange.clone(), exchanges.clone());
+                move |body: String| {
+                    let (started, release, exchanges) = (started.clone(), release.clone(), exchanges.clone());
+                    async move {
+                        assert!(body.contains("code=test-code"));
+                        exchanges.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        release.notified().await;
+                        if !recoverable {
+                            std::future::pending::<()>().await;
+                        }
+                        Json(json!({
+                            "access_token":"test-access","refresh_token":"unpublished","token_type":"Bearer",
+                            "expires_in":300,"scope":"offline_access"
+                        }))
+                    }
+                }
+            }))
+            .route("/realms/test/protocol/openid-connect/revoke", post({
+                let revoked = revoked.clone();
+                move |body: String| {
+                    let revoked = revoked.clone();
+                    async move {
+                        assert!(body.contains("token=unpublished"));
+                        revoked.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = astra_thin_client::ThinClient::new(&origin, None).unwrap();
+        let discovery = UcDiscovery {
+            issuer,
+            client_id: "astra-cli".into(),
+            moi_api_url: origin,
+            scope: "openid profile email astra:user aistudio:user".into(),
+            resource: "astra-api".into(),
+        };
+        let login = super::super::login_with_observer(
+            &api,
+            discovery,
+            Arc::new(|_| Ok(())),
+            false,
+            async |raw| {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(295)).await;
+                tokio::time::resume();
+                let url = url::Url::parse(&raw).unwrap();
+                let query: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
+                let mut callback = reqwest::Url::parse(&query["redirect_uri"]).unwrap();
+                callback
+                    .query_pairs_mut()
+                    .append_pair("state", &query["state"])
+                    .append_pair("code", "test-code");
+                tokio::spawn(async move { reqwest::get(callback).await.unwrap() });
+                Ok(())
+            },
+        );
+        let expire = async {
+            tokio::time::timeout(Duration::from_secs(310), exchange_started.notified())
+                .await
+                .expect("issuer must receive the authorization code");
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(6)).await;
+            release_exchange.notify_one();
+            if !recoverable {
+                tokio::time::advance(Duration::from_secs(16)).await;
+            }
+            tokio::time::resume();
+        };
+        let (result, ()) = tokio::join!(login, expire);
+        server.abort();
+        let error = result.unwrap_err();
+        assert_eq!(store.current().unwrap().generation, old.generation);
+        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+        assert_eq!(revoked.load(Ordering::SeqCst), usize::from(recoverable));
+        if recoverable {
+            assert!(error.contains("sign-in timed out"), "{error}");
+        } else {
+            assert!(
+                error.contains("remote sign-in outcome could not be confirmed"),
+                "{error}"
+            );
+        }
+    }
+}
