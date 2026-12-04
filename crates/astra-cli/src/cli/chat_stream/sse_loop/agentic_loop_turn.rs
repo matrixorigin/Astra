@@ -1828,6 +1828,7 @@ pub(crate) async fn fetch_chat_turn_sse(
     let turn = consume_turn_sse(
         prep_line,
         resp,
+        *chat_action_admitted,
         render_md,
         term_width,
         render_policy,

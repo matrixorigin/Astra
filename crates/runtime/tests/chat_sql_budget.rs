@@ -1255,12 +1255,12 @@ async fn ordinary_chat_and_readonly_rounds_have_bounded_total_sql() {
     for (scenario, rounds, warm_context, held, with_action, attach_cursor, polls, statements) in
         &budgets
     {
-        // Count every query. Time-based control reads have their own frequency
-        // bound above; the fixed execution budget must not depend on whether
-        // this machine happened to cross a watcher interval.
+        // Ordinary turns retain the raw limit. Only the held controls
+        // separately account for the real polls bounded above.
+        let held_polls = if *held { *polls } else { 0 };
         assert!(
-            statements.len() <= 20 + polls,
-            "{scenario} (warm={warm_context}, polls={polls}) used {} SQL statements including bounded controls, transactions and drained work:\n{}",
+            statements.len() - held_polls <= 20,
+            "{scenario} (warm={warm_context}, held={held}, polls={polls}) used {} SQL statements including controls, transactions and drained work:\n{}",
             statements.len(),
             statements.join("\n")
         );
@@ -1288,7 +1288,7 @@ async fn ordinary_chat_and_readonly_rounds_have_bounded_total_sql() {
             )
             .expect("matching legacy SQL control");
         // Allow only the measured periodic controls and request-auth cache
-        // variation; the independent raw total limit still counts every query.
+        // variation; the independent ordinary total still counts every query.
         assert_eq!(
             execution_query_count(statements, *polls),
             execution_query_count(control_sql, *control_polls),

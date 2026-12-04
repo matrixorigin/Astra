@@ -9164,6 +9164,7 @@ fn apply_sse_render_effects(
 pub(crate) async fn consume_turn_sse(
     prep_line: ChatTurnPrepLineGuard,
     resp: astra_thin_client::HttpResponse,
+    chat_action_admitted: bool,
     render_md: bool,
     term_width: usize,
     render_policy: RenderPolicy,
@@ -9405,7 +9406,7 @@ pub(crate) async fn consume_turn_sse(
         pending_superseded_approval_notice,
         pending_explain_analyze_snapshot,
     };
-    sanitize_final_stream_text(&mut result);
+    sanitize_final_stream_text(&mut result, chat_action_admitted);
 
     if render_policy.suppress_text() {
         // Silent / FinalOnly / PlanDecompose: text rendering is deferred to the
@@ -9458,20 +9459,33 @@ fn turn_has_tool_work(result: &TurnResult) -> bool {
     result.has_tool_calls || !result.edge_tool_round.is_empty()
 }
 
-fn sanitize_final_stream_text(result: &mut TurnResult) {
-    // The exact root terminal's recorded answer is authoritative for both
-    // the structured response and the local continuation.
-    if result.core.observed_root_terminal().is_some()
+fn sanitize_final_stream_text(result: &mut TurnResult, chat_action_admitted: bool) {
+    // The matching HTTP action receipt and owner-stamped root terminal let
+    // scoped delivery and local continuation use the recorded answer verbatim.
+    if chat_action_admitted
+        && result.core.observed_root_terminal().is_some()
         && let Some(text) = &result.core.recorded_run_output.text
     {
         result.core.full_text.clone_from(text);
         return;
     }
-    let has_tool_work = turn_has_tool_work(result);
+    let has_tool_work = turn_has_tool_work(result)
+        || result
+            .core
+            .server_execution_summary
+            .as_ref()
+            .is_some_and(|summary| summary.tool_calls_count > 0)
+        || result
+            .core
+            .run_total_tool_calls
+            .is_some_and(|count| count > 0);
     sanitize_observed_stream_text(&mut result.full_text, has_tool_work);
 }
 
 fn sanitize_observed_stream_text(text: &mut String, has_tool_work: bool) {
+    if !text.contains('<') {
+        return;
+    }
     // Mixed native and XML tool turns can contain degraded call markup.
     // Inspect it before removing reasoning tags: that cleanup can join lines
     // or remove parameter fragments the tool-call parser needs as evidence.
@@ -10127,6 +10141,7 @@ mod tests {
                 let result = super::consume_turn_sse(
                     super::ChatTurnPrepLineGuard::maybe_start(false, None),
                     response,
+                    false,
                     false,
                     80,
                     RenderPolicy::Silent,
@@ -21279,7 +21294,7 @@ mod tests {
         let mut result = TurnResult::new();
         result.core.full_text = "Final answer\n<think>hidden partial".to_string();
 
-        sanitize_final_stream_text(&mut result);
+        sanitize_final_stream_text(&mut result, false);
 
         assert!(!turn_has_tool_work(&result));
         assert_eq!(result.core.full_text.trim(), "Final answer");
@@ -21291,7 +21306,7 @@ mod tests {
         let mut explanation = TurnResult::new();
         explanation.core.full_text =
             "The literal <invoke name=\"bash\"> tag appears in this review.".to_string();
-        sanitize_final_stream_text(&mut explanation);
+        sanitize_final_stream_text(&mut explanation, false);
         assert!(
             explanation
                 .core
@@ -21305,7 +21320,7 @@ mod tests {
         let recorded_text = "I will call a tool.\n<invoke name=\"bash\">\n<parameter name=\"command\">pwd</parameter>";
         tool_turn.core.full_text = recorded_text.to_owned();
         tool_turn.core.recorded_run_output.text = Some(recorded_text.to_owned());
-        sanitize_final_stream_text(&mut tool_turn);
+        sanitize_final_stream_text(&mut tool_turn, false);
         assert!(turn_has_tool_work(&tool_turn));
         assert!(!tool_turn.core.full_text.contains("<invoke"));
         assert!(!tool_turn.core.full_text.contains("<parameter"));
@@ -21315,27 +21330,89 @@ mod tests {
             Some(recorded_text)
         );
 
-        let mut mixed = TurnResult::new();
-        mixed.core.has_tool_calls = true;
-        let raw = "Based on the supplied query, here is the context.\n\n## Answer\ncanonical answer<think>private reasoning</think>\n<invoke name=\"bash\">\n<parameter name=\"command\">pwd</parameter>";
-        mixed.core.full_text = raw.to_string();
-        mixed.core.recorded_run_output.text = Some(raw.to_string());
-        sanitize_final_stream_text(&mut mixed);
-        assert_eq!(
-            mixed.core.full_text,
-            "Based on the supplied query, here is the context.\n\n## Answer\ncanonical answer"
-        );
-        assert_eq!(mixed.core.recorded_run_output.text.as_deref(), Some(raw));
-
         let mut explanation_after_tool = TurnResult::new();
         explanation_after_tool.core.has_tool_calls = true;
         explanation_after_tool.core.full_text =
             "A literal <invoke name=\"bash\"> appears in this review.".to_string();
-        sanitize_final_stream_text(&mut explanation_after_tool);
+        sanitize_final_stream_text(&mut explanation_after_tool, false);
         assert_eq!(
             explanation_after_tool.core.full_text,
             "A literal <invoke name=\"bash\"> appears in this review."
         );
+    }
+
+    #[test]
+    fn root_answer_remains_raw_only_for_an_admitted_action() {
+        use astra_turn_types::tool_ledger_receipt::{
+            ToolLedgerReceipt, ToolLedgerResultClassCounts,
+        };
+        use serde_json::json;
+
+        let raw = "Based on the supplied query, here is the context.\n\n## Answer\ncanonical answer<think>private reasoning</think>\n<invoke name=\"bash\">\n<parameter name=\"command\">pwd</parameter>";
+        let receipt = ToolLedgerReceipt::new(
+            "root",
+            1,
+            1,
+            1,
+            0,
+            ToolLedgerResultClassCounts {
+                succeeded: 1,
+                ..Default::default()
+            },
+            1,
+            "a".repeat(64),
+            true,
+        );
+        for status in ["completed", "failed"] {
+            let mut ordinary = TurnResult::new();
+            let mut pending = Vec::new();
+            let mut events = vec![
+                json!({"type":"session_info", "session_id":"session", "run_id":"root"}),
+                json!({"type":"text_done", "run_id":"root", "full_text":raw}),
+                json!({"type":"usage", "usage_scope":"run_total", "run_id":"root",
+                    "input_tokens":23, "output_tokens":7, "tool_call_count":1}),
+            ];
+            let mut terminal = json!({"type":"run_finished", "run_id":"root",
+                "owner_generation":1, "status":status, "tool_ledger_receipt":receipt});
+            if status == "failed" {
+                terminal["error_kind"] = json!("server_error");
+                terminal["error"] = json!("provider fixture declined");
+            }
+            events.push(terminal);
+            if status == "completed" {
+                events.push(json!({"type":"turn_complete", "run_id":"root",
+                    "continuation_owner":"server", "tool_calls_count":1,
+                    "observation_tool_calls_count":0, "tools_used":["read_file"],
+                    "llm_rounds":2, "tool_ledger_receipt":receipt}));
+            }
+            for event in events {
+                super::dispatch_chat_turn_sse_event_block(
+                    &format!("data: {event}\n\n"),
+                    &mut ordinary.core,
+                    &mut pending,
+                );
+            }
+            assert_eq!(
+                ordinary
+                    .core
+                    .observed_root_terminal()
+                    .unwrap()
+                    .status
+                    .as_str(),
+                status
+            );
+            let mut scoped = TurnResult::new();
+            scoped.core = ordinary.core.clone();
+            super::sanitize_final_stream_text(&mut ordinary, false);
+            super::sanitize_final_stream_text(&mut scoped, true);
+            assert_eq!(
+                ordinary.full_text,
+                "Based on the supplied query, here is the context.\n\n## Answer\ncanonical answer"
+            );
+            assert_eq!(ordinary.core.recorded_run_output.text.as_deref(), Some(raw));
+            assert_eq!(scoped.full_text, raw);
+            assert_eq!(scoped.core.recorded_run_output.text.as_deref(), Some(raw));
+        }
     }
 
     // ── Edge-path skill execution tests ─────────────────────────────────────

@@ -38,6 +38,7 @@ pub enum MockScenario {
     FailedAction {
         acknowledge: bool,
         report_output_usage: bool,
+        answer: &'static str,
     },
     /// A completed action observed through different parts of terminal delivery.
     CompletedAction {
@@ -236,9 +237,9 @@ fn server_terminal_event(run_id: &str, assistant_text: &str, tokens: u64) -> Str
 
 const RECORDED_ACTION_TEXT: &str = "The recorded answer.";
 
-fn action_output(answer_run: &str, report_output_usage: bool) -> String {
+fn action_output(answer_run: &str, answer: &str, report_output_usage: bool) -> String {
     text_delta("Provisional answer.")
-        + &text_done(answer_run, RECORDED_ACTION_TEXT)
+        + &text_done(answer_run, answer)
         + &sse_line(&serde_json::json!({
             "type":"usage","usage_scope":"run_total","input_tokens":23,
             "output_tokens":report_output_usage.then_some(7),
@@ -253,7 +254,7 @@ fn completed_action(run_id: &str, end: ActionStreamEnd) -> String {
     } else {
         run_id
     };
-    let mut body = action_output(answer_run, true);
+    let mut body = action_output(answer_run, RECORDED_ACTION_TEXT, true);
     if end != ActionStreamEnd::BeforeRunFinished {
         body.push_str(&completed_run_event(run_id));
     }
@@ -1093,11 +1094,12 @@ async fn handle_chat_turn(
         }
         MockScenario::FailedAction {
             report_output_usage,
+            answer,
             ..
         } => {
             let run = format!("mock-run-{turn}");
             session_info(&run)
-                + &action_output(&run, report_output_usage)
+                + &action_output(&run, answer, report_output_usage)
                 + &sse_line(&serde_json::json!({
                     "type":"run_finished","run_id":run,"status":"failed","owner_generation":1,
                     "error_kind":"server_error","error":"provider fixture declined",

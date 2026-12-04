@@ -8,6 +8,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 const FIXTURE_PROFILE: &str = "stdio-e2e";
 const FIXTURE_ACCOUNT_ID: &str = "stdio-fixture-owner";
 
+const RAW_ROOT_ANSWER: &str = "Based on the saved result.\n\n## Answer\nThe session is ready.<think>private draft</think>\n\nThe literal <invoke name=\"example\"> remains.";
+const DISPLAY_ROOT_ANSWER: &str = "Based on the saved result.\n\n## Answer\nThe session is ready.\nThe literal <invoke name=\"example\"> remains.";
+
 fn isolated_home() -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
     save_fixture_login(&home, FIXTURE_ACCOUNT_ID, "stdio-e2e-token");
@@ -100,8 +103,9 @@ async fn until(
     .expect("stdio protocol transition must finish")
 }
 
-fn spawn_stdio(mock: &MockLlmServer, home: &tempfile::TempDir) -> tokio::process::Child {
-    tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
+fn fixture_command(mock: &MockLlmServer, home: &tempfile::TempDir) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
+    command
         .args([
             "--api-url",
             &mock.base_url,
@@ -110,8 +114,6 @@ fn spawn_stdio(mock: &MockLlmServer, home: &tempfile::TempDir) -> tokio::process
             "--model",
             "mock-model",
             "--no-instructions",
-            "serve",
-            "stdio",
         ])
         .current_dir(home.path())
         .env("HOME", home.path())
@@ -123,10 +125,16 @@ fn spawn_stdio(mock: &MockLlmServer, home: &tempfile::TempDir) -> tokio::process
         .env("ASTRA_CLI_CREDENTIALS_DIR", home.path().join(".astra"))
         .env("ASTRA_LOCAL_STATE_ROOT", home.path().join(".astra"))
         .env("NO_COLOR", "1")
+        .kill_on_drop(true);
+    command
+}
+
+fn spawn_stdio(mock: &MockLlmServer, home: &tempfile::TempDir) -> tokio::process::Child {
+    fixture_command(mock, home)
+        .args(["serve", "stdio"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
         .spawn()
         .unwrap()
 }
@@ -140,6 +148,102 @@ async fn initialize_chat_action_scope(
     let capabilities = &initialized["result"]["capabilities"];
     assert_eq!(capabilities["resumableChatActions"], true, "{initialized}");
     capabilities["chatActionScope"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_cli_and_legacy_stdio_clean_root_answers_for_display() {
+    for completed in [true, false] {
+        for args in [
+            ["chat", "--message", "Report the saved result."].as_slice(),
+            [
+                "--print",
+                "--output-format",
+                "text",
+                "Report the saved result.",
+            ]
+            .as_slice(),
+        ] {
+            let mock = if completed {
+                let mock =
+                    MockLlmServer::start_with_held_slow_answer(common_routes(), RAW_ROOT_ANSWER)
+                        .await
+                        .unwrap();
+                mock.release_held_response();
+                mock
+            } else {
+                MockLlmServer::start_with_routes(
+                    MockScenario::FailedAction {
+                        acknowledge: false,
+                        report_output_usage: true,
+                        answer: RAW_ROOT_ANSWER,
+                    },
+                    common_routes(),
+                )
+                .await
+                .unwrap()
+            };
+            let home = isolated_home();
+            let output = tokio::time::timeout(
+                Duration::from_secs(20),
+                fixture_command(&mock, &home)
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .output(),
+            )
+            .await
+            .expect("ordinary CLI must finish")
+            .unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.success(),
+                completed,
+                "{args:?}: {stdout} {stderr}"
+            );
+            assert!(
+                stdout.contains(DISPLAY_ROOT_ANSWER),
+                "{args:?}: {stdout} {stderr}"
+            );
+            assert!(!stdout.contains("private draft"), "{args:?}: {stdout}");
+            let requests = mock.received_requests();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0]["client_action_id"].is_null());
+        }
+    }
+
+    let mock = MockLlmServer::start_with_held_slow_answer(common_routes(), RAW_ROOT_ANSWER)
+        .await
+        .unwrap();
+    let home = isolated_home();
+    let mut child = spawn_stdio(&mock, &home);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    send(&mut stdin, 0, "initialize", json!({})).await;
+    until(&mut lines, |event| event["id"] == 0).await;
+    send(&mut stdin, 1, "thread/start", json!({})).await;
+    let thread = until(&mut lines, |event| event["id"] == 1).await;
+    send(
+        &mut stdin,
+        2,
+        "turn/start",
+        json!({
+            "threadId":thread["result"]["thread"]["id"],
+            "input":[{"type":"text","text":"Report the saved result."}],
+        }),
+    )
+    .await;
+    mock.release_held_response();
+    let answer = until(&mut lines, |event| {
+        event["method"] == "item/completed" && event["params"]["item"]["type"] == "agentMessage"
+    })
+    .await;
+    assert_eq!(answer["params"]["item"]["text"], DISPLAY_ROOT_ANSWER);
+    let terminal = until(&mut lines, |event| event["method"] == "turn/completed").await;
+    assert_eq!(terminal["params"]["status"], "completed", "{terminal}");
+    let requests = mock.received_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0]["client_action_id"].is_null());
+    child.kill().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1054,6 +1158,7 @@ async fn stdio_projects_confirmed_action_output_after_failure_or_stream_loss() {
             MockScenario::FailedAction {
                 acknowledge,
                 report_output_usage: has_usage,
+                answer: RAW_ROOT_ANSWER,
             },
             "failed",
             !acknowledge,
@@ -1081,11 +1186,12 @@ async fn stdio_projects_confirmed_action_output_after_failure_or_stream_loss() {
         )
     });
     for (scenario, status, replay, has_answer, has_usage) in failed.into_iter().chain(completed) {
-        let (answer, usage) = if replay {
-            ("The replayed answer.", (29, 11))
-        } else {
-            ("The recorded answer.", (23, 7))
+        let answer = match (status, replay) {
+            ("failed", _) => RAW_ROOT_ANSWER,
+            (_, true) => "The replayed answer.",
+            _ => "The recorded answer.",
         };
+        let usage = if replay { (29, 11) } else { (23, 7) };
         let observations = Arc::new(AtomicUsize::new(0));
         let routes = common_routes().route("/chat/runs/{action}/stream", get({
             let observations = observations.clone();
