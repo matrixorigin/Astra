@@ -1200,7 +1200,7 @@ pub struct RuntimeToolExecutor {
         Option<Arc<astra_services::runs::RuntimeEdgeDispatchAuthorizationContext>>,
     provider_run_owner: Option<astra_turn_types::ProviderRunOwner>,
     provider_runner_registration:
-        Option<crate::server::tool_execution_binding::ProviderRunnerRegistration>,
+        Option<Arc<crate::server::tool_execution_binding::ProviderRunnerRegistration>>,
 }
 
 impl RuntimeToolExecutor {
@@ -1377,15 +1377,29 @@ impl RuntimeToolExecutor {
 
     pub(crate) fn set_provider_runner_registration(
         &mut self,
-        registration: Option<crate::server::tool_execution_binding::ProviderRunnerRegistration>,
+        registration: Option<
+            Arc<crate::server::tool_execution_binding::ProviderRunnerRegistration>,
+        >,
     ) {
         self.provider_runner_registration = registration;
     }
 
     pub(crate) fn provider_runner_registration(
         &self,
-    ) -> Option<crate::server::tool_execution_binding::ProviderRunnerRegistration> {
+    ) -> Option<Arc<crate::server::tool_execution_binding::ProviderRunnerRegistration>> {
         self.provider_runner_registration.clone()
+    }
+
+    pub(crate) fn runtime_process_authorization(
+        &self,
+    ) -> Option<Arc<astra_services::runs::RuntimeProcessAuthorizationContext>> {
+        self.runtime_process_authorization.clone()
+    }
+
+    pub(crate) fn runtime_edge_dispatch_authorization(
+        &self,
+    ) -> Option<Arc<astra_services::runs::RuntimeEdgeDispatchAuthorizationContext>> {
+        self.runtime_edge_dispatch_authorization.clone()
     }
 
     pub fn with_reflect_service(

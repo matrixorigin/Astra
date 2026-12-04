@@ -344,7 +344,7 @@ pub struct ToolExecutionRequest {
     #[serde(default)]
     pub runtime_edge_dispatch_authorization_required: bool,
     #[serde(skip)]
-    pub provider_runner_registration: Option<ProviderRunnerRegistration>,
+    pub provider_runner_registration: Option<Arc<ProviderRunnerRegistration>>,
     /// A recovered request cannot silently lose its live connection fence.
     #[serde(default, skip_serializing_if = "is_false")]
     pub provider_runner_registration_required: bool,

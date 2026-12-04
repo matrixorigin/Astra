@@ -4153,7 +4153,7 @@ fn build_server_skill_executor(
     >,
     provider_run_owner: Option<astra_turn_types::ProviderRunOwner>,
     provider_runner_registration: Option<
-        crate::server::tool_execution_binding::ProviderRunnerRegistration,
+        Arc<crate::server::tool_execution_binding::ProviderRunnerRegistration>,
     >,
     forward_headers: &HashMap<String, String>,
     request_constraints: RequestConstraints,
@@ -5305,7 +5305,7 @@ struct LoopEnvironmentAuthorization {
         Option<Arc<astra_services::runs::RuntimeEdgeDispatchAuthorizationContext>>,
     provider_run_owner: Option<astra_turn_types::ProviderRunOwner>,
     provider_runner_registration:
-        Option<crate::server::tool_execution_binding::ProviderRunnerRegistration>,
+        Option<Arc<crate::server::tool_execution_binding::ProviderRunnerRegistration>>,
     forward_headers: HashMap<String, String>,
     thinking: astra_turn_core::thinking_config::ThinkingConfig,
     interaction_mode: RequestedTurnInteractionMode,
@@ -5314,7 +5314,9 @@ struct LoopEnvironmentAuthorization {
 impl LoopEnvironmentAuthorization {
     fn with_provider_runner_registration(
         mut self,
-        registration: Option<crate::server::tool_execution_binding::ProviderRunnerRegistration>,
+        registration: Option<
+            Arc<crate::server::tool_execution_binding::ProviderRunnerRegistration>,
+        >,
     ) -> Self {
         self.provider_runner_registration = registration;
         self
@@ -9134,7 +9136,7 @@ impl AgenticRunLifecycleService {
     ) -> Result<
         (
             RequestConstraints,
-            Option<crate::server::tool_execution_binding::ProviderRunnerRegistration>,
+            Option<Arc<crate::server::tool_execution_binding::ProviderRunnerRegistration>>,
         ),
         (StatusCode, Json<ErrorResponse>),
     > {
@@ -9225,8 +9227,11 @@ impl AgenticRunLifecycleService {
         }
         let provider_runner = self.resolve_provider_runner_registration(request)?;
         if runtime_process_authorization.is_some() {
-            self.validate_runtime_process_authorization_executor(request, provider_runner.as_ref())
-                .await?;
+            self.validate_runtime_process_authorization_executor(
+                request,
+                provider_runner.as_deref(),
+            )
+            .await?;
         }
         Ok((request_constraints, provider_runner))
     }
@@ -9392,7 +9397,7 @@ impl AgenticRunLifecycleService {
         &self,
         request: &ChatRequestData,
     ) -> Result<
-        Option<crate::server::tool_execution_binding::ProviderRunnerRegistration>,
+        Option<Arc<crate::server::tool_execution_binding::ProviderRunnerRegistration>>,
         (StatusCode, Json<ErrorResponse>),
     > {
         if !request.provider_runtime_authorized {
@@ -9450,13 +9455,13 @@ impl AgenticRunLifecycleService {
             .as_deref()
             .filter(|root| !root.trim().is_empty())
             .ok_or_else(unavailable)?;
-        Ok(Some(
+        Ok(Some(Arc::new(
             crate::server::tool_execution_binding::ProviderRunnerRegistration {
                 provider: owner.clone(),
                 connection_user_id,
                 connection,
             },
-        ))
+        )))
     }
 
     fn runtime_edge_dispatch_authorization_context(
@@ -23184,11 +23189,7 @@ impl ServerSpawnAgentExecutor {
 
         // Descendants retain the parent's admitted connection incarnation.
         // A new pool lookup here could retarget a relative write after reconnect.
-        let provider_runner_registration = context
-            .tool_executor
-            .get()
-            .and_then(Weak::upgrade)
-            .and_then(|parent| parent.provider_runner_registration());
+        let parent_tool_executor = context.tool_executor.get().and_then(Weak::upgrade);
         let executor = self
             .build_subrun_executor(
                 child_permissions,
@@ -23197,7 +23198,7 @@ impl ServerSpawnAgentExecutor {
                 child_runtime_context.edge_tools.clone(),
             )
             .with_provider_scope_bound(context.provider_run_owner.is_some())
-            .with_provider_runner_registration(provider_runner_registration)
+            .with_provider_runner_parent(parent_tool_executor.as_deref())
             .with_tool_executor_publication(Arc::clone(&child_runtime_context.tool_executor))
             .with_model_catalog_reader(child_runtime_context.model_catalog_reader.clone());
         let executor = match prepared_execution {
@@ -23336,7 +23337,11 @@ pub struct ServerSubRunExecutor {
     provider_scope_bound: bool,
     /// Live parent registration only; never reconstructed from durable context.
     provider_runner_registration:
-        Option<crate::server::tool_execution_binding::ProviderRunnerRegistration>,
+        Option<Arc<crate::server::tool_execution_binding::ProviderRunnerRegistration>>,
+    runtime_process_authorization:
+        Option<Arc<astra_services::runs::RuntimeProcessAuthorizationContext>>,
+    runtime_edge_dispatch_authorization:
+        Option<Arc<astra_services::runs::RuntimeEdgeDispatchAuthorizationContext>>,
     model_service: Option<Arc<dyn ModelService>>,
     matrixone: MatrixOneSettings,
     encryptor: Arc<FernetTokenEncryptor>,
@@ -23373,12 +23378,31 @@ pub struct ServerSubRunExecutor {
 }
 
 impl ServerSubRunExecutor {
-    fn with_provider_runner_registration(
+    fn with_provider_runner_parent(
         mut self,
-        registration: Option<crate::server::tool_execution_binding::ProviderRunnerRegistration>,
+        parent: Option<&runtime_tool_executor::RuntimeToolExecutor>,
     ) -> Self {
-        self.provider_runner_registration = registration;
+        self.provider_runner_registration =
+            parent.and_then(|parent| parent.provider_runner_registration());
+        self.runtime_process_authorization =
+            parent.and_then(|parent| parent.runtime_process_authorization());
+        self.runtime_edge_dispatch_authorization =
+            parent.and_then(|parent| parent.runtime_edge_dispatch_authorization());
         self
+    }
+
+    fn bind_provider_runner_execution(
+        &self,
+        mut executor: runtime_tool_executor::RuntimeToolExecutor,
+        owner: Option<astra_turn_types::ProviderRunOwner>,
+    ) -> runtime_tool_executor::RuntimeToolExecutor {
+        executor.set_provider_run_owner(owner);
+        executor.set_provider_runner_registration(self.provider_runner_registration.clone());
+        executor
+            .with_runtime_process_authorization(self.runtime_process_authorization.clone())
+            .with_runtime_edge_dispatch_authorization(
+                self.runtime_edge_dispatch_authorization.clone(),
+            )
     }
 
     pub(crate) fn with_workspace_capacity(
@@ -23449,6 +23473,8 @@ impl ServerSubRunExecutor {
             model_catalog_reader: None,
             provider_scope_bound: false,
             provider_runner_registration: None,
+            runtime_process_authorization: None,
+            runtime_edge_dispatch_authorization: None,
             matrixone,
             encryptor,
             run_engine: None,
@@ -26398,8 +26424,7 @@ impl SubRunExecutor for ServerSubRunExecutor {
             if let Some(snapshot) = execution_bindings {
                 executor.set_execution_binding_snapshot(snapshot);
             }
-            executor.set_provider_run_owner(inherited_provider_run_owner(&config.context)?);
-            executor.set_provider_runner_registration(self.provider_runner_registration.clone());
+            executor = self.bind_provider_runner_execution(executor, inherited_provider_run_owner(&config.context)?);
             if let Some(spawner) = dynamic_agent_spawner.clone() {
                 // A dynamic child is a full agent, not a terminal worker.
                 // Reinstall the same typed runtime capability that roots

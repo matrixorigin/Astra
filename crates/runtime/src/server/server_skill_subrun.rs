@@ -178,7 +178,8 @@ pub struct ServerSkillSubRunExecutor {
     runtime_edge_dispatch_authorization:
         Option<Arc<astra_services::runs::RuntimeEdgeDispatchAuthorizationContext>>,
     provider_run_owner: Option<astra_turn_types::ProviderRunOwner>,
-    provider_runner_registration: Option<super::tool_execution_binding::ProviderRunnerRegistration>,
+    provider_runner_registration:
+        Option<Arc<super::tool_execution_binding::ProviderRunnerRegistration>>,
     /// Skill resolver inherited from parent — enables nested inline skills.
     skill_resolver: Option<Arc<dyn crate::turn::skill_tool::SkillResolver>>,
     /// Parent cancellation token — propagated so stop/cancel interrupts sub-runs.
@@ -419,7 +420,7 @@ impl ServerSkillSubRunExecutor {
     pub(crate) fn with_provider_runner_binding(
         mut self,
         owner: Option<astra_turn_types::ProviderRunOwner>,
-        registration: Option<super::tool_execution_binding::ProviderRunnerRegistration>,
+        registration: Option<Arc<super::tool_execution_binding::ProviderRunnerRegistration>>,
     ) -> Self {
         self.provider_run_owner = owner;
         self.provider_runner_registration = registration;
@@ -2080,11 +2081,13 @@ mod tests {
             tx,
         );
         let (owner, connection) = pool.find_provider_edge("runner-r1", &provider).unwrap();
-        let registration = super::super::tool_execution_binding::ProviderRunnerRegistration {
-            provider: provider.clone(),
-            connection_user_id: owner,
-            connection,
-        };
+        let registration = Arc::new(
+            super::super::tool_execution_binding::ProviderRunnerRegistration {
+                provider: provider.clone(),
+                connection_user_id: owner,
+                connection,
+            },
+        );
         let engine = crate::server::run::engine::RunEngine::new(Arc::new(
             astra_services::InMemoryRunStateStore::new(),
         ));

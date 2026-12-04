@@ -20759,8 +20759,24 @@ pub(crate) async fn admitted_provider_file_request(
     endpoint: &str,
     authority: astra_services::runs::WorkspaceAuthorityRequest,
 ) -> crate::server::tool_execution_binding::ToolExecutionRequest {
+    let (executor, run_id) = admitted_provider_runner_parent(pool, endpoint, authority).await;
+    executor.tool_execution_request(
+        "write_file",
+        &json!({
+            "_run_id": run_id, "_turn_chain_id": "diagram-turn", "_tool_call_id": "diagram-write",
+            "path": "diagram.drawio", "content": "<mxfile/>"
+        }),
+    )
+}
+
+pub(crate) async fn admitted_provider_runner_parent(
+    pool: astra_server_types::edge_connection_pool::EdgeConnectionPool,
+    endpoint: &str,
+    authority: astra_services::runs::WorkspaceAuthorityRequest,
+) -> (Arc<runtime_tool_executor::RuntimeToolExecutor>, String) {
     let service = test_service().with_edge_connection_pool(pool);
     let mut request = rootless_provider_runner_request();
+    request.admitted_model_execution = None;
     request.workspace_binding.as_mut().unwrap().authority = Some(authority);
     request
         .capability_descriptors
@@ -20777,24 +20793,61 @@ pub(crate) async fn admitted_provider_file_request(
     else {
         panic!("expected owned admission")
     };
-    execution
-        .loop_state
-        .runtime_tool_executor
-        .as_ref()
-        .unwrap()
-        .tool_execution_request(
-            "write_file",
-            &json!({
-                "_run_id": execution.run_id,
-                "_turn_chain_id": "diagram-turn",
-                "_tool_call_id": "diagram-write",
-                "path": "diagram.drawio", "content": "<mxfile/>"
-            }),
-        )
+    (
+        execution
+            .loop_state
+            .runtime_tool_executor
+            .as_ref()
+            .unwrap()
+            .clone(),
+        execution.run_id.clone(),
+    )
+}
+
+pub(crate) fn inherited_provider_runner_child(
+    parent: &runtime_tool_executor::RuntimeToolExecutor,
+    parent_request: &crate::server::tool_execution_binding::ToolExecutionRequest,
+    service: ToolExecutionService,
+) -> runtime_tool_executor::RuntimeToolExecutor {
+    let lifecycle = test_service();
+    let subrun = ServerSubRunExecutor::new(
+        lifecycle.matrixone.clone(),
+        lifecycle.encryptor.clone(),
+        lifecycle.edge_callback_ledger.clone(),
+    )
+    .with_provider_runner_parent(Some(parent));
+    let mut child = runtime_tool_executor::RuntimeToolExecutor::new(
+        std::path::PathBuf::from(parent_request.workspace.cwd.as_ref().unwrap()),
+        parent_request.user_id.clone(),
+        parent_request.session_id.clone(),
+        None,
+        None,
+    )
+    .with_tool_execution_service(service);
+    child.set_execution_binding_snapshot(ExecutionBindingSnapshot::inferred(
+        parent_request.workspace.clone(),
+        parent_request.executor.clone(),
+    ));
+    subrun.bind_provider_runner_execution(
+        child,
+        parent_request
+            .provider_runner_registration
+            .as_ref()
+            .map(|proof| proof.provider.clone()),
+    )
 }
 
 fn rootless_provider_runner_request() -> ChatRequestData {
     let mut request = authorized_edge_dispatch_request();
+    request
+        .capability_descriptors
+        .as_mut()
+        .unwrap()
+        .model_gateway = Some(test_runtime_descriptor(
+        "moi-model-gateway",
+        "model_gateway",
+        "http://127.0.0.1/model-gateway",
+    ));
     request.provider_run_owner = Some(astra_services::runs::ProviderRunOwner {
         provider_id: "moi".into(),
         provider_scope_id: "workspace-1".into(),
@@ -20825,8 +20878,10 @@ async fn provider_runner_admission_rejects_other_provider_or_workspace() {
             tx,
         );
         let service = test_service().with_edge_connection_pool(pool);
+        let mut request = rootless_provider_runner_request();
+        request.admitted_model_execution = None;
         let error = service
-            .create_run("user-1".into(), rootless_provider_runner_request())
+            .create_run("user-1".into(), request)
             .await
             .unwrap_err();
         assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
@@ -20921,6 +20976,7 @@ async fn provider_runner_admission_rejects_registry_only_cross_pod_registration_
         .unwrap()
         .provider_scope_id = workspace;
     request.executor_binding.as_mut().unwrap().executor_id = Some(edge);
+    request.admitted_model_execution = None;
     let error = service.create_run(user, request).await.unwrap_err();
     assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(

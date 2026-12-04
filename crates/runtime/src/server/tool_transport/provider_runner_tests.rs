@@ -1,5 +1,8 @@
 use super::*;
-use crate::server::run::lifecycle::tests::admitted_provider_file_request;
+use crate::server::run::lifecycle::tests::{
+    admitted_provider_file_request, admitted_provider_runner_parent,
+    inherited_provider_runner_child,
+};
 use astra_services::runs::WorkspaceAuthorityRequest;
 use astra_tools::ToolExecutor;
 
@@ -288,45 +291,32 @@ async fn inherited_provider_runner_keeps_parent_connection_after_reconnect() {
         let (original_tx, mut original_rx) = tokio::sync::mpsc::channel(1);
         register(&pool, "edge-owner", "moi", "/runner/old", original_tx);
         let (endpoint, server) = authorization_server().await;
-        let parent = admitted_provider_file_request(
+        let (parent, _) = admitted_provider_runner_parent(
             pool.clone(),
             &endpoint,
             WorkspaceAuthorityRequest::ReadWrite,
         )
         .await;
+        let parent_request = parent.tool_execution_request(
+            "write_file",
+            &json!({"path":"diagram.drawio","content":"<mxfile/>"}),
+        );
         let (replacement, mut replacement_rx) = tokio::sync::mpsc::channel(1);
         register(&pool, "edge-owner", "moi", new_root, replacement);
         let service = ToolExecutionService::builder()
             .edge_connection_pool(pool)
             .edge_dispatch_service(Arc::new(StaticEdgeDispatch::default()))
             .build();
-        let mut child = crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
-            std::path::PathBuf::from("/runner/old"),
-            "user-1".into(),
-            "session-1".into(),
-            None,
-            None,
-        )
-        .with_tool_execution_service(service.clone());
-        child.set_execution_binding_snapshot(
-            crate::server::tool_execution_binding::ExecutionBindingSnapshot::inferred(
-                parent.workspace.clone(),
-                parent.executor.clone(),
-            ),
-        );
-        child.set_provider_run_owner(Some(astra_turn_types::ProviderRunOwner {
-            provider_id: "moi".into(),
-            provider_scope_id: "workspace-1".into(),
-        }));
-        child.set_provider_runner_registration(parent.provider_runner_registration);
-        let mut invocation = child.tool_execution_request(
+        let child = inherited_provider_runner_child(&parent, &parent_request, service.clone());
+        let invocation = child.tool_execution_request(
             "write_file",
-            &json!({"path":"diagram.drawio","content":"<mxfile/>"}),
+            &json!({
+                "_run_id":"child-run", "_turn_chain_id":"child-turn", "_tool_call_id":"child-write",
+                "path":"diagram.drawio","content":"<mxfile/>"
+            }),
         );
-        invocation.run_id = "child-run".into();
-        invocation.turn_chain_id = "child-turn".into();
-        invocation.tool_call_id = "child-write".into();
         assert!(invocation.provider_runner_registration_required);
+        assert!(invocation.runtime_edge_dispatch_authorization_required);
         assert!(invocation.provider_runner_registration.is_some());
         let result = service
             .execute(invocation, &CountingLocalTransport::new())
@@ -334,6 +324,110 @@ async fn inherited_provider_runner_keeps_parent_connection_after_reconnect() {
         assert!(result.is_error, "{new_root}: {result:?}");
         assert!(original_rx.try_recv().is_err());
         assert!(replacement_rx.try_recv().is_err());
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn inherited_provider_runner_reauthorizes_files_and_retains_bash_process_grant() {
+    for (status, tool) in [
+        (axum::http::StatusCode::FORBIDDEN, "write_file"),
+        (axum::http::StatusCode::NO_CONTENT, "write_file"),
+        (axum::http::StatusCode::NO_CONTENT, "bash"),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new().route(
+            "/authorize",
+            axum::routing::post({
+                let calls = calls.clone();
+                move || {
+                    let calls = calls.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        status
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/authorize", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let pool = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        register(&pool, "edge-owner", "moi", "/runner/workspace", tx);
+        let (parent, _) = admitted_provider_runner_parent(
+            pool.clone(),
+            &endpoint,
+            WorkspaceAuthorityRequest::ReadWrite,
+        )
+        .await;
+        let parent_request = parent.tool_execution_request(
+            "write_file",
+            &json!({"path":"diagram.drawio","content":"<mxfile/>"}),
+        );
+        let service = ToolExecutionService::builder()
+            .edge_connection_pool(pool.clone())
+            .edge_dispatch_service(Arc::new(StaticEdgeDispatch::default()))
+            .build();
+        let child = inherited_provider_runner_child(&parent, &parent_request, service.clone());
+        let invocation = child.tool_execution_request(
+            tool,
+            &json!({
+                "_run_id":"child-run", "_turn_chain_id":"child-turn", "_tool_call_id":"child-call",
+                "path":"diagram.drawio", "content":"<mxfile/>", "command":"true"
+            }),
+        );
+        assert!(invocation.runtime_edge_dispatch_authorization_required);
+        assert_eq!(
+            invocation.runtime_process_authorization_required,
+            tool == "bash"
+        );
+        let task = tokio::spawn(async move {
+            service
+                .execute(invocation, &CountingLocalTransport::new())
+                .await
+        });
+        if status == axum::http::StatusCode::FORBIDDEN {
+            assert!(task.await.unwrap().is_error);
+            assert!(rx.try_recv().is_err());
+        } else {
+            let message = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .into_attempted_message();
+            let astra_server_types::EdgeServerMessage::ToolRequest {
+                request_id,
+                delivery_generation,
+                runtime_process_authorization,
+                runtime_process_authorization_required,
+                ..
+            } = message
+            else {
+                panic!("expected child tool request")
+            };
+            assert_eq!(runtime_process_authorization_required, tool == "bash");
+            assert_eq!(
+                runtime_process_authorization
+                    .as_ref()
+                    .map(|grant| grant.authorization.as_str()),
+                (tool == "bash").then_some("Bearer runtime-grant")
+            );
+            assert!(pool.deliver_tool_result(
+                "edge-owner",
+                "runner-r1",
+                &request_id,
+                delivery_generation,
+                astra_server_types::edge_connection_pool::EdgeToolResult {
+                    output: "child-result".into(),
+                    is_error: false,
+                    duration_ms: Some(1),
+                    tool_result_fields: None
+                }
+            ));
+            assert!(!task.await.unwrap().is_error);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         server.abort();
     }
 }
