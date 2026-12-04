@@ -2849,7 +2849,7 @@ async fn session_status_shortcut_keeps_the_draft_until_the_user_sends_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn copy_uses_the_cleaned_ordinary_root_answer() {
-    use std::ffi::{OsStr, OsString};
+    use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
 
     let _journey = pty_journey_lock().lock().await;
@@ -2870,7 +2870,7 @@ async fn copy_uses_the_cleaned_ordinary_root_answer() {
     )
     .unwrap();
     std::fs::set_permissions(&clipboard, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let inherited_path = std::env::var_os("PATH").unwrap_or_else(OsString::new);
+    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
     let path =
         std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited_path)))
             .unwrap();
@@ -2890,6 +2890,9 @@ async fn copy_uses_the_cleaned_ordinary_root_answer() {
     mock.release_held_response();
     astra.wait_for("Visible completed answer.", UI_TRANSITION_TIMEOUT);
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    let screen = astra.current_screen();
+    assert!(screen.contains("Visible completed answer."), "{screen}");
+    assert!(!screen.contains("private draft"), "{screen}");
     astra.paste_and_submit("/copy");
     astra.wait_for("Copied ", UI_TRANSITION_TIMEOUT);
     assert_eq!(

@@ -42,6 +42,7 @@ use std::any::Any;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use pulldown_cmark::{Event, Parser};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -99,6 +100,8 @@ struct LiveMarkdownLayoutCache {
     lines: Vec<Line<'static>>,
 }
 
+const THINK_TAGS: [(&str, &str); 2] = [("<think>", "</think>"), ("<thinking>", "</thinking>")];
+
 /// Offsets into `source`, maintained as it grows. The cursor overlaps the
 /// possible split closing tag so streaming never rescans an entire thought.
 #[derive(Debug, Clone)]
@@ -123,7 +126,6 @@ impl ThinkEnvelope {
     }
 
     fn advance(&mut self, source: &str) {
-        const TAGS: [(&str, &str); 2] = [("<think>", "</think>"), ("<thinking>", "</thinking>")];
         if let Self::Prefix { whitespace_end } = self {
             let remaining = &source[*whitespace_end..];
             let trimmed = remaining.trim_start();
@@ -131,7 +133,10 @@ impl ThinkEnvelope {
             if trimmed.is_empty() {
                 return;
             }
-            if let Some((open, close)) = TAGS.iter().find(|(open, _)| trimmed.starts_with(open)) {
+            if let Some((open, close)) = THINK_TAGS
+                .iter()
+                .find(|(open, _)| trimmed.starts_with(open))
+            {
                 let inner_start = *whitespace_end + open.len();
                 *self = Self::Tagged {
                     inner_start,
@@ -139,7 +144,10 @@ impl ThinkEnvelope {
                     search_from: inner_start,
                     close_start: None,
                 };
-            } else if TAGS.iter().all(|(open, _)| !open.starts_with(trimmed)) {
+            } else if THINK_TAGS
+                .iter()
+                .all(|(open, _)| !open.starts_with(trimmed))
+            {
                 *self = Self::Plain;
             } else {
                 return;
@@ -291,7 +299,7 @@ impl AssistantCell {
         std::borrow::Cow::Owned(text)
     }
 
-    /// Split the raw source into the optional thinking prefix and
+    /// Split the raw source into optional thinking content and
     /// the reply body. Returns `(think_inner, think_closed, body)`:
     ///
     /// - `think_inner`: the aggregated thinking content (may come
@@ -299,8 +307,7 @@ impl AssistantCell {
     ///   a bare terminal `</think>` — see below). `None` iff the
     ///   source has no thinking markers we recognise.
     /// - `think_closed`: `true` once `</think>` has arrived.
-    /// - `body`: everything after the close tag, if any; the full
-    ///   source otherwise.
+    /// - `body`: visible text outside the thinking block.
     ///
     /// The tricky case: MiniMax / DeepSeek / GLM strip the opening
     /// `<think>` before the edge sees it (the server routes the
@@ -308,15 +315,11 @@ impl AssistantCell {
     /// the prose body still carries a bare `</think>` to close the
     /// window. Cases handled:
     ///
-    /// 1. Matched `<think>…</think>` or `<thinking>…</thinking>`: inner is
-    ///    between the tags. Leading tags only; a mid-body tag is just a
-    ///    prose reference.
-    /// 2. Source ENDS with `</think>`: the whole prose is leaked
-    ///    thinking (inner = prose before the close, body = empty).
-    ///    The "ends with" test is the critical guard against
-    ///    false-positives — regular prose that mentions `</think>`
-    ///    mid-sentence (e.g. a code review of this very function)
-    ///    would otherwise get truncated at the last tag mention.
+    /// 1. A leading `<think>` or `<thinking>` block leaves the reply
+    ///    body after its closing tag.
+    /// 2. A trailing thinking block leaves the reply body before its
+    ///    opening tag. A bare trailing close denotes leaked thinking.
+    ///    Escaped markup and code keep their ordinary Markdown rendering.
     /// 3. Source has `<think>` without a matching close: streaming
     ///    think.
     /// 4. Source has `</think>` but doesn't end with it: treated as
@@ -347,21 +350,27 @@ impl AssistantCell {
             };
         }
 
-        // Case 2: source ends with `</think>` → all of it is leaked
-        // thinking. Only ONE `</think>` position is considered (the
-        // trailing one); multiple `</think>` in prose is so unusual
-        // we don't try to be cleverer about it.
-        //
-        // The test has to handle trailing whitespace from the
-        // streaming wire (partial chunks often end in `\n`).
-        if let Some(close_tag) = ["</think>", "</thinking>"]
+        let trimmed_end = source.trim_end();
+        if let Some((open_tag, before_close)) = THINK_TAGS
             .into_iter()
-            .find(|close| source.trim_end().ends_with(close))
+            .find_map(|(open, close)| trimmed_end.strip_suffix(close).map(|before| (open, before)))
         {
-            let trimmed_end = source.trim_end();
-            let last_close = trimmed_end.len() - close_tag.len();
-            let think_inner = trimmed_end[..last_close].trim();
-            return (Some(think_inner), true, "");
+            let paired = before_close.rsplit_once(open_tag);
+            // Markdown already distinguishes real tags from escaped text and
+            // code. Only actual delimiters count toward the collapsed block.
+            let mut tags =
+                Parser::new(trimmed_end)
+                    .into_offset_iter()
+                    .filter_map(|(event, range)| {
+                        matches!(event, Event::Html(_) | Event::InlineHtml(_))
+                            .then_some(range.start)
+                    });
+            if paired.is_none_or(|(body, _)| tags.by_ref().any(|offset| offset == body.len()))
+                && tags.any(|offset| offset == before_close.len())
+            {
+                let (body, thought) = paired.unwrap_or(("", before_close.trim()));
+                return (Some(thought), true, body);
+            }
         }
 
         // Cases 4 & 5: `</think>` mid-body is prose, NOT metadata.
@@ -1690,6 +1699,37 @@ mod tests {
             !out.contains("Thought"),
             "non-leading think tag shouldn't trigger collapse: {out}"
         );
+    }
+
+    #[test]
+    fn trailing_think_block_keeps_the_reply_and_hides_the_draft() {
+        for source in [
+            "Visible completed answer.<think>private draft</think>",
+            "Visible completed answer.<thinking>private draft</thinking> \n",
+        ] {
+            let cell = AssistantCell::from_markdown(source);
+            assert_eq!(
+                cell.split_think(),
+                (Some("private draft"), true, "Visible completed answer.")
+            );
+            let rendered = render(&cell, 80, 4);
+            assert!(rendered.contains("Visible completed answer."), "{rendered}");
+            assert!(!rendered.contains("private draft"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn escaped_and_code_think_examples_remain_visible() {
+        for source in [
+            r"Visible example. \<think>literal example\</think>",
+            "Visible example. \x60<think>literal example</think>\x60",
+            "Visible example.\n\n\x60\x60\x60xml\n<think>literal example</think>",
+        ] {
+            let cell = AssistantCell::from_markdown(source);
+            let rendered = render(&cell, 80, 6);
+            assert!(rendered.contains("literal example"), "{rendered}");
+            assert!(!rendered.contains("Thought"), "{rendered}");
+        }
     }
 
     #[test]

@@ -154,7 +154,15 @@ async fn initialize_chat_action_scope(
 async fn ordinary_cli_and_legacy_stdio_clean_root_answers_for_display() {
     for completed in [true, false] {
         for args in [
-            ["chat", "--message", "Report the saved result."].as_slice(),
+            [
+                "chat",
+                "--no-resume",
+                "--permission-mode",
+                "auto",
+                "--message",
+                "Report the saved result.",
+            ]
+            .as_slice(),
             [
                 "--print",
                 "--output-format",
