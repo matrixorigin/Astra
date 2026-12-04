@@ -63,6 +63,8 @@ SCOPES = (
     "rust",
     "sdk",
     "web",
+    "desktop",
+    "desktop_stdio",
     "harness",
     "script_contracts",
     "test_cli",
@@ -198,6 +200,18 @@ def classify(paths: list[str]) -> dict[str, bool]:
         if path.startswith((".github/workflows/", ".github/actions/", "scripts/ci/")) or path == "Makefile":
             return _scopes(*SCOPES)
 
+        if path in {
+            "Cargo.toml",
+            "crates/astra-cli/src/cli/app_server.rs",
+            "desktop/scripts/verify-stdio.mjs",
+            "desktop/scripts/verify-stdio-release.sh",
+            "desktop/src/main/astra-process.ts",
+            "desktop/src/main/cli.ts",
+            "desktop/src/main/index.ts",
+            "desktop/src/main/turn-execution.ts",
+        }:
+            _enable(result, "desktop_stdio")
+
         if (
             path in {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml"}
             or path.startswith((".cargo/", ".config/nextest"))
@@ -220,6 +234,10 @@ def classify(paths: list[str]) -> dict[str, bool]:
             continue
         if path.startswith("web/"):
             _enable(result, "web", "online_integration")
+            continue
+        if path.startswith("desktop/"):
+            if not _is_lightweight(path):
+                _enable(result, "desktop")
             continue
         if path.startswith("scripts/tui-reflow/"):
             _enable(result, "test_cli")

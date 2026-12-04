@@ -4510,7 +4510,7 @@ async fn control_batch_parent_hints_preserve_owner_positions_and_errors() {
         // A fresh SQLx checkout can initialize its session inside this span.
         let reads: Vec<_> = statements
             .iter()
-            .filter(|sql| !sql.starts_with("SET sql_mode="))
+            .filter(|sql| !sql.trim_start().starts_with("SET sql_mode="))
             .collect();
         assert_eq!(
             reads.len(),

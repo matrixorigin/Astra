@@ -288,6 +288,28 @@ class CiScopeTests(unittest.TestCase):
         self.assertTrue(scopes["online_integration"])
         self.assertFalse(scopes["online_core"])
 
+    def test_desktop_paths_select_only_their_required_checks(self) -> None:
+        cases = [
+            (["desktop/README.md", "desktop/docs/RELEASE.md"], set()),
+            (["desktop/src/renderer/App.tsx"], {"desktop"}),
+            (["desktop/pnpm-lock.yaml"], {"desktop"}),
+            (["desktop/src/main/astra-process.ts"], {"desktop", "desktop_stdio"}),
+            (["desktop/src/main/cli.ts"], {"desktop", "desktop_stdio"}),
+            (["desktop/src/main/index.ts"], {"desktop", "desktop_stdio"}),
+            (["desktop/docs/RELEASE.md", "web/app/page.tsx"], {"web", "online_integration"}),
+            (["desktop/src/main/turn-execution.ts", "web/app/page.tsx"], {"desktop", "desktop_stdio", "web", "online_integration"}),
+        ]
+        for paths, expected in cases:
+            with self.subTest(paths=paths):
+                enabled = {scope for scope, selected in classify(paths).items() if selected}
+                self.assertEqual(enabled, expected)
+
+    def test_cli_app_server_routes_stdio_to_the_existing_cli_build(self) -> None:
+        scopes = classify(["crates/astra-cli/src/cli/app_server.rs"])
+        self.assertTrue(scopes["desktop_stdio"])
+        self.assertTrue(scopes["test_cli"])
+        self.assertFalse(scopes["desktop"])
+
     def test_cli_source_only_selects_cli_tests(self) -> None:
         scopes = classify(["crates/astra-cli/src/main.rs"])
         self.assertTrue(scopes["rust"])
