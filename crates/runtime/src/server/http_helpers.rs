@@ -468,6 +468,7 @@ pub(super) fn sse_projected_streaming_response(
                 "type": "error",
                 "run_id": run_id,
                 "message": "durable run terminal omitted authoritative turn_complete",
+                "error_code": astra_server_types::RUN_EXECUTION_SUMMARY_MISSING,
                 "error_kind": "contract_violation",
                 "retryable": false,
             });

@@ -8154,6 +8154,7 @@ impl AgenticRunLifecycleService {
             input_wake,
             guidance_wake,
             live_tx: None,
+            live_text: None,
             attached_event_tx: None,
             waiting_for: None,
             execution_live: true,
@@ -11025,6 +11026,10 @@ impl AgenticRunLifecycleService {
                 "Work turn request identity is already bound to a different payload",
                 "idempotency_mismatch",
             ),
+            RunStartIdempotencyKind::ChatAction => (
+                "Chat action is already bound to a different request",
+                "idempotency_mismatch",
+            ),
         };
         Err(error_response_coded(StatusCode::CONFLICT, detail, code))
     }
@@ -11042,6 +11047,10 @@ impl AgenticRunLifecycleService {
                 ),
                 RunStartIdempotencyKind::WorkTurn => (
                     "Work turn request identity is already bound to a different branch",
+                    "idempotency_mismatch",
+                ),
+                RunStartIdempotencyKind::ChatAction => (
+                    "Chat action belongs to a different Session",
                     "idempotency_mismatch",
                 ),
             };
@@ -15947,6 +15956,14 @@ impl AgenticRunLifecycleService {
     }
 }
 
+fn chat_action_already_admitted() -> (StatusCode, Json<ErrorResponse>) {
+    error_response_coded(
+        StatusCode::CONFLICT,
+        "Chat action already has a Run",
+        "chat_action_admitted",
+    )
+}
+
 impl AgenticRunLifecycleService {
     fn complete_execution_binding(
         request: &ChatRequestData,
@@ -16088,8 +16105,16 @@ impl AgenticRunLifecycleService {
             .await?;
         self.validate_attached_session_cursor(&user_id, &request)?;
         let start_identity = self.run_start_idempotency(&user_id, &request)?;
+        let chat_action = start_identity
+            .as_ref()
+            .filter(|identity| identity.kind() == RunStartIdempotencyKind::ChatAction)
+            .cloned();
+        let action_session = chat_action
+            .as_ref()
+            .and_then(|_| request.session_id.clone());
         // Replays consume frozen execution facts before mutable admission.
         if let Some(identity) = start_identity.as_ref()
+            && chat_action.is_none()
             && let Some(admission) = self
                 .run_engine
                 .load_run_admission(&user_id, identity.run_id())
@@ -16132,7 +16157,7 @@ impl AgenticRunLifecycleService {
                 )
                 .await;
         }
-        match self
+        let prepared = self
             .prepare_new_owned_execution(
                 user_id.clone(),
                 request,
@@ -16140,8 +16165,46 @@ impl AgenticRunLifecycleService {
                 true,
                 create_session,
             )
-            .await?
-        {
+            .await;
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // Chat's normal start uses the existing unique-key claim.
+                // A losing request may fail a preflight before that INSERT;
+                // only its recovery path reads the exact winning Run.
+                if let Some(identity) = chat_action.as_ref()
+                    && !matches!(
+                        error.1.0.error_code.as_deref(),
+                        Some(
+                            "idempotency_mismatch"
+                                | astra_server_types::CHAT_ACTION_STOPPED_BEFORE_ADMISSION
+                        )
+                    )
+                    && let Some(admission) = self
+                        .run_engine
+                        .load_run_admission(&user_id, identity.run_id())
+                        .await
+                        .map_err(Self::durable_read_error)?
+                {
+                    let durable = admission.run();
+                    Self::validate_start_request_session(
+                        identity,
+                        action_session.as_deref(),
+                        &durable.session_id,
+                    )?;
+                    Self::validate_start_request_fingerprint(
+                        identity,
+                        durable.start_request_fingerprint.as_deref(),
+                    )?;
+                    return Err(chat_action_already_admitted());
+                }
+                return Err(error);
+            }
+        };
+        match prepared {
+            NewRunPreparation::Existing { .. } if chat_action.is_some() => {
+                Err(chat_action_already_admitted())
+            }
             NewRunPreparation::Existing { run_id } => {
                 self.stream_run_live(run_id, user_id, 0, RunAttachmentMode::UntilPause)
                     .await
@@ -16408,6 +16471,13 @@ impl AgenticRunLifecycleService {
                 )?;
                 unreachable!("session mismatch must return a typed conflict");
             }
+            DurableRunStartClaim::StoppedBeforeAdmission => {
+                return Err(error_response_coded(
+                    StatusCode::CONFLICT,
+                    "This turn was stopped before it started",
+                    astra_server_types::CHAT_ACTION_STOPPED_BEFORE_ADMISSION,
+                ));
+            }
         };
 
         let execution_owner_generation = execution_start_authority.owner_generation;
@@ -16420,6 +16490,12 @@ impl AgenticRunLifecycleService {
         // before the later activation check notices.
         let (mut run_state, cancel_flag, pause_flag, llm_cancel_token, execution_lease_lost) =
             Self::build_tracked_run_state(run_id.clone(), session_id.clone(), user_id.clone());
+        if start_identity
+            .as_ref()
+            .is_some_and(|identity| identity.kind() == RunStartIdempotencyKind::ChatAction)
+        {
+            run_state.live_text = Some(LiveRunText::default());
+        }
         let owner_generation = execution_owner_generation;
         let early_authority_confirmation = self.run_engine.confirm_started_execution_authority(
             execution_start_authority,
@@ -16873,7 +16949,11 @@ impl AgenticRunLifecycleService {
                 false,
                 work_runtime_binding.as_ref(),
             );
-            if work_runtime_binding.is_none() && start_identity.is_none() {
+            if work_runtime_binding.is_none()
+                && start_identity.as_ref().is_none_or(|identity| {
+                    identity.kind() == RunStartIdempotencyKind::ChatAction
+                })
+            {
                 host.skip_implicit_work_recovery();
             }
             host.set_authenticated_edge_discovery(
@@ -17712,9 +17792,18 @@ impl RunLifecycleService for AgenticRunLifecycleService {
             .get(&run_id)
             .filter(|run| run.user_id == user_id)
             .and_then(|run| {
-                run.live_tx
-                    .as_ref()
-                    .map(|sender| (run.session_id.clone(), sender.subscribe()))
+                run.live_tx.as_ref().map(|sender| {
+                    let receiver = sender.subscribe();
+                    let mut cursor = None;
+                    let preview = if mode == RunAttachmentMode::ChatAction {
+                        run.live_text
+                            .as_ref()
+                            .and_then(|text| text.update(&run_id, &mut cursor))
+                    } else {
+                        None
+                    };
+                    (run.session_id.clone(), receiver, preview, cursor)
+                })
             });
         // Ordinary live attachments need the opening and current owner, not
         // the entire event history. Explain needs its exceptional publication
@@ -17754,7 +17843,7 @@ impl RunLifecycleService for AgenticRunLifecycleService {
                 ));
             }
         };
-        let replay_events = initial.events;
+        let mut replay_events = initial.events;
         let mut event_cursor = after_event_idx.max(initial.through_event_idx);
         let mut has_more = event_cursor < admitted_run.last_event_idx.max(initial.last_event_idx);
         let status = &admitted_run.status;
@@ -17817,8 +17906,19 @@ impl RunLifecycleService for AgenticRunLifecycleService {
         // Follow the durable event cursor so the losing provider retry remains
         // attached instead of ending after the initial run_started replay.
         let session_id = initial.session_id;
-        let mut live_wake =
-            live_wake.and_then(|(scope, receiver)| (scope == session_id).then_some(receiver));
+        let (mut live_wake, initial_preview, initial_cursor) = live_wake
+            .filter(|(scope, _, _, _)| *scope == session_id)
+            .map_or((None, None, None), |(_, receiver, preview, cursor)| {
+                (Some(receiver), preview, cursor)
+            });
+        // Text emitted before subscription is already in the local prefix.
+        // Expose it after the opening replay without waiting for a new event
+        // or performing another durable read.
+        let initial_preview = initial_preview.filter(|_| !root_finished && !has_more);
+        let mut preview_cursor = initial_preview.as_ref().and(initial_cursor);
+        if let Some(event) = initial_preview {
+            replay_events.push(event);
+        }
         let run_engine = self.run_engine.clone();
         let local_runs = self.runs.clone();
         let poll_user_id = user_id;
@@ -18027,9 +18127,12 @@ impl RunLifecycleService for AgenticRunLifecycleService {
                     } else {
                         publication_deadline
                     };
-                    if explain_requested && delta.run_generation != owner_generation {
+                    if delta.run_generation != owner_generation {
                         owner_generation = delta.run_generation;
-                        publication_seen = false;
+                        preview_cursor = None;
+                        if explain_requested {
+                            publication_seen = false;
+                        }
                     }
                     for event in delta.events {
                         if explain_requested {
@@ -18090,14 +18193,31 @@ impl RunLifecycleService for AgenticRunLifecycleService {
                             .max(DURABLE_LIVE_ATTACH_POLL_INTERVAL)
                             .min(DURABLE_LIVE_ATTACH_IDLE_POLL_INTERVAL)
                     };
-                    let execution_live = local_runs
-                        .read()
-                        .await
-                        .get(&poll_run_id)
-                        .filter(|run| {
+                    let (execution_live, preview) = {
+                        let runs = local_runs.read().await;
+                        let run = runs.get(&poll_run_id).filter(|run| {
                             run.user_id == poll_user_id && run.session_id == delta.session_id
-                        })
-                        .map_or(delta.execution_live, |run| run.execution_live);
+                        });
+                        let preview =
+                            if mode == RunAttachmentMode::ChatAction && !root_finished && !has_more
+                            {
+                                run.and_then(|run| run.live_text.as_ref())
+                                    .and_then(|text| text.update(&poll_run_id, &mut preview_cursor))
+                            } else {
+                                None
+                            };
+                        (
+                            run.map_or(delta.execution_live, |run| run.execution_live),
+                            preview,
+                        )
+                    };
+                    if let Some(event) = preview {
+                        if !send_durable_live_attach_event(&event_tx, event, delivery_deadline)
+                            .await
+                        {
+                            return;
+                        }
+                    }
                     let complete = Self::durable_live_attach_complete(
                         &delta.status,
                         execution_live,
@@ -18756,6 +18876,30 @@ impl RunLifecycleService for AgenticRunLifecycleService {
 
     async fn stop_background_tasks_for_shutdown(&self, timeout: std::time::Duration) -> bool {
         self.stop_background_tasks_for_shutdown_impl(timeout).await
+    }
+
+    async fn stop_chat_action_before_admission(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        action_id: uuid::Uuid,
+    ) -> Result<bool, (StatusCode, Json<ErrorResponse>)> {
+        use astra_services::runs::RunAdmissionError;
+
+        self.run_engine
+            .store()
+            .stop_chat_action_before_admission(user_id, session_id, action_id)
+            .await
+            .map_err(|error| match error {
+                RunAdmissionError::SessionUnavailable => {
+                    error_response(StatusCode::NOT_FOUND, "Session not found")
+                }
+                RunAdmissionError::Unsupported => error_response(
+                    StatusCode::NOT_IMPLEMENTED,
+                    "Chat action stop is unavailable",
+                ),
+                _ => Self::durable_persist_error("chat action stop", error.to_string()),
+            })
     }
 
     async fn cancel_run(

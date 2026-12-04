@@ -368,6 +368,7 @@ fn scope_agent_event(
 /// stay identical across execution modes.
 pub(crate) fn map_stream_event(event: StreamEvent) -> Option<TuiAppEvent> {
     Some(match event {
+        StreamEvent::ChatActionAdmitted => return None,
         StreamEvent::SessionBound(session_id) => TuiAppEvent::SessionBound(session_id),
         StreamEvent::RunBound(run_id) => TuiAppEvent::RunBound(run_id),
         StreamEvent::RunModelOutcome {

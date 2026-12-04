@@ -13719,6 +13719,204 @@ async fn db_opening_wake_preserves_prebind_and_remote_guidance() {
     }
 }
 
+fn gated_chat_request(
+    llm: &GatedTerminalTestLlm,
+    message: &str,
+    session_id: &str,
+) -> ChatRequestData {
+    let mut request = prepared_test_request(message);
+    request.session_id = Some(session_id.to_string());
+    request.provider_runtime_authorized = true;
+    request.admitted_model_execution = None;
+    request.runtime_auth = Some(RuntimeAuthRequest {
+        authorization: "Bearer gated-test-provider".to_string(),
+    });
+    request.capability_descriptors =
+        Some(astra_services::runs::RuntimeCapabilityDescriptorsRequest {
+            model_gateway: Some(test_runtime_descriptor(
+                "gated-test-gateway",
+                "model_gateway",
+                &format!("{}/chat/completions", llm.base_url),
+            )),
+            ..Default::default()
+        });
+    request.execution_policy.skill_auto_route =
+        astra_services::runs::SkillAutoRouteExecutionPolicy::Disabled;
+    request
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
+async fn chat_action_admits_once_and_observes_the_canonical_result_after_disconnect() {
+    let pool = setup_lifecycle_run_db_it().await;
+    let user = format!("chat-action-user-{}", Uuid::new_v4());
+    let session = format!("chat-action-session-{}", Uuid::new_v4());
+    let run = RunStartIdempotency::chat_action_run_id(&user, &session, Uuid::new_v4());
+    crate::server::run::insert_active_run_session_fixture(&pool, &user, &session).await;
+    let service = db_backed_test_service(&pool, "chat-action-owner");
+    let llm = spawn_gated_terminal_test_llm().await;
+    let request = |fingerprint: &str| {
+        let mut request = gated_chat_request(&llm, "Recover this chat action.", &session);
+        request.run_start_idempotency = Some(
+            RunStartIdempotency::new(RunStartIdempotencyKind::ChatAction, &run, fingerprint)
+                .unwrap(),
+        );
+        request
+    };
+
+    let (first, concurrent) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(
+            service.stream_chat(user.clone(), request(&"12".repeat(32))),
+            service.stream_chat(user.clone(), request(&"12".repeat(32)))
+        )
+    })
+    .await
+    .expect("bounded concurrent start");
+    let (mut started, duplicate) = match (first, concurrent) {
+        (Ok(started), Err(duplicate)) | (Err(duplicate), Ok(started)) => (started, duplicate),
+        _ => panic!("exactly one original executor must win admission"),
+    };
+    assert_eq!(started.run_id, run);
+    assert_eq!(
+        duplicate.1.0.error_code.as_deref(),
+        Some("chat_action_admitted")
+    );
+    let live = started.event_rx.as_mut().expect("original stream");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = live.recv().await {
+            if event["type"] == "text_delta" {
+                assert_eq!(event["content"], "done");
+                return;
+            }
+        }
+        panic!("the original stream closed before its first delta");
+    })
+    .await
+    .expect("text must be available before the observer subscribes");
+    drop(started);
+    let changed = err(service
+        .stream_chat(user.clone(), request(&"34".repeat(32)))
+        .await);
+    assert_eq!(
+        changed.1.0.error_code.as_deref(),
+        Some("idempotency_mismatch")
+    );
+    let mut resumed = ok(service
+        .stream_run_live(run.clone(), user.clone(), 0, RunAttachmentMode::ChatAction)
+        .await);
+    let mut second = ok(service
+        .stream_run_live(run.clone(), user.clone(), 0, RunAttachmentMode::ChatAction)
+        .await);
+    async fn next_preview(stream: &mut ChatStreamRecord) -> Value {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let live = stream.event_rx.as_mut().expect("live observation");
+            while let Some(event) = live.recv().await {
+                if matches!(event["type"].as_str(), Some("text_snapshot" | "text_delta")) {
+                    return event;
+                }
+            }
+            panic!("observation closed before the preview update");
+        })
+        .await
+        .expect("active progress must be observable")
+    }
+    let (first_preview, second_preview) =
+        tokio::join!(next_preview(&mut resumed), next_preview(&mut second));
+    assert_eq!(first_preview["type"], "text_snapshot");
+    assert_eq!(first_preview["text"], "done");
+    assert_eq!(second_preview, first_preview);
+    let model_item_id = first_preview["model_item_id"]
+        .as_str()
+        .expect("physical model item");
+
+    // Exercise the observer fanout while the provider remains gated. Fill
+    // the preview, then reconnect at the cap before a new model item starts.
+    let filler = "x".repeat(128 * 1024);
+    let mut transferred = 4;
+    for content in [" more", filler.as_str()] {
+        let event = json!({"type":"text_delta", "run_id":run,
+            "model_item_id":model_item_id, "content":content});
+        {
+            let mut runs = service.runs.write().await;
+            let active = runs.get_mut(&run).unwrap();
+            push_active_run_live_event(active, event.clone());
+            active.live_tx.as_ref().unwrap().send(event).unwrap();
+        }
+        let (first, second_event) =
+            tokio::join!(next_preview(&mut resumed), next_preview(&mut second));
+        assert_eq!(first["type"], "text_delta");
+        assert_eq!(first["model_item_id"], model_item_id);
+        let sent = first["content"].as_str().unwrap();
+        assert!(content.starts_with(sent));
+        transferred += sent.len();
+        assert_eq!(second_event, first);
+    }
+    assert_eq!(transferred, 128 * 1024);
+    let mut reconnected = ok(service
+        .stream_run_live(run.clone(), user.clone(), 0, RunAttachmentMode::ChatAction)
+        .await);
+    let capped = next_preview(&mut reconnected).await;
+    assert_eq!(capped["type"], "text_snapshot");
+    assert_eq!(capped["model_item_id"], model_item_id);
+    assert_eq!(capped["text"].as_str().unwrap().len(), 128 * 1024);
+    let event = json!({"type":"text_delta", "run_id":run,
+        "model_item_id":"next-model-item", "content":"new message"});
+    {
+        let mut runs = service.runs.write().await;
+        let active = runs.get_mut(&run).unwrap();
+        push_active_run_live_event(active, event.clone());
+        active.live_tx.as_ref().unwrap().send(event).unwrap();
+    }
+    let (first, second_event, third) = tokio::join!(
+        next_preview(&mut resumed),
+        next_preview(&mut second),
+        next_preview(&mut reconnected)
+    );
+    assert_eq!(first["type"], "text_snapshot");
+    assert_eq!(first["model_item_id"], "next-model-item");
+    assert_eq!(first["text"], "new message");
+    assert_eq!(second_event, first);
+    assert_eq!(third, first);
+    drop(second);
+    drop(reconnected);
+    assert_eq!(llm.requests.load(Ordering::SeqCst), 1);
+
+    llm.release_blocked.notify_one();
+    let events = tokio::time::timeout(Duration::from_secs(20), collect_chat_stream(resumed))
+        .await
+        .expect("canonical result should settle");
+    let projected =
+        crate::server::run::handlers::transform_stream_run_events_for_client(&run, events);
+    let terminal = projected
+        .iter()
+        .find(|event| event["type"] == "run_finished")
+        .unwrap();
+    assert_eq!(terminal["status"], "completed");
+    assert_eq!(terminal["tool_ledger_receipt"]["run_id"], run);
+    let reader = db_backed_test_service(&pool, "chat-action-observer");
+    let cold = ok(reader
+        .stream_run_live(run.clone(), user.clone(), 0, RunAttachmentMode::ChatAction)
+        .await);
+    let cold = crate::server::run::handlers::transform_stream_run_events_for_client(
+        &run,
+        collect_chat_stream(cold).await,
+    );
+    assert!(
+        cold.iter()
+            .any(|event| event["type"] == "text_done" && event["full_text"] == "done")
+    );
+    assert_eq!(
+        cold.iter()
+            .filter(|event| event["type"] == "run_finished")
+            .count(),
+        1
+    );
+    assert_eq!(llm.requests.load(Ordering::SeqCst), 1);
+    assert!(service.drain_background_tasks(Duration::from_secs(5)).await);
+    cleanup_lifecycle_run_fixture(&pool, &user, &run).await;
+    crate::server::run::cleanup_run_session_fixture(&pool, &user, &session).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
 async fn db_multi_user_sessions_keep_provider_capacity_isolated_and_reusable() {
@@ -13751,27 +13949,8 @@ async fn db_multi_user_sessions_keep_provider_capacity_isolated_and_reusable() {
     );
     let llm = spawn_gated_terminal_test_llm().await;
 
-    let authorized_request = |message: &str, session_id: &str| {
-        let mut request = prepared_test_request(message);
-        request.session_id = Some(session_id.to_string());
-        request.provider_runtime_authorized = true;
-        request.admitted_model_execution = None;
-        request.runtime_auth = Some(RuntimeAuthRequest {
-            authorization: "Bearer gated-test-provider".to_string(),
-        });
-        request.capability_descriptors =
-            Some(astra_services::runs::RuntimeCapabilityDescriptorsRequest {
-                model_gateway: Some(test_runtime_descriptor(
-                    "gated-test-gateway",
-                    "model_gateway",
-                    &format!("{}/chat/completions", llm.base_url),
-                )),
-                ..Default::default()
-            });
-        request.execution_policy.skill_auto_route =
-            astra_services::runs::SkillAutoRouteExecutionPolicy::Disabled;
-        request
-    };
+    let authorized_request =
+        |message: &str, session_id: &str| gated_chat_request(&llm, message, session_id);
 
     let blocked_stream = ok(tokio::time::timeout(
         Duration::from_secs(5),
@@ -22792,6 +22971,7 @@ fn active_run_live_event_projection_excludes_transient_agent_activity() {
         input_wake: tokio::sync::watch::channel(-1).0,
         guidance_wake: tokio::sync::watch::channel(-1).0,
         live_tx: None,
+        live_text: None,
         attached_event_tx: None,
         waiting_for: None,
         execution_live: true,
@@ -23240,6 +23420,7 @@ fn merge_cancelled_run_events_preserves_order_and_usage() {
         input_wake: tokio::sync::watch::channel(-1).0,
         guidance_wake: tokio::sync::watch::channel(-1).0,
         live_tx: None,
+        live_text: None,
         attached_event_tx: None,
         waiting_for: None,
         execution_live: false,

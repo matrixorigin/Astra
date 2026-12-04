@@ -552,6 +552,63 @@ Actual append/durability failures, uncertain settlement and invalid continuation
 still fail closed. The stdio app-server requires durable local thread
 continuation and rejects this policy before admitting a turn.
 
+## Recovering a stdio chat action
+
+A frontend can submit a bound chat turn with a version 4 `actionId` and the
+`chatActionScope` from `initialize`, passed as `actionScope`. App-server
+offers this capability when it can bind the configured API and a Server-issued
+account. It uses the action ID for its RPC turn and passes it to `POST /chat/stream`.
+Pass the same scope to `thread/start` or `thread/resume` when binding a Session
+for that action.
+An admitted Run is keyed by the authenticated user, Session, and action. The
+Server compares the request with the existing admission and accepts at most one
+executor. Workspace observations such as Git branch and dirty state may change
+between attempts. The winner retains the context that arrived with its request.
+
+The frontend owns its local outbox. It saves each queued draft before dispatch
+and keeps its frozen input, scope, and action ID until the Server confirms settlement.
+After a process restart it invokes `turn/observe` with the original `threadId`
+with the same `actionId` and `actionScope`. When the current account or API
+differs, the action remains pending. App-server uses the existing durable Run
+stream and its cursor. `turn/admitted` confirms the binding, `turn/status` reports connection
+or stop progress, and `turn/completed` carries the Run result. A
+`turn/deferred` notification retires a local attempt while keeping its action
+pending. An action that is not yet visible may be resubmitted under the same ID.
+
+Reconnect uses a read-only stream. Indexed terminal facts and final text can be
+replayed across Server owners. The owner pod can also supply a bounded live
+text preview without storing token deltas. A pending Stop targets the exact Run
+once the Server establishes its binding. If the action has no visible Run yet,
+`DELETE /chat/actions/{action_id}?session_id=…` can record Stop in the existing
+opening key. A delayed admission rolls back when Stop won that key. The
+frontend confirms cancellation after receiving the scoped receipt and continues
+trying when the result remains uncertain. An incomplete tool ledger leaves
+the related effects unconfirmed while the recovered answer remains available.
+The live preview belongs to the current `model_item_id`: an initial snapshot
+replaces that item and subsequent updates carry only new text. A new model
+item replaces the preview, and reconnect starts with a fresh snapshot. Preview
+text that could contain private or tool markup is deferred until the canonical
+answer and tool facts settle. The completed structured answer preserves the
+Server's recorded text verbatim, including literal markup. The local
+continuation keeps that same answer and its introductory prose. Neither
+preview updates nor their cursor are stored in SQL.
+
+A scoped thread resume binds the authenticated Server Session before its first
+turn or after history exists. The Server loads canonical Context when it admits
+the next action. Observation and Stop use the action's Server scope separately
+from local execution. A local continuation write failure is reported as an
+error notification and requests a thread refresh while retaining the confirmed
+Server result. After refresh, a scoped action can use canonical Server Context
+while its local continuation is unreadable. The local projection stays intact
+until its continuation can be verified. The direct stream settles a matching
+Run terminal after the HTTP response confirms the original action. A matching
+Run's recorded `text_done` and available Run usage can be delivered even when
+the later execution-summary frame is lost. The app-server publishes the
+recorded output before the terminal notification and requests a thread refresh
+when local output delivery is uncertain.
+If the receipt or terminal is unavailable, observation uses the original action
+key and the durable stream.
+
 ## User-facing diagnostics
 
 The stdio app-server forwards system diagnostics as `warning` notifications

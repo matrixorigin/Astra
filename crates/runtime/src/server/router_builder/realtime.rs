@@ -184,6 +184,10 @@ pub(super) fn add_routes(router: Router<AppState>) -> Router<AppState> {
                 )),
         )
         .route(
+            "/chat/actions/{action_id}",
+            delete(crate::server::run::handlers::stop_chat_action_handler),
+        )
+        .route(
             "/chat/runs/{run_id}",
             get(crate::server::run::handlers::get_run_status_handler)
                 .delete(crate::server::run::handlers::delete_run_handler),

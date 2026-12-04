@@ -185,6 +185,7 @@ fn build_turn_stream_params<'a>(
         }
     }
     ChatTurnParams {
+        client_action_id: None,
         api: input
             .admitted_server_turn
             .map_or(input.api, |turn| &turn.api),

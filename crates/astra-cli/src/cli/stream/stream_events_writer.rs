@@ -428,7 +428,7 @@ fn event_to_json(event: &StreamEvent, owner: &StreamEventOwner) -> String {
             "type": "stream_gap",
             "explain_analyze_recovered": false,
         }),
-        StreamEvent::VerdictReport(_) => {
+        StreamEvent::VerdictReport(_) | StreamEvent::ChatActionAdmitted => {
             serde_json::json!({"type": "ignored"})
         }
         StreamEvent::Compaction(event) => {

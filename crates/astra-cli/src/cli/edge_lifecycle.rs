@@ -198,7 +198,7 @@ thread_local! {
 }
 
 /// Returns `delay_secs` with a random jitter in [0, 500] ms.
-fn jitter(delay: Duration) -> Duration {
+pub(crate) fn jitter(delay: Duration) -> Duration {
     edge_lifecycle().jitter(delay)
 }
 

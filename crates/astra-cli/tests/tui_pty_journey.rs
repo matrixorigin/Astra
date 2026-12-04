@@ -72,6 +72,16 @@ impl PtyAstra {
         access_token: &str,
         launch_args: &[&str],
     ) -> Self {
+        Self::spawn_with_env(home, api_url, access_token, launch_args, &[])
+    }
+
+    fn spawn_with_env(
+        home: &std::path::Path,
+        api_url: &str,
+        access_token: &str,
+        launch_args: &[&str],
+        extra_env: &[(&str, &std::ffi::OsStr)],
+    ) -> Self {
         let size = Winsize {
             ws_row: 30,
             ws_col: 100,
@@ -109,6 +119,7 @@ impl PtyAstra {
             .env_remove("ASTRA_CLI_CREDENTIALS_DIR")
             .env_remove("TMUX")
             .env_remove("ZELLIJ_SESSION_NAME")
+            .envs(extra_env.iter().copied())
             .stdin(Stdio::from(stdin))
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(slave));
@@ -2832,6 +2843,62 @@ async fn session_status_shortcut_keeps_the_draft_until_the_user_sends_it() {
     astra.wait_for("(turn 2)", UI_TRANSITION_TIMEOUT);
     assert_eq!(mock.received_requests()[1]["message"], "continue from here");
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_uses_the_cleaned_ordinary_root_answer() {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_answer(
+        axum::Router::new(),
+        "Visible completed answer.<think>private draft</think>",
+    )
+    .await
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let bin = home.path().join("clipboard-bin");
+    std::fs::create_dir(&bin).unwrap();
+    let clipboard = bin.join("wl-copy");
+    std::fs::write(
+        &clipboard,
+        "#!/bin/sh\nexec /bin/cat > \"$HOME/copied-answer\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&clipboard, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+    let path =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited_path)))
+            .unwrap();
+    let mut astra = PtyAstra::spawn_with_env(
+        home.path(),
+        &mock.base_url,
+        "pty-journey-token",
+        &["--model", "mock-model"],
+        &[
+            ("PATH", path.as_os_str()),
+            ("WAYLAND_DISPLAY", OsStr::new("test")),
+        ],
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Report the saved result.");
+    astra.wait_for("Sending", UI_TRANSITION_TIMEOUT);
+    mock.release_held_response();
+    astra.wait_for("Visible completed answer.", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    let screen = astra.current_screen();
+    assert!(screen.contains("Visible completed answer."), "{screen}");
+    assert!(!screen.contains("private draft"), "{screen}");
+    astra.paste_and_submit("/copy");
+    astra.wait_for("Copied ", UI_TRANSITION_TIMEOUT);
+    assert_eq!(
+        std::fs::read(home.path().join("copied-answer")).unwrap(),
+        b"Visible completed answer."
+    );
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }
