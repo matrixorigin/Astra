@@ -33,7 +33,7 @@ this does not wait for workspace provisioning or selection.
   `astra auth status --json` emits the versioned non-secret session state for tools.
 - `astra auth workspace` chooses a workspace; `--clear` removes the local choice.
 - `astra model list` lists the server-governed model offerings.
-- `astra logout` revokes this native session and removes local authorization.
+- `astra logout` removes the local credentials and asks UC to revoke this device’s session. If UC cannot confirm revocation, or the device is lost, ask your deployment administrator to revoke the device’s Astra CLI offline session. Running logout again after the local credentials have been removed cannot retry that request.
 
 In the workbench, select a Genesis model with `/model`. When Genesis declares
 Chat Completions effort control, the picker offers the model default and the
@@ -46,6 +46,23 @@ workspace choice; workspace-scoped MOI operations still require an explicit
 selection and the normal server-side IAM decision. Login does not perform a paid
 model request or require a positive balance. Invalid default-model configuration
 does reject login preparation, without replacing an existing local session.
+
+## How long sign-in lasts
+
+When your MOI deployment enables offline access for Astra CLI, both browser
+and device-code sign-in request it automatically. Device-code sign-in still
+requires approving the device in your browser. Under the 7-day idle and
+30-day maximum policy, a successful refresh restarts the idle timer. The
+30-day limit runs from sign-in. Closing Astra or putting the computer to sleep
+does not by itself end the session. Run `astra login` again if the session
+expires or is revoked. Updating Astra keeps the existing credentials and
+deadlines. To obtain offline access for a previous online sign-in, log in again.
+
+If browser sign-in is cancelled or times out while exchanging the authorization
+code, Astra briefly waits for that exchange and attempts to revoke a grant it
+receives. If the outcome cannot be confirmed, the existing local sign-in is
+preserved. Contact your administrator to check for an unused Astra CLI
+authorization before signing in again. Astra does not resend the original code.
 
 ## Sign in from a headless terminal
 
@@ -95,7 +112,7 @@ UC binds the browser identity to the original device session; Keycloak owns the
 single final approval/denial and the resulting grant. Existing browser SSO does
 not approve a device automatically. Each approved terminal gets an independent
 native session and then uses the existing refresh, logout and moi-cli credential
-helper. This feature does not extend the deployment's session lifetimes.
+helper. Browser and device sign-in follow the same [deployment policy](#how-long-sign-in-lasts).
 
 ## Credential ownership
 
