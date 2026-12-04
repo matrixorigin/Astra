@@ -3,8 +3,6 @@ use astra_services::auth::uc::UcDiscovery;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -94,11 +92,6 @@ async fn authorization_response(
     Ok(grant)
 }
 
-#[derive(Deserialize)]
-struct OAuthError {
-    error: String,
-}
-
 struct PollPolicy {
     interval: Duration,
     delay: Duration,
@@ -168,7 +161,7 @@ async fn exchange(
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
         return Err(TOKEN_UNCONFIRMED.into());
     }
-    let error: OAuthError = native::bounded_json(response)
+    let error: super::OAuthError = native::bounded_json(response)
         .await
         .map_err(|_| TOKEN_UNCONFIRMED.to_string())?;
     match error.error.as_str() {
@@ -179,32 +172,6 @@ async fn exchange(
         "expired_token" => Err(EXPIRED.into()),
         _ => Err("UC rejected device sign-in. Start again; no local session was changed.".into()),
     }
-}
-
-async fn settle_in_flight<F>(
-    mut request: Pin<&mut F>,
-    interrupt: &mut super::LoginInterrupt,
-    mut stopped: bool,
-) -> (bool, Result<PollResponse, String>)
-where
-    F: Future<Output = Result<PollResponse, String>>,
-{
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let result = if stopped {
-        tokio::time::timeout_at(deadline, &mut request).await
-    } else {
-        tokio::select! {
-            result = tokio::time::timeout_at(deadline, &mut request) => result,
-            _ = interrupt.recv() => {
-                stopped = true;
-                tokio::time::timeout_at(deadline, &mut request).await
-            }
-        }
-    };
-    (
-        stopped,
-        result.unwrap_or_else(|_| Err(TOKEN_UNCONFIRMED.into())),
-    )
 }
 
 async fn poll(
@@ -247,11 +214,11 @@ async fn poll(
             biased;
             _ = interrupt.recv() => {
                 if !started.load(Ordering::SeqCst) { return Err(STOPPED.into()); }
-                settle_in_flight(request.as_mut(), interrupt, true).await
+                super::settle_in_flight(request.as_mut(), interrupt, true, TOKEN_UNCONFIRMED).await
             },
             _ = tokio::time::sleep_until(deadline) => {
                 if !started.load(Ordering::SeqCst) { return Err(grant.deadline_error()); }
-                settle_in_flight(request.as_mut(), interrupt, false).await
+                super::settle_in_flight(request.as_mut(), interrupt, false, TOKEN_UNCONFIRMED).await
             },
             result = &mut request => (false, result),
         };

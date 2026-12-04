@@ -58,6 +58,12 @@ does not by itself end the session. Run `astra login` again if the session
 expires or is revoked. Updating Astra keeps the existing credentials and
 deadlines. To obtain offline access for a previous online sign-in, log in again.
 
+If browser sign-in is cancelled or times out while exchanging the authorization
+code, Astra briefly waits for that exchange and attempts to revoke a grant it
+receives. If the outcome cannot be confirmed, the existing local sign-in is
+preserved. Contact your administrator to check for an unused Astra CLI
+authorization before signing in again. Astra does not resend the original code.
+
 ## Sign in from a headless terminal
 
 On a server, container, remote shell or other machine without a browser, select
