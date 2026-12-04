@@ -20752,6 +20752,252 @@ fn authorized_edge_dispatch_request() -> astra_services::runs::ChatRequestData {
     request
 }
 
+#[tokio::test]
+async fn provider_edge_workspace_uses_registered_root_for_rootless_binding() {
+    let pool = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    pool.commit_authenticated_reconnect(
+        pool.begin_reconnect("edge-owner", "runner-r1"),
+        "edge-owner",
+        "runner-r1",
+        None,
+        Some("/runner/workspace".into()),
+        None,
+        Some("workspace-1".into()),
+        None,
+        None,
+        None,
+        Some("moi".into()),
+        tx,
+    );
+    let service = test_service().with_edge_connection_pool(pool);
+    let mut request = authorized_edge_dispatch_request();
+    request.provider_run_owner = Some(astra_services::runs::ProviderRunOwner {
+        provider_id: "moi".into(),
+        provider_scope_id: "workspace-1".into(),
+    });
+    let workspace = request.workspace_binding.as_mut().unwrap();
+    workspace.root = None;
+    workspace.source = None;
+    service
+        .resolve_provider_edge_workspace(&mut request)
+        .await
+        .expect("resolve registered workspace");
+    assert_eq!(
+        request.workspace_binding.unwrap().root.as_deref(),
+        Some("/runner/workspace")
+    );
+}
+
+#[tokio::test]
+async fn provider_edge_workspace_resolution_does_not_cross_workspace_scope() {
+    let pool = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    pool.commit_authenticated_reconnect(
+        pool.begin_reconnect("edge-owner", "runner-r1"),
+        "edge-owner",
+        "runner-r1",
+        None,
+        Some("/private/other".into()),
+        None,
+        Some("workspace-other".into()),
+        None,
+        None,
+        None,
+        Some("moi".into()),
+        tx,
+    );
+    let service = test_service().with_edge_connection_pool(pool);
+    let mut request = authorized_edge_dispatch_request();
+    request.provider_run_owner = Some(astra_services::runs::ProviderRunOwner {
+        provider_id: "moi".into(),
+        provider_scope_id: "workspace-1".into(),
+    });
+    let workspace = request.workspace_binding.as_mut().unwrap();
+    workspace.root = None;
+    workspace.source = None;
+    let (status, _) = service
+        .resolve_provider_edge_workspace(&mut request)
+        .await
+        .expect_err("another workspace must not supply a root");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(request.workspace_binding.unwrap().root.is_none());
+}
+
+#[tokio::test]
+async fn provider_edge_workspace_resolution_preserves_explicit_root() {
+    let service = test_service();
+    let mut request = authorized_edge_dispatch_request();
+    service
+        .resolve_provider_edge_workspace(&mut request)
+        .await
+        .expect("explicit binding is unchanged");
+    assert_eq!(
+        request.workspace_binding.unwrap().root.as_deref(),
+        Some("/workspace")
+    );
+}
+
+#[tokio::test]
+async fn provider_edge_workspace_resolution_preserves_file_authority() {
+    use astra_services::runs::WorkspaceAuthorityRequest;
+    let pool = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    pool.commit_authenticated_reconnect(
+        pool.begin_reconnect("edge-owner", "runner-r1"),
+        "edge-owner",
+        "runner-r1",
+        None,
+        Some("/runner/workspace".into()),
+        None,
+        Some("workspace-1".into()),
+        None,
+        None,
+        None,
+        Some("moi".into()),
+        tx,
+    );
+    let service = test_service().with_edge_connection_pool(pool);
+    let registry = astra_runtime_env::ToolRegistry::builtins();
+    for authority in [
+        WorkspaceAuthorityRequest::ReadWrite,
+        WorkspaceAuthorityRequest::ReadOnly,
+    ] {
+        let mut request = authorized_edge_dispatch_request();
+        request.provider_run_owner = Some(astra_services::runs::ProviderRunOwner {
+            provider_id: "moi".into(),
+            provider_scope_id: "workspace-1".into(),
+        });
+        let workspace = request.workspace_binding.as_mut().unwrap();
+        workspace.root = None;
+        workspace.source = None;
+        workspace.authority = Some(authority);
+        service
+            .resolve_provider_edge_workspace(&mut request)
+            .await
+            .unwrap();
+        let (workspace, executor) =
+            resolve_request_execution_bindings(&request, Path::new("/server/scratch"));
+        assert_eq!(workspace.cwd.as_deref(), Some("/runner/workspace"));
+        let binding = crate::server::tool_binding_projection::runtime_environment_binding_for_parts(
+            "write_file",
+            &workspace,
+            &executor,
+            Some(astra_runtime_env::RuntimeBinding::host_process("runner")),
+            &crate::server::tool_execution_binding::ToolPolicySnapshot::default(),
+            &registry,
+        );
+        assert!(binding.capabilities.workspace.readable);
+        let write = astra_runtime_env::CapabilityResolver.check_tool(
+            &registry,
+            "write_file",
+            &binding.capabilities,
+        );
+        assert_eq!(
+            write.is_ok(),
+            authority == WorkspaceAuthorityRequest::ReadWrite
+        );
+    }
+}
+
+#[tokio::test]
+async fn provider_edge_workspace_resolution_leaves_other_bindings_unchanged() {
+    for case in ["native", "ledger", "server", "source"] {
+        let mut request = authorized_edge_dispatch_request();
+        request.provider_run_owner = Some(astra_services::runs::ProviderRunOwner {
+            provider_id: "moi".into(),
+            provider_scope_id: "workspace-1".into(),
+        });
+        let workspace = request.workspace_binding.as_mut().unwrap();
+        workspace.root = None;
+        workspace.source = None;
+        match case {
+            "native" => request.provider_runtime_authorized = false,
+            "ledger" => {
+                request.executor_binding.as_mut().unwrap().transport =
+                    Some(astra_services::runs::ToolTransportKindRequest::EdgeLedger)
+            }
+            "server" => {
+                workspace.kind = astra_services::runs::WorkspaceBindingRequestKind::ServerSandbox
+            }
+            "source" => {
+                workspace.source = Some(astra_services::runs::WorkspaceSourceRequest::EdgePath {
+                    path: "/explicit/source".into(),
+                })
+            }
+            _ => unreachable!(),
+        }
+        let before = serde_json::to_value(&request.workspace_binding).unwrap();
+        test_service()
+            .resolve_provider_edge_workspace(&mut request)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&request.workspace_binding).unwrap(),
+            before,
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
+async fn provider_edge_workspace_resolves_cross_pod_registration_on_matrixone() {
+    use astra_services::multi_agent::EdgeRegistryService;
+    let db = setup_lifecycle_run_db_it().await;
+    let registry = Arc::new(astra_services::DatabaseEdgeRegistryService::from_shared(
+        &db,
+    ));
+    let workspace = Uuid::new_v4().to_string();
+    let user = Uuid::new_v4().to_string();
+    let edge = Uuid::new_v4().to_string();
+    let lease = registry
+        .register_or_update_with_lease(
+            &user,
+            &edge,
+            "cross-pod",
+            None,
+            Some("/runner/cross-pod"),
+            None,
+            Some(&workspace),
+        )
+        .await
+        .unwrap();
+    assert!(registry.finalize_registration(&lease).await.unwrap());
+    assert!(registry.release_registration(&lease).await.unwrap());
+    let service = test_service().with_edge_registry_service(registry);
+    let mut request = authorized_edge_dispatch_request();
+    request.provider_run_owner = Some(astra_services::runs::ProviderRunOwner {
+        provider_id: "moi".into(),
+        provider_scope_id: workspace,
+    });
+    request.executor_binding.as_mut().unwrap().executor_id = Some(edge);
+    request.workspace_binding.as_mut().unwrap().root = None;
+    request.workspace_binding.as_mut().unwrap().source = None;
+    service
+        .resolve_provider_edge_workspace(&mut request)
+        .await
+        .unwrap();
+    assert_eq!(
+        request.workspace_binding.as_ref().unwrap().root.as_deref(),
+        Some("/runner/cross-pod")
+    );
+    request
+        .provider_run_owner
+        .as_mut()
+        .unwrap()
+        .provider_scope_id = "other-workspace".into();
+    request.workspace_binding.as_mut().unwrap().root = None;
+    assert_eq!(
+        service
+            .resolve_provider_edge_workspace(&mut request)
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
 fn edge_runtime_advertisement(edge_agent_id: &str, process_authorization_v1: bool) -> Value {
     let registry = astra_runtime_env::ToolRegistry::builtins();
     let binding = astra_runtime_env::RunBinding::resolve(

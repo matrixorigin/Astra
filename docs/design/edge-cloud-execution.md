@@ -165,6 +165,16 @@ distinct authorities. Admission must bind the authenticated principal to the
 declared user, workspace, and Edge identity; a self-reported identity cannot
 override the authenticated binding.
 
+Provider-authorized WebSocket runs may select an Edge workspace without an
+explicit root. Before deriving the tool surface, the Server resolves that root
+from the selected Runner's live authenticated registration in the provider's
+workspace scope, or the same workspace-scoped durable registry used for
+cross-pod dispatch. Missing registrations or roots reject admission; they never
+select the Server filesystem or a legacy Edge profile's cwd. Explicit roots,
+workspace authority, native Session selection and callback-ledger bindings keep
+their existing contracts. Resolution supplies a path, not a dispatch grant:
+the existing provider authorization and Runner path checks still apply.
+
 Connection publication follows these invariants:
 
 - authentication succeeds and its acknowledgement is delivered before the

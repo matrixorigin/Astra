@@ -9345,6 +9345,96 @@ impl AgenticRunLifecycleService {
         Ok(())
     }
 
+    // MOI deliberately leaves a self-hosted Runner root unspecified. Resolve
+    // it from that authenticated Runner's registration in the verified
+    // workspace, never from model output or an unrelated edge profile.
+    async fn resolve_provider_edge_workspace(
+        &self,
+        request: &mut ChatRequestData,
+    ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+        if !request.provider_runtime_authorized {
+            return Ok(());
+        }
+        let Some(binding) = request.workspace_binding.as_ref() else {
+            return Ok(());
+        };
+        if !matches!(
+            binding.kind,
+            astra_services::runs::WorkspaceBindingRequestKind::EdgeWorkspace
+        ) || binding.root.is_some()
+            || binding.source.is_some()
+        {
+            return Ok(());
+        }
+        let Some(executor) = request.executor_binding.as_ref() else {
+            return Ok(());
+        };
+        if !matches!(
+            executor.kind,
+            astra_services::runs::ExecutorBindingRequestKind::EdgeAgent
+        ) || !matches!(
+            executor.transport,
+            Some(
+                astra_services::runs::ToolTransportKindRequest::EdgeWs
+                    | astra_services::runs::ToolTransportKindRequest::EdgeWsAuthorized
+            )
+        ) {
+            return Ok(());
+        }
+        let Some(executor_id) = executor.executor_id.as_deref().filter(|id| !id.is_empty()) else {
+            return Ok(());
+        };
+        let Some(owner) = request
+            .provider_run_owner
+            .as_ref()
+            .filter(|owner| !owner.provider_scope_id.is_empty())
+        else {
+            return Ok(());
+        };
+        let scope_id = owner.provider_scope_id.as_str();
+        let local = self.edge_connection_pool.as_ref().and_then(|pool| {
+            pool.find_provider_edge(executor_id, owner)
+                .map(|(_, edge)| edge.workspace_dir)
+        });
+        let root = match local {
+            Some(root) => root,
+            None => match self.edge_registry_service.as_ref() {
+                Some(registry) => registry
+                    .find_by_agent_id_and_workspace(executor_id, Some(scope_id))
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(
+                            target: "astra_runtime::run_lifecycle",
+                            executor_id,
+                            workspace_id = scope_id,
+                            error = %error,
+                            "Runner workspace lookup failed"
+                        );
+                        error_response_coded(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "Runner workspace lookup failed".to_string(),
+                            "runtime_executor_unavailable",
+                        )
+                    })?
+                    .and_then(|record| record.worktree_path),
+                None => None,
+            },
+        };
+        let root = root.filter(|path| !path.trim().is_empty()).ok_or_else(|| {
+            error_response_coded(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Runner workspace is unavailable".to_string(),
+                "runtime_executor_unavailable",
+            )
+        })?;
+        request
+            .workspace_binding
+            .as_mut()
+            .expect("binding checked above")
+            .root = Some(root);
+        Ok(())
+    }
+
     fn runtime_edge_dispatch_authorization_context(
         request: &ChatRequestData,
     ) -> Result<Option<Arc<astra_services::runs::RuntimeEdgeDispatchAuthorizationContext>>, String>
@@ -16275,6 +16365,7 @@ impl AgenticRunLifecycleService {
             .validate_request_constraints(&user_id, &request)
             .await?;
         let mut request = request;
+        self.resolve_provider_edge_workspace(&mut request).await?;
         Self::install_agent_binding_runtime_forward_headers(&mut request)?;
         if let Some(create_session) = create_session {
             if request.session_id.is_some() {
