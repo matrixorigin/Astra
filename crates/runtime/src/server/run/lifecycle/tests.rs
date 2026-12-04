@@ -20786,11 +20786,17 @@ pub(crate) async fn admitted_provider_runner_parent(
         .as_mut()
         .unwrap()
         .endpoint_url = endpoint.to_string();
-    let NewRunPreparation::Owned { execution, .. } = service
-        .prepare_new_owned_execution("other-provider-account".into(), request, None, false, None)
-        .await
-        .unwrap()
-    else {
+    // This fixture prepares multiple owned Runs inside one test future.
+    // Keep the existing large lifecycle future off the test thread's stack.
+    let NewRunPreparation::Owned { execution, .. } = Box::pin(service.prepare_new_owned_execution(
+        "other-provider-account".into(),
+        request,
+        None,
+        false,
+        None,
+    ))
+    .await
+    .unwrap() else {
         panic!("expected owned admission")
     };
     (
@@ -20975,10 +20981,21 @@ async fn provider_runner_admission_rejects_registry_only_cross_pod_registration_
         .as_mut()
         .unwrap()
         .provider_scope_id = workspace;
-    request.executor_binding.as_mut().unwrap().executor_id = Some(edge);
+    request.executor_binding.as_mut().unwrap().executor_id = Some(edge.clone());
+    let descriptor = request
+        .capability_descriptors
+        .as_mut()
+        .unwrap()
+        .edge_agent
+        .as_mut()
+        .unwrap();
+    descriptor.id = edge.clone();
+    descriptor
+        .metadata
+        .insert("executor_id".into(), json!(edge));
     request.admitted_model_execution = None;
     let error = service.create_run(user, request).await.unwrap_err();
-    assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE, "{:?}", error.1.0);
     assert_eq!(
         error.1.0.error_code.as_deref(),
         Some("runtime_executor_unavailable")
