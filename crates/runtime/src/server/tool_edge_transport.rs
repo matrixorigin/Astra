@@ -44,6 +44,16 @@ pub(crate) async fn execute_edge_bound(
     if matches!(request.executor.status, ExecutorStatus::Offline) {
         return edge_unavailable_result(&request, binding);
     }
+    if request.provider_runner_registration_required
+        && request.provider_runner_registration.is_none()
+    {
+        return edge_admission_rejected_result(
+            &request,
+            binding,
+            "provider-registration",
+            "the admitted provider Runner connection is unavailable",
+        );
+    }
     // Ledger work belongs to the CLI callback lane. Never substitute a
     // registered runner or durable relay when that selected lane is absent.
     if request.executor.transport == ToolTransportKind::EdgeLedger {
@@ -99,6 +109,7 @@ pub(crate) async fn execute_edge_bound(
     // after either endpoint reconnects. Once it may have dispatched, never
     // fall through to another transport and duplicate an external effect.
     if !plan.requires_live_provider_interaction()
+        && request.provider_runner_registration.is_none()
         && !matches!(
             plan.approved_bash_write().map(|scope| &scope.authority),
             Some(astra_turn_types::ProtectedBashWriteAuthority::ProviderRegistration { .. })
@@ -135,6 +146,10 @@ pub(crate) async fn execute_edge_bound(
                 diagnostics.push(format!("edge-dispatch: {reason}"));
             }
         }
+    } else if request.provider_runner_registration.is_some() {
+        diagnostics.push(
+            "edge-dispatch: admitted provider registration requires its live websocket".into(),
+        );
     } else if plan.requires_live_provider_interaction() {
         diagnostics
             .push("edge-dispatch: collaborator stage requires live websocket delivery".to_string());
@@ -307,46 +322,71 @@ async fn try_edge_websocket(
     let pinned;
     let cross_owner;
     let unpinned;
-    let (candidates, edge_owner_user_id) = if let Some((provider, owner)) = provider_scope {
-        let Some(agent_id) = selected_executor else {
-            return EdgeTransportAttempt::Unavailable("executor_binding_missing");
-        };
-        let Some(edge) = pool.find_user_edge_by_agent_and_workspace(
-            owner,
-            agent_id,
-            Some(&provider.provider_scope_id),
-        ) else {
-            return EdgeTransportAttempt::Unavailable("no_connected_edge");
-        };
-        if edge.provider_id.as_deref() != Some(provider.provider_id.as_str()) {
-            return EdgeTransportAttempt::AdmissionRejected(
-                "selected Runner provider changed after approval".into(),
-            );
-        }
-        pinned = edge;
-        (std::slice::from_ref(&pinned), owner.as_str())
-    } else if let Some(agent_id) = selected_executor {
-        if let Some(edge) = pool.find_user_edge_by_agent_and_workspace(
-            &request.user_id,
-            agent_id,
-            requesting_workspace_id,
-        ) {
+    let (candidates, edge_owner_user_id) =
+        if let Some(registration) = request.provider_runner_registration.as_ref() {
+            let edge = &registration.connection;
+            if selected_executor != Some(edge.edge_agent_id.as_str())
+                || edge.provider_id.as_deref() != Some(registration.provider.provider_id.as_str())
+                || edge.workspace_id.as_deref()
+                    != Some(registration.provider.provider_scope_id.as_str())
+                || requesting_workspace_id
+                    .is_some_and(|scope| scope != registration.provider.provider_scope_id)
+                || provider_scope.is_some_and(|(provider, owner)| {
+                    provider != &registration.provider || owner != &registration.connection_user_id
+                })
+            {
+                return EdgeTransportAttempt::AdmissionRejected(
+                    "provider Runner registration does not match the admitted invocation".into(),
+                );
+            }
+            // Keep the exact admitted incarnation. Delivery's existing
+            // expected_connection fence rejects reconnects, including those that
+            // happen while the current provider authorization callback is running.
+            pinned = edge.clone();
+            (
+                std::slice::from_ref(&pinned),
+                registration.connection_user_id.as_str(),
+            )
+        } else if let Some((provider, owner)) = provider_scope {
+            let Some(agent_id) = selected_executor else {
+                return EdgeTransportAttempt::Unavailable("executor_binding_missing");
+            };
+            let Some(edge) = pool.find_user_edge_by_agent_and_workspace(
+                owner,
+                agent_id,
+                Some(&provider.provider_scope_id),
+            ) else {
+                return EdgeTransportAttempt::Unavailable("no_connected_edge");
+            };
+            if edge.provider_id.as_deref() != Some(provider.provider_id.as_str()) {
+                return EdgeTransportAttempt::AdmissionRejected(
+                    "selected Runner provider changed after approval".into(),
+                );
+            }
             pinned = edge;
-            (std::slice::from_ref(&pinned), request.user_id.as_str())
-        } else if requesting_workspace_id.is_some()
-            && let Some((owner, edge)) =
-                pool.find_edge_by_agent_id(agent_id, requesting_workspace_id)
-        {
-            pinned = edge;
-            cross_owner = owner;
-            (std::slice::from_ref(&pinned), cross_owner.as_str())
+            (std::slice::from_ref(&pinned), owner.as_str())
+        } else if let Some(agent_id) = selected_executor {
+            if let Some(edge) = pool.find_user_edge_by_agent_and_workspace(
+                &request.user_id,
+                agent_id,
+                requesting_workspace_id,
+            ) {
+                pinned = edge;
+                (std::slice::from_ref(&pinned), request.user_id.as_str())
+            } else if requesting_workspace_id.is_some()
+                && let Some((owner, edge)) =
+                    pool.find_edge_by_agent_id(agent_id, requesting_workspace_id)
+            {
+                pinned = edge;
+                cross_owner = owner;
+                (std::slice::from_ref(&pinned), cross_owner.as_str())
+            } else {
+                return EdgeTransportAttempt::Unavailable("no_connected_edge");
+            }
         } else {
-            return EdgeTransportAttempt::Unavailable("no_connected_edge");
-        }
-    } else {
-        unpinned = pool.get_user_edges(&request.user_id, requesting_workspace_id);
-        (unpinned.as_slice(), request.user_id.as_str())
-    };
+            unpinned = pool.get_user_edges(&request.user_id, requesting_workspace_id);
+            (unpinned.as_slice(), request.user_id.as_str())
+        };
     let edge = match select_capable_connected_edge(
         candidates,
         selected_executor,

@@ -1199,6 +1199,8 @@ pub struct RuntimeToolExecutor {
     runtime_edge_dispatch_authorization:
         Option<Arc<astra_services::runs::RuntimeEdgeDispatchAuthorizationContext>>,
     provider_run_owner: Option<astra_turn_types::ProviderRunOwner>,
+    provider_runner_registration:
+        Option<crate::server::tool_execution_binding::ProviderRunnerRegistration>,
 }
 
 impl RuntimeToolExecutor {
@@ -1317,6 +1319,7 @@ impl RuntimeToolExecutor {
             runtime_process_authorization: None,
             runtime_edge_dispatch_authorization: None,
             provider_run_owner: None,
+            provider_runner_registration: None,
         }
     }
 
@@ -1370,6 +1373,19 @@ impl RuntimeToolExecutor {
         owner: Option<astra_turn_types::ProviderRunOwner>,
     ) {
         self.provider_run_owner = owner;
+    }
+
+    pub(crate) fn set_provider_runner_registration(
+        &mut self,
+        registration: Option<crate::server::tool_execution_binding::ProviderRunnerRegistration>,
+    ) {
+        self.provider_runner_registration = registration;
+    }
+
+    pub(crate) fn provider_runner_registration(
+        &self,
+    ) -> Option<crate::server::tool_execution_binding::ProviderRunnerRegistration> {
+        self.provider_runner_registration.clone()
     }
 
     pub fn with_reflect_service(
@@ -3917,6 +3933,7 @@ impl RuntimeToolExecutor {
             self.runtime_edge_dispatch_authorization_for_request(&request);
         request.runtime_edge_dispatch_authorization_required =
             request.runtime_edge_dispatch_authorization.is_some();
+        self.bind_provider_runner_registration(&mut request);
         request
     }
 
@@ -3971,7 +3988,19 @@ impl RuntimeToolExecutor {
             self.runtime_edge_dispatch_authorization_for_request(&request);
         request.runtime_edge_dispatch_authorization_required =
             request.runtime_edge_dispatch_authorization.is_some();
+        self.bind_provider_runner_registration(&mut request);
         request
+    }
+
+    fn bind_provider_runner_registration(&self, request: &mut ToolExecutionRequest) {
+        if self.provider_run_owner.is_some()
+            && request.executor.transport == ToolTransportKind::EdgeWs
+            && self.tool_execution_service.routing_decision(request)
+                == crate::server::tool_route_selection::ToolExecutionRouteKind::EdgeBound
+        {
+            request.provider_runner_registration = self.provider_runner_registration.clone();
+            request.provider_runner_registration_required = true;
+        }
     }
 
     fn runtime_edge_dispatch_authorization_for_request(

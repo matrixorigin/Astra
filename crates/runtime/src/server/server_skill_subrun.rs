@@ -177,6 +177,8 @@ pub struct ServerSkillSubRunExecutor {
         Option<Arc<astra_services::runs::RuntimeProcessAuthorizationContext>>,
     runtime_edge_dispatch_authorization:
         Option<Arc<astra_services::runs::RuntimeEdgeDispatchAuthorizationContext>>,
+    provider_run_owner: Option<astra_turn_types::ProviderRunOwner>,
+    provider_runner_registration: Option<super::tool_execution_binding::ProviderRunnerRegistration>,
     /// Skill resolver inherited from parent — enables nested inline skills.
     skill_resolver: Option<Arc<dyn crate::turn::skill_tool::SkillResolver>>,
     /// Parent cancellation token — propagated so stop/cancel interrupts sub-runs.
@@ -314,6 +316,8 @@ impl ServerSkillSubRunExecutor {
             workspace_record: None,
             runtime_process_authorization: None,
             runtime_edge_dispatch_authorization: None,
+            provider_run_owner: None,
+            provider_runner_registration: None,
             skill_resolver: None,
             cancel_token: None,
             forward_headers: HashMap::new(),
@@ -409,6 +413,16 @@ impl ServerSkillSubRunExecutor {
         context: Option<Arc<astra_services::runs::RuntimeProcessAuthorizationContext>>,
     ) -> Self {
         self.runtime_process_authorization = context;
+        self
+    }
+
+    pub(crate) fn with_provider_runner_binding(
+        mut self,
+        owner: Option<astra_turn_types::ProviderRunOwner>,
+        registration: Option<super::tool_execution_binding::ProviderRunnerRegistration>,
+    ) -> Self {
+        self.provider_run_owner = owner;
+        self.provider_runner_registration = registration;
         self
     }
 
@@ -630,6 +644,8 @@ impl ServerSkillSubRunExecutor {
             executor = executor.with_memoria_port(memoria_port);
         }
         self.apply_execution_binding_snapshot(&mut executor);
+        executor.set_provider_run_owner(self.provider_run_owner.clone());
+        executor.set_provider_runner_registration(self.provider_runner_registration.clone());
         executor.set_invocation_ledger(invocation_ledger);
         if let Some(pool) = &self.shared_pool {
             executor.set_service_pool(pool.clone());
@@ -2028,6 +2044,109 @@ mod tests {
             executor.inherited_permissions.mode,
             crate::orchestration::PermissionMode::Deny
         );
+    }
+
+    #[tokio::test]
+    async fn fork_file_requests_retain_parent_provider_and_registration_fence() {
+        struct NoLocalExecution;
+        #[async_trait::async_trait]
+        impl super::super::tool_local_transport::ServerLocalToolTransport for NoLocalExecution {
+            async fn execute_server_local_tool(
+                &self,
+                _: &super::super::tool_execution_binding::ToolExecutionRequest,
+                _: Option<&tokio_util::sync::CancellationToken>,
+            ) -> astra_tools::ToolResult {
+                panic!("Runner file tools must not fall back to Server execution")
+            }
+        }
+        let pool = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let provider = astra_turn_types::ProviderRunOwner {
+            provider_id: "moi".into(),
+            provider_scope_id: "workspace-1".into(),
+        };
+        pool.commit_authenticated_reconnect(
+            pool.begin_reconnect("edge-owner", "runner-r1"),
+            "edge-owner",
+            "runner-r1",
+            None,
+            Some("/runner/workspace".into()),
+            None,
+            Some("workspace-1".into()),
+            None,
+            None,
+            None,
+            Some("moi".into()),
+            tx,
+        );
+        let (owner, connection) = pool.find_provider_edge("runner-r1", &provider).unwrap();
+        let registration = super::super::tool_execution_binding::ProviderRunnerRegistration {
+            provider: provider.clone(),
+            connection_user_id: owner,
+            connection,
+        };
+        let engine = crate::server::run::engine::RunEngine::new(Arc::new(
+            astra_services::InMemoryRunStateStore::new(),
+        ));
+        let ledger =
+            crate::server::tool_invocation_runtime::RuntimeToolInvocationLedger::new_process_local(
+                engine,
+            )
+            .unwrap();
+        for evidence in [Some(registration.clone()), None] {
+            let fork = ServerSkillSubRunExecutor::new(
+                mock_matrixone(),
+                mock_encryptor(),
+                "test-user".into(),
+                "test-session".into(),
+            )
+            .with_execution_binding_snapshot(ExecutionBindingSnapshot::inferred(
+                WorkspaceBinding::edge_workspace(
+                    "Runner",
+                    "/runner/workspace",
+                    astra_runtime_env::WorkspaceAuthority::ReadWrite,
+                ),
+                ExecutorBinding::edge_agent(
+                    "runner-r1",
+                    "Runner",
+                    ToolTransportKind::EdgeWs,
+                    ExecutorStatus::Online,
+                ),
+            ))
+            .with_provider_runner_binding(Some(provider.clone()), evidence.clone());
+            let runtime = fork
+                .build_runtime_tool_executor("diagram", "fork-diagram", ledger.clone())
+                .unwrap();
+            let invocation = runtime.tool_execution_request(
+                "write_file",
+                &json!({"path":"diagram.drawio","content":"<mxfile/>"}),
+            );
+            assert!(invocation.provider_runner_registration_required);
+            assert_eq!(
+                invocation.provider_runner_registration.as_ref().map(|p| (
+                    &p.provider,
+                    &p.connection_user_id,
+                    &p.connection.connection_id
+                )),
+                evidence.as_ref().map(|p| (
+                    &p.provider,
+                    &p.connection_user_id,
+                    &p.connection.connection_id
+                ))
+            );
+            if evidence.is_none() {
+                let service = super::super::tool_execution_service::ToolExecutionService::builder()
+                    .edge_connection_pool(pool.clone())
+                    .build();
+                assert!(
+                    service
+                        .execute(invocation, &NoLocalExecution)
+                        .await
+                        .is_error
+                );
+                assert!(rx.try_recv().is_err());
+            }
+        }
     }
 
     #[tokio::test]

@@ -287,6 +287,19 @@ pub struct ToolPermissionGrantSnapshot {
     pub approved_bash_write: Option<astra_turn_types::ApprovedBashWrite>,
 }
 
+/// The live registration selected during provider Run admission. It is a
+/// connection fence, not a durable grant or a second authorization source.
+#[derive(Debug, Clone)]
+pub struct ProviderRunnerRegistration {
+    pub provider: astra_turn_types::ProviderRunOwner,
+    pub connection_user_id: String,
+    pub connection: astra_server_types::edge_connection_pool::EdgeConnectionInfo,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolExecutionRequest {
     /// Never serialized or recovered: only this dispatch may enable steering.
@@ -330,6 +343,11 @@ pub struct ToolExecutionRequest {
     /// to ordinary Edge dispatch.
     #[serde(default)]
     pub runtime_edge_dispatch_authorization_required: bool,
+    #[serde(skip)]
+    pub provider_runner_registration: Option<ProviderRunnerRegistration>,
+    /// A recovered request cannot silently lose its live connection fence.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub provider_runner_registration_required: bool,
 }
 
 struct ToolExecutionIdentityParts<'a> {
@@ -631,6 +649,8 @@ impl ExecutionBindingState {
             runtime_process_authorization_required: false,
             runtime_edge_dispatch_authorization: None,
             runtime_edge_dispatch_authorization_required: false,
+            provider_runner_registration: None,
+            provider_runner_registration_required: false,
             provider_stage_dispatch: None,
         }
         .with_execution_binding_generation(self.execution_binding_generation)

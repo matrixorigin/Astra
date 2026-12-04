@@ -559,6 +559,8 @@ impl AgenticRunLifecycleService {
             workspace_record: None,
             runtime_process_authorization: None,
             runtime_edge_dispatch_authorization: None,
+            provider_run_owner: None,
+            provider_runner_registration: None,
             forward_headers: HashMap::new(),
             thinking: controls.thinking.clone(),
             interaction_mode,

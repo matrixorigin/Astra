@@ -16679,6 +16679,8 @@ impl ServerAgenticLoopHost {
             runtime_process_authorization_required: false,
             runtime_edge_dispatch_authorization: None,
             runtime_edge_dispatch_authorization_required: false,
+            provider_runner_registration: None,
+            provider_runner_registration_required: false,
             provider_stage_dispatch: None,
         };
         let policy_cap_ms = request
@@ -16950,6 +16952,8 @@ impl ServerAgenticLoopHost {
                 runtime_process_authorization_required: false,
                 runtime_edge_dispatch_authorization: None,
                 runtime_edge_dispatch_authorization_required: false,
+                provider_runner_registration: None,
+                provider_runner_registration_required: false,
                 provider_stage_dispatch: None,
             };
             let binding = request.runtime_environment_binding(&registry);

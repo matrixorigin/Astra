@@ -4151,6 +4151,10 @@ fn build_server_skill_executor(
     runtime_edge_dispatch_authorization: Option<
         Arc<astra_services::runs::RuntimeEdgeDispatchAuthorizationContext>,
     >,
+    provider_run_owner: Option<astra_turn_types::ProviderRunOwner>,
+    provider_runner_registration: Option<
+        crate::server::tool_execution_binding::ProviderRunnerRegistration,
+    >,
     forward_headers: &HashMap<String, String>,
     request_constraints: RequestConstraints,
     inherited_permissions: InheritedPermissions,
@@ -4198,6 +4202,7 @@ fn build_server_skill_executor(
     .with_workspace_record(workspace_record)
     .with_runtime_process_authorization(runtime_process_authorization)
     .with_runtime_edge_dispatch_authorization(runtime_edge_dispatch_authorization)
+    .with_provider_runner_binding(provider_run_owner, provider_runner_registration)
     .with_forward_headers(forward_headers.clone())
     .with_request_constraints(request_constraints)
     .with_inherited_permissions(inherited_permissions)
@@ -5298,12 +5303,23 @@ struct LoopEnvironmentAuthorization {
         Option<Arc<astra_services::runs::RuntimeProcessAuthorizationContext>>,
     runtime_edge_dispatch_authorization:
         Option<Arc<astra_services::runs::RuntimeEdgeDispatchAuthorizationContext>>,
+    provider_run_owner: Option<astra_turn_types::ProviderRunOwner>,
+    provider_runner_registration:
+        Option<crate::server::tool_execution_binding::ProviderRunnerRegistration>,
     forward_headers: HashMap<String, String>,
     thinking: astra_turn_core::thinking_config::ThinkingConfig,
     interaction_mode: RequestedTurnInteractionMode,
 }
 
 impl LoopEnvironmentAuthorization {
+    fn with_provider_runner_registration(
+        mut self,
+        registration: Option<crate::server::tool_execution_binding::ProviderRunnerRegistration>,
+    ) -> Self {
+        self.provider_runner_registration = registration;
+        self
+    }
+
     /// Fresh admission only; recovery supplies reauthorized inputs directly.
     fn fresh(
         request: &ChatRequestData,
@@ -5337,6 +5353,8 @@ impl LoopEnvironmentAuthorization {
                     .expect(
                         "runtime executor authorization was validated before state construction",
                     ),
+            provider_run_owner: request.provider_run_owner.clone(),
+            provider_runner_registration: None,
             forward_headers: request.forward_headers.clone(),
             thinking: AgenticRunLifecycleService::root_generation_controls(request)
                 .expect("generation controls validated during request admission")
@@ -9100,7 +9118,8 @@ impl AgenticRunLifecycleService {
         }
     }
 
-    /// Validate the request and return the parsed [`RequestConstraints`].
+    /// Validate the request and return its parsed constraints and, for a
+    /// provider Runner, the one live registration shared by admission and dispatch.
     ///
     /// The returned constraints are the ones every downstream consumer
     /// (`build_initial_state`, dynamic-agent spawner wiring, delegation
@@ -9112,7 +9131,13 @@ impl AgenticRunLifecycleService {
         &self,
         user_id: &str,
         request: &ChatRequestData,
-    ) -> Result<RequestConstraints, (StatusCode, Json<ErrorResponse>)> {
+    ) -> Result<
+        (
+            RequestConstraints,
+            Option<crate::server::tool_execution_binding::ProviderRunnerRegistration>,
+        ),
+        (StatusCode, Json<ErrorResponse>),
+    > {
         Self::validate_resolved_model_selection(request)?;
         self.validate_runtime_profile_shape(request)?;
         Self::validate_runtime_auth_shape(request)?;
@@ -9198,11 +9223,12 @@ impl AgenticRunLifecycleService {
                 }
             }
         }
+        let provider_runner = self.resolve_provider_runner_registration(request)?;
         if runtime_process_authorization.is_some() {
-            self.validate_runtime_process_authorization_executor(request)
+            self.validate_runtime_process_authorization_executor(request, provider_runner.as_ref())
                 .await?;
         }
-        Ok(request_constraints)
+        Ok((request_constraints, provider_runner))
     }
 
     fn runtime_process_authorization_context(
@@ -9272,6 +9298,7 @@ impl AgenticRunLifecycleService {
     async fn validate_runtime_process_authorization_executor(
         &self,
         request: &ChatRequestData,
+        provider_runner: Option<&crate::server::tool_execution_binding::ProviderRunnerRegistration>,
     ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
         let executor_id = request
             .executor_binding
@@ -9280,6 +9307,12 @@ impl AgenticRunLifecycleService {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .expect("process authorization validation requires a selected executor");
+        if let Some(registration) = provider_runner {
+            return Self::validate_runtime_process_capability(
+                executor_id,
+                registration.connection.capabilities.as_ref(),
+            );
+        }
         let workspace_id = request
             .provider_run_owner
             .as_ref()
@@ -9331,8 +9364,15 @@ impl AgenticRunLifecycleService {
                 .capabilities
         };
 
+        Self::validate_runtime_process_capability(executor_id, capabilities.as_ref())
+    }
+
+    fn validate_runtime_process_capability(
+        executor_id: &str,
+        capabilities: Option<&Value>,
+    ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
         if !astra_server_types::edge_ws_protocol::supports_runtime_process_authorization(
-            capabilities.as_ref(),
+            capabilities,
         ) {
             return Err(error_response_coded(
                 StatusCode::PRECONDITION_FAILED,
@@ -9345,29 +9385,30 @@ impl AgenticRunLifecycleService {
         Ok(())
     }
 
-    // MOI deliberately leaves a self-hosted Runner root unspecified. Resolve
-    // it from that authenticated Runner's registration in the verified
-    // workspace, never from model output or an unrelated edge profile.
-    async fn resolve_provider_edge_workspace(
+    // Authorized Edge dispatch requires a live local socket: its credential
+    // cannot enter the durable relay. Select once for root, capabilities and
+    // the connection fence used by every later file-tool delivery.
+    fn resolve_provider_runner_registration(
         &self,
-        request: &mut ChatRequestData,
-    ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+        request: &ChatRequestData,
+    ) -> Result<
+        Option<crate::server::tool_execution_binding::ProviderRunnerRegistration>,
+        (StatusCode, Json<ErrorResponse>),
+    > {
         if !request.provider_runtime_authorized {
-            return Ok(());
+            return Ok(None);
         }
         let Some(binding) = request.workspace_binding.as_ref() else {
-            return Ok(());
+            return Ok(None);
         };
         if !matches!(
             binding.kind,
             astra_services::runs::WorkspaceBindingRequestKind::EdgeWorkspace
-        ) || binding.root.is_some()
-            || binding.source.is_some()
-        {
-            return Ok(());
+        ) {
+            return Ok(None);
         }
         let Some(executor) = request.executor_binding.as_ref() else {
-            return Ok(());
+            return Ok(None);
         };
         if !matches!(
             executor.kind,
@@ -9379,60 +9420,43 @@ impl AgenticRunLifecycleService {
                     | astra_services::runs::ToolTransportKindRequest::EdgeWsAuthorized
             )
         ) {
-            return Ok(());
+            return Ok(None);
         }
         let Some(executor_id) = executor.executor_id.as_deref().filter(|id| !id.is_empty()) else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(owner) = request
             .provider_run_owner
             .as_ref()
             .filter(|owner| !owner.provider_scope_id.is_empty())
         else {
-            return Ok(());
+            return Ok(None);
         };
-        let scope_id = owner.provider_scope_id.as_str();
-        let local = self.edge_connection_pool.as_ref().and_then(|pool| {
-            pool.find_provider_edge(executor_id, owner)
-                .map(|(_, edge)| edge.workspace_dir)
-        });
-        let root = match local {
-            Some(root) => root,
-            None => match self.edge_registry_service.as_ref() {
-                Some(registry) => registry
-                    .find_by_agent_id_and_workspace(executor_id, Some(scope_id))
-                    .await
-                    .map_err(|error| {
-                        tracing::warn!(
-                            target: "astra_runtime::run_lifecycle",
-                            executor_id,
-                            workspace_id = scope_id,
-                            error = %error,
-                            "Runner workspace lookup failed"
-                        );
-                        error_response_coded(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "Runner workspace lookup failed".to_string(),
-                            "runtime_executor_unavailable",
-                        )
-                    })?
-                    .and_then(|record| record.worktree_path),
-                None => None,
-            },
-        };
-        let root = root.filter(|path| !path.trim().is_empty()).ok_or_else(|| {
+        let unavailable = || {
             error_response_coded(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Runner workspace is unavailable".to_string(),
+                "Runner workspace requires a live authenticated connection on this Server"
+                    .to_string(),
                 "runtime_executor_unavailable",
             )
-        })?;
-        request
-            .workspace_binding
-            .as_mut()
-            .expect("binding checked above")
-            .root = Some(root);
-        Ok(())
+        };
+        let (connection_user_id, connection) = self
+            .edge_connection_pool
+            .as_ref()
+            .and_then(|pool| pool.find_provider_edge(executor_id, owner))
+            .ok_or_else(unavailable)?;
+        connection
+            .workspace_dir
+            .as_deref()
+            .filter(|root| !root.trim().is_empty())
+            .ok_or_else(unavailable)?;
+        Ok(Some(
+            crate::server::tool_execution_binding::ProviderRunnerRegistration {
+                provider: owner.clone(),
+                connection_user_id,
+                connection,
+            },
+        ))
     }
 
     fn runtime_edge_dispatch_authorization_context(
@@ -12659,6 +12683,8 @@ impl AgenticRunLifecycleService {
             authorization.workspace_record,
             authorization.runtime_process_authorization,
             authorization.runtime_edge_dispatch_authorization,
+            authorization.provider_run_owner,
+            authorization.provider_runner_registration,
             &authorization.forward_headers,
             request_constraints.clone(),
             child_permissions,
@@ -16361,11 +16387,17 @@ impl AgenticRunLifecycleService {
                 .is_some_and(|identity| identity.kind() == RunStartIdempotencyKind::ProviderTask))
         .then(|| request.clone());
         let request = self.prepare_chat_request(&user_id, request).await?;
-        let request_constraints = self
+        let (request_constraints, provider_runner_registration) = self
             .validate_request_constraints(&user_id, &request)
             .await?;
         let mut request = request;
-        self.resolve_provider_edge_workspace(&mut request).await?;
+        if let Some(registration) = provider_runner_registration.as_ref()
+            && let Some(workspace) = request.workspace_binding.as_mut()
+            && workspace.root.is_none()
+            && workspace.source.is_none()
+        {
+            workspace.root = registration.connection.workspace_dir.clone();
+        }
         Self::install_agent_binding_runtime_forward_headers(&mut request)?;
         if let Some(create_session) = create_session {
             if request.session_id.is_some() {
@@ -16905,7 +16937,7 @@ impl AgenticRunLifecycleService {
                     &request,
                     &request_constraints,
                     execution_bindings.as_ref(),
-                ),
+                ).with_provider_runner_registration(provider_runner_registration.clone()),
                 &session_id,
                 &run_id,
                 execution_bindings.as_ref(),
@@ -17204,6 +17236,7 @@ impl AgenticRunLifecycleService {
                 );
                 executor.set_execution_binding_snapshot(binding_snapshot);
                 executor.set_provider_run_owner(request.provider_run_owner.clone());
+                executor.set_provider_runner_registration(provider_runner_registration.clone());
                 executor.set_workspace_record(provider_effective_workspace_record(
                     cloud_workspace_record.as_ref(),
                     request.provider_run_owner.as_ref(),
@@ -23149,6 +23182,13 @@ impl ServerSpawnAgentExecutor {
             harness_sink: context.harness_sink.clone(),
         };
 
+        // Descendants retain the parent's admitted connection incarnation.
+        // A new pool lookup here could retarget a relative write after reconnect.
+        let provider_runner_registration = context
+            .tool_executor
+            .get()
+            .and_then(Weak::upgrade)
+            .and_then(|parent| parent.provider_runner_registration());
         let executor = self
             .build_subrun_executor(
                 child_permissions,
@@ -23157,6 +23197,7 @@ impl ServerSpawnAgentExecutor {
                 child_runtime_context.edge_tools.clone(),
             )
             .with_provider_scope_bound(context.provider_run_owner.is_some())
+            .with_provider_runner_registration(provider_runner_registration)
             .with_tool_executor_publication(Arc::clone(&child_runtime_context.tool_executor))
             .with_model_catalog_reader(child_runtime_context.model_catalog_reader.clone());
         let executor = match prepared_execution {
@@ -23293,6 +23334,9 @@ pub struct ServerSubRunExecutor {
         Option<crate::server::provider_test_support::ProviderObservationsFixture>,
     model_catalog_reader: Option<astra_services::models::AuthorizedModelCatalogReader>,
     provider_scope_bound: bool,
+    /// Live parent registration only; never reconstructed from durable context.
+    provider_runner_registration:
+        Option<crate::server::tool_execution_binding::ProviderRunnerRegistration>,
     model_service: Option<Arc<dyn ModelService>>,
     matrixone: MatrixOneSettings,
     encryptor: Arc<FernetTokenEncryptor>,
@@ -23329,6 +23373,14 @@ pub struct ServerSubRunExecutor {
 }
 
 impl ServerSubRunExecutor {
+    fn with_provider_runner_registration(
+        mut self,
+        registration: Option<crate::server::tool_execution_binding::ProviderRunnerRegistration>,
+    ) -> Self {
+        self.provider_runner_registration = registration;
+        self
+    }
+
     pub(crate) fn with_workspace_capacity(
         mut self,
         provider: Option<ServerWorkspaceProvisioner>,
@@ -23396,6 +23448,7 @@ impl ServerSubRunExecutor {
             model_service: None,
             model_catalog_reader: None,
             provider_scope_bound: false,
+            provider_runner_registration: None,
             matrixone,
             encryptor,
             run_engine: None,
@@ -26346,6 +26399,7 @@ impl SubRunExecutor for ServerSubRunExecutor {
                 executor.set_execution_binding_snapshot(snapshot);
             }
             executor.set_provider_run_owner(inherited_provider_run_owner(&config.context)?);
+            executor.set_provider_runner_registration(self.provider_runner_registration.clone());
             if let Some(spawner) = dynamic_agent_spawner.clone() {
                 // A dynamic child is a full agent, not a terminal worker.
                 // Reinstall the same typed runtime capability that roots

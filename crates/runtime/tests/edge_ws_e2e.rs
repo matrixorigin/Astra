@@ -4597,6 +4597,8 @@ fn edge_call_request(
         runtime_process_authorization_required: false,
         runtime_edge_dispatch_authorization: None,
         runtime_edge_dispatch_authorization_required: false,
+        provider_runner_registration: None,
+        provider_runner_registration_required: false,
         provider_stage_dispatch: None,
         selected_offer: None,
         policy,

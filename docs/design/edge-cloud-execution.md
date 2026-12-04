@@ -101,9 +101,6 @@ Provider-authorized CLI turns retain the request-scoped Edge ledger callback
 transport. WebSocket process grants and the connected-runner capability check
 apply to remote Edge WebSocket execution, not to the CLI's own callbacks.
 A missing CLI callback lane cannot fall through to a remote runner or relay.
-Issuer hydration projects the selected transport and preserves explicit tool
-restrictions; an explicitly supplied incompatible dispatch descriptor remains
-an error.
 New HTTP chat Sessions are created through the existing Session service only
 after canonical request preparation and constraints pass. Session creation and
 Run admission remain separate: a later I/O failure, caller disconnect or crash
@@ -165,15 +162,19 @@ distinct authorities. Admission must bind the authenticated principal to the
 declared user, workspace, and Edge identity; a self-reported identity cannot
 override the authenticated binding.
 
-Provider-authorized WebSocket runs may select an Edge workspace without an
-explicit root. Before deriving the tool surface, the Server resolves that root
-from the selected Runner's live authenticated registration in the provider's
-workspace scope, or the same workspace-scoped durable registry used for
-cross-pod dispatch. Missing registrations or roots reject admission; they never
-select the Server filesystem or a legacy Edge profile's cwd. Explicit roots,
-workspace authority, native Session selection and callback-ledger bindings keep
-their existing contracts. Resolution supplies a path, not a dispatch grant:
-the existing provider authorization and Runner path checks still apply.
+Provider-authorized WebSocket Runs select one authenticated, provider-scoped
+Runner registration on the admitting Server. An omitted Edge workspace root
+comes from that registration; capabilities and subsequent file dispatch use the
+same connection incarnation. Reconnects require new admission rather than
+retargeting an admitted call. Live registration evidence is not persisted as a
+grant: recovered calls without it fail closed. A registry-only connection on
+another Server is insufficient for this authorized transport and admission
+returns `runtime_executor_unavailable`; live credentials do not enter the
+durable cross-Server relay. Explicit workspace sources, file authority and
+Runner-side path enforcement retain their existing ownership.
+Issuer hydration projects the selected transport and preserves explicit tool
+restrictions; an explicitly supplied incompatible dispatch descriptor remains
+an error.
 
 Connection publication follows these invariants:
 

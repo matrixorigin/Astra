@@ -44,6 +44,12 @@ pub(crate) struct ToolInvocationDecisionSnapshot {
     #[serde(default, skip_serializing_if = "is_false")]
     pub runtime_process_authorization_required: bool,
     pub runtime_edge_dispatch_authorization_required: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub provider_runner_registration_required: bool,
+    /// Non-secret incarnation nonce. Durable replay cannot substitute a newly
+    /// registered socket for the connection that owned this decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_runner_connection_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -270,6 +276,11 @@ impl ToolInvocationDecisionSnapshot {
             runtime_process_authorization_required: request.runtime_process_authorization_required,
             runtime_edge_dispatch_authorization_required: request
                 .runtime_edge_dispatch_authorization_required,
+            provider_runner_registration_required: request.provider_runner_registration_required,
+            provider_runner_connection_id: request
+                .provider_runner_registration
+                .as_ref()
+                .map(|registration| registration.connection.connection_id.clone()),
         })
     }
 
@@ -480,6 +491,19 @@ impl ToolInvocationDecisionSnapshot {
             self.runtime_process_authorization_required;
         request.runtime_edge_dispatch_authorization_required =
             self.runtime_edge_dispatch_authorization_required;
+        let registration_required = self.provider_runner_registration_required
+            || request.provider_runner_registration_required;
+        if registration_required
+            && (self.provider_runner_connection_id.is_none()
+                || self.provider_runner_connection_id.as_deref()
+                    != request
+                        .provider_runner_registration
+                        .as_ref()
+                        .map(|registration| registration.connection.connection_id.as_str()))
+        {
+            request.provider_runner_registration = None;
+        }
+        request.provider_runner_registration_required = registration_required;
         Ok(())
     }
 }

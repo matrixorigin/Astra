@@ -885,6 +885,8 @@ fn request(
         runtime_process_authorization_required: false,
         runtime_edge_dispatch_authorization: None,
         runtime_edge_dispatch_authorization_required: false,
+        provider_runner_registration: None,
+        provider_runner_registration_required: false,
         provider_stage_dispatch: None,
         selected_offer: None,
         policy: ToolPolicySnapshot::default(),
@@ -5908,6 +5910,8 @@ fn edge_executor_id_returns_none_for_empty_id() {
         runtime_process_authorization_required: false,
         runtime_edge_dispatch_authorization: None,
         runtime_edge_dispatch_authorization_required: false,
+        provider_runner_registration: None,
+        provider_runner_registration_required: false,
         provider_stage_dispatch: None,
         tool_name: "bash".to_string(),
         args: serde_json::json!({"cmd": "ls"}),
@@ -5949,6 +5953,8 @@ fn edge_executor_id_rejects_whitespace_only_id() {
         runtime_process_authorization_required: false,
         runtime_edge_dispatch_authorization: None,
         runtime_edge_dispatch_authorization_required: false,
+        provider_runner_registration: None,
+        provider_runner_registration_required: false,
         provider_stage_dispatch: None,
         tool_name: "bash".to_string(),
         args: serde_json::json!({"cmd": "ls"}),
@@ -5990,6 +5996,8 @@ fn edge_executor_id_returns_some_for_valid_id() {
         runtime_process_authorization_required: false,
         runtime_edge_dispatch_authorization: None,
         runtime_edge_dispatch_authorization_required: false,
+        provider_runner_registration: None,
+        provider_runner_registration_required: false,
         provider_stage_dispatch: None,
         tool_name: "bash".to_string(),
         args: serde_json::json!({"cmd": "ls"}),
@@ -6098,3 +6106,6 @@ async fn issue_1275_ledger_without_callback_never_uses_remote_edge() {
     assert!(rx.try_recv().is_err());
     assert_eq!(local.calls(), 0);
 }
+
+#[path = "provider_runner_tests.rs"]
+mod provider_runner_tests;

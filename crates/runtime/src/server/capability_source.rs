@@ -1587,6 +1587,8 @@ pub(crate) mod tests {
             runtime_process_authorization_required: false,
             runtime_edge_dispatch_authorization: None,
             runtime_edge_dispatch_authorization_required: false,
+            provider_runner_registration: None,
+            provider_runner_registration_required: false,
         }
     }
 
