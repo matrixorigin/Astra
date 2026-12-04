@@ -410,15 +410,18 @@ pub(super) async fn chat_stream_handler(
         // frame are ready. Let Server-owned admission finish if this HTTP
         // caller disconnects in that window.
         let lifecycle = lifecycle.clone();
-        tokio::spawn(async move { lifecycle.stream_chat(user.user_id, chat_data).await })
-            .await
-            .unwrap_or_else(|_| {
-                Err(error_response_coded(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Chat admission could not be confirmed",
-                    "chat_admission_unconfirmed",
-                ))
-            })
+        let inbound = super::run_trace::inbound_carrier();
+        tokio::spawn(super::run_trace::scope_inbound(inbound, async move {
+            lifecycle.stream_chat(user.user_id, chat_data).await
+        }))
+        .await
+        .unwrap_or_else(|_| {
+            Err(error_response_coded(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Chat admission could not be confirmed",
+                "chat_admission_unconfirmed",
+            ))
+        })
     } else if requested_session_id.is_some() {
         lifecycle.stream_chat(user.user_id.clone(), chat_data).await
     } else {
@@ -1133,6 +1136,7 @@ mod chat_stream_lifecycle_tests {
     #[derive(Clone, Default)]
     struct RecordingStreamChatLifecycle {
         requests: Arc<Mutex<Vec<ChatRequestData>>>,
+        carriers: Arc<Mutex<Vec<astra_logging::trace_context::Carrier>>>,
     }
 
     impl RecordingStreamChatLifecycle {
@@ -1671,6 +1675,10 @@ mod chat_stream_lifecycle_tests {
             _user_id: String,
             request: ChatRequestData,
         ) -> Result<ChatStreamRecord, (StatusCode, Json<ErrorResponse>)> {
+            self.carriers
+                .lock()
+                .await
+                .push(crate::server::run_trace::inbound_carrier());
             self.requests.lock().await.push(request);
             Ok(ChatStreamRecord {
                 attachment_completion: None,
@@ -2132,6 +2140,46 @@ mod chat_stream_lifecycle_tests {
         assert_eq!(requests.len(), 1, "one run request expected");
         assert!(requests[0].full_llm_capture);
         assert_eq!(requests[0].session_id.as_deref(), Some("capture-session"));
+    }
+
+    #[tokio::test]
+    async fn chat_stream_preserves_inbound_trace_for_action_admission() {
+        let lifecycle = RecordingStreamChatLifecycle::default();
+        let app = build_app(
+            AppState::new(ServiceInfo::default(), Arc::new(StubHealthChecker))
+                .with_auth_service(Arc::new(StubAuthService))
+                .with_session_service(Arc::new(CaptureEnabledSessionService))
+                .with_run_lifecycle_service(Arc::new(lifecycle.clone())),
+        );
+        let traceparent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+        for action in [false, true] {
+            let mut payload = serde_json::json!({"session_id":"capture-session","message":"hi"});
+            if action {
+                payload["client_action_id"] = serde_json::json!(uuid::Uuid::new_v4());
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/chat/stream")
+                        .header("authorization", "Bearer good-token")
+                        .header("content-type", "application/json")
+                        .header("traceparent", traceparent)
+                        .header("tracestate", "vendor=value")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let carriers = lifecycle.carriers.lock().await;
+        assert_eq!(carriers.len(), 2);
+        for carrier in carriers.iter() {
+            assert_eq!(carrier.traceparent.as_deref(), Some(traceparent));
+            assert_eq!(carrier.tracestate.as_deref(), Some("vendor=value"));
+        }
     }
 
     #[tokio::test]

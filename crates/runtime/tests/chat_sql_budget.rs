@@ -1050,6 +1050,10 @@ async fn ordinary_chat_and_readonly_rounds_have_bounded_total_sql() {
                         && sql.contains("UNION ALL")),
                 "an unchanged opening control tail must not load permission or input history: {sql}"
             );
+            assert!(
+                !sql.contains("FROM work_establishment_operations"),
+                "ordinary chat must not perform implicit Work recovery: {sql}"
+            );
         }
         assert!(
             !statements

@@ -16953,7 +16953,11 @@ impl AgenticRunLifecycleService {
                 false,
                 work_runtime_binding.as_ref(),
             );
-            if work_runtime_binding.is_none() && start_identity.is_none() {
+            if work_runtime_binding.is_none()
+                && start_identity.as_ref().is_none_or(|identity| {
+                    identity.kind() == RunStartIdempotencyKind::ChatAction
+                })
+            {
                 host.skip_implicit_work_recovery();
             }
             host.set_authenticated_edge_discovery(
