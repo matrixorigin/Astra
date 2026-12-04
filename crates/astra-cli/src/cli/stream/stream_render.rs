@@ -9459,19 +9459,27 @@ fn turn_has_tool_work(result: &TurnResult) -> bool {
 }
 
 fn sanitize_final_stream_text(result: &mut TurnResult) {
+    // The exact root terminal's recorded answer is authoritative for both
+    // the structured response and the local continuation.
+    if result.core.observed_root_terminal().is_some()
+        && let Some(text) = &result.core.recorded_run_output.text
+    {
+        result.core.full_text.clone_from(text);
+        return;
+    }
     let has_tool_work = turn_has_tool_work(result);
-    // Structured completions use the recorded Run text verbatim, like replay.
     sanitize_observed_stream_text(&mut result.full_text, has_tool_work);
 }
 
 fn sanitize_observed_stream_text(text: &mut String, has_tool_work: bool) {
-    streaming_md::strip_xml_tags_inplace(text);
     // Mixed native and XML tool turns can contain degraded call markup.
+    // Inspect it before removing reasoning tags: that cleanup can join lines
+    // or remove parameter fragments the tool-call parser needs as evidence.
     // Ordinary responses may legitimately discuss <invoke>.
     if has_tool_work {
         *text = astra_turn_core::xml_tool_call_fallback::strip_degraded_tool_calls(text);
     }
-    streaming_md::strip_leading_narration(text);
+    streaming_md::strip_xml_tags_inplace(text);
 }
 
 /// Record successful loading consistently with the server skill path.
@@ -21305,6 +21313,28 @@ mod tests {
         assert_eq!(
             tool_turn.core.recorded_run_output.text.as_deref(),
             Some(recorded_text)
+        );
+
+        let mut mixed = TurnResult::new();
+        mixed.core.has_tool_calls = true;
+        let raw = "Based on the supplied query, here is the context.\n\n## Answer\ncanonical answer<think>private reasoning</think>\n<invoke name=\"bash\">\n<parameter name=\"command\">pwd</parameter>";
+        mixed.core.full_text = raw.to_string();
+        mixed.core.recorded_run_output.text = Some(raw.to_string());
+        sanitize_final_stream_text(&mut mixed);
+        assert_eq!(
+            mixed.core.full_text,
+            "Based on the supplied query, here is the context.\n\n## Answer\ncanonical answer"
+        );
+        assert_eq!(mixed.core.recorded_run_output.text.as_deref(), Some(raw));
+
+        let mut explanation_after_tool = TurnResult::new();
+        explanation_after_tool.core.has_tool_calls = true;
+        explanation_after_tool.core.full_text =
+            "A literal <invoke name=\"bash\"> appears in this review.".to_string();
+        sanitize_final_stream_text(&mut explanation_after_tool);
+        assert_eq!(
+            explanation_after_tool.core.full_text,
+            "A literal <invoke name=\"bash\"> appears in this review."
         );
     }
 

@@ -320,10 +320,6 @@ fn root_stream_finished(events: &[Value], run_id: &str, previously_finished: boo
     })
 }
 
-fn chat_action_text_snapshot(run_id: &str, text: String) -> Value {
-    json!({"type":"text_snapshot", "run_id":run_id, "text":text})
-}
-
 async fn send_durable_live_attach_event(
     event_tx: &mpsc::Sender<Value>,
     event: Value,
@@ -17798,14 +17794,15 @@ impl RunLifecycleService for AgenticRunLifecycleService {
             .and_then(|run| {
                 run.live_tx.as_ref().map(|sender| {
                     let receiver = sender.subscribe();
-                    let preview = run
-                        .live_text
-                        .as_ref()
-                        .filter(|text| {
-                            mode == RunAttachmentMode::ChatAction && !text.prefix.is_empty()
-                        })
-                        .map(|text| text.prefix.clone());
-                    (run.session_id.clone(), receiver, preview)
+                    let mut cursor = None;
+                    let preview = if mode == RunAttachmentMode::ChatAction {
+                        run.live_text
+                            .as_ref()
+                            .and_then(|text| text.update(&run_id, &mut cursor))
+                    } else {
+                        None
+                    };
+                    (run.session_id.clone(), receiver, preview, cursor)
                 })
             });
         // Ordinary live attachments need the opening and current owner, not
@@ -17909,18 +17906,18 @@ impl RunLifecycleService for AgenticRunLifecycleService {
         // Follow the durable event cursor so the losing provider retry remains
         // attached instead of ending after the initial run_started replay.
         let session_id = initial.session_id;
-        let (mut live_wake, initial_preview) = live_wake
-            .filter(|(scope, _, _)| *scope == session_id)
-            .map_or((None, None), |(_, receiver, preview)| {
-                (Some(receiver), preview)
+        let (mut live_wake, initial_preview, initial_cursor) = live_wake
+            .filter(|(scope, _, _, _)| *scope == session_id)
+            .map_or((None, None, None), |(_, receiver, preview, cursor)| {
+                (Some(receiver), preview, cursor)
             });
         // Text emitted before subscription is already in the local prefix.
         // Expose it after the opening replay without waiting for a new event
         // or performing another durable read.
         let initial_preview = initial_preview.filter(|_| !root_finished && !has_more);
-        let mut sent_text = initial_preview.as_ref().map_or(0, String::len);
-        if let Some(text) = initial_preview {
-            replay_events.push(chat_action_text_snapshot(&run_id, text));
+        let mut preview_cursor = initial_preview.as_ref().and(initial_cursor);
+        if let Some(event) = initial_preview {
+            replay_events.push(event);
         }
         let run_engine = self.run_engine.clone();
         let local_runs = self.runs.clone();
@@ -18130,9 +18127,12 @@ impl RunLifecycleService for AgenticRunLifecycleService {
                     } else {
                         publication_deadline
                     };
-                    if explain_requested && delta.run_generation != owner_generation {
+                    if delta.run_generation != owner_generation {
                         owner_generation = delta.run_generation;
-                        publication_seen = false;
+                        preview_cursor = None;
+                        if explain_requested {
+                            publication_seen = false;
+                        }
                     }
                     for event in delta.events {
                         if explain_requested {
@@ -18198,23 +18198,20 @@ impl RunLifecycleService for AgenticRunLifecycleService {
                         let run = runs.get(&poll_run_id).filter(|run| {
                             run.user_id == poll_user_id && run.session_id == delta.session_id
                         });
-                        let preview = run
-                            .and_then(|run| run.live_text.as_ref())
-                            .filter(|text| {
-                                mode == RunAttachmentMode::ChatAction
-                                    && !root_finished
-                                    && !has_more
-                                    && text.prefix.len() > sent_text
-                            })
-                            .map(|text| text.prefix.clone());
+                        let preview =
+                            if mode == RunAttachmentMode::ChatAction && !root_finished && !has_more
+                            {
+                                run.and_then(|run| run.live_text.as_ref())
+                                    .and_then(|text| text.update(&poll_run_id, &mut preview_cursor))
+                            } else {
+                                None
+                            };
                         (
                             run.map_or(delta.execution_live, |run| run.execution_live),
                             preview,
                         )
                     };
-                    if let Some(text) = preview {
-                        sent_text = text.len();
-                        let event = chat_action_text_snapshot(&poll_run_id, text);
+                    if let Some(event) = preview {
                         if !send_durable_live_attach_event(&event_tx, event, delivery_deadline)
                             .await
                         {

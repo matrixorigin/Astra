@@ -3263,21 +3263,36 @@ mod tests {
         let _home = crate::test_utils::HomeGuard::temp();
         let _registry_guard = ProcessEnvGuard::remove("ASTRA_EDGE_REGISTRY");
         let server = MockServer::start().await;
+        let request_seen = Arc::new(Notify::new());
+        let seen_by_mock = request_seen.clone();
         Mock::given(method("POST"))
             .and(path("/agents/edge"))
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(10)))
+            .respond_with(move |_: &wiremock::Request| {
+                seen_by_mock.notify_one();
+                ResponseTemplate::new(200).set_delay(Duration::from_secs(60))
+            })
             .expect(1)
             .mount(&server)
             .await;
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
-        let failure = register_edge_before_chat(
-            &api,
-            "test-token",
-            &CancellationToken::new(),
-            Duration::from_secs(1),
-        )
-        .await
-        .expect_err("stalled registration must time out");
+        let task = tokio::spawn(async move {
+            register_edge_before_chat(
+                &api,
+                "test-token",
+                &CancellationToken::new(),
+                Duration::from_secs(10),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(8), request_seen.notified())
+            .await
+            .expect("Edge registration request should reach the Server");
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let failure = task
+            .await
+            .unwrap()
+            .expect_err("stalled registration must time out");
         assert!(failure.message.contains("timed out"));
         server.verify().await;
     }

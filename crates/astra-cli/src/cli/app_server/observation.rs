@@ -52,6 +52,9 @@ impl Observation<'_> {
         let mut stop_confirmed = false;
         let mut last_status = None;
         let mut last_problem = None;
+        // None means this item's preview has encountered markup whose final
+        // interpretation requires the canonical output and tool facts.
+        let mut preview = Some(String::new());
         let mut delay = Duration::from_millis(250);
 
         loop {
@@ -226,6 +229,7 @@ impl Observation<'_> {
                         }
                         connected = true;
                         rejected = None;
+                        last_problem = None;
                         if newly_bound && stopping {
                             // The observer supplied the identity for the first
                             // time. Send pending Stop before waiting for output.
@@ -253,12 +257,29 @@ impl Observation<'_> {
                 match event.get("type").and_then(Value::as_str) {
                     Some("text_snapshot") => {
                         if let Some(text) = event["text"].as_str() {
+                            preview = Some(String::new());
+                            let text = preview_chunk(&mut preview, text);
                             write_notification(
                                 writer,
                                 "item/agentMessage/snapshot",
-                                json!({"text":text, "turnId":self.action_id}),
+                                json!({"text":text, "turnId":self.action_id,
+                                    "model_item_id":event["model_item_id"]}),
                             )
                             .await?;
+                        }
+                    }
+                    Some("text_delta") if position.is_none() => {
+                        if let Some(text) = event["content"].as_str() {
+                            let text = preview_chunk(&mut preview, text);
+                            if !text.is_empty() {
+                                write_notification(
+                                    writer,
+                                    "item/agentMessage/delta",
+                                    json!({"delta":text, "turnId":self.action_id,
+                                        "model_item_id":event["model_item_id"]}),
+                                )
+                                .await?;
+                            }
                         }
                     }
                     Some("text_done") if position.is_some() => {
@@ -384,6 +405,25 @@ impl Observation<'_> {
     }
 }
 
+fn preview_chunk(pending: &mut Option<String>, text: &str) -> String {
+    let Some(buffer) = pending.as_mut() else {
+        return String::new();
+    };
+    buffer.push_str(text);
+    match crate::cli::stream::streaming_md::preview_markup_boundary(buffer) {
+        Some((pos, true)) => {
+            let visible = buffer[..pos].to_owned();
+            *pending = None;
+            visible
+        }
+        Some((pos, false)) => {
+            let tail = buffer.split_off(pos);
+            std::mem::replace(buffer, tail)
+        }
+        None => std::mem::take(buffer),
+    }
+}
+
 fn tool_outcome(event: &Value) -> Option<String> {
     use crate::cli::stream::stream_render::{
         normalized_server_tool_completion_status, server_tool_completion_is_authoritative,
@@ -434,4 +474,41 @@ async fn wait(stop: &CancellationToken, stopping: bool, delay: &mut Duration) {
         _ = tokio::time::sleep(crate::cli::edge_lifecycle::jitter(*delay)) => {}
     }
     *delay = (*delay * 2).min(Duration::from_secs(15));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview_chunk;
+
+    #[test]
+    fn preview_holds_split_private_and_tool_markup_without_hiding_other_text() {
+        for marker in [
+            "<think>secret</think>",
+            "<thinking>secret</thinking>",
+            "<reflect>secret</reflect>",
+            "<inner_monologue>secret</inner_monologue>",
+            "<invoke name=\"shell\">secret</invoke>",
+            "<tool_call>secret</tool_call>",
+            "<parameter=command>secret",
+            "<function=shell>secret",
+            "<|DSML|tool_calls>secret",
+            "<｜DSML｜tool_calls>secret",
+        ] {
+            let input = format!("visible {marker} trailing");
+            let mut pending = Some(String::new());
+            let visible: String = input
+                .chars()
+                .map(|ch| preview_chunk(&mut pending, &ch.to_string()))
+                .collect();
+            assert_eq!(visible, "visible ", "{marker}");
+        }
+        for input in ["x < 3", "<invoker> is ordinary", "<div>markup</div>"] {
+            let mut pending = Some(String::new());
+            let visible: String = input
+                .chars()
+                .map(|ch| preview_chunk(&mut pending, &ch.to_string()))
+                .collect();
+            assert_eq!(visible, input);
+        }
+    }
 }

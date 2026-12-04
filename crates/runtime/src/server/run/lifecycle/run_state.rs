@@ -694,7 +694,7 @@ pub fn push_active_run_live_event(run: &mut RunState, event: Value) {
         && event.get("parent_tool_use_id").is_none_or(Value::is_null)
         && let Some(content) = event.get("content").and_then(Value::as_str)
     {
-        text.append(content);
+        text.append(event.get("model_item_id").and_then(Value::as_str), content);
     }
     if !retained(&event) {
         return;
@@ -712,19 +712,51 @@ pub fn push_active_run_live_event(run: &mut RunState, event: Value) {
 /// with the durable terminal. Streaming tokens never go through SQL.
 #[derive(Default)]
 pub struct LiveRunText {
-    pub prefix: String,
+    prefix: String,
+    model_item_id: Option<String>,
+    revision: u64,
     truncated: bool,
 }
 
 impl LiveRunText {
-    fn append(&mut self, text: &str) {
+    fn append(&mut self, model_item_id: Option<&str>, text: &str) {
         const MAX_BYTES: usize = 128 * 1024;
+        if let Some(id) = model_item_id
+            && self.model_item_id.as_deref() != Some(id)
+        {
+            if self.model_item_id.is_some() {
+                self.prefix.clear();
+                self.truncated = false;
+            }
+            self.model_item_id = Some(id.to_owned());
+            self.revision = self.revision.wrapping_add(1);
+        }
         if self.truncated {
             return;
         }
         let count = text.floor_char_boundary(MAX_BYTES - self.prefix.len());
         self.prefix.push_str(&text[..count]);
         self.truncated = count < text.len();
+    }
+
+    /// Replace a newly observed item once, then send only its unsent suffix.
+    pub(super) fn update(&self, run_id: &str, cursor: &mut Option<(u64, usize)>) -> Option<Value> {
+        let replace = cursor.is_none_or(|(revision, offset)| {
+            revision != self.revision || !self.prefix.is_char_boundary(offset)
+        });
+        let offset = if replace { 0 } else { cursor.as_ref()?.1 };
+        if self.prefix.len() == offset && (!replace || cursor.is_none()) {
+            return None;
+        }
+        let text = &self.prefix[offset..];
+        *cursor = Some((self.revision, self.prefix.len()));
+        Some(if replace {
+            json!({"type":"text_snapshot", "run_id":run_id,
+                "model_item_id":self.model_item_id, "text":text})
+        } else {
+            json!({"type":"text_delta", "run_id":run_id,
+                "model_item_id":self.model_item_id, "content":text})
+        })
     }
 }
 
@@ -801,6 +833,126 @@ mod tests {
             waiting_for: Some("ask_user".into()),
             execution_live: true,
         }
+    }
+
+    #[test]
+    fn live_chat_preview_tracks_model_items_and_sends_only_new_text() {
+        let mut run = waiting_run_state();
+        run.live_text = Some(LiveRunText::default());
+        let mut fast = None;
+        let mut slow = None;
+        let mut transferred = 0;
+        for chunk in 0..128 {
+            push_active_run_live_event(
+                &mut run,
+                json!({
+                    "type":"text_delta", "run_id":"waiting-run", "model_item_id":"A",
+                    "content":"x".repeat(1024),
+                }),
+            );
+            let text = run.live_text.as_ref().unwrap();
+            let update = text.update("waiting-run", &mut fast).unwrap();
+            let field = if chunk == 0 { "text" } else { "content" };
+            assert_eq!(
+                update["type"],
+                if chunk == 0 {
+                    "text_snapshot"
+                } else {
+                    "text_delta"
+                }
+            );
+            assert_eq!(update["model_item_id"], "A");
+            transferred += update[field].as_str().unwrap().len();
+            if chunk == 31 {
+                assert_eq!(
+                    text.update("waiting-run", &mut slow).unwrap()["text"]
+                        .as_str()
+                        .unwrap()
+                        .len(),
+                    32 * 1024
+                );
+            }
+        }
+        assert_eq!(transferred, 128 * 1024);
+        let text = run.live_text.as_ref().unwrap();
+        assert_eq!(
+            text.update("waiting-run", &mut slow).unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .len(),
+            96 * 1024
+        );
+        assert!(text.update("waiting-run", &mut fast).is_none());
+
+        // Truncation never splits UTF-8 and does not prevent the next item
+        // from using the buffer again.
+        push_active_run_live_event(
+            &mut run,
+            json!({
+                "type":"text_delta", "run_id":"waiting-run", "model_item_id":"A", "content":"中",
+            }),
+        );
+        assert!(
+            run.live_text
+                .as_ref()
+                .unwrap()
+                .update("waiting-run", &mut fast)
+                .is_none()
+        );
+
+        for event in [
+            json!({"type":"text_delta", "run_id":"other-run", "model_item_id":"B", "content":"foreign"}),
+            json!({"type":"text_delta", "run_id":"waiting-run", "parent_tool_use_id":"child", "model_item_id":"B", "content":"child"}),
+        ] {
+            push_active_run_live_event(&mut run, event);
+        }
+        assert!(
+            run.live_text
+                .as_ref()
+                .unwrap()
+                .update("waiting-run", &mut fast)
+                .is_none()
+        );
+
+        // A new message gets its own full budget, even when an observer
+        // missed an intervening item with the same eventual identity.
+        for (id, content) in [("B", "中"), ("A", "new answer")] {
+            push_active_run_live_event(
+                &mut run,
+                json!({
+                    "type":"text_delta", "run_id":"waiting-run", "model_item_id":id, "content":content,
+                }),
+            );
+        }
+        let text = run.live_text.as_ref().unwrap();
+        let replacement = text.update("waiting-run", &mut fast).unwrap();
+        assert_eq!(replacement["type"], "text_snapshot");
+        assert_eq!(replacement["model_item_id"], "A");
+        assert_eq!(replacement["text"], "new answer");
+        assert_eq!(text.update("waiting-run", &mut slow).unwrap(), replacement);
+
+        push_active_run_live_event(
+            &mut run,
+            json!({
+                "type":"text_delta", "run_id":"waiting-run", "model_item_id":"A", "content":" ✓",
+            }),
+        );
+        assert_eq!(
+            run.live_text
+                .as_ref()
+                .unwrap()
+                .update("waiting-run", &mut fast)
+                .unwrap()["content"],
+            " ✓"
+        );
+
+        // A replaced local owner can have a shorter buffer than an old
+        // observer's cursor. Restart with a snapshot instead of slicing it.
+        let mut replacement_owner = LiveRunText::default();
+        replacement_owner.append(Some("A"), "中");
+        let replacement = replacement_owner.update("waiting-run", &mut fast).unwrap();
+        assert_eq!(replacement["type"], "text_snapshot");
+        assert_eq!(replacement["text"], "中");
     }
 
     #[test]

@@ -241,6 +241,10 @@ fn is_control_observation_sql(sql: &str) -> bool {
         && sql.contains(" AS cancellation_requested")
 }
 
+// The production watcher cannot issue another durable control read sooner
+// than this interval, regardless of how slowly the provider or CI runs.
+const CONTROL_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
 // The account/session snapshot is cached for 30 seconds. A slow fixture can
 // cross that boundary independently of readonly tool rounds. Attribute only
 // this exact query, at most once per request, while retaining the raw total.
@@ -723,6 +727,9 @@ async fn ordinary_chat_and_readonly_rounds_have_bounded_total_sql() {
         ("agent_list", 3, true, false, false, true),
         ("ordinary", 0, false, true, false, false),
         ("agent_list", 3, false, true, false, false),
+        ("ordinary", 0, true, true, false, true),
+        ("agent_list", 3, true, true, false, true),
+        ("agent_list", 3, true, true, true, true),
         ("ordinary", 0, false, false, true, false),
         ("agent_list", 3, false, false, true, false),
         ("ordinary", 0, true, false, true, true),
@@ -785,7 +792,8 @@ async fn ordinary_chat_and_readonly_rounds_have_bounded_total_sql() {
         }
         let release = Arc::new(tokio::sync::Notify::new());
         if held_for_control {
-            let ProviderResponse::OpenAi(first) = responses.remove(0) else {
+            let measured_response = usize::from(warm_context);
+            let ProviderResponse::OpenAi(first) = responses.remove(measured_response) else {
                 panic!("controlled scenario starts with the ordinary provider response");
             };
             let mut delta = first["choices"][0]["message"].clone();
@@ -805,7 +813,7 @@ async fn ordinary_chat_and_readonly_rounds_have_bounded_total_sql() {
             )
             .into_bytes();
             responses.insert(
-                0,
+                measured_response,
                 ProviderResponse::Stream {
                     content_type: "text/event-stream",
                     chunks: vec![chunk, b"data: [DONE]\n\n".to_vec()],
@@ -968,7 +976,8 @@ async fn ordinary_chat_and_readonly_rounds_have_bounded_total_sql() {
         )
         .await;
         let samples = capture.0.lock().unwrap().take().unwrap();
-        let execution_ms = execution_started.elapsed().as_secs_f64() * 1000.0;
+        let execution_elapsed = execution_started.elapsed();
+        let execution_ms = execution_elapsed.as_secs_f64() * 1000.0;
         // Explicit cold-replay verification follows the ordinary request's
         // complete drain and stopped SQL capture; it is not ordinary execution.
         let run_id = events
@@ -1031,6 +1040,11 @@ async fn ordinary_chat_and_readonly_rounds_have_bounded_total_sql() {
         if held_for_control {
             assert!(control_observation_sql > 0);
         }
+        let max_control_polls = execution_elapsed.as_millis() / CONTROL_WATCH_INTERVAL.as_millis();
+        assert!(
+            control_observation_sql as u128 <= max_control_polls,
+            "durable control reads exceeded their production frequency: {control_observation_sql} in {execution_elapsed:?}"
+        );
 
         let transactions = transaction_windows(&samples);
         let after_response_sql = samples
@@ -1241,10 +1255,12 @@ async fn ordinary_chat_and_readonly_rounds_have_bounded_total_sql() {
     for (scenario, rounds, warm_context, held, with_action, attach_cursor, polls, statements) in
         &budgets
     {
-        // Keep every query in the total budget, including periodic controls.
+        // Count every query. Time-based control reads have their own frequency
+        // bound above; the fixed execution budget must not depend on whether
+        // this machine happened to cross a watcher interval.
         assert!(
-            statements.len() <= 20,
-            "{scenario} (warm={warm_context}, polls={polls}) used {} SQL statements including transactions and drained work:\n{}",
+            statements.len() <= 20 + polls,
+            "{scenario} (warm={warm_context}, polls={polls}) used {} SQL statements including bounded controls, transactions and drained work:\n{}",
             statements.len(),
             statements.join("\n")
         );

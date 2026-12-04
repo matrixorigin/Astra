@@ -13804,21 +13804,81 @@ async fn chat_action_admits_once_and_observes_the_canonical_result_after_disconn
     let mut resumed = ok(service
         .stream_run_live(run.clone(), user.clone(), 0, RunAttachmentMode::ChatAction)
         .await);
-    let live = resumed
-        .event_rx
-        .as_mut()
-        .expect("a running action has a live observation");
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(event) = live.recv().await {
-            if event["type"] == "text_snapshot" {
-                assert_eq!(event["text"], "done");
-                return;
+    let mut second = ok(service
+        .stream_run_live(run.clone(), user.clone(), 0, RunAttachmentMode::ChatAction)
+        .await);
+    async fn next_preview(stream: &mut ChatStreamRecord) -> Value {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let live = stream.event_rx.as_mut().expect("live observation");
+            while let Some(event) = live.recv().await {
+                if matches!(event["type"].as_str(), Some("text_snapshot" | "text_delta")) {
+                    return event;
+                }
             }
+            panic!("observation closed before the preview update");
+        })
+        .await
+        .expect("active progress must be observable")
+    }
+    let (first_preview, second_preview) =
+        tokio::join!(next_preview(&mut resumed), next_preview(&mut second));
+    assert_eq!(first_preview["type"], "text_snapshot");
+    assert_eq!(first_preview["text"], "done");
+    assert_eq!(second_preview, first_preview);
+    let model_item_id = first_preview["model_item_id"]
+        .as_str()
+        .expect("physical model item");
+
+    // Exercise the observer fanout while the provider remains gated. Fill
+    // the preview, then reconnect at the cap before a new model item starts.
+    let filler = "x".repeat(128 * 1024);
+    let mut transferred = 4;
+    for content in [" more", filler.as_str()] {
+        let event = json!({"type":"text_delta", "run_id":run,
+            "model_item_id":model_item_id, "content":content});
+        {
+            let mut runs = service.runs.write().await;
+            let active = runs.get_mut(&run).unwrap();
+            push_active_run_live_event(active, event.clone());
+            active.live_tx.as_ref().unwrap().send(event).unwrap();
         }
-        panic!("the observation closed before its preview");
-    })
-    .await
-    .expect("active progress must be observable without an execution attachment");
+        let (first, second_event) =
+            tokio::join!(next_preview(&mut resumed), next_preview(&mut second));
+        assert_eq!(first["type"], "text_delta");
+        assert_eq!(first["model_item_id"], model_item_id);
+        let sent = first["content"].as_str().unwrap();
+        assert!(content.starts_with(sent));
+        transferred += sent.len();
+        assert_eq!(second_event, first);
+    }
+    assert_eq!(transferred, 128 * 1024);
+    let mut reconnected = ok(service
+        .stream_run_live(run.clone(), user.clone(), 0, RunAttachmentMode::ChatAction)
+        .await);
+    let capped = next_preview(&mut reconnected).await;
+    assert_eq!(capped["type"], "text_snapshot");
+    assert_eq!(capped["model_item_id"], model_item_id);
+    assert_eq!(capped["text"].as_str().unwrap().len(), 128 * 1024);
+    let event = json!({"type":"text_delta", "run_id":run,
+        "model_item_id":"next-model-item", "content":"new message"});
+    {
+        let mut runs = service.runs.write().await;
+        let active = runs.get_mut(&run).unwrap();
+        push_active_run_live_event(active, event.clone());
+        active.live_tx.as_ref().unwrap().send(event).unwrap();
+    }
+    let (first, second_event, third) = tokio::join!(
+        next_preview(&mut resumed),
+        next_preview(&mut second),
+        next_preview(&mut reconnected)
+    );
+    assert_eq!(first["type"], "text_snapshot");
+    assert_eq!(first["model_item_id"], "next-model-item");
+    assert_eq!(first["text"], "new message");
+    assert_eq!(second_event, first);
+    assert_eq!(third, first);
+    drop(second);
+    drop(reconnected);
     assert_eq!(llm.requests.load(Ordering::SeqCst), 1);
 
     llm.release_blocked.notify_one();

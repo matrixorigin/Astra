@@ -326,6 +326,7 @@ async fn interrupted_stdio_action_uses_its_original_run_after_transport_and_proc
         collections::HashMap,
         sync::{Arc, Mutex},
     };
+    const RAW_ANSWER: &str = "Based on the supplied query, here is the context.\n\n## Answer\ncanonical answer<think>private reasoning</think>\n<invoke name=\"bash\">\n<parameter name=\"command\">pwd</parameter>";
 
     for restart_with_stop in [false, true] {
         let action = uuid::Uuid::new_v4().to_string();
@@ -362,8 +363,10 @@ async fn interrupted_stdio_action_uses_its_original_run_after_transport_and_proc
                             json!({"type":"tool_call_end","index":1, "run_id":run,"call_id":"fanout-status",
                                 "tool":"agent_fanout","arguments":{"action":"get_result"},"status":"failed",
                                 "result":{"status":"failed","group_id":"group-a"}}),
-                            json!({"type":"text_snapshot","run_id":run,"text":"recovered preview"}),
-                            json!({"type":"text_done","index":2,"full_text":"canonical answer"}),
+                            json!({"type":"text_snapshot","run_id":run,"model_item_id":"model-a","text":"recovered"}),
+                            json!({"type":"text_delta","run_id":run,"model_item_id":"model-a","content":" preview <thi"}),
+                            json!({"type":"text_delta","run_id":run,"model_item_id":"model-a","content":"nk>private reasoning</think>"}),
+                            json!({"type":"text_done","index":2,"full_text":RAW_ANSWER}),
                         ]);
                     } else if !wrong_session {
                         let receipt = astra_turn_types::tool_ledger_receipt::ToolLedgerReceipt::empty(run, 1);
@@ -459,12 +462,16 @@ async fn interrupted_stdio_action_uses_its_original_run_after_transport_and_proc
         .await;
         assert_eq!(tool["params"]["item"]["status"], "failed", "{tool}");
         let snapshot = until(&mut lines, |e| e["method"] == "item/agentMessage/snapshot").await;
-        assert_eq!(snapshot["params"]["text"], "recovered preview");
+        assert_eq!(snapshot["params"]["text"], "recovered");
+        assert_eq!(snapshot["params"]["model_item_id"], "model-a");
+        let delta = until(&mut lines, |e| e["method"] == "item/agentMessage/delta").await;
+        assert_eq!(delta["params"]["delta"], " preview ");
+        assert_eq!(delta["params"]["model_item_id"], "model-a");
         let answer = until(&mut lines, |e| {
             e["method"] == "item/completed" && e["params"]["item"]["type"] == "agentMessage"
         })
         .await;
-        assert_eq!(answer["params"]["item"]["text"], "canonical answer");
+        assert_eq!(answer["params"]["item"]["text"], RAW_ANSWER);
         let final_event = until(&mut lines, |e| e["method"] == "turn/completed").await;
         assert_eq!(
             final_event["params"]["status"],
@@ -497,6 +504,120 @@ async fn interrupted_stdio_action_uses_its_original_run_after_transport_and_proc
         assert!(!home.path().join("must-not-exist").exists());
         child.kill().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observation_reports_repeated_access_failure_and_preserves_literal_tool_markup() {
+    use astra_server_types::CHAT_ACTION_HEADER;
+    use axum::{extract::Path, http::StatusCode, response::IntoResponse, routing::get};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    const RAW_ANSWER: &str =
+        "Literal <invoke name=\"bash\"> is a tag.<think>unfinished private reasoning";
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let routes = common_routes().route("/chat/runs/{action}/stream", get({
+        let attempts = attempts.clone();
+        move |Path(action): Path<String>| {
+            let attempts = attempts.clone();
+            async move {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                if matches!(attempt, 0 | 2) {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                let run = "mock-run-1";
+                let mut events = vec![json!({"type":"session_info", "run_id":run, "session_id":"mock-session"})];
+                if attempt >= 3 {
+                    let receipt = astra_turn_types::tool_ledger_receipt::ToolLedgerReceipt::empty(run, 1);
+                    events.extend([
+                        json!({"type":"text_snapshot", "run_id":run, "model_item_id":"explanation", "text":"Literal <in"}),
+                        json!({"type":"text_delta", "run_id":run, "model_item_id":"explanation", "content":"voke name=\"bash\"> is a tag."}),
+                        json!({"type":"text_done", "index":0, "run_id":run, "full_text":RAW_ANSWER}),
+                        json!({"type":"run_finished", "index":1, "run_id":run, "owner_generation":1,
+                            "status":"completed", "tool_ledger_receipt":receipt}),
+                    ]);
+                }
+                let body: String = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+                ([(CHAT_ACTION_HEADER, action.as_str())], body).into_response()
+            }
+        }
+    }));
+    let mock = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+        .await
+        .unwrap();
+    let home = isolated_home();
+    let mut child = spawn_stdio(&mock, &home);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let scope = initialize_chat_action_scope(&mut stdin, &mut lines).await;
+    send(&mut stdin, 1, "thread/start", json!({})).await;
+    let thread = until(&mut lines, |event| event["id"] == 1).await;
+    let action = uuid::Uuid::new_v4().to_string();
+    send(
+        &mut stdin,
+        2,
+        "turn/observe",
+        json!({
+            "threadId":thread["result"]["thread"]["id"], "actionId":action,
+            "actionScope":scope, "admitted":true,
+        }),
+    )
+    .await;
+    let mut events = Vec::new();
+    until(&mut lines, |event| {
+        events.push(event.clone());
+        event["id"] == 2
+    })
+    .await;
+    until(&mut lines, |event| {
+        events.push(event.clone());
+        event["method"] == "turn/completed"
+    })
+    .await;
+
+    let statuses: Vec<_> = events
+        .iter()
+        .filter(|event| event["method"] == "turn/status")
+        .filter_map(|event| event["params"]["status"].as_str())
+        .collect();
+    let first_denial = statuses
+        .iter()
+        .position(|status| *status == "unconfirmed")
+        .unwrap();
+    assert!(
+        statuses[first_denial + 1..]
+            .windows(2)
+            .any(|pair| pair == ["connected", "reconnecting"])
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == "unconfirmed")
+            .count(),
+        2,
+        "{statuses:?}"
+    );
+    let snapshot = events
+        .iter()
+        .find(|event| event["method"] == "item/agentMessage/snapshot")
+        .unwrap();
+    assert_eq!(snapshot["params"]["text"], "Literal ");
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["method"] == "item/agentMessage/delta")
+    );
+    let answer = events
+        .iter()
+        .find(|event| {
+            event["method"] == "item/completed" && event["params"]["item"]["type"] == "agentMessage"
+        })
+        .unwrap();
+    assert_eq!(answer["params"]["item"]["text"], RAW_ANSWER);
+    assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    child.kill().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -703,7 +824,7 @@ async fn scoped_stdio_restores_first_message_and_reports_local_projection_failur
         atomic::{AtomicBool, Ordering},
     };
 
-    const FIRST_ANSWER: &str = "Based on the saved action, the first message was recovered.\n\n## Result\nThe session is ready for another turn.";
+    const FIRST_ANSWER: &str = "Based on the saved action, the first message was recovered.\n\n## Result\nThe session is ready for another turn. Literal `<think>example</think>` and `<invoke name=\"demo\">` remain in this explanation.";
 
     for fail_local_projection in [false, true] {
         let action = uuid::Uuid::new_v4().to_string();
@@ -834,6 +955,28 @@ async fn scoped_stdio_restores_first_message_and_reports_local_projection_failur
             assert_eq!(error["params"]["turnId"], action);
         } else {
             assert!(persistence_error.is_none());
+            let _journal = astra_services::session_journal::JournalDirGuard::new(
+                home.path().join(".astra/sessions"),
+            );
+            let owner = astra_credentials::local_profile_owner_id(
+                FIXTURE_PROFILE,
+                Some(FIXTURE_ACCOUNT_ID),
+            )
+            .unwrap();
+            let events =
+                astra_services::session_journal::read_journal_for_user(&owner, thread_id).unwrap();
+            let restored = astra_turn_core::active_conversation::ActiveConversation::replay(
+                FIXTURE_ACCOUNT_ID,
+                thread_id,
+                events
+                    .into_iter()
+                    .filter_map(|event| event.conversation_commit),
+            )
+            .unwrap()
+            .expect("the completed action is in the local journal");
+            assert!(restored.messages().iter().any(|message| {
+                message["role"] == "assistant" && message["content"] == FIRST_ANSWER
+            }));
         }
 
         action_completed.store(true, Ordering::Release);

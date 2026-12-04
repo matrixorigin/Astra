@@ -584,6 +584,14 @@ opening key. A delayed admission rolls back when Stop won that key. The
 frontend confirms cancellation after receiving the scoped receipt and continues
 trying when the result remains uncertain. An incomplete tool ledger leaves
 the related effects unconfirmed while the recovered answer remains available.
+The live preview belongs to the current `model_item_id`: an initial snapshot
+replaces that item and subsequent updates carry only new text. A new model
+item replaces the preview, and reconnect starts with a fresh snapshot. Preview
+text that could contain private or tool markup is deferred until the canonical
+answer and tool facts settle. The completed structured answer preserves the
+Server's recorded text verbatim, including literal markup. The local
+continuation keeps that same answer and its introductory prose. Neither
+preview updates nor their cursor are stored in SQL.
 
 A scoped thread resume binds the authenticated Server Session before its first
 turn or after history exists. The Server loads canonical Context when it admits
