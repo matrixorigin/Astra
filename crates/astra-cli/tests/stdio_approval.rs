@@ -139,6 +139,144 @@ fn spawn_stdio(mock: &MockLlmServer, home: &tempfile::TempDir) -> tokio::process
         .unwrap()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_guidance_is_admitted_to_the_exact_run_without_interrupting_approval() {
+    use axum::{Json, extract::State, http::HeaderMap, routing::post};
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let routes = common_routes().merge(
+        axum::Router::new()
+            .route(
+                "/chat/runs/mock-run-tool/intents",
+                post(
+                    |State(received): State<Arc<Mutex<Vec<Value>>>>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        assert_eq!(headers["authorization"], "Bearer stdio-e2e-token");
+                        received.lock().await.push(body.clone());
+                        Json(json!({
+                            "run_id":"mock-run-tool", "intent_id":body["intent_id"],
+                            "status":"accepted_remote", "duplicate":false, "event_index":8,
+                        }))
+                    },
+                ),
+            )
+            .with_state(received.clone()),
+    );
+    let mock = MockLlmServer::start_with_routes(MockScenario::ToolThenComplete, routes)
+        .await
+        .unwrap();
+    let home = isolated_home();
+    let mut child = spawn_stdio(&mock, &home);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut stderr = child.stderr.take().unwrap();
+    let drain = tokio::spawn(async move {
+        let mut diagnostics = Vec::new();
+        let _ = stderr.read_to_end(&mut diagnostics).await;
+    });
+
+    send(&mut stdin, 1, "initialize", json!({})).await;
+    let initialized = until(&mut lines, |event| event["id"] == 1).await;
+    assert_eq!(
+        initialized["result"]["capabilities"]["activeRunGuidance"],
+        true
+    );
+    send(&mut stdin, 2, "thread/start", json!({})).await;
+    let bound = until(&mut lines, |event| event["id"] == 2).await;
+    let thread = &bound["result"]["thread"]["id"];
+    send(
+        &mut stdin,
+        3,
+        "turn/start",
+        json!({
+            "threadId": thread, "input": [{"type":"text","text":"Run the tool."}],
+            "permissionMode":"prompt"
+        }),
+    )
+    .await;
+    let started = until(&mut lines, |event| event["id"] == 3).await;
+    let turn = &started["result"]["turn"]["id"];
+    let intent = uuid::Uuid::new_v4().to_string();
+    send(
+        &mut stdin,
+        4,
+        "turn/guide",
+        json!({
+            "threadId":thread, "turnId": turn, "intentId":intent,
+            "text":"Also explain the expected result."
+        }),
+    )
+    .await;
+    let mut approval = None;
+    let mut receipt = None;
+    until(&mut lines, |event| {
+        assert_ne!(
+            event["method"], "turn/completed",
+            "guidance interrupted the turn"
+        );
+        if event["method"] == "approval/requested" {
+            approval = Some(event["params"]["approval"]["id"].clone());
+        } else if event["id"] == 4 {
+            receipt = Some(event["result"].clone());
+        }
+        approval.is_some() && receipt.is_some()
+    })
+    .await;
+    let receipt = receipt.unwrap();
+    assert_eq!(receipt["intentId"], intent);
+    assert_eq!(receipt["runId"], "mock-run-tool");
+    assert_eq!(receipt["status"], "accepted_remote");
+
+    send(
+        &mut stdin,
+        5,
+        "turn/guide",
+        json!({
+            "threadId":thread, "turnId": "another-turn", "intentId":intent, "text":"Wrong turn."
+        }),
+    )
+    .await;
+    let rejected = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["id"] == 5 {
+                break frame;
+            }
+            assert_ne!(frame["method"], "turn/completed");
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(rejected["error"]["data"]["code"], "guidance_not_sent");
+    assert_eq!(
+        received.lock().await.as_slice(),
+        &[json!({
+            "intent_id":intent, "delivery":"guide_current_run",
+            "input":{"content":"Also explain the expected result."}
+        })]
+    );
+
+    send(
+        &mut stdin,
+        6,
+        "approval/respond",
+        json!({
+            "approvalId":approval.unwrap(), "decision":"allow_once"
+        }),
+    )
+    .await;
+    let terminal = until(&mut lines, |event| event["method"] == "turn/completed").await;
+    assert_eq!(terminal["params"]["turn"]["id"], *turn);
+    assert_eq!(terminal["params"]["status"], "completed");
+    drop(stdin);
+    let _ = child.wait().await.unwrap();
+    let _ = drain.await;
+}
+
 async fn initialize_chat_action_scope(
     stdin: &mut tokio::process::ChildStdin,
     lines: &mut Lines<BufReader<tokio::process::ChildStdout>>,
