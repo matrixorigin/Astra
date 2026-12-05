@@ -4,6 +4,7 @@
 //! long-lived gateway integrations: JSON-RPC lines on stdin/stdout, with turn
 //! progress emitted as notifications.
 
+mod guidance;
 mod observation;
 
 use std::collections::HashMap;
@@ -127,6 +128,7 @@ struct ActiveTurn {
     thread_id: String,
     turn_id: String,
     cancel: Arc<CancellationToken>,
+    guidance: Option<guidance::RunGuidance>,
 }
 
 struct PendingApproval {
@@ -370,7 +372,11 @@ async fn run_app_server_lines(
                             "name": "astra-cli",
                             "version": env!("CARGO_PKG_VERSION"),
                         },
-                        "capabilities": {"resumableChatActions": scope.is_some(), "chatActionScope": scope}
+                        "capabilities": {
+                            "resumableChatActions": scope.is_some(),
+                            "chatActionScope": scope,
+                            "activeRunGuidance": true,
+                        }
                     }),
                 )
                 .await?;
@@ -610,6 +616,20 @@ async fn run_app_server_lines(
                     )
                     .await;
                     finish_turn_task(&state, &writer, &thread_id, &action_id, Ok(result)).await;
+                });
+            }
+            "turn/guide" => {
+                // The RPC reader can continue handling stop and approvals while
+                // the guidance request waits for Server admission.
+                let (api, state, writer) = (ctx.api.clone(), state.clone(), writer.clone());
+                tokio::spawn(async move {
+                    let result = match guidance::submit(&api, &state, &params).await {
+                        Ok(value) => write_response(&writer, id, value).await,
+                        Err(failure) => write_response_failure(&writer, id, &failure).await,
+                    };
+                    if let Err(error) = result {
+                        tracing::debug!(%error, "guidance response output unavailable");
+                    }
                 });
             }
             "turn/interrupt" => {
@@ -955,6 +975,20 @@ async fn run_turn(
         }
         Err(failure) => return Err(failure),
     };
+    let incremental_state =
+        Arc::new(astra_turn_core::turn_event_sink::IncrementalTurnState::default());
+    if let Some(active) = state
+        .lock()
+        .await
+        .active_turn
+        .as_mut()
+        .filter(|turn| turn.turn_id == turn_id)
+    {
+        active.guidance = Some(guidance::RunGuidance {
+            progress: incremental_state.clone(),
+            auth: session_runtime::AdmittedAuth::new(&token, auth_owner.clone()),
+        });
+    }
     let (continuation, local_projection_error) =
         match try_load_session_continuation_for_recovery(&thread_id) {
             Ok(continuation) => (continuation, None),
@@ -1088,6 +1122,7 @@ async fn run_turn(
         deferred_tool_activations,
         append_system_prompt,
         cancel_token: Some(cancel.clone()),
+        incremental_state: Some(incremental_state),
         client_action_id: action_id,
         approval_request_tx: Some(approval_tx.clone()),
         ..Default::default()
@@ -1348,6 +1383,7 @@ fn activate_turn(
         thread_id: thread_id.to_string(),
         turn_id: turn_id.to_string(),
         cancel,
+        guidance: None,
     });
     Ok(())
 }

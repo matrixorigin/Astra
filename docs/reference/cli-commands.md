@@ -16,6 +16,21 @@ The approval transport does not provide the `ask_user` question interface.
 Prompt execution without an approval transport or terminal prompt sink fails
 before a model request is admitted.
 
+### Send guidance while a turn is running
+
+When `initialize` reports `capabilities.activeRunGuidance: true`, send
+`turn/guide` with `threadId`, `turnId`, a client-generated UUID `intentId`,
+and the user's `text`. The CLI uses the same Server Run and login that were
+bound to that turn. It does not start another turn or interrupt tool approval.
+A successful RPC means the Server durably accepted the intent. The existing
+`turn/userIntentApplied` and `turn/userIntentReturned` events report the
+eventual decision.
+
+A `guidance_not_sent` error means this RPC did not admit the input.
+`guidance_unconfirmed` means the Server may have received it. Keep the intent
+ID for correlation and never automatically replay that text as a new turn.
+Interactive clients can continue to use `turn/interrupt` for an explicit stop.
+
 ## Turn summary
 
 The completion line shows elapsed time, time to first token (`ttft`), primary
