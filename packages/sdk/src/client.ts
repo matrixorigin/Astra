@@ -140,7 +140,7 @@ import {
   chatRunDelegationsPath,
   chatRunDelegationsPausePath,
   chatRunDelegationsResumePath,
-  chatRunInputPath,
+  chatRunUserIntentsPath,
   chatRunPath,
   chatRunPausePath,
   chatRunProjectionPath,
@@ -299,7 +299,7 @@ type RunListCursorWire = {
 
 type RunInputResponseWire = {
   run_id: string;
-  accepted: boolean;
+  status: "accepted_local" | "accepted_remote" | "applied" | "returned";
   duplicate: boolean;
 };
 
@@ -358,7 +358,10 @@ function normalizeRunListCursor(
 function normalizeRunInputResponse(w: RunInputResponseWire): RunInputResponse {
   return {
     runId: w.run_id,
-    accepted: Boolean(w.accepted),
+    accepted:
+      w.status === "accepted_local" ||
+      w.status === "accepted_remote" ||
+      w.status === "applied",
     duplicate: Boolean(w.duplicate),
   };
 }
@@ -2139,10 +2142,14 @@ export class AstraClient {
     runId: string,
     body: RunInputRequestBody,
   ): Promise<RunInputResponse> {
-    const raw = await this.post<RunInputResponseWire>(chatRunInputPath(runId), {
-      idempotency_key: body.idempotencyKey,
-      input: body.input,
-    });
+    const raw = await this.post<RunInputResponseWire>(
+      chatRunUserIntentsPath(runId),
+      {
+        intent_id: body.idempotencyKey,
+        delivery: "guide_current_run",
+        input: body.input,
+      },
+    );
     return normalizeRunInputResponse(raw);
   }
 
