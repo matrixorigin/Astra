@@ -11,7 +11,7 @@ use astra_turn_types::{
 use rmcp::model::{CallToolResult, TaskSupport, Tool};
 use serde_json::{Map, Value};
 
-/// Maximum length for tool descriptions sent to the model.
+/// Maximum UTF-8 byte length for tool descriptions sent to the model.
 pub const MAX_DESCRIPTION_LENGTH: usize = 2048;
 
 /// Maximum character length for tool call result content (~25K tokens × 4 chars/token).
@@ -301,6 +301,23 @@ pub fn mcp_tool_schema_from_parts(
     )
 }
 
+// All MCP schema projections share the same visible truncation diagnostic.
+// Keep original descriptions out of logs: provider metadata can be private.
+fn model_tool_description(tool_name: &str, description: &str) -> String {
+    let projected = truncate_with_marker(description, MAX_DESCRIPTION_LENGTH);
+    if projected != description {
+        tracing::warn!(
+            target: "astra::mcp_schema",
+            tool_name,
+            original_bytes = description.len(),
+            projected_bytes = projected.len(),
+            limit_bytes = MAX_DESCRIPTION_LENGTH,
+            "MCP tool description truncated"
+        );
+    }
+    projected
+}
+
 fn mcp_tool_schema_from_parts_with_stable_alias(
     server_name: &str,
     tool_name: &str,
@@ -308,8 +325,8 @@ fn mcp_tool_schema_from_parts_with_stable_alias(
     parameters: Value,
     stable_tool_alias: Option<&StableToolAlias>,
 ) -> Value {
-    let description = truncate_with_marker(description, MAX_DESCRIPTION_LENGTH);
     let tool_name = sanitize_tool_name(&format!("mcp__{}__{}", server_name, tool_name));
+    let description = model_tool_description(&tool_name, description);
 
     let mut schema = serde_json::json!({
         "type": "function",
@@ -387,9 +404,9 @@ pub fn mcp_resolved_provider_snapshot_to_schemas_checked(
             "type": "function",
             "function": {
                 "name": public_name,
-                "description": truncate_with_marker(
+                "description": model_tool_description(
+                    public_name,
                     descriptor.description.as_deref().unwrap_or_default(),
-                    MAX_DESCRIPTION_LENGTH,
                 ),
                 "parameters": &descriptor.input_schema,
             }
@@ -935,5 +952,77 @@ mod tests {
         let desc = schema["function"]["description"].as_str().unwrap();
         assert!(desc.len() <= MAX_DESCRIPTION_LENGTH);
         assert!(desc.ends_with("… [truncated]"));
+    }
+
+    #[test]
+    fn mcp_description_truncation_warns_without_logging_provider_text() {
+        use std::io::Write;
+        use std::sync::Mutex;
+
+        #[derive(Clone)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+        impl Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let writer = Buffer(Arc::clone(&logs));
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let short = Tool::new("read", "Complete execution contract", Arc::new(Map::new()));
+            let schema = mcp_tool_to_schema("server", &short);
+            assert_eq!(
+                schema["function"]["description"],
+                short.description.as_deref().unwrap()
+            );
+            assert!(logs.lock().unwrap().is_empty());
+
+            let private = format!("private-provider-instruction {}", "说明".repeat(500));
+            let tool = Tool::new("long_tool", private, Arc::new(Map::new()));
+            let schema = mcp_tool_to_schema("server", &tool);
+            let projected = schema["function"]["description"].as_str().unwrap();
+            assert!(projected.ends_with(TRUNCATION_MARKER));
+            assert!(projected.len() <= MAX_DESCRIPTION_LENGTH);
+
+            let discovery = mcp_tools_to_provider_snapshot(
+                ProviderIdentity::new("server").unwrap(),
+                ProviderBindingRef::new("binding").unwrap(),
+                &[tool],
+            )
+            .unwrap();
+            let aliases = std::collections::BTreeMap::from([(
+                NativeToolId::new("long_tool").unwrap(),
+                astra_turn_types::PublicToolAlias::new("mcp__server__long_tool").unwrap(),
+            )]);
+            let resolved = astra_turn_core::provider_resolution::resolve_provider_snapshot(
+                &discovery,
+                &astra_turn_core::provider_resolution::ProviderClaimTrustPolicy::default(),
+                &aliases,
+            )
+            .unwrap();
+            let schemas = mcp_resolved_provider_snapshot_to_schemas_checked(&resolved).unwrap();
+            assert_eq!(schemas[0]["function"]["description"], projected);
+        });
+        let recorded = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            recorded.matches("MCP tool description truncated").count(),
+            2
+        );
+        assert!(recorded.contains("mcp__server__long_tool"));
+        assert!(recorded.contains("original_bytes="));
+        assert!(recorded.contains("projected_bytes="));
+        assert!(recorded.contains("limit_bytes=2048"));
+        assert!(!recorded.contains("private-provider-instruction"));
+        assert!(!recorded.contains("说明"));
     }
 }

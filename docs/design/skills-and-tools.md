@@ -90,6 +90,18 @@ depend on that facade.
 
 A tool is a callable schema. Tool visibility and execution are decided by the capability system.
 
+Repository navigation guidance applies to code and repository work. Document and
+knowledge tasks use their admitted domain Skill to plan evidence retrieval;
+the code-navigation sequence does not impose sequential search stages on them.
+
+MCP tool descriptions are projected into model-facing schemas with a 2,048
+UTF-8 byte limit, including the truncation marker. Providers should keep the
+execution contract within that budget and verify the effective model-facing
+schema when releasing changes. Truncation emits `MCP tool description truncated`
+on `astra::mcp_schema`, with `tool_name`, `original_bytes`, `projected_bytes`, and
+`limit_bytes`; the description text is not logged. This limit applies to tool
+descriptions, not tool result content.
+
 `session(action=config)` accepts a JSON numeric `value`. Retrieval counts
 require integers; compression thresholds accept fractional numbers. The
 shared governor owns supported paths, ranges and drift limits; schemas and executor

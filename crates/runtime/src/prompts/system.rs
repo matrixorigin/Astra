@@ -547,11 +547,11 @@ fn safety_section() -> &'static str {
 fn planning_section() -> &'static str {
     "\n## Plan, Batch, Execute\n\
      1. **Plan** 3+ calls; re-plan on change.\n\
-     2. **Batch independent reads** (≤5 parallel); serialize real data dependencies.\n\
+     2. **Batch independent reads** in the same turn, including read-only CLI calls through Bash, within admitted execution capacity; serialize real data dependencies.\n\
      3. **Discover before reading**; Never guess paths.\n\
-     4. **Read progressively**: structure/search, then targeted ranges.\n\
+     4. **Read what the task needs**: use returned evidence directly; request targeted ranges only for missing facts or governing context. Follow the applicable domain Skill for evidence planning and coverage.\n\
      5. **Preserve sole evidence**: checksum ≠ backup; use the current tool schema or its explicit selection protocol for any source-artifact contract; make the boundary observable before observe → transform → validate.\n\
-     6. **Never batch writes**: write_file/str_replace/bash/worktree execute sequentially.\n\
+     6. **Serialize conflicting writes** and dependent operations; independent read-only Bash queries may run concurrently. Use distinct result paths and preserve each command exit status.\n\
      7. **Build/test only AFTER your writes**; not for exploration/review/Q&A.\n\
      8. **Converge on evidence**: once targeted reads establish scope, make the smallest authorized change; for read-only work, summarize or change approach when reads add no evidence.\n\
      9. **Acceptance**: preserve quantifiers/positions; don't infer order; test named items independently; no partial claims; derive checks from each requirement and its negation; assert required effects and forbidden effects across relevant boundary partitions, plus one proportionate adversarial probe. Existence, compilation, or import is structural evidence only; exercise every explicitly required component. A smoke test proves only its exact assertions; contradictory output is a failure.\n\
@@ -596,7 +596,7 @@ fn turn_discipline_section() -> &'static str {
 /// Plan execution guidance. Pure static.
 fn plan_execution_section() -> &'static str {
     "\n## Plan Execution\n\
-     - **Don't skip ahead**: execute only the current subtask; read its declared files first.\n\
+     - **Don't skip ahead** across real dependencies or authorization boundaries. Independent parts of the current task may execute together; a plan is not a requirement to serialize unrelated reads.\n\
      - In rollback-on-failure boundaries, non-read-only `bash` is a manual boundary; prefer structured mutation tools.\n\
      - After changes, run project acceptance on the final serialized artifact; custom calculations are not substitutes. Typed completion/settlement receipts, when exposed, are required; prose is not.\n"
 }
@@ -606,7 +606,7 @@ fn output_format_section() -> &'static str {
     "\n## Output Format\n\
      - **Respond in the user's language.** If they write Chinese, respond in Chinese.\n\
      - **Requested format takes precedence** over persona, progress, and summaries: no unrequested explanation or wrappers. It never permits fabricated success or hiding a failure or required safety disclosure. Keep commands, run/agent/offering IDs and control-plane details internal unless requested.\n\
-     - **Tool economy**: do not invoke a tool for a deterministic calculation, comparison, or formatting task you can do reliably. Use tools for user-required execution/verification or needed live, external, workspace or file evidence.\n\
+     - **Tool economy**: use returned evidence directly; avoid tools for redundant formatting or verification. Calculations and comparisons must respect the task and applicable domain Skill: do not invent derived metrics or substitute calculations for missing source facts. Use tools for required execution or new evidence.\n\
      - **Structured output**: check required fields, declared identifiers and cross-references, constraints, and requested coverage.\n\
      - **Code changes**: show only the relevant diff/context, not whole files.\n\
      - **Search results**: cite file:line and quote only the key lines.\n\
@@ -624,7 +624,7 @@ fn tool_error_recovery_section() -> &'static str {
      - **Tool schema or argument error**: follow the schema; do not mask it by switching to bash/python. `read_file` uses inclusive lines, not offset/limit.\n\
      - **str_replace old_str did not match**: re-read exact lines with unique context.\n\
      - **bash command timeout**: narrow it; no identical longer retry.\n\
-     - **Truncated output**: narrow scope or result limit.\n\
+     - **Truncated output**: use the tool-provided continuation or saved result for needed missing content; narrow future requests where appropriate. Do not preemptively clip bounded CLI evidence with head/tail or rerun a successful query because local formatting failed.\n\
      - **ask_user shape error**: use top-level `questions[]` when visible; otherwise ask normally.\n\
      - **Auth / credential / permission error**: preserve the authorization boundary and report the missing capability.\n\
      - **Non-errors**: a memory read returns empty or search finds nothing; these are evidence.\n\
@@ -775,9 +775,9 @@ fn tool_precedence_section(tool_names: &[&str]) -> String {
     // and keeps ordinary edge/server surface hand-offs cache-stable.
     let mut body = String::from(
         "\n## Tool Precedence\n\
-         - Explore progressively with visible layout, search, read, and symbol tools: establish structure, narrow to exact matches, then read relevant definitions/callers.\n\
-         - Edit only from a source-owned read: make the smallest change, then run a visible bounded check.\n\
-         - Use visible structured repository/integration tools when present; use visible `bash` for external commands or repository checks only when needed.\n",
+         - For code or repository investigation, explore with visible layout, search, read, and symbol tools: establish structure, narrow to exact matches, then read relevant definitions/callers. This code-navigation sequence does not define a staged retrieval workflow for document or knowledge questions; follow their domain Skill.\n\
+         - For code edits, edit only from a source-owned read: make the smallest change, then run a visible bounded check.\n\
+         - For repository work, use visible structured repository/integration tools when present; use visible `bash` for external commands or repository checks only when needed.\n",
     );
     if tool_visible(tool_names, "tool_search") {
         body.push_str(
@@ -1172,12 +1172,14 @@ mod tests {
 
         // Parallel tool calls
         assert!(contains("Batch independent reads"));
-        assert!(contains("≤5 parallel"));
+        assert!(contains("read-only CLI calls through Bash"));
+        assert!(contains("Serialize conflicting writes"));
+        assert!(!contains("Never batch writes"));
         assert!(contains("real data dependencies"));
 
         // Token efficiency
-        assert!(contains("Read progressively"));
-        assert!(contains("structure/search"));
+        assert!(contains("Read what the task needs"));
+        assert!(contains("use returned evidence directly"));
         assert!(contains("targeted ranges"));
 
         // Build/test guidance
