@@ -277,6 +277,352 @@ async fn live_guidance_is_admitted_to_the_exact_run_without_interrupting_approva
     let _ = drain.await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observed_turn_recovers_guidance_binding_and_dispositions() {
+    use astra_server_types::CHAT_ACTION_HEADER;
+    use axum::{
+        Json,
+        extract::Path,
+        http::HeaderMap,
+        response::IntoResponse,
+        routing::{get, post},
+    };
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let action = uuid::Uuid::new_v4().to_string();
+    let applied_intent = uuid::Uuid::new_v4().to_string();
+    let returned_intent = uuid::Uuid::new_v4().to_string();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let stream_action = action.clone();
+    let stream_applied = applied_intent.clone();
+    let stream_returned = returned_intent.clone();
+    let routes = common_routes()
+        .route(
+            "/chat/runs/{action}/stream",
+            get(move |Path(id): Path<String>| {
+                let expected_action = stream_action.clone();
+                let applied_intent = stream_applied.clone();
+                let returned_intent = stream_returned.clone();
+                async move {
+                    assert_eq!(id, expected_action);
+                    let events = [
+                        json!({"type":"session_info","run_id":"recovered-run","session_id":"mock-session"}),
+                        json!({"type":"user_intent_applied","index":0,"run_id":"recovered-run",
+                            "intent_id":applied_intent,"delivery":"guide_current_run","status":"applied",
+                            "event_index":7,"content":"Recovered applied guidance"}),
+                        json!({"type":"user_intent_returned","index":1,"run_id":"recovered-run",
+                            "intent_id":returned_intent,"delivery":"guide_current_run","status":"returned",
+                            "event_index":8,"content":"Recovered returned guidance"}),
+                    ];
+                    let body: String = events
+                        .iter()
+                        .map(|event| format!("data: {event}\n\n"))
+                        .collect();
+                    ([(CHAT_ACTION_HEADER, id.as_str())], body).into_response()
+                }
+            }),
+        )
+        .route(
+            "/chat/runs/recovered-run/intents",
+            post({
+                let received = received.clone();
+                move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let received = received.clone();
+                    async move {
+                        assert_eq!(headers["authorization"], "Bearer stdio-e2e-token");
+                        received.lock().await.push(body.clone());
+                        Json(json!({
+                            "run_id":"recovered-run", "intent_id":body["intent_id"],
+                            "status":"accepted_remote", "duplicate":false, "event_index":9,
+                        }))
+                    }
+                }
+            }),
+        );
+    let mock = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+        .await
+        .unwrap();
+    let home = isolated_home();
+    let mut child = spawn_stdio(&mock, &home);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let scope = initialize_chat_action_scope(&mut stdin, &mut lines).await;
+
+    send(
+        &mut stdin,
+        1,
+        "turn/observe",
+        json!({
+            "threadId":"mock-session", "actionId":action, "actionScope":scope,
+            "admitted":true,
+        }),
+    )
+    .await;
+    until(&mut lines, |event| event["id"] == 1).await;
+    let applied = until(&mut lines, |event| {
+        event["method"] == "turn/userIntentApplied"
+    })
+    .await;
+    assert_eq!(applied["params"]["intentId"], applied_intent);
+    assert_eq!(applied["params"]["eventIndex"], 7);
+    let returned = until(&mut lines, |event| {
+        event["method"] == "turn/userIntentReturned"
+    })
+    .await;
+    assert_eq!(returned["params"]["intentId"], returned_intent);
+    assert_eq!(returned["params"]["eventIndex"], 8);
+
+    let intent = uuid::Uuid::new_v4().to_string();
+    send(
+        &mut stdin,
+        2,
+        "turn/guide",
+        json!({
+            "threadId":"mock-session", "turnId":action, "intentId":intent,
+            "text":"Guide the recovered Run."
+        }),
+    )
+    .await;
+    let receipt = until(&mut lines, |event| event["id"] == 2).await;
+    assert_eq!(receipt["result"]["runId"], "recovered-run");
+    assert_eq!(receipt["result"]["intentId"], intent);
+    assert_eq!(receipt["result"]["status"], "accepted_remote");
+    assert_eq!(received.lock().await.len(), 1);
+
+    child.kill().await.unwrap();
+    drop(stdin);
+    let _ = child.wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guidance_requests_preserve_stdio_order_when_first_post_is_delayed() {
+    use axum::{Json, http::HeaderMap, routing::post};
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, Notify};
+
+    let first_intent = uuid::Uuid::new_v4().to_string();
+    let second_intent = uuid::Uuid::new_v4().to_string();
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let first_started = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let routes = common_routes().route(
+        "/chat/runs/mock-run-tool/intents",
+        post({
+            let first_intent = first_intent.clone();
+            let attempts = attempts.clone();
+            let first_started = first_started.clone();
+            let release_first = release_first.clone();
+            move |headers: HeaderMap, Json(body): Json<Value>| {
+                let first_intent = first_intent.clone();
+                let attempts = attempts.clone();
+                let first_started = first_started.clone();
+                let release_first = release_first.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer stdio-e2e-token");
+                    let intent_id = body["intent_id"].as_str().unwrap().to_owned();
+                    attempts.lock().await.push(intent_id.clone());
+                    if intent_id == first_intent {
+                        first_started.notify_one();
+                        release_first.notified().await;
+                    }
+                    Json(json!({
+                        "run_id":"mock-run-tool", "intent_id":intent_id,
+                        "status":"accepted_remote", "duplicate":false, "event_index":8,
+                    }))
+                }
+            }
+        }),
+    );
+    let mock = MockLlmServer::start_with_routes(MockScenario::ToolThenComplete, routes)
+        .await
+        .unwrap();
+    let home = isolated_home();
+    let mut child = spawn_stdio(&mock, &home);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    send(&mut stdin, 1, "initialize", json!({})).await;
+    until(&mut lines, |event| event["id"] == 1).await;
+    send(&mut stdin, 2, "thread/start", json!({})).await;
+    let bound = until(&mut lines, |event| event["id"] == 2).await;
+    let thread = bound["result"]["thread"]["id"].clone();
+    send(
+        &mut stdin,
+        3,
+        "turn/start",
+        json!({
+            "threadId":thread, "input":[{"type":"text","text":"Run the tool."}],
+            "permissionMode":"prompt"
+        }),
+    )
+    .await;
+    let started = until(&mut lines, |event| event["id"] == 3).await;
+    let turn = started["result"]["turn"]["id"].clone();
+    let approval = until(&mut lines, |event| event["method"] == "approval/requested").await;
+
+    send(
+        &mut stdin,
+        4,
+        "turn/guide",
+        json!({
+            "threadId":thread, "turnId":turn, "intentId":first_intent,
+            "text":"First correction."
+        }),
+    )
+    .await;
+    send(
+        &mut stdin,
+        5,
+        "turn/guide",
+        json!({
+            "threadId":thread, "turnId":turn, "intentId":second_intent,
+            "text":"Latest correction."
+        }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(3), first_started.notified())
+        .await
+        .expect("the first guidance POST should reach the fixture");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        attempts.lock().await.as_slice(),
+        std::slice::from_ref(&first_intent)
+    );
+
+    release_first.notify_one();
+    let first = until(&mut lines, |event| event["id"] == 4).await;
+    assert_eq!(first["result"]["intentId"], first_intent);
+    let second = until(&mut lines, |event| event["id"] == 5).await;
+    assert_eq!(second["result"]["intentId"], second_intent);
+    assert_eq!(
+        attempts.lock().await.as_slice(),
+        &[first_intent.clone(), second_intent.clone()]
+    );
+
+    send(
+        &mut stdin,
+        6,
+        "approval/respond",
+        json!({
+            "approvalId":approval["params"]["approval"]["id"], "decision":"allow_once"
+        }),
+    )
+    .await;
+    until(&mut lines, |event| event["method"] == "turn/completed").await;
+    drop(stdin);
+    let _ = child.wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unconfirmed_guidance_exact_retry_survives_turn_settlement() {
+    use axum::{
+        Json,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+    };
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let routes = common_routes().route(
+        "/chat/runs/mock-run-tool/intents",
+        post({
+            let calls = calls.clone();
+            move |headers: HeaderMap, Json(body): Json<Value>| {
+                let calls = calls.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer stdio-e2e-token");
+                    let mut calls = calls.lock().await;
+                    calls.push(body.clone());
+                    if calls.len() == 1 {
+                        // The fixture committed the request but its acknowledgement
+                        // was lost. The exact retry below returns the same cursor.
+                        StatusCode::REQUEST_TIMEOUT.into_response()
+                    } else {
+                        Json(json!({
+                            "run_id":"mock-run-tool", "intent_id":body["intent_id"],
+                            "status":"accepted_remote", "duplicate":true, "event_index":8,
+                        }))
+                        .into_response()
+                    }
+                }
+            }
+        }),
+    );
+    let mock = MockLlmServer::start_with_routes(MockScenario::ToolThenComplete, routes)
+        .await
+        .unwrap();
+    let home = isolated_home();
+    let mut child = spawn_stdio(&mock, &home);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    send(&mut stdin, 1, "initialize", json!({})).await;
+    until(&mut lines, |event| event["id"] == 1).await;
+    send(&mut stdin, 2, "thread/start", json!({})).await;
+    let bound = until(&mut lines, |event| event["id"] == 2).await;
+    let thread = bound["result"]["thread"]["id"].clone();
+    send(
+        &mut stdin,
+        3,
+        "turn/start",
+        json!({
+            "threadId":thread, "input":[{"type":"text","text":"Run the tool."}],
+            "permissionMode":"prompt"
+        }),
+    )
+    .await;
+    let started = until(&mut lines, |event| event["id"] == 3).await;
+    let turn = started["result"]["turn"]["id"].clone();
+    let approval = until(&mut lines, |event| event["method"] == "approval/requested").await;
+    let intent = uuid::Uuid::new_v4().to_string();
+    let guidance = json!({
+        "threadId":thread, "turnId":turn, "intentId":intent,
+        "text":"Preserve this exact guidance."
+    });
+    send(&mut stdin, 4, "turn/guide", guidance.clone()).await;
+    let failure = loop {
+        let line = lines.next_line().await.unwrap().unwrap();
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        if frame["id"] == 4 {
+            break frame;
+        }
+    };
+    assert_eq!(failure["error"]["data"]["code"], "guidance_unconfirmed");
+    assert_eq!(failure["error"]["data"]["commitUnknown"], true);
+    assert_eq!(failure["error"]["data"]["runId"], "mock-run-tool");
+    assert_eq!(failure["error"]["data"]["intentId"], intent);
+
+    send(
+        &mut stdin,
+        5,
+        "approval/respond",
+        json!({
+            "approvalId":approval["params"]["approval"]["id"], "decision":"allow_once"
+        }),
+    )
+    .await;
+    until(&mut lines, |event| event["method"] == "turn/completed").await;
+
+    let mut retry = guidance;
+    retry["runId"] = failure["error"]["data"]["runId"].clone();
+    send(&mut stdin, 6, "turn/guide", retry).await;
+    let receipt = until(&mut lines, |event| event["id"] == 6).await;
+    assert_eq!(receipt["result"]["runId"], "mock-run-tool");
+    assert_eq!(receipt["result"]["intentId"], intent);
+    assert_eq!(receipt["result"]["duplicate"], true);
+    assert_eq!(receipt["result"]["eventIndex"], 8);
+    let calls = calls.lock().await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+    drop(calls);
+
+    drop(stdin);
+    let _ = child.wait().await;
+}
+
 async fn initialize_chat_action_scope(
     stdin: &mut tokio::process::ChildStdin,
     lines: &mut Lines<BufReader<tokio::process::ChildStdout>>,

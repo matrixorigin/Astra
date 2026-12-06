@@ -22,14 +22,26 @@ When `initialize` reports `capabilities.activeRunGuidance: true`, send
 `turn/guide` with `threadId`, `turnId`, a client-generated UUID `intentId`,
 and the user's `text`. The CLI uses the same Server Run and login that were
 bound to that turn. It does not start another turn or interrupt tool approval.
-A successful RPC means the Server durably accepted the intent. The existing
-`turn/userIntentApplied` and `turn/userIntentReturned` events report the
-eventual decision.
+Guidance requests are submitted in stdin order: a delayed or unconfirmed
+request finishes before the next request is posted, while interrupt and
+approval handling remain independent. A successful RPC means the Server
+durably accepted the intent. The existing `turn/userIntentApplied` and
+`turn/userIntentReturned` events report the eventual decision.
+
+`turn/observe` restores that same Run and owner binding after process recovery,
+so a recovered active turn can accept `turn/guide`. The observation stream also
+forwards `turn/userIntentApplied` and `turn/userIntentReturned` events.
 
 A `guidance_not_sent` error means this RPC did not admit the input.
-`guidance_unconfirmed` means the Server may have received it. Keep the intent
-ID for correlation and never automatically replay that text as a new turn.
-Interactive clients can continue to use `turn/interrupt` for an explicit stop.
+`guidance_unconfirmed` means the Server may have received it; its error data
+includes the original `runId` and `intentId`. Keep both IDs for correlation and
+never automatically replay that text as a new turn. Retry `turn/guide` with the
+same `threadId`, `turnId`, `intentId`, and `text`, plus the returned `runId`.
+While this app-server process retains the binding, the exact retry is valid even
+after the turn settles. A `duplicate: true` receipt confirms the previously
+accepted intent and its original `eventIndex`; a new intent still requires an
+active Run. Interactive clients can continue to use `turn/interrupt` for an
+explicit stop.
 
 ## Turn summary
 

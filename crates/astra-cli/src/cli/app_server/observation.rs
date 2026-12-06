@@ -1,15 +1,17 @@
 //! Read the Server's existing Run after the original stream loses custody.
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use astra_thin_client::{ThinClient, ThinClientError, sse::RunStreamFrame};
 use astra_turn_core::chat_turn_sse_dispatch::{
     DurableRunTerminalStatus, durable_run_terminal_from_event,
 };
+use astra_turn_core::turn_event_sink::IncrementalTurnState;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::{JsonWriter, TurnOutcome, write_notification};
+use super::{AppState, JsonWriter, TurnOutcome, write_notification};
 use crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot;
 use crate::cli::session::session_runtime::AdmittedAuth;
 
@@ -17,6 +19,7 @@ pub(super) struct Observation<'a> {
     pub thread_id: &'a str,
     pub action_id: &'a str,
     pub stop: &'a CancellationToken,
+    pub state: &'a Mutex<AppState>,
     /// The caller has already observed this action being admitted. A
     /// temporarily missing Run must never cause another submission.
     pub admitted: bool,
@@ -41,6 +44,20 @@ impl Observation<'_> {
         owner: CliOwnerAuthSnapshot,
     ) -> Result<TurnOutcome, String> {
         let auth = AdmittedAuth::Owner(owner.clone());
+        let progress = Arc::new(IncrementalTurnState::default());
+        if let Some(active) = self
+            .state
+            .lock()
+            .await
+            .active_turn
+            .as_mut()
+            .filter(|turn| turn.thread_id == self.thread_id && turn.turn_id == self.action_id)
+        {
+            active.guidance = Some(super::guidance::RunGuidance {
+                progress: progress.clone(),
+                auth: auth.clone(),
+            });
+        }
         let api = api.clone().without_bearer_provider();
         let mut rejected = None;
         let mut cursor = 0;
@@ -221,6 +238,7 @@ impl Observation<'_> {
                         let newly_bound = bound_run.is_none();
                         if newly_bound {
                             bound_run = Some(run_id.to_owned());
+                            progress.set_run_id(run_id.to_owned());
                             super::write_admitted(writer, self.thread_id, self.action_id).await?;
                         }
                         if !connected && !stopping {
@@ -303,6 +321,9 @@ impl Observation<'_> {
                             )
                             .await?;
                         }
+                    }
+                    Some("user_intent_applied" | "user_intent_returned") if position.is_some() => {
+                        forward_guidance_disposition(writer, &event).await?;
                     }
                     Some("usage") if event["usage_scope"] == "run_total" => {
                         usage = event["input_tokens"]
@@ -403,6 +424,34 @@ impl Observation<'_> {
             refresh_thread: true,
         })
     }
+}
+
+async fn forward_guidance_disposition(writer: &JsonWriter, event: &Value) -> Result<(), String> {
+    let method = match event["type"].as_str() {
+        Some("user_intent_applied") => "turn/userIntentApplied",
+        Some("user_intent_returned") => "turn/userIntentReturned",
+        _ => return Ok(()),
+    };
+    let (Some(intent_id), Some(delivery), Some(status), Some(event_index)) = (
+        event["intent_id"].as_str(),
+        event["delivery"].as_str(),
+        event["status"].as_str(),
+        event["event_index"].as_i64(),
+    ) else {
+        return Ok(());
+    };
+    write_notification(
+        writer,
+        method,
+        json!({
+            "intentId": intent_id,
+            "delivery": delivery,
+            "status": status,
+            "eventIndex": event_index,
+            "content": event["content"],
+        }),
+    )
+    .await
 }
 
 fn preview_chunk(pending: &mut Option<String>, text: &str) -> String {

@@ -122,6 +122,7 @@ struct AppState {
     developer_instructions: Option<String>,
     active_turn: Option<ActiveTurn>,
     pending_approvals: HashMap<String, PendingApproval>,
+    guidance_bindings: HashMap<(String, String, String), guidance::RunGuidanceBinding>,
 }
 
 struct ActiveTurn {
@@ -155,6 +156,8 @@ struct AppServerFailure {
     commit_unknown: bool,
     projection_repair_required: bool,
     canonical_session_id: Option<String>,
+    guidance_run_id: Option<String>,
+    guidance_intent_id: Option<String>,
 }
 
 impl AppServerFailure {
@@ -176,6 +179,8 @@ impl AppServerFailure {
             commit_unknown: false,
             projection_repair_required: false,
             canonical_session_id: None,
+            guidance_run_id: None,
+            guidance_intent_id: None,
         }
     }
 
@@ -190,6 +195,8 @@ impl AppServerFailure {
             commit_unknown: false,
             projection_repair_required: false,
             canonical_session_id: None,
+            guidance_run_id: None,
+            guidance_intent_id: None,
         }
     }
 
@@ -219,6 +226,8 @@ impl AppServerFailure {
             commit_unknown,
             projection_repair_required: settlement.projection_repair_required,
             canonical_session_id: settlement.canonical_session_id,
+            guidance_run_id: None,
+            guidance_intent_id: None,
         }
     }
 
@@ -231,6 +240,8 @@ impl AppServerFailure {
             commit_unknown: false,
             projection_repair_required: false,
             canonical_session_id: None,
+            guidance_run_id: None,
+            guidance_intent_id: None,
         }
     }
 
@@ -243,7 +254,15 @@ impl AppServerFailure {
             commit_unknown: false,
             projection_repair_required: false,
             canonical_session_id: None,
+            guidance_run_id: None,
+            guidance_intent_id: None,
         }
+    }
+
+    fn with_guidance_receipt(mut self, run_id: &str, intent_id: &str) -> Self {
+        self.guidance_run_id = Some(run_id.to_owned());
+        self.guidance_intent_id = Some(intent_id.to_owned());
+        self
     }
 }
 
@@ -332,6 +351,25 @@ async fn run_app_server_lines(
     writer: JsonWriter,
     session_bind_timeout: Duration,
 ) -> Result<(), String> {
+    // A single FIFO worker preserves stdin order across authentication and the
+    // Server POST without making the RPC reader wait for guidance admission.
+    let (guidance_tx, mut guidance_rx) = tokio::sync::mpsc::unbounded_channel();
+    let guidance_task = {
+        let api = ctx.api.clone();
+        let state = state.clone();
+        let writer = writer.clone();
+        tokio::spawn(async move {
+            while let Some((id, params)) = guidance_rx.recv().await {
+                let result = match guidance::submit(&api, &state, &params).await {
+                    Ok(value) => write_response(&writer, id, value).await,
+                    Err(failure) => write_response_failure(&writer, id, &failure).await,
+                };
+                if let Err(error) = result {
+                    tracing::debug!(%error, "guidance response output unavailable");
+                }
+            }
+        })
+    };
     for line in lines {
         let line = line.map_err(|e| format!("stdin read failed: {e}"))?;
         let trimmed = line.trim();
@@ -610,6 +648,7 @@ async fn run_app_server_lines(
                             thread_id: &thread_id,
                             action_id: &action_id,
                             stop: &stop,
+                            state: &state,
                             admitted,
                         },
                         &scope,
@@ -619,18 +658,9 @@ async fn run_app_server_lines(
                 });
             }
             "turn/guide" => {
-                // The RPC reader can continue handling stop and approvals while
-                // the guidance request waits for Server admission.
-                let (api, state, writer) = (ctx.api.clone(), state.clone(), writer.clone());
-                tokio::spawn(async move {
-                    let result = match guidance::submit(&api, &state, &params).await {
-                        Ok(value) => write_response(&writer, id, value).await,
-                        Err(failure) => write_response_failure(&writer, id, &failure).await,
-                    };
-                    if let Err(error) = result {
-                        tracing::debug!(%error, "guidance response output unavailable");
-                    }
-                });
+                guidance_tx
+                    .send((id, params))
+                    .map_err(|_| "guidance worker unavailable".to_string())?;
             }
             "turn/interrupt" => {
                 let turn_id = {
@@ -691,6 +721,10 @@ async fn run_app_server_lines(
         }
     }
 
+    drop(guidance_tx);
+    guidance_task
+        .await
+        .map_err(|error| format!("guidance worker failed: {error}"))?;
     Ok(())
 }
 
@@ -964,6 +998,7 @@ async fn run_turn(
                     thread_id: &thread_id,
                     action_id: &turn_id,
                     stop: &cancel,
+                    state: &state,
                     admitted: false,
                 },
                 scope,
@@ -1234,6 +1269,7 @@ async fn run_turn(
                     thread_id: &thread_id,
                     action_id: &turn_id,
                     stop: &cancel,
+                    state: &state,
                     admitted: partial.chat_action_admitted
                         || partial.error_code.as_deref() == Some("chat_action_admitted"),
                 },
@@ -1269,6 +1305,7 @@ async fn run_turn(
                         thread_id: &thread_id,
                         action_id: &turn_id,
                         stop: &cancel,
+                        state: &state,
                         admitted: sr.chat_action_admitted,
                     },
                     owner,
@@ -2077,6 +2114,12 @@ fn response_failure_value(id: Value, failure: &AppServerFailure) -> Value {
     });
     if let Some(session_id) = failure.canonical_session_id.as_ref() {
         value["error"]["data"]["sessionId"] = Value::String(session_id.clone());
+    }
+    if let Some(run_id) = failure.guidance_run_id.as_ref() {
+        value["error"]["data"]["runId"] = Value::String(run_id.clone());
+    }
+    if let Some(intent_id) = failure.guidance_intent_id.as_ref() {
+        value["error"]["data"]["intentId"] = Value::String(intent_id.clone());
     }
     value
 }
