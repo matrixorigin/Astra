@@ -46,6 +46,24 @@ struct GenesisModel {
     context_window: i32,
     #[serde(default)]
     max_output_tokens: i32,
+    // An optional capability evolving independently of account/model eligibility.
+    reasoning_control: Option<serde_json::Value>,
+}
+
+/// Project the intersection with the bounded Astra gateway contract. An older
+/// server or a future protocol still provides an ordinary default-mode model.
+fn genesis_reasoning_control(
+    value: Option<serde_json::Value>,
+) -> Option<RuntimeModelReasoningControl> {
+    let mut control: RuntimeModelReasoningControl = serde_json::from_value(value?).ok()?;
+    // The declared levels form a set, including for routing and resume hashes.
+    control.supported_efforts = RuntimeModelReasoningControl::EFFORTS
+        .into_iter()
+        .filter(|level| control.supported_efforts.iter().any(|value| value == level))
+        .map(str::to_owned)
+        .collect();
+    control.validate().ok()?;
+    Some(control)
 }
 
 #[derive(Deserialize)]
@@ -233,9 +251,11 @@ impl DatabaseModelService {
                 {
                     return Err(unavailable());
                 }
+                let control = genesis_reasoning_control(model.reasoning_control);
                 items.push(ModelListItem {
-                    supported_reasoning_efforts: None,
-                    thinking_protocol: None,
+                    thinking_capability: control.as_ref().map(|_| ThinkingCapability::EffortOnly),
+                    thinking_protocol: control.as_ref().map(|c| c.protocol),
+                    supported_reasoning_efforts: control.map(|c| c.supported_efforts),
                     offering_id: offering_id(&provider.settings.issuer, subject, &model.id),
                     access_id: "genesis".into(),
                     access_kind: ModelAccessKind::AstraCloud,
@@ -249,7 +269,6 @@ impl DatabaseModelService {
                     max_completion_tokens: (model.max_output_tokens > 0)
                         .then_some(model.max_output_tokens),
                     architecture: None,
-                    thinking_capability: None,
                     pricing: None,
                 });
             }
@@ -356,10 +375,10 @@ impl DatabaseModelService {
             base_url,
             provider: "openai".into(),
             cache_capability: None,
-            thinking_capability: None,
+            thinking_capability: item.thinking_capability,
             fixed_temperature: None,
-            supported_reasoning_efforts: None,
-            thinking_protocol: None,
+            supported_reasoning_efforts: item.supported_reasoning_efforts.clone(),
+            thinking_protocol: item.thinking_protocol,
             request_body_overrides: None,
             context_window: Some(item.context_window as u32),
             max_completion_tokens: item.max_completion_tokens.map(|v| v as u32),
@@ -450,7 +469,10 @@ mod tests {
                 }
                 let first = query.get("page_token").unwrap().is_empty();
                 let (id, cursor) = if first { ("model-1", "next") } else { ("model-2", "") };
-                let item = serde_json::json!({"id":id,"name":format!("genesis-{id}"),"type": if first {"chat_text"} else {"chat_multimodal"}, "status":if failure == Some("disabled") {"disabled"} else {"enabled"}, "context_window":if failure == Some("context") || (first && failure == Some("first_context")) {0} else {32000}, "max_output_tokens":4096});
+                let mut item = serde_json::json!({"id":id,"name":format!("genesis-{id}"),"type": if first {"chat_text"} else {"chat_multimodal"}, "status":if failure == Some("disabled") {"disabled"} else {"enabled"}, "context_window":if failure == Some("context") || (first && failure == Some("first_context")) {0} else {32000}, "max_output_tokens":4096});
+                if first {
+                    item["reasoning_control"] = serde_json::json!({"protocol":"reasoning_effort","supported_efforts":["high","medium","future-level","medium"]});
+                }
                 let items = if failure == Some("removed") { vec![] } else { vec![item] };
                 (StatusCode::OK, Json(serde_json::json!({"items":items, "next_page_token": if failure == Some("cycle") { "next" } else { cursor }})))
             })).with_state(state.clone());
@@ -545,6 +567,78 @@ mod tests {
                     .unwrap()
                     .contains("synthetic-private")
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn genesis_catalog_and_admission_share_declared_efforts() {
+        let (service, _, _server) = fixture().await;
+        let catalog = service.genesis_catalog("account-A").await.unwrap();
+        assert_eq!(
+            catalog
+                .items
+                .iter()
+                .map(|item| item.name.as_str())
+                .collect::<Vec<_>>(),
+            ["genesis-model-1", "genesis-model-2"]
+        );
+        for item in &catalog.items {
+            let legacy = ModelListItemResponseV2::from(ModelListItemResponse::from(item.clone()));
+            assert_eq!(legacy.name, item.name);
+            assert_eq!(legacy.thinking_capability, None);
+            assert_eq!(legacy.thinking_protocol, None);
+            let execution = service
+                .admit_genesis_from_catalog(&catalog, &item.offering_id)
+                .unwrap();
+            assert_eq!(item.thinking_capability, execution.thinking_capability);
+            assert_eq!(item.thinking_protocol, execution.thinking_protocol);
+            assert_eq!(
+                item.supported_reasoning_efforts,
+                execution.supported_reasoning_efforts
+            );
+            if item.name == "genesis-model-1" {
+                assert_eq!(
+                    item.thinking_capability,
+                    Some(ThinkingCapability::EffortOnly)
+                );
+                assert_eq!(
+                    item.thinking_protocol,
+                    Some(ThinkingProtocol::ReasoningEffort)
+                );
+                assert_eq!(
+                    item.supported_reasoning_efforts.as_ref().unwrap(),
+                    &["medium", "high"]
+                );
+            } else {
+                assert_eq!(item.thinking_capability, None);
+                assert_eq!(item.thinking_protocol, None);
+                assert_eq!(item.supported_reasoning_efforts, None);
+            }
+        }
+    }
+
+    #[test]
+    fn genesis_effort_inventory_is_stable_across_reordering() {
+        let project = |efforts: &[&str]| {
+            genesis_reasoning_control(Some(serde_json::json!({
+                "protocol":"reasoning_effort", "supported_efforts":efforts
+            })))
+            .unwrap()
+        };
+        let first = project(&["medium", "high"]);
+        assert_eq!(first, project(&["high", "medium", "high"]));
+        assert_ne!(first, project(&["high"]));
+    }
+
+    #[test]
+    fn unrecognized_genesis_control_keeps_the_default() {
+        for declaration in [
+            serde_json::json!({"protocol":"future","supported_efforts":["high"]}),
+            serde_json::json!({"protocol":"reasoning_effort","supported_efforts":[]}),
+            serde_json::json!({"protocol":"reasoning_effort","supported_efforts":["future"]}),
+            serde_json::json!({"protocol":"reasoning_effort","supported_efforts":"high"}),
+        ] {
+            assert!(genesis_reasoning_control(Some(declaration)).is_none());
         }
     }
 

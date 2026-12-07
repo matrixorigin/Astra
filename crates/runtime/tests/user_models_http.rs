@@ -161,6 +161,7 @@ async fn catalog_page(
     service: TestModelService,
     path: &str,
     version: Option<&str>,
+    features: Option<&str>,
 ) -> (StatusCode, serde_json::Value, axum::http::HeaderMap) {
     use astra_server_types::MODEL_CATALOG_VERSION_HEADER;
     let mut builder = Request::builder()
@@ -168,6 +169,9 @@ async fn catalog_page(
         .header("authorization", "Bearer catalog-user");
     if let Some(version) = version {
         builder = builder.header(MODEL_CATALOG_VERSION_HEADER, version);
+    }
+    if let Some(features) = features {
+        builder = builder.header("x-astra-model-catalog-features", features);
     }
     let response = app(service)
         .oneshot(builder.body(Body::empty()).unwrap())
@@ -1175,6 +1179,61 @@ async fn subscription_connection_http_uses_authenticated_owner_for_every_operati
 }
 
 #[tokio::test]
+async fn genesis_efforts_require_an_exact_picker_on_both_catalog_routes() {
+    use astra_core::model_wire::thinking::ThinkingProtocol;
+    use astra_services::models::ThinkingCapability;
+    use astra_services::{ModelAccessKind, ModelExecutionPlacement};
+    let service = TestModelService {
+        catalog: vec![ModelListItem {
+            offering_id: "genesis-offer".into(),
+            name: "chat".into(),
+            access_id: "genesis".into(),
+            access_label: "Genesis".into(),
+            access_kind: ModelAccessKind::AstraCloud,
+            execution_placement: ModelExecutionPlacement::Server,
+            provider: "openai".into(),
+            is_active: true,
+            context_window: 32000,
+            description: None,
+            max_completion_tokens: None,
+            architecture: None,
+            pricing: None,
+            thinking_protocol: Some(ThinkingProtocol::ReasoningEffort),
+            thinking_capability: Some(ThinkingCapability::EffortOnly),
+            supported_reasoning_efforts: Some(vec!["medium".into()]),
+        }],
+        ..Default::default()
+    };
+    for (route, field) in [("/models", "items"), ("/model-access", "offerings")] {
+        for (version, features, visible) in [
+            (None, Some("genesis-reasoning-efforts"), false),
+            (Some("2"), Some("genesis-reasoning-efforts"), false),
+            (Some("3"), None, false),
+            (Some("3"), Some("other"), false),
+            (Some("3"), Some("genesis-reasoning-efforts"), true),
+        ] {
+            let (status, page, _) = catalog_page(service.clone(), route, version, features).await;
+            assert_eq!(status, StatusCode::OK);
+            let item = &page[field][0];
+            assert_eq!(item["offering_id"], "genesis-offer");
+            if visible {
+                assert_eq!(item["thinking_capability"], "effort_only");
+                assert_eq!(item["thinking_protocol"], "reasoning_effort");
+                assert_eq!(
+                    item["supported_reasoning_efforts"],
+                    serde_json::json!(["medium"])
+                );
+            } else {
+                assert!(
+                    item["thinking_capability"].is_null() && item["thinking_protocol"].is_null()
+                );
+                assert!(item.get("supported_reasoning_efforts").is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn subscription_sources_are_readable_by_published_catalog_v2_clients() {
     use astra_core::model_wire::thinking::ThinkingProtocol;
     use astra_server_types::MODEL_CATALOG_VERSION_HEADER;
@@ -1217,7 +1276,8 @@ async fn subscription_sources_are_readable_by_published_catalog_v2_clients() {
             // thinking controls its frozen enum cannot name are conservatively
             // hidden (null = unknown/unexpressed), never disguised as a
             // differently meaning published protocol.
-            let (status, value, headers) = catalog_page(service.clone(), route, version).await;
+            let (status, value, headers) =
+                catalog_page(service.clone(), route, version, None).await;
             assert_eq!(status, StatusCode::OK, "{value}");
             assert_eq!(headers[MODEL_CATALOG_VERSION_HEADER], "2");
             assert!(
@@ -1245,7 +1305,7 @@ async fn subscription_sources_are_readable_by_published_catalog_v2_clients() {
         }
         // Explicit v3 is the current production projection: the full thinking
         // metadata stays available to clients that negotiate it.
-        let (status, value, headers) = catalog_page(service.clone(), route, Some("3")).await;
+        let (status, value, headers) = catalog_page(service.clone(), route, Some("3"), None).await;
         assert_eq!(status, StatusCode::OK, "{value}");
         assert_eq!(headers[MODEL_CATALOG_VERSION_HEADER], "3");
         assert_eq!(value[field][0]["thinking_protocol"], "responses_reasoning");
@@ -1338,7 +1398,7 @@ async fn catalog_v3_keeps_full_metadata_while_v2_projects_conservatively_across_
             let mut revision = None;
             loop {
                 let (status, body, headers) =
-                    catalog_page(service.clone(), &path, Some(version)).await;
+                    catalog_page(service.clone(), &path, Some(version), None).await;
                 assert_eq!(status, StatusCode::OK, "{body}");
                 assert_eq!(headers[MODEL_CATALOG_VERSION_HEADER], version);
                 assert_eq!(body["total"], 2);

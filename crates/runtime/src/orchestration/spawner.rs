@@ -2238,7 +2238,7 @@ pub struct SpawnContext {
     pub live_event_sink: Option<astra_turn_core::agent_live_event::SharedAgentLiveEventSink>,
     /// Per-run client lane for executable edge requests. Its ownership is
     /// bounded by the active spawn tree, not the session registry.
-    pub client_tool_delivery_tx: Option<tokio::sync::mpsc::Sender<serde_json::Value>>,
+    pub client_tool_delivery_tx: Option<super::agent_tool::ClientToolDeliverySender>,
     /// DB trace identity shared with the parent Web turn.
     pub trace_context: Option<TraceContext>,
     /// Tool call id of the parent `agent(action='spawn')` invocation.
@@ -2633,7 +2633,7 @@ pub struct SpawnRunConfig {
     /// Optional live-event sink for child token/tool/status mirroring.
     pub live_event_sink: Option<astra_turn_core::agent_live_event::SharedAgentLiveEventSink>,
     /// Client delivery lane inherited from the active parent run.
-    pub client_tool_delivery_tx: Option<tokio::sync::mpsc::Sender<serde_json::Value>>,
+    pub client_tool_delivery_tx: Option<super::agent_tool::ClientToolDeliverySender>,
     /// Resolved parent prefix requested at admission. The child executor
     /// owns consumption of these inputs.
     pub inherited_prefix: Option<InheritedChildPrefix>,

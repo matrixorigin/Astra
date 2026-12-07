@@ -31,6 +31,7 @@ function resolveLiveEdgeForSelection(
 export async function verifyLiveWorkspaceSelection(
   selection: WorkspaceSelection | null | undefined,
   runtime: WebRuntimeClient,
+  signal?: AbortSignal,
 ): Promise<WorkspaceSelection | null | undefined> {
   if (selection?.kind !== "edge_workspace") {
     return selection;
@@ -39,6 +40,7 @@ export async function verifyLiveWorkspaceSelection(
   const status = await runtime.get<EdgeStatusResponse>(PATH_EDGES_STATUS, {
     auth: "required",
     operation: "verify edge workspace binding",
+    signal,
   });
   const edge = resolveLiveEdgeForSelection(status.edges, selection);
   if (!edge) {

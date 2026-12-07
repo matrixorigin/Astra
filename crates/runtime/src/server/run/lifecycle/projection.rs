@@ -709,7 +709,10 @@ impl super::AgenticRunLifecycleService {
         run_state: &mut super::RunState,
         host: &mut server_loop_host::ServerAgenticLoopHost,
         event_channel: (mpsc::Sender<Value>, mpsc::Receiver<Value>),
-    ) -> (super::OwnedStreamDelivery, mpsc::Receiver<Value>) {
+    ) -> (
+        super::OwnedStreamDelivery,
+        astra_services::runs::ChatEventReceiver,
+    ) {
         let user_id = user_id.to_owned();
         let session_id = session_id.to_owned();
         let run_id = run_id.to_owned();
@@ -726,6 +729,10 @@ impl super::AgenticRunLifecycleService {
         let (live_tx, _) = broadcast::channel::<Value>(LIVE_EVENT_CHANNEL_CAPACITY);
         let live_tx_for_fanout = live_tx.clone();
         let mut client_event_tx_for_fanout = AttachedStreamDelivery::new(client_event_tx.clone());
+        client_event_tx_for_fanout.executor_disconnect = host
+            .client_executor_disconnected
+            .clone()
+            .map(|token| token.drop_guard());
         let fanout_runs = self.runs_handle();
         let fanout_run_engine = self.run_engine.clone();
         let fanout_user_id = user_id.clone();
@@ -1018,15 +1025,22 @@ impl super::AgenticRunLifecycleService {
 
         (
             super::OwnedStreamDelivery {
-                event_tx,
+                client: super::ClientToolDeliverySender {
+                    events: event_tx,
+                    executor_disconnected: host.client_executor_disconnected.clone(),
+                },
                 fanout_control_tx,
                 emitted_tool_terminals,
                 host_event_bridge,
                 host_event_gap,
+                root_approval_delivery: Default::default(),
                 progress_bridge,
                 agent_live_gap_tracker,
             },
-            event_rx,
+            astra_services::runs::ChatEventReceiver::new(
+                event_rx,
+                host.client_executor_disconnected.clone(),
+            ),
         )
     }
 }

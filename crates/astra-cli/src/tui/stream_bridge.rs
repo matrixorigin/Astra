@@ -368,6 +368,7 @@ fn scope_agent_event(
 /// stay identical across execution modes.
 pub(crate) fn map_stream_event(event: StreamEvent) -> Option<TuiAppEvent> {
     Some(match event {
+        StreamEvent::ChatActionAdmitted => return None,
         StreamEvent::SessionBound(session_id) => TuiAppEvent::SessionBound(session_id),
         StreamEvent::RunBound(run_id) => TuiAppEvent::RunBound(run_id),
         StreamEvent::RunModelOutcome {
@@ -500,6 +501,7 @@ pub(crate) fn map_stream_event(event: StreamEvent) -> Option<TuiAppEvent> {
             TuiAppEvent::RunInterrupted { user_message }
         }
         StreamEvent::SystemWarning(text) => TuiAppEvent::SystemWarning(text),
+        StreamEvent::SystemInfo(text) => TuiAppEvent::SystemInfo(text),
         StreamEvent::RuntimeWait { waiting } => TuiAppEvent::RuntimeWait { waiting },
         StreamEvent::StatusLine(text) => TuiAppEvent::StatusLine(text),
         StreamEvent::UserIntentApplied {
@@ -565,6 +567,14 @@ mod tests {
     use astra_turn_core::agent_live_event::{
         AgentLiveEvent, AgentLiveEventKind, AgentLiveTermination,
     };
+
+    #[test]
+    fn stream_information_is_a_visible_tui_note() {
+        assert!(matches!(
+            map_stream_event(StreamEvent::SystemInfo("approval expired".into())),
+            Some(TuiAppEvent::SystemInfo(text)) if text == "approval expired"
+        ));
+    }
 
     #[test]
     fn hook_config_diagnostics_map_to_visible_system_warnings() {

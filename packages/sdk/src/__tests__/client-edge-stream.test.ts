@@ -1,6 +1,7 @@
 import { AstraClient, chatRequestToWire } from '../client';
 import { ASTRA_EDGE_ID_HEADER, PATH_AGENTS_EDGE, PATH_AGENTS_EDGE_HEARTBEAT, PATH_APPROVAL_RESPOND, PATH_CHAT_STREAM, joinApiPath } from '../paths';
 import { SSEClient } from '../sse-client';
+import type { ApprovalResolvedEvent, StreamEventType } from '../index';
 
 // ─── Mock stream (same idea as sse-client tests) ──────────────────
 
@@ -30,6 +31,30 @@ afterEach(() => {
 });
 
 describe('AstraClient — streamChat', () => {
+  it('exposes an approval settlement as a typed stream event', async () => {
+    const type: StreamEventType = 'approval_resolved';
+    const receipt: ApprovalResolvedEvent = {
+      type, run_id: 'run1', request_id: 'approval1',
+      decision: 'allow_session', disposition: 'superseded',
+    };
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true, status: 200, headers: new Headers(),
+      body: createMockStream([`data: ${JSON.stringify(receipt)}\n\n`]),
+    });
+    const client = new AstraClient({ baseUrl: 'http://localhost:8000', accessToken: 't' });
+    const received: ApprovalResolvedEvent[] = [];
+    const stream = client.streamChat({ message: 'hello', modelSelection: { offeringId: 'offer-gpt' } }, {
+      onEvent: (event) => {
+        if (event.type === 'approval_resolved') received.push(event);
+      },
+    });
+    try {
+      await vi.waitFor(() => expect(received).toEqual([receipt]));
+    } finally {
+      stream.close();
+    }
+  });
+
   it('POSTs to /chat/stream with wire body, Bearer token, and yields SSE events', async () => {
     const events: string[] = [];
     const chunks = [

@@ -596,10 +596,12 @@ fn copy_result_structured_output_metadata(
     let Some(metadata) = result.metadata.as_ref() else {
         return;
     };
-    if let Some(value) = metadata.get("structuredContent") {
-        event
-            .entry("structuredContent".to_string())
-            .or_insert_with(|| value.clone());
+    for key in ["structuredContent", "structuredContentTruncated"] {
+        if let Some(value) = metadata.get(key) {
+            event
+                .entry(key.to_string())
+                .or_insert_with(|| value.clone());
+        }
     }
 }
 

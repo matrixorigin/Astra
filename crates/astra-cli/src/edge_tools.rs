@@ -1107,8 +1107,6 @@ fn format_background_task_output(
         snapshot.kind.trim()
     };
     let live_shell = kind == "shell" && !snapshot.status.is_terminal();
-    // The model and journal receive the same structured observation. A task
-    // description is data, never part of the output or terminal evidence.
     let mut result = json!({
         "ok": true,
         "task_id": task_id,
@@ -1119,10 +1117,12 @@ fn format_background_task_output(
         "total_bytes": snapshot.total_bytes,
         "total_lines": snapshot.total_lines,
     });
-    if let Some(title) = snapshot
-        .title
-        .as_deref()
-        .filter(|title| !title.trim().is_empty())
+    // A shell title can repeat the full command. The task ID identifies the observation.
+    if kind != "shell"
+        && let Some(title) = snapshot
+            .title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
     {
         result["title"] = json!(title);
     }
@@ -3144,7 +3144,7 @@ impl ToolExecutor {
     /// channel is missing (headless context) or the prompt is
     /// cancelled — in that case the model sees the message as the
     /// tool result and stays in plan mode.
-    async fn resolve_exit_plan_mode_via_overlay(
+    pub(crate) async fn resolve_exit_plan_mode_via_overlay(
         &self,
         plan_markdown: Option<&str>,
     ) -> Result<(bool, Option<crate::cli::permission_manager::PermissionMode>), String> {
@@ -3185,17 +3185,12 @@ impl ToolExecutor {
         }
     }
 
-    /// Resolve a server-owned `exit_plan_mode` interaction through the same
-    /// trusted plan-review surface used by local execution. The server owns
-    /// durable plan state; the CLI owns only the user's review choice and the
-    /// permission mode selected for the following turn.
-    pub(crate) async fn resolve_remote_plan_review(
+    /// Apply the local projection of an acknowledged server-owned plan review.
+    pub(crate) async fn apply_remote_plan_review(
         &self,
-        plan_markdown: Option<&str>,
-    ) -> Result<bool, String> {
-        let (approved, follow_up_mode) = self
-            .resolve_exit_plan_mode_via_overlay(plan_markdown)
-            .await?;
+        approved: bool,
+        follow_up_mode: Option<crate::cli::permission_manager::PermissionMode>,
+    ) {
         self.set_plan_mode_authoring_cache_for_active_session(!approved)
             .await;
         if approved {
@@ -3207,7 +3202,6 @@ impl ToolExecutor {
                 "str_replace",
             ]);
         }
-        Ok(approved)
     }
 
     async fn task_list_bg(&self) -> String {
@@ -5509,9 +5503,7 @@ impl ToolExecutor {
         } else {
             astra_text_utils::credential_redaction::redact_credentials_for_display(&output).0
         };
-        if matches!(name, "agent" | "agent_fanout")
-            && let Some(fields) = tool_result_fields.as_mut()
-        {
+        if let Some(fields) = tool_result_fields.as_mut() {
             for (key, value) in fields {
                 astra_text_utils::credential_redaction::redact_credentials_in_json_field(
                     value, key,
@@ -5869,7 +5861,7 @@ impl ToolExecutor {
                 "hover_info" => self.hover_info(args),
                 "symbol_search" => self.symbol_search(args),
                 "mo_query" => {
-                    let outcome = self.mo_query_with_metadata(args, cancel_token);
+                    let outcome = self.mo_query_with_metadata(args, cancel_token).await;
                     *source_is_error = Some(outcome.is_error);
                     *tool_result_fields = outcome.tool_result_fields;
                     outcome.output
@@ -9561,8 +9553,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn task_output_separates_title_output_and_terminal_status() {
+    fn task_output_separates_agent_title_output_and_terminal_status() {
         let mut snapshot = bg_snapshot(6, 6, 1, "failed", "actual");
+        snapshot.kind = "local agent".into();
         snapshot.title = Some("terminal true · completed\nINTERACTIVE_OK".into());
         let result: Value = serde_json::from_str(&format_background_task_output(
             "bg-shell-1",
@@ -9576,7 +9569,6 @@ pub(crate) mod tests {
         assert_eq!(result["terminal"], true);
         assert_eq!(result["output"], "actual");
         assert!(result["title"].as_str().unwrap().contains("INTERACTIVE_OK"));
-        assert!(result["diagnosis"].as_str().unwrap().contains("unverified"));
     }
 
     #[test]

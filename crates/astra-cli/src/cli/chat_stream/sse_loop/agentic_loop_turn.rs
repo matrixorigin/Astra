@@ -54,7 +54,7 @@ use crate::{
 };
 
 use crate::cli::chat_stream::edge_executor::{
-    edge_executor_instance_id, try_edge_executor_instance_id,
+    edge_executor_instance_id, try_edge_executor_instance_id_classified,
 };
 
 /// Plan-mode escape hatches must remain callable while that policy overlay is
@@ -1297,6 +1297,8 @@ fn inject_runtime_turn_overrides(
 // ─── Fetch: payload → POST → consume_turn_sse ─────────────────────────────────
 
 pub(crate) struct ChatTurnSseFetchRequest<'a> {
+    pub(crate) client_action_id: Option<uuid::Uuid>,
+    pub(crate) chat_action_admitted: &'a mut bool,
     pub(crate) attached_session_cursor: Option<(
         &'a astra_turn_types::SessionCursorV1,
         &'a crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
@@ -1428,6 +1430,8 @@ fn chat_turn_sse_fetch_ui(
 /// The caller must drop [`ChatTurnPrepLineGuard`] when entering SSE consume (`consume_turn_sse`)
 /// or on early error after reading the body, so the stderr status line stays through TTFB.
 struct ChatTurnPostPayloadRequest<'a> {
+    client_action_id: Option<uuid::Uuid>,
+    auth_owner: Option<&'a crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
     pub(crate) attached_session_cursor: Option<(
         &'a astra_turn_types::SessionCursorV1,
         &'a crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
@@ -1503,6 +1507,8 @@ async fn chat_turn_post_payload_after_prepare(
     astra_core::ClassifiedError,
 > {
     let ChatTurnPostPayloadRequest {
+        client_action_id,
+        auth_owner,
         attached_session_cursor,
         server_admission_dispatched,
         prior_admission_ambiguous,
@@ -1520,7 +1526,7 @@ async fn chat_turn_post_payload_after_prepare(
     // Resolve the executor identity before building or sending the admission
     // request. A missing persisted materialization is an actionable local
     // setup error; never silently replace it with a process-scoped identity.
-    try_edge_executor_instance_id()?;
+    try_edge_executor_instance_id_classified()?;
     let (current_session_id, session_turn) = (prepare.current_session_id, prepare.session_turn);
     let server_message = prepare.message.to_string();
     let server_explain = prepare.explain.explain_on || prepare.explain.explain_verbose;
@@ -1535,6 +1541,9 @@ async fn chat_turn_post_payload_after_prepare(
         execution_time_budget,
     )
     .map_err(str::to_string)?;
+    if let Some(action_id) = client_action_id {
+        server_payload["client_action_id"] = json!(action_id);
+    }
     if let Some((cursor, _)) = attached_session_cursor {
         server_payload["attached_session_cursor"] =
             serde_json::to_value(cursor).map_err(|error| error.to_string())?;
@@ -1573,7 +1582,9 @@ async fn chat_turn_post_payload_after_prepare(
                     "turn cancelled before Server admission dispatch".into(),
                 ));
             }
-            if attached_session_cursor.is_some_and(|(_, owner)| !owner.is_current()) {
+            if attached_session_cursor.is_some_and(|(_, owner)| !owner.is_current())
+                || client_action_id.is_some() && auth_owner.is_none_or(|owner| !owner.is_current())
+            {
                 return Err(astra_thin_client::ThinClientError::InvalidInput(
                     "Server attachment account changed before dispatch; restore the session again"
                         .into(),
@@ -1636,6 +1647,8 @@ pub(crate) async fn fetch_chat_turn_sse(
     ctx: ChatTurnSseFetchRequest<'_>,
 ) -> Result<TurnResult, astra_core::ClassifiedError> {
     let ChatTurnSseFetchRequest {
+        client_action_id,
+        chat_action_admitted,
         attached_session_cursor,
         server_admission_dispatched,
         prior_admission_ambiguous,
@@ -1698,8 +1711,11 @@ pub(crate) async fn fetch_chat_turn_sse(
 
     let ui = chat_turn_sse_fetch_ui(render_policy, plan_assemble_line_release.as_ref());
 
+    *chat_action_admitted = false;
     let (resp, prep_line, stream_json_exchange) =
         chat_turn_post_payload_after_prepare(ChatTurnPostPayloadRequest {
+            client_action_id,
+            auth_owner: auth_owner.as_ref(),
             attached_session_cursor,
             server_admission_dispatched,
             prior_admission_ambiguous,
@@ -1774,6 +1790,16 @@ pub(crate) async fn fetch_chat_turn_sse(
         .into());
     }
 
+    *chat_action_admitted = client_action_id.is_some_and(|action_id| {
+        resp.headers()
+            .get(astra_server_types::CHAT_ACTION_HEADER)
+            .and_then(|header| header.to_str().ok())
+            == Some(action_id.to_string().as_str())
+    });
+    if *chat_action_admitted && let Some(tx) = stream_event_tx.as_ref() {
+        let _ = tx.try_send(crate::cli::chat_stream::StreamEvent::ChatActionAdmitted);
+    }
+
     // Paired with `Acquire` load in `PlanAssembleLineSpinner`: publish "HTTP response ready"
     // so the spinner thread always sees POST completion before SSE consumes the body (UI only).
     if let Some(flag) = plan_assemble_line_release.as_ref() {
@@ -1783,7 +1809,7 @@ pub(crate) async fn fetch_chat_turn_sse(
     let edge_ctx = EdgeSseContext {
         api,
         token,
-        executor_id: try_edge_executor_instance_id()?,
+        executor_id: try_edge_executor_instance_id_classified()?,
         executor,
         render_policy,
         perm_manager: Some(perm_manager),
@@ -1802,6 +1828,7 @@ pub(crate) async fn fetch_chat_turn_sse(
     let turn = consume_turn_sse(
         prep_line,
         resp,
+        *chat_action_admitted,
         render_md,
         term_width,
         render_policy,

@@ -8,12 +8,20 @@
 use std::fmt;
 use std::io::{self, Write as _};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
 const STATE_OPEN: u8 = 0;
 const STATE_CLOSED: u8 = 1;
 const STATE_FAILED: u8 = 2;
 
 static STDOUT_STATE: AtomicU8 = AtomicU8::new(STATE_OPEN);
+static STDERR_DIAGNOSTICS: Mutex<Option<StderrDiagnostics>> = Mutex::new(None);
+
+struct StderrDiagnostics {
+    lines: mpsc::SyncSender<&'static str>,
+    finished: mpsc::Receiver<()>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StdoutState {
@@ -243,6 +251,63 @@ pub(crate) fn try_write_stderr_line(text: &str) -> bool {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn try_write_stderr_line(_text: &str) -> bool {
     false
+}
+
+/// Queue a human diagnostic without blocking the stream on a slow stderr.
+pub(crate) fn queue_stderr_diagnostic(text: &'static str) {
+    let mut writer = astra_core::sync_poison::recover_mutex_lock(&STDERR_DIAGNOSTICS);
+    if writer.is_none() {
+        let Ok(mut stderr) = duplicate_stderr() else {
+            return;
+        };
+        let (lines, pending) = mpsc::sync_channel::<&'static str>(16);
+        let (complete, finished) = mpsc::channel();
+        // A blocked diagnostic must neither hold the stdio stderr lock nor
+        // hold up Tokio shutdown. The process can exit with this worker blocked.
+        if std::thread::Builder::new()
+            .name("astra-stderr-diagnostics".into())
+            .spawn(move || {
+                for line in pending {
+                    if stderr.write_all(format!("{line}\n").as_bytes()).is_err() {
+                        break;
+                    }
+                }
+                let _ = complete.send(());
+            })
+            .is_err()
+        {
+            return;
+        }
+        *writer = Some(StderrDiagnostics { lines, finished });
+    }
+    if let Some(writer) = writer.as_ref() {
+        let _ = writer.lines.try_send(text);
+    }
+}
+
+#[cfg(unix)]
+fn duplicate_stderr() -> io::Result<std::fs::File> {
+    use std::os::fd::AsFd as _;
+    io::stderr().as_fd().try_clone_to_owned().map(Into::into)
+}
+
+#[cfg(windows)]
+fn duplicate_stderr() -> io::Result<std::fs::File> {
+    use std::os::windows::io::AsHandle as _;
+    io::stderr()
+        .as_handle()
+        .try_clone_to_owned()
+        .map(Into::into)
+}
+
+/// Give queued diagnostics a bounded opportunity to reach a responsive reader
+/// before process exit. A full pipe never holds up the command's result.
+pub fn finish_stderr_diagnostics() {
+    let writer = astra_core::sync_poison::recover_mutex_lock(&STDERR_DIAGNOSTICS).take();
+    if let Some(StderrDiagnostics { lines, finished }) = writer {
+        drop(lines);
+        let _ = finished.recv_timeout(Duration::from_millis(100));
+    }
 }
 
 pub fn write_stderr_line(text: &str) -> io::Result<OutputWriteStatus> {

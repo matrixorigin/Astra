@@ -4,6 +4,21 @@ import { headersInitToRecord } from './http';
 /** Astra's Chat and Work streams send a heartbeat during idle execution. */
 export const ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS = 300_000;
 
+/** Bound an observation by useful progress without scheduling a timer per event. */
+export function startSseIdleTimeout(timeoutMs: number, onIdle: () => void) {
+  let lastProgress = performance.now();
+  const check = () => {
+    const remaining = timeoutMs - (performance.now() - lastProgress);
+    if (remaining > 0) timer = setTimeout(check, remaining);
+    else onIdle();
+  };
+  let timer = setTimeout(check, timeoutMs);
+  return {
+    progress: () => { lastProgress = performance.now(); },
+    dispose: () => clearTimeout(timer),
+  };
+}
+
 function allowsObservationRetry(status: number): boolean {
   return status < 400 || status >= 500 || status === 408 || status === 429;
 }
@@ -40,7 +55,7 @@ export function parseSseDataEvents(raw: string): StreamEvent[] {
   return replay.finish().events;
 }
 
-function collectSseReplay() {
+function collectSseReplay(recordProgress?: () => void) {
   const events: StreamEvent[] = [];
   let complete = false;
   let nextEventIndex: number | undefined;
@@ -57,6 +72,7 @@ function collectSseReplay() {
     if (event === undefined) throw new TypeError('Invalid SSE event JSON');
     if (!isSseEventEnvelope(event)) throw new TypeError('Invalid SSE event envelope');
     events.push(event);
+    recordProgress?.();
   });
   return {
     parser,
@@ -72,7 +88,7 @@ export async function readSseReplay(
   body: ReadableStream<Uint8Array>,
   recordProgress: () => void,
 ) {
-  const replay = collectSseReplay();
+  const replay = collectSseReplay(recordProgress);
   const reader = body.getReader();
   // The parser strips the BOM so buffered and streaming framing agree.
   const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -80,7 +96,6 @@ export async function readSseReplay(
     while (!replay.complete) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (value.byteLength > 0) recordProgress();
       replay.parser.push(decoder.decode(value, { stream: true }));
     }
     replay.parser.push(decoder.decode());
@@ -222,7 +237,7 @@ export class SSEClient {
   private heartbeatController: AbortController | null = null;
   private retryCount = 0;
   private closed = false;
-  private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof startSseIdleTimeout> | null = null;
   private sawStreamCompletion = false;
 
   constructor(options: SSEClientOptions) {
@@ -269,7 +284,12 @@ export class SSEClient {
         headers = headersInitToRecord(headers, { 'Content-Type': 'application/json' });
       }
 
-      this.resetHeartbeatTimer();
+      const timeout = this.options.heartbeatTimeoutMs;
+      if (timeout && timeout > 0) {
+        this.heartbeatTimer = startSseIdleTimeout(timeout, () => {
+          if (!this.closed && !this.sawStreamCompletion) heartbeatController.abort();
+        });
+      }
       response = await (this.options.transport ?? fetch)(this.options.url, {
         method: this.options.method ?? 'GET',
         headers,
@@ -279,7 +299,7 @@ export class SSEClient {
 
       if (this.closed || linkedSignal.aborted) return;
       if (heartbeatController.signal.aborted) throw heartbeatController.signal.reason;
-      this.resetHeartbeatTimer();
+      this.heartbeatTimer?.progress();
       if (!response.ok) {
         if (this.options.decodeHttpError) {
           const event = await this.options.decodeHttpError(response);
@@ -423,30 +443,16 @@ export class SSEClient {
     if (event === undefined) return;
     try {
       // A parseable payload still reaches the consumer's protocol validator.
-      if (isSseEventEnvelope(event)) this.resetHeartbeatTimer();
+      if (isSseEventEnvelope(event)) this.heartbeatTimer?.progress();
       this.options.onEvent(event);
     } catch {
       // A consumer callback cannot terminate the transport.
     }
   }
 
-  private resetHeartbeatTimer(): void {
-    this.clearHeartbeatTimer();
-    if (!this.options.heartbeatTimeoutMs || this.options.heartbeatTimeoutMs <= 0) return;
-    this.heartbeatTimer = setTimeout(() => {
-      // A completed SSE observation is authoritative. A provider/proxy that
-      // keeps the HTTP body open after that marker must not invent another
-      // observation error.
-      if (this.closed || this.sawStreamCompletion) return;
-      this.heartbeatController?.abort();
-    }, this.options.heartbeatTimeoutMs);
-  }
-
   private clearHeartbeatTimer(): void {
-    if (this.heartbeatTimer) {
-      clearTimeout(this.heartbeatTimer);
-      this.heartbeatTimer = null;
-    }
+    this.heartbeatTimer?.dispose();
+    this.heartbeatTimer = null;
   }
 
   private async maybeRetry(signal: AbortSignal): Promise<boolean> {

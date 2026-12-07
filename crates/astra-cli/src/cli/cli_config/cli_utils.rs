@@ -1095,6 +1095,7 @@ pub(crate) fn map_thin_err(e: astra_thin_client::ThinClientError) -> String {
         | astra_thin_client::ThinClientError::ResponseTooLarge { .. }
         | astra_thin_client::ThinClientError::CallbackDeadlineExpired
         | astra_thin_client::ThinClientError::CallbackAuthRefreshUnconfirmed(_)
+        | astra_thin_client::ThinClientError::UnconfirmedInteractionAnswer(_)
         | astra_thin_client::ThinClientError::CallbackRetryAuthFailed { .. }
         | astra_thin_client::ThinClientError::CallbackOwnerUnconfirmed
         | astra_thin_client::ThinClientError::CallbackOwnerUnconfirmedAfterAttempt(_)

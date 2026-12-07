@@ -129,7 +129,7 @@ pub(crate) async fn cancel_exact_run_until_settled_with_deadline(
                 last_error = None;
             }
             Ok(Err(error)) => match &error {
-                _ if cancellation_accepted && error.cancellation_recovery_required() => {
+                _ if cancellation_accepted && error.cancellation_recovery().is_some() => {
                     cancellation_accepted = false;
                     last_error = Some(error.to_string());
                 }
@@ -260,7 +260,7 @@ async fn settle_request_session_binding_failure_with_cancel_deadline(
     if binding_failure.is_none()
         && !user_cancel.is_some_and(|token| token.is_cancelled())
         && matches!(&result, Err(failure) if failure.is_clean_internal_stream_detach()
-            || (failure.partial.callback_client_detached
+            || (failure.partial.callback_failure.is_some()
                 && failure.partial.output_transport_failure.is_none()))
     {
         return result;
@@ -268,7 +268,7 @@ async fn settle_request_session_binding_failure_with_cancel_deadline(
     // A callback may identify a child run. A session lease belongs to the
     // physical root, so its settlement must use only the verified root ID.
     let must_cancel_physical_root = binding_failure.is_some()
-        || matches!(&result, Err(failure) if failure.partial.callback_client_detached
+        || matches!(&result, Err(failure) if failure.partial.callback_failure.is_some()
             && (user_cancel.is_some_and(|token| token.is_cancelled())
                 || failure.partial.output_transport_failure.is_some()));
     let exact_run_id = if must_cancel_physical_root {
@@ -325,11 +325,11 @@ async fn settle_request_session_binding_failure_with_cancel_deadline(
     }
     match result {
         Err(mut turn_failure) => {
-            if !turn_failure.partial.callback_client_detached {
+            if turn_failure.partial.callback_failure.is_none() {
                 turn_failure.partial.observed_run_terminal = None;
             }
             let callback_detach_without_binding =
-                binding_failure.is_none() && turn_failure.partial.callback_client_detached;
+                binding_failure.is_none() && turn_failure.partial.callback_failure.is_some();
             let mut error = if let Some(failure) = binding_failure {
                 let mut error = failure.message;
                 if turn_failure.error != error && !turn_failure.error.is_empty() {
@@ -439,11 +439,12 @@ pub(crate) fn is_settled_stdout_closure(failure: &TurnFailure) -> bool {
     failure.partial.output_transport_failure
         == Some(crate::cli::stream::streaming_types::OutputTransportFailure::Closed)
         && !failure.partial.remote_cancel_required
-        && !failure.partial.callback_client_detached
+        && failure.partial.callback_failure.is_none()
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct BasicCliTurnOptions {
+    pub(crate) client_action_id: Option<uuid::Uuid>,
     pub(crate) pre_loaded_messages: Option<Vec<serde_json::Value>>,
     pub(crate) deferred_tool_activations: Vec<astra_turn_types::DeferredToolActivation>,
     pub(crate) append_system_prompt: Option<String>,
@@ -469,6 +470,7 @@ pub(crate) async fn execute_basic_cli_turn<'a>(
     mut options: BasicCliTurnOptions,
 ) -> Result<StreamResult, TurnFailure> {
     let mut params = ChatTurnParams::basic_cli(ctx, token, session_id, perm_manager);
+    params.client_action_id = options.client_action_id;
     // Use the single owner snapshot captured when the BasicCliChatContext was
     // built; every retry and cancellation re-entry of this submitted turn
     // shares that one immutable captured owner. Never recapture a later login.
@@ -487,6 +489,12 @@ pub(crate) async fn execute_basic_cli_turn<'a>(
     if let Some(turn_index) = options.turn_index {
         params.turn_index = turn_index.max(1);
     }
+    let result = stream_chat_sse(params).await;
+    if options.client_action_id.is_some() {
+        // App-server observes and stops the action using its Server-verified
+        // binding. The stream can fail before giving us a physical Run ID.
+        return result;
+    }
     settle_request_session_binding_failure(
         ctx.api,
         token,
@@ -494,7 +502,7 @@ pub(crate) async fn execute_basic_cli_turn<'a>(
         options.request_session_execution_lease.as_deref(),
         options.incremental_state.as_deref(),
         user_cancel.as_deref(),
-        stream_chat_sse(params).await,
+        result,
     )
     .await
 }
@@ -993,13 +1001,15 @@ mod tests {
             Some(&user_cancel),
             Err(crate::cli::stream::streaming_types::TurnFailure {
                 error: crate::cli::stream::stream_render::edge_callback_detach_message(
-                    "approval",
-                    "after bounded transport retries",
+                    "The approval receipt is unconfirmed",
                     &"HTTP error: error sending request",
                 ),
                 partial: crate::PartialTurnData {
                     session_id: Some("sess-active".into()),
-                    callback_client_detached: true,
+                    callback_failure: Some(astra_core::ClassifiedError::new(
+                        astra_core::ErrorKind::Unknown,
+                        "callback failed",
+                    )),
                     remote_cancel_required: true,
                     remote_cancel_run_id: Some("run-callback".into()),
                     ..Default::default()
@@ -1010,11 +1020,7 @@ mod tests {
         .unwrap_err();
 
         assert!(settled.error.contains("This client detached"));
-        assert!(
-            settled
-                .error
-                .contains("not a cancellation of the server run")
-        );
+        assert!(settled.error.contains("receipt"));
         assert!(!settled.error.contains("astra session cancel"));
         assert!(!settled.error.contains("not confirmed"));
         assert!(!settled.error.contains("will be cancelled"));
@@ -1057,7 +1063,10 @@ mod tests {
                 Err(super::TurnFailure {
                     error: "callback was not confirmed".into(),
                     partial: crate::PartialTurnData {
-                        callback_client_detached: true,
+                        callback_failure: Some(astra_core::ClassifiedError::new(
+                            astra_core::ErrorKind::Unknown,
+                            "callback failed",
+                        )),
                         remote_cancel_required: true,
                         run_id: has_root.then(|| "run-root".into()),
                         remote_cancel_run_id: Some("run-child".into()),
@@ -1212,7 +1221,10 @@ mod tests {
             error: "stdout closed and tool callback was unconfirmed".into(),
             partial: PartialTurnData {
                 output_transport_failure: Some(OutputTransportFailure::Closed),
-                callback_client_detached: true,
+                callback_failure: Some(astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::Unknown,
+                    "callback failed",
+                )),
                 ..Default::default()
             },
         };
@@ -1324,7 +1336,10 @@ mod tests {
                     error: "child callback failed".into(),
                     partial: crate::PartialTurnData {
                         run_id: has_root.then(|| "run-root".into()),
-                        callback_client_detached: true,
+                        callback_failure: Some(astra_core::ClassifiedError::new(
+                            astra_core::ErrorKind::Unknown,
+                            "callback failed",
+                        )),
                         remote_cancel_required: true,
                         remote_cancel_run_id: Some("run-child".into()),
                         ..Default::default()

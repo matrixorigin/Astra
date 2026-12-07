@@ -68,7 +68,7 @@ pub const TOOL_RESULT_ARTIFACT_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// at roughly one token-cache block avoids forcing a second/third introspect
 /// round for ordinary source/config windows, while the complete result remains
 /// durable and pageable through the artifact handle.
-const PREVIEW_CHARS: usize = 4_000;
+pub const TOOL_RESULT_PREVIEW_CHARS: usize = 4_000;
 
 /// XML-style tag that wraps the persisted-output reference.
 const PERSISTED_TAG_OPEN: &str = "<persisted-output>";
@@ -413,11 +413,13 @@ pub fn persist_tool_result_with_descriptor(
         tool_name,
         content,
         astra_services::session_journal::ToolResultDocumentKind::Result,
+        None,
     )
 }
 
 /// Persist a separately identified document of the same invocation. It uses
-/// the existing immutable artifact store and recovery protocol.
+/// the existing immutable artifact store and recovery protocol. A supplied
+/// model preview must already be sanitized and bounded by its caller.
 pub fn persist_tool_document_with_descriptor(
     session_dir: &Path,
     run_id: &str,
@@ -425,6 +427,7 @@ pub fn persist_tool_document_with_descriptor(
     tool_name: &str,
     content: &str,
     document_kind: astra_services::session_journal::ToolResultDocumentKind,
+    model_preview: Option<&str>,
 ) -> Result<PersistedToolResult, ToolResultPersistenceError> {
     if !is_valid_tool_result_run_id(run_id) || tool_call_id.trim().is_empty() {
         return Err(ToolResultPersistenceError::Io(io::Error::new(
@@ -439,6 +442,7 @@ pub fn persist_tool_document_with_descriptor(
         tool_name,
         content,
         document_kind,
+        model_preview,
     )?;
     Ok(PersistedToolResult {
         replacement: persisted.replacement,
@@ -536,6 +540,7 @@ fn persist_tool_result(
         tool_name,
         content,
         astra_services::session_journal::ToolResultDocumentKind::Result,
+        None,
     )
 }
 
@@ -546,6 +551,7 @@ fn persist_tool_document(
     tool_name: &str,
     content: &str,
     document_kind: astra_services::session_journal::ToolResultDocumentKind,
+    model_preview: Option<&str>,
 ) -> Result<PersistedWrite, ToolResultPersistenceError> {
     check_tool_document_size(content.len())?;
     if !is_valid_tool_result_run_id(run_id) {
@@ -604,7 +610,13 @@ fn persist_tool_document(
     }
     let artifact_uri = session_tool_result_artifact_uri_for_descriptor(&descriptor);
     Ok(PersistedWrite {
-        replacement: build_replacement(tool_call_id, tool_name, content, &artifact_uri),
+        replacement: build_replacement(
+            tool_call_id,
+            tool_name,
+            content,
+            &artifact_uri,
+            model_preview,
+        ),
         byte_len,
         content_sha256,
     })
@@ -1240,19 +1252,26 @@ fn build_replacement(
     tool_name: &str,
     persisted_content: &str,
     artifact_uri: &str,
+    preview_override: Option<&str>,
 ) -> String {
     let total_chars = persisted_content.chars().count();
-    let preview = model_preview(persisted_content, PREVIEW_CHARS);
+    let default_preview;
+    let preview = if let Some(preview) = preview_override {
+        preview
+    } else {
+        default_preview = model_preview(persisted_content, TOOL_RESULT_PREVIEW_CHARS);
+        &default_preview
+    };
 
     // Try to cut at a newline for cleaner preview
     let preview = if let Some(nl_pos) = preview.rfind('\n') {
-        if nl_pos > PREVIEW_CHARS / 2 {
+        if preview_override.is_none() && nl_pos > TOOL_RESULT_PREVIEW_CHARS / 2 {
             &preview[..nl_pos]
         } else {
-            &preview
+            preview
         }
     } else {
-        &preview
+        preview
     };
     format!(
         "{PERSISTED_TAG_OPEN}\n\
@@ -1505,6 +1524,7 @@ mod tests {
             "probe",
             &full_guidance,
             ToolResultDocumentKind::RuntimeGuidance,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1578,7 +1598,8 @@ mod tests {
                 "call-1",
                 "probe",
                 "different guidance",
-                ToolResultDocumentKind::RuntimeGuidance
+                ToolResultDocumentKind::RuntimeGuidance,
+                None
             ),
             Err(ToolResultPersistenceError::IdentityConflict { .. })
         ));
@@ -1589,6 +1610,7 @@ mod tests {
             "probe",
             &full_guidance,
             ToolResultDocumentKind::RuntimeGuidance,
+            None,
         )
         .unwrap();
         assert_eq!(replay.descriptor, guidance.descriptor);

@@ -390,7 +390,7 @@ pub fn cancelled_tool_result(name: &str, execution_started: bool) -> ToolResult 
     } else {
         format!("Tool '{name}' not executed: run was cancelled")
     };
-    let mut result = ToolResult {
+    ToolResult {
         output: json!({
             "status": "cancelled",
             "error_kind": TOOL_ERROR_KIND_CANCELLED,
@@ -399,33 +399,64 @@ pub fn cancelled_tool_result(name: &str, execution_started: bool) -> ToolResult 
             "next_action": "stop_or_resume_parent_turn",
         })
         .to_string(),
-        metadata: Some(Map::from_iter([
-            (
-                "status".to_string(),
-                Value::String(TOOL_ERROR_KIND_CANCELLED.to_string()),
-            ),
-            (
-                "error_kind".to_string(),
-                Value::String(TOOL_ERROR_KIND_CANCELLED.to_string()),
-            ),
-            (
-                "reason".to_string(),
-                Value::String(TOOL_ERROR_KIND_CANCELLED.to_string()),
-            ),
-            ("cancelled".to_string(), Value::Bool(true)),
-            ("retryable".to_string(), Value::Bool(false)),
-        ])),
+        metadata: Some(cancelled_tool_result_fields(execution_started)),
         is_error: true,
         exit_semantics: Some(exit_semantics::ExitSemantics::ExecutionError),
-    };
-    let fields = result.metadata.get_or_insert_default();
-    if execution_started {
-        execution_outcome::insert_started_execution_fact(fields);
+    }
+}
+
+/// Cancellation with no terminal receipt leaves execution unresolved.
+pub fn cancelled_tool_result_without_receipt(
+    message: String,
+    side_effects_maybe: bool,
+) -> ToolResult {
+    let next_action = if side_effects_maybe {
+        "inspect_effects_before_retry"
     } else {
-        execution_outcome::insert_not_executed_fact(fields);
+        "stop_or_resume_parent_turn"
+    };
+    let mut result = ToolResult {
+        output: json!({
+            "status": "cancelled",
+            "error_kind": TOOL_ERROR_KIND_CANCELLED,
+            "error": message,
+            "executed": null,
+            "execution_fact": "unknown",
+            "side_effects_maybe": side_effects_maybe,
+            "retryable": false,
+            "next_action": next_action,
+        })
+        .to_string(),
+        metadata: Some(cancellation_fields()),
+        is_error: true,
+        exit_semantics: None,
+    }
+    .with_execution_outcome_unknown();
+    let fields = result.metadata.get_or_insert_default();
+    fields.insert("side_effects_maybe".into(), Value::Bool(side_effects_maybe));
+    fields.insert("next_action".into(), json!(next_action));
+    result
+}
+
+fn cancellation_fields() -> Map<String, Value> {
+    Map::from_iter([
+        ("status".to_string(), json!(TOOL_ERROR_KIND_CANCELLED)),
+        ("error_kind".to_string(), json!(TOOL_ERROR_KIND_CANCELLED)),
+        ("reason".to_string(), json!(TOOL_ERROR_KIND_CANCELLED)),
+        ("cancelled".to_string(), Value::Bool(true)),
+        ("retryable".to_string(), Value::Bool(false)),
+    ])
+}
+
+pub(crate) fn cancelled_tool_result_fields(execution_started: bool) -> Map<String, Value> {
+    let mut fields = cancellation_fields();
+    if execution_started {
+        execution_outcome::insert_started_execution_fact(&mut fields);
+    } else {
+        execution_outcome::insert_not_executed_fact(&mut fields);
         fields.insert("side_effects_maybe".into(), Value::Bool(false));
     }
-    result
+    fields
 }
 
 /// A workspace lease admission failure is a fact about scheduling, not a
@@ -908,11 +939,41 @@ pub trait AskUserGate: Send + Sync {
 
 // ─── Provider interaction gate ───────────────────────────────────────────────
 
+/// Evidence available from the answer POST when no terminal outcome was observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteractionAnswerReceipt {
+    Unconfirmed,
+    Accepted,
+}
+
+/// A public diagnostic. The reason is a fixed label, never an upstream error or response body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InteractionDeliveryFailure {
+    pub reason: &'static str,
+    pub http_status: Option<u16>,
+    pub answer_receipt: Option<InteractionAnswerReceipt>,
+}
+
+impl std::fmt::Display for InteractionDeliveryFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "native interaction {}", self.reason)?;
+        if let Some(status) = self.http_status {
+            write!(f, " (HTTP {status})")?;
+        }
+        match self.answer_receipt {
+            Some(InteractionAnswerReceipt::Unconfirmed) => f.write_str(". The original answer may already have been recorded."),
+            Some(InteractionAnswerReceipt::Accepted) => f.write_str(". The server accepted the answer, but the final interaction result is unavailable."),
+            None => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderInteractionDecision {
     Submitted(Value),
     Cancelled,
     Timeout,
+    DeliveryFailed(InteractionDeliveryFailure),
     Error(String),
 }
 

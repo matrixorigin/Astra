@@ -191,7 +191,11 @@ bounded display view for the authenticated Session owner:
 ```
 
 `session` contains the ordinary Session metadata fields (abbreviated above).
-`selected_root` can be terminal or null. `items` contain either an opening input or
+`selected_root` can be terminal or null. When its opening is loaded, it includes
+`client_message_id` if the caller supplied a valid UUID in `context.client_message_id`
+at admission. This lets a client correlate its submission after losing the Run
+receipt, including when identical text was submitted more than once.
+`items` contain either an opening input or
 `kind: "raw"` with the ordinary transcript fields. Exact committed original-input
 rows suppress their matching opening; conflicting identity/content fails the read.
 Children and foreign Sessions are excluded before the history window. Input time
@@ -308,6 +312,11 @@ is acknowledged; ordinary observation uses the run stream.
 {"session_id": "uuid", "user_id": "uuid", "status": "active", "event_count": 0}
 ```
 
+For a new Web Chat, `metadata.source = "web_v1"` and
+`metadata.web_chat_id = "web-<UUID>"` identify one Session for the authenticated
+owner. Repeating that creation returns the existing Session and uses no
+additional creation quota. A deleted Session returns `404` on replay.
+
 ### GET /sessions
 
 Query params include `agent_id`, `session_status`, `exclude_session_status`,
@@ -329,6 +338,9 @@ omitting both selects the session audit stream. Items retain ascending
 `session_id`, `items`, `next_before_seq`, and `has_more`. Use the returned
 sequence with the same scope for older items. Artifact hydration is included.
 Physical page references/hashes are no longer part of this response.
+The `scope=conversation` response uses HTTP 404 with
+`error_code: "session_not_found"` when the Session does not exist for the
+authenticated owner.
 
 Work transcript responses retain their committed cursor and per-item commitment
 fields; a newer canonical context head does not certify transcript publication.

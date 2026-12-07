@@ -1136,10 +1136,6 @@ impl ToolHandler<RuntimeToolExecutor> for WriteFileToolHandler {
         args: &Value,
         cancel_token: Option<&CancellationToken>,
     ) -> astra_tools::ToolResult {
-        // P2-C: 重型 handler 入口处合作式取消检查
-        if cancel_token.is_some_and(|t| t.is_cancelled()) {
-            return astra_tools::cancelled_tool_result("write_file", false);
-        }
         if cancel_token.is_some_and(CancellationToken::is_cancelled) {
             return astra_tools::cancelled_tool_result("write_file", false);
         }
@@ -1154,14 +1150,18 @@ impl ToolHandler<RuntimeToolExecutor> for WriteFileToolHandler {
                 args,
                 turn_index,
                 context.file_journal.as_ref(),
+                cancel_token,
             )
+            .await
         } else {
             execute_server_write_file(
                 &context.workspace_root,
                 args,
                 turn_index,
                 context.file_journal.as_ref(),
+                cancel_token,
             )
+            .await
         }
     }
 }
@@ -1177,10 +1177,6 @@ impl ToolHandler<RuntimeToolExecutor> for StrReplaceToolHandler {
         args: &Value,
         cancel_token: Option<&CancellationToken>,
     ) -> astra_tools::ToolResult {
-        // P2-C: 重型 handler 入口处合作式取消检查
-        if cancel_token.is_some_and(|t| t.is_cancelled()) {
-            return astra_tools::cancelled_tool_result("str_replace", false);
-        }
         if cancel_token.is_some_and(CancellationToken::is_cancelled) {
             return astra_tools::cancelled_tool_result("str_replace", false);
         }
@@ -1199,14 +1195,18 @@ impl ToolHandler<RuntimeToolExecutor> for StrReplaceToolHandler {
                 &args,
                 turn_index,
                 context.file_journal.as_ref(),
+                cancel_token,
             )
+            .await
         } else {
             execute_server_str_replace(
                 &context.workspace_root,
                 &args,
                 turn_index,
                 context.file_journal.as_ref(),
+                cancel_token,
             )
+            .await
         }
     }
 }
@@ -1495,7 +1495,14 @@ impl DynamicToolHandler<RuntimeToolExecutor> for McpToolHandler {
         // fail-closed Agent Binding behavior instead of promoting an identity
         // carried in provider-authored arguments.
         request.tool_call_id.clear();
-        context.execute_mcp_tool(&request, None, cancel_token).await
+        context
+            .execute_mcp_tool(
+                &request,
+                None,
+                cancel_token,
+                request.may_have_side_effects(),
+            )
+            .await
     }
 }
 

@@ -1,5 +1,5 @@
 import { TextDecoder, TextEncoder } from 'util';
-import { streamChatMessage, streamExistingChatRun } from '@/lib/api/chats';
+import { getChat, streamChatMessage, streamExistingChatRun } from '@/lib/api/chats';
 import type { WebApiError } from '@/lib/api/errors';
 
 const defaultPayload = {
@@ -70,6 +70,21 @@ describe('streamChatMessage cancellation semantics', () => {
   beforeEach(() => {
     globalThis.fetch = vi.fn();
     globalThis.TextDecoder = TextDecoder as typeof globalThis.TextDecoder;
+  });
+
+  it.each(['detail', 'continuation'])('preserves the Web deadline and upstream cause for a %s GET', async endpoint => {
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(Response.json({
+      error: 'Reading the chat timed out.',
+      code: 'chat_read_timeout',
+      http_status: 503,
+      error_code: 'runtime_unavailable',
+      request_id: 'fixture-upstream',
+    }, { status: 504 }));
+    const request = endpoint === 'detail' ? getChat('chat') : streamExistingChatRun('chat', 'root', {}, { sessionId: 'session' });
+    await expect(request).rejects.toMatchObject({
+      status: 504, code: 'chat_read_timeout', requestId: 'fixture-upstream',
+      cause: { status: 503, code: 'runtime_unavailable', requestId: 'fixture-upstream' },
+    });
   });
 
   it.each([
@@ -265,6 +280,55 @@ describe('streamChatMessage cancellation semantics', () => {
       .rejects.toThrow("Incomplete or malformed replay event");
   });
 
+  it("rejects clean EOF before a complete replay receipt", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: true, body: sseBody([
+      'data: {"type":"stream_gap","run_id":"r","index":3}\n\n',
+    ]) });
+    await expect(streamExistingChatRun("chat", "r", {}, { replayOnly: true }))
+      .rejects.toMatchObject({ code: "stream_observation_interrupted" });
+  });
+
+  it.each(["headers", "body"])("ends a silent observation while waiting for the %s", async (phase) => {
+    vi.useFakeTimers();
+    try {
+      globalThis.fetch = vi.fn((_url: RequestInfo | URL, init?: RequestInit) => {
+        if (phase === "body") {
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              init?.signal?.addEventListener("abort", () => controller.error(init.signal?.reason), { once: true });
+            },
+          });
+          return Promise.resolve(new Response(body));
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+        });
+      });
+      const result = expect(streamChatMessage("chat", defaultPayload, {}))
+        .rejects.toMatchObject({ code: "stream_observation_interrupted" });
+      await vi.advanceTimersByTimeAsync(300_000);
+      await result;
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("returns a completed reply while another reader keeps stream cancellation pending", async () => {
+    const [body, sibling] = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(
+          'data: {"type":"text_done","full_text":"complete"}\n\n'
+          + 'data: {"type":"run_finished","run_id":"r","owner_generation":4,"status":"completed"}\n\n'
+          + 'data: {"type":"turn_complete","continuation_owner":"server"}\n\ndata: [DONE]\n\n',
+        ));
+      },
+    }).tee();
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: true, body });
+    await expect(streamExistingChatRun("chat", "r", {})).resolves.toBe("complete");
+    await sibling.cancel();
+  });
+
   it('surfaces durable plan approval and clears it when the run resumes', async () => {
     const onApprovalRequired = vi.fn();
     const onInteractionResolved = vi.fn();
@@ -322,6 +386,42 @@ describe('streamChatMessage cancellation semantics', () => {
     expect(onInteractionResolved).toHaveBeenCalledWith("child", "child-approval");
     expect(onRunUpdated.mock.calls.every(([run]) => run.runId !== "child")).toBe(true);
     expect(onRunUpdated.mock.calls.every(([run]) => run.nextEventIndex == null || run.nextEventIndex <= 6)).toBe(true);
+  });
+
+  it.each(["root", "child"])("settles a superseded approval from %s while preserving other approvals", async (producer) => {
+    const approvals = new Set<string>();
+    const pending = (runId: string) => ({
+      type: "approval_required", run_id: runId, session_id: "session",
+      request_id: "shared", tool: "bash", approval_kind: "standard",
+    });
+    const other = producer === "root" ? "child" : "root";
+    const events = [
+      { type: "run_started", run_id: "root", index: 4 },
+      pending(producer),
+      pending(other),
+      { type: "approval_resolved", run_id: producer, request_id: "shared",
+        decision: "allow", disposition: "superseded" },
+      { type: "text_delta", content: "continued" },
+      { type: "run_finished", run_id: "root", status: "completed", owner_generation: 4 },
+      { type: "turn_complete", continuation_owner: "server" },
+    ];
+    (globalThis.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ok: true,
+      body: sseBody(events.map(event => `data: ${JSON.stringify(event)}\n\n`)),
+    });
+    const onRunUpdated = vi.fn();
+    const onText = vi.fn((text: string) => {
+      if (text === "continued") expect([...approvals]).toEqual([`${other}:shared`]);
+    });
+    await streamChatMessage("chat-123", defaultPayload, {
+      onApprovalRequired: ({ runId, requestId }) => { approvals.add(`${runId}:${requestId}`); },
+      onInteractionResolved: (runId, requestId) => { approvals.delete(`${runId}:${requestId}`); },
+      onRunUpdated,
+      onText,
+    });
+    expect(onText).toHaveBeenCalledWith("continued");
+    expect(onRunUpdated.mock.calls.every(([run]) => run.runId === "root")).toBe(true);
+    expect(onRunUpdated.mock.calls.filter(([run]) => run.status === "running")).toHaveLength(1);
   });
 
   it("clears a child's approvals only for an exact resume or owned terminal", async () => {
@@ -836,7 +936,7 @@ describe('streamChatMessage cancellation semantics', () => {
 
     expect(globalThis.fetch).toHaveBeenCalledWith(
       '/api/chats/chat-123/stream',
-      expect.objectContaining({ signal }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     expect(body.releaseLock).toHaveBeenCalled();
   });
@@ -1173,7 +1273,7 @@ describe('streamChatMessage cancellation semantics', () => {
 
     expect(globalThis.fetch).toHaveBeenCalledWith(
       '/api/chats/chat%20123/stream?runId=run%2F123',
-      { method: 'GET', signal: undefined },
+      { method: 'GET', signal: expect.any(AbortSignal) },
     );
   });
 
@@ -1199,14 +1299,14 @@ describe('streamChatMessage cancellation semantics', () => {
 
     expect(globalThis.fetch).toHaveBeenCalledWith(
       '/api/chats/chat%20123/stream?runId=run%2F123&last_index=9&assistantMessageId=assistant-queued',
-      { method: 'GET', signal: undefined },
+      { method: 'GET', signal: expect.any(AbortSignal) },
     );
   });
 
   it('requests a finite durable replay for a reported stream gap', async () => {
     (globalThis.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
       ok: true,
-      body: sseBody([]),
+      body: sseBody(['data: [DONE]\n\n']),
     });
 
     await expect(
@@ -1218,7 +1318,7 @@ describe('streamChatMessage cancellation semantics', () => {
 
     expect(globalThis.fetch).toHaveBeenCalledWith(
       '/api/chats/chat%20123/stream?runId=run%2F123&last_index=8&replay_only=true',
-      { method: 'GET', signal: undefined },
+      { method: 'GET', signal: expect.any(AbortSignal) },
     );
   });
 
@@ -1277,10 +1377,16 @@ describe("Web continuation initialization", () => {
   const initial = { type: "chat_stream_init", assistant_message_id: "assistant", session_id: "session",
     state: { assistantRawText: "Partial ", assistantText: "Partial", reasoningText: "",
       runId: "root", nextEventIndex: 8, lastStatus: "streaming", runLifecycle: "running" } };
-  it.each(["wrong run", "wrong message", "bad raw", "bad origin", "repeated", "late", "wrong session"])("rejects %s initialization", async (kind) => {
+  it.each(["wrong run", "wrong message", "bad raw", "bad origin", "repeated", "late", "wrong session",
+    "reset for another Run", "reset for another Session"])("rejects %s initialization", async (kind) => {
     const frame = structuredClone(initial);
     if (kind === "wrong run") frame.state.runId = "other";
     if (kind === "wrong message") frame.assistant_message_id = "other";
+    if (kind.startsWith("reset")) {
+      Object.assign(frame, { projection_reset: true });
+      if (kind.endsWith("Run")) frame.state.runId = "other";
+      else frame.session_id = "other";
+    }
     const frames: unknown[] = [kind === "bad raw" ? { ...frame, state: { ...frame.state, assistantRawText: null } } :
       kind === "bad origin" ? { ...frame, state: { ...frame.state, terminalCancellationOrigin: ["user"] } } : frame];
     if (kind === "repeated") frames.push(initial);
@@ -1289,9 +1395,12 @@ describe("Web continuation initialization", () => {
     const body = sseBody(frames.map(event => `data: ${JSON.stringify(event)}\n\n`));
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, body }));
     const onDone = vi.fn();
-    await expect(streamExistingChatRun("chat", "root", { onDone }, { nextEventIndex: 8, assistantMessageId: "assistant" }))
+    const onProjectionReset = vi.fn(() => true);
+    await expect(streamExistingChatRun("chat", "root", { onDone, onProjectionReset },
+      { nextEventIndex: 8, assistantMessageId: "assistant", sessionId: "session" }))
       .rejects.toMatchObject({ code: "contract_violation" });
     expect(onDone).not.toHaveBeenCalled();
+    expect(onProjectionReset).not.toHaveBeenCalled();
     expect(body.releaseLock).toHaveBeenCalled();
   });
 });

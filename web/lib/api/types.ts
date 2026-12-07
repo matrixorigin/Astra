@@ -136,6 +136,8 @@ export type ChatMessage = {
   content: string;
   /** Durable Run identity for a cold transcript projection. */
   runId?: string;
+  /** Browser-only cursor for the output already displayed during a replay. */
+  displayedEventIndex?: number;
   /** Terminal Context receipt; null means unconfirmed after cancellation. */
   contextNotSaved?: boolean | null;
   activeSkills?: string[];
@@ -171,9 +173,12 @@ export type ChatDetail = {
     messageCount: number;
   };
   messages: ChatMessage[];
+  /** Terminal root confirmed by the owner-scoped conversation read. */
+  settledRun?: { runId: string; clientMessageId?: string };
   project?: { id: string; name: string };
   activeRun?: {
     runId: string;
+    clientMessageId?: string;
     status: string;
     waitingFor?: string | null;
     assistantMessageId?: string | null;
@@ -186,6 +191,12 @@ export type ChatDetail = {
   };
   workspaceSelection?: WorkspaceSelection;
   workspaceSelectionExplicit?: boolean;
+};
+
+export type SettledChatRun = {
+  type: "chat_run_settled";
+  runId: string;
+  chat: ChatDetail;
 };
 
 export type WorkSurfaceRunResponse = {
@@ -236,6 +247,7 @@ export type SendMessageRequest = {
   attachments?: AttachmentRef[];
   options?: ComposerOptions;
   pendingMessageId?: string;
+  clientMessageId?: string;
   workspace?: WorkspaceSelection;
 };
 

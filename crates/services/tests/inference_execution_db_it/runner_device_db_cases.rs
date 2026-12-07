@@ -265,6 +265,106 @@ async fn test_model_service(
 }
 
 #[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn healthy_device_skips_dispatch_recovery_only_on_its_observing_socket() {
+    let (shared, settings) = common::setup_pool_and_settings().await;
+    let user = Uuid::new_v4().to_string();
+    let (models, _authority, _server) = test_model_service(&shared, settings, &user).await;
+    let (mut connection, binding) = runner_fixture(&shared, &user).await;
+    let session = Uuid::new_v4().to_string();
+    let run = Uuid::new_v4().to_string();
+    native_run(&shared, &user, &session, &run, "synthetic-uc-session").await;
+    let (_, plan) = dispatch_plan(&user, &session, &run, &binding);
+    let grant = admit_runner_provider_attempt_dispatch(&shared, &plan)
+        .await
+        .unwrap();
+    let claim = claim_runner_delivery_with_transport(&shared, &connection, &grant.attempt, true)
+        .await
+        .unwrap()
+        .unwrap();
+    let issued = authorize_runner_dispatch(&shared, &models, &connection, &grant, &claim.token)
+        .await
+        .unwrap()
+        .unwrap();
+    let RunnerDeliveryAction::Dispatch(issued) = issued.action else {
+        panic!("expected start grant")
+    };
+    record_runner_start_evidence(
+        &shared,
+        &connection,
+        &issued,
+        RunnerInferenceStartEvidence::ExecutionActive,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE inference_provider_attempts SET runner_dispatch_claim_expires_at = DATE_SUB(NOW(6), INTERVAL 1 SECOND) WHERE user_id = ? AND attempt_id = ?")
+        .bind(&user).bind(issued.attempt.attempt_id.as_str()).execute(shared.get()).await.unwrap();
+    let check = async |socket: &AuthenticatedRunnerConnection, pending: bool| {
+        let owner = (socket.runner_id.as_str().to_owned(), user.clone());
+        let owners = pending_runner_owners(&shared, &user, None).await.unwrap();
+        assert_eq!(owners.contains(&owner), pending, "pool selection");
+        let grants = list_runner_reconciliation(&shared, socket, 8)
+            .await
+            .unwrap();
+        assert_eq!(grants.contains(&issued), pending, "socket selection");
+    };
+    check(&connection, false).await;
+    assert!(
+        claim_runner_delivery_with_transport(&shared, &connection, &issued.attempt, true)
+            .await
+            .unwrap()
+            .is_none(),
+        "a stale scan candidate cannot claim an active execution"
+    );
+
+    sqlx::query("UPDATE inference_provider_attempts SET runner_execution_observed_at = DATE_SUB(NOW(6), INTERVAL 61 SECOND) WHERE user_id = ? AND attempt_id = ?")
+        .bind(&user).bind(issued.attempt.attempt_id.as_str()).execute(shared.get()).await.unwrap();
+    check(&connection, true).await;
+    record_runner_start_evidence(
+        &shared,
+        &connection,
+        &issued,
+        RunnerInferenceStartEvidence::ExecutionActive,
+    )
+    .await
+    .unwrap();
+    connection.edge_id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "UPDATE edge_agent_registry SET edge_id = ? WHERE user_id = ? AND edge_agent_id = ?",
+    )
+    .bind(&connection.edge_id)
+    .bind(&user)
+    .bind(connection.runner_id.as_str())
+    .execute(shared.get())
+    .await
+    .unwrap();
+    enroll_runner_inference(
+        &shared,
+        &connection,
+        &user,
+        RUNNER_INFERENCE_PROTOCOL_VERSION,
+        &issued.attempt.binding.journal_id,
+        &issued.process_boot_nonce,
+    )
+    .await
+    .unwrap();
+    check(&connection, true).await;
+    record_runner_start_evidence(
+        &shared,
+        &connection,
+        &issued,
+        RunnerInferenceStartEvidence::ExecutionActive,
+    )
+    .await
+    .unwrap();
+    check(&connection, false).await;
+    request_runner_cancellation(&shared, &user, &issued.attempt)
+        .await
+        .unwrap();
+    check(&connection, true).await;
+}
+
+#[tokio::test]
 #[ignore = "requires MatrixOne; set ASTRA_TEST_DB_IT=1"]
 async fn late_device_terminal_uses_completed_deletion_fence_and_preserves_other_session() {
     use astra_services::auth::session::{DatabaseSessionService, SessionService};

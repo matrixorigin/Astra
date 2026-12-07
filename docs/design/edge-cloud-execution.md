@@ -155,6 +155,7 @@ degraded call recovery remains on the Server before dispatch.
 | Server accepts then repeatedly closes | Short-lived attachments share the Runner's increasing, jittered reconnect delay, capped at 60 seconds. The delay resets after two heartbeat intervals of serving the authenticated connection. |
 | Registry lookup fails or the published lease expires | On a route miss, look up the exact retained invocation once under the existing result-read budget. Return its recorded outcome when available. An unresolved or unreadable invocation reports an unknown outcome. A missing invocation reports route unavailability. |
 | Result or acknowledgement is lost across reconnect | Replay the existing journal's pending request and generation keys. Send only a result that is still awaiting that generation's acknowledgement. |
+| An admitted tool result cannot be observed | The tool's existing unknown-outcome diagnostic retains the transport or result-read reason. The WebSocket delivery trace includes the durable request ID. |
 
 ## Edge connection identity and lifecycle
 

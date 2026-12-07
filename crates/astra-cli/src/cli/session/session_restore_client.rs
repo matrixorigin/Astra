@@ -196,7 +196,7 @@ pub(crate) async fn fetch_cloud_session_snapshot_with_client(
 /// Read the official continuation through the captured credential binding.
 /// Return the successful bearer for subsequent catalog and model requests.
 /// An unowned explicit bearer never acquires ambient refresh authority.
-async fn fetch_cloud_session_snapshot_with_bearer(
+pub(crate) async fn fetch_cloud_session_snapshot_with_bearer(
     api: &astra_thin_client::ThinClient,
     session_id: &str,
     token: &str,

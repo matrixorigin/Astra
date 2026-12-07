@@ -43,9 +43,11 @@ identity, payload digest and resulting branch revision for exact replay.
 
 ## Canonical storage for Work and server coordination
 
-The v135 fresh schema contains 72 table declarations, including 10 Work tables.
+The v136 fresh schema contains 72 table declarations, including 10 Work tables.
 Runner model publication receipts live in `runner_model_binding_publications`.
 The current inference socket's pool is recorded on its Edge registry entry.
+A device attempt records the socket that last confirmed execution so a
+replacement connection can reconcile immediately.
 The Work root stores the initial goal. A terminal attempt stores the graph
 revision and control epoch it finalized, with one winner per branch graph.
 The establishment operation retains the exact trigger attempts for its
@@ -180,6 +182,23 @@ Context authority, semantic judgments, model receipts, event reflection, harness
 verifier enforcement and skill authoring/publication/activation remain with their
 existing owners. No migration, backfill, compatibility reader or new schema marker
 is provided: this shape requires a fresh database and one matching binary version.
+
+Fresh schema contract `2026-12-01-v135` adds `agent_runs.context_recovery_scope`,
+`context_recovery_bytes`, `context_input_bytes` and the
+owner/Session/scope/admission-order index. The scope is derived from the
+immutable Context opening (turn and authority epochs), in the same Run INSERT;
+exact serialized input and stored-opening byte costs are captured there without another write. Recovery planning reads only these
+bounded scalar facts before reserving capacity and loading any opening body.
+The scope is a selection index, never execution or authorization authority. Complete
+opening hashes and Context identity are validated before reuse. Recovery binds
+the already captured Context scope to this index after the opening transaction,
+without a historical Run join under the Session fence. Healthy roots perform one
+body-free metadata lookup. Real execution-plan tests bound its base-table reads
+independently of retired history. No new table, recovery cursor,
+additional admission write or process cache is introduced. This follows the
+existing fresh-schema contract: earlier schemas are rejected, not migrated or
+silently backfilled. Existing deployments require an explicit database cutover;
+this change must not be represented as a schema-compatible binary update.
 
 ## MatrixOne role
 

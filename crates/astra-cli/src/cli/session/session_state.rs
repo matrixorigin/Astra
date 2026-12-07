@@ -291,6 +291,9 @@ pub(crate) struct SessionState {
     /// independent of `model`, which may be populated by default resolution.
     pub cli_context: CliContext,
     pub model: Option<SessionModelChoice>,
+    pub(crate) preference_writer: Option<crate::tui::file_writer::TuiFileWriter>,
+    pub(crate) model_preference_warning: Option<String>,
+    pub(crate) model_preferences: Option<super::model_preferences::InteractiveModelPreferences>,
     pub turn: u32,
     pub last_response: Option<String>,
     /// Session-scoped file edit journal — shared with ToolExecutors for undo.
@@ -491,8 +494,8 @@ pub(crate) struct SessionState {
     /// Live child-agent event lane; does not gate parent TurnComplete.
     pub tui_agent_live_event_sink:
         Option<astra_turn_core::agent_live_event::SharedAgentLiveEventSink>,
-    /// External cancellation token for TUI Ctrl+C interrupt.
-    /// When set, `run_chat_turn` monitors this alongside its own ctrl_c handler.
+    /// Explicit TUI cancellation of the active turn, including Ctrl+C.
+    /// The TUI event loop separately owns process shutdown.
     pub tui_cancel_token: Option<std::sync::Arc<tokio_util::sync::CancellationToken>>,
     /// Live local deferred-input provider for the currently streaming turn.
     /// TUI mid-turn actions enqueue here so the in-process agentic loop can
@@ -561,6 +564,9 @@ impl Default for SessionState {
             session_name: None,
             cli_context: CliContext::default(),
             model: None,
+            preference_writer: None,
+            model_preference_warning: None,
+            model_preferences: None,
             turn: 0,
             last_response: None,
             file_journal: std::sync::Arc::new(std::sync::Mutex::new(
@@ -697,6 +703,14 @@ fn default_auto_approve_from_env() -> bool {
 }
 
 impl SessionState {
+    pub(crate) fn reset_tui_turn_cancel_token(
+        &mut self,
+    ) -> std::sync::Arc<tokio_util::sync::CancellationToken> {
+        let token = std::sync::Arc::new(tokio_util::sync::CancellationToken::new());
+        self.tui_cancel_token = Some(token.clone());
+        token
+    }
+
     pub(crate) fn current_persistence_error(&self) -> Option<&str> {
         use astra_services::SessionArtifactStore;
         let current_workspace = self.session_id.as_deref().and_then(|session| {

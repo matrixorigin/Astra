@@ -28,7 +28,10 @@ import {
 import { loginAction, registerAction } from "@/lib/auth/actions";
 import { RuntimeClientError } from "@/lib/runtime-client/errors";
 import { POST as stopRun } from "@/app/api/chats/[chatId]/stop/route";
+import { GET as chatDetail } from "@/app/api/chats/[chatId]/route";
+import { GET as chatStream } from "@/app/api/chats/[chatId]/stream/route";
 import { GET as capabilities } from "@/app/api/runtime/capabilities/route";
+import { createServer } from "node:http";
 
 const root = "https://runtime.example/";
 const handle = `bs3.${Buffer.from(root).toString("base64url")}.${Buffer.from("user-id").toString("base64url")}.${Buffer.from("session-id").toString("base64url")}.${Buffer.alloc(32, 1).toString("base64url")}`;
@@ -521,6 +524,160 @@ it("rejects a non-JSON successful current-user response before user mutations", 
   expect(stopRequest.bodyUsed).toBe(false);
   expect(fetch.mock.calls.every(([url]) => ["/auth/me", "/auth/refresh"].includes(new URL(String(url)).pathname))).toBe(true);
   expect(set).not.toHaveBeenCalled();
+});
+
+it.each([
+  { path: "/auth/refresh", stream: false, cancel: false },
+  { path: "/auth/me", stream: false, cancel: false },
+  { path: "/auth/refresh", stream: true, cancel: false },
+  { path: "/auth/me", stream: true, cancel: false },
+  { path: "/auth/me", stream: true, cancel: true },
+])("bounds Chat authentication ($path, stream=$stream, cancel=$cancel)", async ({ path, stream, cancel }) => {
+  const calls: string[] = [];
+  let entered!: () => void;
+  let closed!: () => void;
+  const reading = new Promise<void>(resolve => { entered = resolve; });
+  const disconnected = new Promise<void>(resolve => { closed = resolve; });
+  const server = createServer((request, response) => {
+    calls.push(request.url!);
+    response.writeHead(200, { "Content-Type": "application/json" });
+    if (request.url === path) {
+      response.once("close", closed);
+      response.write("{");
+      entered();
+    } else {
+      response.end(JSON.stringify({ access_token: fixtureAccess, refresh_token: jar.get(SESSION_COOKIE) }));
+    }
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const parts = handle.split(".");
+  parts[1] = Buffer.from(`http://127.0.0.1:${port}/`).toString("base64url");
+  jar.set(SESSION_COOKIE, parts.join("."));
+  const deadline = new AbortController();
+  const browser = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const url = "http://web.test/api/chats/session" + (stream ? "/stream?runId=run&sessionId=session" : "");
+    const pending = (stream ? chatStream : chatDetail)(new NextRequest(url, { signal: browser.signal }),
+      { params: Promise.resolve({ chatId: "session" }) });
+    const limit = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("The Chat deadline did not end the auth read")), 2_000);
+    });
+    await Promise.race([reading, limit]);
+    if (cancel) browser.abort();
+    else deadline.abort(new DOMException("Test deadline", "TimeoutError"));
+    const response = await Promise.race([pending, limit]);
+    await Promise.race([disconnected, limit]);
+    if (cancel) {
+      expect(warning).not.toHaveBeenCalled();
+    } else {
+      expect(response.status).toBe(504);
+      const detail = { code: "chat_read_timeout", phase: "authentication" };
+      await expect(response.json()).resolves.toMatchObject(detail);
+      expect(warning).toHaveBeenCalledExactlyOnceWith(
+        stream ? "astra_web_stream_projection_recovery_failed" : "astra_web_chat_read_failed",
+        expect.objectContaining({ chat_id: "session", ...detail, ...(stream ? { run_id: "run", session_id: "session" } : {}) }),
+      );
+    }
+    expect(calls).toEqual(path === "/auth/refresh" ? [path] : ["/auth/refresh", path]);
+  } finally {
+    clearTimeout(timer);
+    warning.mockRestore();
+    timeout.mockRestore();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it.each(["/auth/me", "/sessions/session/transcript"])("uses one credential exchange when a bounded Chat read receives 401 from %s", async path => {
+  const calls: string[] = [];
+  let secondExchange!: () => void;
+  const duplicate = new Promise<void>(resolve => { secondExchange = resolve; });
+  const server = createServer((request, response) => {
+    const endpoint = new URL(request.url!, "http://runtime.test").pathname;
+    calls.push(endpoint);
+    response.setHeader("Content-Type", "application/json");
+    switch (endpoint) {
+      case "/auth/refresh":
+        request.resume();
+        if (calls.indexOf(endpoint) !== calls.length - 1) {
+          response.write("{");
+          secondExchange();
+          return;
+        }
+        response.end(JSON.stringify({ access_token: fixtureAccess, refresh_token: jar.get(SESSION_COOKIE) }));
+        return;
+      case path:
+        response.writeHead(401, { "x-request-id": "fixture-auth-401" });
+        response.end(JSON.stringify({ error: "Rejected access token" }));
+        return;
+      case "/auth/me":
+        response.end(JSON.stringify({ user_id: "user-id", username: "Fixture", email: "fixture@example.test", display_name: null }));
+        return;
+      default:
+        response.end(JSON.stringify({ sessions: [{ session_id: "session", metadata: { source: "web_v1" } }] }));
+    }
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const parts = handle.split(".");
+  parts[1] = Buffer.from(`http://127.0.0.1:${port}/`).toString("base64url");
+  jar.set(SESSION_COOKIE, parts.join("."));
+  const browser = new AbortController();
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  const pending = chatStream(new NextRequest("http://web.test/api/chats/session/stream?runId=run&sessionId=session",
+    { signal: browser.signal }), { params: Promise.resolve({ chatId: "session" }) });
+  try {
+    const response = await Promise.race([pending, duplicate.then(() => null)]);
+    const authFailed = path === "/auth/me";
+    expect(calls).toEqual(authFailed ? ["/auth/refresh", path] : ["/auth/refresh", "/auth/me", "/sessions", path]);
+    expect(response?.status).toBe(authFailed ? 401 : 502);
+    await expect(response?.json()).resolves.toMatchObject(authFailed ? { error: "AUTH_REQUIRED" } : {
+      code: "stream_observation_interrupted", phase: "conversation", http_status: 401, request_id: "fixture-auth-401",
+    });
+  } finally {
+    browser.abort();
+    warning.mockRestore();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await pending;
+  }
+});
+
+it.each([
+  { path: "/auth/refresh", status: 503 },
+  { path: "/auth/me", status: 503 },
+  { path: "/auth/me", status: 401 },
+])("reports $path HTTP $status at the Chat authentication boundary", async ({ path, status }) => {
+  const auth = runtimeFetch();
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => new URL(String(input)).pathname === path
+    ? Response.json({ error_code: "runtime_busy", detail: "Runtime is overloaded" }, {
+      status, headers: { "x-request-id": "auth-fixture-request" },
+    })
+    : auth(input, init));
+  vi.stubGlobal("fetch", fetch);
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    const response = await chatDetail(new NextRequest("http://web.test/api/chats/session"),
+      { params: Promise.resolve({ chatId: "session" }) });
+    expect(response.status).toBe(status);
+    if (status === 401) {
+      await expect(response.json()).resolves.toEqual({ error: "AUTH_REQUIRED" });
+      expect(warning).not.toHaveBeenCalled();
+    } else {
+      const diagnostics = { code: "runtime_busy", phase: "authentication", http_status: 503, request_id: "auth-fixture-request" };
+      await expect(response.json()).resolves.toEqual({ error: "Runtime is overloaded", ...diagnostics });
+      expect(warning).toHaveBeenCalledExactlyOnceWith("astra_web_chat_read_failed", { chat_id: "session", ...diagnostics });
+    }
+    const paths = path === "/auth/refresh" ? [path] : ["/auth/refresh", path];
+    expect(fetch.mock.calls.map(([input]) => new URL(String(input)).pathname))
+      .toEqual(paths);
+  } finally {
+    warning.mockRestore();
+  }
 });
 
 it.each([[200, 502], [302, 502], [401, 401], [403, 403], [409, 409], [429, 429], [503, 503], [600, 502], [NaN, 502]])(

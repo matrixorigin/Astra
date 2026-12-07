@@ -59,16 +59,6 @@ pub fn resolve_headless_tool_slot(
     HeadlessResolvedToolSlot { id, name, args }
 }
 
-fn tool_call_ids_are_unique(tool_calls: &[Value]) -> bool {
-    let mut ids = HashSet::with_capacity(tool_calls.len());
-    tool_calls.iter().all(|tool_call| {
-        tool_call
-            .get("id")
-            .and_then(Value::as_str)
-            .is_some_and(|id| ids.insert(id))
-    })
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProviderToolBatchError {
     #[error("provider tool call at index {index} is invalid: {detail}")]
@@ -86,10 +76,6 @@ pub enum ProviderToolBatchError {
 pub fn canonicalize_provider_tool_batch(
     tool_calls: &[Value],
 ) -> Result<std::borrow::Cow<'_, [Value]>, ProviderToolBatchError> {
-    let all_exact = tool_calls.iter().all(|tool_call| {
-        canonicalize_tool_call_for_execution(tool_call)
-            .is_ok_and(|canonical| canonical == *tool_call)
-    });
     let canonical = tool_calls
         .iter()
         .enumerate()
@@ -108,7 +94,7 @@ pub fn canonicalize_provider_tool_batch(
             return Err(ProviderToolBatchError::DuplicateIdentity { id: id.to_string() });
         }
     }
-    if all_exact && tool_call_ids_are_unique(tool_calls) {
+    if canonical == tool_calls {
         Ok(std::borrow::Cow::Borrowed(tool_calls))
     } else {
         Ok(std::borrow::Cow::Owned(canonical))
@@ -538,12 +524,18 @@ fn openai_tool_call_entries_from_server(tool_calls: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// Assistant message with `content: null` and OpenAI-shaped provider `tool_calls`.
+/// Assistant message with OpenAI-shaped provider `tool_calls`.
 pub fn openai_assistant_with_tool_calls_message(
     server_tool_calls: &[Value],
     reasoning_content: &str,
 ) -> Value {
-    openai_assistant_with_tool_calls_message_ext(server_tool_calls, reasoning_content, "", false)
+    openai_assistant_with_tool_calls_message_ext(
+        server_tool_calls,
+        reasoning_content,
+        "",
+        false,
+        "",
+    )
 }
 
 /// Extended variant that accepts `force_reasoning_field`.
@@ -556,11 +548,13 @@ pub fn openai_assistant_with_tool_calls_message_ext(
     reasoning_content: &str,
     reasoning_signature: &str,
     force_reasoning_field: bool,
+    assistant_content: &str,
 ) -> Value {
     let tool_calls = openai_tool_call_entries_from_server(server_tool_calls);
+    let content = (!assistant_content.is_empty()).then_some(assistant_content);
     let mut msg = json!({
         "role": "assistant",
-        "content": Value::Null,
+        "content": content,
     });
     if !tool_calls.is_empty() {
         msg["tool_calls"] = Value::Array(tool_calls);
@@ -650,7 +644,7 @@ pub fn begin_headless_tool_round_opening(
     server_tool_calls: &[Value],
     reasoning_content: &str,
 ) -> HeadlessRoundOpening {
-    begin_headless_tool_round_opening_ext(server_tool_calls, reasoning_content, "", false)
+    begin_headless_tool_round_opening_ext(server_tool_calls, reasoning_content, "", false, "")
 }
 
 /// Extended variant that accepts `force_reasoning_field` for thinking-model sessions.
@@ -660,12 +654,14 @@ pub fn begin_headless_tool_round_opening_ext(
     reasoning_content: &str,
     reasoning_signature: &str,
     force_reasoning_field: bool,
+    assistant_content: &str,
 ) -> HeadlessRoundOpening {
     let assistant_message = openai_assistant_with_tool_calls_message_ext(
         server_tool_calls,
         reasoning_content,
         reasoning_signature,
         force_reasoning_field,
+        assistant_content,
     );
     let indices = (0..server_tool_calls.len()).collect::<Vec<_>>();
     let tool_count = indices.len();

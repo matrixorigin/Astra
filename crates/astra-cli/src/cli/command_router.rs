@@ -27,6 +27,7 @@ use crate::cli::permission_command::handle_permission_command;
 use crate::cli::permission_manager::{PermissionManager, PermissionMode};
 use crate::cli::project_instructions::discover_project_instructions;
 use crate::cli::session::session_runtime;
+use crate::cli::session::session_runtime::session_execution_status;
 use crate::cli::session::session_runtime::{
     create_pipeline_modules, create_pipeline_modules_quiet, initialize_session_state,
     try_silent_auth,
@@ -46,7 +47,7 @@ use crate::cli::workspace_inspection::{handle_grep_command, handle_review_comman
 use crate::cli::{diff_presenter, journal_diff, journal_digest, journal_tree, theme};
 use astra_thin_client::paths;
 use clap::CommandFactory;
-use crossterm::{style::Stylize, terminal};
+use crossterm::style::Stylize;
 use std::io::IsTerminal;
 use std::io::Read;
 
@@ -617,6 +618,12 @@ pub(crate) fn finalize_one_shot_stream_result_with_request_lease(
     }
 }
 
+// The stream renderer also owns tool progress on stderr. Redirecting both
+// outputs must keep the answer plain even when the process has a controlling TTY.
+fn has_terminal_output() -> bool {
+    std::io::stdout().is_terminal() || std::io::stderr().is_terminal()
+}
+
 fn effective_one_shot_model<'a>(
     explicit_model: Option<&'a str>,
     restored_model: Option<&'a str>,
@@ -891,9 +898,10 @@ mod exact_model_resolution_tests {
             .expect(1)
             .mount(&server)
             .await;
-        let error = register_one_shot_edge(&api, "token", None)
+        let error: String = register_one_shot_edge(&api, "token", None)
             .await
-            .expect_err("registration failure must stop the turn");
+            .expect_err("registration failure must stop the turn")
+            .into();
         assert!(error.contains("Edge registration failed before chat"));
         let requests = server.received_requests().await.expect("requests");
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("body");
@@ -912,7 +920,55 @@ mod exact_model_resolution_tests {
         )
         .await
         .expect_err("registration must respect the caller deadline");
+        let error: String = error.into();
         assert!(error.contains("deadline expired during Edge registration"));
+    }
+
+    /// #1341 review: with the default registry, a stale checkout binding must
+    /// reach `chat --json` as the typed workspace code (not `turn_failed` /
+    /// `[auth]`), non-retryable, before any turn request.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn one_shot_stale_checkout_reports_workspace_code_before_turn() {
+        let _home = crate::test_utils::HomeGuard::temp();
+        let _state_root = crate::test_utils::ProcessEnvGuard::remove("ASTRA_LOCAL_STATE_ROOT");
+        let _registry = crate::test_utils::ProcessEnvGuard::remove("ASTRA_EDGE_REGISTRY");
+        assert!(crate::cli::edge_lifecycle::edge_cloud_registry_enabled());
+        let server = MockServer::start().await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).expect("client");
+        Mock::given(method("POST"))
+            .and(path("/agents/edge"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(
+            register_one_shot_edge(&api, "token", None).await.is_ok(),
+            "a fresh checkout registers"
+        );
+        crate::cli::edge_lifecycle::make_current_checkout_binding_stale_for_test();
+        let failure = match register_one_shot_edge(&api, "token", None).await {
+            Err(super::OneShotEdgeFailure::Workspace(failure)) => *failure,
+            Err(super::OneShotEdgeFailure::Message(message)) => {
+                panic!("stale checkout lost its code: {message}")
+            }
+            Ok(()) => panic!("stale checkout must not register"),
+        };
+        assert_eq!(
+            super::hard_failure_exit_code(&failure),
+            crate::cli::exit_code::ExitCode::ToolFailure
+        );
+        let output = super::hard_failure_json_output(failure);
+        assert_eq!(
+            output["error_code"],
+            astra_runtime_env::WORKSPACE_CHECKOUT_BINDING_MISMATCH
+        );
+        assert_eq!(output["error_kind"], "tool_unavailable");
+        assert_eq!(output["error_metadata"]["retryable"], false);
+        assert_eq!(output["server_admission_not_dispatched"], true);
+        assert!(!output["error"].as_str().unwrap().starts_with("[auth]"));
+        // Only the fresh registration reached the server; nothing after it.
+        server.verify().await;
     }
 
     #[tokio::test]
@@ -1236,6 +1292,121 @@ mod native_session_deadline_tests {
     use std::time::Duration;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn session_status_observes_only_the_requested_owner() {
+        use crate::cli::cli_config::cli_args::{Cli, Command, SessionCmd};
+        use clap::Parser;
+        use serde_json::json;
+        use wiremock::matchers::header;
+        let server = MockServer::start().await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        for (args, route, response, expected) in [
+            (
+                vec!["astra", "session", "status", "s1"],
+                "/sessions/s1/cancel",
+                json!({"session_id":"s1","status":"cancellation_requested","execution_settled":false,"execution_blocker":"active_run"}),
+                "a run or child task has not stopped",
+            ),
+            (
+                vec!["astra", "session", "status", "closed"],
+                "/sessions/closed/cancel",
+                json!({"session_id":"closed","status":"cancelled","execution_settled":true}),
+                "is cancelled. Its previous work has finished.",
+            ),
+            (
+                vec!["astra", "session", "status", "--run", "live"],
+                "/chat/runs/live/cancel",
+                json!({"run_id":"live","status":"running","execution_settled":false}),
+                "Run live is running.",
+            ),
+            (
+                vec!["astra", "session", "status", "--run", "r1"],
+                "/chat/runs/r1/cancel",
+                json!({"run_id":"r1","status":"completed","execution_settled":true}),
+                "Run r1 has finished (completed).",
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .and(header("authorization", "Bearer test-token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let Some(Command::Session(SessionCmd::Status { id, run })) =
+                Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("expected execution status")
+            };
+            let output = super::session_execution_status(&api, "test-token", None, &id, run)
+                .await
+                .unwrap();
+            assert!(output.contains(expected), "{output}");
+        }
+        let recovery = |run, session| {
+            ResponseTemplate::new(409).set_body_json(json!({
+                "error_code": "cancellation_recovery_required",
+                "detail": "The execution owner expired.",
+                "metadata": { "run_id": run, "session_id": session }
+            }))
+        };
+        for (id, run, route, response, expected) in [
+            (
+                "recover",
+                true,
+                "/chat/runs/recover/cancel",
+                recovery("recover", "-a b"),
+                &[
+                    "The execution owner expired.",
+                    "session cancel -- '-a b'",
+                    "--resume='-a b'",
+                ][..],
+            ),
+            (
+                "s2",
+                false,
+                "/sessions/s2/cancel",
+                recovery("r2", "s2"),
+                &[
+                    "The execution owner expired.",
+                    "session cancel s2",
+                    "--resume s2",
+                ],
+            ),
+            (
+                "mismatch",
+                true,
+                "/chat/runs/mismatch/cancel",
+                recovery("other", "unrelated"),
+                &["The execution owner expired.", "session list"],
+            ),
+            (
+                "foreign",
+                true,
+                "/chat/runs/foreign/cancel",
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"run_id":"other","execution_settled":true})),
+                &["did not confirm the requested run_id"],
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let message = super::session_execution_status(&api, "test-token", None, id, run)
+                .await
+                .unwrap_err();
+            assert!(
+                expected.iter().all(|part| message.contains(part)),
+                "{message}"
+            );
+            assert!(!message.contains("session cancel unrelated"), "{message}");
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 8);
+    }
 
     #[tokio::test]
     async fn native_session_creation_observes_the_request_wall_deadline() {
@@ -1959,7 +2130,7 @@ async fn execute_cli_command_impl(
                 provider: None,
                 explain: ExplainMode::Off,
                 runtime_config: std::sync::Arc::new(astra_config::RuntimeConfig::load()),
-                render_md: terminal::size().is_ok(),
+                render_md: has_terminal_output(),
                 verbose_mode: true,
                 render_policy: crate::cli::stream::stream_render::RenderPolicy::Stream,
                 cli_context: Some(cli_context),
@@ -2469,11 +2640,17 @@ async fn execute_cli_command_impl(
             } else {
                 setup_await!(fresh_access_token_or_error(api, profile.as_deref()))?
             };
-            setup_await!(register_one_shot_edge(
+            match setup_await!(register_one_shot_edge(
                 api,
                 &token,
                 one_shot_terminal_deadline
-            ))?;
+            )) {
+                Ok(()) => {}
+                Err(OneShotEdgeFailure::Workspace(failure)) => {
+                    return report_one_shot_hard_failure(*failure, args.json);
+                }
+                Err(failure) => return Err(failure.into()),
+            }
             let explicit_session_id = args.session_id.clone();
             let session_routing_future = resolve_one_shot_session_identity(
                 api,
@@ -2558,7 +2735,6 @@ async fn execute_cli_command_impl(
                 } else {
                     session_routing.continuation_turn_inputs()?
                 };
-            let is_tty = terminal::size().is_ok();
             let _pipeline = setup_await!(create_pipeline_modules(api, profile.as_deref()));
             let mut pm = {
                 let project_root = std::env::current_dir().unwrap_or_default();
@@ -2616,7 +2792,7 @@ async fn execute_cli_command_impl(
             // --json implies --quiet
             let quiet = args.quiet || args.json;
             // When quiet, don't render markdown (no terminal formatting)
-            let render_md = is_tty && !quiet;
+            let render_md = has_terminal_output() && !quiet;
 
             let render_policy = if quiet {
                 crate::cli::stream::stream_render::RenderPolicy::Silent
@@ -3149,7 +3325,7 @@ async fn execute_cli_command_impl(
         }
 
         Some(Command::Session(SessionCmd::List(args))) => {
-            let (_, _, _, token) = get_profile_and_token(profile.as_deref())?;
+            let token = fresh_access_token_or_error(api, profile.as_deref()).await?;
             let mut q: Vec<(&str, String)> = vec![
                 ("limit", args.limit.to_string()),
                 ("offset", args.offset.to_string()),
@@ -3194,6 +3370,15 @@ async fn execute_cli_command_impl(
             Ok(ExitCode::Success)
         }
 
+        Some(Command::Session(SessionCmd::Status { id, run })) => {
+            let token = fresh_access_token_or_error(api, profile.as_deref()).await?;
+            stdout_println!(
+                "{}",
+                session_execution_status(api, &token, profile.as_deref(), &id, run).await?
+            );
+            Ok(ExitCode::Success)
+        }
+
         Some(Command::Session(SessionCmd::SaveContinuation(args))) => {
             let session_id = validated_cli_session_arg(&args.session_id)?;
             let (_, _, _, token) = get_profile_and_token(profile.as_deref())?;
@@ -3226,7 +3411,9 @@ async fn execute_cli_command_impl(
 
         Some(Command::Session(SessionCmd::Cancel(args))) => {
             let session_id = validated_cli_session_arg(&args.session_id)?;
-            let (_, _, _, token) = get_profile_and_token(profile.as_deref())?;
+            let token = fresh_access_token_or_error(api, profile.as_deref()).await?;
+            let local_owner = (!session_runtime::uses_environment_access_token(&token))
+                .then(cli_utils::cli_owner_auth_snapshot);
             let body = match api
                 .cancel_session_until_settled_text(
                     &token,
@@ -3249,11 +3436,15 @@ async fn execute_cli_command_impl(
                 }
                 Err(error) => return Err(map_thin_err(error)),
             };
-            clear_profile_last_session_if_matches_or_warn(
-                profile.as_deref(),
-                session_id,
-                "command_router:session_cancel",
-            );
+            if let Some(owner) = local_owner.filter(|owner| owner.is_current())
+                && let Some(name) = owner.profile_name.as_deref()
+            {
+                clear_profile_last_session_if_matches_or_warn(
+                    Some(name),
+                    session_id,
+                    "command_router:session_cancel",
+                );
+            }
             print_json_or_raw(&body);
             Ok(ExitCode::Success)
         }
@@ -3951,7 +4142,7 @@ fn retain_one_shot_interruption_failure(
             }
         }
     };
-    if !failure.partial.callback_client_detached {
+    if failure.partial.callback_failure.is_none() {
         failure.partial.observed_run_terminal = None;
     }
     retain_one_shot_observed_partial(&mut failure, incremental_state);
@@ -3976,7 +4167,7 @@ pub(crate) fn settle_one_shot_user_interrupt_result(
 ) -> Result<StreamResult, crate::TurnFailure> {
     let result = result.map_err(|mut failure| {
         retain_one_shot_observed_partial(&mut failure, incremental_state);
-        if failure.partial.callback_client_detached {
+        if failure.partial.callback_failure.is_some() {
             use astra_turn_core::interruption::{
                 InterruptionKind, InterruptionRecord, InterruptionStateSummary, ResumeAction,
             };
@@ -4245,7 +4436,8 @@ fn hard_failure_json_output(failure: crate::TurnFailure) -> serde_json::Value {
     );
     let partial = failure.partial;
     let observed_terminal = partial
-        .callback_client_detached
+        .callback_failure
+        .is_some()
         .then(|| {
             partial.observed_run_terminal.as_ref().map(|terminal| {
                 use astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus;
@@ -4272,7 +4464,7 @@ fn hard_failure_json_output(failure: crate::TurnFailure) -> serde_json::Value {
                 == astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus::Failed
         })
         && !partial.remote_cancel_required
-        && !partial.callback_client_detached
+        && partial.callback_failure.is_none()
         && !partial.admission_rejected
         && partial.output_transport_failure.is_none();
     let model_item_id = partial.partial_text_model_item_id.clone();
@@ -4326,13 +4518,13 @@ fn hard_failure_json_output(failure: crate::TurnFailure) -> serde_json::Value {
     output["error"] = serde_json::json!(diagnostic);
     output["error_code"] = serde_json::json!(partial.error_code);
     output["error_metadata"] = serde_json::json!(partial.error_metadata);
-    if let Some(kind) = partial.callback_error_kind {
-        output["callback_error_kind"] = serde_json::json!(kind.as_str());
+    if let Some(callback) = &partial.callback_failure {
+        output["callback_error_kind"] = serde_json::json!(callback.kind.as_str());
     }
     if let Some(terminal) = observed_terminal {
         output["server_terminal_observation"] = terminal;
     }
-    if partial.callback_client_detached
+    if partial.callback_failure.is_some()
         && let Some(interruption) = partial.interruption
     {
         output["interruption"] = interruption;
@@ -4468,16 +4660,77 @@ async fn register_one_shot_edge(
     api: &astra_thin_client::ThinClient,
     token: &str,
     deadline: Option<tokio::time::Instant>,
-) -> Result<(), String> {
-    let registration = crate::cli::edge_lifecycle::register_edge_once(api, token);
+) -> Result<(), OneShotEdgeFailure> {
+    use crate::cli::edge_lifecycle::TurnRegistrationError;
+
+    let registration = crate::cli::edge_lifecycle::register_edge_before_turn(api, token);
     let result = if let Some(deadline) = deadline {
         tokio::time::timeout_at(deadline, registration)
             .await
-            .map_err(|_| "request wall deadline expired during Edge registration".to_string())?
+            .map_err(|_| {
+                OneShotEdgeFailure::Message(
+                    "request wall deadline expired during Edge registration".to_string(),
+                )
+            })?
     } else {
         registration.await
     };
-    result.map_err(|error| format!("Edge registration failed before chat: {error}"))
+    result.map_err(|failure| match TurnRegistrationError::from(failure) {
+        TurnRegistrationError::Workspace { code, message } => {
+            OneShotEdgeFailure::Workspace(Box::new(crate::TurnFailure {
+                error: message,
+                partial: crate::PartialTurnData {
+                    failure_kind: Some(astra_core::ErrorKind::ToolUnavailable),
+                    error_code: Some(code.to_string()),
+                    error_metadata: Some(serde_json::json!({ "retryable": false })),
+                    server_admission_not_dispatched: true,
+                    ..Default::default()
+                },
+            }))
+        }
+        TurnRegistrationError::Other(error) => {
+            OneShotEdgeFailure::Message(format!("Edge registration failed before chat: {error}"))
+        }
+    })
+}
+
+/// Pre-admission Edge registration failure for one-shot entrypoints. A coded
+/// local workspace failure is a typed turn failure so `chat --json` reports it
+/// through its normal hard-failure output (#1341); other failures keep the
+/// existing message path.
+enum OneShotEdgeFailure {
+    Workspace(Box<crate::TurnFailure>),
+    Message(String),
+}
+
+impl From<OneShotEdgeFailure> for String {
+    fn from(failure: OneShotEdgeFailure) -> Self {
+        match failure {
+            OneShotEdgeFailure::Workspace(failure) => failure.error,
+            OneShotEdgeFailure::Message(message) => message,
+        }
+    }
+}
+
+/// Report a pre-admission one-shot failure like any other hard turn failure:
+/// diagnostic on stderr, the typed JSON result on stdout for `--json`, and the
+/// shared exit classification. No turn request has been sent.
+fn report_one_shot_hard_failure(
+    failure: crate::TurnFailure,
+    json: bool,
+) -> Result<ExitCode, String> {
+    let failure_exit = hard_failure_exit_code(&failure);
+    eprintln!(
+        "{}",
+        crate::cli::turn::turn_failure_reporting::turn_failure_diagnostic(&failure)
+    );
+    if json {
+        write_headless_stdout_line(
+            &serde_json::to_string_pretty(&hard_failure_json_output(failure))
+                .map_err(|error| error.to_string())?,
+        )?;
+    }
+    Ok(failure_exit)
 }
 
 /// `--print` / `-p` mode: headless single-shot query, prints response and exits.
@@ -4806,6 +5059,31 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
     match crate::cli::cloud_sync::read_sync_outbox_diagnostics().await {
         Ok(diagnostics) => {
             let status = diagnostics.status;
+            let pending = status.pending.saturating_add(status.in_flight);
+            stdout_println!("  {} {pending}", "Records awaiting delivery:".dim());
+            let format_time = |ms: u64| {
+                i64::try_from(ms)
+                    .ok()
+                    .and_then(chrono::DateTime::from_timestamp_millis)
+                    .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            };
+            if let Some(ack_at) = status.last_ack_at_unix_ms.and_then(format_time) {
+                stdout_println!("  {} {ack_at}", "Last confirmed delivery:".dim());
+            } else if status.acked > 0 || status.ack_tombstones > 0 {
+                stdout_println!("  Cloud delivery confirmed. Last confirmation time unavailable.");
+            } else {
+                stdout_println!("  Cloud delivery unverified. No delivery confirmation recorded.");
+            }
+            if let Some(failure) = status.last_pending_failure.as_ref() {
+                stdout_println!(
+                    "  {} {}",
+                    "Last pending delivery error:".dim(),
+                    failure.reason
+                );
+            }
+            if status.poisoned > 0 || status.skipped > 0 {
+                stdout_println!("  {}", "Historical failures retained locally".bold());
+            }
             if status.poisoned > 0 {
                 let summary = format!(
                     "{} item(s) could not be synchronized and remain on this device",
@@ -4841,13 +5119,15 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
                 }
                 issues.push(summary);
             }
-            if status.pending > 0 || status.in_flight > 0 {
-                stdout_println!("  {}", "Local changes are waiting to sync".yellow());
-            } else if status.poisoned == 0 && status.skipped == 0 {
-                stdout_println!("  {}", "No pending local changes".green());
-            }
-            if let Some(reason) = status.last_error.as_deref() {
-                stdout_println!("  {} {}", "Last sync error:".dim(), reason);
+            if let Some(failure) = status.last_historical_failure {
+                if let Some(time) = format_time(failure.at_unix_ms) {
+                    stdout_println!("  {} {time}", "Last historical failure at:".dim());
+                }
+                stdout_println!(
+                    "  {} {}",
+                    "Last historical delivery error:".dim(),
+                    failure.reason
+                );
             }
         }
         Err(error) => {
@@ -5754,8 +6034,10 @@ mod exit_code_tests {
     fn callback_failure_json_keeps_typed_callback_and_root_observation() {
         let mut failure = accepted_failed_run();
         failure.error = "root failed; callback request=req-a was unconfirmed".into();
-        failure.partial.callback_client_detached = true;
-        failure.partial.callback_error_kind = Some(astra_core::ErrorKind::Auth);
+        failure.partial.callback_failure = Some(astra_core::ClassifiedError::new(
+            astra_core::ErrorKind::Auth,
+            "callback auth failed",
+        ));
         failure.partial.interruption = Some(serde_json::json!({
             "kind":"interrupted", "resume_action":"requires_intervention"
         }));
@@ -5804,7 +6086,10 @@ mod exit_code_tests {
         assert!(!settled);
         assert!(failure.partial.observed_run_terminal.is_none());
         let mut callback_failure = accepted_failed_run();
-        callback_failure.partial.callback_client_detached = true;
+        callback_failure.partial.callback_failure = Some(astra_core::ClassifiedError::new(
+            astra_core::ErrorKind::Unknown,
+            "callback failed",
+        ));
         let mut callback_settled = true;
         let callback_failure = super::apply_one_shot_cleanup_result(
             Err(callback_failure),
@@ -5866,8 +6151,10 @@ mod exit_code_tests {
         let state = astra_turn_core::turn_event_sink::IncrementalTurnState::default();
         let mut failure = one_shot_cleanup_test_failure(astra_core::ErrorKind::Auth);
         failure.error = "callback req-child rejected with 401".into();
-        failure.partial.callback_client_detached = true;
-        failure.partial.callback_error_kind = Some(astra_core::ErrorKind::Auth);
+        failure.partial.callback_failure = Some(astra_core::ClassifiedError::new(
+            astra_core::ErrorKind::Auth,
+            "callback auth failed",
+        ));
         let failure =
             super::settle_one_shot_user_interrupt_result(Err(failure), None, None, true, &state)
                 .unwrap_err();
@@ -5876,7 +6163,11 @@ mod exit_code_tests {
             Some(astra_core::ErrorKind::Cancelled)
         );
         assert_eq!(
-            failure.partial.callback_error_kind,
+            failure
+                .partial
+                .callback_failure
+                .as_ref()
+                .map(|failure| failure.kind),
             Some(astra_core::ErrorKind::Auth)
         );
         assert!(failure.error.contains("user interrupted"));
@@ -5892,17 +6183,70 @@ mod exit_code_tests {
     }
 
     #[test]
+    fn one_shot_user_interrupt_and_wall_deadline_preserve_prefix_for_the_cancelled_root() {
+        use astra_turn_core::chat_turn_sse_dispatch::durable_run_terminal_from_event;
+
+        let state = astra_turn_core::turn_event_sink::IncrementalTurnState::default();
+        state.set_run_id("root".into());
+        state.append_text("observed prefix");
+        for (receipt_run, callback_failed, recover) in [
+            ("root", false, true),
+            ("other", false, false),
+            ("root", true, false),
+        ] {
+            for user_interrupt in [true, false] {
+                let mut failure = one_shot_cleanup_test_failure(astra_core::ErrorKind::Cancelled);
+                failure.partial.run_id = Some("root".into());
+                failure.partial.callback_failure = callback_failed.then(|| {
+                    astra_core::ClassifiedError::new(
+                        astra_core::ErrorKind::Unknown,
+                        "callback failed",
+                    )
+                });
+                failure.partial.observed_run_terminal =
+                    durable_run_terminal_from_event(&serde_json::json!({
+                        "type": "run_finished", "status": "cancelled",
+                        "run_id": receipt_run, "owner_generation": 1,
+                    }))
+                    .unwrap();
+                let result = if user_interrupt {
+                    super::settle_one_shot_user_interrupt_result(
+                        Err(failure),
+                        None,
+                        None,
+                        true,
+                        &state,
+                    )
+                } else {
+                    super::recover_wall_deadline_clean_cancel(Err(failure), true, &state)
+                };
+                if recover {
+                    assert_eq!(result.unwrap().full_text, "observed prefix");
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wall_deadline_drain_keeps_callback_and_other_hard_failures() {
         let state = astra_turn_core::turn_event_sink::IncrementalTurnState::default();
         let mut callback = one_shot_cleanup_test_failure(astra_core::ErrorKind::Cancelled);
         callback.error = "callback req-child rejected with 401".into();
-        callback.partial.callback_client_detached = true;
-        callback.partial.callback_error_kind = Some(astra_core::ErrorKind::Auth);
+        callback.partial.callback_failure = Some(astra_core::ClassifiedError::new(
+            astra_core::ErrorKind::Auth,
+            "callback auth failed",
+        ));
         let retained =
             super::recover_wall_deadline_clean_cancel(Err(callback), true, &state).unwrap_err();
         assert!(retained.error.contains("req-child"));
         assert_eq!(
-            retained.partial.callback_error_kind,
+            retained
+                .partial
+                .callback_failure
+                .as_ref()
+                .map(|failure| failure.kind),
             Some(astra_core::ErrorKind::Auth)
         );
 
@@ -7658,6 +8002,9 @@ mod one_shot_persistence_tests {
             qualified_usage: None,
             session_id: Some(sid.clone()),
             run_id: None,
+            chat_action_admitted: false,
+            recorded_run_output: Default::default(),
+            observed_run_terminal: None,
             cancel_context_not_saved: None,
             session_persistence_error: None,
             local_continuation_omitted: false,
@@ -7793,6 +8140,9 @@ mod one_shot_persistence_tests {
             qualified_usage: None,
             session_id: Some(sid.clone()),
             run_id: None,
+            chat_action_admitted: false,
+            recorded_run_output: Default::default(),
+            observed_run_terminal: None,
             cancel_context_not_saved: None,
             session_persistence_error: None,
             local_continuation_omitted: false,

@@ -6,8 +6,10 @@ export function parseChatSseFrame(frame: string, strict = false): Record<string,
   if (!data) return null;
   try {
     const value: unknown = JSON.parse(data);
-    if (value && typeof value === "object" && !Array.isArray(value) &&
-      typeof (value as Record<string, unknown>).type === "string") return value as Record<string, unknown>;
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      const event = value as Record<string, unknown>;
+      if (typeof event.type === "string" && event.type.trim()) return event;
+    }
   } catch { /* handled below; never expose raw event payloads in errors */ }
   if (strict) throw new Error("Incomplete or malformed replay event.");
   return null;

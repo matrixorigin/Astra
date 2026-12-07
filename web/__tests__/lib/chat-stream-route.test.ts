@@ -875,6 +875,17 @@ describe("chat stream route proxy cancellation", () => {
       ],
     },
     {
+      label: "ending before the durable completion marker",
+      fromOrigin: true,
+      incomplete: true,
+      frames: [
+        `data: ${JSON.stringify({ type: "explain_analyze", schema_version: 1,
+          event_id: "clock:1", run_id: "run-1", turn_id: "turn-1", node_id: "turn-1",
+          producer_id: "worker", clock_domain_id: "clock", kind: "turn", label: "Answer",
+          transition: "started", elapsed_ms: 0 })}\n\n`,
+      ],
+    },
+    {
       label: "with a transcript delta",
       frames: [
         'data: {"type":"stream_gap","run_id":"run-1","dropped_event_count":2,"repair":"replay"}\n\n',
@@ -889,9 +900,10 @@ describe("chat stream route proxy cancellation", () => {
     },
   ])(
     "forwards finite replay-only repair requests $label without changing live state",
-    async ({ frames, fromOrigin, malformed }) => {
+    async ({ frames, fromOrigin, malformed, incomplete }) => {
       const { GET } = await import("@/app/api/chats/[chatId]/stream/route");
-      const backend = makeBackendFrameStream(frames);
+      const backend = makeBackendFrameStream(malformed || incomplete ? frames : [...frames, "data: [DONE]\n\n"]);
+      backend.cancel.mockImplementation(() => new Promise<never>(() => {}));
       const runtime = {
         sdk: {
           listSessionArtifacts: vi.fn().mockResolvedValue({ artifacts: [] }),
@@ -950,6 +962,9 @@ describe("chat stream route proxy cancellation", () => {
       const responseText = await response.text();
       if (malformed) {
         expect(responseText).toContain("Incomplete or malformed replay event");
+      } else if (incomplete) {
+        expect(responseText).toContain("Durable replay ended before its completion marker.");
+        expect(responseText).toContain('"code":"stream_observation_interrupted"');
       } else expect(responseText).toBe(frames.join("") + "data: [DONE]\n\n");
 
       expect(runtime.fetchResponse).toHaveBeenCalledWith(
@@ -964,7 +979,7 @@ describe("chat stream route proxy cancellation", () => {
         const begin = mockUpdateStreamingAssistantMessage.mock.calls[0]?.[3].explainAnalyzeRepair;
         expect(begin).toEqual({ token: expect.any(String), complete: false });
         expect(mockUpdateStreamingAssistantMessage).toHaveBeenLastCalledWith(
-          "user-a", "chat-1", "assistant-1", malformed ? { explainAnalyzeDegraded: true }
+          "user-a", "chat-1", "assistant-1", malformed || incomplete ? { explainAnalyzeDegraded: true }
             : { explainAnalyzeRepair: { token: begin?.token, complete: true } });
       }
       for (const event of facts) {
@@ -974,7 +989,7 @@ describe("chat stream route proxy cancellation", () => {
     },
   );
 
-  it("returns an existing-run SSE response before the backend stream connection resolves", async () => {
+  it("returns an existing-run SSE response before attachments and backend headers resolve", async () => {
     const { GET } = await import("@/app/api/chats/[chatId]/stream/route");
     let fetchResolved = false;
     let resolveFetch: (value: {
@@ -995,12 +1010,11 @@ describe("chat stream route proxy cancellation", () => {
           };
         }),
     );
-    const runtime = {
-      sdk: {
-        listSessionArtifacts: vi.fn().mockResolvedValue({ artifacts: [] }),
-      },
-      fetchResponse,
-    };
+    let resolveArtifacts = () => {};
+    const listSessionArtifacts = vi.fn(() => new Promise(resolve => {
+      resolveArtifacts = () => resolve({ artifacts: [] });
+    }));
+    const runtime = { sdk: { listSessionArtifacts }, fetchResponse };
     setAdmittedRuntime(runtime as never);
     mockGetChat.mockReturnValue({
       chat: {
@@ -1041,7 +1055,10 @@ describe("chat stream route proxy cancellation", () => {
     });
 
     expect(response.status).toBe(200);
-    expect(fetchResponse).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(listSessionArtifacts).toHaveBeenCalledTimes(1));
+    expect(fetchResponse).not.toHaveBeenCalled();
+    resolveArtifacts();
+    await vi.waitFor(() => expect(fetchResponse).toHaveBeenCalledTimes(1));
     expect(fetchResolved).toBe(false);
     const signal = fetchResponse.mock.calls[0]?.[1]?.signal as
       | AbortSignal
@@ -1240,6 +1257,7 @@ describe("chat stream route proxy cancellation", () => {
         method: "POST",
         body: JSON.stringify({
           content: "review /Users/test/astra/src/lib.rs",
+          clientMessageId: "f1385f6a-1276-4e79-863a-203ee6fc2dcb",
           workspace: {
             kind: "edge_workspace",
             edgeAgentId: "edge-1",
@@ -1283,6 +1301,7 @@ describe("chat stream route proxy cancellation", () => {
           status: "online",
         },
         context: expect.objectContaining({
+          client_message_id: "f1385f6a-1276-4e79-863a-203ee6fc2dcb",
           edge_profile: {
             cwd: "/Users/test/astra",
             edge_agent_id: "edge-1",
@@ -1295,6 +1314,7 @@ describe("chat stream route proxy cancellation", () => {
     expect(runtime.get).toHaveBeenCalledWith(PATH_EDGES_STATUS, {
       auth: "required",
       operation: "verify edge workspace binding",
+      signal: expect.any(AbortSignal),
     });
 
     await reader?.cancel();
@@ -2110,6 +2130,8 @@ describe("chat existing run stream route", () => {
 
     expect(listSessionArtifacts).toHaveBeenCalledWith("runtime-session-1", {
       limit: 50,
+    }, {
+      signal: expect.any(AbortSignal),
     });
     expect(mockUpdateStreamingAssistantMessage).not.toHaveBeenCalledWith(
       "user-a",

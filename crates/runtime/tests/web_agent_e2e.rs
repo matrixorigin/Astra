@@ -993,6 +993,55 @@ fn provider_gateway_reasoning_payload(
 }
 
 #[tokio::test]
+async fn web_agent_primary_recovery_preserves_model_default_and_explicit_effort_on_the_wire() {
+    init_env();
+    for effort in [None, Some("medium")] {
+        let question = "Calculate 2 + 3.";
+        let (app, gateway, _inference) = build_native_test_state(vec![ProviderScript::new(
+            "recover after provisional reasoning without a delivered answer",
+            move |request| primary_request_for(request, question),
+            vec![
+                ProviderResponse::Stream {
+                    content_type: "text/event-stream",
+                    chunks: vec![b"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Thinking\"}}]}\n\n".to_vec()],
+                    release_before_chunk: None,
+                },
+                ProviderResponse::OpenAi(json!({
+                    "choices": [{"index":0,"message":{"role":"assistant","content":"5"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":20,"completion_tokens":1,"total_tokens":21}
+                })),
+            ],
+        )]).await;
+        let mut payload = provider_gateway_reasoning_payload(
+            &gateway.base_url,
+            question,
+            effort,
+            Some(json!({"protocol":"reasoning_effort","supported_efforts":["low","medium"]})),
+        );
+        if effort.is_none() {
+            payload["context"] = json!({"thinking":{"mode":"model_default"}});
+        }
+        let events = provider_sessionless_stream_collect(&app, payload).await;
+        assert!(
+            find_events(&events, "turn_complete")
+                .iter()
+                .any(|event| event["assistant_text"] == "5"),
+            "{events:?}"
+        );
+        let requests = gateway.requests.lock().await;
+        let fields: Vec<_> = requests
+            .iter()
+            .filter(|request| primary_request_for(request, question))
+            .map(|request| request.body.get("reasoning_effort"))
+            .collect();
+        let expected = effort.map(|level| json!(level));
+        assert_eq!(fields, [expected.as_ref(), expected.as_ref()]);
+        drop(requests);
+        gateway.assert_complete();
+    }
+}
+
+#[tokio::test]
 async fn provider_gateway_reasoning_efforts_reach_model_and_complete() {
     init_env();
     let scripts = ["low", "high", "max"].map(|effort| {
@@ -1785,6 +1834,257 @@ async fn db_manual_pause_discards_losing_evaluation_from_live_and_replay() {
         .await
         .unwrap();
     paused_evaluation_journey(Some(astra_core::SharedPool::new(&settings).await.unwrap())).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires disposable MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
+async fn db_chat_action_recovers_lost_responses_and_orders_stop_against_admission() {
+    use astra_server_types::{
+        CHAT_ACTION_HEADER, CHAT_ACTION_STOPPED_BEFORE_ADMISSION, ChatActionStopResponse,
+    };
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    init_env();
+    let settings = test_support::require_db_it_env();
+    let catalog =
+        std::env::var("ASTRA_DATABASE_BOOTSTRAP_CATALOG").unwrap_or_else(|_| "mysql".into());
+    astra_services::ensure_core_schema(&settings, &catalog)
+        .await
+        .unwrap();
+    let pool = astra_core::SharedPool::new(&settings).await.unwrap();
+    let session = format!("action-recovery-{}", uuid::Uuid::new_v4());
+    let action = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO agent_sessions (session_id,user_id,agent_id,title,status,metadata,created_at,updated_at) VALUES (?,?,'run-test-agent','action recovery','active','{}',NOW(6),NOW(6))")
+        .bind(&session).bind(USER_ID).execute(pool.get()).await.unwrap();
+    const MESSAGE: &str = "Return the response from the original action.";
+    const ANSWER: &str = "The response was recovered.";
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gateway = ProviderGateway::start(vec![ProviderScript::new(
+        "one inference for the persisted action",
+        |request| primary_request_for(request, MESSAGE),
+        vec![ProviderResponse::Stream {
+            content_type: "text/event-stream",
+            chunks: vec![
+                format!("data: {}\n\n", json!({"id":"action","model":"test-model","choices":[{"index":0,"delta":{"content":ANSWER},"finish_reason":null}]})).into_bytes(),
+                format!("data: {}\n\n", json!({"id":"action","model":"test-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})).into_bytes(),
+                b"data: [DONE]\n\n".to_vec(),
+            ],
+            release_before_chunk: Some((1, release.clone())),
+        }],
+    )]).await;
+    let models = Arc::new(TestModelService {
+        judgment_base_url: Some(format!("{}/v1", gateway.base_url)),
+    });
+    let base = AppState::new(ServiceInfo::default(), Arc::new(StubHealth))
+        .with_auth_service(Arc::new(StubAuth))
+        .with_session_service(Arc::new(StubSession));
+    let store = Arc::new(
+        astra_services::DatabaseRunStateStore::new(pool.clone())
+            .with_owner_pod_id("chat-action-http-owner"),
+    );
+    let lifecycle = astra_runtime::AgenticRunLifecycleService::new(
+        settings,
+        test_fernet_encryptor("web-e2e-fernet-key-32-chars!!!"),
+        base.edge_callback_ledger(),
+        astra_runtime::RunEngine::new(store),
+    );
+    let lifecycle = astra_runtime::server::provider_test_support::configure_workspace_provider(
+        lifecycle,
+        Arc::new(tempfile::tempdir().unwrap()),
+        "chat-action-http-executor",
+    )
+    .with_pool(pool.clone())
+    .with_model_service(models)
+    .with_auxiliary_event_writer(Arc::new(NoopAuxiliaryEventWriter));
+    let app = build_app(base.with_run_lifecycle_service(Arc::new(lifecycle)));
+
+    let body = normalize_chat_stream_payload(json!({
+        "message":MESSAGE, "session_id":session, "client_action_id":action,
+        "context":{"edge_profile":{"git_branch":"original","environment_volatile":"clean"}},
+        "model_selection":{"offering_id":DEFAULT_MODEL_OFFERING_ID},
+        "execution_policy":{"turn_intent":"fixed_default","skill_auto_route":"disabled"}
+    }));
+    let read_error = |response: axum::response::Response| async move {
+        let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let wire = String::from_utf8(bytes.to_vec()).unwrap();
+        wire.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|json| serde_json::from_str::<Value>(json).ok())
+            .find(|event| event["type"] == "error")
+            .unwrap_or_else(|| panic!("expected an error frame, received {wire}"))
+    };
+    let stop = |action_id: uuid::Uuid, scope: &str| {
+        let app = app.clone();
+        let request = Request::delete(format!("/chat/actions/{action_id}?session_id={scope}"))
+            .header("authorization", TOKEN)
+            .body(Body::empty())
+            .unwrap();
+        async move { app.oneshot(request).await.unwrap() }
+    };
+    let read_stop = |response: axum::response::Response| async move {
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        serde_json::from_slice::<ChatActionStopResponse>(&bytes).unwrap()
+    };
+
+    // Hold each handler's response after it returns so a real socket can
+    // disconnect before receiving either kind of durable acknowledgement.
+    let handler_finished = Arc::new(tokio::sync::Notify::new());
+    let release_response = Arc::new(tokio::sync::Notify::new());
+    let held_app = app.clone().layer(axum::middleware::from_fn({
+        let handler_finished = handler_finished.clone();
+        let release_response = release_response.clone();
+        move |request: Request<Body>, next: axum::middleware::Next| {
+            let handler_finished = handler_finished.clone();
+            let release_response = release_response.clone();
+            async move {
+                let result = next.run(request).await;
+                let release = release_response.notified();
+                handler_finished.notify_one();
+                release.await;
+                result
+            }
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, held_app).await.unwrap();
+    });
+    let send_without_ack = async |request: &str| {
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        socket.write_all(request.as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), handler_finished.notified())
+            .await
+            .expect("request handling must finish before its response is lost");
+        drop(socket);
+        release_response.notify_waiters();
+    };
+
+    let stopped_action = uuid::Uuid::new_v4();
+    assert_eq!(
+        stop(stopped_action, "other-session").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    send_without_ack(&format!(
+        "DELETE /chat/actions/{stopped_action}?session_id={session} HTTP/1.1\r\nHost: {address}\r\nAuthorization: {TOKEN}\r\nContent-Length: 0\r\n\r\n"
+    ))
+    .await;
+    let mut delayed = body.clone();
+    delayed["client_action_id"] = json!(stopped_action);
+    let (rejected, retried_stop) = tokio::join!(
+        chat_stream_start(&app, delayed),
+        stop(stopped_action, &session),
+    );
+    let rejected = read_error(rejected).await;
+    assert_eq!(
+        rejected["error_code"], CHAT_ACTION_STOPPED_BEFORE_ADMISSION,
+        "{rejected}"
+    );
+    let receipt = read_stop(retried_stop).await;
+    assert_eq!(receipt.action_id, stopped_action.to_string());
+    assert_eq!(receipt.session_id, session);
+    assert!(receipt.stopped_before_admission);
+    let context_heads: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM session_context_heads WHERE owner_user_id=? AND session_id=?",
+    )
+    .bind(USER_ID)
+    .bind(&session)
+    .fetch_one(pool.get())
+    .await
+    .unwrap();
+    assert_eq!(
+        context_heads, 0,
+        "a stopped action left an admitted Context"
+    );
+
+    let payload = body.to_string();
+    let request = format!(
+        "POST /chat/stream HTTP/1.1\r\nHost: {address}\r\nAuthorization: {TOKEN}\r\nx-astra-e2e-test-secret: {SECRET}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    send_without_ack(&request).await;
+
+    let admitted = read_stop(stop(action, &session).await).await;
+    assert_eq!(admitted.action_id, action.to_string());
+    assert_eq!(admitted.session_id, session);
+    assert!(
+        !admitted.stopped_before_admission,
+        "use the Run's existing exact Stop"
+    );
+    let mut refreshed = body.clone();
+    refreshed["context"]["edge_profile"]["git_branch"] = json!("new-branch");
+    refreshed["context"]["edge_profile"]["environment_volatile"] = json!("modified");
+    let duplicate = read_error(chat_stream_start(&app, refreshed).await).await;
+    assert_eq!(
+        duplicate["error_code"], "chat_action_admitted",
+        "{duplicate}"
+    );
+    let mut changed = body.clone();
+    changed["message"] = json!("This payload belongs to a different action.");
+    let conflict = read_error(chat_stream_start(&app, changed).await).await;
+    assert_eq!(conflict["error_code"], "idempotency_mismatch");
+
+    let observe = |scope: &str| {
+        Request::builder()
+            .uri(format!(
+                "/chat/runs/{action}/stream?action_session_id={scope}"
+            ))
+            .header("authorization", TOKEN)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let foreign_session =
+        read_error(app.clone().oneshot(observe("other-session")).await.unwrap()).await;
+    assert_eq!(foreign_session["error_code"], "chat_action_not_visible");
+    let response = app.clone().oneshot(observe(&session)).await.unwrap();
+    assert_eq!(response.headers()[CHAT_ACTION_HEADER], action.to_string());
+    let (mut rx, reader) = spawn_sse_reader(response.into_body()).await;
+    let identity = wait_for_sse(&mut rx, "session_info", 10).await;
+    assert_eq!(identity["session_id"], session);
+    assert_eq!(
+        identity["run_id"],
+        astra_services::runs::RunStartIdempotency::chat_action_run_id(USER_ID, &session, action)
+    );
+    let preview = wait_for_sse(&mut rx, "text_snapshot", 10).await;
+    assert_eq!(preview["text"], ANSWER);
+    release.notify_one();
+    let events = tokio::time::timeout(Duration::from_secs(20), reader)
+        .await
+        .unwrap()
+        .unwrap();
+    let terminals = find_event_type(&events, "run_finished");
+    assert_eq!(terminals.len(), 1);
+    assert_eq!(terminals[0]["status"], "completed");
+    assert_eq!(
+        terminals[0]["tool_ledger_receipt"]["run_id"],
+        identity["run_id"]
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "text_done" && event["full_text"] == ANSWER)
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["type"] == "turn_complete" || event["type"] == "tool_request")
+    );
+    let runs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM agent_runs WHERE user_id=? AND session_id=?")
+            .bind(USER_ID)
+            .bind(&session)
+            .fetch_one(pool.get())
+            .await
+            .unwrap();
+    assert_eq!(runs, 1);
+    gateway.assert_complete();
+    server.abort();
 }
 
 async fn paused_evaluation_journey(pool: Option<astra_core::SharedPool>) {

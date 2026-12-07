@@ -27,15 +27,16 @@ fn resolve_session_current_date_from_path(path: &std::path::Path) -> String {
     let Ok(file) = std::fs::File::open(path) else {
         return default_session_current_date();
     };
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else {
+    // Stop on I/O errors, which can recur without advancing the reader.
+    // Decode complete rows separately so malformed content can still be skipped.
+    for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
+        let Ok(line) = std::str::from_utf8(&line) else {
             continue;
         };
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(event) =
-            serde_json::from_str::<astra_services::session_journal::JournalEvent>(&line)
+        let Ok(event) = serde_json::from_str::<astra_services::session_journal::JournalEvent>(line)
         else {
             continue;
         };
@@ -72,6 +73,11 @@ mod tests {
         );
         later.ts = "2026-05-25T00:10:00Z".to_string();
         writer.append(&later).unwrap();
+
+        let journal = astra_services::session_journal::journal_file_path(session_id);
+        let mut with_malformed_row = vec![0xff, b'\n'];
+        with_malformed_row.extend(std::fs::read(&journal).unwrap());
+        std::fs::write(&journal, with_malformed_row).unwrap();
 
         assert_eq!(
             resolve_session_current_date(session_id),

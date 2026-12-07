@@ -51,6 +51,7 @@ fn validate_tool_group_storage_budget(
     calls: &[Value],
     reasoning: &str,
     signature: &str,
+    assistant_content: &str,
     continuation: Option<&Value>,
     pending_messages: &[Value],
 ) -> Result<u64, String> {
@@ -81,6 +82,7 @@ fn validate_tool_group_storage_budget(
     }
     if !astra_turn_types::json_serialized_fits(reasoning, available).unwrap_or(false)
         || !astra_turn_types::json_serialized_fits(signature, available).unwrap_or(false)
+        || !astra_turn_types::json_serialized_fits(assistant_content, available).unwrap_or(false)
     {
         return Err("Tool batch is too large to save safely; no requested tool ran".into());
     }
@@ -105,6 +107,7 @@ fn validate_tool_group_storage_budget(
             reasoning,
             signature,
             false,
+            assistant_content,
         )
         .assistant_message;
     if let Some(continuation) = continuation {
@@ -1603,6 +1606,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             &turn_result.accum.tool_calls,
             &turn_result.accum.reasoning_content,
             &turn_result.accum.reasoning_signature,
+            &turn_result.accum.full_text,
             state.pending_provider_continuation.as_ref(),
             state.pending_canonical_messages_for_commit(),
         )?;
@@ -1645,12 +1649,14 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             .collect::<Vec<_>>();
         let mut admitted_tool_call_control = super::host::AdmittedToolCallControl::Continue;
         let mut delegation_model_admissions = std::collections::HashMap::new();
+        let mut concurrent_edge_batches = std::collections::HashMap::new();
         if !admitted_logical_calls.is_empty() {
             let delivered = host
                 .handle_admitted_tool_invocations(state, &admitted_tool_calls)
                 .await;
             admitted_tool_call_control = delivered.control;
             delegation_model_admissions = delivered.delegation_model_admissions;
+            concurrent_edge_batches = delivered.concurrent_edge_batches;
             if !delivered.pre_execution_rejections.is_empty() {
                 let rejected_ids = delivered
                     .pre_execution_rejections
@@ -1897,6 +1903,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             deferred_activations_by_call_id: &deferred_activations_by_call_id,
             runtime_control_calls_by_id: &runtime_control_calls_by_id,
             edge_tool_round: edge_round_for_headless,
+            assistant_content: turn_result.accum.full_text.as_str(),
             reasoning_content: turn_result.accum.reasoning_content.as_str(),
             reasoning_signature: turn_result.accum.reasoning_signature.as_str(),
             provider_continuation: state.pending_provider_continuation.as_ref(),
@@ -1975,16 +1982,8 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             refresh_deferred_tool_activation_snapshot_from(state, transcript_append_start);
         host.bind_deferred_tool_activations(state, &fresh_deferred_activations);
 
-        // Record LLM round in the turn event buffer and advance the round counter.
-        // Also post-process new ToolCallRecords to set batch_id and parallel flags.
-        let new_records_start = evo_records_before;
-        // Scope the mutable slice borrow so `state.push_volatile` (another
-        // mutable borrow) can run after the slice is released. We record the
-        // "executed N tools in parallel" count while we still hold the slice
-        // and defer the volatile push to outside the block.
-        let (round_tool_calls, coaching_count): (_, Option<usize>) = {
-            let new_records = &mut state.stall.tool_call_records[new_records_start..];
-            let mut parallel_count_emit: Option<usize> = None;
+        let round_tool_calls = {
+            let new_records = &mut state.stall.tool_call_records[evo_records_before..];
             for rec in new_records.iter_mut() {
                 if rec.is_synthetic_placeholder() {
                     continue;
@@ -1992,35 +1991,19 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 if rec.round.is_none() {
                     rec.round = Some(obs_llm_round);
                 }
+                if let Some(batch) = rec
+                    .tool_call_id
+                    .as_ref()
+                    .and_then(|id| concurrent_edge_batches.get(id))
+                {
+                    rec.batch_id = Some(format!("edge-b-{obs_llm_round}-{batch}"));
+                    rec.parallel = Some(true);
+                }
                 if rec.start_offset_ms.is_none() {
                     rec.start_offset_ms = Some(tool_record_turn_start.elapsed().as_millis() as u64);
                 }
             }
-            if !new_records.is_empty() && turn_result.accum.tool_calls.len() > 1 {
-                let batch_id = state
-                    .turn_event_buffer
-                    .as_mut()
-                    .map(|b| b.next_batch_id())
-                    .or_else(|| Some(format!("b-{obs_llm_round}-0")));
-                // Re-borrow after consuming turn_event_buffer's mutable access.
-                let new_records = &mut state.stall.tool_call_records[new_records_start..];
-                let has_parallel = new_records.iter().filter(|r| r.was_executed()).count() > 1;
-                for rec in new_records.iter_mut() {
-                    if !rec.was_executed() {
-                        continue;
-                    }
-                    rec.batch_id = batch_id.clone();
-                    if has_parallel {
-                        rec.parallel = Some(true);
-                    }
-                }
-                if has_parallel {
-                    parallel_count_emit =
-                        Some(new_records.iter().filter(|r| r.was_executed()).count());
-                }
-            }
-            let snapshot = state.stall.tool_call_records[new_records_start..].to_vec();
-            (snapshot, parallel_count_emit)
+            new_records.to_vec()
         };
         let policy_history_error = state
             .stall
@@ -2060,16 +2043,6 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         state
             .tool_ledger_receipt
             .observe_round(&provider_tool_attempts, &journal_tool_calls);
-        // B4: Inject positive reinforcement when LLM successfully batched tools.
-        if let Some(parallel_count) = coaching_count {
-            state.push_volatile(
-            super::host::VolatileKind::ToolBatchCoaching,
-            format!(
-                "✓ {parallel_count} tools executed in parallel — excellent. Keep batching independent operations."
-            ),
-        );
-        }
-
         let agentic_step = current_agentic_step(state);
         let run_id = state.current_run_id.clone();
         let tool_names = provider_tool_call_names;
@@ -2614,20 +2587,23 @@ mod tests {
     fn tool_group_budget_counts_json_expansion_and_reserves_results() {
         let call = json!({"id":"call", "type":"function", "function":{"name":"read_file", "arguments":"{}"}});
         assert!(
-            validate_tool_group_storage_budget(std::slice::from_ref(&call), "", "", None, &[])
+            validate_tool_group_storage_budget(std::slice::from_ref(&call), "", "", "", None, &[])
                 .is_ok()
         );
         let escaped = "\0".repeat(1_400_000);
-        assert!(
-            validate_tool_group_storage_budget(
-                std::slice::from_ref(&call),
-                &escaped,
-                "",
-                None,
-                &[]
-            )
-            .is_err()
-        );
+        for (reasoning, content) in [(escaped.as_str(), ""), ("", escaped.as_str())] {
+            assert!(
+                validate_tool_group_storage_budget(
+                    std::slice::from_ref(&call),
+                    reasoning,
+                    "",
+                    content,
+                    None,
+                    &[]
+                )
+                .is_err()
+            );
+        }
         let batch: Vec<_> = (0..50)
             .map(|index| {
                 let mut call = call.clone();
@@ -2635,12 +2611,54 @@ mod tests {
                 call
             })
             .collect();
-        let budget = validate_tool_group_storage_budget(&batch, "", "", None, &[]).unwrap();
+        let budget = validate_tool_group_storage_budget(&batch, "", "", "", None, &[]).unwrap();
         assert!(budget >= 8 * 1024);
         assert!(budget < astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_SEGMENT_BYTES);
         let pending = vec![json!({"role":"user", "content":"x".repeat(32 * 1024 * 1024)})];
         let call = json!({"id":"call", "type":"function", "function":{"name":"read_file", "arguments":"{}"}});
-        assert!(validate_tool_group_storage_budget(&[call], "", "", None, &pending).is_err());
+        assert!(validate_tool_group_storage_budget(&[call], "", "", "", None, &pending).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_model_round_does_not_label_serial_calls_parallel() {
+        use super::super::host::tests::{edge_runtime_environment_fields, edge_tool_result};
+        let results = ["one", "two"]
+            .into_iter()
+            .map(|id| EdgeToolExecResult {
+                work_attribution: None,
+                execution_completion: None,
+                request_id: id.into(),
+                tool: "write_file".into(),
+                args: json!({"path":format!("{id}.txt"), "content":id}),
+                output: "written".into(),
+                tool_result_fields: Some(edge_runtime_environment_fields()),
+                status: "completed".into(),
+                duration_ms: 1,
+            })
+            .collect();
+        let mut host = MockHost::new(vec![
+            edge_tool_result(results, 1, 1, None),
+            text_result("done", 1, 1, None),
+        ]);
+        host.valid_tools.insert("write_file".into());
+        let mut state = make_state();
+        super::super::host::run_agentic_loop_with_host(&mut host, &mut state)
+            .await
+            .unwrap();
+        for id in ["one", "two"] {
+            let record = state
+                .stall
+                .tool_call_records
+                .iter()
+                .find(|record| record.tool_call_id.as_deref() == Some(id))
+                .expect("write result");
+            assert!(record.was_executed(), "{record:?}");
+            assert_ne!(
+                record.parallel,
+                Some(true),
+                "a model batch must not invent concurrency"
+            );
+        }
     }
 
     #[tokio::test]
@@ -5074,10 +5092,10 @@ esac
         let frame = snapshot.runtime_feedback.as_ref().unwrap();
         assert!(frame.cache_hit_ratio().is_some_and(|ratio| ratio > 0.0));
         assert_eq!(frame.progress.slice_rounds_remaining, 8);
-        assert!(
-            snapshot.circuit_breaker.is_some(),
-            "circuit_breaker should be enriched"
-        );
+        assert!(snapshot.circuit_breaker.is_none());
+        let stall = astra_turn_core::introspect::render_stall_state(&snapshot);
+        assert!(!stall.contains("Bridge Circuit Breaker"));
+        assert!(!stall.contains("failures=1"));
         assert_eq!(snapshot.lifecycle_summary, "lifecycle-first");
     }
 
@@ -5092,7 +5110,7 @@ esac
             build_introspect_snapshot(&state, "zero-state".to_string(), Some(&inspection));
 
         assert!(snapshot.runtime_feedback.is_none());
-        assert!(snapshot.circuit_breaker.is_some());
+        assert!(snapshot.circuit_breaker.is_none());
         // Alerts should be empty when no errors/no pressure.
         assert!(
             snapshot.alerts.is_empty(),

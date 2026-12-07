@@ -2,6 +2,117 @@
 #[path = "support/device_login.rs"]
 mod device_login;
 
+#[tokio::test]
+async fn session_status_uses_the_chat_bearer_and_reports_the_observed_state() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    let credentials = tempfile::tempdir().unwrap();
+    let cli = || {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
+        cmd.env_clear()
+            .current_dir(credentials.path())
+            .env("HOME", credentials.path())
+            .env("ASTRA_API_URL", server.uri())
+            .env("ASTRA_ACCESS_TOKEN", "session-status-test")
+            .env("ASTRA_CLI_CREDENTIALS_DIR", credentials.path())
+            .env("MOI_AUTH_DIR", credentials.path())
+            .env("ASTRA_DISABLE_AUTO_UPGRADE", "1")
+            .env("NO_COLOR", "1");
+        cmd
+    };
+    for status in ["waiting", "paused"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/chat/runs/{status}/cancel")))
+            .and(header("authorization", "Bearer session-status-test"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"run_id":status,"status":status,"execution_settled":false}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let output = cli()
+            .args(["session", "status", "--run", status])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            format!("Run {status} is {status}.")
+        );
+    }
+    for (verb, code, body) in [
+        (
+            "GET",
+            409,
+            serde_json::json!({"error_code":"cancellation_recovery_required","detail":"An outstanding tool needs reconciliation.","metadata":{"session_id":"s1"}}),
+        ),
+        (
+            "POST",
+            200,
+            serde_json::json!({"session_id":"s1","status":"cancelled","execution_settled":true,"runs":[]}),
+        ),
+    ] {
+        Mock::given(method(verb))
+            .and(path("/sessions/s1/cancel"))
+            .and(header("authorization", "Bearer session-status-test"))
+            .respond_with(ResponseTemplate::new(code).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let status = cli()
+        .env_remove("ASTRA_API_URL")
+        .args([
+            "--profile",
+            "qa space",
+            "--api-url",
+            &server.uri(),
+            "session",
+            "status",
+            "s1",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!status.status.success());
+    let stderr = String::from_utf8(status.stderr).unwrap();
+    let cancel = stderr
+        .split('`')
+        .find(|cmd| cmd.starts_with("astra ") && cmd.ends_with(" session cancel s1"))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    let recovery = shell_words::split(cancel).unwrap();
+    assert!(recovery.contains(&"--profile=qa space".into()));
+    assert!(recovery.contains(&format!("--api-url={}", server.uri())));
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.method == "GET")
+    );
+    let settled = cli()
+        .env_remove("ASTRA_API_URL")
+        .args(&recovery[1..])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        settled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&settled.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&settled.stdout).unwrap();
+    assert_eq!(receipt["execution_settled"], true);
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+}
+
 #[cfg(unix)]
 #[test]
 fn completion_stops_quietly_when_the_consumer_closes_stdout() {
@@ -1393,6 +1504,194 @@ async fn one_shot_sigint_keeps_identity_failure_when_event_writer_also_fails() {
             "expected one or two exact-Run cancellations, got {cancellations}"
         );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn superseded_approval_reaches_one_shot_diagnostics_and_stream_json() {
+    use axum::{
+        Router,
+        body::Body,
+        routing::{get, post},
+    };
+    use futures_util::StreamExt as _;
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    use serde_json::{Value, json};
+    use std::io::{ErrorKind, Write as _};
+    use std::process::Stdio;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    const SESSION: &str = "395d819b-81a7-4cc0-9aa8-3666ec1ac194";
+    let approvals = Arc::new(AtomicUsize::new(0));
+    let approval_posted = Arc::new(tokio::sync::Notify::new());
+    let callback_count = approvals.clone();
+    let callback_posted = approval_posted.clone();
+    let app = Router::new()
+        .route("/sessions", post(|| async { axum::Json(json!({"session_id": SESSION})) }))
+        .route("/agents/edge", post(|| async { axum::Json(json!({"ok": true})) }))
+        .route("/skills", get(|| async { axum::Json(json!({"skills": [], "total": 0, "limit": 100, "next_cursor": null})) }))
+        .route("/models", get(|| async { pipe_model_catalog() }))
+        .route("/approval/respond", post(move |axum::Json(body): axum::Json<Value>| {
+            let callback_count = callback_count.clone();
+            let callback_posted = callback_posted.clone();
+            async move {
+                assert_eq!(body["request_id"], "approval-id");
+                callback_count.fetch_add(1, Ordering::SeqCst);
+                callback_posted.notify_one();
+                axum::Json(json!({"ok": true, "queued": true}))
+            }
+        }))
+        .route(
+            "/chat/stream",
+            post(move || {
+                let approval_posted = approval_posted.clone();
+                async move {
+                    let receipt = json!({
+                        "type": "approval_resolved", "run_id": "approval-run",
+                        "request_id": "approval-id", "decision": "deny", "disposition": "superseded"
+                    });
+                    let frames = |events: &[Value]| {
+                        events.iter().map(|event| format!("data: {event}\n\n")).collect::<String>()
+                    };
+                    let opening = frames(&[
+                        json!({"type": "session_info", "session_id": SESSION, "run_id": "approval-run"}),
+                        json!({
+                            "type": "approval_required", "session_id": SESSION, "run_id": "approval-run",
+                            "request_id": "approval-id", "tool": "write_file", "approval_kind": "standard"
+                        }),
+                    ]);
+                    let closing = frames(&[
+                        receipt.clone(),
+                        receipt,
+                        json!({"type": "text_delta", "content": "continued answer"}),
+                        json!({"type": "text_done", "full_text": "continued answer"}),
+                        json!({"type": "usage", "input_tokens": 1, "output_tokens": 3}),
+                        json!({"type": "run_finished", "run_id": "approval-run", "status": "completed", "owner_generation": 1}),
+                        json!({
+                            "type": "turn_complete", "has_tool_calls": false, "continuation_owner": "server",
+                            "tool_calls_count": 0, "observation_tool_calls_count": 0, "tools_used": [], "llm_rounds": 1,
+                            "tool_ledger_receipt": astra_turn_types::tool_ledger_receipt::ToolLedgerReceipt::empty("approval-run", 1)
+                        }),
+                    ]) + "data: [DONE]\n\n";
+                    // The server can only reconcile a decision after the callback reaches it.
+                    let stream = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(opening)])
+                        .chain(futures_util::stream::once(async move {
+                            approval_posted.notified().await;
+                            Ok(closing)
+                        }));
+                    (
+                        [
+                            ("content-type", "text/event-stream"),
+                            (astra_server_types::AGENT_INTERACTION_API_MAJOR_HEADER, astra_server_types::AGENT_INTERACTION_API_MAJOR),
+                        ],
+                        Body::from_stream(stream),
+                    )
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for (stream_json, block_stderr) in [(false, false), (true, false), (false, true)] {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
+        command.args([
+            "--api-url",
+            &base_url,
+            "--profile",
+            "pipe-e2e",
+            "--model",
+            "mock-model",
+            "--no-instructions",
+        ]);
+        if stream_json {
+            command.args(["--print", "--output-format", "stream-json"]);
+        } else {
+            command.arg("--yes");
+        }
+        let blocked_stderr = if block_stderr {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            let flags = OFlag::from_bits_truncate(fcntl(&writer, FcntlArg::F_GETFL).unwrap());
+            fcntl(&writer, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).unwrap();
+            for payload in [&[b'x'; 4096][..], b"x".as_slice()] {
+                loop {
+                    match writer.write(payload) {
+                        Ok(n) => assert!(n > 0),
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                        Err(error) => panic!("fill stderr pipe: {error}"),
+                    }
+                }
+            }
+            fcntl(&writer, FcntlArg::F_SETFL(flags)).unwrap();
+            command.stderr(Stdio::from(writer));
+            Some(reader)
+        } else {
+            command.stderr(Stdio::piped());
+            None
+        };
+        let child = command
+            .arg("exercise approval supersession")
+            .current_dir(workspace.path())
+            .env("HOME", workspace.path())
+            .env("ASTRA_LOCAL_STATE_ROOT", workspace.path().join(".astra"))
+            .env("XDG_CONFIG_HOME", workspace.path().join(".config"))
+            .env("XDG_CACHE_HOME", workspace.path().join(".cache"))
+            .env("XDG_DATA_HOME", workspace.path().join(".local/share"))
+            .env("ASTRA_ACCESS_TOKEN", "pipe-e2e-token")
+            .env("ASTRA_API_URL", &base_url)
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let output =
+            tokio::time::timeout(std::time::Duration::from_secs(20), child.wait_with_output())
+                .await
+                .expect("CLI must finish even when stderr is full")
+                .unwrap();
+        drop(blocked_stderr);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            output.status.success(),
+            "stream_json={stream_json}: {stdout}\n{stderr}"
+        );
+        if stream_json {
+            let events: Vec<Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|record| record["type"] == "sse_event")
+                .collect();
+            let approval = events
+                .iter()
+                .position(|event| event["event"]["type"] == "approval_required")
+                .unwrap();
+            let sequence = &events[approval..approval + 4];
+            assert_eq!(sequence[1]["event"]["type"], "approval_resolved");
+            assert_eq!(sequence[1]["event"]["request_id"], "approval-id");
+            assert_eq!(sequence[1]["event"]["disposition"], "superseded");
+            assert_eq!(sequence[2]["event"], sequence[1]["event"]);
+            assert_eq!(sequence[3]["event"]["type"], "text_delta");
+        } else {
+            assert_eq!(stdout.trim(), "continued answer");
+            if !block_stderr {
+                assert_eq!(
+                    stderr
+                        .matches("Newer guidance replaced this approval.")
+                        .count(),
+                    1,
+                    "{stderr}"
+                );
+            }
+        }
+    }
+    assert_eq!(approvals.load(Ordering::SeqCst), 3);
+    server.abort();
 }
 
 #[cfg(unix)]

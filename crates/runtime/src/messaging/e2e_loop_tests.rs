@@ -2392,6 +2392,7 @@ mod tests {
             deferred_activations_by_call_id: &std::collections::HashMap::new(),
             runtime_control_calls_by_id: &std::collections::HashMap::new(),
             edge_tool_round: &edge_tool_round,
+            assistant_content: "",
             reasoning_content: "",
             reasoning_signature: "",
             messages: &mut messages,
@@ -2495,6 +2496,7 @@ mod tests {
                 deferred_activations_by_call_id: &HashMap::new(),
                 runtime_control_calls_by_id: &HashMap::new(),
                 edge_tool_round: &edge,
+                assistant_content: "",
                 reasoning_content: "",
                 reasoning_signature: "",
                 messages: &mut messages,
@@ -2587,7 +2589,7 @@ mod tests {
         let permissions = PermissionSyncContext::shared_root(mode);
         let session_id = "test-session".to_string();
         let has_executor = executor.is_some();
-        run_agentic_headless_tool_round(HeadlessToolRoundCtx {
+        Box::pin(run_agentic_headless_tool_round(HeadlessToolRoundCtx {
             provider_continuation: None,
             canonical_result_budget: 1024 * 1024,
             round_records_start: 0,
@@ -2607,6 +2609,7 @@ mod tests {
             deferred_activations_by_call_id: &std::collections::HashMap::new(),
             runtime_control_calls_by_id: &std::collections::HashMap::new(),
             edge_tool_round: &edge_tool_round,
+            assistant_content: "",
             reasoning_content: "",
             reasoning_signature: "",
             messages: &mut messages,
@@ -2634,7 +2637,7 @@ mod tests {
             turn_start: None,
             llm_round: 0,
             plan_mode_active: active,
-        })
+        }))
         .await;
         (messages, results, records)
     }
@@ -2878,6 +2881,7 @@ mod tests {
                 deferred_activations_by_call_id: &std::collections::HashMap::new(),
                 runtime_control_calls_by_id: &std::collections::HashMap::new(),
                 edge_tool_round: &edge_tool_round,
+                assistant_content: "",
                 reasoning_content: "",
                 reasoning_signature: "",
                 messages: &mut messages,
@@ -2985,6 +2989,7 @@ mod tests {
             deferred_activations_by_call_id: &std::collections::HashMap::new(),
             runtime_control_calls_by_id: &std::collections::HashMap::new(),
             edge_tool_round: &edge_tool_round,
+            assistant_content: "",
             reasoning_content: "",
             reasoning_signature: "",
             messages: &mut messages,
@@ -3130,6 +3135,7 @@ mod tests {
             deferred_activations_by_call_id: &std::collections::HashMap::new(),
             runtime_control_calls_by_id: &std::collections::HashMap::new(),
             edge_tool_round: &edge_tool_round,
+            assistant_content: "",
             reasoning_content: "",
             reasoning_signature: "",
             messages: &mut messages,
@@ -3263,6 +3269,7 @@ mod tests {
             deferred_activations_by_call_id: &std::collections::HashMap::new(),
             runtime_control_calls_by_id: &std::collections::HashMap::new(),
             edge_tool_round: &edge_tool_round,
+            assistant_content: "",
             reasoning_content: "",
             reasoning_signature: "",
             messages: &mut messages,
@@ -3375,6 +3382,7 @@ mod tests {
             deferred_activations_by_call_id: &std::collections::HashMap::new(),
             runtime_control_calls_by_id: &std::collections::HashMap::new(),
             edge_tool_round: &edge_tool_round,
+            assistant_content: "",
             reasoning_content: "",
             reasoning_signature: "",
             messages: &mut messages,
@@ -3517,6 +3525,7 @@ mod tests {
             deferred_activations_by_call_id: &std::collections::HashMap::new(),
             runtime_control_calls_by_id: &std::collections::HashMap::new(),
             edge_tool_round: &edge_tool_round,
+            assistant_content: "",
             reasoning_content: "",
             reasoning_signature: "",
             messages: &mut messages,
@@ -3661,6 +3670,7 @@ mod tests {
             deferred_activations_by_call_id: &std::collections::HashMap::new(),
             runtime_control_calls_by_id: &std::collections::HashMap::new(),
             edge_tool_round: &edge_tool_round,
+            assistant_content: "",
             reasoning_content: "",
             reasoning_signature: "",
             messages: &mut messages,
@@ -3759,6 +3769,7 @@ mod tests {
             deferred_activations_by_call_id: &std::collections::HashMap::new(),
             runtime_control_calls_by_id: &std::collections::HashMap::new(),
             edge_tool_round: &edge_tool_round,
+            assistant_content: "",
             reasoning_content: "",
             reasoning_signature: "",
             messages: &mut messages,

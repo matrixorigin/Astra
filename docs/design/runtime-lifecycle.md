@@ -111,9 +111,12 @@ requests from admission outcomes.
 Host turn responses carry the provider observation, timing and error only.
 Tool callbacks enter through admitted invocations and match exact provider
 request IDs. Tool-round indices, assistant messages and stall signatures come
-from those provider requests; callbacks do not create additional tool slots or
-replacement identities. A callback without a request ID cannot establish
-execution custody or recovery evidence.
+from those provider requests. The assistant message retains text emitted with
+its tool calls so the next inference can see progress already shared. The
+text remains intermediate output and does not establish turn completion.
+Callbacks do not create additional tool slots or replacement identities. A
+callback without a request ID cannot establish execution custody or recovery
+evidence.
 
 A successful declared check records the executed command and its successful
 exit. It does not prove that the workspace stayed unchanged or that a different
@@ -254,13 +257,44 @@ event counter or derived Session execution-slot row. The opening identity and
 hash bind commit-acknowledgement recovery to that transaction. Observation grants
 neither execution authority nor capacity.
 
-Immutable history preparation and process-local capacity admission happen before
-the transaction. Each attempt owns its RAII permit; a lost claim or rollback drops
+Current-request sizing happens before the transaction. Opening captures the exact
+Context base and reserves its process-local capacity without materializing history
+under the fence. After commit, immutable history preparation uses that captured
+base and permit. Each attempt owns its RAII permit; a lost claim or rollback drops
 only that permit. Canonical lifecycle/Session/Run locks arbitrate actual execution
 and effect custody. No workspace, provider or tool operation occurs inside the
 transaction. Execution starts only within the original committed owner lease
 window. Prior-history restoration excludes the current Run's opening input, which
 becomes history for subsequent Runs.
+
+Fresh root execution also restores exact immutable inputs from earlier interrupted
+roots admitted against the same unfinished Context turn. This includes a first
+Run with no canonical head and an executor fenced after tool rounds. Root identity,
+Session, branch and authority epochs remain checked; explicitly revoked Context is
+not reintroduced. The immutable Run admission stores an indexed recovery scope
+(turn and authority epochs) on the existing Run row. After the opening transaction
+releases its Session fence, recovery planning binds that captured scope directly
+to its index. The locked admission read performs only its existing occupancy and
+capture checks; it does not join historical Runs to a dynamically computed scope.
+A healthy root adds one body-free scoped metadata lookup, whose base-table reads
+are independent of retired history. Only a nonempty recovery plan reserves its
+transfer/decode and actual input-token cost and then loads complete, hash-validated
+openings in one query. Old turns and
+ineligible epochs are excluded before either budget applies. At most 200 recent
+inputs, 32 MiB of stored openings and 256 KiB of serialized input are recovered,
+in admission order. Inputs outside that window stay in their immutable openings;
+a required runtime observation explicitly reports incomplete accepted-request
+history and unknown external effects. The model must explain missing context and
+obtain the needed details before acting, rather than claim complete recall. This
+bounded recovery does not block the next Context commit or poison the Session.
+Recovered inputs are part of the new Run's delta, not its already-committed prefix;
+its normal atomic terminal commit
+advances the turn and prevents duplicate recovery. Idle compaction preserves the
+unfinished turn. This recovery remembers accepted requests; it does not recreate
+uncommitted assistant/tool messages, infer external effects, or adopt executable
+checkpoint custody. A required runtime observation exposes that execution history
+is unavailable and external effects are unknown, requiring verification before
+repeating actions. Tools must obtain fresh execution authority as usual.
 
 Selected Web detail reads use `GET /sessions/{id}/transcript?scope=conversation`.
 The transcript owner composes committed root/runless history and immutable root
@@ -422,6 +456,15 @@ run identity observed on that response, never an active-run lookup by Session.
 Unconfirmed identity or execution settlement remains visible with explicit
 recovery guidance. An ordinary transport or callback detach does not gain
 user-cancellation authority.
+On Unix, process SIGINT follows the TUI shutdown path and ends local
+observation. Raw-mode keyboard Ctrl+C requests an explicit stop through the
+active turn's token. When an explicit stop and a response failure are both
+ready, the CLI settles cancellation only if the response has yet to establish
+a terminal or pre-admission outcome. Once the bound root Run has an owner-stamped completion, cancellation,
+or classified failure, the CLI finishes local processing without another
+cancellation request. Missing local receipts still surface as failures. A clean
+one-shot interrupt or wall deadline can still return its observed partial output
+after exact-run settlement and local cleanup.
 
 Server recovery preserves the opaque execution handoff checkpoint and fences
 its custody to the adopted owner generation. It does not reconstruct execution
@@ -512,11 +555,21 @@ duration cannot create a new clock window. Per-operation timeouts, cancellation,
 capacity admission and execution-health checks remain independent.
 
 The existing infrastructure circuit breaker retains its independent absolute
-round ceiling (1000 by default) as a final runaway-execution backstop. Slice
-renewal and recovery do not reset its observations. Reaching that ceiling stops
-before another provider call, cancels unfinished children through the canonical
-runtime cancellation owner, and checkpoints an incomplete result. Repetition
-advice alone never establishes that a legitimate long investigation has stalled.
+model-round ceiling (1000 by default) as a final runaway-execution backstop.
+Loop-level provider retries count toward that ceiling but do not repeat the
+preceding tool round's behavioral observation. One logical round can contain
+multiple physical provider attempts. Signature observations advance only for
+settled tool rounds; slice renewal and recovery do not reset them. Attempted
+signatures remain eligible for repetition detection even when a call is not
+executed. Read-only streaks require settled or reused observations classified as
+read-only by the existing tool registry; unobserved, unknown or unclassified
+calls make the batch inconclusive.
+A rejected, suppressed, reused or deferred write is not evidence of a new
+mutation, and an unknown outcome is not treated as a confirmed mutation.
+Reaching the ceiling stops before another provider call,
+cancels unfinished children through the canonical runtime cancellation owner,
+and checkpoints an incomplete result. Repetition advice alone never establishes
+that a legitimate long investigation has stalled.
 
 Ordinary conversation does not acquire a runtime requirement to mutate a
 workspace, execute a matching completion action or perform a post-mutation
@@ -558,8 +611,11 @@ in model context. Exact observable-result identity and `round_activity` remain
 advisory evidence; persistence of a signal does not prove ignored feedback.
 Policy feedback schema v4 includes current, bounded recovery evidence from
 TurnGuard alongside behavioral observations. One pre-provider policy projection
-owns model-facing signature/operation repetition feedback; post-tool evaluation retains health,
-audit and checkpoint responsibilities without a second prompt producer.
+owns model-facing signature/operation repetition feedback; post-tool policy
+evaluation retains health, audit and checkpoint responsibilities without a
+second policy prompt producer. The existing breaker separately records its
+pattern observations at settled tool boundaries and delivers any advisory
+through the existing volatile context lane.
 Recovery snapshots survive same-execution replay and are refreshed at tool
 boundaries, including clearing recovered pressure. They are not reconstructed
 from historical warning events or suppressed by optional semantic judgments.

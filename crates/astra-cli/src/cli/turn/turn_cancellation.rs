@@ -7,7 +7,6 @@ use super::turn_failure_reporting::reconcile_and_report_turn_failure;
 use super::turn_success::apply_turn_success_async;
 use crate::StreamResult;
 use crate::cli::session::session_state::SessionState;
-use crossterm::style::Stylize;
 
 pub(crate) fn cancelled_context_notice(not_saved: Option<bool>) -> Option<&'static str> {
     match not_saved {
@@ -60,18 +59,6 @@ where
     tokio::select! {
         biased;
         r = stream_fut => r,
-        _ = tokio::signal::ctrl_c() => {
-            tracing::warn!(
-                target: "astra::cli::cancel",
-                source,
-                "user force-exited via second Ctrl+C; recovering partial data from incremental state"
-            );
-            eprintln!("{}", "  Force-exiting (partial data recovered).".dim());
-            fabricate_user_cancel_failure(
-                &format!("user_interrupted ({source}, force-exit)"),
-                incremental_state,
-            )
-        }
         _ = tokio::time::sleep(timeout) => {
             tracing::warn!(
                 target: "astra::cli::cancel",
@@ -126,7 +113,8 @@ pub(crate) async fn apply_user_cancelled_turn(
         Err(mut failure) => {
             let callback_detail = failure
                 .partial
-                .callback_client_detached
+                .callback_failure
+                .is_some()
                 .then(|| std::mem::take(&mut failure.error));
             failure.error = "[cancelled] user_interrupted (Ctrl+C)".to_string();
             if let Some(detail) = callback_detail.filter(|detail| !detail.is_empty()) {
@@ -199,7 +187,10 @@ mod tests {
             partial: crate::PartialTurnData {
                 session_id: Some(sid.clone()),
                 remote_cancel_required: true,
-                callback_client_detached: true,
+                callback_failure: Some(astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::Unknown,
+                    "callback failed",
+                )),
                 ..Default::default()
             },
         };

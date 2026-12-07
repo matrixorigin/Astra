@@ -20,9 +20,22 @@ pub(crate) fn build_turn_tool_summary(records: &[session_journal::ToolCallRecord
     let mut files = Vec::new();
     let mut failed = Vec::new();
     let mut unknown = Vec::new();
+    let mut missing_reads = Vec::new();
     for record in records {
-        if record.outcome_is_unknown() && !unknown.contains(&record.name.as_str()) {
-            unknown.push(record.name.as_str());
+        if record.outcome_is_unknown() {
+            let args = record
+                .authoritative_args_full()
+                .and_then(|raw| serde_json::from_str(raw).ok());
+            let names = if astra_turn_core::tool::categories::registry()
+                .is_read_only_for_recovery(&record.name, args.as_ref())
+            {
+                &mut missing_reads
+            } else {
+                &mut unknown
+            };
+            if !names.contains(&record.name.as_str()) {
+                names.push(record.name.as_str());
+            }
         }
         if !record.was_executed() {
             continue;
@@ -52,6 +65,14 @@ pub(crate) fn build_turn_tool_summary(records: &[session_journal::ToolCallRecord
     }
     if !failed.is_empty() {
         parts.push(format!("failed: {}", failed.join(", ")));
+    }
+    // A name can cover both read and write invocations (for example, bash).
+    missing_reads.retain(|name| !unknown.contains(name));
+    if !missing_reads.is_empty() {
+        parts.push(format!(
+            "read result unavailable: {}",
+            missing_reads.join(", ")
+        ));
     }
     if !unknown.is_empty() {
         parts.push(format!(
@@ -693,6 +714,20 @@ mod tests {
             !summary.contains("rust/astra"),
             "failed file paths must not be persisted into prompt-facing history: {summary}"
         );
+    }
+
+    #[test]
+    fn interrupted_reads_and_possible_mutations_have_distinct_history_guidance() {
+        let mut records = Vec::new();
+        for name in ["list_dir", "write_file", "external_tool"] {
+            let mut record = make_record(name, false, None);
+            record.disposition = Some(session_journal::ToolCallDisposition::Unknown);
+            records.push(record);
+        }
+        let summary = build_turn_tool_summary(&records);
+        assert!(summary.contains("read result unavailable: list_dir"));
+        assert!(summary.contains("inspect before retry): write_file, external_tool"));
+        assert!(summary.contains("confirmed executed tool calls: 0"));
     }
 
     #[test]

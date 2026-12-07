@@ -365,6 +365,13 @@ fn is_timeout_fanout_finish_reason(reason: &str) -> bool {
     matches!(reason, "timeout" | "timed_out" | "deadline_exceeded")
 }
 
+/// Projection and physical executor lifetime inherited from the same parent stream.
+#[derive(Clone, Debug)]
+pub struct ClientToolDeliverySender {
+    pub(crate) events: tokio::sync::mpsc::Sender<Value>,
+    pub(crate) executor_disconnected: Option<tokio_util::sync::CancellationToken>,
+}
+
 /// Context for executing `agent` tool lifecycle actions.
 #[derive(Clone)]
 pub struct AgentToolContext {
@@ -412,7 +419,7 @@ pub struct AgentToolContext {
     pub live_event_sink: Option<astra_turn_core::agent_live_event::SharedAgentLiveEventSink>,
     /// Per-run client lane for executable edge tool requests from spawned
     /// children. This must never be stored in a session-owned registry.
-    pub client_tool_delivery_tx: Option<tokio::sync::mpsc::Sender<Value>>,
+    pub client_tool_delivery_tx: Option<ClientToolDeliverySender>,
     /// DB trace identity shared with the current Web turn.
     pub trace_context: Option<TraceContext>,
     /// UI/runtime execution binding metadata inherited by child agents.

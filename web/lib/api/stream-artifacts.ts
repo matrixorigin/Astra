@@ -231,8 +231,11 @@ export function artifactFromRuntime(
 export async function fetchSessionArtifacts(
   client: WebRuntimeClient,
   sessionId: string,
+  signal: AbortSignal,
 ) {
-  const body = await client.sdk.listSessionArtifacts(sessionId, { limit: 50 });
+  const body = await client.sdk.listSessionArtifacts(sessionId, { limit: 50 }, {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
+  });
   return (body.artifacts ?? [])
     .map(artifactFromRuntime)
     .filter((artifact): artifact is ChatArtifactRef => Boolean(artifact));

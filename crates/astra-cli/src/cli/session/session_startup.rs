@@ -726,6 +726,10 @@ pub(crate) async fn complete_session_startup(
         );
     }
 
+    if let Err(error) = state.initialize_model_preferences(api) {
+        eprintln!("warning: {error}");
+    }
+
     // --name: set session display name
     if let Some(name) = cli_context.session_name.as_ref() {
         state.session_name = Some(name.clone());

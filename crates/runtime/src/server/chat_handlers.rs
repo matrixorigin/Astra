@@ -225,6 +225,13 @@ pub(super) async fn chat_handler(
         )
         .await?;
     let request = parse_chat_request_body(&body)?;
+    if request.client_action_id.is_some() {
+        return Err(error_response_coded(
+            StatusCode::BAD_REQUEST,
+            "client_action_id is supported by /chat/stream",
+            "chat_action_invalid",
+        ));
+    }
     let user = principal.user.clone();
     let mut chat_data = chat_request_into_data(request);
     chat_data.forward_headers = collect_forward_headers(&headers);
@@ -317,8 +324,23 @@ pub(super) async fn chat_stream_handler(
         }
     };
     let user = principal.user.clone();
+    let action = match chat_action_identity(&principal, &request, &body) {
+        Ok(action) => action,
+        Err((status, mut error)) => {
+            mark_attempt_rejected(&mut error.0);
+            return sse_error_response_from_error_with_request_id(
+                status,
+                error.0,
+                request_id.as_deref(),
+            );
+        }
+    };
 
+    let action_ack = request
+        .client_action_id
+        .zip(action.as_ref().map(|identity| identity.run_id().to_owned()));
     let mut chat_data = chat_request_into_data(request);
+    chat_data.run_start_idempotency = action;
     chat_data.forward_headers = collect_forward_headers(&headers);
     if let Some(Extension(trace)) = trace {
         chat_data
@@ -383,7 +405,24 @@ pub(super) async fn chat_stream_handler(
     }
     let mut error_session_id = chat_data.session_id.clone();
     let lifecycle = &state.execution.run_lifecycle_service;
-    let result = if requested_session_id.is_some() {
+    let result = if chat_data.run_start_idempotency.is_some() {
+        // The Run claim may commit before the execution task and its opening
+        // frame are ready. Let Server-owned admission finish if this HTTP
+        // caller disconnects in that window.
+        let lifecycle = lifecycle.clone();
+        let inbound = super::run_trace::inbound_carrier();
+        tokio::spawn(super::run_trace::scope_inbound(inbound, async move {
+            lifecycle.stream_chat(user.user_id, chat_data).await
+        }))
+        .await
+        .unwrap_or_else(|_| {
+            Err(error_response_coded(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Chat admission could not be confirmed",
+                "chat_admission_unconfirmed",
+            ))
+        })
+    } else if requested_session_id.is_some() {
         lifecycle.stream_chat(user.user_id.clone(), chat_data).await
     } else {
         let agent_id = chat_data.agent_id.clone();
@@ -407,7 +446,11 @@ pub(super) async fn chat_stream_handler(
     };
     match result {
         Ok(mut stream) => {
-            if let Some(event_rx) = stream.event_rx.take() {
+            let action_ack = action_ack.filter(|(_, run_id)| {
+                run_id == &stream.run_id
+                    && requested_session_id.as_deref() == Some(&stream.session_id)
+            });
+            let mut response = if let Some(event_rx) = stream.event_rx.take() {
                 // Incremental SSE streaming: convert channel into SSE body.
                 let session_id = stream.session_id.clone();
                 let run_id = stream.run_id.clone();
@@ -430,7 +473,15 @@ pub(super) async fn chat_stream_handler(
                     stream.events,
                 ));
                 sse_json_response(events)
+            };
+            if let Some((action_id, _)) = action_ack {
+                response.headers_mut().insert(
+                    astra_server_types::CHAT_ACTION_HEADER,
+                    axum::http::HeaderValue::from_str(&action_id.to_string())
+                        .expect("UUID is a valid header value"),
+                );
             }
+            response
         }
         Err((status, error)) => sse_error_response_from_error_with_context(
             status,
@@ -442,6 +493,64 @@ pub(super) async fn chat_stream_handler(
             },
         ),
     }
+}
+
+fn chat_action_identity(
+    principal: &AuthPrincipal,
+    request: &ChatRequest,
+    body: &Bytes,
+) -> Result<Option<astra_services::runs::RunStartIdempotency>, (StatusCode, Json<ErrorResponse>)> {
+    use astra_services::runs::{RunStartIdempotency, RunStartIdempotencyKind};
+
+    let Some(action_id) = request.client_action_id else {
+        return Ok(None);
+    };
+    let session_id = request
+        .session_id
+        .as_deref()
+        .filter(|session_id| astra_services::validate_persisted_session_id(session_id).is_ok());
+    let Some(session_id) = session_id.filter(|_| {
+        action_id.get_version_num() == 4 && !principal.is_provider_authorized_request()
+    }) else {
+        return Err(error_response_coded(
+            StatusCode::BAD_REQUEST,
+            "A chat action needs a version 4 UUID and a bound Session",
+            "chat_action_invalid",
+        ));
+    };
+    let run_id =
+        RunStartIdempotency::chat_action_run_id(&principal.user.user_id, session_id, action_id);
+    let fingerprint = chat_action_fingerprint(body).map_err(|_| {
+        error_response_coded(
+            StatusCode::BAD_REQUEST,
+            "Invalid chat action body",
+            "chat_action_invalid",
+        )
+    })?;
+    Ok(Some(
+        RunStartIdempotency::new(RunStartIdempotencyKind::ChatAction, run_id, fingerprint)
+            .expect("bounded chat action digests"),
+    ))
+}
+
+fn chat_action_fingerprint(body: &Bytes) -> Result<String, serde_json::Error> {
+    let mut payload: serde_json::Value = serde_json::from_slice(body)?;
+    // These two fields describe the checkout at send time. The first
+    // accepted submission retains its actual context. Keep every other
+    // request field in the comparison, including the workspace, executor,
+    // requested model, and tool permissions.
+    if let Some(profile) = payload
+        .pointer_mut("/context/edge_profile")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        profile.remove("environment_volatile");
+        profile.remove("git_branch");
+    }
+    payload.sort_all_objects();
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&payload)?)
+    ))
 }
 
 #[cfg(test)]
@@ -1027,6 +1136,7 @@ mod chat_stream_lifecycle_tests {
     #[derive(Clone, Default)]
     struct RecordingStreamChatLifecycle {
         requests: Arc<Mutex<Vec<ChatRequestData>>>,
+        carriers: Arc<Mutex<Vec<astra_logging::trace_context::Carrier>>>,
     }
 
     impl RecordingStreamChatLifecycle {
@@ -1565,6 +1675,10 @@ mod chat_stream_lifecycle_tests {
             _user_id: String,
             request: ChatRequestData,
         ) -> Result<ChatStreamRecord, (StatusCode, Json<ErrorResponse>)> {
+            self.carriers
+                .lock()
+                .await
+                .push(crate::server::run_trace::inbound_carrier());
             self.requests.lock().await.push(request);
             Ok(ChatStreamRecord {
                 attachment_completion: None,
@@ -1662,7 +1776,7 @@ mod chat_stream_lifecycle_tests {
                 session_id: "s-live-stream".to_string(),
                 run_id: "run-live-stream".to_string(),
                 events: Vec::new(),
-                event_rx: Some(event_rx),
+                event_rx: Some(event_rx.into()),
             })
         }
 
@@ -2026,6 +2140,46 @@ mod chat_stream_lifecycle_tests {
         assert_eq!(requests.len(), 1, "one run request expected");
         assert!(requests[0].full_llm_capture);
         assert_eq!(requests[0].session_id.as_deref(), Some("capture-session"));
+    }
+
+    #[tokio::test]
+    async fn chat_stream_preserves_inbound_trace_for_action_admission() {
+        let lifecycle = RecordingStreamChatLifecycle::default();
+        let app = build_app(
+            AppState::new(ServiceInfo::default(), Arc::new(StubHealthChecker))
+                .with_auth_service(Arc::new(StubAuthService))
+                .with_session_service(Arc::new(CaptureEnabledSessionService))
+                .with_run_lifecycle_service(Arc::new(lifecycle.clone())),
+        );
+        let traceparent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+        for action in [false, true] {
+            let mut payload = serde_json::json!({"session_id":"capture-session","message":"hi"});
+            if action {
+                payload["client_action_id"] = serde_json::json!(uuid::Uuid::new_v4());
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/chat/stream")
+                        .header("authorization", "Bearer good-token")
+                        .header("content-type", "application/json")
+                        .header("traceparent", traceparent)
+                        .header("tracestate", "vendor=value")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let carriers = lifecycle.carriers.lock().await;
+        assert_eq!(carriers.len(), 2);
+        for carrier in carriers.iter() {
+            assert_eq!(carrier.traceparent.as_deref(), Some(traceparent));
+            assert_eq!(carrier.tracestate.as_deref(), Some("vendor=value"));
+        }
     }
 
     #[tokio::test]

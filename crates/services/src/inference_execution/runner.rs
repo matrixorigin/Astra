@@ -527,7 +527,7 @@ pub async fn record_runner_start_evidence(
             if evidence == RunnerInferenceStartEvidence::ExecutionActive {
                 "UPDATE inference_provider_attempts
                  SET runner_local_fence_at = COALESCE(runner_local_fence_at, NOW(6)),
-                     runner_execution_observed_at = NOW(6)
+                     runner_execution_observed_at = NOW(6), runner_execution_edge_id = ?
                  WHERE user_id = ? AND attempt_id = ? AND runner_cancel_requested_at IS NULL
                      AND runner_terminal_hash IS NULL AND runner_terminal_conflict = FALSE"
             } else {
@@ -536,7 +536,7 @@ pub async fn record_runner_start_evidence(
                 // the fence and the uncertain provider delivery facts.
                 "UPDATE inference_provider_attempts
                  SET runner_local_fence_at = COALESCE(runner_local_fence_at, NOW(6)),
-                     runner_execution_observed_at = NULL,
+                     runner_execution_observed_at = NULL, runner_execution_edge_id = NULL,
                      runner_capacity_retired_at = NOW(6)
                  WHERE user_id = ? AND attempt_id = ?"
             }
@@ -601,7 +601,11 @@ pub async fn record_runner_start_evidence(
         }
     };
     let observed = tokio::time::Instant::now();
-    let write = sqlx::query(statement)
+    let mut update = sqlx::query(statement);
+    if evidence == RunnerInferenceStartEvidence::ExecutionActive {
+        update = update.bind(&connection.edge_id);
+    }
+    let write = update
         .bind(&connection.user_id)
         .bind(grant.attempt.attempt_id.as_str())
         .execute(&mut *tx)
@@ -1236,11 +1240,13 @@ async fn claim_delivery(
         IF(runner_local_fence_at IS NOT NULL OR runner_no_start_evidence IS NOT NULL, 1, 0) AS start_known,
         runner_dispatch_claim_token,
         CAST(ROUND(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(6)) * 1000) AS SIGNED) AS now_ms,
+        IF(runner_execution_edge_id = ? AND runner_execution_observed_at > DATE_SUB(NOW(6), INTERVAL 60 SECOND), 1, 0) AS executing_here,
         IF(runner_dispatch_claim_expires_at > NOW(6), 1, 0) AS claimed,
         IF(runner_dispatch_claim_token IS NOT NULL, 1, 0) AS previously_claimed,
         IF(runner_capacity_retired_at IS NOT NULL, 1, 0) AS capacity_retired
         FROM inference_provider_attempts WHERE user_id = ? AND attempt_id = ? FOR UPDATE",
     )
+    .bind(&connection.edge_id)
     .bind(&identity.user_id)
     .bind(identity.attempt_id.as_str())
     .fetch_optional(&mut *tx)
@@ -1276,6 +1282,15 @@ async fn claim_delivery(
     }
     let mut cancelled =
         run_cancelled || row.try_get::<i64, _>("cancelled").map_err(persistence)? == 1;
+    // A fresh observation can commit after the dispatcher selected the row.
+    if !cancelled
+        && row
+            .try_get::<i64, _>("executing_here")
+            .map_err(persistence)?
+            == 1
+    {
+        return Ok(None);
+    }
     let current_boot: Option<String> = registry
         .try_get("inference_boot_nonce")
         .map_err(persistence)?;
@@ -1467,6 +1482,18 @@ pub async fn request_runner_cancellation(
 
 pub const RECOVERY_OWNER_BATCH: usize = 256;
 
+// Both scans include active attempts in capacity accounting but omit them
+// from recovery while this socket's observation is current. A cancellation
+// or a replacement socket must be serviced even before the observation ages out.
+macro_rules! needs_runner_recovery_sql {
+    () => {
+        "attempt.runner_cancel_requested_at IS NOT NULL
+    OR attempt.runner_execution_observed_at IS NULL
+    OR attempt.runner_execution_observed_at <= DATE_SUB(NOW(6), INTERVAL 60 SECOND)
+    OR NOT (attempt.runner_execution_edge_id <=> registry.edge_id)"
+    };
+}
+
 /// Page only sockets enrolled on this Server that have outstanding durable work.
 /// The opaque pool ID is written by the authenticated socket owner during hello.
 pub async fn pending_runner_owners(
@@ -1487,7 +1514,11 @@ pub async fn pending_runner_owners(
            AND (attempt.runner_dispatch_claim_expires_at IS NULL OR attempt.runner_dispatch_claim_expires_at <= NOW(6))
            AND registry.inference_pool_id = ",
     );
-    query.push_bind(socket_pool_id);
+    query
+        .push_bind(socket_pool_id)
+        .push(" AND (")
+        .push(needs_runner_recovery_sql!())
+        .push(")");
     if let Some((runner, user)) = after {
         query
             .push(" AND (attempt.runner_id > ")
@@ -1516,10 +1547,11 @@ pub async fn list_runner_reconciliation(
     connection: &AuthenticatedRunnerConnection,
     limit: u32,
 ) -> ServiceResult<Vec<RunnerInferenceDispatchGrant>> {
-    let rows = sqlx::query(
+    let statement = concat!(
         "WITH inventory AS (
             SELECT attempt.user_id, attempt.runner_grant_expires_at, attempt.attempt_id,
                 attempt.session_id, attempt.runner_dispatch_claim_expires_at,
+                (", needs_runner_recovery_sql!(), ") AS needs_recovery,
                 IF(attempt.runner_no_start_evidence IS NULL AND
                     (attempt.runner_dispatch_claim_token IS NOT NULL OR attempt.runner_local_fence_at IS NOT NULL
                     OR attempt.runner_cancel_requested_at IS NOT NULL), 1, 0) AS occupied,
@@ -1539,7 +1571,7 @@ pub async fn list_runner_reconciliation(
         ), eligible AS (
             SELECT inventory.*, ROW_NUMBER() OVER (PARTITION BY session_id, maintenance
                 ORDER BY runner_grant_expires_at, attempt_id) AS session_position
-            FROM inventory WHERE (runner_dispatch_claim_expires_at IS NULL OR runner_dispatch_claim_expires_at <= NOW(6))
+            FROM inventory WHERE needs_recovery AND (runner_dispatch_claim_expires_at IS NULL OR runner_dispatch_claim_expires_at <= NOW(6))
               AND (maintenance = 1 OR ((SELECT SUM(used) FROM session_capacity) < ?
                 AND session_id IN (SELECT session_id FROM session_capacity WHERE used < ?)))
         )
@@ -1547,16 +1579,17 @@ pub async fn list_runner_reconciliation(
           ON attempt.user_id = eligible.user_id AND attempt.attempt_id = eligible.attempt_id
         WHERE eligible.maintenance = 1 OR eligible.session_position = 1
         ORDER BY eligible.maintenance DESC, eligible.runner_grant_expires_at, eligible.attempt_id LIMIT ?",
-    )
-    .bind(&connection.user_id)
-    .bind(connection.runner_id.as_str())
-    .bind(&connection.edge_id)
-    .bind(MAX_RUNNER_ACTIVE_ATTEMPTS)
-    .bind(MAX_RUNNER_SESSION_ACTIVE_ATTEMPTS)
-    .bind(i64::from(limit.clamp(1, 8)))
-    .fetch_all(pool.get())
-    .await
-    .map_err(persistence)?;
+    );
+    let rows = sqlx::query(statement)
+        .bind(&connection.user_id)
+        .bind(connection.runner_id.as_str())
+        .bind(&connection.edge_id)
+        .bind(MAX_RUNNER_ACTIVE_ATTEMPTS)
+        .bind(MAX_RUNNER_SESSION_ACTIVE_ATTEMPTS)
+        .bind(i64::from(limit.clamp(1, 8)))
+        .fetch_all(pool.get())
+        .await
+        .map_err(persistence)?;
     rows.iter().map(decode_grant).collect()
 }
 

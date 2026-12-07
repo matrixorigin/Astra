@@ -19,9 +19,8 @@ use serde_json::{Map, Value, json};
 use crate::action_compensation::explicit_approval_reason;
 use crate::cloud::approval_policy::edge_tool_requires_cloud_approval_with_args;
 use crate::edge_ledger::{
-    DEFAULT_POLL_INTERVAL_MS, MSG_TOOL_LEDGER_TIMEOUT, approval_callback_key, expect_ledger_entry,
-    persist_value_for_ledger_tool_result, take_ledger_entry, tool_callback_key,
-    tool_content_from_ledger_entry,
+    DEFAULT_POLL_INTERVAL_MS, MSG_TOOL_LEDGER_TIMEOUT, approval_callback_key,
+    persist_value_for_ledger_tool_result, tool_content_from_ledger_entry,
 };
 use crate::stream_events::{
     build_edge_tool_call_event, build_tool_call_end_event, build_tool_request_event,
@@ -93,51 +92,8 @@ fn raw_tool_arguments(tool_call: &Value) -> Value {
         .unwrap_or_else(|| json!("{}"))
 }
 
-fn tool_path_hint(tool_call: &Value) -> Option<String> {
-    let raw = raw_tool_arguments(tool_call);
-    let parsed = normalize_llm_function_arguments(&raw);
-    path_hint_from_args(&parsed)
-}
-
-fn tool_approval_detail(tool_call: &Value) -> Option<String> {
-    let tool_name = tool_call
-        .get("function")
-        .and_then(|f| f.get("name"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let raw = raw_tool_arguments(tool_call);
-    let parsed = normalize_llm_function_arguments(&raw);
-    let primary = permission_prompt_primary_detail(tool_name, &parsed);
-    let detail = primary.into_iter().collect::<Vec<_>>().join("\n");
-    (!detail.is_empty()).then_some(detail)
-}
-
-/// Rich display label for the approval dialog header. Parallel to
-/// [`tool_approval_detail`] — same `tool_call` input but the label is
-/// suitable for direct UI presentation ("$ ls -la", "Writing: foo").
-/// `detail` stays the raw-value path for fingerprint/classifier
-/// matching; they MUST NOT be collapsed into one field.
-fn tool_approval_display_label(tool_call: &Value) -> Option<String> {
-    let tool_name = tool_call
-        .get("function")
-        .and_then(|f| f.get("name"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let raw = raw_tool_arguments(tool_call);
-    let parsed = normalize_llm_function_arguments(&raw);
-    let label = permission_prompt_display_label(tool_name, &parsed);
-    (!label.is_empty()).then_some(label)
-}
-
-fn tool_approval_kind(tool_call: &Value) -> ApprovalKind {
-    let tool_name = tool_call
-        .get("function")
-        .and_then(|f| f.get("name"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let raw = raw_tool_arguments(tool_call);
-    let parsed = normalize_llm_function_arguments(&raw);
-    if explicit_approval_reason(tool_name, &parsed).is_some() {
+fn tool_approval_kind(tool_name: &str, parsed: &Value) -> ApprovalKind {
+    if explicit_approval_reason(tool_name, parsed).is_some() {
         ApprovalKind::Explicit
     } else {
         ApprovalKind::Standard
@@ -229,6 +185,9 @@ fn persist_denied_tool_result(tc: &Value, reason: Option<&str>) -> Value {
 
 #[derive(Debug, Default, Clone)]
 pub struct EdgeToolRoundDelivery {
+    /// True only when the result waiter had no receipt. A received tool timeout or
+    /// cancellation is still a confirmed result. This fact stays process-local.
+    pub receipt_missing: bool,
     pub sse_maps: Vec<Map<String, Value>>,
     pub tool_messages: Vec<Value>,
     pub persist_tool_results: Vec<Value>,
@@ -263,9 +222,9 @@ pub struct EdgeDeliveredToolResult {
 fn structured_tool_result(
     tool_call_id: &str,
     ledger_entry: Option<&Value>,
-    timed_out: bool,
+    timeout_side_effects_maybe: Option<bool>,
 ) -> EdgeDeliveredToolResult {
-    if timed_out {
+    if let Some(side_effects_maybe) = timeout_side_effects_maybe {
         return EdgeDeliveredToolResult {
             execution_completion: None,
             tool_call_id: tool_call_id.to_string(),
@@ -284,7 +243,10 @@ fn structured_tool_result(
                     "execution_fact".to_string(),
                     Value::String("unknown".to_string()),
                 ),
-                ("side_effects_maybe".to_string(), Value::Bool(true)),
+                (
+                    "side_effects_maybe".to_string(),
+                    Value::Bool(side_effects_maybe),
+                ),
                 ("retryable".to_string(), Value::Bool(false)),
             ])),
         };
@@ -404,6 +366,7 @@ pub fn approval_denial_delivery(tc: &Value, reason: Option<&str>) -> EdgeToolRou
         .and_then(Value::as_str)
         .unwrap_or("");
     EdgeToolRoundDelivery {
+        receipt_missing: false,
         sse_maps: vec![build_tool_call_end_event(
             id,
             Value::String(denied_tool_content(reason)),
@@ -431,6 +394,7 @@ pub fn approval_timeout_delivery(tc: &Value) -> EdgeToolRoundDelivery {
         .and_then(Value::as_str)
         .unwrap_or("");
     EdgeToolRoundDelivery {
+        receipt_missing: false,
         sse_maps: vec![build_tool_call_end_event(
             id,
             Value::String(MSG_APPROVAL_LEDGER_TIMEOUT.to_string()),
@@ -490,10 +454,14 @@ async fn wait_approval_ledger_for_tool_with_journal_poll(
         .and_then(|f| f.get("name"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let approval_kind = tool_approval_kind(tc);
+    let approval_kind = tool_approval_kind(
+        tool_name,
+        &normalize_llm_function_arguments(&raw_tool_arguments(tc)),
+    );
     let Some(context) = approval_audit else {
         let reason = "approval requires session/run context";
         return Err(EdgeToolRoundDelivery {
+            receipt_missing: false,
             sse_maps: vec![build_tool_call_end_event(
                 id,
                 Value::String(denied_tool_content(Some(reason))),
@@ -600,6 +568,7 @@ async fn wait_approval_ledger_for_tool_with_journal_poll(
         }
         CloudApprovalResult::Timeout => Err(approval_timeout_delivery(tc)),
         CloudApprovalResult::Malformed => Err(EdgeToolRoundDelivery {
+            receipt_missing: false,
             sse_maps: vec![build_tool_call_end_event(
                 id,
                 Value::String("malformed approval response (§5.5 ledger)".to_string()),
@@ -650,17 +619,39 @@ pub fn sse_maps_through_tool_request(
     ]
 }
 
-/// Wait for a thin-client tool callback without turning run cancellation into
-/// a five-minute transport stall. `edge_ledger` is an interactive delivery
-/// transport. Preserve an already received result when cancellation races it;
-/// otherwise return promptly with an explicitly unknown execution outcome.
-pub async fn wait_tool_result_ledger_for_tool_with_cancel(
+/// Consume an existing receipt or waiter without granting fresh callback custody.
+pub async fn receive_expected_tool_receipt(
     ledger: &Arc<tokio::sync::Mutex<HashMap<String, Value>>>,
-    edge_agent_id: &str,
-    identity: &EdgeDispatchIdentity,
-    tc: &Value,
+    key: &str,
+    wait: crate::edge_ledger::ToolReceiptWait<'_>,
     ledger_wait: Duration,
     cancel_token: Option<&tokio_util::sync::CancellationToken>,
+) -> (Option<Value>, bool) {
+    let mut cancelled = false;
+    let take =
+        |timeout| crate::edge_ledger::take_callback_receipt(ledger, key, timeout, Some(wait));
+    let tr_entry = if let Some(cancel_token) = cancel_token {
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                cancelled = true;
+                // The zero-wait take checks the receipt and any owned custody under
+                // the same ledger lock, preserving an already arrived result.
+                take(Duration::ZERO).await
+            }
+            entry = take(ledger_wait) => entry,
+        }
+    } else {
+        take(ledger_wait).await
+    };
+    (tr_entry, cancelled)
+}
+
+/// Render an observed receipt with the same status, evidence and redaction on every delivery path.
+pub fn tool_result_from_ledger_entry(
+    tc: &Value,
+    tr_entry: Option<&Value>,
+    cancelled: bool,
 ) -> EdgeToolRoundDelivery {
     let mut out = EdgeToolRoundDelivery::default();
     let Some(tc_map) = tc.as_object() else {
@@ -672,39 +663,16 @@ pub async fn wait_tool_result_ledger_for_tool_with_cancel(
         .and_then(|f| f.get("name"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    if identity.request_id != id {
-        astra_core::agent_warn!(
-            "tool_delivery",
-            "tool result wait identity request_id mismatch: identity={} tool_call={}",
-            identity.request_id,
-            id
+    out.receipt_missing = tr_entry.is_none();
+    let side_effects_maybe = out.receipt_missing
+        && !crate::tool::categories::registry().is_read_only_for_recovery(
+            tool_name,
+            Some(&normalize_llm_function_arguments(&raw_tool_arguments(tc))),
         );
-    }
-    let t_key = tool_callback_key(identity);
-    // The emitter should register before exposing `tool_request` to close the
-    // pre-wait race. Registering again here is idempotent and guarantees that
-    // direct callers still authorize callbacks while an exact waiter exists.
-    if let Err(error) = expect_ledger_entry(ledger, &t_key, edge_agent_id) {
-        return local_tool_execution_delivery(
-            tc,
-            &format!("Edge callback custody could not be established: {error}"),
-            true,
-        );
-    }
-    let mut cancelled = false;
-    let tr_entry = if let Some(cancel_token) = cancel_token {
-        tokio::select! {
-            biased;
-            _ = cancel_token.cancelled() => {
-                cancelled = true;
-                // The zero-wait take checks and closes callback custody under
-                // the same ledger lock, preserving an already arrived result.
-                take_ledger_entry(ledger, &t_key, Duration::ZERO).await
-            }
-            entry = take_ledger_entry(ledger, &t_key, ledger_wait) => entry,
-        }
+    let missing_result_detail = if side_effects_maybe {
+        "The tool may still be running or have changed state. Inspect the outcome before retrying."
     } else {
-        take_ledger_entry(ledger, &t_key, ledger_wait).await
+        "The tool is read-only and may still be running."
     };
     let cancelled_entry = (cancelled && tr_entry.is_none()).then(|| {
         json!({
@@ -714,8 +682,9 @@ pub async fn wait_tool_result_ledger_for_tool_with_cancel(
                 "output": json!({
                     "status": "cancelled",
                     "error_kind": "cancelled",
-                    "error": format!("Tool '{tool_name}' was cancelled, but its final outcome is unknown. It may have changed state or still be running; inspect the current state before retrying."),
+                    "error": format!("Cancellation was requested for tool '{tool_name}', but its final outcome is unknown. {missing_result_detail}"),
                     "executed": null,
+                    "side_effects_maybe": side_effects_maybe,
                     "retryable": false,
                     "next_action": "stop_or_resume_parent_turn",
                 }).to_string(),
@@ -723,18 +692,17 @@ pub async fn wait_tool_result_ledger_for_tool_with_cancel(
                 "cancelled": true,
                 "executed": null,
                 "execution_fact": "unknown",
-                "side_effects_maybe": true,
+                "side_effects_maybe": side_effects_maybe,
                 "retryable": false,
             }
         })
     });
-    let effective_entry = tr_entry.as_ref().or(cancelled_entry.as_ref());
+    let effective_entry = tr_entry.or(cancelled_entry.as_ref());
     let timed_out = tr_entry.is_none() && !cancelled;
     let raw_content = tr_entry
-        .as_ref()
         .map(tool_content_from_ledger_entry)
         .or_else(|| cancelled_entry.as_ref().map(tool_content_from_ledger_entry))
-        .unwrap_or_else(|| format!("{MSG_TOOL_LEDGER_TIMEOUT}. The tool's final outcome is unknown; it may have changed state or still be running. Inspect the current state before retrying."));
+        .unwrap_or_else(|| format!("{MSG_TOOL_LEDGER_TIMEOUT}. The tool's final outcome is unknown. {missing_result_detail}"));
     let raw_output = effective_entry
         .and_then(|entry| entry.get("body").or(Some(entry)))
         .and_then(|body| body.get("output"))
@@ -788,6 +756,9 @@ pub async fn wait_tool_result_ledger_for_tool_with_cancel(
         "result".to_string(),
         Value::String(redacted_content.clone()),
     );
+    if tr_entry.is_none() {
+        end.insert("side_effects_maybe".into(), Value::Bool(side_effects_maybe));
+    }
     out.sse_maps.push(end);
     if let Some(mut persisted) =
         persist_value_for_ledger_tool_result(tc, sanitized_effective_entry.as_ref(), timed_out)
@@ -797,7 +768,11 @@ pub async fn wait_tool_result_ledger_for_tool_with_cancel(
         }
         out.persist_tool_results.push(persisted);
     }
-    let mut structured = structured_tool_result(id, sanitized_effective_entry.as_ref(), timed_out);
+    let mut structured = structured_tool_result(
+        id,
+        sanitized_effective_entry.as_ref(),
+        timed_out.then_some(side_effects_maybe),
+    );
     if timed_out {
         structured
             .tool_result_fields
@@ -856,7 +831,7 @@ pub fn local_tool_execution_delivery(
             false,
         ));
     out.tool_results
-        .push(structured_tool_result(id, Some(&synthetic), false));
+        .push(structured_tool_result(id, Some(&synthetic), None));
     out
 }
 
@@ -865,69 +840,42 @@ pub fn cloud_tool_requires_approval_for_delivery(tool_call: &Value) -> bool {
 }
 #[derive(Debug, Clone)]
 pub struct ApprovalBatchItem {
-    pub tool_call: Value,
     pub request_id: String,
     pub tool_name: String,
     pub approval_kind: ApprovalKind,
     pub path: Option<String>,
     /// Raw command/path for fingerprint/classifier matching.
     pub detail: Option<String>,
-    /// Rich preview for UI display — see [`tool_approval_display_label`].
+    /// Rich preview for the approval dialog.
     pub display_label: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct ApprovalBatch {
-    pub approval_kind: ApprovalKind,
-    pub items: Vec<ApprovalBatchItem>,
-}
-
-pub fn collect_approval_batches(tool_calls: &[Value]) -> Vec<ApprovalBatch> {
-    let mut batches: Vec<ApprovalBatch> = Vec::new();
-    for tc in tool_calls {
-        if !cloud_tool_requires_approval(tc) {
-            continue;
-        }
-        let Some(tc_map) = tc.as_object() else {
-            continue;
-        };
-        let approval_kind = tool_approval_kind(tc);
-        let item = ApprovalBatchItem {
-            tool_call: tc.clone(),
-            request_id: tc_map
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            tool_name: tc_map
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            approval_kind,
-            path: tool_path_hint(tc),
-            detail: tool_approval_detail(tc),
-            display_label: tool_approval_display_label(tc),
-        };
-        if let Some(batch) = batches
-            .iter_mut()
-            .find(|batch| batch.approval_kind == approval_kind)
-        {
-            batch.items.push(item);
-        } else {
-            batches.push(ApprovalBatch {
-                approval_kind,
-                items: vec![item],
-            });
-        }
-    }
-    batches
+pub fn collect_approval_items(tool_calls: &[Value]) -> Vec<ApprovalBatchItem> {
+    tool_calls
+        .iter()
+        .filter_map(|call| {
+            let name = crate::tool::args::shape::tool_call_name(call)?;
+            let args = normalize_llm_function_arguments(call["function"].get("arguments")?);
+            if !edge_tool_requires_cloud_approval_with_args(name, Some(&args)) {
+                return None;
+            }
+            let label = permission_prompt_display_label(name, &args);
+            Some(ApprovalBatchItem {
+                request_id: call["id"].as_str()?.to_owned(),
+                tool_name: name.to_owned(),
+                approval_kind: tool_approval_kind(name, &args),
+                path: path_hint_from_args(&args),
+                detail: permission_prompt_primary_detail(name, &args).filter(|s| !s.is_empty()),
+                display_label: (!label.is_empty()).then_some(label),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::edge_ledger::ToolReceiptWait;
     use astra_thin_client::{ApprovalDecision, ApprovalRespondRequest};
 
     const TEST_SESSION_ID: &str = "test-session";
@@ -955,16 +903,16 @@ mod tests {
         tc: &Value,
         ledger_wait: Duration,
     ) -> EdgeToolRoundDelivery {
-        let request_id = tc.get("id").and_then(Value::as_str).unwrap_or("");
-        super::wait_tool_result_ledger_for_tool_with_cancel(
+        let key = tool_callback_key(user_id, tc["id"].as_str().unwrap());
+        let (entry, cancelled) = receive_expected_tool_receipt(
             ledger,
-            TEST_EDGE_AGENT_ID,
-            &test_identity(user_id, request_id),
-            tc,
+            &key,
+            ToolReceiptWait::DispatchOwner(TEST_EDGE_AGENT_ID),
             ledger_wait,
             None,
         )
-        .await
+        .await;
+        tool_result_from_ledger_entry(tc, entry.as_ref(), cancelled)
     }
 
     fn sse_maps_through_tool_request(tc: &Value) -> Vec<Map<String, Value>> {
@@ -1032,7 +980,10 @@ mod tests {
 
     #[test]
     fn approval_detail_keeps_recovery_jargon_out_of_primary_prompt() {
-        let detail = tool_approval_detail(&write_tool("w1")).expect("detail");
+        let detail = collect_approval_items(&[write_tool("w1")])
+            .remove(0)
+            .detail
+            .expect("detail");
         assert!(detail.contains("b.rs"));
         assert!(!detail.contains("Compensation:"));
         assert!(!detail.contains("rollback"));
@@ -1041,7 +992,10 @@ mod tests {
 
     #[test]
     fn approval_detail_keeps_explicit_policy_jargon_out_of_primary_prompt() {
-        let detail = tool_approval_detail(&destructive_bash_tool("b1")).expect("detail");
+        let detail = collect_approval_items(&[destructive_bash_tool("b1")])
+            .remove(0)
+            .detail
+            .expect("detail");
         assert!(detail.contains("rm -rf tmp"));
         for forbidden in [
             "Explicit approval required:",
@@ -1241,19 +1195,20 @@ mod tests {
         let cancel = tokio_util::sync::CancellationToken::new();
         cancel.cancel();
 
-        let delivery = tokio::time::timeout(
+        let key = crate::edge_ledger::tool_callback_key(&identity);
+        let (entry, cancelled) = tokio::time::timeout(
             Duration::from_millis(100),
-            super::wait_tool_result_ledger_for_tool_with_cancel(
+            receive_expected_tool_receipt(
                 &ledger,
-                TEST_EDGE_AGENT_ID,
-                &identity,
-                &tc,
+                &key,
+                ToolReceiptWait::DispatchOwner(TEST_EDGE_AGENT_ID),
                 Duration::from_secs(300),
                 Some(&cancel),
             ),
         )
         .await
         .expect("cancellation must beat the callback timeout");
+        let delivery = tool_result_from_ledger_entry(&tc, entry.as_ref(), cancelled);
 
         assert_eq!(delivery.tool_results.len(), 1);
         assert_eq!(delivery.tool_results[0].status, "completed");
@@ -1266,38 +1221,54 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_run_without_a_callback_reports_unknown_execution() {
-        let ledger = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        let tc = read_tool("c_cancel_unknown");
-        let identity = test_identity("u_cancel_unknown", "c_cancel_unknown");
         let cancel = tokio_util::sync::CancellationToken::new();
         cancel.cancel();
-        let delivery = tokio::time::timeout(
-            Duration::from_millis(100),
-            super::wait_tool_result_ledger_for_tool_with_cancel(
-                &ledger,
-                TEST_EDGE_AGENT_ID,
-                &identity,
-                &tc,
-                Duration::from_secs(300),
-                Some(&cancel),
-            ),
-        )
-        .await
-        .expect("cancellation stays bounded");
-        assert_eq!(delivery.tool_results[0].status, "cancelled");
-        let fields = delivery.tool_results[0]
-            .tool_result_fields
-            .as_ref()
-            .unwrap();
-        assert_eq!(fields["execution_fact"], "unknown");
-        assert_eq!(fields["retryable"], false);
-        assert_eq!(delivery.sse_maps[0].get("executed"), Some(&Value::Null));
-        assert!(
-            delivery.tool_messages[0]["content"]
-                .as_str()
-                .unwrap()
-                .contains("final outcome is unknown")
-        );
+        for (tool_name, arguments, side_effects_maybe) in [
+            ("list_dir", json!({"path":"."}), false),
+            ("write_file", json!({"path":"b.rs","content":"x"}), true),
+            ("mcp__provider__inspect", json!({"read_only":true}), true),
+        ] {
+            let ledger = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+            let identity = test_identity("u_cancel_unknown", "c_cancel_unknown");
+            let tc = json!({
+                "id": "c_cancel_unknown",
+                "type": "function",
+                "function": {"name": tool_name, "arguments": arguments.to_string()},
+            });
+            let key = crate::edge_ledger::tool_callback_key(&identity);
+            let (entry, cancelled) = tokio::time::timeout(
+                Duration::from_millis(100),
+                receive_expected_tool_receipt(
+                    &ledger,
+                    &key,
+                    ToolReceiptWait::DispatchOwner(TEST_EDGE_AGENT_ID),
+                    Duration::from_secs(300),
+                    Some(&cancel),
+                ),
+            )
+            .await
+            .expect("cancellation stays bounded");
+            let delivery = tool_result_from_ledger_entry(&tc, entry.as_ref(), cancelled);
+            assert_eq!(delivery.tool_results[0].status, "cancelled");
+            let fields = delivery.tool_results[0]
+                .tool_result_fields
+                .as_ref()
+                .unwrap();
+            assert_eq!(fields["execution_fact"], "unknown");
+            assert_eq!(
+                fields["side_effects_maybe"], side_effects_maybe,
+                "{tool_name}"
+            );
+            assert_eq!(fields["retryable"], false);
+            assert_eq!(delivery.sse_maps[0].get("executed"), Some(&Value::Null));
+            assert_eq!(
+                delivery.sse_maps[0]["side_effects_maybe"],
+                side_effects_maybe
+            );
+            let content = delivery.tool_messages[0]["content"].as_str().unwrap();
+            assert!(content.contains("final outcome is unknown"));
+            assert_eq!(content.contains("changed state"), side_effects_maybe);
+        }
     }
 
     #[tokio::test]
@@ -1358,6 +1329,7 @@ mod tests {
                 .unwrap()["execution_fact"],
             "unknown"
         );
+        assert_eq!(user_a_delivery.sse_maps[0]["side_effects_maybe"], false);
         assert_eq!(user_a_delivery.sse_maps[0]["success"], false);
         assert_eq!(
             user_a_delivery.sse_maps[0].get("executed"),
@@ -1417,18 +1389,18 @@ mod tests {
         let body = json!({"status": "completed", "execution_completion": reference, "tool_result_fields": {"execution_completion": reference}});
         let local_only = json!({"kind": "tool_result", "body": body});
         assert!(
-            structured_tool_result("call", Some(&local_only), false)
+            structured_tool_result("call", Some(&local_only), None)
                 .execution_completion
                 .is_none()
         );
         let durable =
             json!({"kind": "tool_result", "body": body, "execution_completion": reference});
         assert_eq!(
-            structured_tool_result("call", Some(&durable), false).execution_completion,
+            structured_tool_result("call", Some(&durable), None).execution_completion,
             Some(reference)
         );
         assert!(
-            structured_tool_result("call", Some(&durable), true)
+            structured_tool_result("call", Some(&durable), Some(true))
                 .execution_completion
                 .is_none(),
             "a timeout cannot inherit a completed callback receipt"
@@ -1437,7 +1409,7 @@ mod tests {
 
     #[test]
     fn structured_tool_result_missing_ledger_fails_closed_instead_of_panicking() {
-        let result = structured_tool_result("missing-call", None, false);
+        let result = structured_tool_result("missing-call", None, None);
 
         assert_eq!(result.tool_call_id, "missing-call");
         assert_eq!(result.status, "missing_ledger");
@@ -2046,37 +2018,24 @@ mod tests {
     }
 
     // ──────────────────────────────────────────────────────────
-    // tool_path_hint
-    // ──────────────────────────────────────────────────────────
-
     #[test]
-    fn tool_path_hint_extracts_from_args() {
-        let tc = json!({
-            "function": {"name": "write_file", "arguments": r#"{"path": "src/main.rs"}"#}
-        });
-        let hint = tool_path_hint(&tc);
-        assert_eq!(hint, Some("src/main.rs".to_string()));
-    }
-
-    #[test]
-    fn tool_path_hint_no_path_in_args() {
-        let tc = json!({
-            "function": {"name": "bash", "arguments": r#"{"command": "ls"}"#}
-        });
-        let hint = tool_path_hint(&tc);
+    fn approval_items_preserve_request_order_and_show_only_the_requested_effects() {
+        let calls = [
+            write_tool("write"),
+            destructive_bash_tool("bash"),
+            write_tool("again"),
+        ];
+        let items = collect_approval_items(&calls);
         assert_eq!(
-            hint, None,
-            "bash command arguments do not provide a path hint"
+            items
+                .iter()
+                .map(|item| item.request_id.as_str())
+                .collect::<Vec<_>>(),
+            ["write", "bash", "again"]
         );
-    }
-
-    #[test]
-    fn tool_approval_detail_extracts_command_for_bash() {
-        let tc = json!({
-            "function": {"name": "bash", "arguments": r#"{"command": "git status"}"#}
-        });
-        let detail = tool_approval_detail(&tc);
-        assert_eq!(detail.as_deref(), Some("git status"));
+        assert_eq!(items[0].path.as_deref(), Some("b.rs"));
+        assert_eq!(items[1].path, None);
+        assert_eq!(items[1].approval_kind, ApprovalKind::Explicit);
     }
 
     #[test]

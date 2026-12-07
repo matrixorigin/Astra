@@ -144,6 +144,7 @@ impl OutputPreview {
 /// Task-local redaction state; it owns neither the process nor its lifecycle.
 #[derive(Default)]
 pub struct LiveRedactor {
+    committed_output: Option<String>,
     tail: VecDeque<u8>,
     utf8_pending: Vec<u8>,
     pending: Vec<u8>,
@@ -161,6 +162,16 @@ pub struct LiveRedactor {
 }
 
 impl LiveRedactor {
+    /// Emit only settled, redacted bytes. Ambiguous suffixes stay in the scanner
+    /// across reads, including credentials and private keys spanning records.
+    pub fn append_committed(&mut self, bytes: &[u8]) -> String {
+        self.committed_output = Some(String::new());
+        self.append(bytes);
+        self.committed_output
+            .take()
+            .expect("stream output is installed")
+    }
+
     /// A failed scanner must never resume from partially updated state.
     pub fn withhold(&mut self) {
         if !self.suppressing {
@@ -413,6 +424,10 @@ impl LiveRedactor {
             .saturating_add(safe.bytes().filter(|byte| *byte == b'\n').count() as u64);
         if let Some(last) = safe.as_bytes().last() {
             self.last_byte = Some(*last);
+        }
+        if let Some(output) = &mut self.committed_output {
+            output.push_str(safe);
+            return;
         }
         let old_len = self.tail.len();
         let total = old_len.saturating_add(safe.len());

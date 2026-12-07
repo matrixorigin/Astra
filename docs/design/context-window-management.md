@@ -43,8 +43,12 @@ request; restored diagnostic history is not retry authority.
 
 Canonical history stays in its original JSON representation. Cheap mechanical
 compression eliminates only strictly identical tool outputs with typed links to
-retained evidence. Request-local cleanup also removes superseded inactive
-runtime controls using the existing authority and dependency rules; expired
+retained evidence. A disposable request projection also collapses repeated
+artifact-backed full results, keeping the earliest complete evidence so later
+observations do not rewrite previously sent result bodies. It does not change the
+canonical history, skip tool execution, or add persistence. Request-local cleanup
+also removes superseded inactive runtime controls using the existing authority
+and dependency rules; expired
 mailbox and child-result frames remain evidence. Pressure does not authorize
 clipping unique tool results or
 deleting completed rounds behind a fixed marker. Semantic summaries and the
@@ -124,7 +128,7 @@ control are appended. Request-local compaction preserves that pair; if required
 input alone cannot fit, the request fails without installing a partial rewrite.
 
 Typed duplicate-output dependencies survive canonical commit and continuation
-restore. The shared validator checks unique forward invocation identity and
+restore. The shared validator checks unique invocation identity and
 original result attribution before the canonical projection removes incidental
 metadata; malformed or mismatched links cannot acquire authority through that
 projection. Provider requests still strip this internal bookkeeping.
@@ -215,10 +219,21 @@ canonical continuation path and retains that summary without another inference.
 Exact-output deduplication is distinct from deciding that an observation is
 obsolete. A repeated path, tool name or read argument does not prove equal
 content: files can change, ranges can differ and providers can change ownership.
-The shared compaction layer may reference a later result only when the complete
-call name, arguments, plain-text output and result metadata match. It retains
-each call/result pair and references the retained result by call ID; it never
-merges executions or upgrades their outcome. Ambiguous IDs, structured/array
+The shared compaction layer may reference another result only when the complete
+call name, arguments, plain-text output and result metadata match. Provider and
+canonical invocation IDs identify separate calls, not different observations.
+When results carry artifact descriptors, both descriptors must be bound to their
+own call and run, identify identical bytes, and the retained full result must
+match those bytes. Request-local projection retains the first full result and
+derives reference identity and savings from the existing prefix, including for
+anchorless restored histories. This projection does not rewrite earlier results
+on retries or later messages. Canonical rewrites still require their authority
+anchors. Provider-visible references always include the provider call ID and
+its occurrence through the retained result. If a link no longer resolves on
+restore, report the missing evidence and retain the source's identity-bound
+artifact handle when one exists; normal reader authorization still applies.
+Each call/result pair is retained; the runtime never merges executions or
+upgrades their outcome. Ambiguous IDs, structured/array
 payloads and already-compacted output are not candidates. A reference must save
 both bytes and estimated tokens. Budget truncation does not infer tool semantics
 from names or output prose. The mechanical pipeline records this as `duplicate_tool_output_elimination`

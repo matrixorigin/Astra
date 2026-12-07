@@ -140,7 +140,7 @@ import {
   chatRunDelegationsPath,
   chatRunDelegationsPausePath,
   chatRunDelegationsResumePath,
-  chatRunInputPath,
+  chatRunUserIntentsPath,
   chatRunPath,
   chatRunPausePath,
   chatRunProjectionPath,
@@ -189,7 +189,7 @@ import {
   workBranchExecutionSwitchRetryPath,
   workSessionBindingPath,
 } from "./paths";
-import { ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, SSEClient, readSseReplay } from "./sse-client";
+import { ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, SSEClient, readSseReplay, startSseIdleTimeout } from "./sse-client";
 import {
   decodeAstraError,
   headersInitToRecord,
@@ -299,7 +299,7 @@ type RunListCursorWire = {
 
 type RunInputResponseWire = {
   run_id: string;
-  accepted: boolean;
+  status: "accepted_local" | "accepted_remote" | "applied" | "returned";
   duplicate: boolean;
 };
 
@@ -358,7 +358,10 @@ function normalizeRunListCursor(
 function normalizeRunInputResponse(w: RunInputResponseWire): RunInputResponse {
   return {
     runId: w.run_id,
-    accepted: Boolean(w.accepted),
+    accepted:
+      w.status === "accepted_local" ||
+      w.status === "accepted_remote" ||
+      w.status === "applied",
     duplicate: Boolean(w.duplicate),
   };
 }
@@ -721,7 +724,10 @@ export class AstraClient {
         cache: "no-store",
         redirect: "error", // Never forward refresh credentials to a redirect target.
       });
-      if (!res.ok) return false;
+      if (!res.ok) {
+        void res.body?.cancel().catch(() => undefined);
+        return false;
+      }
       const data = (await res.json()) as AuthResult;
       if (
         generation !== this.authGeneration ||
@@ -784,11 +790,18 @@ export class AstraClient {
       ...init,
       headers: headersInitToRecord(this.buildHeaders(auth), requestHeaders),
     });
-    let res = await send();
+    const res = await send();
     if (res.status === 401 && auth !== "none" && (accessToken || revision.refreshToken) && !explicitAuthorization && mayRetry && replayable && !init?.signal?.aborted) {
-      const refreshed = await this.tryRefreshToken(generation, revision, init?.signal);
-      if (init?.signal?.aborted) throw init.signal.reason;
-      if (refreshed && generation === this.authGeneration && this.tokens.notification === "succeeded") res = await send();
+      try {
+        const refreshed = await this.tryRefreshToken(generation, revision, init?.signal);
+        init?.signal?.throwIfAborted();
+        if (!refreshed || generation !== this.authGeneration || this.tokens.notification !== "succeeded") return res;
+      } catch (error) {
+        void res.body?.cancel().catch(() => undefined);
+        throw error;
+      }
+      void res.body?.cancel().catch(() => undefined);
+      return send();
     }
     return res;
   }
@@ -811,6 +824,7 @@ export class AstraClient {
         error.category,
         error.retryable,
         error.actionHints,
+        error.requestId,
       );
     }
 
@@ -1768,6 +1782,7 @@ export class AstraClient {
             ? { retryable: error.retryable }
             : {}),
           http_status: response.status,
+          ...(error.requestId ? { request_id: error.requestId } : {}),
           ...(error.category ? { category: error.category } : {}),
           ...(error.actionHints ? { action_hints: error.actionHints } : {}),
         };
@@ -1865,16 +1880,20 @@ export class AstraClient {
   async updateRuntimeSession(
     sessionId: string,
     body: RuntimeSessionUpdateBody,
+    init: Pick<RequestInit, "signal"> = {},
   ): Promise<RuntimeSessionResponse> {
-    return this.put<RuntimeSessionResponse>(sessionPath(sessionId), body);
+    return this.put<RuntimeSessionResponse>(sessionPath(sessionId), body, init);
   }
 
   /** Current root and bounded conversation facts from one database snapshot. */
   async getSessionConversation(sessionId: string, limit = 200,
-    continuation?: { runId: string; preserveTerminal: boolean }): Promise<RuntimeConversationResponse> {
+    continuation?: { runId: string; preserveTerminal: boolean },
+    init: Pick<RequestInit, "signal"> = {},
+  ): Promise<RuntimeConversationResponse> {
     return this.fetch<RuntimeConversationResponse>(
       `${sessionTranscriptPath(sessionId)}${buildQueryString({ scope: "conversation", limit,
         ...(continuation ? { reuse_run_id: continuation.runId, reuse_terminal: String(continuation.preserveTerminal) } : {}) })}`,
+      init,
     );
   }
 
@@ -1896,6 +1915,7 @@ export class AstraClient {
   async listSessionArtifacts(
     sessionId: string,
     params: RuntimeArtifactListParams = {},
+    init: Pick<RequestInit, "signal"> = {},
   ): Promise<RuntimeArtifactListResponse> {
     const q = buildQueryString({
       ...(params.limit !== undefined ? { limit: params.limit } : {}),
@@ -1903,6 +1923,7 @@ export class AstraClient {
     });
     return this.fetch<RuntimeArtifactListResponse>(
       `${sessionArtifactsPath(sessionId)}${q}`,
+      init,
     );
   }
 
@@ -2121,10 +2142,14 @@ export class AstraClient {
     runId: string,
     body: RunInputRequestBody,
   ): Promise<RunInputResponse> {
-    const raw = await this.post<RunInputResponseWire>(chatRunInputPath(runId), {
-      idempotency_key: body.idempotencyKey,
-      input: body.input,
-    });
+    const raw = await this.post<RunInputResponseWire>(
+      chatRunUserIntentsPath(runId),
+      {
+        intent_id: body.idempotencyKey,
+        delivery: "guide_current_run",
+        input: body.input,
+      },
+    );
     return normalizeRunInputResponse(raw);
   }
 
@@ -2158,21 +2183,17 @@ export class AstraClient {
     if (mode === "reconcile-pause") query.set("reconcile_pause", "true");
     const path = `${chatRunStreamPath(runId)}?${query}`;
     const idle = new AbortController();
-    const timeoutReplay = () => idle.abort(new Error("Run replay made no progress for 60 seconds"));
-    let timer = setTimeout(timeoutReplay, 60_000);
-    const recordProgress = () => {
-      clearTimeout(timer);
-      timer = setTimeout(timeoutReplay, 60_000);
-    };
+    const timer = startSseIdleTimeout(60_000,
+      () => idle.abort(new Error("Run replay made no progress for 60 seconds")));
     try {
       const response = await this.request(path, {
         headers: { Accept: "text/event-stream" },
         signal: signal ? AbortSignal.any([signal, idle.signal]) : idle.signal,
       });
       if (!response.body) throw new Error("SSE response has no body");
-      return await readSseReplay(response.body, recordProgress);
+      return await readSseReplay(response.body, timer.progress);
     } finally {
-      clearTimeout(timer);
+      timer.dispose();
     }
   }
 
@@ -2577,6 +2598,7 @@ export class AstraApiError extends Error {
     public readonly category?: string,
     public readonly retryable?: boolean,
     public readonly actionHints?: string[],
+    public readonly requestId?: string,
   ) {
     super(`Astra API error ${status} on ${path}: ${body.slice(0, 200)}`);
     this.name = "AstraApiError";

@@ -215,6 +215,24 @@ because guidance arrived. Missing guidance, failed acknowledgement, cancellation
 and owner loss remain fail-closed. Ambiguous admission is reconciled before
 continuation, preserving exact settlement custody.
 
+A typed `run_interaction_superseded` conflict from the approval callback means
+the Server settled the old approval after accepting newer guidance. The CLI
+keeps observing the same run, reports the obsolete approval as status, and
+discards any queued tool request for that approval. It cannot turn the obsolete
+decision into a local grant. An HTTP acknowledgement with `queued: true`
+records receipt of the response while the execution frontier is still closed.
+The CLI waits for the matching `approval_resolved` fact before applying
+remembered permissions or a plan-review selection. If the attached root stream
+is full after settlement, the approval gate releases execution and the Server
+forwards the exact receipt when queue capacity returns. Subsequent approval
+prompts, dependent Edge dispatches, and the terminal flush wait for these
+receipts to enter the ordered stream. Detached clients can replay from their
+last observed cursor. The Server projects only the run and request identity, decision, and durable disposition. A superseded
+resolution drops the pending local choice and retains its notice when the TUI
+queue is full. If the matching prompt is still open, the CLI dismisses it immediately
+without posting a choice. An interrupted success or conflict response body is
+retried with the identical callback within the existing retry budget.
+
 During inference, committed guidance wakes a cancellation token scoped to that
 provider request. The loop awaits its existing usage and partial-output settlement,
 applies the durable input, then prepares the next request under the same run.

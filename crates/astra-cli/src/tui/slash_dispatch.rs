@@ -172,6 +172,13 @@ pub(crate) enum SlashBackgroundRead {
         auth: Box<crate::cli::session::session_runtime::AdmittedAuth>,
         session_id: String,
     },
+    SessionStatus {
+        api: astra_thin_client::ThinClient,
+        auth: Option<Box<crate::cli::session::session_runtime::AdmittedAuth>>,
+        session_id: String,
+        attachment_epoch: u64,
+        profile: Option<String>,
+    },
     SessionHub {
         snapshot: Box<SessionHubSnapshot>,
     },
@@ -1107,6 +1114,7 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
         //   /session                 → session hub (current overview)
         //   /session list            → session picker
         //   /session history [id]    → conversation history
+        //   /session status          → check the current session before sending
         //   /session analyze [id]    → counter-only diagnostics
         //   /session export [id]     → write markdown, echo path
         //   /session save            → save the current cloud continuation
@@ -1122,6 +1130,25 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
             }
             let (sub, rest) = split_sub(trimmed);
             match sub {
+                "status" if rest == "details" => {
+                    ctx.chat_widget
+                        .commit_system(tool_delivery_details_cell(ctx.state));
+                    SlashResult::Handled
+                }
+                "status" if rest.is_empty() => SlashResult::background_read(session_status_read(
+                    ctx.api,
+                    ctx.state.session_id.clone().unwrap_or_default(),
+                    ctx.state.session_attachment_epoch,
+                    ctx.profile,
+                    crate::cli::session::session_runtime::capture_presented_auth(
+                        ctx.profile,
+                        &crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot(),
+                    ),
+                )),
+                "status" => {
+                    ctx.show_error("Use /session status to check this conversation.".into());
+                    SlashResult::Handled
+                }
                 "list" => {
                     ctx.show_response("Loading previous sessions…".into());
                     SlashResult::background_read(SlashBackgroundRead::ResumePicker)
@@ -3044,6 +3071,7 @@ fn keyboard_shortcut_pairs() -> Vec<(&'static str, String)> {
         ),
         ("//", "send literal slash text: //tmp/path sends /tmp/path; //stop stays a message".into()),
         ("Shift+Enter", "insert a newline in the composer".into()),
+        ("Alt+S", "check the current session without leaving your draft".into()),
         (
             "Ctrl+C",
             "clear draft, interrupt a run, or quit when idle".into(),
@@ -3305,18 +3333,12 @@ pub(crate) fn prepare_model_picker_result(
         } else {
             observed_capability
         };
-    let opts: Vec<_> = astra_turn_core::thinking_config::thinking_options(
+    let opts = astra_turn_core::thinking_config::thinking_options(
         (!entry.provider.trim().is_empty()).then_some(entry.provider.trim()),
         picker_capability,
         protocol,
-    )
-    .into_iter()
-    .filter(|option| {
-        option
-            .config
-            .is_within_declared_efforts(entry.supported_reasoning_efforts.as_deref())
-    })
-    .collect();
+        entry.supported_reasoning_efforts.as_deref(),
+    );
     if let Some(config) = config {
         if !opts.iter().any(|option| &option.config == config) {
             chat_widget.commit_concurrent_system(SystemCell::error(
@@ -3372,8 +3394,13 @@ pub(crate) fn apply_model_selection(
     selection: crate::cli::session::session_runtime::ServerModelSelection,
 ) {
     let name = selection.name.clone();
+    let choice = crate::cli::session::session_state::SessionModelChoice::Selected(selection);
+    if let Err(error) = state.remember_model_selection(Some(&choice)) {
+        chat_widget.commit_system(SystemCell::error(error));
+        return;
+    }
     state.cli_context.select_model(Some(&name));
-    state.model = Some(crate::cli::session::session_state::SessionModelChoice::Selected(selection));
+    state.model = Some(choice);
     bottom_pane.footer.model = Some(name.clone());
     chat_widget.commit_system(SystemCell::response(format!("Set model to {name}")));
 }
@@ -3422,12 +3449,17 @@ pub(crate) fn apply_requested_model(
     chat_widget: &mut crate::tui::chat_widget::ChatWidget,
     name: Option<&str>,
 ) {
+    let choice = name.map(|name| name.to_owned().into());
+    if let Err(error) = state.remember_model_selection(choice.as_ref()) {
+        chat_widget.commit_system(SystemCell::error(error));
+        return;
+    }
     state.cli_context.select_model(name);
-    state.model = name.map(|name| name.to_owned().into());
+    state.model = choice;
     bottom_pane.footer.model = name.map(str::to_owned);
     chat_widget.commit_system(SystemCell::response(match name {
         Some(name) => format!("Set model to {name}"),
-        None => "Model selection cleared — choose a model before the next turn.".into(),
+        None => "Cleared the model choice for this session.".into(),
     }));
 }
 
@@ -3652,12 +3684,42 @@ pub(crate) fn session_hub_snapshot(state: &SessionState) -> SessionHubSnapshot {
 pub(crate) fn active_run_concurrent_read(
     text: &str,
     session_snapshot: &SessionHubSnapshot,
+    status: impl FnOnce() -> SlashBackgroundRead,
 ) -> Option<SlashBackgroundRead> {
-    match text.trim() {
-        "/session" => Some(SlashBackgroundRead::SessionHub {
+    match parse_slash(text) {
+        ("/session", "") => Some(SlashBackgroundRead::SessionHub {
             snapshot: Box::new(session_snapshot.clone()),
         }),
+        ("/session", "status") => Some(status()),
         _ => None,
+    }
+}
+
+pub(super) fn requests_tool_delivery_details(text: &str) -> bool {
+    let (command, args) = parse_slash(text);
+    command == "/session" && args.split_whitespace().eq(["status", "details"])
+}
+
+pub(super) fn tool_delivery_details_cell(state: &SessionState) -> SystemCell {
+    match crate::cli::turn::turn_failure_reporting::last_tool_delivery_details(state) {
+        Some(details) => SystemCell::response(format!("Last tool delivery\n{details}")),
+        None => SystemCell::info("The last turn has no tool delivery details on this device."),
+    }
+}
+
+pub(super) fn session_status_read(
+    api: &astra_thin_client::ThinClient,
+    session_id: String,
+    attachment_epoch: u64,
+    profile: Option<&str>,
+    auth: Option<crate::cli::session::session_runtime::AdmittedAuth>,
+) -> SlashBackgroundRead {
+    SlashBackgroundRead::SessionStatus {
+        api: api.clone().without_bearer_provider(),
+        auth: auth.map(Box::new),
+        session_id,
+        attachment_epoch,
+        profile: profile.map(str::to_owned),
     }
 }
 
@@ -3775,6 +3837,10 @@ pub(crate) fn session_hub_view(
     // Action cheatsheet
     pairs.push(("", String::new()));
     pairs.push(("/session list", "pick a session to resume".into()));
+    pairs.push((
+        "/session status",
+        "check whether you can send another message".into(),
+    ));
     pairs.push(("/session history", "scroll transcript".into()));
     pairs.push(("/timeline", "per-turn trace timeline".into()));
     pairs.push(("/context", "context panel".into()));
@@ -5890,9 +5956,25 @@ mod session_hub_tests {
     fn active_run_executes_only_snapshot_safe_local_reads() {
         let state = SessionState::default();
         let snapshot = super::session_hub_snapshot(&state);
+        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap();
+        let read = |command| {
+            active_run_concurrent_read(command, &snapshot, || {
+                super::session_status_read(
+                    &api,
+                    "session-1".into(),
+                    state.session_attachment_epoch,
+                    None,
+                    None,
+                )
+            })
+        };
         assert!(matches!(
-            active_run_concurrent_read(" /session ", &snapshot),
+            read(" /session "),
             Some(SlashBackgroundRead::SessionHub { .. })
+        ));
+        assert!(matches!(
+            read("/session status"),
+            Some(SlashBackgroundRead::SessionStatus { .. })
         ));
         for command in [
             "/session list",
@@ -5904,7 +5986,7 @@ mod session_hub_tests {
             "/unknown",
         ] {
             assert!(
-                active_run_concurrent_read(command, &snapshot).is_none(),
+                read(command).is_none(),
                 "stateful or unknown commands must wait for idle dispatch: {command}"
             );
         }

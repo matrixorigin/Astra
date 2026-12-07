@@ -1213,6 +1213,8 @@ pub struct RuntimeModelReasoningControl {
 }
 
 impl RuntimeModelReasoningControl {
+    const EFFORTS: [&'static str; 4] = ["low", "medium", "high", "max"];
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.protocol != ThinkingProtocol::ReasoningEffort || self.supported_efforts.is_empty() {
             return Err(
@@ -1220,7 +1222,7 @@ impl RuntimeModelReasoningControl {
             );
         }
         for (index, effort) in self.supported_efforts.iter().enumerate() {
-            if !matches!(effort.as_str(), "low" | "medium" | "high" | "max")
+            if !Self::EFFORTS.contains(&effort.as_str())
                 || self.supported_efforts[..index].contains(effort)
             {
                 return Err(
@@ -7494,6 +7496,17 @@ pub struct ModelListItemResponse {
     pub pricing: Option<ModelCatalogPricing>,
 }
 
+impl ModelListItemResponse {
+    /// Older Genesis pickers cannot retain the model default with an exact inventory.
+    pub fn omit_genesis_picker_controls(&mut self) {
+        if self.access_kind == ModelAccessKind::AstraCloud && self.access_id == "genesis" {
+            self.thinking_capability = None;
+            self.thinking_protocol = None;
+            self.supported_reasoning_efforts = None;
+        }
+    }
+}
+
 impl From<ModelRecord> for ModelResponse {
     fn from(r: ModelRecord) -> Self {
         Self {
@@ -7605,7 +7618,8 @@ pub struct ModelListItemResponseV2 {
 }
 
 impl From<ModelListItemResponse> for ModelListItemResponseV2 {
-    fn from(item: ModelListItemResponse) -> Self {
+    fn from(mut item: ModelListItemResponse) -> Self {
+        item.omit_genesis_picker_controls();
         // An Offering whose protocol the frozen enum cannot name stays
         // listed, but its thinking controls are conservatively hidden:
         // `null` means unknown/unexpressed here, never a differently meaning

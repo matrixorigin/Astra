@@ -411,6 +411,20 @@ export function WorkTurnComposer({
         }
         break;
       }
+      case isWorkTurnEventType(event, "approval_resolved"): {
+        const { run_id: runId, request_id: requestId } = event;
+        if (typeof runId !== "string" || !runId.trim() ||
+          typeof requestId !== "string" || !requestId.trim()) break;
+        interactionVersion.current += 1;
+        const current = pendingInteractionRef.current;
+        if (current?.kind === "approval" && current.run_id === runId &&
+          current.request_id === requestId) {
+          pendingInteractionRef.current = null;
+          setPendingInteraction(null);
+          setState(currentState => currentState === "waiting" ? "working" : currentState);
+        }
+        break;
+      }
       case isWorkTurnEventType(event, "approval_required"):
       case isWorkTurnEventType(event, "user_prompt_required"): {
         interactionVersion.current += 1;

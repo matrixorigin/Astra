@@ -306,6 +306,7 @@ fn should_inject_run_id(event_type: &str) -> bool {
     matches!(
         event_type,
         "run_started"
+            | "text_done"
             | "context_meta"
             | "run_error"
             | "run_interrupted"
@@ -313,6 +314,7 @@ fn should_inject_run_id(event_type: &str) -> bool {
             | "run_paused"
             | "run_resumed"
             | "approval_required"
+            | "approval_resolved"
             | "runtime.control.handoff.requested"
             | "runtime.control.handoff.rejected"
             | "ask_user_prompted"
@@ -578,6 +580,57 @@ async fn authorize_provider_run_session_with_requirement(
         .await
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct ChatActionStopQuery {
+    session_id: String,
+}
+
+pub(crate) async fn stop_chat_action_handler(
+    State(state): State<AppState>,
+    Path(action_id): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Query(ChatActionStopQuery { session_id }): Query<ChatActionStopQuery>,
+) -> Result<Json<astra_server_types::ChatActionStopResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let principal = state
+        .auth_service
+        .current_principal_for_request(
+            &headers,
+            external_request_descriptor(
+                &method,
+                &uri,
+                &headers,
+                "/chat/actions/{action_id}",
+                &Bytes::new(),
+            ),
+        )
+        .await?;
+    let action_id = uuid::Uuid::parse_str(&action_id)
+        .ok()
+        .filter(|id| id.get_version_num() == 4);
+    let Some(action_id) = action_id.filter(|_| {
+        !principal.is_provider_authorized_request()
+            && astra_services::validate_persisted_session_id(&session_id).is_ok()
+    }) else {
+        return Err(error_response_coded(
+            StatusCode::BAD_REQUEST,
+            "Invalid chat action stop",
+            "chat_action_invalid",
+        ));
+    };
+    let stopped_before_admission = state
+        .execution
+        .run_lifecycle_service
+        .stop_chat_action_before_admission(&principal.user.user_id, &session_id, action_id)
+        .await?;
+    Ok(Json(astra_server_types::ChatActionStopResponse {
+        action_id: action_id.to_string(),
+        session_id,
+        stopped_before_admission,
+    }))
+}
+
 pub(crate) async fn stream_run_handler(
     State(state): State<AppState>,
     trace: Option<axum::Extension<crate::server::RequestTrace>>,
@@ -616,6 +669,40 @@ pub(crate) async fn stream_run_handler(
                 },
             );
         }
+    };
+
+    let (run_id, action) = if let Some(session_id) = query.action_session_id.as_deref() {
+        let action_id = uuid::Uuid::parse_str(&run_id)
+            .ok()
+            .filter(|id| id.get_version_num() == 4);
+        let Some(action_id) = action_id.filter(|_| {
+            !principal.is_provider_authorized_request()
+                && !query.replay_only
+                && !query.reconcile_pause
+                && astra_services::validate_persisted_session_id(session_id).is_ok()
+        }) else {
+            return sse_error_response_from_error_with_request_id(
+                StatusCode::BAD_REQUEST,
+                error_response_coded(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid chat action observation",
+                    "chat_action_invalid",
+                )
+                .1
+                .0,
+                request_id.as_deref(),
+            );
+        };
+        (
+            astra_services::runs::RunStartIdempotency::chat_action_run_id(
+                &principal.user.user_id,
+                session_id,
+                action_id,
+            ),
+            Some((session_id, action_id)),
+        )
+    } else {
+        (run_id, None)
     };
 
     if let Err((status, error)) = authorize_provider_run_session(&state, &principal, &run_id).await
@@ -702,14 +789,16 @@ pub(crate) async fn stream_run_handler(
         return sse_run_response_body(Body::from_stream(stream));
     }
 
-    match state
+    let mut response = match state
         .execution
         .run_lifecycle_service
         .stream_run_live(
             run_id.clone(),
             principal.user.user_id,
             query.last_index,
-            if query.reconcile_pause {
+            if action.is_some() {
+                RunAttachmentMode::ChatAction
+            } else if query.reconcile_pause {
                 RunAttachmentMode::ReconcilePause
             } else {
                 RunAttachmentMode::UntilPause
@@ -717,7 +806,11 @@ pub(crate) async fn stream_run_handler(
         )
         .await
     {
-        Ok(mut stream) => {
+        Ok(mut stream)
+            if action.is_none_or(|(session_id, _)| {
+                stream.session_id == session_id && stream.run_id == run_id
+            }) =>
+        {
             if let Some(event_rx) = stream.event_rx.take() {
                 crate::server::http_helpers::sse_run_stream_response(
                     stream.session_id,
@@ -740,6 +833,27 @@ pub(crate) async fn stream_run_handler(
                 crate::server::http_helpers::sse_replay_response(events, through)
             }
         }
+        Ok(_) => sse_error_response_from_error_with_request_id(
+            StatusCode::NOT_FOUND,
+            error_response(StatusCode::NOT_FOUND, "Run not found").1.0,
+            request_id.as_deref(),
+        ),
+        Err((StatusCode::NOT_FOUND, _)) if action.is_some() => {
+            sse_error_response_from_error_with_context(
+                StatusCode::NOT_FOUND,
+                error_response_coded(
+                    StatusCode::NOT_FOUND,
+                    "Chat action is not visible",
+                    "chat_action_not_visible",
+                )
+                .1
+                .0,
+                SseErrorContext {
+                    request_id: request_id.as_deref(),
+                    ..SseErrorContext::default()
+                },
+            )
+        }
         Err((status, error)) => sse_error_response_from_error_with_context(
             status,
             error.0,
@@ -749,7 +863,15 @@ pub(crate) async fn stream_run_handler(
                 ..SseErrorContext::default()
             },
         ),
+    };
+    if let Some((_, action_id)) = action {
+        response.headers_mut().insert(
+            astra_server_types::CHAT_ACTION_HEADER,
+            axum::http::HeaderValue::from_str(&action_id.to_string())
+                .expect("UUID is a valid header value"),
+        );
     }
+    response
 }
 
 pub(crate) async fn get_run_execution_settlement_handler(
@@ -1626,6 +1748,16 @@ mod tests {
                     "data": {"error": "boom"},
                     "index": 8
                 }),
+                json!({
+                    "event_type": "text_done",
+                    "run_id": "run-123",
+                    "data": {"full_text": "Recorded root answer"}
+                }),
+                json!({
+                    "event_type": "text_done",
+                    "run_id": "child-run",
+                    "data": {"full_text": "Recorded child answer"}
+                }),
             ],
         );
 
@@ -1636,6 +1768,14 @@ mod tests {
         assert_eq!(
             transformed[1],
             json!({"type": "run_error", "message": "boom", "error": "boom", "code": "RUN_ERROR", "run_id": "run-123", "index": 8})
+        );
+        assert_eq!(
+            transformed[2],
+            json!({"type":"text_done","run_id":"run-123","full_text":"Recorded root answer"})
+        );
+        assert_eq!(
+            transformed[3],
+            json!({"type":"text_done","run_id":"child-run","full_text":"Recorded child answer"})
         );
     }
 
@@ -2377,6 +2517,37 @@ mod tests {
                 "resumable": true,
                 "index": 11
             })
+        );
+    }
+
+    #[test]
+    fn approval_receipt_projects_only_identity_and_resolved_outcome() {
+        let events = transform_stream_run_events_for_client(
+            "run",
+            vec![json!({
+                "event_type": "approval_resolved",
+                "index": 10,
+                "data": {
+                    "request_id": "request",
+                    "decision": "allow_session",
+                    "reason": "internal audit detail",
+                    "_durable_resolution": {
+                        "disposition": "superseded",
+                        "user_intent_event_index": 8,
+                    },
+                },
+            })],
+        );
+        assert_eq!(
+            events,
+            vec![json!({
+                "type": "approval_resolved",
+                "run_id": "run",
+                "request_id": "request",
+                "decision": "allow_session",
+                "disposition": "superseded",
+                "index": 10,
+            })]
         );
     }
 

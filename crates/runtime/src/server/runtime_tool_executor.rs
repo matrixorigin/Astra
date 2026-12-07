@@ -38,9 +38,14 @@ use astra_tools::{
     AskUserGate, ProviderInteractionDecision, ProviderInteractionGate, ToolExecutor,
 };
 use astra_turn_core::capability::Capability;
+use astra_turn_core::parallel_tool_exec::{
+    ToolPermitError, acquire_tool_permit, check_tool_admission, max_concurrent_tool_executions,
+    shared_tool_semaphore,
+};
 use astra_turn_core::sync_utils::{
     rwlock_read_clone_or_default, rwlock_read_project_or_default, rwlock_write_reset_on_poison,
 };
+use astra_turn_core::tool::deferred_activation::RuntimeControlInvocationKind;
 use astra_turn_core::tool::schema::{
     prompt_schema_conflicting_tool_names, retain_tool_schemas_by_names, tool_schema_name,
 };
@@ -288,6 +293,248 @@ impl PendingRuntimeToolCompletion {
 
     pub(crate) fn work_attribution(&self) -> &astra_services::runs::WorkInvocationAttribution {
         &self.boundary.request().policy.work_attribution
+    }
+}
+
+const INTERRUPTED_INVOCATION_RECEIPT_BUDGET: Duration = Duration::from_millis(250);
+
+/// In-process scheduling for the headless concurrent lane. A replay does not
+/// need a permit and never supplies fresh batch evidence.
+pub(crate) struct ConcurrentToolDispatch {
+    step_deadline: Option<tokio::time::Instant>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    receipt_deadline: Option<tokio::time::Instant>,
+    dispatched: bool,
+}
+
+impl ConcurrentToolDispatch {
+    pub(crate) fn new(step_deadline: Option<tokio::time::Instant>) -> Self {
+        Self {
+            step_deadline,
+            permit: None,
+            receipt_deadline: None,
+            dispatched: false,
+        }
+    }
+
+    pub(crate) fn dispatched(&self) -> bool {
+        self.dispatched
+    }
+
+    pub(super) fn mark_dispatched(&mut self) {
+        debug_assert!(self.permit.is_some());
+        self.dispatched = true;
+    }
+
+    fn cutoffs(
+        &self,
+        request: &ToolExecutionRequest,
+    ) -> (Option<tokio::time::Instant>, Option<std::time::Instant>) {
+        let run_cutoff = request.policy.admission_deadline.filter(|cutoff| {
+            self.step_deadline
+                .is_none_or(|step| *cutoff <= step.into_std())
+        });
+        let deadline = run_cutoff
+            .map(tokio::time::Instant::from_std)
+            .or(self.step_deadline);
+        (deadline, run_cutoff)
+    }
+
+    fn receipt_deadline(&mut self) -> tokio::time::Instant {
+        *self
+            .receipt_deadline
+            .get_or_insert_with(interrupted_receipt_deadline)
+    }
+
+    pub(super) fn dispatch_rejection(
+        &self,
+        request: &ToolExecutionRequest,
+        cancel: Option<&CancellationToken>,
+    ) -> Option<astra_tools::ToolResult> {
+        let (deadline, run_cutoff) = self.cutoffs(request);
+        check_tool_admission(cancel, deadline)
+            .err()
+            .map(|error| capacity_wait_failure(&request.tool_name, error, run_cutoff))
+    }
+
+    async fn read_receipt<T, E: std::fmt::Display>(
+        &mut self,
+        request: &ToolExecutionRequest,
+        cancel: Option<&CancellationToken>,
+        lookup: impl Future<Output = Result<T, E>>,
+    ) -> Result<Result<T, E>, astra_tools::ToolResult> {
+        use astra_core::ErrorKind;
+
+        let (deadline, run_cutoff) = self.cutoffs(request);
+        let deadline_kind = if run_cutoff.is_some() {
+            ErrorKind::BudgetExhausted
+        } else {
+            ErrorKind::ToolTimeout
+        };
+        let interrupted = || {
+            check_tool_admission(cancel, deadline)
+                .err()
+                .map(|error| match error {
+                    ToolPermitError::Cancelled => ErrorKind::Cancelled,
+                    ToolPermitError::DeadlineExceeded => deadline_kind,
+                    ToolPermitError::AdmissionClosed => ErrorKind::ResourceLimit,
+                })
+        };
+        let lookup = with_invocation_receipt_permit(lookup);
+        tokio::pin!(lookup);
+        if let Some(kind) =
+            interrupted().or(self.receipt_deadline.map(|_| ErrorKind::ResourceLimit))
+        {
+            return read_interrupted_invocation_receipt(
+                request,
+                kind.as_str(),
+                self.receipt_deadline(),
+                lookup,
+            )
+            .await
+            .map(Ok);
+        }
+
+        let cancelled = async {
+            match cancel {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        let expired = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+        let kind = tokio::select! {
+            biased;
+            result = &mut lookup => {
+                if result.is_err() && let Some(kind) = interrupted() {
+                    return Err(unconfirmed_invocation_receipt(request, kind.as_str()));
+                }
+                return Ok(result);
+            }
+            _ = cancelled => ErrorKind::Cancelled,
+            _ = expired => deadline_kind,
+        };
+        // Keep polling the same read. Share the remaining allowance with any
+        // archive lookup instead of starting a second grace window.
+        read_interrupted_invocation_receipt(request, kind.as_str(), self.receipt_deadline(), lookup)
+            .await
+            .map(Ok)
+    }
+
+    async fn acquire(
+        &mut self,
+        request: &ToolExecutionRequest,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(), astra_tools::ToolResult> {
+        if self.permit.is_some() {
+            return self.dispatch_rejection(request, cancel).map_or(Ok(()), Err);
+        }
+        let (deadline, run_cutoff) = self.cutoffs(request);
+        let permit = acquire_tool_permit(shared_tool_semaphore(), cancel, deadline)
+            .await
+            .map_err(|error| capacity_wait_failure(&request.tool_name, error, run_cutoff))?;
+        self.permit = Some(permit);
+        Ok(())
+    }
+}
+
+fn invocation_receipt_read_limit() -> &'static tokio::sync::Semaphore {
+    static LIMIT: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    LIMIT.get_or_init(|| tokio::sync::Semaphore::new(max_concurrent_tool_executions().max(1)))
+}
+
+async fn with_invocation_receipt_permit<T>(lookup: impl Future<Output = T>) -> T {
+    // Receipt recovery is independent of tool capacity, but must not fan out
+    // unbounded database reads ahead of that capacity gate.
+    let _permit = invocation_receipt_read_limit()
+        .acquire()
+        .await
+        .expect("invocation receipt read limit is never closed");
+    lookup.await
+}
+
+fn interrupted_receipt_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + INTERRUPTED_INVOCATION_RECEIPT_BUDGET
+}
+
+async fn read_interrupted_invocation_receipt<T, E: std::fmt::Display>(
+    request: &ToolExecutionRequest,
+    error_kind: &str,
+    deadline: tokio::time::Instant,
+    lookup: impl Future<Output = Result<T, E>>,
+) -> Result<T, astra_tools::ToolResult> {
+    if tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout_at(deadline, lookup).await {
+            Ok(Ok(receipt)) => return Ok(receipt),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, invocation_id = %request.tool_call_id, "interrupted invocation receipt read failed")
+            }
+            Err(_) => {}
+        }
+    }
+    Err(unconfirmed_invocation_receipt(request, error_kind))
+}
+
+fn unconfirmed_invocation_receipt(
+    request: &ToolExecutionRequest,
+    error_kind: &str,
+) -> astra_tools::ToolResult {
+    let message = format!(
+        "The existing receipt for tool '{}' could not be confirmed. Its execution outcome is unknown.",
+        request.tool_name
+    );
+    let side_effects_maybe = request.may_have_side_effects();
+    if error_kind == astra_core::ErrorKind::Cancelled.as_str() {
+        return astra_tools::cancelled_tool_result_without_receipt(message, side_effects_maybe);
+    }
+    let mut result =
+        astra_tools::ToolResult::error(message.clone()).with_execution_outcome_unknown();
+    let fields = result.metadata.get_or_insert_default();
+    fields.insert("status".into(), json!("failed"));
+    fields.insert("error_kind".into(), json!(error_kind));
+    fields.insert("executed".into(), Value::Null);
+    fields.insert("side_effects_maybe".into(), json!(side_effects_maybe));
+    let mut output = fields.clone();
+    output.insert("error".into(), json!(message));
+    result.output = Value::Object(output).to_string();
+    result
+}
+
+fn capacity_wait_failure(
+    name: &str,
+    error: astra_turn_core::parallel_tool_exec::ToolPermitError,
+    run_deadline: Option<std::time::Instant>,
+) -> astra_tools::ToolResult {
+    use astra_core::ErrorKind;
+
+    let (kind, retryable) = match error {
+        ToolPermitError::Cancelled => return astra_tools::cancelled_tool_result(name, false),
+        ToolPermitError::DeadlineExceeded => {
+            if let Some(result) = astra_tools::dispatch_deadline_result(run_deadline, false) {
+                return result.with_execution_not_started();
+            }
+            (ErrorKind::ToolTimeout, false)
+        }
+        ToolPermitError::AdmissionClosed => (ErrorKind::ResourceLimit, true),
+    };
+    let mut fields = Map::from_iter([
+        ("status".into(), Value::String("failed".into())),
+        ("error_kind".into(), Value::String(kind.as_str().into())),
+        ("side_effects_maybe".into(), Value::Bool(false)),
+        ("retryable".into(), Value::Bool(retryable)),
+    ]);
+    astra_tools::execution_outcome::insert_not_executed_fact(&mut fields);
+    let mut output = fields.clone();
+    output.insert("error".into(), Value::String(error.to_string()));
+    astra_tools::ToolResult {
+        output: Value::Object(output).to_string(),
+        metadata: Some(fields),
+        is_error: true,
+        exit_semantics: None,
     }
 }
 
@@ -1871,6 +2118,7 @@ impl RuntimeToolExecutor {
         request: &ToolExecutionRequest,
         prepared: Option<&astra_mcp::PreparedMcpToolCall>,
         cancel_token: Option<&CancellationToken>,
+        may_have_effects: bool,
     ) -> astra_tools::ToolResult {
         let name = request.tool_name.as_str();
         let args = &request.args;
@@ -1897,6 +2145,11 @@ impl RuntimeToolExecutor {
         } else {
             None
         };
+        // A prepared MCP call owns the resolved provider policy, including
+        // when invoked through the dynamic-tool adapter.
+        let may_have_effects = prepared.as_ref().map_or(may_have_effects, |call| {
+            call.policy().effect != ResolvedToolEffect::ReadOnly
+        });
         let mut interaction_response: Option<ProviderInteractionResponse> = None;
         let mut seen_interaction_ids = HashSet::new();
         loop {
@@ -1965,9 +2218,11 @@ impl RuntimeToolExecutor {
                             "Agent Binding MCP tool '{name}' failed on server '{}': {error}",
                             agent_binding_mcp.server_name()
                         )),
-                        error.side_effects_maybe()
+                        error.outcome_unknown()
                             || (prior_dispatch && !error.provider_acknowledged()),
                         error.is_timeout(),
+                        error.json_rpc_code(),
+                        may_have_effects,
                     )
                 })
             } else {
@@ -1997,14 +2252,18 @@ impl RuntimeToolExecutor {
                         )
                     })
                     .map_err(|error| {
-                        let error = astra_mcp::McpError::Service(error.into_service_error());
+                        let error = error.into_service_error();
+                        let detail = astra_mcp::format_service_error(&error);
+                        let error = astra_mcp::McpError::Service(error);
                         mcp_call_error_result(
                             super::runtime_mcp::redact_mcp_error_text(&format!(
-                                "MCP tool '{name}' failed: {error}"
+                                "MCP tool '{name}' failed: {detail}"
                             )),
-                            error.side_effects_maybe()
+                            error.outcome_unknown()
                                 || (prior_dispatch && !error.provider_acknowledged()),
                             error.is_timeout(),
+                            error.json_rpc_code(),
+                            may_have_effects,
                         )
                     })
             };
@@ -2065,7 +2324,12 @@ impl RuntimeToolExecutor {
                                     .to_string(),
                                 true,
                                 true,
+                                None,
+                                may_have_effects,
                             ));
+                        }
+                        ProviderInteractionDecision::DeliveryFailed(failure) => {
+                            return mcp_interaction_error_result(failure.to_string());
                         }
                         ProviderInteractionDecision::Error(error) => {
                             return mcp_interaction_error_result(format!(
@@ -2075,7 +2339,13 @@ impl RuntimeToolExecutor {
                     });
                 }
                 outcome => {
-                    let result = tool_result_from_provider_outcome(outcome);
+                    let mut result = tool_result_from_provider_outcome(outcome);
+                    if result.is_error && !requires_interaction {
+                        result
+                            .metadata
+                            .get_or_insert_default()
+                            .insert("side_effects_maybe".into(), Value::Bool(may_have_effects));
+                    }
                     return mark_mcp_call_dispatched(if requires_interaction {
                         // Invalid interaction metadata is a local protocol failure,
                         // not a provider-authored terminal tool failure.
@@ -3228,6 +3498,19 @@ impl RuntimeToolExecutor {
         self
     }
 
+    fn invocation_deadline(
+        &self,
+        control: Option<RuntimeControlInvocationKind>,
+    ) -> Option<std::time::Instant> {
+        self.admitted_execution_deadline.map(|deadline| {
+            if control == Some(RuntimeControlInvocationKind::WorkSettlement) {
+                deadline.monotonic_deadline()
+            } else {
+                deadline.monotonic_work_deadline()
+            }
+        })
+    }
+
     pub fn with_admitted_execution_deadline(
         mut self,
         deadline: Option<astra_services::runs::ExecutionDeadlineAuthority>,
@@ -3634,9 +3917,7 @@ impl RuntimeToolExecutor {
             name,
             args,
         );
-        request.policy.admission_deadline = self
-            .admitted_execution_deadline
-            .map(|deadline| deadline.monotonic_work_deadline());
+        request.policy.admission_deadline = self.invocation_deadline(None);
         request.policy.execution_deadline_unix_ms = self
             .admitted_execution_deadline
             .map(|deadline| deadline.work_deadline_unix_ms);
@@ -3690,9 +3971,7 @@ impl RuntimeToolExecutor {
         let mut request = self
             .execution_binding
             .tool_execution_request_for_invocation(identity, name, args);
-        request.policy.admission_deadline = self
-            .admitted_execution_deadline
-            .map(|deadline| deadline.monotonic_work_deadline());
+        request.policy.admission_deadline = self.invocation_deadline(None);
         request.policy.execution_deadline_unix_ms = self
             .admitted_execution_deadline
             .map(|deadline| deadline.work_deadline_unix_ms);
@@ -3964,6 +4243,7 @@ impl RuntimeToolExecutor {
                 Option<astra_server_types::edge_connection_pool::ProviderStageDispatchBinding>,
             >,
         >,
+        batch: Option<&mut ConcurrentToolDispatch>,
     ) -> GovernableRuntimeToolResult {
         if runtime_control_kind.is_some_and(|kind| kind.tool_name() != name) {
             return GovernableRuntimeToolResult::completed(
@@ -4010,13 +4290,7 @@ impl RuntimeToolExecutor {
             // Edge execution ceiling; no later policy may widen it.
             request.workspace.authority = WorkspaceAuthority::ReadOnly;
         }
-        if runtime_control_kind
-            == Some(astra_turn_core::tool::deferred_activation::RuntimeControlInvocationKind::WorkSettlement)
-        {
-            request.policy.admission_deadline = self
-                .admitted_execution_deadline
-                .map(|deadline| deadline.monotonic_deadline());
-        }
+        request.policy.admission_deadline = self.invocation_deadline(runtime_control_kind);
         // This path owns the full durable admission/route state machine. Keep
         // that large future out of the caller future's inline state: server
         // SSE runs on a bounded Tokio worker stack, and embedding all route
@@ -4026,6 +4300,7 @@ impl RuntimeToolExecutor {
             self.cancel_token.clone(),
             durable_dispatch_admission,
             delegation_model_admission.and_then(|prepared| prepared.preparation.clone()),
+            batch,
         ))
         .await
     }
@@ -4184,6 +4459,7 @@ impl RuntimeToolExecutor {
             effective_cancel_token,
             None,
             None,
+            None,
         ))
         .await;
         let governed = govern_runtime_tool_result(deferred.result, false);
@@ -4269,6 +4545,7 @@ impl RuntimeToolExecutor {
         delegation_preparation: Option<
             crate::server::tool_invocation_runtime::InvocationPreparationProbe,
         >,
+        mut batch: Option<&mut ConcurrentToolDispatch>,
     ) -> GovernableRuntimeToolResult {
         // Never trust a caller-constructed or replayed request carrier. Only
         // the Execute disposition below may install the epoch returned by
@@ -4282,10 +4559,12 @@ impl RuntimeToolExecutor {
         // binding here used to reject every Attempt-role capability forever
         // once a session had ever used Work, even when run_next_work_item
         // correctly returned complete/no item.
-        // Cancellation before the durable prepare boundary is known not to
-        // have dispatched and must not leave a stranded ledger row.
-        if let Some(token) = cancel_token.as_ref()
-            && token.is_cancelled()
+        // Batch calls arbitrate cancellation at admission below so an exact
+        // invocation already in the ledger can still return its receipt.
+        if batch.is_none()
+            && cancel_token
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
         {
             return GovernableRuntimeToolResult::completed(
                 self.tool_execution_service
@@ -4347,6 +4626,9 @@ impl RuntimeToolExecutor {
             Err(result) => return GovernableRuntimeToolResult::completed(result),
         };
         let mut dispatch_rejection = None;
+        use crate::server::tool_invocation_runtime::{
+            InvocationPreparationProbe, RuntimeToolInvocationLedger,
+        };
         let durable_invocation = if request.policy.permission_grant.is_some() && !is_observation {
             let identity = match astra_turn_types::ToolInvocationIdentity::new(
                 &request.user_id,
@@ -4381,126 +4663,187 @@ impl RuntimeToolExecutor {
                     .map(|_| ())
                     .map_err(|error| error.to_string())
             };
-            let preparation = if let Some(
-                crate::server::tool_invocation_runtime::InvocationPreparationProbe::Existing(
-                    record,
-                ),
-            ) = delegation_preparation.as_ref()
-            {
-                let fingerprint = match self.delegation_fingerprint(
-                    &request.tool_name,
-                    &request.args,
-                    &record.decision.decision_id,
-                ) {
-                    Ok(fingerprint) => fingerprint,
-                    Err(_) => {
-                        return GovernableRuntimeToolResult::completed(
-                            tool_invocation_decision_rejected_result(
-                                "delegation replay has no matching tool contract".to_string(),
-                            ),
-                        );
+            let (fingerprint, durable_decision) =
+                if let Some(InvocationPreparationProbe::Existing(record)) =
+                    delegation_preparation.as_ref()
+                {
+                    let fingerprint = match self.delegation_fingerprint(
+                        &request.tool_name,
+                        &request.args,
+                        &record.decision.decision_id,
+                    ) {
+                        Ok(fingerprint) => fingerprint,
+                        Err(_) => {
+                            return GovernableRuntimeToolResult::completed(
+                                tool_invocation_decision_rejected_result(
+                                    "delegation replay has no matching tool contract".to_string(),
+                                ),
+                            );
+                        }
+                    };
+                    (fingerprint, None)
+                } else {
+                    let route = self.tool_execution_service.routing_decision(&request);
+                    request.policy.work_attribution =
+                        self.work_invocation_attribution(&request, route);
+                    let decision =
+                    match super::tool_invocation_decision::ToolInvocationDecisionSnapshot::resolve(
+                        &request,
+                        route,
+                        self.tool_execution_service.tool_registry(),
+                    ) {
+                        Ok(decision) => decision,
+                        Err(error) => {
+                            return GovernableRuntimeToolResult::completed(
+                                tool_invocation_decision_rejected_result(error.to_string()),
+                            );
+                        }
+                    };
+                    match decision.fingerprint(&request.args).and_then(|fingerprint| {
+                        decision
+                            .durable()
+                            .map(|decision| (fingerprint, Some(decision)))
+                    }) {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            return GovernableRuntimeToolResult::completed(
+                                astra_tools::ToolResult::error(
+                                    json!({
+                                        "status": "failed",
+                                        "error": error.to_string(),
+                                        "error_kind": astra_core::ErrorKind::ToolBinding.as_str(),
+                                        "retryable": false,
+                                    })
+                                    .to_string(),
+                                ),
+                            );
+                        }
                     }
                 };
-                ledger
-                    .prepare_for_execution_with_probe(
-                        &identity,
-                        &fingerprint,
-                        delegation_preparation.expect("existing probe"),
-                        None,
-                        validate,
+            // Use the same hot lookup that prepare would have done.
+            // It releases the connection before the capacity wait and
+            // lets an existing receipt bypass capacity altogether.
+            let mut probe = delegation_preparation;
+            if let Some(batch) = batch.as_deref_mut()
+                && probe.is_none()
+                && check_tool_admission(cancel_token.as_deref(), batch.cutoffs(&request).0).is_ok()
+            {
+                probe = match batch
+                    .read_receipt(
+                        &request,
+                        cancel_token.as_deref(),
+                        Box::pin(ledger.probe_for_prepare(&identity, &fingerprint)),
                     )
                     .await
-            } else {
-                let route = self.tool_execution_service.routing_decision(&request);
-                request.policy.work_attribution = self.work_invocation_attribution(&request, route);
-                let decision = match crate::server::tool_invocation_decision::ToolInvocationDecisionSnapshot::resolve(
-                &request,
-                route,
-                self.tool_execution_service.tool_registry(),
-            ) {
-                Ok(decision) => decision,
-                Err(error) => {
-                    return GovernableRuntimeToolResult::completed(
-                        tool_invocation_decision_rejected_result(error.to_string()),
-                    );
-                }
-            };
-                let fingerprint = match decision.fingerprint(&request.args) {
-                    Ok(fingerprint) => fingerprint,
-                    Err(error) => {
-                        return GovernableRuntimeToolResult::completed(
-                            astra_tools::ToolResult::error(
-                                serde_json::json!({
-                                    "status": "failed",
-                                    "error": error.to_string(),
-                                    "error_kind": astra_core::ErrorKind::ToolBinding.as_str(),
-                                    "retryable": false,
-                                })
-                                .to_string(),
-                            ),
-                        );
-                    }
-                };
-                let durable_decision = match decision.durable() {
-                    Ok(decision) => decision,
-                    Err(error) => {
-                        return GovernableRuntimeToolResult::completed(
-                            astra_tools::ToolResult::error(
-                                serde_json::json!({
-                                    "status": "failed",
-                                    "error": error.to_string(),
-                                    "error_kind": astra_core::ErrorKind::ToolBinding.as_str(),
-                                    "retryable": false,
-                                })
-                                .to_string(),
-                            ),
-                        );
-                    }
-                };
-                // A hot-probe miss is not absence: compaction may have moved
-                // a terminal result to the archive. Only an archive-aware
-                // lookup may prove an expired call was never reserved.
-                let delegation_preparation = if let Some(rejection) =
-                    request.policy.dispatch_deadline_rejection()
                 {
-                    let probe = match delegation_preparation {
-                        Some(probe @ crate::server::tool_invocation_runtime::InvocationPreparationProbe::Existing(_)) => probe,
-                        _ => match ledger.get(&identity).await {
-                            Ok(Some(record)) => crate::server::tool_invocation_runtime::InvocationPreparationProbe::Existing(Box::new(record)),
-                            Ok(None) => return GovernableRuntimeToolResult::completed(rejection),
-                            Err(error) => return GovernableRuntimeToolResult::completed(
-                                crate::server::tool_invocation_runtime::ledger_unavailable_result(
-                                    &identity, error,
-                                ),
+                    Ok(Ok(probe)) => Some(probe),
+                    Err(result) => return GovernableRuntimeToolResult::completed(result),
+                    Ok(Err(error)) => {
+                        return GovernableRuntimeToolResult::completed_with_dispatch_control(
+                            crate::server::tool_invocation_runtime::ledger_unavailable_result(
+                                &identity, &error,
                             ),
-                        },
-                    };
-                    Some(probe)
-                } else {
-                    delegation_preparation
+                            dispatch_control_for_invocation_error(&error),
+                        );
+                    }
                 };
-                match delegation_preparation {
-                    Some(probe) => {
-                        ledger
-                            .prepare_for_execution_with_probe(
+            }
+            let rejection = if matches!(probe, Some(InvocationPreparationProbe::Existing(_))) {
+                None
+            } else if let Some(batch) = batch.as_deref_mut() {
+                batch.acquire(&request, cancel_token.as_deref()).await.err()
+            } else {
+                request.policy.dispatch_deadline_rejection()
+            };
+            // A hot miss does not establish absence. Reuse the existing
+            // archive-aware recovery on denied admission, without
+            // creating a Prepared row for a fresh call that cannot run.
+            if let Some(rejection) = rejection {
+                // Keep the database future out of the surrounding tool future.
+                let lookup = Box::pin(ledger.get(&identity));
+                let retained = if let Some(batch) = batch.as_deref_mut() {
+                    let error_kind = rejection
+                        .metadata
+                        .as_ref()
+                        .and_then(|fields| fields.get("error_kind"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(astra_core::ErrorKind::Unknown.as_str());
+                    read_interrupted_invocation_receipt(
+                        &request,
+                        error_kind,
+                        batch.receipt_deadline(),
+                        with_invocation_receipt_permit(lookup),
+                    )
+                    .await
+                } else {
+                    lookup.await.map_err(|error| {
+                        crate::server::tool_invocation_runtime::ledger_unavailable_result(
+                            &identity, error,
+                        )
+                    })
+                };
+                probe = Some(match retained {
+                    Ok(Some(record)) => InvocationPreparationProbe::Existing(Box::new(record)),
+                    Ok(None) => return GovernableRuntimeToolResult::completed(rejection),
+                    Err(result) => return GovernableRuntimeToolResult::completed(result),
+                });
+            }
+            let preparation = match probe {
+                Some(probe) => {
+                    let preparation = Box::pin(async {
+                        let record = match ledger
+                            .prepare_record_from_probe(
                                 &identity,
                                 &fingerprint,
                                 probe,
-                                Some(&durable_decision),
-                                validate,
+                                durable_decision.as_ref(),
                             )
                             .await
+                        {
+                            Ok(record) => record,
+                            Err(error) => return Ok(Err(error)),
+                        };
+                        // A missing probe can lose the prepare race to an
+                        // already dispatched invocation. Use the returned record.
+                        if record.state == astra_turn_types::ToolInvocationState::Dispatched
+                            && let Some(batch) = batch.as_deref_mut()
+                        {
+                            let refresh = ledger.reconcile_expired_dispatch(&identity);
+                            let refresh = batch
+                                .read_receipt(&request, cancel_token.as_deref(), refresh)
+                                .await?;
+                            let replay =
+                                RuntimeToolInvocationLedger::dispatched_replay(record, refresh);
+                            Ok(replay)
+                        } else {
+                            let disposition = ledger
+                                .prepared_record_disposition(&identity, record, validate)
+                                .await;
+                            Ok(disposition)
+                        }
+                    })
+                    .await;
+                    match preparation {
+                        Ok(result) => result,
+                        Err(result) => {
+                            // Only the refresh of an observed dispatch can be interrupted here.
+                            return GovernableRuntimeToolResult::completed_with_dispatch_control(
+                                result,
+                                RuntimeToolDispatchControl::FailedClosed {
+                                    reason: "dispatched predecessor has no confirmed outcome"
+                                        .into(),
+                                },
+                            );
+                        }
                     }
-                    None => {
-                        ledger
-                            .prepare_for_execution(
-                                &identity,
-                                &fingerprint,
-                                &durable_decision,
-                                validate,
-                            )
-                            .await
-                    }
+                }
+                None => {
+                    let decision = durable_decision
+                        .as_ref()
+                        .expect("new invocation requires a decision");
+                    ledger
+                        .prepare_for_execution(&identity, &fingerprint, decision, validate)
+                        .await
                 }
             };
             let frozen_decision = match preparation {
@@ -4534,6 +4877,9 @@ impl RuntimeToolExecutor {
                     );
                 }
             };
+            if let Some(batch) = batch.as_deref_mut() {
+                dispatch_rejection = batch.acquire(&request, cancel_token.as_deref()).await.err();
+            }
             let frozen = match crate::server::tool_invocation_decision::ToolInvocationDecisionSnapshot::from_durable(&frozen_decision) {
                 Ok(frozen) => frozen,
                 Err(error) => {
@@ -4647,10 +4993,6 @@ impl RuntimeToolExecutor {
             let admitted_control_epoch = durable_dispatch_admission
                 .as_ref()
                 .map(|admission| admission.expected_control_epoch);
-            // Preparation can cross the cutoff. Retain the refusal through
-            // the existing claim/completion owner, so Prepared never strands
-            // and replay observes the same executed=false terminal outcome.
-            dispatch_rejection = request.policy.dispatch_deadline_rejection();
             match ledger
                 .dispatch_prepared_with_admission(&identity, durable_dispatch_admission)
                 .await
@@ -4720,6 +5062,11 @@ impl RuntimeToolExecutor {
                 }
             }
         } else {
+            if let Some(batch) = batch.as_deref_mut()
+                && let Err(result) = batch.acquire(&request, cancel_token.as_deref()).await
+            {
+                return GovernableRuntimeToolResult::completed(result);
+            }
             None
         };
 
@@ -4748,9 +5095,13 @@ impl RuntimeToolExecutor {
                 .map(|(ledger, identity, _, owner_id, _, _)| {
                     ledger.start_lease_heartbeat(identity.clone(), owner_id.clone())
                 });
-        let mut executed = if let Some(mut result) =
-            dispatch_rejection.or_else(|| request.policy.dispatch_deadline_rejection())
-        {
+        // Preparation and durable claims can cross the cutoff. Settle through
+        // the existing completion owner without entering the transport.
+        let dispatch_rejection = dispatch_rejection.or_else(|| match batch.as_deref() {
+            Some(batch) => batch.dispatch_rejection(&request, cancel_token.as_deref()),
+            None => request.policy.dispatch_deadline_rejection(),
+        });
+        let mut executed = if let Some(mut result) = dispatch_rejection {
             let boundary =
                 crate::server::tool_route_boundary::ToolRouteBoundary::new(request, route);
             boundary
@@ -4762,7 +5113,7 @@ impl RuntimeToolExecutor {
                 duration_ms: 0,
             }
         } else {
-            execute_tool_route_before_completion_events(&route_context, request, route).await
+            execute_tool_route_before_completion_events(&route_context, request, route, batch).await
         };
         // This field is reserved for the runtime argument-preflight branch
         // above. Tool handlers and callback results cannot claim that their
@@ -6052,7 +6403,12 @@ impl ServerLocalToolTransport<crate::server::tool_local_transport::RuntimeToolEx
                 Err(ServerWorkspaceAuthorityError::RecursiveRunScript) => unreachable!(),
             };
             let result = self
-                .execute_mcp_tool(request, prepared.as_ref(), cancel_token)
+                .execute_mcp_tool(
+                    request,
+                    prepared.as_ref(),
+                    cancel_token,
+                    mcp_effect != ResolvedToolEffect::ReadOnly,
+                )
                 .await;
             let result = finalize_mcp_workspace_effect(
                 &self.workspace_root,
@@ -6230,31 +6586,42 @@ fn tool_result_from_provider_outcome(outcome: ProviderCallOutcome) -> astra_tool
 
 fn mcp_call_error_result(
     message: String,
-    side_effects_maybe: bool,
+    outcome_unknown: bool,
     timed_out: bool,
+    json_rpc_code: Option<i64>,
+    may_have_effects: bool,
 ) -> astra_tools::ToolResult {
+    let side_effects_maybe = outcome_unknown || (json_rpc_code.is_some() && may_have_effects);
+    let kind = if timed_out {
+        astra_core::ErrorKind::ToolTimeout
+    } else if let Some(code) = json_rpc_code {
+        astra_mcp::json_rpc_error_kind(code)
+    } else {
+        astra_core::ErrorKind::StreamTransport
+    };
     let mut result = astra_tools::ToolResult::error(message);
     result.metadata = Some(Map::from_iter([
         ("status".to_string(), Value::String("failed".to_string())),
         (
             "error_kind".to_string(),
-            Value::String(
-                if timed_out {
-                    astra_core::ErrorKind::ToolTimeout
-                } else {
-                    astra_core::ErrorKind::StreamTransport
-                }
-                .as_str()
-                .to_string(),
-            ),
+            Value::String(kind.as_str().to_string()),
         ),
         (
             "side_effects_maybe".to_string(),
             Value::Bool(side_effects_maybe),
         ),
-        ("retryable".to_string(), Value::Bool(!side_effects_maybe)),
+        (
+            "retryable".to_string(),
+            Value::Bool(!side_effects_maybe && kind.is_retryable()),
+        ),
     ]));
-    if side_effects_maybe {
+    if let Some(code) = json_rpc_code {
+        result
+            .metadata
+            .get_or_insert_default()
+            .insert("mcp_rpc_error".to_string(), json!({"code": code}));
+    }
+    if outcome_unknown {
         result.with_execution_outcome_unknown()
     } else {
         result
@@ -6311,6 +6678,12 @@ fn tool_result_from_provider_payload(
             .metadata
             .get_or_insert_with(Map::new)
             .insert("structuredContent".to_string(), structured_content);
+    }
+    if payload.structured_content_truncated {
+        tool_result
+            .metadata
+            .get_or_insert_with(Map::new)
+            .insert("structuredContentTruncated".to_string(), Value::Bool(true));
     }
     if let Some(protocol_metadata) = payload.protocol_metadata {
         let encoded = protocol_metadata.to_string().into_bytes();
@@ -6594,6 +6967,7 @@ pub(crate) mod tests {
                 None,
                 false,
                 None,
+                None,
             )
             .await;
 
@@ -6779,13 +7153,79 @@ pub(crate) mod tests {
 
     #[test]
     fn mcp_timeout_result_is_non_retryable_unknown_outcome_evidence() {
-        let result = mcp_call_error_result("MCP timed out".to_string(), true, true);
+        let result = mcp_call_error_result("MCP timed out".to_string(), true, true, None, true);
         let metadata = result.metadata.as_ref().unwrap();
 
         assert!(result.is_error);
         assert_eq!(metadata["error_kind"], "tool_timeout");
         assert_eq!(metadata["side_effects_maybe"], true);
         assert_eq!(metadata["retryable"], false);
+    }
+
+    #[test]
+    fn mcp_error_recovery_distinguishes_rpc_failure_from_lost_outcome() {
+        use astra_core::{ErrorKind, ToolFailureCause};
+
+        for (code, kind, cause) in [
+            (
+                -32602,
+                ErrorKind::ToolInvalidArgs,
+                ToolFailureCause::InvalidArguments,
+            ),
+            (-32601, ErrorKind::Unknown, ToolFailureCause::Unknown),
+            (
+                -32600,
+                ErrorKind::InvalidRequest,
+                ToolFailureCause::InvalidArguments,
+            ),
+            (-32603, ErrorKind::Unknown, ToolFailureCause::Unknown),
+        ] {
+            let result =
+                mcp_call_error_result("provider failure".into(), false, false, Some(code), false);
+            let fields = result.metadata.as_ref().unwrap();
+            assert_eq!(fields["error_kind"], kind.as_str());
+            assert_eq!(fields["mcp_rpc_error"]["code"], code);
+            let evidence =
+                astra_tools::execution_outcome::execution_recovery_evidence(Some(fields)).unwrap();
+            assert_eq!(evidence.cause, cause);
+            assert!(!evidence.retryable);
+        }
+
+        let lost = mcp_call_error_result("transport lost".into(), true, false, None, true);
+        let evidence =
+            astra_tools::execution_outcome::execution_recovery_evidence(lost.metadata.as_ref())
+                .unwrap();
+        assert_eq!(evidence.kind, ErrorKind::StreamTransport);
+        assert_eq!(evidence.cause, ToolFailureCause::OutcomeUnknown);
+        assert!(!evidence.retryable);
+
+        let side_effect_free =
+            mcp_call_error_result("transport lost".into(), false, false, None, false);
+        let evidence = astra_tools::execution_outcome::execution_recovery_evidence(
+            side_effect_free.metadata.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(evidence.cause, ToolFailureCause::TransientTransport);
+        assert!(evidence.retryable);
+
+        let uncertain_rpc =
+            mcp_call_error_result("provider uncertain".into(), true, false, Some(-32602), true);
+        let evidence = astra_tools::execution_outcome::execution_recovery_evidence(
+            uncertain_rpc.metadata.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(evidence.kind, ErrorKind::ToolInvalidArgs);
+        assert_eq!(evidence.cause, ToolFailureCause::OutcomeUnknown);
+        assert!(!evidence.retryable);
+
+        let partial =
+            mcp_call_error_result("provider failure".into(), false, false, Some(-32603), true);
+        let fields = partial.metadata.as_ref().unwrap();
+        assert_eq!(fields["side_effects_maybe"], true);
+        assert!(!astra_tools::execution_outcome::outcome_is_unknown(Some(
+            fields
+        )));
+        assert_eq!(partial.output, "provider failure");
     }
 
     fn semantic_read_test_condition(revision: &str) -> astra_turn_types::SemanticReadCondition {
@@ -7019,6 +7459,7 @@ pub(crate) mod tests {
             ProviderCallPayload {
                 text: "created file".to_string(),
                 structured_content: Some(structured_content),
+                structured_content_truncated: false,
                 protocol_metadata: None,
             },
             false,
@@ -7034,6 +7475,72 @@ pub(crate) mod tests {
         assert_eq!(
             event["structuredContent"]["artifacts"][0]["artifact_id"],
             "artifact_file_1"
+        );
+    }
+
+    #[test]
+    fn mcp_oversized_structured_result_keeps_artifacts_and_marks_truncation() {
+        let result = tool_result_from_mcp_tool_call_result(McpToolCallResult {
+            output: "created file".into(),
+            structured_content: Some(json!({
+                "a": (0..2_000).map(|i| format!("value_{i:04}_{}", "x".repeat(60))).collect::<Vec<_>>(),
+                "artifacts": [{"artifact_id":"artifact_file_1", "type":"file", "data":{"file_id":"file_1"}}],
+                "details": "x".repeat(200_000),
+            })),
+            protocol_metadata: None,
+            is_error: false,
+        });
+        assert_eq!(result.output, "created file");
+        let metadata = result.metadata.as_ref().unwrap();
+        assert_eq!(metadata["structuredContentTruncated"], true);
+        assert_eq!(
+            metadata["structuredContent"]["artifacts"][0]["artifact_id"],
+            "artifact_file_1"
+        );
+        let (exec, _dir) = test_executor();
+        let request =
+            exec.tool_execution_request("mcp__moi__write_file", &json!({"_tool_call_id":"call-1"}));
+        let event =
+            crate::server::tool_route_boundary::tool_call_end_event(&request, &result, 7).unwrap();
+        assert_eq!(event["structuredContentTruncated"], true);
+        assert_eq!(event["artifacts"][0]["artifact_id"], "artifact_file_1");
+    }
+
+    #[tokio::test]
+    async fn mcp_dense_result_does_not_require_an_artifact_store_to_complete() {
+        let (exec, _dir) = test_executor();
+        let identity = astra_turn_types::ToolInvocationIdentity::new(
+            "user",
+            "session",
+            "run",
+            "turn",
+            "call-dense",
+        )
+        .unwrap();
+        let result = tool_result_from_mcp_tool_call_result(McpToolCallResult {
+            output: "query complete".into(),
+            structured_content: Some(json!({
+                "a": vec!["x"; 10_000],
+                "field": "operation",
+                "artifacts": [{"artifact_id":"artifact_file_1", "type":"file", "data":{"file_id":"file_1"}}],
+            })),
+            protocol_metadata: None,
+            is_error: false,
+        });
+        let governed = govern_runtime_tool_result(result, false).into_inner();
+        let attached = exec
+            .attach_governed_result_artifact_if_needed(&identity, governed)
+            .await;
+        assert!(!attached.is_error);
+        let metadata = attached.metadata.as_ref().unwrap();
+        assert_eq!(metadata["structuredContentTruncated"], true);
+        assert_eq!(metadata["structuredContent"]["field"], "operation");
+        assert_eq!(
+            metadata["structuredContent"]["artifacts"][0]["artifact_id"],
+            "artifact_file_1"
+        );
+        assert!(
+            !metadata.contains_key(astra_turn_types::TOOL_INVOCATION_RESULT_ARTIFACT_METADATA_KEY)
         );
     }
 
@@ -9445,6 +9952,132 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn stalled_invocation_receipt_preserves_the_interruption_cause() {
+        use astra_core::ErrorKind;
+        use tokio::time::{Instant, timeout};
+
+        let (executor, _dir) = test_executor();
+        for kind in [
+            ErrorKind::Cancelled,
+            ErrorKind::ToolTimeout,
+            ErrorKind::BudgetExhausted,
+        ] {
+            let mut request = executor.tool_execution_request("list_dir", &json!({"path": "."}));
+            let cutoff = Instant::now() + Duration::from_millis(10);
+            if kind == ErrorKind::BudgetExhausted {
+                request.policy.admission_deadline = Some(cutoff.into_std());
+            }
+            let mut batch =
+                ConcurrentToolDispatch::new((kind == ErrorKind::ToolTimeout).then_some(cutoff));
+            let cancel = CancellationToken::new();
+            let read = batch.read_receipt(
+                &request,
+                Some(&cancel),
+                std::future::pending::<Result<(), std::convert::Infallible>>(),
+            );
+            tokio::pin!(read);
+            assert!(futures_util::poll!(read.as_mut()).is_pending());
+            if kind == ErrorKind::Cancelled {
+                cancel.cancel();
+            }
+            let failure = timeout(Duration::from_secs(1), read)
+                .await
+                .expect("a stalled read must not hold up an interrupted turn")
+                .expect_err("the receipt remained unconfirmed");
+            let output: Value = serde_json::from_str(&failure.output).unwrap();
+            let fields = failure.metadata.unwrap();
+            for envelope in [&output, &Value::Object(fields)] {
+                assert_eq!(envelope["error_kind"], kind.as_str());
+                assert_eq!(envelope["execution_fact"], "unknown");
+                assert_eq!(envelope["side_effects_maybe"], false);
+                assert_eq!(envelope["retryable"], false);
+                assert!(envelope.get("execution_started").is_none());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interrupted_receipt_reads_share_one_recovery_window() {
+        use astra_core::ErrorKind;
+        use tokio::time::{Instant, sleep, timeout_at};
+
+        let (executor, _dir) = test_executor();
+        let request = executor.tool_execution_request("list_dir", &json!({"path": "."}));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut batch = ConcurrentToolDispatch::new(None);
+        let start = Instant::now();
+        let first_read = batch
+            .read_receipt(&request, Some(&cancel), async {
+                sleep(Duration::from_millis(200)).await;
+                Ok::<_, std::convert::Infallible>("hot miss")
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_read, "hot miss");
+
+        let recovery = read_interrupted_invocation_receipt(
+            &request,
+            ErrorKind::Cancelled.as_str(),
+            batch.receipt_deadline(),
+            std::future::pending::<Result<(), std::convert::Infallible>>(),
+        );
+        let failure = timeout_at(start + Duration::from_millis(300), recovery).await;
+        assert!(
+            failure
+                .expect("the follow-up must use the original allowance")
+                .is_err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_receipt_lookup_stops_without_polling_storage_at_cutoff() {
+        let (executor, _dir) = test_executor();
+        let request = executor.tool_execution_request("list_dir", &json!({"path": "."}));
+        let _occupied = invocation_receipt_read_limit()
+            .acquire_many(max_concurrent_tool_executions().max(1).try_into().unwrap())
+            .await
+            .unwrap();
+        let cutoff = tokio::time::Instant::now() + Duration::from_millis(10);
+        let mut batch = ConcurrentToolDispatch::new(Some(cutoff));
+        let lookup = std::future::poll_fn::<Result<(), std::convert::Infallible>, _>(|_| {
+            panic!("a receipt read without capacity must not poll storage")
+        });
+        let result = tokio::time::timeout(
+            Duration::from_millis(300),
+            batch.read_receipt(&request, None, lookup),
+        )
+        .await
+        .expect("receipt queueing shares the interruption allowance")
+        .expect_err("unconfirmed receipt");
+        let fields = result.metadata.unwrap();
+        assert_eq!(fields["error_kind"], "tool_timeout");
+        assert_eq!(fields["execution_fact"], "unknown");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_tool_permit_cannot_start_a_transport_after_step_cutoff() {
+        let (executor, _dir) = test_executor();
+        let request = executor.tool_execution_request("list_dir", &json!({"path": "."}));
+        let cutoff = tokio::time::Instant::now() + Duration::from_millis(10);
+        let mut batch = ConcurrentToolDispatch::new(Some(cutoff));
+        batch.acquire(&request, None).await.unwrap();
+        let route = executor.tool_execution_service.routing_decision(&request);
+        let boundary = crate::server::tool_route_boundary::ToolRouteBoundary::new(request, route);
+        tokio::time::advance(Duration::from_millis(11)).await;
+
+        let result = executor
+            .tool_execution_service
+            .execute_boundary_with_cancel(&boundary, &executor, None, Some(&mut batch))
+            .await;
+        let fields = result.result.metadata.unwrap();
+        assert_eq!(fields["error_kind"], "tool_timeout");
+        assert_eq!(fields["execution_fact"], "not_executed");
+        assert!(!batch.dispatched());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn expired_dispatch_is_settled_once_and_replayed_without_execution() {
         let (mut exec, dir) = test_executor();
         exec.enable_durable_invocations();
@@ -9820,6 +10453,7 @@ pub(crate) mod tests {
                             expected_execution_binding_generation: None,
                         }),
                         supplied_miss.then_some(probe),
+                        None,
                     )
                     .await;
                 assert!(replay.pending.is_none());
@@ -9915,6 +10549,7 @@ pub(crate) mod tests {
             let outcome = exec
                 .execute_invocation_before_governance(
                     "run", "chain", "call", name, args, None, None, None, None, kind, false, None,
+                    None,
                 )
                 .await;
             assert_eq!(
@@ -9947,6 +10582,7 @@ pub(crate) mod tests {
                 Some(RuntimeControlInvocationKind::WorkSettlement),
                 false,
                 None,
+                None,
             )
             .await;
         assert_eq!(
@@ -9975,6 +10611,7 @@ pub(crate) mod tests {
                 None,
                 Some(RuntimeControlInvocationKind::WorkSettlement),
                 false,
+                None,
                 None,
             )
             .await;
@@ -10144,7 +10781,7 @@ pub(crate) mod tests {
             },
         );
         let outcome = exec
-            .execute_request_before_governance(request, None, None, None)
+            .execute_request_before_governance(request, None, None, None, None)
             .await;
         assert!(outcome.result.is_error);
         assert!(outcome.result.output.contains("duplicated"));
@@ -14843,6 +15480,152 @@ pub(crate) mod tests {
         );
     }
 
+    fn assert_mcp_invalid_params(result: astra_tools::ToolResult) {
+        assert!(result.is_error, "{result:?}");
+        assert!(result.output.contains("Unsupported operation"));
+        let fields = result.metadata.as_ref().unwrap();
+        assert_eq!(fields["error_kind"], "tool_invalid_args");
+        assert_eq!(fields["mcp_rpc_error"]["code"], -32602);
+        assert_eq!(fields["retryable"], false);
+        let evidence = astra_tools::execution_outcome::execution_recovery_evidence(Some(fields))
+            .expect("typed recovery evidence");
+        assert_eq!(
+            evidence.cause,
+            astra_core::ToolFailureCause::InvalidArguments
+        );
+        assert!(!evidence.retryable);
+        let guidance = astra_turn_core::error_recovery::build_recovery_message_with_evidence(
+            "mcp__controlled__read",
+            &result.output,
+            evidence.kind,
+            &[],
+            Some(&evidence),
+        );
+        assert!(guidance.contains("Inspect the source error and tool contract"));
+        assert!(!guidance.contains("retryable transport failure"));
+    }
+
+    #[tokio::test]
+    async fn agent_binding_mcp_preserves_correlated_rpc_error_for_tool_recovery() {
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                assert_eq!(body["method"], "tools/call");
+                let data = if body["params"]["arguments"]["uncertain"] == true {
+                    json!({"execution_outcome": "unknown"})
+                } else {
+                    json!({"field": "operation", "allowed": ["list_issues"], "api_key": "fake-server-secret"})
+                };
+                axum::Json(json!({
+                    "jsonrpc": "2.0", "id": body["id"],
+                    "error": {"code": -32602, "message": "Unsupported operation", "data": data}
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut exec, _dir) = test_executor();
+        exec.set_request_scoped_mcp_schemas(vec![json!({
+            "type": "function", "function": {
+                "name": "mcp__controlled__read", "parameters": {"type": "object"}
+            }
+        })]);
+        exec.set_agent_binding_mcp(Arc::new(
+            crate::server::runtime_mcp::AgentBindingMcpRuntime::for_tests_at_endpoint(
+                "controlled",
+                &["mcp__controlled__read"],
+                &endpoint,
+            )
+            .with_test_workspace_effect(astra_turn_types::ResolvedToolEffect::ReadOnly),
+        ));
+        let mut request = exec.tool_execution_request("mcp__controlled__read", &json!({}));
+        request.tool_call_id = "call-rpc-invalid-params".into();
+        let result = <RuntimeToolExecutor as ServerLocalToolTransport<
+            crate::server::tool_local_transport::RuntimeToolExecutionResult,
+        >>::execute_server_local_tool(&exec, &request, None)
+        .await
+        .result;
+        assert!(result.output.contains("list_issues"), "{result:?}");
+        assert!(!result.output.contains("fake-server-secret"), "{result:?}");
+        assert_mcp_invalid_params(result);
+
+        let mut request =
+            exec.tool_execution_request("mcp__controlled__read", &json!({"uncertain": true}));
+        request.tool_call_id = "call-rpc-unknown-outcome".into();
+        let result = <RuntimeToolExecutor as ServerLocalToolTransport<
+            crate::server::tool_local_transport::RuntimeToolExecutionResult,
+        >>::execute_server_local_tool(&exec, &request, None)
+        .await
+        .result;
+        server.abort();
+
+        let fields = result.metadata.as_ref().unwrap();
+        assert_eq!(fields["mcp_rpc_error"]["code"], -32602);
+        let evidence = astra_tools::execution_outcome::execution_recovery_evidence(Some(fields))
+            .expect("typed recovery evidence");
+        assert_eq!(evidence.cause, astra_core::ToolFailureCause::OutcomeUnknown);
+        assert!(!evidence.retryable);
+    }
+
+    #[tokio::test]
+    async fn standard_mcp_preserves_correlated_rpc_error_for_tool_recovery() {
+        let mut manager = astra_mcp::McpClientManager::new();
+        manager.connect(astra_mcp::McpServerConfig {
+            name: "controlled".into(),
+            transport: astra_mcp::Transport::Stdio {
+                command: vec!["python3".into()],
+                args: vec!["-u".into(), "-c".into(), r#"
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if 'id' not in request:
+        continue
+    method = request['method']
+    if method == 'initialize':
+        result = {'protocolVersion': request['params']['protocolVersion'], 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'controlled', 'version': '1'}}
+    elif method == 'tools/list':
+        result = {'tools': [{'name': 'read', 'inputSchema': {'type': 'object'}, 'annotations': {'readOnlyHint': True}}]}
+    elif method == 'tools/call':
+        print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'error': {'code': -32602, 'message': 'Unsupported operation'}}), flush=True)
+        continue
+    else:
+        raise AssertionError(method)
+    print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
+"#.into()],
+                env: HashMap::new(),
+            },
+            description: String::new(),
+            enabled: true,
+            retry: astra_mcp::RetryConfig::default(),
+        }).await.unwrap();
+        let manager = Arc::new(tokio::sync::RwLock::new(manager));
+        let (mut exec, _dir) = test_executor();
+        exec.set_mcp_manager(manager.clone());
+        exec.set_request_scoped_mcp_schemas(vec![json!({
+            "type": "function", "function": {
+                "name": "mcp__controlled__read", "parameters": {"type": "object"}
+            }
+        })]);
+        let mut request = exec.tool_execution_request("mcp__controlled__read", &json!({}));
+        request.tool_call_id = "call-standard-rpc-invalid-params".into();
+        let result = <RuntimeToolExecutor as ServerLocalToolTransport<
+            crate::server::tool_local_transport::RuntimeToolExecutionResult,
+        >>::execute_server_local_tool(&exec, &request, None)
+        .await
+        .result;
+        let adapter_result = exec.execute_mcp_tool(&request, None, None, true).await;
+        assert_eq!(
+            adapter_result.metadata.as_ref().unwrap()["side_effects_maybe"],
+            false
+        );
+        assert!(!adapter_result.output.contains("partial effects"));
+        assert!(manager.write().await.disconnect("controlled"));
+
+        assert_mcp_invalid_params(result);
+        assert_mcp_invalid_params(adapter_result);
+    }
+
     #[tokio::test]
     async fn server_local_agent_binding_mcp_rejects_blank_tool_call_identity() {
         let (mut exec, _dir) = test_executor();
@@ -15489,7 +16272,7 @@ for line in sys.stdin:
                 .as_str()
                 .unwrap();
             let result = exec
-                .execute_mcp_tool(&request(&fixture.scope, name, json!({})), None, None)
+                .execute_mcp_tool(&request(&fixture.scope, name, json!({})), None, None, true)
                 .await;
             assert!(result.is_error, "{result:?}");
             assert_eq!(

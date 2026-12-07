@@ -35,6 +35,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as TokioMutex, OwnedSemaphorePermit, RwLock, broadcast, mpsc, oneshot};
 
+use crate::orchestration::agent_tool::ClientToolDeliverySender;
 use astra_server_types::ws_progress_callback::ProgressEvent;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -678,6 +679,7 @@ fn attached_stream_event_requires_reliable_delivery(event: &Value) -> bool {
         Some(
             "approval_required"
                 | "approval_batch_required"
+                | "approval_resolved"
                 | "tool_request"
                 | "tool_call_end"
                 | "ask_user_prompted"
@@ -755,6 +757,7 @@ fn attached_stream_event_is_terminal(event: &Value) -> bool {
 struct AttachedStreamDelivery {
     sender: Option<mpsc::Sender<Value>>,
     dropped_progress: u64,
+    executor_disconnect: Option<tokio_util::sync::DropGuard>,
 }
 
 impl AttachedStreamDelivery {
@@ -762,7 +765,13 @@ impl AttachedStreamDelivery {
         Self {
             sender: Some(sender),
             dropped_progress: 0,
+            executor_disconnect: None,
         }
+    }
+
+    fn detach(&mut self) {
+        self.sender = None;
+        self.executor_disconnect.take();
     }
 
     #[cfg(test)]
@@ -775,6 +784,7 @@ impl AttachedStreamDelivery {
         Self {
             sender: None,
             dropped_progress: 0,
+            executor_disconnect: None,
         }
     }
 }
@@ -856,7 +866,7 @@ async fn send_attached_stream_event(
                 Err(mpsc::error::TrySendError::Closed(_))
             )
         {
-            delivery.sender = None;
+            delivery.detach();
         }
         // Saturation must not manufacture a repair gap for this lossy hint.
         return;
@@ -894,7 +904,7 @@ async fn send_attached_stream_event(
         match attached.try_send(stream_delivery_gap_event(run_id, delivery.dropped_progress)) {
             Ok(()) => delivery.dropped_progress = 0,
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                delivery.sender = None;
+                delivery.detach();
                 return;
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -911,7 +921,7 @@ async fn send_attached_stream_event(
                 run_id,
                 "SSE observer disconnected; durable run continues detached"
             );
-            delivery.sender = None;
+            delivery.detach();
         }
         Err(mpsc::error::TrySendError::Full(_)) => {
             delivery.dropped_progress = delivery.dropped_progress.saturating_add(1);
@@ -935,7 +945,7 @@ async fn send_reliable_attached_stream_event(
                 run_id,
                 "SSE observer disconnected while delivering a reliable boundary; durable replay remains available"
             );
-            delivery.sender = None;
+            delivery.detach();
         }
         Err(_) => {
             // Keeping a full attached queue alive while dropping a human-input
@@ -947,7 +957,7 @@ async fn send_reliable_attached_stream_event(
                 grace_ms = ATTACHED_INTERACTION_DELIVERY_GRACE.as_millis() as u64,
                 "SSE observer stayed full at a reliable boundary; closing the stale delivery lane for durable replay"
             );
-            delivery.sender = None;
+            delivery.detach();
         }
     }
 }
@@ -1327,7 +1337,7 @@ fn incrementally_persisted_edge_interaction_event(event: &Value) -> bool {
     // append that projection as a second durable receipt at settlement.
     matches!(
         event.get("type").and_then(Value::as_str),
-        Some("permission_mode_applied" | "run_model_outcome")
+        Some("permission_mode_applied" | "run_model_outcome" | "approval_resolved")
     ) || !canonical_edge_interaction_events(event).is_empty()
 }
 
@@ -1340,7 +1350,71 @@ fn permission_mode_applied_projection_has_one_durable_owner() {
     assert!(!live_delta_event_for_persistence(&event));
 }
 
+enum ApprovalStreamRepair {
+    Root(RootApprovalDelivery),
+    Child((SharedAgentLiveEventSink, String)),
+}
+
+/// Serialize root approval receipts with later live work. Polling the send once
+/// registers its place in Tokio's FIFO mutex before the gate releases the tool.
+/// Only a backpressured send needs a task; the gate never waits for the observer.
+#[derive(Clone, Default)]
+struct RootApprovalDelivery(Arc<TokioMutex<()>>);
+
+impl RootApprovalDelivery {
+    fn project(&self, sender: &mpsc::Sender<Value>, event: Value) -> bool {
+        if sender.is_closed() {
+            return false;
+        }
+        let order = self.0.clone();
+        let sender = sender.clone();
+        let mut send = Box::pin(async move {
+            let _guard = order.lock().await;
+            let _ = sender.send(event).await;
+        });
+        if send.as_mut().now_or_never().is_none() {
+            spawn_observed(send, "root_approval_delivery");
+        }
+        true
+    }
+
+    async fn flush(&self) {
+        drop(self.0.lock().await);
+    }
+}
+
+impl ApprovalStreamRepair {
+    async fn flush_root(repair: Option<&Self>) {
+        if let Some(Self::Root(delivery)) = repair {
+            delivery.flush().await;
+        }
+    }
+}
+
+/// A durable receipt stays replayable even when an attached observer is full.
+fn send_committed_interaction(
+    sender: &mpsc::Sender<Value>,
+    event: Value,
+    run_id: &str,
+    repair: Option<&ApprovalStreamRepair>,
+) -> bool {
+    if let Some(ApprovalStreamRepair::Root(delivery)) = repair {
+        return delivery.project(sender, event);
+    }
+    match sender.try_send(event) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            if let Some(ApprovalStreamRepair::Child(child)) = repair {
+                record_child_interaction_gap(Some(child), run_id);
+            }
+            false
+        }
+    }
+}
+
 struct DurableHostInteractionSink {
+    repair: Option<ApprovalStreamRepair>,
     run_engine: RunEngine,
     user_id: String,
     run_id: String,
@@ -1352,6 +1426,25 @@ struct DurableHostInteractionSink {
 }
 
 impl DurableHostInteractionSink {
+    fn project_edge_approval_resolution(&self, event: Value) {
+        if let Some(event_tx) = &self.event_tx {
+            for projection in
+                run_handlers::transform_stream_run_events_for_client(&self.run_id, vec![event])
+            {
+                // This fact is only local to the observed exchange, but it must
+                // reach the client before any tool admitted by this receipt.
+                if !send_committed_interaction(
+                    event_tx,
+                    projection,
+                    &self.run_id,
+                    self.repair.as_ref(),
+                ) {
+                    break;
+                }
+            }
+        }
+    }
+
     async fn resolve_edge_approval_durably(
         &self,
         request_id: &str,
@@ -1380,6 +1473,7 @@ impl DurableHostInteractionSink {
                 if interaction_is_superseded(data) {
                     // Supersession is a durable rejection, never authority for
                     // the originally allowed action, even on callback replay.
+                    self.project_edge_approval_resolution(existing);
                     return Ok(server_loop_host::EdgeApprovalSettlement::Deny);
                 }
                 if data
@@ -1472,7 +1566,10 @@ impl DurableHostInteractionSink {
                     self.run_id
                 ));
             }
-            astra_services::runs::DurableRunInteractionResolveOutcome::Superseded { .. } => {
+            astra_services::runs::DurableRunInteractionResolveOutcome::Superseded {
+                event, ..
+            } => {
+                self.project_edge_approval_resolution(event);
                 return Ok(server_loop_host::EdgeApprovalSettlement::Deny);
             }
         }
@@ -1491,7 +1588,8 @@ impl DurableHostInteractionSink {
             for event in
                 run_handlers::transform_stream_run_events_for_client(&self.run_id, durable_events)
             {
-                if event_tx.try_send(event).is_err() {
+                if !send_committed_interaction(event_tx, event, &self.run_id, self.repair.as_ref())
+                {
                     // Durable replay truth already committed; a slow or
                     // detached observer repairs from the run event stream.
                     break;
@@ -1593,6 +1691,7 @@ impl server_loop_host::HostInteractionSink for DurableHostInteractionSink {
                 HOST_INTERACTION_COMMITTED_FIELD.to_string(),
                 Value::Bool(true),
             );
+        ApprovalStreamRepair::flush_root(self.repair.as_ref()).await;
         if let Some(event_tx) = &self.event_tx
             && event_tx.send(event).await.is_err()
         {
@@ -1626,6 +1725,7 @@ impl server_loop_host::HostInteractionSink for DurableHostInteractionSink {
             astra_services::runs::DurableRunInteractionWaitOutcome::Waiting => Ok(()),
             astra_services::runs::DurableRunInteractionWaitOutcome::AlreadyResolved(event) => {
                 let data = event.get("data").unwrap_or(&event);
+                self.project_edge_approval_resolution(event.clone());
                 match (
                     data.get("decision").and_then(Value::as_str),
                     data.pointer("/_durable_resolution/disposition")
@@ -1772,6 +1872,7 @@ impl server_loop_host::HostInteractionSink for DurableHostInteractionSink {
                 "only a previously committed tool request may be projected to Edge".to_string(),
             );
         }
+        ApprovalStreamRepair::flush_root(self.repair.as_ref()).await;
         if let Some(event_tx) = &self.event_tx
             && event_tx.send(event).await.is_err()
         {
@@ -1810,21 +1911,6 @@ impl server_loop_host::HostInteractionSink for DurableHostInteractionSink {
 
     fn has_shared_edge_approval_authority(&self) -> bool {
         true
-    }
-
-    async fn resolve_superseded_approval(
-        &self,
-        request_id: &str,
-        tool_name: &str,
-    ) -> Result<(), String> {
-        self.resolve_edge_approval_durably(
-            request_id,
-            tool_name,
-            server_loop_host::EdgeApprovalSettlement::Deny,
-            Some("newer user guidance superseded this pending action"),
-        )
-        .await
-        .map(|_| ())
     }
 }
 const ACTIVE_RUN_DURABLE_CONTROL_WATCH_INTERVAL: Duration = Duration::from_secs(2);
@@ -1950,6 +2036,7 @@ async fn wait_for_shared_run_interaction(
 struct InteractionStream<'a> {
     sender: &'a mpsc::Sender<Value>,
     child: bool,
+    root_delivery: Option<&'a ApprovalStreamRepair>,
     repair: Option<&'a (SharedAgentLiveEventSink, String)>,
 }
 
@@ -1958,6 +2045,7 @@ impl<'a> InteractionStream<'a> {
         Self {
             sender,
             child: false,
+            root_delivery: None,
             repair: None,
         }
     }
@@ -2028,7 +2116,7 @@ async fn project_shared_run_interaction_resolution(
             let sent = if stream.child {
                 stream.sender.send(event).await.is_ok()
             } else {
-                stream.sender.try_send(event).is_ok()
+                send_committed_interaction(stream.sender, event, run_id, stream.root_delivery)
             };
             if !sent {
                 if stream.child {
@@ -2414,6 +2502,7 @@ struct DurableRunApprovalGate {
     /// currently attached client immediate confirmation instead of making it
     /// discover the wait on its next poll/reconnect.
     stream_event_tx: Option<mpsc::Sender<Value>>,
+    root_approval_delivery: Option<ApprovalStreamRepair>,
     child_live_repair: Option<(SharedAgentLiveEventSink, String)>,
     /// Cancellation is a real execution boundary, not an approval timeout.
     /// The durable interaction remains replayable, but a cancelled run must stop waiting
@@ -2481,6 +2570,7 @@ impl DurableRunApprovalGate {
             runs,
             approval_request_tx,
             stream_event_tx,
+            root_approval_delivery: None,
             child_live_repair: None,
             cancel_token: None,
             timeout: Self::DEFAULT_TIMEOUT,
@@ -2499,6 +2589,11 @@ impl DurableRunApprovalGate {
         self
     }
 
+    fn with_root_approval_delivery(mut self, delivery: Option<RootApprovalDelivery>) -> Self {
+        self.root_approval_delivery = delivery.map(ApprovalStreamRepair::Root);
+        self
+    }
+
     fn with_child_live_repair(
         mut self,
         sink: Option<SharedAgentLiveEventSink>,
@@ -2514,6 +2609,7 @@ impl DurableRunApprovalGate {
             .map(|sender| InteractionStream {
                 sender,
                 child: self.inherited_permissions,
+                root_delivery: self.root_approval_delivery.as_ref(),
                 repair: self.child_live_repair.as_ref(),
             })
     }
@@ -2658,6 +2754,7 @@ impl DurableRunApprovalGate {
                 }
             }
         };
+        ApprovalStreamRepair::flush_root(self.root_approval_delivery.as_ref()).await;
         if let Some(stream_event_tx) = &self.stream_event_tx {
             for event in &client_events {
                 let mut event = event.clone();
@@ -4509,47 +4606,11 @@ impl DurableAgentReconciler for ServerDurableAgentReconciler {
                             astra_text_utils::credential_redaction::redact_credentials_in_json_field(value, key);
                         }
                     }
-                    let metadata_size = serde_json::to_vec(&metadata)
-                        .map_err(|_| "invalid tool result metadata".to_string())?
-                        .len();
-                    let metadata = if metadata_size <= 512 {
-                        metadata
-                    } else {
-                        metadata.map(|mut fields| {
-                            let mut retained = Map::new();
-                            let mut bytes = 2_usize;
-                            // Preserve concise execution facts before optional diagnostics.
-                            for key in [
-                                "execution_fact",
-                                "execution_started",
-                                "outcome_certainty",
-                                "side_effects_maybe",
-                                "cleanup_authoritative",
-                                "cleanup_unsettled",
-                                "disposition",
-                                "retryable",
-                                "error_kind",
-                                "stage",
-                            ] {
-                                let Some(value) = fields.remove(key) else {
-                                    continue;
-                                };
-                                if !value.is_boolean()
-                                    && !value.as_str().is_some_and(|text| text.len() <= 128)
-                                {
-                                    continue;
-                                }
-                                // A JSON tuple is a conservative bound for an object entry.
-                                let entry_bytes = serde_json::to_vec(&(key, &value))
-                                    .map_or(usize::MAX, |encoded| encoded.len() + 1);
-                                if bytes.saturating_add(entry_bytes) <= 512 {
-                                    bytes += entry_bytes;
-                                    retained.insert(key.to_string(), value);
-                                }
-                            }
-                            retained
-                        })
-                    };
+                    let metadata_omitted = !astra_turn_types::json_serialized_fits(&metadata, 512)
+                        .map_err(|_| "invalid tool result metadata".to_string())?;
+                    if metadata_omitted {
+                        metadata = metadata.as_ref().map(|fields| astra_tools::execution_outcome::compact_execution_fields(fields, 512));
+                    }
                     let output = astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(
                         &canonical.output,
                     )
@@ -4560,7 +4621,7 @@ impl DurableAgentReconciler for ServerDurableAgentReconciler {
                     ).ok();
                     observation["result"] = json!({
                         "status": canonical.status, "duration_ms": canonical.duration_ms,
-                        "tool_result_fields": metadata, "metadata_omitted": metadata_size > 512,
+                        "tool_result_fields": metadata, "metadata_omitted": metadata_omitted,
                     });
                     if output.is_none() {
                         observation["result"]["output_status"] = json!("unavailable");
@@ -5341,11 +5402,12 @@ struct OwnedBackgroundExecution {
 /// Live delivery resources travel together with their execution owner.
 /// They do not decide admission, cancellation, or terminal status.
 struct OwnedStreamDelivery {
-    event_tx: mpsc::Sender<Value>,
+    client: ClientToolDeliverySender,
     fanout_control_tx: mpsc::Sender<DurableLiveFanoutControl>,
     emitted_tool_terminals: EmittedToolTerminalTracker,
     host_event_bridge: tokio::task::JoinHandle<()>,
     host_event_gap: server_loop_host::HostEventGapTracker,
+    root_approval_delivery: RootApprovalDelivery,
     progress_bridge: AgentProgressStreamBridge,
     agent_live_gap_tracker: WorkSurfaceAgentLiveGapTracker,
 }
@@ -5353,7 +5415,7 @@ struct OwnedStreamDelivery {
 enum NewRunPreparation {
     Owned {
         execution: Box<OwnedBackgroundExecution>,
-        event_rx: Option<mpsc::Receiver<Value>>,
+        event_rx: Option<astra_services::runs::ChatEventReceiver>,
     },
     Existing {
         run_id: String,
@@ -5982,6 +6044,10 @@ struct CanonicalTurnAdmission {
     authority: astra_services::session_context_coordinator::RunContextAuthority,
     opening_hash: Option<String>,
     prior_messages: Vec<Value>,
+    uncommitted_inputs: Vec<Value>,
+    recover_interrupted_inputs: bool,
+    omitted_inputs: bool,
+    _input_recovery_permit: Option<astra_services::WeightedAdmissionPermit>,
     authorized_session_ids: Option<HashSet<String>>,
     had_canonical_head: bool,
     _weighted_permit: astra_services::WeightedAdmissionPermit,
@@ -6525,6 +6591,10 @@ impl AgenticRunLifecycleService {
             authority,
             opening_hash: None,
             prior_messages: Vec::new(),
+            uncommitted_inputs: Vec::new(),
+            recover_interrupted_inputs: true,
+            omitted_inputs: false,
+            _input_recovery_permit: None,
             authorized_session_ids: None,
             _weighted_permit: weighted_permit,
         })
@@ -7564,8 +7634,7 @@ impl AgenticRunLifecycleService {
         completion_checks: &astra_turn_types::StopHookObligations,
         execution_owner_generation: u64,
         workspace: &std::path::Path,
-        work_surface_event_tx: Option<mpsc::Sender<Value>>,
-        work_surface_gap_tracker: Option<WorkSurfaceAgentLiveGapTracker>,
+        delivery: Option<&OwnedStreamDelivery>,
         pause_flag: Option<Arc<AtomicBool>>,
         cancel_token: Option<Arc<CancellationToken>>,
         #[cfg(feature = "harness")] harness_sink: Option<Arc<dyn astra_harness::SnapshotSink>>,
@@ -7654,8 +7723,7 @@ impl AgenticRunLifecycleService {
             executor,
             runtime_context,
             agent_context,
-            work_surface_event_tx,
-            work_surface_gap_tracker,
+            delivery,
         )
         .await
     }
@@ -7670,8 +7738,7 @@ impl AgenticRunLifecycleService {
         executor: &mut runtime_tool_executor::RuntimeToolExecutor,
         mut runtime_context: ServerSpawnRuntimeContext,
         mut agent_context: AgentToolContext,
-        work_surface_event_tx: Option<mpsc::Sender<Value>>,
-        work_surface_gap_tracker: Option<WorkSurfaceAgentLiveGapTracker>,
+        delivery: Option<&OwnedStreamDelivery>,
     ) -> Result<ServerDynamicAgentToolsWiring, String> {
         let user_id = runtime_context.user_id.clone();
         let session_id = runtime_context.session_id.clone();
@@ -7721,17 +7788,14 @@ impl AgenticRunLifecycleService {
         agent_context.spawner = Arc::clone(&entry.spawner);
         agent_context.fanout_admission = entry.spawner.attach_fanout_parent(&run_id).await;
         agent_context.execution_metadata = execution_metadata.clone();
-        agent_context.live_event_sink = work_surface_event_tx
-            .clone()
-            .zip(work_surface_gap_tracker)
-            .map(|(tx, gap_tracker)| {
-                Arc::new(WorkSurfaceAgentLiveEventSink::new(
-                    tx,
-                    execution_metadata,
-                    gap_tracker,
-                )) as SharedAgentLiveEventSink
-            });
-        agent_context.client_tool_delivery_tx = work_surface_event_tx;
+        if let Some(delivery) = delivery {
+            agent_context.live_event_sink = Some(Arc::new(WorkSurfaceAgentLiveEventSink::new(
+                delivery.client.events.clone(),
+                execution_metadata,
+                delivery.agent_live_gap_tracker.clone(),
+            )));
+            agent_context.client_tool_delivery_tx = Some(delivery.client.clone());
+        }
         executor.set_agent_tool_context(agent_context);
         let active_work_registry = entry.active_work_registry.clone();
         Ok(ServerDynamicAgentToolsWiring {
@@ -8090,6 +8154,7 @@ impl AgenticRunLifecycleService {
             input_wake,
             guidance_wake,
             live_tx: None,
+            live_text: None,
             attached_event_tx: None,
             waiting_for: None,
             execution_live: true,
@@ -10961,6 +11026,10 @@ impl AgenticRunLifecycleService {
                 "Work turn request identity is already bound to a different payload",
                 "idempotency_mismatch",
             ),
+            RunStartIdempotencyKind::ChatAction => (
+                "Chat action is already bound to a different request",
+                "idempotency_mismatch",
+            ),
         };
         Err(error_response_coded(StatusCode::CONFLICT, detail, code))
     }
@@ -10978,6 +11047,10 @@ impl AgenticRunLifecycleService {
                 ),
                 RunStartIdempotencyKind::WorkTurn => (
                     "Work turn request identity is already bound to a different branch",
+                    "idempotency_mismatch",
+                ),
+                RunStartIdempotencyKind::ChatAction => (
+                    "Chat action belongs to a different Session",
                     "idempotency_mismatch",
                 ),
             };
@@ -14450,6 +14523,9 @@ impl AgenticRunLifecycleService {
             descendant_spawner,
             delivery,
         } = execution;
+        let root_approval_delivery = delivery
+            .as_ref()
+            .map(|stream| stream.root_approval_delivery.clone());
         let (
             event_tx,
             fanout_control_tx,
@@ -14459,7 +14535,7 @@ impl AgenticRunLifecycleService {
             mut progress_bridge,
         ) = match delivery {
             Some(delivery) => (
-                Some(delivery.event_tx),
+                Some(delivery.client.events),
                 Some(delivery.fanout_control_tx),
                 Some(delivery.emitted_tool_terminals),
                 Some(delivery.host_event_bridge),
@@ -15047,6 +15123,9 @@ impl AgenticRunLifecycleService {
                         }
                     }
                     if live_events_flushed {
+                        if let Some(delivery) = &root_approval_delivery {
+                            delivery.flush().await;
+                        }
                         let (flush_ack_tx, flush_ack_rx) = oneshot::channel();
                         live_events_flushed = fanout_control_tx
                             .as_ref()
@@ -15878,6 +15957,14 @@ impl AgenticRunLifecycleService {
     }
 }
 
+fn chat_action_already_admitted() -> (StatusCode, Json<ErrorResponse>) {
+    error_response_coded(
+        StatusCode::CONFLICT,
+        "Chat action already has a Run",
+        "chat_action_admitted",
+    )
+}
+
 impl AgenticRunLifecycleService {
     fn complete_execution_binding(
         request: &ChatRequestData,
@@ -16019,8 +16106,16 @@ impl AgenticRunLifecycleService {
             .await?;
         self.validate_attached_session_cursor(&user_id, &request)?;
         let start_identity = self.run_start_idempotency(&user_id, &request)?;
+        let chat_action = start_identity
+            .as_ref()
+            .filter(|identity| identity.kind() == RunStartIdempotencyKind::ChatAction)
+            .cloned();
+        let action_session = chat_action
+            .as_ref()
+            .and_then(|_| request.session_id.clone());
         // Replays consume frozen execution facts before mutable admission.
         if let Some(identity) = start_identity.as_ref()
+            && chat_action.is_none()
             && let Some(admission) = self
                 .run_engine
                 .load_run_admission(&user_id, identity.run_id())
@@ -16063,7 +16158,7 @@ impl AgenticRunLifecycleService {
                 )
                 .await;
         }
-        match self
+        let prepared = self
             .prepare_new_owned_execution(
                 user_id.clone(),
                 request,
@@ -16071,8 +16166,46 @@ impl AgenticRunLifecycleService {
                 true,
                 create_session,
             )
-            .await?
-        {
+            .await;
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // Chat's normal start uses the existing unique-key claim.
+                // A losing request may fail a preflight before that INSERT;
+                // only its recovery path reads the exact winning Run.
+                if let Some(identity) = chat_action.as_ref()
+                    && !matches!(
+                        error.1.0.error_code.as_deref(),
+                        Some(
+                            "idempotency_mismatch"
+                                | astra_server_types::CHAT_ACTION_STOPPED_BEFORE_ADMISSION
+                        )
+                    )
+                    && let Some(admission) = self
+                        .run_engine
+                        .load_run_admission(&user_id, identity.run_id())
+                        .await
+                        .map_err(Self::durable_read_error)?
+                {
+                    let durable = admission.run();
+                    Self::validate_start_request_session(
+                        identity,
+                        action_session.as_deref(),
+                        &durable.session_id,
+                    )?;
+                    Self::validate_start_request_fingerprint(
+                        identity,
+                        durable.start_request_fingerprint.as_deref(),
+                    )?;
+                    return Err(chat_action_already_admitted());
+                }
+                return Err(error);
+            }
+        };
+        match prepared {
+            NewRunPreparation::Existing { .. } if chat_action.is_some() => {
+                Err(chat_action_already_admitted())
+            }
             NewRunPreparation::Existing { run_id } => {
                 self.stream_run_live(run_id, user_id, 0, RunAttachmentMode::UntilPause)
                     .await
@@ -16339,6 +16472,13 @@ impl AgenticRunLifecycleService {
                 )?;
                 unreachable!("session mismatch must return a typed conflict");
             }
+            DurableRunStartClaim::StoppedBeforeAdmission => {
+                return Err(error_response_coded(
+                    StatusCode::CONFLICT,
+                    "This turn was stopped before it started",
+                    astra_server_types::CHAT_ACTION_STOPPED_BEFORE_ADMISSION,
+                ));
+            }
         };
 
         let execution_owner_generation = execution_start_authority.owner_generation;
@@ -16351,6 +16491,12 @@ impl AgenticRunLifecycleService {
         // before the later activation check notices.
         let (mut run_state, cancel_flag, pause_flag, llm_cancel_token, execution_lease_lost) =
             Self::build_tracked_run_state(run_id.clone(), session_id.clone(), user_id.clone());
+        if start_identity
+            .as_ref()
+            .is_some_and(|identity| identity.kind() == RunStartIdempotencyKind::ChatAction)
+        {
+            run_state.live_text = Some(LiveRunText::default());
+        }
         let owner_generation = execution_owner_generation;
         let early_authority_confirmation = self.run_engine.confirm_started_execution_authority(
             execution_start_authority,
@@ -16440,6 +16586,47 @@ impl AgenticRunLifecycleService {
                 }
                 admission.prior_messages = materialized.messages;
                 admission.authorized_session_ids = Some(materialized.authorized_session_ids);
+            }
+            if let Some(admission) = canonical_turn.as_mut()
+                && admission.recover_interrupted_inputs
+            {
+                let plan = admission
+                    .coordinator
+                    .plan_uncommitted_run_inputs(&admission.authority)
+                    .await
+                    .map_err(|error| canonical_turn_admission_error(&request, error))?;
+                if !plan.is_empty() {
+                    admission.omitted_inputs = plan.omitted_inputs;
+                    // Reserve the selected cold-body transfer and decode cost before
+                    // either happens. Only actual input bytes consume model context.
+                    admission._input_recovery_permit = Some(
+                        self.weighted_admission
+                            .try_admit(
+                                &user_id,
+                                astra_services::AdmissionWork {
+                                    resident_bytes: plan.stored_bytes.saturating_mul(2),
+                                    context_tokens: plan.input_bytes.saturating_add(3) / 4,
+                                    cpu_units: plan.stored_bytes,
+                                    io_bytes: plan.stored_bytes,
+                                    ..Default::default()
+                                },
+                            )
+                            .map_err(|error| {
+                                error_response_coded(
+                                    StatusCode::TOO_MANY_REQUESTS,
+                                    format!(
+                                        "weighted session admission rejected input recovery: {error}"
+                                    ),
+                                    "weighted_session_admission_rejected",
+                                )
+                            })?,
+                    );
+                    admission.uncommitted_inputs = admission
+                        .coordinator
+                        .materialize_uncommitted_run_inputs(&admission.authority, &plan)
+                        .await
+                        .map_err(|error| canonical_turn_admission_error(&request, error))?;
+                }
             }
 
             // Provision explicit workspace bindings early so build_initial_state
@@ -16610,6 +16797,9 @@ impl AgenticRunLifecycleService {
 
             let interaction_sink: Arc<dyn server_loop_host::HostInteractionSink> =
                 Arc::new(DurableHostInteractionSink {
+                    repair: delivery
+                        .as_ref()
+                        .map(|d| ApprovalStreamRepair::Root(d.root_approval_delivery.clone())),
                     run_engine: self.run_engine.clone(),
                     user_id: user_id.clone(),
                     run_id: run_id.clone(),
@@ -16654,10 +16844,27 @@ impl AgenticRunLifecycleService {
                 state.initialize_provider_canonical_wal_base(&admission.prior_messages);
             }
             if let Some(admission) = canonical_turn.as_ref()
-                && admission.had_canonical_head
+                && (admission.had_canonical_head
+                    || !admission.uncommitted_inputs.is_empty()
+                    || admission.omitted_inputs)
             {
                 let mut messages = admission.prior_messages.clone();
+                messages.extend(admission.uncommitted_inputs.iter().cloned());
                 messages.append(&mut state.messages);
+                if !admission.uncommitted_inputs.is_empty() || admission.omitted_inputs {
+                    let context =
+                        crate::turn::wire_assembly::interrupted_run_input_recovery_message(
+                            admission.omitted_inputs,
+                        )
+                        .map_err(|error| {
+                            error_response_coded(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                error.to_string(),
+                                "execution_reconstruction_required",
+                            )
+                        })?;
+                    messages.push(context);
+                }
                 state.messages = messages;
                 if let Some(base) = admission
                     .authority
@@ -16743,7 +16950,11 @@ impl AgenticRunLifecycleService {
                 false,
                 work_runtime_binding.as_ref(),
             );
-            if work_runtime_binding.is_none() && start_identity.is_none() {
+            if work_runtime_binding.is_none()
+                && start_identity.as_ref().is_none_or(|identity| {
+                    identity.kind() == RunStartIdempotencyKind::ChatAction
+                })
+            {
                 host.skip_implicit_work_recovery();
             }
             host.set_authenticated_edge_discovery(
@@ -16767,6 +16978,9 @@ impl AgenticRunLifecycleService {
                 state.session_turn,
             );
             if streaming {
+                if uses_client_tool_delivery(execution_bindings.as_ref()) {
+                    host.client_executor_disconnected = Some(CancellationToken::new());
+                }
                 let (stream_delivery, receiver) = self.prepare_stream_delivery(
                     &user_id,
                     &session_id,
@@ -16922,10 +17136,7 @@ impl AgenticRunLifecycleService {
                         &completion_checks,
                         execution_owner_generation,
                         agent_working_dir.as_path(),
-                        event_tx.clone(),
-                        delivery
-                            .as_ref()
-                            .map(|delivery| delivery.agent_live_gap_tracker.clone()),
+                        delivery.as_ref(),
                         Some(pause_flag.clone()),
                         Some(llm_cancel_token.clone()),
                         #[cfg(feature = "harness")]
@@ -16960,6 +17171,9 @@ impl AgenticRunLifecycleService {
                         self.runs_handle(),
                         Some(approval_tx),
                         event_tx.clone(),
+                    )
+                    .with_root_approval_delivery(
+                        delivery.as_ref().map(|d| d.root_approval_delivery.clone()),
                     )
                     .with_interaction_mode(Self::effective_requested_interaction_mode(&request))
                     .with_cancel_token(llm_cancel_token.clone());
@@ -17011,6 +17225,9 @@ impl AgenticRunLifecycleService {
                             self.runs_handle(),
                             None,
                             event_tx.clone(),
+                        )
+                        .with_root_approval_delivery(
+                            delivery.as_ref().map(|d| d.root_approval_delivery.clone()),
                         )
                         .with_cancel_token(llm_cancel_token.clone()),
                     ));
@@ -17396,10 +17613,11 @@ impl RunLifecycleService for AgenticRunLifecycleService {
         if !status.is_terminal() && execution_stopped {
             // A read cannot seize an expired owner. Ask the caller to reissue
             // the existing exact-generation cancellation command instead.
-            return Err(error_response_coded(
+            return Err(error_response_coded_with_metadata(
                 StatusCode::CONFLICT,
-                "Cancellation requires owner recovery; repeat the cancellation command",
+                "The run's execution owner has expired before recording a terminal result.",
                 "cancellation_recovery_required",
+                json!({"session_id": control.session_id, "run_id": run_id}),
             ));
         }
         let execution_settled = status.is_terminal() && execution_stopped;
@@ -17575,9 +17793,18 @@ impl RunLifecycleService for AgenticRunLifecycleService {
             .get(&run_id)
             .filter(|run| run.user_id == user_id)
             .and_then(|run| {
-                run.live_tx
-                    .as_ref()
-                    .map(|sender| (run.session_id.clone(), sender.subscribe()))
+                run.live_tx.as_ref().map(|sender| {
+                    let receiver = sender.subscribe();
+                    let mut cursor = None;
+                    let preview = if mode == RunAttachmentMode::ChatAction {
+                        run.live_text
+                            .as_ref()
+                            .and_then(|text| text.update(&run_id, &mut cursor))
+                    } else {
+                        None
+                    };
+                    (run.session_id.clone(), receiver, preview, cursor)
+                })
             });
         // Ordinary live attachments need the opening and current owner, not
         // the entire event history. Explain needs its exceptional publication
@@ -17617,7 +17844,7 @@ impl RunLifecycleService for AgenticRunLifecycleService {
                 ));
             }
         };
-        let replay_events = initial.events;
+        let mut replay_events = initial.events;
         let mut event_cursor = after_event_idx.max(initial.through_event_idx);
         let mut has_more = event_cursor < admitted_run.last_event_idx.max(initial.last_event_idx);
         let status = &admitted_run.status;
@@ -17680,8 +17907,19 @@ impl RunLifecycleService for AgenticRunLifecycleService {
         // Follow the durable event cursor so the losing provider retry remains
         // attached instead of ending after the initial run_started replay.
         let session_id = initial.session_id;
-        let mut live_wake =
-            live_wake.and_then(|(scope, receiver)| (scope == session_id).then_some(receiver));
+        let (mut live_wake, initial_preview, initial_cursor) = live_wake
+            .filter(|(scope, _, _, _)| *scope == session_id)
+            .map_or((None, None, None), |(_, receiver, preview, cursor)| {
+                (Some(receiver), preview, cursor)
+            });
+        // Text emitted before subscription is already in the local prefix.
+        // Expose it after the opening replay without waiting for a new event
+        // or performing another durable read.
+        let initial_preview = initial_preview.filter(|_| !root_finished && !has_more);
+        let mut preview_cursor = initial_preview.as_ref().and(initial_cursor);
+        if let Some(event) = initial_preview {
+            replay_events.push(event);
+        }
         let run_engine = self.run_engine.clone();
         let local_runs = self.runs.clone();
         let poll_user_id = user_id;
@@ -17890,9 +18128,12 @@ impl RunLifecycleService for AgenticRunLifecycleService {
                     } else {
                         publication_deadline
                     };
-                    if explain_requested && delta.run_generation != owner_generation {
+                    if delta.run_generation != owner_generation {
                         owner_generation = delta.run_generation;
-                        publication_seen = false;
+                        preview_cursor = None;
+                        if explain_requested {
+                            publication_seen = false;
+                        }
                     }
                     for event in delta.events {
                         if explain_requested {
@@ -17953,14 +18194,31 @@ impl RunLifecycleService for AgenticRunLifecycleService {
                             .max(DURABLE_LIVE_ATTACH_POLL_INTERVAL)
                             .min(DURABLE_LIVE_ATTACH_IDLE_POLL_INTERVAL)
                     };
-                    let execution_live = local_runs
-                        .read()
-                        .await
-                        .get(&poll_run_id)
-                        .filter(|run| {
+                    let (execution_live, preview) = {
+                        let runs = local_runs.read().await;
+                        let run = runs.get(&poll_run_id).filter(|run| {
                             run.user_id == poll_user_id && run.session_id == delta.session_id
-                        })
-                        .map_or(delta.execution_live, |run| run.execution_live);
+                        });
+                        let preview =
+                            if mode == RunAttachmentMode::ChatAction && !root_finished && !has_more
+                            {
+                                run.and_then(|run| run.live_text.as_ref())
+                                    .and_then(|text| text.update(&poll_run_id, &mut preview_cursor))
+                            } else {
+                                None
+                            };
+                        (
+                            run.map_or(delta.execution_live, |run| run.execution_live),
+                            preview,
+                        )
+                    };
+                    if let Some(event) = preview {
+                        if !send_durable_live_attach_event(&event_tx, event, delivery_deadline)
+                            .await
+                        {
+                            return;
+                        }
+                    }
                     let complete = Self::durable_live_attach_complete(
                         &delta.status,
                         execution_live,
@@ -18029,7 +18287,7 @@ impl RunLifecycleService for AgenticRunLifecycleService {
             session_id,
             run_id,
             events: Vec::new(),
-            event_rx: Some(event_rx),
+            event_rx: Some(event_rx.into()),
         })
     }
 
@@ -18200,6 +18458,9 @@ impl RunLifecycleService for AgenticRunLifecycleService {
             }
             ProviderInteractionDecision::Cancelled => (ProviderInteractionOutcome::Cancelled, None),
             ProviderInteractionDecision::Timeout => (ProviderInteractionOutcome::TimedOut, None),
+            ProviderInteractionDecision::DeliveryFailed(failure) => {
+                return Err(error_response(StatusCode::CONFLICT, failure.to_string()));
+            }
             ProviderInteractionDecision::Error(error) => {
                 return Err(error_response(StatusCode::CONFLICT, error));
             }
@@ -18616,6 +18877,30 @@ impl RunLifecycleService for AgenticRunLifecycleService {
 
     async fn stop_background_tasks_for_shutdown(&self, timeout: std::time::Duration) -> bool {
         self.stop_background_tasks_for_shutdown_impl(timeout).await
+    }
+
+    async fn stop_chat_action_before_admission(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        action_id: uuid::Uuid,
+    ) -> Result<bool, (StatusCode, Json<ErrorResponse>)> {
+        use astra_services::runs::RunAdmissionError;
+
+        self.run_engine
+            .store()
+            .stop_chat_action_before_admission(user_id, session_id, action_id)
+            .await
+            .map_err(|error| match error {
+                RunAdmissionError::SessionUnavailable => {
+                    error_response(StatusCode::NOT_FOUND, "Session not found")
+                }
+                RunAdmissionError::Unsupported => error_response(
+                    StatusCode::NOT_IMPLEMENTED,
+                    "Chat action stop is unavailable",
+                ),
+                _ => Self::durable_persist_error("chat action stop", error.to_string()),
+            })
     }
 
     async fn cancel_run(
@@ -20399,7 +20684,7 @@ impl ServerSpawnAgentExecutor {
     fn build_subrun_executor(
         &self,
         inherited_permissions: InheritedPermissions,
-        client_tool_delivery_tx: Option<mpsc::Sender<Value>>,
+        client_tool_delivery_tx: Option<ClientToolDeliverySender>,
         admitted_model_execution: Option<&astra_services::AdmittedModelExecution>,
         edge_tools: Arc<Vec<Value>>,
     ) -> ServerSubRunExecutor {
@@ -22891,14 +23176,8 @@ impl ServerSpawnAgentExecutor {
     }
 }
 
-fn child_uses_client_tool_delivery(
-    parent_delivery_available: bool,
-    bindings: Option<&ExecutionBindingSnapshot>,
-) -> bool {
-    parent_delivery_available
-        && bindings.is_some_and(|snapshot| {
-            matches!(snapshot.executor.transport, ToolTransportKind::EdgeLedger)
-        })
+fn uses_client_tool_delivery(bindings: Option<&ExecutionBindingSnapshot>) -> bool {
+    bindings.is_some_and(|snapshot| snapshot.executor.transport == ToolTransportKind::EdgeLedger)
 }
 
 fn inherited_provider_run_owner(
@@ -22951,7 +23230,7 @@ pub struct ServerSubRunExecutor {
     /// engine sub-runs can omit it; dynamic children must receive the same
     /// session-owned spawner so they can create governed grandchildren.
     /// Parent-owned delivery lane for browser/edge callback tool execution.
-    client_tool_delivery_tx: Option<mpsc::Sender<Value>>,
+    client_tool_delivery_tx: Option<ClientToolDeliverySender>,
     /// Parent-admitted request-scoped schemas. The child's request constraints
     /// narrow this catalog before it reaches the model.
     edge_tools: Arc<Vec<Value>>,
@@ -23093,7 +23372,7 @@ impl ServerSubRunExecutor {
         self
     }
 
-    fn with_client_tool_delivery_tx(mut self, tx: Option<mpsc::Sender<Value>>) -> Self {
+    fn with_client_tool_delivery_tx(mut self, tx: Option<ClientToolDeliverySender>) -> Self {
         self.client_tool_delivery_tx = tx;
         self
     }
@@ -23361,6 +23640,7 @@ impl ServerSubRunExecutor {
             None,
             plan_mode_active,
             Some(dispatch_tx),
+            None,
         );
         let can_pump_provider = self.edge_connection_pool.is_some();
         let mut guidance_disposition_unconfirmed = false;
@@ -25561,10 +25841,8 @@ impl SubRunExecutor for ServerSubRunExecutor {
         // server-to-edge dispatch service and must use RuntimeToolExecutor;
         // routing it through the browser callback lane waits forever because
         // the browser is not the selected workspace executor.
-        let client_tool_delivery_available = child_uses_client_tool_delivery(
-            self.client_tool_delivery_tx.is_some(),
-            execution_bindings.as_ref(),
-        );
+        let client_tool_delivery = self.client_tool_delivery_tx.as_ref()
+            .filter(|_| uses_client_tool_delivery(execution_bindings.as_ref()));
 
         // Build the host with agent-specific configuration.
         let mut builder = ServerAgenticLoopHostBuilder::new(
@@ -25660,23 +25938,21 @@ impl SubRunExecutor for ServerSubRunExecutor {
                 sink,
             );
         }
-        if client_tool_delivery_available {
+        if let Some(lane) = client_tool_delivery {
             let run_engine = self.run_engine.clone().ok_or_else(|| {
                 "thin-client child interaction delivery requires a durable run engine".to_string()
             })?;
             host.set_interaction_sink(Arc::new(DurableHostInteractionSink {
+                repair: config.live_event_sink.clone().map(|sink| ApprovalStreamRepair::Child((sink, config.agent_profile.agent_id.clone()))),
                 run_engine,
                 user_id: config.user_id.clone(),
                 run_id: config.run_id.clone(),
                 session_id: config.session_id.clone(),
                 agent_id: Some(config.agent_profile.agent_id.clone()),
-                event_tx: Some(
-                    self.client_tool_delivery_tx
-                        .clone()
-                        .expect("availability checked above"),
-                ),
+                event_tx: Some(lane.events.clone()),
             }));
             host.prefer_client_tool_delivery();
+            host.client_executor_disconnected = lane.executor_disconnected.clone();
         }
 
         // Build the task prompt, incorporating previous output if pipeline.
@@ -25894,7 +26170,7 @@ impl SubRunExecutor for ServerSubRunExecutor {
                         run_engine.clone(),
                         interaction_runs.clone(),
                         None,
-                        self.client_tool_delivery_tx.clone(),
+                        self.client_tool_delivery_tx.as_ref().map(|lane| lane.events.clone()),
                     )
                     .with_interaction_mode(config.interaction_mode)
                     .with_inherited_permissions()

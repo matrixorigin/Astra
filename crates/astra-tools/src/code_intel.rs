@@ -1213,8 +1213,10 @@ pub fn identifier_at_position(
 
 /// Find the enclosing scope at a given line (1-indexed).
 pub fn scope_at_line(source: &str, lang: Language, line: usize) -> ScopeContext {
-    let symbols = extract_symbols(source, lang);
+    scope_from_symbols(&extract_symbols(source, lang), line)
+}
 
+pub(crate) fn scope_from_symbols(symbols: &[Symbol], line: usize) -> ScopeContext {
     // Find all symbols that contain this line, sorted by specificity (smaller range = more specific)
     let mut containing: Vec<&Symbol> = symbols
         .iter()

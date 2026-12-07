@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use astra_turn_core::invocation_ledger::{InMemoryInvocationLedger, InvocationLedgerError};
 use astra_turn_types::{
-    DispatchCertainty, SemanticReadCacheKey, SemanticReadObservation,
+    DispatchCertainty, DurableToolReference, SemanticReadCacheKey, SemanticReadObservation,
     ToolInvocationCompletionSource, ToolInvocationDecision, ToolInvocationDispatchLease,
     ToolInvocationFingerprint, ToolInvocationIdentity, ToolInvocationPrepareOutcome,
     ToolInvocationRecord, ToolInvocationResultPayload, ToolInvocationState,
@@ -550,7 +550,7 @@ impl RuntimeToolInvocationLedger {
                     Ok(InvocationPreparationProbe::Existing(Box::new(record)))
                 }
                 Some(_) => Err(RuntimeInvocationLedgerError::InvalidRecord(
-                    "delegation invocation identity changed tool or arguments".into(),
+                    "invocation identity changed tool or arguments".into(),
                 )),
                 None => Ok(InvocationPreparationProbe::Missing(
                     MissingInvocationPreparation::InMemory(Box::new(InMemoryMissingInvocationPreparation {
@@ -582,7 +582,7 @@ impl RuntimeToolInvocationLedger {
                     .await
             }
             _ => Err(RuntimeInvocationLedgerError::InvalidRecord(
-                "delegation preparation belongs to another ledger backend".into(),
+                "preparation probe belongs to another ledger backend".into(),
             )),
         }
     }
@@ -953,21 +953,20 @@ impl RuntimeToolInvocationLedger {
             .await
     }
 
-    pub(crate) async fn prepare_for_execution_with_probe(
+    pub(super) async fn prepare_record_from_probe(
         &self,
         identity: &ToolInvocationIdentity,
         fingerprint: &ToolInvocationFingerprint,
         probe: InvocationPreparationProbe,
         decision: Option<&ToolInvocationDecision>,
-        validate_decision: impl FnOnce(&ToolInvocationDecision) -> Result<(), String>,
-    ) -> Result<InvocationPrepareDisposition, RuntimeInvocationLedgerError> {
+    ) -> Result<ToolInvocationRecord, RuntimeInvocationLedgerError> {
         let record = match probe {
             InvocationPreparationProbe::Existing(record) => {
                 if &record.identity != identity
                     || !record.fingerprint.same_tool_and_arguments(fingerprint)
                 {
                     return Err(RuntimeInvocationLedgerError::InvalidRecord(
-                        "replayed delegation changed tool or arguments".into(),
+                        "invocation replay changed tool or arguments".into(),
                     ));
                 }
                 *record
@@ -975,12 +974,12 @@ impl RuntimeToolInvocationLedger {
             InvocationPreparationProbe::Missing(missing) => {
                 if !missing.matches(identity, fingerprint) {
                     return Err(RuntimeInvocationLedgerError::InvalidRecord(
-                        "delegation preparation does not match invocation".into(),
+                        "preparation probe does not match invocation".into(),
                     ));
                 }
                 let decision = decision.ok_or_else(|| {
                     RuntimeInvocationLedgerError::InvalidRecord(
-                        "new delegation has no complete decision".into(),
+                        "new invocation has no complete decision".into(),
                     )
                 })?;
                 match self.prepare_after_miss(missing, decision).await? {
@@ -989,11 +988,10 @@ impl RuntimeToolInvocationLedger {
                 }
             }
         };
-        self.prepared_record_disposition(identity, record, validate_decision)
-            .await
+        Ok(record)
     }
 
-    async fn prepared_record_disposition(
+    pub(super) async fn prepared_record_disposition(
         &self,
         identity: &ToolInvocationIdentity,
         record: ToolInvocationRecord,
@@ -1008,53 +1006,48 @@ impl RuntimeToolInvocationLedger {
                 })
             }
             ToolInvocationState::Dispatched => {
-                let authoritative = self.reconcile_expired_dispatch(identity).await?;
-                let superseding_event_index = guidance_completion_event_index(&authoritative);
-                let disposition =
-                    disposition_for_existing_record(authoritative)?.ok_or_else(|| {
-                        RuntimeInvocationLedgerError::InvalidRecord(
-                            "reconciled invocation remained prepared".to_string(),
-                        )
-                    })?;
-                Ok(match disposition {
-                    InvocationBeginDisposition::Return(result) => match superseding_event_index {
-                        Some(user_intent_event_index) => InvocationPrepareDisposition::Superseded {
-                            result,
-                            user_intent_event_index,
-                        },
-                        None => InvocationPrepareDisposition::Return(result),
-                    },
-                    InvocationBeginDisposition::Execute { .. } => {
-                        return Err(RuntimeInvocationLedgerError::InvalidRecord(
-                            "existing dispatched invocation became executable without prepare"
-                                .to_string(),
-                        ));
-                    }
-                })
+                let refresh = self.reconcile_expired_dispatch(identity).await;
+                Self::dispatched_replay(record, refresh)
             }
-            _ => {
-                let superseding_event_index = guidance_completion_event_index(&record);
-                let disposition = disposition_for_existing_record(record)?.ok_or_else(|| {
-                    RuntimeInvocationLedgerError::InvalidRecord(
-                        "existing prepared invocation was not dispatchable".to_string(),
-                    )
-                })?;
-                Ok(match disposition {
-                    InvocationBeginDisposition::Return(result) => match superseding_event_index {
-                        Some(user_intent_event_index) => InvocationPrepareDisposition::Superseded {
-                            result,
-                            user_intent_event_index,
-                        },
-                        None => InvocationPrepareDisposition::Return(result),
-                    },
-                    InvocationBeginDisposition::Execute { .. } => {
-                        return Err(RuntimeInvocationLedgerError::InvalidRecord(
-                            "terminal invocation became executable".to_string(),
-                        ));
-                    }
-                })
-            }
+            _ => Self::replay_disposition(record),
         }
+    }
+
+    pub(super) fn dispatched_replay(
+        observed: ToolInvocationRecord,
+        refresh: Result<ToolInvocationRecord, RuntimeInvocationLedgerError>,
+    ) -> Result<InvocationPrepareDisposition, RuntimeInvocationLedgerError> {
+        // A lease refresh can discover a terminal result, but a failed read
+        // cannot undo the dispatch that the first lookup already observed.
+        let record = refresh.unwrap_or_else(|error| {
+            tracing::warn!(
+                %error,
+                invocation_id = %observed.identity.invocation_id,
+                "could not refresh dispatched invocation"
+            );
+            observed
+        });
+        Self::replay_disposition(record)
+    }
+
+    fn replay_disposition(
+        record: ToolInvocationRecord,
+    ) -> Result<InvocationPrepareDisposition, RuntimeInvocationLedgerError> {
+        let superseding_event_index = guidance_completion_event_index(&record);
+        let Some(InvocationBeginDisposition::Return(result)) =
+            disposition_for_existing_record(record)?
+        else {
+            return Err(RuntimeInvocationLedgerError::InvalidRecord(
+                "existing invocation has no replay result".to_string(),
+            ));
+        };
+        Ok(match superseding_event_index {
+            Some(user_intent_event_index) => InvocationPrepareDisposition::Superseded {
+                result,
+                user_intent_event_index,
+            },
+            None => InvocationPrepareDisposition::Return(result),
+        })
     }
 
     /// Atomically claim a previously prepared invocation for provider
@@ -1219,7 +1212,14 @@ impl RuntimeToolInvocationLedger {
         mut result: astra_tools::ToolResult,
     ) -> FinishedToolInvocation {
         if result_outcome_unknown(&result) {
-            let notice = "The tool's final outcome is unknown. It may have changed state or may still be running. This invocation will not be automatically repeated; inspect the current state before deciding what to do next.";
+            let notice = if result.metadata.as_ref().is_some_and(|fields| {
+                astra_tools::execution_outcome::outcome_is_unknown(Some(fields))
+                    && fields.get("side_effects_maybe").and_then(Value::as_bool) == Some(false)
+            }) {
+                "The tool's final outcome is unknown. It may still be running. This invocation will not be automatically repeated."
+            } else {
+                "The tool's final outcome is unknown. It may have changed state or may still be running. This invocation will not be automatically repeated; inspect the current state before deciding what to do next."
+            };
             // Structured producer receipts must remain intact for their
             // consumers; the typed fact also reaches the model advisory path.
             if serde_json::from_str::<Value>(&result.output).is_err() {
@@ -1359,8 +1359,9 @@ fn disposition_for_existing_record(
 ) -> Result<Option<InvocationBeginDisposition>, RuntimeInvocationLedgerError> {
     let result = match record.state {
         ToolInvocationState::Prepared => return Ok(None),
-        ToolInvocationState::Dispatched => pending_result(&record),
-        ToolInvocationState::OutcomeUnknown => outcome_unknown_result(&record.identity),
+        ToolInvocationState::Dispatched | ToolInvocationState::OutcomeUnknown => {
+            unresolved_invocation_result(&record)
+        }
         ToolInvocationState::Succeeded
         | ToolInvocationState::Failed
         | ToolInvocationState::Rejected => replay_terminal_record(&record)?,
@@ -1646,30 +1647,47 @@ fn annotate_durable_state(
     metadata.insert("invocation_replay".to_string(), Value::Bool(replay));
 }
 
-fn pending_result(record: &ToolInvocationRecord) -> astra_tools::ToolResult {
-    let mut result = invocation_state_result(
-        &record.identity,
-        ToolInvocationState::Dispatched,
-        "tool_invocation_in_progress",
-        "The same logical tool invocation is already dispatched; Astra will not send it again.",
-    );
-    if let Some(lease) = record.dispatch_lease.as_ref() {
-        let metadata = result.metadata.get_or_insert_with(Map::new);
-        metadata.insert(
-            "dispatch_lease_expires_at_epoch_ms".to_string(),
+fn unresolved_invocation_result(record: &ToolInvocationRecord) -> astra_tools::ToolResult {
+    let read_only = match &record.fingerprint.tool {
+        DurableToolReference::BuiltIn { tool_name, .. } => {
+            // The durable record carries an arguments hash. Only name-level
+            // read contracts can be established without the original args.
+            astra_turn_core::tool::categories::registry().is_read_only_for_recovery(tool_name, None)
+        }
+        DurableToolReference::Provider { descriptor } => {
+            super::tool_invocation_decision::ToolInvocationDecisionSnapshot::from_durable(
+                &record.decision,
+            )
+            .ok()
+            .and_then(|decision| decision.provider_policy)
+            .is_some_and(|policy| &policy.descriptor == descriptor && policy.is_read_only())
+        }
+    };
+    let unknown_message = if read_only {
+        "The read-only tool may have run, but no acknowledged outcome is durable; Astra will not retry it automatically."
+    } else {
+        "The provider may have applied this logical tool invocation, but no acknowledged outcome is durable; Astra will not retry it automatically."
+    };
+    let (error_kind, message) = if record.state == ToolInvocationState::Dispatched {
+        (
+            "tool_invocation_in_progress",
+            "The same logical tool invocation is already dispatched; Astra will not send it again.",
+        )
+    } else {
+        ("tool_invocation_outcome_unknown", unknown_message)
+    };
+    let mut result = invocation_state_result(&record.identity, record.state, error_kind, message);
+    let fields = result.metadata.get_or_insert_default();
+    fields.insert("side_effects_maybe".into(), Value::Bool(!read_only));
+    if record.state == ToolInvocationState::Dispatched
+        && let Some(lease) = record.dispatch_lease.as_ref()
+    {
+        fields.insert(
+            "dispatch_lease_expires_at_epoch_ms".into(),
             Value::from(lease.expires_at_epoch_ms),
         );
     }
     result
-}
-
-fn outcome_unknown_result(identity: &ToolInvocationIdentity) -> astra_tools::ToolResult {
-    invocation_state_result(
-        identity,
-        ToolInvocationState::OutcomeUnknown,
-        "tool_invocation_outcome_unknown",
-        "The provider may have applied this logical tool invocation, but no acknowledged outcome is durable; Astra will not retry it automatically.",
-    )
 }
 
 fn durability_error_result(
@@ -2662,12 +2680,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn active_dispatch_returns_observable_pending_without_a_second_claim() {
+    async fn active_dispatch_returns_observable_pending_even_after_a_missing_probe() {
         let ledger = RuntimeToolInvocationLedger::new(None);
         let identity = identity("call-active");
         let fingerprint = fingerprint(&json!({"command": "deploy"}));
+        let probe = ledger
+            .probe_for_prepare(&identity, &fingerprint)
+            .await
+            .unwrap();
+        assert!(matches!(probe, InvocationPreparationProbe::Missing(_)));
         let owner = execute_owner(begin(&ledger, &identity, &fingerprint).await.unwrap());
 
+        let prepared = ledger
+            .prepare_record_from_probe(
+                &identity,
+                &fingerprint,
+                probe,
+                Some(&decision("decision-v1")),
+            )
+            .await
+            .unwrap();
         let pending = match begin(&ledger, &identity, &fingerprint).await.unwrap() {
             InvocationBeginDisposition::Return(result) => result.result,
             InvocationBeginDisposition::Execute { .. } => {
@@ -2682,8 +2714,22 @@ mod tests {
         assert_eq!(metadata["retryable"], false);
         assert!(metadata["dispatch_lease_expires_at_epoch_ms"].is_u64());
         let record = ledger.get(&identity).await.unwrap().unwrap();
+        assert_eq!(prepared, record);
         assert_eq!(record.attempt_count, 1);
-        assert_eq!(record.dispatch_lease.unwrap().owner_id, owner);
+        assert_eq!(record.dispatch_lease.as_ref().unwrap().owner_id, owner);
+
+        // Once the dispatch was observed, even a missing row on the refresh
+        // must preserve that receipt and fence a second execution.
+        let missing = RuntimeToolInvocationLedger::new(None);
+        let disposition = missing
+            .prepared_record_disposition(&identity, prepared, |_| Ok(()))
+            .await
+            .unwrap();
+        let InvocationPrepareDisposition::Return(replay) = disposition else {
+            panic!("a failed refresh must replay the observed dispatch");
+        };
+        assert_eq!(replay.record.as_deref(), Some(&record));
+        assert_eq!(replay.result.metadata.as_ref(), Some(metadata));
     }
 
     #[tokio::test]
@@ -3268,6 +3314,41 @@ mod tests {
         assert_eq!(metadata["side_effects_maybe"], true);
         assert_eq!(metadata["retryable"], false);
         assert_eq!(metadata["execution_fact"], "unknown");
+    }
+
+    #[tokio::test]
+    async fn unresolved_list_dir_replay_retains_read_only_effect_evidence() {
+        let ledger = RuntimeToolInvocationLedger::new(None);
+        let identity = identity("uncertain-list");
+        let fingerprint = ToolInvocationFingerprint::new(
+            DurableToolReference::built_in("list_dir", "contract-v1").unwrap(),
+            &json!({"path": "."}),
+            &decision("decision-v1").decision_id,
+        )
+        .unwrap();
+        let owner = execute_owner(begin(&ledger, &identity, &fingerprint).await.unwrap());
+        for state in [
+            ToolInvocationState::Dispatched,
+            ToolInvocationState::OutcomeUnknown,
+        ] {
+            if state == ToolInvocationState::OutcomeUnknown {
+                let cancelled = astra_tools::cancelled_tool_result_without_receipt(
+                    "list_dir was interrupted".into(),
+                    false,
+                );
+                ledger.finish(&identity, &owner, cancelled).await;
+            }
+            let InvocationBeginDisposition::Return(resumed) =
+                begin(&ledger, &identity, &fingerprint).await.unwrap()
+            else {
+                panic!("an unresolved read must not be redispatched");
+            };
+            assert_eq!(resumed.record.unwrap().state, state);
+            let fields = resumed.result.metadata.unwrap();
+            assert_eq!(fields["execution_fact"], "unknown");
+            assert_eq!(fields["side_effects_maybe"], false);
+            assert_eq!(fields["retryable"], false);
+        }
     }
 
     #[tokio::test]

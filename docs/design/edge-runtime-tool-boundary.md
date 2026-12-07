@@ -150,25 +150,88 @@ lost. The same result can be retried; a different canonical result after
 credential redaction is rejected. Explicit local-only hosts continue to use
 the local ledger.
 
-Completed results can be delivered independently, including results from the
-same run. The Server consumes locally available results as they arrive and
-assembles the model-facing batch in its original request order. Each pending
-tool has a local waiter; completed outputs and progress events can coexist in
-memory while a sibling is still running. Normal waiting performs no recurring
-result reads. After the local receipt deadline or uncertain cancellation, an
-existing exact durable read may recover a callback accepted by another Server
-instance. If that read fails or the result arrives later, its outcome remains
-unconfirmed for the live turn. Final reads remain
-serialized per batch: if many results time out while the durable store is
-slow, each read gets its own one-second timeout, so the batch can wait
-proportionally longer. In local-only mode, the bounded replay cache can evict
-an already consumed receipt before its HTTP retry arrives under load.
+The Server consumes callbacks as they arrive and assembles each batch in request
+order. A received timeout or cancellation is a confirmed tool result. Only a
+missing or locally truncated receipt needs an exact durable recovery read.
+Normal waiting performs no database reads. An observer can read a live callback
+while the original execution retains its full output and callback window.
+
+For an interactive `edge_ledger` binding, the original execution stream carries
+tool requests for the run and its delegated children. Dropping its receiver
+signals disconnection immediately, including while event persistence is pending.
+It stops further approval, admission and live delivery. An outbox commit may
+already have taken effect when its acknowledgement is lost. Execution requires
+separate evidence. Previously published requests share a ten-second receipt
+window. The approval owner closes registered, unstarted approvals within that
+window and reports any unconfirmed closure with the result.
+
+The existing bounded replay cache binds each submitted call to its executor,
+canonical tool and arguments, and original Work attribution. Recovery checks
+these facts before applying current approval policy to fresh calls. A conflicting
+call, or a callback with no proof of its original request, yields an unknown
+outcome with automatic retry disabled. A late callback can settle the original
+dispatch.
+A confirmed refusal stays unstarted. An exact receipt read already in flight
+continues across disconnection. Replaying a known request uses its local
+receipt or one exact durable lookup with a one-second deadline covering both
+queueing and storage. New requests on a closed binding perform no durable
+lookup. Only a confirmed callback digest can acknowledge an HTTP retry. When
+evidence has expired, effects remain unknown.
+
+A batch stop prevents new dispatch. Each sibling retains its own result,
+including when an earlier request stops the batch. The model receives confirmed
+results and explicit uncertainty for missing receipts. It may answer from that
+evidence or use other available tools. User guidance keeps its normal priority.
+Other observers and independently connected User Runners keep their own lifetimes.
+
+On an attached stream, independent tool deadlines can still expire at
+different times. Each ordinary timeout gets its own one-second final read.
+The existing replay cache retains up to 4 KiB per consumed tool receipt.
+A larger receipt retains execution certainty, possible side effects and the
+producer’s recovery evidence. Replay prefers the full durable result when
+available. The local summary marks omitted output. Eviction or a process
+restart can remove this process-local evidence.
+
+The Rust client sends approval, user-prompt, and provider-interaction answers
+with their original request IDs. If the connection breaks before a required
+receipt is complete, the client can replay the same answer once. This includes
+an HTTP/1 response framed by connection close when the required JSON is
+partial or wholly missing, even without a media type. A complete conflict receipt within 8 KiB preserves the Server's error code. If that body
+exceeds the limit or the replay ends before new headers arrive, the client
+reports the observed HTTP 409 and explains why the disposition is unknown.
+A response to the replay takes precedence. Approvals read the bounded receipt
+so a queued decision waits for its durable outcome. User-prompt success uses
+the response status. The native CLI also acknowledges success at the
+headers and surfaces definitive rejections such as HTTP 403 immediately. A
+typed 409 uses the remaining question budget and retains its status if the
+receipt stays incomplete. The CLI waits on the already-open stream for the terminal
+answer within the original question deadline. After losing the first POST's
+headers, even a replay rejection leaves the first submission unconfirmed. An
+HTTP 502 or 504 on the answer POST also leaves acceptance unknown. The
+CLI gives the same stream up to 500 ms of the remaining budget to confirm it,
+then reports the failure category, HTTP status when available, and that the
+original answer may already have been recorded. These safe details reach the
+native tool result and the warning log. If the stream
+ends abnormally after the user answers, the same bound lets an in-flight POST
+supply its receipt. If the Server accepted the answer but the stream closed or
+timed out before a terminal event, the CLI reports both facts. A terminal
+stream event settles immediately. Opening the stream preserves an HTTP rejection and
+captures up to 8 KiB of its diagnostic within one second or the remaining
+question budget, whichever is shorter. The CLI resolves the admitted session’s
+current credential for every approval and native answer POST, including replays.
+Provider API callers can still read the
+bounded JSON receipt, including its queued disposition.
 
 If delivery cannot be confirmed, the Server retains run authority; a client
 disconnect does not establish that an outstanding tool stopped. When multiple
 callback deliveries fail, the existing interruption reports their scoped run
 and request identities and errors, with authentication failure taking priority.
 An unconfirmed side effect must not be repeated to manufacture a receipt.
+
+The CLI names a local tool outcome only when it matches the failed callback’s
+run and request.
+The workbench keeps the technical details locally and reads the current session
+status on demand. Checking status never resends a tool or submits a draft.
 
 A Server-issued read-only ceiling belongs to its exact tool request and travels
 through parsing, batching and execution. Stream completion cannot clear that
@@ -191,6 +254,39 @@ CLI output bounds use per-tool caps and supplied context pressure. Executor
 lifetime output volume is not retained-context occupancy and no longer reduces
 later reads. The full-file size gate, ranged access, delivered coverage,
 redaction and session-owned artifact handling remain in force.
+
+The shared default file executor caps text inputs to `read_file` and `symbols`
+at 10 MiB. Range and outline reads through this executor use the complete bounded
+source for line numbering and redaction. For larger text files, use `grep` over
+a narrow scope or inspect a smaller source. Content-mode grep keeps a bounded
+window around a match before applying the shared result budget. Both external
+backends preserve credential redaction across pipe reads and records. A record
+above 1 MiB includes an excerpt of its retained redacted prefix and a clipping
+notice. If the display matcher cannot locate a native match, grep keeps the
+normal display prefix and marks any omitted suffix with an ellipsis.
+
+Single-line content searches with a finite page limit ask the native matcher
+for at most the page end plus one match per file, for both file and directory
+targets. Both backends keep the filename delimiter and normalize CRLF before
+measuring or caching rows.
+Directory searches rank a bounded index of locations after ignore filtering.
+If a selected file needs a second scan, the same backend follows only the
+paths leading to the selected files under the original deadline. An interrupted
+second scan returns the verified prefix of the page with its cancellation or
+timeout status. If a completed scan cannot verify the requested rows, grep
+marks the result inconclusive and offers a narrower search. When the body
+budget fills, grep returns the sorted prefix with a truncation notice.
+An incomplete index returns a resource-limit error with guidance to narrow
+the scope. Optional scope labels use the matched filename and line number,
+the symbol reader's input limit, and the same output budget as the match.
+
+Missing relative paths can trigger a candidate search. An async invocation
+yields during enumeration so a transport sharing its worker can deliver
+cancellation. The Server checks the invocation token again before publishing a
+prepared file mutation and recording it in the journal. The search visits at
+most 20,000 directory entries, checks a two-second budget between filesystem
+operations, and observes the invocation cancellation token when supplied. An
+exhausted search returns an error before any file mutation.
 
 Bash command time is carried by the Server's `command_timeout_cap_ms` request
 metadata. The separate delivery deadline includes callback settlement time and

@@ -58,11 +58,13 @@ impl ToolExecutionOutcome {
     pub fn after_prior_execution(mut self) -> Self {
         if self.is_error {
             let fields = self.tool_result_fields.get_or_insert_with(Default::default);
-            fields.insert("disposition".into(), Value::String("executed".into()));
+            insert_started_execution_fact(fields);
             fields.insert("process_started".into(), Value::Bool(true));
-            if let Some(evidence) = fields
-                .get_mut("recovery_evidence")
-                .and_then(Value::as_object_mut)
+            fields.insert("retryable".into(), Value::Bool(false));
+            if !outcome_is_unknown(Some(fields))
+                && let Some(evidence) = fields
+                    .get_mut("recovery_evidence")
+                    .and_then(Value::as_object_mut)
             {
                 evidence.insert("retryable".into(), Value::Bool(false));
                 evidence.insert(
@@ -129,6 +131,13 @@ pub fn insert_producer_execution_fact(
 /// Preserve known startup, but never let a stale rejection claim that an
 /// invocation with an unknown outcome definitely did not start.
 pub fn insert_unknown_execution_fact(metadata: &mut serde_json::Map<String, Value>) {
+    // Re-normalizing an unresolved producer result must retain its independent
+    // effect evidence. A stale pre-dispatch rejection cannot supply that fact.
+    let known_no_effects = metadata.get("execution_fact").and_then(Value::as_str)
+        == Some("unknown")
+        && metadata.get("side_effects_maybe").and_then(Value::as_bool) == Some(false)
+        && metadata.get("execution_started").and_then(Value::as_bool) != Some(false)
+        && metadata.get("disposition").and_then(Value::as_str) != Some("rejected");
     if metadata.get("execution_started").and_then(Value::as_bool) == Some(false) {
         metadata.remove("execution_started");
     }
@@ -151,7 +160,7 @@ pub fn insert_unknown_execution_fact(metadata: &mut serde_json::Map<String, Valu
         metadata.remove("runtime_error");
     }
     metadata.insert("execution_fact".into(), Value::String("unknown".into()));
-    metadata.insert("side_effects_maybe".into(), Value::Bool(true));
+    metadata.insert("side_effects_maybe".into(), Value::Bool(!known_no_effects));
     metadata.insert("retryable".into(), Value::Bool(false));
 }
 
@@ -178,6 +187,47 @@ pub fn insert_started_execution_fact(metadata: &mut serde_json::Map<String, Valu
         metadata.insert("execution_fact".into(), Value::String("executed".into()));
     }
     metadata.insert("side_effects_maybe".into(), Value::Bool(true));
+}
+
+/// Preserve producer-owned execution facts when tool metadata exceeds a transport budget.
+/// Order puts uncertainty, effects and recovery ahead of optional result classification.
+pub fn compact_execution_fields(fields: &Map<String, Value>, max_bytes: u64) -> Map<String, Value> {
+    let mut retained = Map::new();
+    let mut remaining = max_bytes.saturating_sub(2);
+    for key in [
+        "execution_fact",
+        "execution_started",
+        "outcome_certainty",
+        "side_effects_maybe",
+        "cleanup_authoritative",
+        "cleanup_unsettled",
+        "disposition",
+        "retryable",
+        "error_kind",
+        "stage",
+        "executed",
+        "exit_code",
+        "exit_semantics",
+        "result_class",
+        "cancelled",
+        "timed_out",
+        "execution_ok",
+    ] {
+        let Some(value) = fields.get(key) else {
+            continue;
+        };
+        if value.is_object() || value.is_array() || value.as_str().is_some_and(|s| s.len() > 128) {
+            continue;
+        }
+        // A JSON tuple conservatively bounds the object's entry and separator.
+        if let Ok(bytes) = astra_turn_types::json_serialized_len(&(key, value))
+            && bytes <= remaining
+        {
+            remaining -= bytes;
+            retained.insert(key.into(), value.clone());
+        }
+    }
+    retained
 }
 
 /// A known result may have effects. Only an explicit executor or transport
@@ -278,4 +328,31 @@ fn parse_execution_error_kind_tag(tag: &str) -> Option<astra_core::ErrorKind> {
         "transport_unavailable" => Some(astra_core::ErrorKind::ToolUnavailable),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_execution_preserves_effect_evidence_only_on_an_unresolved_receipt() {
+        for (execution_fact, execution_started, expected_effects) in [
+            ("unknown", Value::Null, false),
+            ("not_executed", Value::Bool(false), true),
+        ] {
+            let mut fields = Map::from_iter([
+                (
+                    "execution_fact".into(),
+                    Value::String(execution_fact.into()),
+                ),
+                ("execution_started".into(), execution_started),
+                ("side_effects_maybe".into(), Value::Bool(false)),
+            ]);
+            insert_unknown_execution_fact(&mut fields);
+            assert!(outcome_is_unknown(Some(&fields)));
+            assert!(!execution_was_not_started(Some(&fields)));
+            assert_eq!(fields["side_effects_maybe"], expected_effects);
+            assert_eq!(fields["retryable"], false);
+        }
+    }
 }

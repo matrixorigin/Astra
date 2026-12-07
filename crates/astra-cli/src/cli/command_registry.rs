@@ -341,6 +341,7 @@ const TUI_SESSION_SUBCOMMANDS: &[(&str, &str)] = &[
     ("export", "Export a session transcript to Markdown"),
     ("history", "Open a session transcript"),
     ("save", "Save a cloud continuation for another device"),
+    ("status", "Check whether you can send your next message"),
 ];
 
 const DIFF_SUBCOMMANDS: &[(&str, &str)] = &[
@@ -937,7 +938,7 @@ mod tests {
                 .iter()
                 .map(|(name, _)| *name)
                 .collect::<Vec<_>>(),
-            vec!["analyze", "export", "history", "save"]
+            vec!["analyze", "export", "history", "save", "status"]
         );
         assert_eq!(session.arg_hint, Some("[action]"));
 

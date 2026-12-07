@@ -215,7 +215,7 @@ fn server_tool_terminal_execution_fact(
     })
 }
 
-fn server_tool_completion_is_authoritative(
+pub(crate) fn server_tool_completion_is_authoritative(
     event: &Value,
     tool: &str,
     output: &str,
@@ -596,7 +596,7 @@ fn server_tool_event_is_execution_evidence(event: &Value) -> bool {
     )
 }
 
-fn server_tool_start_fields(event: &Value) -> Option<(Option<String>, String, Value)> {
+pub(crate) fn server_tool_start_fields(event: &Value) -> Option<(Option<String>, String, Value)> {
     let nested = event.get("tool_call").and_then(Value::as_object);
     let function = nested
         .and_then(|call| call.get("function"))
@@ -674,7 +674,7 @@ fn normalized_fanout_start_status(event: &Value, output: &str) -> String {
     }
 }
 
-fn server_tool_completion_output(event: &Value) -> String {
+pub(crate) fn server_tool_completion_output(event: &Value) -> String {
     // Some transport projections reserve `output` but leave it null while
     // carrying the canonical receipt in `result`. Presence is not evidence:
     // select the first meaningful payload so a null compatibility field
@@ -712,11 +712,15 @@ fn server_tool_completion_id(event: &Value) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn normalized_server_tool_completion_status(state: &ServerToolCallState, event: &Value) -> String {
-    if state.name == "agent_fanout"
-        && state.args.get("action").and_then(Value::as_str) == Some("start")
-    {
-        normalized_fanout_start_status(event, &server_tool_completion_output(event))
+pub(crate) fn normalized_server_tool_completion_status(
+    tool: &str,
+    args: &Value,
+    event: &Value,
+    output: &str,
+) -> String {
+    if tool == "agent_fanout" && args["action"] == "start" {
+        // The launch can succeed while the group it created is still running.
+        normalized_fanout_start_status(event, output)
     } else {
         server_tool_completion_status(event)
     }
@@ -1152,6 +1156,10 @@ struct CliSseShared<'a> {
     request_session_execution_lease: Option<
         std::sync::Arc<crate::cli::session::session_execution_lease::RequestSessionExecutionLease>,
     >,
+    // Receipts accepted by the observer but not yet consumed by ordered Edge work.
+    pending_approval_supersessions:
+        tokio::sync::watch::Sender<std::collections::HashSet<(String, String)>>,
+    pending_superseded_approval_notice: Arc<Mutex<bool>>,
     strict_stream_json: bool,
     has_permission_owner: bool,
     edge_admission_stop: tokio_util::sync::CancellationToken,
@@ -1199,12 +1207,14 @@ struct CliSseEdgeHost<'a> {
     approval_request_tx: Option<chat_stream::ApprovalRequestTx>,
     ask_user_request_tx: Option<chat_stream::AskUserRequestTx>,
     skill_resolver: Option<std::sync::Arc<dyn astra_runtime::turn::skill_tool::SkillResolver>>,
-    cloud_pre_approved: std::collections::HashSet<String>,
+    cloud_pre_approved: std::collections::HashSet<(String, String)>,
+    queued_approvals: std::collections::HashMap<(String, String), QueuedCloudApproval>,
+    superseded_approvals: std::collections::HashMap<String, std::collections::HashSet<String>>,
     active_execution_cancel: Option<tokio_util::sync::CancellationToken>,
     tool_result_identities: std::collections::HashMap<String, ToolResultIdentity>,
     non_file_rollback: Option<(u32, u64, u64)>,
     auth_failure: bool,
-    callback_failure: Option<EdgeCallbackFailure>,
+    callback_failure: Option<astra_core::ClassifiedError>,
     callback_failure_run_id: Option<String>,
 }
 
@@ -1245,6 +1255,7 @@ impl DerefMut for CliSseObserver<'_> {
 #[derive(Debug)]
 enum CliSseControl {
     Session(String),
+    Approval(CloudApprovalResolution),
     Permission {
         run_id: String,
         selection: astra_turn_types::RunPermissionModeSelection,
@@ -1329,7 +1340,7 @@ fn is_edge_auth_failure(e: &astra_thin_client::ThinClientError) -> bool {
 
 fn apply_edge_callback_failure_result(
     accum: &mut ChatTurnSseAccum,
-    callback_failure: Option<EdgeCallbackFailure>,
+    callback_failure: Option<astra_core::ClassifiedError>,
 ) {
     if let Some(failure) = callback_failure {
         let selected_terminal = (accum.has_authoritative_failed_terminal()
@@ -1396,20 +1407,50 @@ fn apply_edge_callback_failure_result(
     }
 }
 
-#[derive(Clone, Debug)]
-struct EdgeCallbackFailure {
-    message: String,
-    kind: astra_core::ErrorKind,
-}
-
 pub(crate) fn edge_callback_detach_message(
-    operation: &str,
-    delivery: &str,
+    summary: &str,
     details: &impl std::fmt::Display,
 ) -> String {
     format!(
-        "Astra could not settle the {operation} callback {delivery}. This client detached; that is not a cancellation of the server run. An unacknowledged callback does not establish the server run's final state. Details: {details}"
+        "{summary}. This client detached.{}{details}",
+        crate::cli::ui_adapter::ERROR_DETAILS
     )
+}
+
+fn tool_result_delivery_summary(
+    error: &astra_thin_client::ThinClientError,
+    outcome: Option<(&ToolBatchRequest, &str)>,
+    single_failure: bool,
+) -> String {
+    use crate::cli::cli_config::cli_formatting::friendly_tool_display_name;
+    let receipt = if is_edge_auth_failure(error) {
+        EDGE_AUTH_FAILURE_MESSAGE
+    } else if !single_failure {
+        return "Some tool results need attention. Check what changed before repeating an action."
+            .into();
+    } else if matches!(
+        error,
+        astra_thin_client::ThinClientError::CallbackBookkeepingFailed(_)
+    ) {
+        return "The server received the tool result. Astra could not finish recording it on this device. Check what changed before repeating the action.".into();
+    } else {
+        "Astra could not confirm delivery of the result."
+    };
+    let Some((call, status)) = outcome else {
+        return format!("{receipt} Check what changed before repeating an action.");
+    };
+    let name = friendly_tool_display_name(&call.tool);
+    let name = name.escape_debug();
+    match status {
+        "completed" => format!(
+            "{name} reported success on this device. {receipt} Check what changed before running it again."
+        ),
+        "failed" => format!(
+            "{name} reported an error on this device. {receipt} Check what changed before running it again."
+        ),
+        "rejected" => format!("{name} was not started. {receipt}"),
+        _ => format!("{receipt} Check what changed before repeating an action."),
+    }
 }
 
 fn edge_callback_error_details(error: &astra_thin_client::ThinClientError) -> String {
@@ -1452,11 +1493,11 @@ impl RecordedApprovalDecision {
     }
 }
 
-/// Machine-readable conflict from `POST /approval/respond`. A recorded
-/// terminal decision is not a malformed lifecycle contract.
+/// A recorded conflict can refer to a queued choice or a final decision.
+/// Its receipt disposition supplies the evidence of resume authority.
 fn recorded_approval_decision(
     error: &astra_thin_client::ThinClientError,
-) -> Option<RecordedApprovalDecision> {
+) -> Option<(RecordedApprovalDecision, bool)> {
     let astra_thin_client::ThinClientError::Api { status, body } = error else {
         return None;
     };
@@ -1469,26 +1510,34 @@ fn recorded_approval_decision(
     {
         return None;
     }
-    match value
+    let decision = match value
         .pointer("/metadata/decision")
         .and_then(serde_json::Value::as_str)
     {
-        Some("allow") => Some(RecordedApprovalDecision::Allow),
-        Some("allow_session") => Some(RecordedApprovalDecision::AllowSession),
-        Some("deny") => Some(RecordedApprovalDecision::Deny),
-        Some("timeout") => Some(RecordedApprovalDecision::Timeout),
-        _ => None,
-    }
+        Some("allow") => RecordedApprovalDecision::Allow,
+        Some("allow_session") => RecordedApprovalDecision::AllowSession,
+        Some("deny") => RecordedApprovalDecision::Deny,
+        Some("timeout") => RecordedApprovalDecision::Timeout,
+        _ => return None,
+    };
+    let resumed = value
+        .pointer("/metadata/disposition")
+        .and_then(Value::as_str)
+        == Some("resumed");
+    Some((decision, resumed))
 }
 
-fn durable_allow_was_acknowledged(result: &Result<(), PostApprovalError>) -> bool {
-    match result {
-        Ok(()) => true,
-        Err(PostApprovalError::AlreadyRecorded(
-            RecordedApprovalDecision::Allow | RecordedApprovalDecision::AllowSession,
-        )) => true,
-        Err(_) => false,
-    }
+fn durable_allow_was_acknowledged(
+    result: &Result<ApprovalAcknowledgement, PostApprovalError>,
+) -> bool {
+    matches!(
+        result,
+        Ok(ApprovalAcknowledgement::Final)
+            | Err(PostApprovalError::AlreadyRecorded(
+                RecordedApprovalDecision::Allow | RecordedApprovalDecision::AllowSession,
+                true,
+            ))
+    )
 }
 
 // Both callback handlers route 401 through mark_edge_auth_failure before this classifier.
@@ -1642,8 +1691,70 @@ enum PostApprovalError {
         retry: Option<astra_thin_client::ThinClientError>,
     },
     RequestFailed(String),
-    AlreadyRecorded(RecordedApprovalDecision),
+    AlreadyRecorded(RecordedApprovalDecision, bool),
+    Superseded,
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum ApprovalAcknowledgement {
+    Final,
+    Queued,
+}
+
+impl ApprovalAcknowledgement {
+    fn from_response(response: &Value) -> Self {
+        if response.get("queued").and_then(Value::as_bool) == Some(true) {
+            Self::Queued
+        } else {
+            Self::Final
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CloudApproval {
+    decision: astra_thin_client::ApprovalDecision,
+    effect: Option<CloudApprovalEffect>,
+}
+
+impl From<astra_thin_client::ApprovalDecision> for CloudApproval {
+    fn from(decision: astra_thin_client::ApprovalDecision) -> Self {
+        Self {
+            decision,
+            effect: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum CloudApprovalEffect {
+    Remember {
+        action: ApprovalMemoryAction,
+        args: Value,
+        match_target: Option<astra_turn_core::permission::match_target::AllowMatchTarget>,
+    },
+    PlanReview {
+        approved: bool,
+        mode: Option<crate::cli::permission_manager::PermissionMode>,
+    },
+}
+
+struct QueuedCloudApproval {
+    session_id: String,
+    tool: String,
+    approval: CloudApproval,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct CloudApprovalResolution {
+    run_id: String,
+    request_id: String,
+    decision: String,
+    disposition: String,
+}
+
+const SUPERSEDED_APPROVAL_NOTICE: &str =
+    "Newer guidance replaced this approval. The requested action was skipped.";
 
 impl std::fmt::Display for PostApprovalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1661,7 +1772,8 @@ impl std::fmt::Display for PostApprovalError {
                 Ok(())
             }
             Self::RequestFailed(error) => f.write_str(error),
-            Self::AlreadyRecorded(decision) => {
+            Self::Superseded => f.write_str(SUPERSEDED_APPROVAL_NOTICE),
+            Self::AlreadyRecorded(decision, _) => {
                 write!(
                     f,
                     "approval_decision_already_recorded:{}",
@@ -1711,6 +1823,17 @@ struct EdgeCallbackTarget {
     cancel: Option<tokio_util::sync::CancellationToken>,
     status_tx: Option<chat_stream::StreamEventTx>,
     status_reported: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl astra_thin_client::client::InteractionHeaders for &mut CliSseEdgeHost<'_> {
+    async fn headers(
+        &mut self,
+    ) -> Result<reqwest::header::HeaderMap, astra_thin_client::ThinClientError> {
+        if !self.resolve_edge_owner_bearer().await {
+            return Err(astra_thin_client::ThinClientError::CallbackOwnerUnconfirmed);
+        }
+        astra_thin_client::ThinClient::bearer_headers(&self.token)
+    }
 }
 
 type ParallelCallbackOutcome = (
@@ -2311,6 +2434,8 @@ impl<'a> CliSseStreamHost<'a> {
                 stream_event_sink: ctx.stream_event_sink,
                 incremental_state: ctx.incremental_state,
                 request_session_execution_lease: ctx.request_session_execution_lease,
+                pending_approval_supersessions: tokio::sync::watch::Sender::default(),
+                pending_superseded_approval_notice: Arc::new(Mutex::new(false)),
                 strict_stream_json: false,
                 has_permission_owner: ctx.perm_manager.is_some(),
                 edge_admission_stop: tokio_util::sync::CancellationToken::new(),
@@ -2356,6 +2481,8 @@ impl<'a> CliSseStreamHost<'a> {
             ask_user_request_tx: ctx.ask_user_request_tx,
             skill_resolver: ctx.skill_resolver,
             cloud_pre_approved: std::collections::HashSet::new(),
+            queued_approvals: std::collections::HashMap::new(),
+            superseded_approvals: std::collections::HashMap::new(),
             active_execution_cancel: None,
             tool_result_identities: std::collections::HashMap::new(),
             non_file_rollback,
@@ -2429,6 +2556,21 @@ impl CliSseShared<'_> {
                     }
                 }
             }
+        }
+    }
+
+    fn try_flush_superseded_approval_notice(&self) {
+        let mut pending =
+            astra_core::sync_poison::recover_mutex_lock(&self.pending_superseded_approval_notice);
+        if *pending
+            && self.stream_event_tx.as_ref().is_some_and(|tx| {
+                tx.try_send(chat_stream::StreamEvent::SystemInfo(
+                    SUPERSEDED_APPROVAL_NOTICE.into(),
+                ))
+                .is_ok()
+            })
+        {
+            *pending = false;
         }
     }
 
@@ -2782,10 +2924,17 @@ impl CliSseObserver<'_> {
         if self.server_tool_completed_ids.contains(&id) {
             if let Some(expected) = self.server_tool_completed_terminals.get(&id) {
                 let state = self.server_tool_completed_calls.get(&id);
-                let status = state
-                    .map(|state| normalized_server_tool_completion_status(state, event))
-                    .unwrap_or_else(|| server_tool_completion_status(event));
                 let output = server_tool_completion_output(event);
+                let status = state
+                    .map(|state| {
+                        normalized_server_tool_completion_status(
+                            &state.name,
+                            &state.args,
+                            event,
+                            &output,
+                        )
+                    })
+                    .unwrap_or_else(|| server_tool_completion_status(event));
                 let tool = state
                     .map(|state| state.name.as_str())
                     .or_else(|| event.get("tool").and_then(Value::as_str))
@@ -2852,17 +3001,8 @@ impl CliSseObserver<'_> {
             self.server_tool_calls.insert(id, state);
             return;
         }
-        let status = if state.name == "agent_fanout"
-            && state.args.get("action").and_then(Value::as_str) == Some("start")
-        {
-            // For an accepted control action, receipt lifecycle values such
-            // as `launched`/`running` mean the launch call succeeded. A
-            // typed non-executed/unknown envelope instead owns its explicit
-            // terminal status and must not be flattened to generic failure.
-            normalized_fanout_start_status(event, &output)
-        } else {
-            server_tool_completion_status(event)
-        };
+        let status =
+            normalized_server_tool_completion_status(&state.name, &state.args, event, &output);
         let duration_ms = event
             .get("duration_ms")
             .and_then(Value::as_u64)
@@ -3037,32 +3177,15 @@ impl CliSseEdgeHost<'_> {
 
     fn mark_edge_callback_failure(
         &mut self,
-        operation: &str,
+        summary: &str,
         run_id: &str,
         error: &astra_thin_client::ThinClientError,
     ) {
         if self.callback_failure.is_none() {
             let kind = edge_callback_error_kind(error);
-            let delivery = if error.is_transport() {
-                "after bounded transport retries"
-            } else if matches!(error, astra_thin_client::ThinClientError::Api { .. }) {
-                "because the callback endpoint returned an HTTP error"
-            } else {
-                "because the callback response could not be validated"
-            };
-            let message = if matches!(
-                error,
-                astra_thin_client::ThinClientError::CallbackBookkeepingFailed(_)
-            ) {
-                edge_callback_error_details(error)
-            } else {
-                edge_callback_detach_message(
-                    operation,
-                    delivery,
-                    &edge_callback_error_details(error),
-                )
-            };
-            self.callback_failure = Some(EdgeCallbackFailure { message, kind });
+            let message =
+                edge_callback_detach_message(summary, &edge_callback_error_details(error));
+            self.callback_failure = Some(astra_core::ClassifiedError::new(kind, message));
             self.callback_failure_run_id = (!run_id.trim().is_empty()).then(|| run_id.to_string());
         }
         if let Some(token) = self.cancel_token {
@@ -3070,71 +3193,59 @@ impl CliSseEdgeHost<'_> {
         }
     }
 
-    fn handle_post_tool_result_error(
-        &mut self,
-        run_id: &str,
-        e: &astra_thin_client::ThinClientError,
-    ) {
-        if is_edge_auth_failure(e) {
-            self.mark_edge_auth_failure(run_id);
-            return;
-        }
-        self.mark_edge_callback_failure("tool-result", run_id, e);
-    }
-
-    fn record_tool_result_callback_failures(
+    fn record_tool_result_callback_failures<'a>(
         &mut self,
         failures: &[(String, String, astra_thin_client::ThinClientError)],
+        outcomes: impl IntoIterator<Item = (&'a ToolBatchRequest, &'a str)>,
     ) {
-        let Some(primary) = failures
-            .iter()
-            .find(|(_, _, error)| is_edge_auth_failure(error))
-            .or_else(|| {
-                failures.iter().find(|(_, _, error)| {
-                    edge_callback_error_kind(error) == astra_core::ErrorKind::ContractViolation
-                })
-            })
-            .or_else(|| {
-                failures.iter().find(|(_, _, error)| {
-                    edge_callback_error_kind(error) == astra_core::ErrorKind::DatabaseError
-                })
-            })
-            .or_else(|| failures.first())
-        else {
+        if failures.is_empty() {
             return;
+        }
+        // Only describe a local run when this exact failed callback has a matching outcome.
+        let local_result = match failures {
+            [(run, request, _)] => outcomes
+                .into_iter()
+                .find(|(call, _)| call.run_id == *run && call.request_id == *request),
+            _ => None,
         };
-        let auth_failure = is_edge_auth_failure(&primary.2);
-        let kind = if auth_failure {
-            astra_core::ErrorKind::Auth
-        } else {
-            edge_callback_error_kind(&primary.2)
-        };
-        self.handle_post_tool_result_error(&primary.0, &primary.2);
-        let failure = self
-            .callback_failure
-            .get_or_insert_with(|| EdgeCallbackFailure {
-                message: EDGE_AUTH_FAILURE_MESSAGE.to_string(),
-                kind: astra_core::ErrorKind::Auth,
-            });
         let priority = |kind| match kind {
             astra_core::ErrorKind::Auth => 3,
             astra_core::ErrorKind::ContractViolation => 2,
             astra_core::ErrorKind::DatabaseError => 1,
             _ => 0,
         };
-        if priority(kind) > priority(failure.kind) {
-            failure.kind = kind;
-            if auth_failure {
-                failure
-                    .message
-                    .insert_str(0, &format!("{}\n", EDGE_AUTH_FAILURE_MESSAGE));
-            }
-            if !primary.0.trim().is_empty() {
-                self.callback_failure_run_id = Some(primary.0.clone());
-            }
-        }
-        failure.message.push_str("\nTool-result callback issues:");
         for (run_id, request_id, error) in failures {
+            let auth = is_edge_auth_failure(error);
+            let kind = if auth {
+                self.mark_edge_auth_failure(run_id);
+                astra_core::ErrorKind::Auth
+            } else {
+                edge_callback_error_kind(error)
+            };
+            if self
+                .callback_failure
+                .as_ref()
+                .is_none_or(|old| priority(kind) > priority(old.kind))
+                && !run_id.trim().is_empty()
+            {
+                self.callback_failure_run_id = Some(run_id.clone());
+            }
+            let failure = self.callback_failure.get_or_insert_with(|| {
+                let summary =
+                    tool_result_delivery_summary(error, local_result, failures.len() == 1);
+                astra_core::ClassifiedError::new(
+                    kind,
+                    summary + crate::cli::ui_adapter::ERROR_DETAILS,
+                )
+            });
+            if priority(kind) > priority(failure.kind) {
+                failure.kind = kind;
+                if auth {
+                    failure
+                        .message
+                        .insert_str(0, &format!("{EDGE_AUTH_FAILURE_MESSAGE}\n"));
+                }
+            }
             let safe_run =
                 astra_text_utils::credential_redaction::redact_credentials_for_display_streaming(
                     run_id,
@@ -3150,9 +3261,15 @@ impl CliSseEdgeHost<'_> {
                 .expect("unbounded callback identity projection")
                 .0;
             let details = edge_callback_error_details(error);
+            if !failure.message.ends_with('\n') {
+                failure.message.push('\n');
+            }
             failure.message.push_str(&format!(
-                "\nrun={safe_run:?}, request={safe_request:?}: {details}"
+                "run={safe_run:?}, request={safe_request:?}: {details}"
             ));
+        }
+        if let Some(token) = self.cancel_token {
+            token.cancel();
         }
     }
 
@@ -3168,14 +3285,17 @@ impl CliSseEdgeHost<'_> {
                 failure.message.push_str("\nApproval callback: ");
                 failure.message.push_str(&details);
             } else {
-                self.callback_failure = Some(EdgeCallbackFailure {
-                    message: format!("{EDGE_AUTH_FAILURE_MESSAGE}\nApproval callback: {details}"),
-                    kind: astra_core::ErrorKind::Auth,
-                });
+                self.callback_failure = Some(astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::Auth,
+                    format!(
+                        "{EDGE_AUTH_FAILURE_MESSAGE}{}Approval callback: {details}",
+                        crate::cli::ui_adapter::ERROR_DETAILS
+                    ),
+                ));
             }
             true
         } else {
-            self.mark_edge_callback_failure("approval", run_id, e);
+            self.mark_edge_callback_failure("The approval receipt is unconfirmed", run_id, e);
             false
         }
     }
@@ -3242,15 +3362,15 @@ impl CliSseEdgeHost<'_> {
     async fn post_tool_result_with_auth_retry(
         &mut self,
         body: &astra_thin_client::ToolResultRequest,
+        request: Option<&ToolBatchRequest>,
     ) -> Result<(), PostToolResultError> {
         match self.try_post_tool_result(body).await {
             Ok(()) => Ok(()),
             Err((result, error)) => {
-                self.record_tool_result_callback_failures(&[(
-                    body.run_id.clone(),
-                    body.request_id.clone(),
-                    error,
-                )]);
+                self.record_tool_result_callback_failures(
+                    &[(body.run_id.clone(), body.request_id.clone(), error)],
+                    request.map(|request| (request, body.status.as_str())),
+                );
                 Err(result)
             }
         }
@@ -3401,30 +3521,18 @@ impl CliSseEdgeHost<'_> {
                 ));
             }
         }
-        if let Some((run_id, request_id, error)) = failures.get(previous_failures) {
-            let redact = |value: &str| {
-                astra_text_utils::credential_redaction::redact_credentials_for_display_streaming(
-                    value,
-                    usize::MAX,
-                )
-                .expect("unbounded callback identity projection")
-                .0
-            };
-            let message = format!(
-                "Tool-result callback for run {} request {} could not be confirmed: {}. Settling started work.",
-                redact(run_id),
-                redact(request_id),
-                edge_callback_error_details(error),
-            );
+        if previous_failures == 0 && !failures.is_empty() {
+            let message =
+                "A tool result could not be confirmed. Finishing work already in progress.";
             // A full diagnostic channel or stderr must not prevent already
             // started callbacks from settling. The final failure retains the
             // same details even when this provisional warning cannot be sent.
             let delivered = self.stream_event_tx.as_ref().is_some_and(|tx| {
-                tx.try_send(chat_stream::StreamEvent::SystemWarning(message.clone()))
+                tx.try_send(chat_stream::StreamEvent::SystemWarning(message.to_owned()))
                     .is_ok()
             });
-            if !delivered && previous_failures == 0 {
-                let _ = crate::cli::stream::output_sink::try_write_stderr_line(&message);
+            if !delivered {
+                let _ = crate::cli::stream::output_sink::try_write_stderr_line(message);
             }
         }
     }
@@ -3457,75 +3565,197 @@ impl CliSseEdgeHost<'_> {
         })
     }
 
+    fn approval_was_superseded(&self, run_id: &str, request_id: &str) -> bool {
+        self.superseded_approvals
+            .get(run_id)
+            .is_some_and(|requests| requests.contains(request_id))
+    }
+
+    fn settle_approval_conflict(
+        &mut self,
+        body: &astra_thin_client::ApprovalRespondRequest,
+        error: &astra_thin_client::ThinClientError,
+    ) -> Option<PostApprovalError> {
+        if let Some((decision, resumed)) = recorded_approval_decision(error) {
+            return Some(PostApprovalError::AlreadyRecorded(decision, resumed));
+        }
+        let astra_thin_client::ThinClientError::Api {
+            status,
+            body: response,
+        } = error
+        else {
+            return None;
+        };
+        if *status != reqwest::StatusCode::CONFLICT
+            || !serde_json::from_str::<Value>(response).is_ok_and(|value| {
+                value.get("error_code").and_then(Value::as_str)
+                    == Some(astra_thin_client::RUN_INTERACTION_SUPERSEDED_CODE)
+            })
+        {
+            return None;
+        }
+
+        self.record_superseded_approval(&body.run_id, &body.request_id);
+        Some(PostApprovalError::Superseded)
+    }
+
+    fn record_superseded_approval(&mut self, run_id: &str, request_id: &str) {
+        self.cloud_pre_approved
+            .remove(&(run_id.to_owned(), request_id.to_owned()));
+        if !self
+            .superseded_approvals
+            .entry(run_id.to_owned())
+            .or_default()
+            .insert(request_id.to_owned())
+        {
+            return;
+        }
+        if let Some(sink) = &self.shared.stream_event_sink {
+            sink.send(chat_stream::StreamEvent::SystemInfo(
+                SUPERSEDED_APPROVAL_NOTICE.into(),
+            ));
+        }
+        if self.shared.stream_event_tx.is_some() {
+            *astra_core::sync_poison::recover_mutex_lock(
+                &self.shared.pending_superseded_approval_notice,
+            ) = true;
+            self.shared.try_flush_superseded_approval_notice();
+        } else if self.shared.stream_event_sink.is_none()
+            && !self.shared.render_policy.suppress_headless()
+        {
+            crate::cli::stream::output_sink::queue_stderr_diagnostic(SUPERSEDED_APPROVAL_NOTICE);
+        }
+    }
+
+    async fn apply_confirmed_approval(
+        &mut self,
+        session_id: &str,
+        tool: &str,
+        effect: Option<CloudApprovalEffect>,
+    ) {
+        match effect {
+            Some(CloudApprovalEffect::Remember {
+                action,
+                args,
+                match_target,
+            }) => {
+                if let Some(manager) = self.perm_manager.as_mut() {
+                    apply_approval_memory_action(
+                        manager,
+                        action,
+                        tool,
+                        &args,
+                        match_target.as_ref(),
+                        self.shared.stream_event_tx.as_ref(),
+                    );
+                }
+            }
+            Some(CloudApprovalEffect::PlanReview { approved, mode })
+                if self.executor.active_session_id().as_deref() == Some(session_id) =>
+            {
+                self.executor.apply_remote_plan_review(approved, mode).await;
+            }
+            Some(CloudApprovalEffect::PlanReview { .. }) | None => {}
+        }
+    }
+
+    async fn reconcile_queued_approval(&mut self, receipt: CloudApprovalResolution) {
+        use astra_thin_client::ApprovalDecision;
+        let key = (receipt.run_id, receipt.request_id);
+        let queued = self.queued_approvals.remove(&key);
+        if receipt.disposition == "superseded" {
+            self.record_superseded_approval(&key.0, &key.1);
+            self.shared
+                .pending_approval_supersessions
+                .send_if_modified(|pending| pending.remove(&key));
+        } else if let Some(queued) = queued
+            && receipt.disposition == "resumed"
+            && matches!(
+                (&queued.approval.decision, receipt.decision.as_str()),
+                (ApprovalDecision::Allow, "allow")
+                    | (ApprovalDecision::AllowSession, "allow_session")
+                    | (ApprovalDecision::Deny, "deny")
+            )
+        {
+            if queued.approval.decision != ApprovalDecision::Deny {
+                self.cloud_pre_approved.insert(key);
+            }
+            self.apply_confirmed_approval(&queued.session_id, &queued.tool, queued.approval.effect)
+                .await;
+        }
+    }
+
+    fn bind_session(&mut self, session_id: &str) {
+        if self.executor.active_session_id().as_deref() != Some(session_id) {
+            self.executor.set_active_session_id(session_id.to_owned());
+        }
+        if let Some(manager) = self.perm_manager.as_mut() {
+            manager.set_active_session_id(session_id);
+        }
+    }
+
     async fn post_approval_with_auth_retry(
         &mut self,
         body: &astra_thin_client::ApprovalRespondRequest,
-    ) -> Result<(), PostApprovalError> {
-        if !self.resolve_edge_owner_bearer().await {
-            self.mark_edge_auth_failure(&body.run_id);
-            return Err(PostApprovalError::AuthRefreshFailed);
+    ) -> Result<ApprovalAcknowledgement, PostApprovalError> {
+        let error = match self.api.post_approval_with_headers(body, &mut *self).await {
+            Err(astra_thin_client::ThinClientError::CallbackOwnerUnconfirmed) => {
+                self.mark_edge_auth_failure(&body.run_id);
+                return Err(PostApprovalError::AuthRefreshFailed);
+            }
+            Ok(response) => return Ok(ApprovalAcknowledgement::from_response(&response)),
+            Err(error) => error,
+        };
+        if let Some(settled) = self.settle_approval_conflict(body, &error) {
+            return Err(settled);
         }
-        // Detach any inherited bearer provider so the explicitly admitted owner
-        // token is the only credential source for owned callback posts.
-        let api = self.api.clone().without_bearer_provider();
-        let result = api.post_approval(Some(self.token.as_str()), body).await;
-        match result {
-            Ok(_) => Ok(()),
-            Err(e) if recorded_approval_decision(&e).is_some() => {
-                Err(PostApprovalError::AlreadyRecorded(
-                    recorded_approval_decision(&e).expect("decision"),
-                ))
+        if !is_edge_auth_failure(&error) {
+            self.handle_post_approval_error(&body.run_id, &error);
+            return Err(PostApprovalError::RequestFailed(
+                edge_callback_error_details(&error),
+            ));
+        }
+        if !self.refresh_edge_token_after_401().await {
+            let error = if self
+                .owner_auth_snapshot
+                .as_ref()
+                .is_some_and(|owner| !owner.is_current())
+            {
+                astra_thin_client::ThinClientError::callback_owner_unconfirmed(Some(error))
+            } else {
+                error
+            };
+            self.handle_post_approval_error(&body.run_id, &error);
+            return Err(PostApprovalError::TerminalAuthFailure {
+                previous: error,
+                retry: None,
+            });
+        }
+
+        let retry = match self.api.post_approval_with_headers(body, &mut *self).await {
+            Ok(response) => return Ok(ApprovalAcknowledgement::from_response(&response)),
+            Err(retry) => retry,
+        };
+        if let Some(settled) = self.settle_approval_conflict(body, &retry) {
+            return Err(settled);
+        }
+        if self.handle_post_approval_error(&body.run_id, &retry) {
+            if let Some(failure) = self.callback_failure.as_mut() {
+                failure.message.push_str("\nInitial approval callback: ");
+                failure
+                    .message
+                    .push_str(&edge_callback_error_details(&error));
             }
-            Err(e) if is_edge_auth_failure(&e) => {
-                if !self.refresh_edge_token_after_401().await {
-                    let owner_changed = self
-                        .owner_auth_snapshot
-                        .as_ref()
-                        .is_some_and(|owner| !owner.is_current());
-                    let error = if owner_changed {
-                        astra_thin_client::ThinClientError::callback_owner_unconfirmed(Some(e))
-                    } else {
-                        e
-                    };
-                    self.handle_post_approval_error(&body.run_id, &error);
-                    return Err(PostApprovalError::TerminalAuthFailure {
-                        previous: error,
-                        retry: None,
-                    });
-                }
-                match api.post_approval(Some(self.token.as_str()), body).await {
-                    Ok(_) => Ok(()),
-                    Err(retry) if recorded_approval_decision(&retry).is_some() => {
-                        Err(PostApprovalError::AlreadyRecorded(
-                            recorded_approval_decision(&retry).expect("decision"),
-                        ))
-                    }
-                    Err(retry) => {
-                        if self.handle_post_approval_error(&body.run_id, &retry) {
-                            if let Some(failure) = self.callback_failure.as_mut() {
-                                failure.message.push_str("\nInitial approval callback: ");
-                                failure.message.push_str(&edge_callback_error_details(&e));
-                            }
-                            Err(PostApprovalError::TerminalAuthFailure {
-                                previous: e,
-                                retry: Some(retry),
-                            })
-                        } else {
-                            Err(PostApprovalError::RequestFailed(format!(
-                                "{}; initial callback: {}",
-                                edge_callback_error_details(&retry),
-                                edge_callback_error_details(&e),
-                            )))
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                self.handle_post_approval_error(&body.run_id, &e);
-                Err(PostApprovalError::RequestFailed(
-                    edge_callback_error_details(&e),
-                ))
-            }
+            Err(PostApprovalError::TerminalAuthFailure {
+                previous: error,
+                retry: Some(retry),
+            })
+        } else {
+            Err(PostApprovalError::RequestFailed(format!(
+                "{}; initial callback: {}",
+                edge_callback_error_details(&retry),
+                edge_callback_error_details(&error),
+            )))
         }
     }
 
@@ -3616,7 +3846,7 @@ impl CliSseEdgeHost<'_> {
             self.tool_result_identities.remove(&request.request_id);
             let message = "Conflicting owner scope for an Edge tool request".to_string();
             self.mark_edge_callback_failure(
-                "tool identity",
+                "The tool request has conflicting owners",
                 "",
                 &astra_thin_client::ThinClientError::SseParse(message.clone()),
             );
@@ -3828,7 +4058,10 @@ impl CliSseEdgeHost<'_> {
         };
         let (_, delivery) = tokio::join!(publish, delivery);
         if let (Some(body), Err((_, error))) = (body, delivery) {
-            self.record_tool_result_callback_failures(&[(body.run_id, body.request_id, error)]);
+            self.record_tool_result_callback_failures(
+                &[(body.run_id, body.request_id, error)],
+                [(req, result.status.as_str())],
+            );
         }
         result
     }
@@ -4136,7 +4369,12 @@ impl CliSseEdgeHost<'_> {
                 duration_ms: 0,
             });
         }
-        self.record_tool_result_callback_failures(&failures);
+        self.record_tool_result_callback_failures(
+            &failures,
+            requests
+                .iter()
+                .zip(results.iter().map(|result| result.status.as_str())),
+        );
         results
     }
     fn effective_tool_cancel_token(&self) -> Option<tokio_util::sync::CancellationToken> {
@@ -4234,7 +4472,7 @@ impl CliSseEdgeHost<'_> {
         detail: Option<&str>,
         display_label: Option<&str>,
         approval_kind: astra_thin_client::ApprovalKind,
-    ) -> Result<astra_thin_client::ApprovalDecision, ApprovalWaitError> {
+    ) -> Result<CloudApproval, ApprovalWaitError> {
         use crate::cli::chat_stream::ApprovalResponse;
         use astra_thin_client::ApprovalDecision;
 
@@ -4259,8 +4497,8 @@ impl CliSseEdgeHost<'_> {
                     biased;
                     _ = self.wait_for_permission_selection() => return Err(ApprovalWaitError::PermissionModePending),
                     _ = self.edge_admission_stop.cancelled() => return Err(ApprovalWaitError::AdmissionClosed),
-                    _ = async { if let Some(cancel) = &cancel { cancel.cancelled().await } else { std::future::pending::<()>().await } } => return Ok(ApprovalDecision::Deny),
-                    outcome = self.executor.resolve_remote_plan_review(detail) => outcome,
+                    _ = async { if let Some(cancel) = &cancel { cancel.cancelled().await } else { std::future::pending::<()>().await } } => return Ok(ApprovalDecision::Deny.into()),
+                    outcome = self.executor.resolve_exit_plan_mode_via_overlay(detail) => outcome,
                     _ = async {
                         if let Some(tx) = &self.stream_event_tx { tx.closed().await } else { std::future::pending::<()>().await }
                     } => {
@@ -4268,14 +4506,20 @@ impl CliSseEdgeHost<'_> {
                         return Err(ApprovalWaitError::ObserverUnavailable);
                     },
                 } {
-                    Ok(true) => ApprovalDecision::Allow,
-                    Ok(false) => ApprovalDecision::Deny,
+                    Ok((approved, mode)) => CloudApproval {
+                        decision: if approved {
+                            ApprovalDecision::Allow
+                        } else {
+                            ApprovalDecision::Deny
+                        },
+                        effect: Some(CloudApprovalEffect::PlanReview { approved, mode }),
+                    },
                     Err(error) => {
                         astra_core::agent_warn!(
                             "permission",
                             "Could not open plan review for server-owned run: {error}"
                         );
-                        ApprovalDecision::Deny
+                        ApprovalDecision::Deny.into()
                     }
                 },
             );
@@ -4297,7 +4541,7 @@ impl CliSseEdgeHost<'_> {
                 )
             })
         {
-            return Ok(decision);
+            return Ok(decision.into());
         }
 
         let Some(tx) = &self.approval_request_tx else {
@@ -4305,7 +4549,7 @@ impl CliSseEdgeHost<'_> {
                 "permission",
                 "Auto-denied cloud approval for {tool}: no TUI approval sink installed"
             );
-            return Ok(ApprovalDecision::Deny);
+            return Ok(ApprovalDecision::Deny.into());
         };
 
         let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
@@ -4393,34 +4637,29 @@ impl CliSseEdgeHost<'_> {
             .wait_for_approval_response(resp_rx, self.effective_tool_cancel_token().as_ref())
             .await?;
 
-        Ok(match response {
-            ApprovalResponse::AllowOnce => ApprovalDecision::Allow,
-            ApprovalResponse::AlwaysAllow if protected_write => ApprovalDecision::Deny,
+        let approval = match response {
+            ApprovalResponse::AllowOnce => ApprovalDecision::Allow.into(),
+            ApprovalResponse::Deny => ApprovalDecision::Deny.into(),
+            ApprovalResponse::AlwaysAllow if protected_write => ApprovalDecision::Deny.into(),
             ApprovalResponse::AlwaysAllow => {
                 let action = approval_memory_action(&response, always_scope, true);
-                let save_warning_tx = self.stream_event_tx.clone();
-                if let Some(pm) = self.perm_manager.as_mut() {
-                    apply_approval_memory_action(
-                        pm,
-                        action,
-                        tool,
-                        &approval_args,
-                        response.match_target(),
-                        save_warning_tx.as_ref(),
-                    );
-                }
-                match action {
-                    ApprovalMemoryAction::RecordAllowTurn => ApprovalDecision::Allow,
+                let decision = match action {
                     ApprovalMemoryAction::RecordAllowSession
                     | ApprovalMemoryAction::PersistProjectRule
                     | ApprovalMemoryAction::PersistUserRule => ApprovalDecision::AllowSession,
-                    ApprovalMemoryAction::None | ApprovalMemoryAction::RecordDenySession => {
-                        ApprovalDecision::Allow
-                    }
+                    _ => ApprovalDecision::Allow,
+                };
+                CloudApproval {
+                    decision,
+                    effect: Some(CloudApprovalEffect::Remember {
+                        action,
+                        args: approval_args,
+                        match_target: response.match_target().cloned(),
+                    }),
                 }
             }
-            ApprovalResponse::Deny => ApprovalDecision::Deny,
-        })
+        };
+        Ok(approval)
     }
 
     async fn ask_user_via_tui(&mut self, args: &serde_json::Value) -> String {
@@ -4517,6 +4756,7 @@ fn sync_incremental_accum_state(
     if let Some(run_id) = accum.run_id.as_deref().filter(|rid| !rid.is_empty()) {
         incremental_state.set_run_id(run_id.to_string());
     }
+    incremental_state.observe_settled_root_terminal(accum);
     incremental_state.update_text(&accum.full_text);
     if let Some(summary) = accum.server_execution_summary.as_ref() {
         incremental_state.set_llm_rounds(summary.llm_rounds);
@@ -4584,7 +4824,7 @@ async fn execute_server_budgeted(
 ) -> EdgeToolExecResult {
     if host.should_abort_edge_work() {
         let mut result = request.rejected_result(args, host.edge_dispatch_stop_reason().into());
-        settle_unexecuted_server_tool_result(host, &mut result).await;
+        settle_unexecuted_server_tool_result(host, request, &mut result).await;
         return result;
     }
     let deadline_at = host
@@ -4595,7 +4835,7 @@ async fn execute_server_budgeted(
         });
     if tokio::time::Instant::now() >= deadline_at {
         let mut result = request.rejected_result(args, EDGE_EXECUTION_DEADLINE_UNCONFIRMED.into());
-        settle_unexecuted_server_tool_result(host, &mut result).await;
+        settle_unexecuted_server_tool_result(host, request, &mut result).await;
         return result;
     }
     let cancellation = host
@@ -4625,6 +4865,7 @@ async fn execute_server_budgeted(
 /// tool, otherwise the server sees a misleading transport timeout.
 async fn settle_unexecuted_server_tool_result(
     host: &mut CliSseEdgeHost<'_>,
+    request: &ToolBatchRequest,
     result: &mut EdgeToolExecResult,
 ) {
     let fields = CliSseEdgeHost::tool_result_fields_with_cli_runtime(
@@ -4643,7 +4884,11 @@ async fn settle_unexecuted_server_tool_result(
         result.duration_ms,
         Some(fields),
     ) {
-        if host.post_tool_result_with_auth_retry(&body).await.is_ok() {
+        if host
+            .post_tool_result_with_auth_retry(&body, Some(request))
+            .await
+            .is_ok()
+        {
             crate::cli::edge_lifecycle::record_completed_request(result.request_id.clone());
         }
     } else {
@@ -4679,7 +4924,7 @@ impl SseStreamObserver for CliSseStreamHost<'_> {
         }
         self.observer.shared.has_permission_owner = self.edge.perm_manager.is_some();
         if let Some(control) = self.observer.on_accepted_sse_event(event).await? {
-            self.edge.apply_control(control);
+            self.edge.apply_control(control).await;
         }
         Ok(None)
     }
@@ -4704,8 +4949,8 @@ impl SseStreamObserver for CliSseStreamHost<'_> {
     fn on_session_id(&mut self, session_id: &str) -> Option<Self::Control> {
         self.observer
             .on_session_identity(session_id, self.edge.last_bound_run_id.as_deref());
-        if let Some(control) = self.observer.on_session_id(session_id) {
-            self.edge.apply_control(control);
+        if let Some(CliSseControl::Session(session_id)) = self.observer.on_session_id(session_id) {
+            self.edge.bind_session(&session_id);
         }
         None
     }
@@ -4781,7 +5026,20 @@ impl SseStreamObserver for CliSseObserver<'_> {
         &mut self,
         event: &Value,
     ) -> Result<Option<Self::Control>, String> {
+        self.shared.try_flush_superseded_approval_notice();
         let mut control = None;
+        if event.get("type").and_then(Value::as_str) == Some("approval_resolved")
+            && let Ok(receipt) = serde_json::from_value::<CloudApprovalResolution>(event.clone())
+        {
+            if receipt.disposition == "superseded" {
+                self.shared
+                    .pending_approval_supersessions
+                    .send_if_modified(|pending| {
+                        pending.insert((receipt.run_id.clone(), receipt.request_id.clone()))
+                    });
+            }
+            control = Some(CliSseControl::Approval(receipt));
+        }
         if event.get("type").and_then(Value::as_str) == Some("run_model_outcome") {
             let run_id = event
                 .get("run_id")
@@ -5406,16 +5664,10 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
     fn prepare_stream(&mut self, accum: &ChatTurnSseAccum) {
         self.last_bound_run_id.clone_from(&accum.run_id);
     }
-    fn apply_control(&mut self, control: CliSseControl) {
+    async fn apply_control(&mut self, control: CliSseControl) {
         match control {
-            CliSseControl::Session(session_id) => {
-                if self.executor.active_session_id().as_deref() != Some(session_id.as_str()) {
-                    self.executor.set_active_session_id(session_id.clone());
-                }
-                if let Some(manager) = self.perm_manager.as_mut() {
-                    manager.set_active_session_id(&session_id);
-                }
-            }
+            CliSseControl::Session(session_id) => self.bind_session(&session_id),
+            CliSseControl::Approval(receipt) => self.reconcile_queued_approval(receipt).await,
             CliSseControl::Permission { run_id, selection } => {
                 self.executor
                     .apply_runtime_permission_sandbox(selection.mode);
@@ -5425,6 +5677,16 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                 self.last_permission_selection = Some(selection);
             }
         }
+    }
+
+    fn tool_approval_was_superseded(&self, request: &ToolBatchRequest) -> bool {
+        if self.approval_was_superseded(&request.run_id, &request.request_id) {
+            return true;
+        }
+        // An accepted receipt can still be waiting behind this Edge work batch.
+        let pending = self.shared.pending_approval_supersessions.borrow();
+        !pending.is_empty()
+            && pending.contains(&(request.run_id.clone(), request.request_id.clone()))
     }
 
     fn should_abort_edge_work(&self) -> bool {
@@ -5491,7 +5753,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
 
         if self.should_abort_edge_work() {
             let mut result = request.rejected_result(args, self.edge_dispatch_stop_reason().into());
-            settle_unexecuted_server_tool_result(self, &mut result).await;
+            settle_unexecuted_server_tool_result(self, request, &mut result).await;
             return result;
         }
 
@@ -5522,7 +5784,9 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
         // This eliminates the double-prompt issue where the same operation requires
         // both cloud approval and local approval.
         let read_only_execution = request.read_only_execution;
-        let cloud_approved = self.cloud_pre_approved.remove(request_id);
+        let cloud_approved = self
+            .cloud_pre_approved
+            .remove(&(request.run_id.clone(), request_id.to_owned()));
 
         let decision = if read_only_execution {
             match self.perm_manager.as_mut() {
@@ -5879,7 +6143,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
         }
         if self.should_abort_edge_work() {
             let mut result = request.rejected_result(args, self.edge_dispatch_stop_reason().into());
-            settle_unexecuted_server_tool_result(self, &mut result).await;
+            settle_unexecuted_server_tool_result(self, request, &mut result).await;
             return result;
         }
         let start = std::time::Instant::now();
@@ -6121,19 +6385,50 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                 reason: Some("approval requires run_id".to_string()),
             };
         };
+        if self
+            .queued_approvals
+            .contains_key(&(run_id.to_owned(), request_id.to_owned()))
+        {
+            return EdgeApprovalResult {
+                request_id: request_id.to_owned(),
+                decision: "queued".into(),
+                reason: None,
+            };
+        }
+        if self.approval_was_superseded(run_id, request_id) {
+            return EdgeApprovalResult {
+                request_id: request_id.to_owned(),
+                decision: "deny".into(),
+                reason: Some(SUPERSEDED_APPROVAL_NOTICE.into()),
+            };
+        }
         // Approval uses the TUI bottom pane, outside the streamed stdout text.
         // Stop animations before handing off without changing `lines_written`,
         // which only counts stdout rows for clearing streamed text.
         self.render().stop_tool_stderr_running();
         self.render().stop_tool_stdout_anim();
         self.render().stop_thinking();
-        let decision = if self.perm_manager.is_some() {
-            self.resolve_cloud_approval_via_tui(tool, detail, display_label, approval_kind)
-                .await
-        } else {
-            Ok(astra_thin_client::ApprovalDecision::Deny)
+        let mut receipts = self.shared.pending_approval_supersessions.subscribe();
+        let key = (run_id.to_owned(), request_id.to_owned());
+        let decision = tokio::select! {
+            biased;
+            _ = receipts.wait_for(|pending| pending.contains(&key)) => {
+                self.record_superseded_approval(run_id, request_id);
+                return EdgeApprovalResult {
+                    request_id: key.1,
+                    decision: "deny".into(),
+                    reason: Some(SUPERSEDED_APPROVAL_NOTICE.into()),
+                };
+            }
+            choice = async {
+                if self.perm_manager.is_some() {
+                    self.resolve_cloud_approval_via_tui(tool, detail, display_label, approval_kind).await
+                } else {
+                    Ok(astra_thin_client::ApprovalDecision::Deny.into())
+                }
+            } => choice,
         };
-        let (decision, observer_reason) = match decision {
+        let (approval, observer_reason) = match decision {
             Ok(decision) => (decision, None),
             Err(ApprovalWaitError::PermissionModePending) => {
                 return EdgeApprovalResult {
@@ -6150,22 +6445,18 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                 };
             }
             Err(ApprovalWaitError::InterfaceUnavailable(error)) => (
-                astra_thin_client::ApprovalDecision::Deny,
+                astra_thin_client::ApprovalDecision::Deny.into(),
                 Some(format!("Approval unavailable: {error}")),
             ),
             Err(ApprovalWaitError::ObserverUnavailable) => (
-                astra_thin_client::ApprovalDecision::Deny,
+                astra_thin_client::ApprovalDecision::Deny.into(),
                 Some("Approval unavailable: stream observer closed".to_string()),
             ),
         };
-        let allowed = matches!(
-            &decision,
-            astra_thin_client::ApprovalDecision::Allow
-                | astra_thin_client::ApprovalDecision::AllowSession
-        );
+        let allowed = approval.decision != astra_thin_client::ApprovalDecision::Deny;
         let body = astra_thin_client::ApprovalRespondRequest {
             request_id: request_id.to_string(),
-            decision,
+            decision: approval.decision.clone(),
             reason: observer_reason.clone(),
             session_id: session_id.to_string(),
             run_id: run_id.to_string(),
@@ -6175,15 +6466,33 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
         let post_result = self.post_approval_with_auth_retry(&body).await;
         let acknowledged_allow = durable_allow_was_acknowledged(&post_result);
         if allowed && acknowledged_allow {
-            // Only an acknowledged durable approval can bypass the local
-            // permission check for a coalesced tool_request. A retry that
-            // learns the first allow was already recorded is that acknowledgement.
-            self.cloud_pre_approved.insert(request_id.to_string());
+            // A previously recorded allow can cover this invocation only.
+            self.cloud_pre_approved
+                .insert((run_id.to_owned(), request_id.to_owned()));
+        }
+        match &post_result {
+            Ok(ApprovalAcknowledgement::Final) => {
+                self.apply_confirmed_approval(session_id, tool, approval.effect)
+                    .await;
+            }
+            Ok(ApprovalAcknowledgement::Queued) => {
+                self.queued_approvals.insert(
+                    (run_id.to_owned(), request_id.to_owned()),
+                    QueuedCloudApproval {
+                        session_id: session_id.to_owned(),
+                        tool: tool.to_owned(),
+                        approval,
+                    },
+                );
+            }
+            Err(_) => {}
         }
         EdgeApprovalResult {
             request_id: request_id.to_string(),
             decision: if allowed && acknowledged_allow {
                 "allow"
+            } else if matches!(post_result, Ok(ApprovalAcknowledgement::Queued)) {
+                "queued"
             } else {
                 "deny"
             }
@@ -6201,131 +6510,30 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
         session_id: Option<&str>,
         run_id: Option<&str>,
     ) -> Vec<EdgeApprovalResult> {
-        if requests.is_empty() {
-            return Vec::new();
-        }
-        let Some(session_id) = session_id.filter(|value| !value.trim().is_empty()) else {
-            return requests
-                .iter()
-                .map(|request| EdgeApprovalResult {
-                    request_id: request.request_id.clone(),
-                    decision: "deny".to_string(),
-                    reason: Some("approval requires session_id".to_string()),
-                })
-                .collect();
-        };
-        let Some(run_id) = run_id.filter(|value| !value.trim().is_empty()) else {
-            return requests
-                .iter()
-                .map(|request| EdgeApprovalResult {
-                    request_id: request.request_id.clone(),
-                    decision: "deny".to_string(),
-                    reason: Some("approval requires run_id".to_string()),
-                })
-                .collect();
-        };
-
-        self.render().stop_tool_stderr_running();
-        self.render().stop_tool_stdout_anim();
-        self.render().stop_thinking();
-
-        let decisions = if self.perm_manager.is_some() {
-            let mut decisions = Vec::with_capacity(requests.len());
-            for request in requests {
-                decisions.push(
-                    self.resolve_cloud_approval_via_tui(
-                        request.tool.as_str(),
-                        request.detail.as_deref(),
-                        request.display_label.as_deref(),
-                        request.approval_kind,
-                    )
-                    .await,
-                );
-            }
-            decisions
-        } else {
-            (0..requests.len())
-                .map(|_| Ok(astra_thin_client::ApprovalDecision::Deny))
-                .collect()
-        };
-
         let mut results = Vec::with_capacity(requests.len());
-        let mut callback_delivery_open = self.callback_failure.is_none() && !self.auth_failure;
-        for (request, decision) in requests.iter().zip(decisions) {
-            let (decision, observer_reason) = match decision {
-                Ok(decision) => (decision, None),
-                Err(ApprovalWaitError::PermissionModePending) => {
-                    results.push(EdgeApprovalResult {
-                        request_id: request.request_id.clone(),
-                        decision: "deny".into(),
-                        reason: Some(
-                            "Permission mode change superseded the unstarted approval".into(),
-                        ),
-                    });
-                    continue;
+        for request in requests {
+            // Settle one decision before the next prompt can reuse a grant.
+            let result = if self.auth_failure || self.callback_failure.is_some() {
+                EdgeApprovalResult {
+                    request_id: request.request_id.clone(),
+                    decision: "deny".into(),
+                    reason: Some(
+                        "approval callback delivery stopped after an earlier failure".into(),
+                    ),
                 }
-                Err(ApprovalWaitError::AdmissionClosed) => {
-                    results.push(EdgeApprovalResult {
-                        request_id: request.request_id.clone(),
-                        decision: "deny".into(),
-                        reason: Some("Approval interrupted before a decision was submitted".into()),
-                    });
-                    continue;
-                }
-                Err(ApprovalWaitError::InterfaceUnavailable(error)) => (
-                    astra_thin_client::ApprovalDecision::Deny,
-                    Some(format!("Approval unavailable: {error}")),
-                ),
-                Err(ApprovalWaitError::ObserverUnavailable) => (
-                    astra_thin_client::ApprovalDecision::Deny,
-                    Some("Approval unavailable: stream observer closed".to_string()),
-                ),
-            };
-            let allowed = matches!(
-                &decision,
-                astra_thin_client::ApprovalDecision::Allow
-                    | astra_thin_client::ApprovalDecision::AllowSession
-            );
-            let body = astra_thin_client::ApprovalRespondRequest {
-                request_id: request.request_id.clone(),
-                decision,
-                reason: observer_reason.clone(),
-                session_id: session_id.to_string(),
-                run_id: run_id.to_string(),
-                tool_name: Some(request.tool.clone()),
-                approval_kind: Some(request.approval_kind),
-            };
-            let post_result = if callback_delivery_open {
-                let result = self.post_approval_with_auth_retry(&body).await;
-                let settled = matches!(result, Err(PostApprovalError::AlreadyRecorded(_)));
-                if !settled
-                    && (result.is_err() || self.callback_failure.is_some() || self.auth_failure)
-                {
-                    callback_delivery_open = false;
-                }
-                result
             } else {
-                Err(PostApprovalError::RequestFailed(
-                    "approval callback delivery stopped after an earlier failure".to_string(),
-                ))
+                self.resolve_approval(
+                    &request.request_id,
+                    &request.tool,
+                    request.approval_kind,
+                    session_id,
+                    run_id,
+                    request.detail.as_deref(),
+                    request.display_label.as_deref(),
+                )
+                .await
             };
-            let acknowledged_allow = durable_allow_was_acknowledged(&post_result);
-            if allowed && acknowledged_allow {
-                self.cloud_pre_approved.insert(request.request_id.clone());
-            }
-            results.push(EdgeApprovalResult {
-                request_id: request.request_id.clone(),
-                decision: if allowed && acknowledged_allow {
-                    "allow"
-                } else {
-                    "deny"
-                }
-                .to_string(),
-                reason: post_result
-                    .err()
-                    .map(|error| error.to_string())
-                    .or(observer_reason),
-            });
+            results.push(result);
         }
         results
     }
@@ -6610,15 +6818,24 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                                 0u64,
                             )
                         };
+                        let cancelled_before_start = || {
+                            if tokio::time::Instant::now() >= deadline_at {
+                                return unstarted(EDGE_EXECUTION_DEADLINE_UNCONFIRMED);
+                            }
+                            let result = astra_tools::cancelled_tool_result(&tool, false);
+                            (
+                                crate::edge_tools::ToolExecutionOutcome {
+                                    tool_result_fields: result.metadata,
+                                    ..crate::edge_tools::ToolExecutionOutcome::error(result.output)
+                                },
+                                0,
+                            )
+                        };
                         if expired_before_start {
                             return unstarted(EDGE_EXECUTION_DEADLINE_UNCONFIRMED);
                         }
                         if cancel_token_for_tool.is_cancelled() {
-                            return unstarted(if tokio::time::Instant::now() >= deadline_at {
-                                EDGE_EXECUTION_DEADLINE_UNCONFIRMED
-                            } else {
-                                "Cancelled before tool execution started"
-                            });
+                            return cancelled_before_start();
                         }
                         // Cancellation must settle a batch waiting on another
                         // session's capacity without claiming that its tools ran.
@@ -6627,14 +6844,16 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                             _ = stop_new_executions.cancelled() => {
                                 return unstarted("Execution admission closed after the server run ended or a callback failed; this tool was not started");
                             }
-                            permit = acquire_tool_permit_or_cancel(sem, Some(&cancel_token_for_tool)) => permit,
+                            permit = astra_turn_core::parallel_tool_exec::acquire_tool_permit(
+                                sem, Some(&cancel_token_for_tool), None,
+                            ) => permit,
                         };
-                        let Some(_permit) = permit else {
-                            return unstarted(if tokio::time::Instant::now() >= deadline_at {
-                                EDGE_EXECUTION_DEADLINE_UNCONFIRMED
-                            } else {
-                                "Cancelled before tool execution acquired capacity"
-                            });
+                        let _permit = match permit {
+                            Ok(permit) => permit,
+                            Err(astra_turn_core::parallel_tool_exec::ToolPermitError::AdmissionClosed) => {
+                                return unstarted("Global tool execution admission is closed; this tool was not started");
+                            }
+                            Err(_) => return cancelled_before_start(),
                         };
                         if stop_new_executions.is_cancelled() {
                             return unstarted("Execution admission closed after the server run ended or a callback failed; this tool was not started");
@@ -7216,7 +7435,13 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
 
         // Publish completed facts before an internal failure cancels their
         // stream. An external cancellation retains its normal send semantics.
-        self.record_tool_result_callback_failures(&callback_failure);
+        self.record_tool_result_callback_failures(
+            &callback_failure,
+            conc_reqs
+                .iter()
+                .zip(&outputs)
+                .map(|((_, req), (outcome, _))| (*req, edge_tool_outcome_status(outcome))),
+        );
 
         // Callback tasks and their shared references are gone, so the one
         // existing outcome can move into the final result without another copy.
@@ -7269,7 +7494,7 @@ pub(crate) struct TurnResult {
     /// or authorize a user cancellation.
     pub(crate) delivery_failure: Option<astra_core::ClassifiedError>,
     /// Callback category remains separate when an independent lease failure is primary.
-    pub(crate) callback_error_kind: Option<astra_core::ErrorKind>,
+    pub(crate) callback_failure: Option<astra_core::ClassifiedError>,
     /// Exact durable callback owner when supplied by the producer. This is
     /// authoritative over the consuming stream's run identity.
     pub(crate) callback_failure_run_id: Option<String>,
@@ -7281,6 +7506,7 @@ pub(crate) struct TurnResult {
     /// queue without waiting. The outer turn owner may reconcile it after the
     /// stream host has returned; it is never silently discarded here.
     pub(crate) pending_reliable_stream_event: Option<chat_stream::StreamEvent>,
+    pub(crate) pending_superseded_approval_notice: Option<chat_stream::StreamEvent>,
     /// Complete canonical Explain Analyze facts retained outside the lossy
     /// observer lane. The outer turn owner reconciles this before settlement.
     pub(crate) pending_explain_analyze_snapshot: Option<chat_stream::StreamEvent>,
@@ -7309,10 +7535,11 @@ impl TurnResult {
             edge_tool_round: Vec::new(),
             refreshed_token: None,
             delivery_failure: None,
-            callback_error_kind: None,
+            callback_failure: None,
             callback_failure_run_id: None,
             output_transport_failure: None,
             pending_reliable_stream_event: None,
+            pending_superseded_approval_notice: None,
             pending_explain_analyze_snapshot: None,
         }
     }
@@ -8689,22 +8916,6 @@ fn should_offload_blocking_tool(tool_name: &str) -> bool {
     }
 }
 
-async fn acquire_tool_permit_or_cancel(
-    semaphore: std::sync::Arc<tokio::sync::Semaphore>,
-    cancel_token: Option<&tokio_util::sync::CancellationToken>,
-) -> Option<tokio::sync::OwnedSemaphorePermit> {
-    match cancel_token {
-        Some(token) => {
-            tokio::select! {
-                biased;
-                _ = token.cancelled() => None,
-                permit = semaphore.acquire_owned() => permit.ok(),
-            }
-        }
-        None => semaphore.acquire_owned().await.ok(),
-    }
-}
-
 pub(crate) async fn execute_with_invocation_metadata_responsive(
     executor: std::sync::Arc<crate::edge_tools::ToolExecutor>,
     tool_name: String,
@@ -8953,6 +9164,7 @@ fn apply_sse_render_effects(
 pub(crate) async fn consume_turn_sse(
     prep_line: ChatTurnPrepLineGuard,
     resp: astra_thin_client::HttpResponse,
+    chat_action_admitted: bool,
     render_md: bool,
     term_width: usize,
     render_policy: RenderPolicy,
@@ -8987,6 +9199,7 @@ pub(crate) async fn consume_turn_sse(
         refreshed_token,
         output_transport_failure,
         pending_reliable_stream_event,
+        pending_superseded_approval_notice,
         pending_explain_analyze_snapshot,
         observer_failure,
     ) = if let Some(mut ctx) = edge {
@@ -9055,7 +9268,7 @@ pub(crate) async fn consume_turn_sse(
         let lw = host.render().lines_written;
         let md = host.render().md.take();
         let auth_failure = host.auth_failure;
-        let callback_failure = host.callback_failure.clone();
+        let callback_failure = host.callback_failure.take();
         let callback_failure_run_id = host.callback_failure_run_id.clone();
         let request_session_lease_failure =
             host.request_session_execution_lease
@@ -9068,6 +9281,12 @@ pub(crate) async fn consume_turn_sse(
         let refreshed_token = (host.token != original_token).then(|| host.token.clone());
         let output_transport_failure = host.observer.output_transport_failure;
         let pending_reliable_stream_event = host.observer.pending_reliable_stream_event.take();
+        host.shared.try_flush_superseded_approval_notice();
+        let pending_superseded_approval_notice = (*astra_core::sync_poison::recover_mutex_lock(
+            &host.shared.pending_superseded_approval_notice,
+        ))
+        .then(|| chat_stream::StreamEvent::SystemInfo(SUPERSEDED_APPROVAL_NOTICE.into()));
+
         let pending_explain_analyze_snapshot =
             host.observer.pending_explain_analyze_snapshot.take();
         let observer_failure = StreamObserverFailure::from_raw(
@@ -9086,6 +9305,7 @@ pub(crate) async fn consume_turn_sse(
             refreshed_token,
             output_transport_failure,
             pending_reliable_stream_event,
+            pending_superseded_approval_notice,
             pending_explain_analyze_snapshot,
             observer_failure,
         )
@@ -9123,38 +9343,28 @@ pub(crate) async fn consume_turn_sse(
             None,
             None,
             None,
+            None,
         )
     };
     let request_session_lease_failed = request_session_lease_failure.is_some();
     let callback_failure = callback_failure.or_else(|| {
-        auth_failure.then(|| EdgeCallbackFailure {
-            message: EDGE_AUTH_FAILURE_MESSAGE.to_string(),
-            kind: astra_core::ErrorKind::Auth,
+        auth_failure.then(|| {
+            astra_core::ClassifiedError::new(astra_core::ErrorKind::Auth, EDGE_AUTH_FAILURE_MESSAGE)
         })
     });
     // Preserve both observations if the lease and callback fail together.
-    let callback_error_kind = callback_failure.as_ref().map(|failure| failure.kind);
-    let delivery_failure = match (request_session_lease_failure, callback_failure) {
-        (Some(lease), Some(callback)) => Some(astra_core::ClassifiedError::new(
-            lease.kind,
-            format!("{}\n{}", lease.message, callback.message),
-        )),
-        (Some(lease), None) => Some(astra_core::ClassifiedError::new(lease.kind, lease.message)),
-        (None, Some(callback)) => Some(astra_core::ClassifiedError::new(
-            callback.kind,
-            callback.message,
-        )),
-        (None, None) => None,
+    let delivery_failure = match (request_session_lease_failure, callback_failure.as_ref()) {
+        (Some(lease), callback) => {
+            let mut message = lease.message;
+            if let Some(callback) = callback {
+                message.push('\n');
+                message.push_str(&callback.message);
+            }
+            Some(astra_core::ClassifiedError::new(lease.kind, message))
+        }
+        (None, callback) => callback.cloned(),
     };
-    apply_edge_callback_failure_result(
-        &mut sse_result.accum,
-        delivery_failure
-            .as_ref()
-            .map(|failure| EdgeCallbackFailure {
-                message: failure.message.clone(),
-                kind: failure.kind,
-            }),
-    );
+    apply_edge_callback_failure_result(&mut sse_result.accum, delivery_failure.clone());
     if let Some(failure) = observer_failure
         && delivery_failure.is_none()
         && output_transport_failure.is_none()
@@ -9189,13 +9399,14 @@ pub(crate) async fn consume_turn_sse(
         edge_tool_round,
         refreshed_token,
         delivery_failure,
-        callback_error_kind,
+        callback_failure,
         callback_failure_run_id,
         output_transport_failure,
         pending_reliable_stream_event,
+        pending_superseded_approval_notice,
         pending_explain_analyze_snapshot,
     };
-    sanitize_final_stream_text(&mut result);
+    sanitize_final_stream_text(&mut result, chat_action_admitted);
 
     if render_policy.suppress_text() {
         // Silent / FinalOnly / PlanDecompose: text rendering is deferred to the
@@ -9248,16 +9459,41 @@ fn turn_has_tool_work(result: &TurnResult) -> bool {
     result.has_tool_calls || !result.edge_tool_round.is_empty()
 }
 
-fn sanitize_final_stream_text(result: &mut TurnResult) {
-    streaming_md::strip_xml_tags_inplace(&mut result.full_text);
-    // When the model emits both native tool calls AND <invoke> XML text in the
-    // same turn (degraded mixed output), strip the XML from full_text. Only do
-    // this for tool turns; ordinary answers may legitimately discuss <invoke>.
-    if turn_has_tool_work(result) {
-        result.full_text =
-            astra_turn_core::xml_tool_call_fallback::strip_degraded_tool_calls(&result.full_text);
+fn sanitize_final_stream_text(result: &mut TurnResult, chat_action_admitted: bool) {
+    // The matching HTTP action receipt and owner-stamped root terminal let
+    // scoped delivery and local continuation use the recorded answer verbatim.
+    if chat_action_admitted
+        && result.core.observed_root_terminal().is_some()
+        && let Some(text) = &result.core.recorded_run_output.text
+    {
+        result.core.full_text.clone_from(text);
+        return;
     }
-    streaming_md::strip_leading_narration(&mut result.full_text);
+    let has_tool_work = turn_has_tool_work(result)
+        || result
+            .core
+            .server_execution_summary
+            .as_ref()
+            .is_some_and(|summary| summary.tool_calls_count > 0)
+        || result
+            .core
+            .run_total_tool_calls
+            .is_some_and(|count| count > 0);
+    sanitize_observed_stream_text(&mut result.full_text, has_tool_work);
+}
+
+fn sanitize_observed_stream_text(text: &mut String, has_tool_work: bool) {
+    if !text.contains('<') {
+        return;
+    }
+    // Mixed native and XML tool turns can contain degraded call markup.
+    // Inspect it before removing reasoning tags: that cleanup can join lines
+    // or remove parameter fragments the tool-call parser needs as evidence.
+    // Ordinary responses may legitimately discuss <invoke>.
+    if has_tool_work {
+        *text = astra_turn_core::xml_tool_call_fallback::strip_degraded_tool_calls(text);
+    }
+    streaming_md::strip_xml_tags_inplace(text);
 }
 
 /// Record successful loading consistently with the server skill path.
@@ -9331,11 +9567,11 @@ mod mcp_result_tests;
 mod tests {
     use super::{
         ApprovalMemoryAction, ChatTurnEdgePending, ChatTurnSseAccum, CliSseStreamHost,
-        DEFAULT_TOOL_OUTPUT_EVENT_LIMIT, EdgeCallbackFailure, EdgeSseContext, EdgeToolExecResult,
-        PostApprovalError, PostToolResultError, RecordedApprovalDecision, RenderPolicy,
-        SseRenderEffect, StreamRenderState, ToolBatchRequest, ToolOutputSummary,
-        ToolOutputSummaryKind, ToolResultIdentity, TurnResult, acquire_tool_permit_or_cancel,
-        append_skill_loaded_marker, apply_edge_callback_failure_result, approval_batch_group_key,
+        DEFAULT_TOOL_OUTPUT_EVENT_LIMIT, EdgeSseContext, EdgeToolExecResult, PostApprovalError,
+        PostToolResultError, RecordedApprovalDecision, RenderPolicy, SseRenderEffect,
+        StreamRenderState, ToolBatchRequest, ToolOutputSummary, ToolOutputSummaryKind,
+        ToolResultIdentity, TurnResult, append_skill_loaded_marker,
+        apply_edge_callback_failure_result, approval_batch_group_key,
         approval_default_always_scope, approval_memory_action, approval_memory_preview,
         approval_scope_context_for_tool, approval_stale_revalidation_error,
         approval_unavailable_tool_output, catch_tool_execution_panic, dispatch_turn_event_block,
@@ -9384,10 +9620,10 @@ mod tests {
             );
             apply_edge_callback_failure_result(
                 &mut accum,
-                Some(super::EdgeCallbackFailure {
-                    kind: astra_core::ErrorKind::DatabaseError,
-                    message: "The tool-result callback could not reach the database.".into(),
-                }),
+                Some(astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::DatabaseError,
+                    "The tool-result callback could not reach the database.",
+                )),
             );
             assert_eq!(accum.error_kind, Some(astra_core::ErrorKind::DatabaseError));
             let message = accum.error_message.unwrap();
@@ -9420,10 +9656,10 @@ mod tests {
             };
             apply_edge_callback_failure_result(
                 &mut accum,
-                Some(super::EdgeCallbackFailure {
-                    kind: callback,
-                    message: "callback details".into(),
-                }),
+                Some(astra_core::ClassifiedError::new(
+                    callback,
+                    "callback details",
+                )),
             );
             assert_eq!(accum.error_kind, Some(expected));
             assert!(
@@ -9457,10 +9693,10 @@ mod tests {
             );
             apply_edge_callback_failure_result(
                 &mut accum,
-                Some(super::EdgeCallbackFailure {
-                    kind: ErrorKind::DatabaseError,
-                    message: "callback details".into(),
-                }),
+                Some(astra_core::ClassifiedError::new(
+                    ErrorKind::DatabaseError,
+                    "callback details",
+                )),
             );
             assert_eq!(accum.error_kind, Some(ErrorKind::Unknown));
             let message = accum.error_message.unwrap();
@@ -9906,6 +10142,7 @@ mod tests {
                     super::ChatTurnPrepLineGuard::maybe_start(false, None),
                     response,
                     false,
+                    false,
                     80,
                     RenderPolicy::Silent,
                     false,
@@ -9952,7 +10189,7 @@ mod tests {
                 "synthetic-token",
                 None,
                 &incremental,
-                "test",
+                crate::cli::turn::turn_stream_runner::InteractiveCancelSource::ProcessInterrupt,
                 std::time::Duration::from_secs(3),
             )
             .await
@@ -10265,35 +10502,6 @@ mod tests {
             }
         })
         .to_string()
-    }
-
-    #[tokio::test]
-    async fn global_tool_capacity_wait_is_cancel_responsive() {
-        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-        let held = semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("test semaphore is open");
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let waiter = tokio::spawn({
-            let semaphore = semaphore.clone();
-            let cancel = cancel.clone();
-            async move { acquire_tool_permit_or_cancel(semaphore, Some(&cancel)).await }
-        });
-
-        tokio::task::yield_now().await;
-        assert!(
-            !waiter.is_finished(),
-            "waiter must actually be capacity-blocked"
-        );
-        cancel.cancel();
-        let permit = tokio::time::timeout(std::time::Duration::from_millis(100), waiter)
-            .await
-            .expect("cancellation must not wait for another session's permit")
-            .expect("waiter task must not panic");
-        assert!(permit.is_none());
-        drop(held);
     }
 
     #[test]
@@ -12177,10 +12385,10 @@ mod tests {
         };
         apply_edge_callback_failure_result(
             &mut accum,
-            Some(EdgeCallbackFailure {
-                message: super::EDGE_AUTH_FAILURE_MESSAGE.into(),
-                kind: astra_core::ErrorKind::Auth,
-            }),
+            Some(astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::Auth,
+                super::EDGE_AUTH_FAILURE_MESSAGE,
+            )),
         );
         let error = accum.error_message.as_deref().unwrap_or_default();
         assert_eq!(error, super::EDGE_AUTH_FAILURE_MESSAGE);
@@ -12212,19 +12420,17 @@ mod tests {
             client.get(server.uri()).send().await.expect_err("timeout"),
         );
         let message = edge_callback_detach_message(
-            "approval",
-            "after bounded transport retries",
+            "The approval receipt is unconfirmed",
             &super::edge_callback_error_details(&error),
         );
 
-        assert!(message.contains("after bounded transport retries"));
         assert_eq!(
             edge_callback_error_kind(&error),
             astra_core::ErrorKind::Unknown
         );
         assert!(message.contains("This client detached"));
-        assert!(message.contains("not a cancellation of the server run"));
-        assert!(message.contains("does not establish the server run's final state"));
+        assert!(message.contains("receipt"));
+        assert!(message.contains("unconfirmed"));
         assert!(!message.contains("astra session cancel"));
         assert!(!message.contains("will be cancelled"));
         assert!(!message.contains("fail-closed"));
@@ -12305,12 +12511,11 @@ mod tests {
             };
             assert_eq!(edge_callback_error_kind(&error), kind, "{status}: {body}");
             let message = edge_callback_detach_message(
-                "tool-result",
-                "because the callback endpoint returned an HTTP error",
+                "The tool-result receipt is unconfirmed",
                 &super::edge_callback_error_details(&error),
             );
             assert!(message.contains(&status.to_string()));
-            assert!(message.contains("not a cancellation of the server run"));
+            assert!(message.contains("receipt"));
             assert!(!message.contains("rejected its durable lifecycle state"));
             assert!(!message.contains("<html>"));
             if kind == astra_core::ErrorKind::ContractViolation {
@@ -12379,7 +12584,10 @@ mod tests {
                 Mock::given(method("POST"))
                     .and(path(endpoint))
                     .respond_with(ResponseTemplate::new(status).set_body_string(&body))
-                    .expect(1)
+                    .expect(u64::from(
+                        endpoint != "/approval/respond"
+                            || !body.contains(astra_thin_client::RUN_INTERACTION_SUPERSEDED_CODE),
+                    ))
                     .mount(&server)
                     .await;
             }
@@ -12389,6 +12597,10 @@ mod tests {
                 std::sync::Arc::new(crate::edge_tools::ToolExecutor::new(workspace.path()));
             let parent_cancel = tokio_util::sync::CancellationToken::new();
             for is_approval in [false, true] {
+                if is_approval && body.contains(astra_thin_client::RUN_INTERACTION_SUPERSEDED_CODE)
+                {
+                    continue; // Covered by the live approval stream regression.
+                }
                 let physical_cancel = parent_cancel.child_token();
                 let ctx = EdgeSseContext {
                     api: &api,
@@ -12444,7 +12656,7 @@ mod tests {
                             tool_result_fields: None,
                         },
                     );
-                    match host.post_tool_result_with_auth_retry(&body).await {
+                    match host.post_tool_result_with_auth_retry(&body, None).await {
                         Err(PostToolResultError::RequestFailed(message)) => message,
                         result => panic!("expected HTTP rejection: {result:?}"),
                     }
@@ -12464,18 +12676,378 @@ mod tests {
                 apply_edge_callback_failure_result(&mut accum, host.callback_failure.clone());
                 assert_eq!(accum.error_kind, Some(expected_kind));
                 let final_message = accum.error_message.unwrap();
-                assert!(final_message.contains("not a cancellation of the server run"));
-                assert!(final_message.contains("waf-test-123"));
+                assert!(
+                    final_message.contains(crate::cli::ui_adapter::ERROR_DETAILS),
+                    "{final_message}"
+                );
+                assert_eq!(final_message.matches("waf-test-123").count(), 1);
                 assert!(!final_message.contains("<html>"));
                 assert!(!final_message.contains("rejected its durable lifecycle state"));
             }
             let requests = server.received_requests().await.unwrap();
             assert_eq!(
                 requests.len(),
-                2,
-                "only the two callbacks; no retries or Server cancel"
+                2 - usize::from(body.contains(astra_thin_client::RUN_INTERACTION_SUPERSEDED_CODE)),
+                "only the selected callbacks; no retries or Server cancel"
             );
         }
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn superseded_approval_keeps_the_stream_open_and_skips_its_tool() {
+        use futures_util::StreamExt;
+        use wiremock::matchers::body_partial_json;
+
+        let (_sessions, _guard) = crate::tests::isolated_sessions_dir();
+        for (batch, queued) in [(false, false), (true, false), (true, true)] {
+            let server = MockServer::start().await;
+            let posted = std::sync::Arc::new(tokio::sync::Notify::new());
+            let approval_response = if queued {
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"queued":true}))
+            } else {
+                ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                    "error_code":astra_thin_client::RUN_INTERACTION_SUPERSEDED_CODE
+                }))
+            };
+            Mock::given(method("POST"))
+                .and(path("/approval/respond"))
+                .and(body_partial_json(serde_json::json!({
+                    "request_id":"obsolete","decision":"allow_session"
+                })))
+                .respond_with({
+                    let posted = posted.clone();
+                    move |_: &wiremock::Request| {
+                        posted.notify_one();
+                        approval_response.clone()
+                    }
+                })
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/approval/respond"))
+                .and(body_partial_json(serde_json::json!({"request_id":"fresh"})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+                .expect(u64::from(batch))
+                .mount(&server)
+                .await;
+
+            let workspace = tempdir().unwrap();
+            let path = workspace.path().join("must-not-exist");
+            let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let mut manager = crate::cli::permission_manager::PermissionManager::with_project(
+                false,
+                workspace.path(),
+            );
+            manager.set_mode(crate::cli::permission_manager::PermissionMode::Prompt);
+            let (approval_tx, mut approval_rx) = tokio::sync::mpsc::channel(4);
+            let (event_tx, mut events) = tokio::sync::mpsc::channel(32);
+            let backlog_tx = event_tx.clone();
+            let mut host = CliSseStreamHost::from_edge_ctx(
+                EdgeSseContext {
+                    api: &api,
+                    token: "test-token",
+                    executor_id: "edge-test",
+                    executor: std::sync::Arc::new(crate::edge_tools::ToolExecutor::new(
+                        workspace.path(),
+                    )),
+                    render_policy: RenderPolicy::Silent,
+                    perm_manager: Some(&mut manager),
+                    cancel_token: Some(&cancel),
+                    stream_event_tx: Some(event_tx),
+                    stream_event_sink: None,
+                    approval_request_tx: Some(approval_tx),
+                    ask_user_request_tx: None,
+                    skill_resolver: None,
+                    compensate_non_file_on_failure: false,
+                    incremental_state: None,
+                    request_session_execution_lease: None,
+                },
+                80,
+                false,
+            );
+
+            let approval = if batch {
+                serde_json::json!({
+                    "type":"approval_batch_required","session_id":"session","run_id":"run",
+                    "requests":[{"request_id":"obsolete","tool":"write_file","detail":"src/obsolete.rs"},
+                                {"request_id":"fresh","tool":"write_file"}]
+                })
+            } else {
+                serde_json::json!({
+                    "type":"approval_required","session_id":"session","run_id":"run",
+                    "request_id":"obsolete","tool":"write_file","detail":"src/obsolete.rs"
+                })
+            };
+            let obsolete_tool = serde_json::json!({
+                "type":"tool_request","session_id":"session","run_id":"run","turn_chain_id":"turn",
+                "request_id":"obsolete","schema_admitted_by_server":true,
+                "execution_timeout_ms":30000,"execution_deadline_unix_ms":4102444800000u64,
+                "tool":"write_file","args":{"path":path,"content":"must never run"}
+            });
+            let receipt = if queued {
+                "data: {\"type\":\"approval_resolved\",\"run_id\":\"run\",\"request_id\":\"obsolete\",\"decision\":\"allow_session\",\"disposition\":\"superseded\"}\n\n"
+            } else {
+                ""
+            };
+            let wire = format!(
+                "data: {{\"type\":\"session_info\",\"session_id\":\"session\",\"run_id\":\"run\"}}\n\ndata: {approval}\n\n"
+            );
+            let notice_pending = host.shared.pending_superseded_approval_notice.clone();
+            let mut chunks = Box::pin(
+                futures_util::stream::iter([Ok::<_, String>(wire.into_bytes())])
+                .chain(futures_util::stream::once(async {
+                    posted.notified().await;
+                    Ok(format!("{receipt}data: {obsolete_tool}\n\n").into_bytes())
+                })).chain(
+                    futures_util::stream::once(async {
+                        while !*astra_core::sync_poison::recover_mutex_lock(&notice_pending) {
+                            tokio::task::yield_now().await;
+                        }
+                        while events.try_recv().is_ok() {}
+                        Ok(b"data: {\"type\":\"text_delta\",\"content\":\"continued under newer guidance\"}\n\ndata: [DONE]\n\n".to_vec())
+                    }),
+                ),
+            );
+            let (stream, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(
+                    super::consume_sse_stream_cancellable(
+                        &mut chunks,
+                        &mut host,
+                        std::time::Duration::from_secs(3),
+                        Some(&cancel),
+                        None,
+                    ),
+                    async {
+                        let obsolete = approval_rx.recv().await.unwrap();
+                        // Fill the observer queue after the run binding and
+                        // before the HTTP callback can emit its notice.
+                        while backlog_tx
+                            .try_send(chat_stream::StreamEvent::StatusLine("backlog".into()))
+                            .is_ok()
+                        {}
+                        obsolete
+                            .response_tx
+                            .send(chat_stream::ApprovalResponse::AlwaysAllow)
+                            .unwrap();
+                        if batch {
+                            approval_rx
+                                .recv()
+                                .await
+                                .unwrap()
+                                .response_tx
+                                .send(chat_stream::ApprovalResponse::AllowOnce)
+                                .unwrap();
+                        }
+                    }
+                )
+            })
+            .await
+            .unwrap();
+            drop(chunks);
+            let (outcome, abort) = stream;
+            assert_eq!(abort, None);
+            assert_eq!(outcome.accum.full_text, "continued under newer guidance");
+            assert_eq!(
+                outcome.approval_results[0].decision,
+                if queued { "queued" } else { "deny" }
+            );
+            assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+                event, chat_stream::StreamEvent::SystemInfo(note) if note == super::SUPERSEDED_APPROVAL_NOTICE
+            )));
+            if batch {
+                assert_eq!(outcome.approval_results[1].decision, "allow");
+            }
+            assert!(outcome.tool_results.is_empty());
+            assert!(!path.exists());
+            assert!(!cancel.is_cancelled());
+            assert!(host.callback_failure.is_none());
+            assert!(
+                !host
+                    .cloud_pre_approved
+                    .contains(&("run".into(), "obsolete".into()))
+            );
+            assert!(!workspace.path().join(".astra/permissions.json").exists());
+            assert_eq!(
+                host.perm_manager
+                    .as_mut()
+                    .unwrap()
+                    .preflight_cloud_approval_decision(
+                        "write_file",
+                        Some("src/obsolete.rs"),
+                        astra_thin_client::ApprovalKind::Standard,
+                        false,
+                    ),
+                None
+            );
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                1 + usize::from(batch)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_supersession_fences_its_tool_before_ordered_edge_control() {
+        let (fixture, _) = ParallelBatchFixture::new().await;
+        let workspace = tempdir().unwrap();
+        let mut host = fixture.host(workspace.path(), None);
+        let request = parallel_batch_request("owner", "old", "list_dir", serde_json::json!({}));
+        let other = parallel_batch_request("owner", "next", "list_dir", serde_json::json!({}));
+        let receipt = serde_json::json!({"type":"approval_resolved","run_id":request.run_id,
+            "request_id":request.request_id,"decision":"allow","disposition":"superseded"});
+        let control = host
+            .observer
+            .on_accepted_sse_event(&receipt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(host.edge.tool_approval_was_superseded(&request));
+        assert!(!host.edge.tool_approval_was_superseded(&other));
+        host.edge.apply_control(control).await;
+        assert!(host.edge.tool_approval_was_superseded(&request));
+    }
+
+    #[tokio::test]
+    async fn superseded_receipt_releases_only_the_matching_live_prompt() {
+        use wiremock::matchers::body_partial_json;
+        let (_sessions, _guard) = crate::tests::isolated_sessions_dir();
+        let server = MockServer::start().await;
+        let posted = std::sync::Arc::new(tokio::sync::Notify::new());
+        Mock::given(method("POST"))
+            .and(path("/approval/respond"))
+            .and(body_partial_json(
+                serde_json::json!({"run_id":"run","request_id":"next","decision":"allow"}),
+            ))
+            .respond_with({
+                let posted = posted.clone();
+                move |_: &wiremock::Request| {
+                    posted.notify_one();
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({}))
+                }
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let workspace = tempdir().unwrap();
+
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut manager = crate::cli::permission_manager::PermissionManager::with_project(
+            false,
+            workspace.path(),
+        );
+        manager.set_mode(crate::cli::permission_manager::PermissionMode::Prompt);
+        let (approval_tx, mut approval_rx) = tokio::sync::mpsc::channel(4);
+        let (event_tx, _events) = tokio::sync::mpsc::channel(32);
+
+        let mut host = CliSseStreamHost::from_edge_ctx(
+            EdgeSseContext {
+                api: &api,
+                token: "test-token",
+                executor_id: "edge-test",
+                executor: std::sync::Arc::new(crate::edge_tools::ToolExecutor::new(
+                    workspace.path(),
+                )),
+                render_policy: RenderPolicy::Silent,
+                perm_manager: Some(&mut manager),
+                cancel_token: Some(&cancel),
+                stream_event_tx: Some(event_tx),
+                stream_event_sink: None,
+                approval_request_tx: Some(approval_tx),
+                ask_user_request_tx: None,
+                skill_resolver: None,
+                compensate_non_file_on_failure: false,
+                incremental_state: None,
+                request_session_execution_lease: None,
+            },
+            80,
+            false,
+        );
+
+        let (wire_tx, wire_rx) = tokio::sync::mpsc::channel(1);
+        let mut chunks = Box::pin(futures_util::stream::unfold(wire_rx, |mut rx| async move {
+            rx.recv().await.map(|chunk| (Ok::<_, String>(chunk), rx))
+        }));
+        let mut receipts = host.shared.pending_approval_supersessions.subscribe();
+        let approval = |id| serde_json::json!({"type":"approval_required","session_id":"session","run_id":"run","request_id":id,"tool":"write_file","detail":"src/file.rs"});
+        let receipt = |run, id| serde_json::json!({"type":"approval_resolved","run_id":run,"request_id":id,"decision":"allow","disposition":"superseded"});
+        let feed = async {
+            let bound =
+                serde_json::json!({"type":"session_info","session_id":"session","run_id":"run"});
+            wire_tx
+                .send(format!("data: {bound}\n\ndata: {}\n\n", approval("old")).into_bytes())
+                .await
+                .unwrap();
+            let old = approval_rx.recv().await.unwrap();
+            wire_tx
+                .send(
+                    format!(
+                        "data: {}\n\ndata: {}\n\n",
+                        receipt("other-run", "old"),
+                        receipt("run", "other")
+                    )
+                    .into_bytes(),
+                )
+                .await
+                .unwrap();
+            drop(
+                receipts
+                    .wait_for(|seen| {
+                        seen.contains(&("other-run".into(), "old".into()))
+                            && seen.contains(&("run".into(), "other".into()))
+                    })
+                    .await
+                    .unwrap(),
+            );
+            assert!(!old.response_tx.is_closed());
+            // Hold the exact receipt behind an already occupied transport slot.
+            // Its successor travels in a separate frame after capacity returns.
+            wire_tx
+                .try_send(b"data: {\"type\":\"text_delta\",\"content\":\"progress\"}\n\n".to_vec())
+                .unwrap();
+            let exact = format!("data: {}\n\n", receipt("run", "old")).into_bytes();
+            let Err(tokio::sync::mpsc::error::TrySendError::Full(exact)) = wire_tx.try_send(exact)
+            else {
+                panic!("transport must be full before projecting the receipt");
+            };
+            wire_tx.send(exact).await.unwrap();
+            wire_tx
+                .send(format!("data: {}\n\n", approval("next")).into_bytes())
+                .await
+                .unwrap();
+            let next = approval_rx.recv().await.unwrap();
+            assert!(old.response_tx.is_closed());
+            next.response_tx
+                .send(chat_stream::ApprovalResponse::AllowOnce)
+                .unwrap();
+            posted.notified().await;
+            wire_tx.send(b"data: [DONE]\n\n".to_vec()).await.unwrap();
+        };
+        let ((outcome, abort), ()) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(
+                    super::consume_sse_stream_cancellable(
+                        &mut chunks,
+                        &mut host,
+                        std::time::Duration::from_secs(3),
+                        Some(&cancel),
+                        None
+                    ),
+                    feed
+                )
+            })
+            .await
+            .expect("receipt must dismiss the live prompt and admit its successor");
+        assert_eq!(abort, None);
+        assert_eq!(outcome.approval_results.len(), 2);
+        assert_eq!(outcome.approval_results[0].decision, "deny");
+        assert_eq!(outcome.approval_results[1].decision, "allow");
+        assert!(host.callback_failure.is_none());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[test]
@@ -12488,10 +13060,10 @@ mod tests {
 
         apply_edge_callback_failure_result(
             &mut accum,
-            Some(EdgeCallbackFailure {
-                message: "edge approval callback could not be acknowledged".to_string(),
-                kind: astra_core::ErrorKind::StreamTransport,
-            }),
+            Some(astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::StreamTransport,
+                "edge approval callback could not be acknowledged",
+            )),
         );
 
         assert_eq!(
@@ -12527,7 +13099,7 @@ mod tests {
 
         assert_eq!(
             recorded_approval_decision(&error),
-            Some(RecordedApprovalDecision::Timeout)
+            Some((RecordedApprovalDecision::Timeout, false))
         );
         assert_eq!(
             recorded_approval_decision(&astra_thin_client::ThinClientError::Api {
@@ -12538,13 +13110,16 @@ mod tests {
             "a 409 without the recorded-decision code is not an acknowledgement"
         );
         assert!(durable_allow_was_acknowledged(&Err(
-            PostApprovalError::AlreadyRecorded(RecordedApprovalDecision::Allow)
+            PostApprovalError::AlreadyRecorded(RecordedApprovalDecision::Allow, true)
         )));
         assert!(durable_allow_was_acknowledged(&Err(
-            PostApprovalError::AlreadyRecorded(RecordedApprovalDecision::AllowSession)
+            PostApprovalError::AlreadyRecorded(RecordedApprovalDecision::AllowSession, true)
         )));
         assert!(!durable_allow_was_acknowledged(&Err(
-            PostApprovalError::AlreadyRecorded(RecordedApprovalDecision::Timeout)
+            PostApprovalError::AlreadyRecorded(RecordedApprovalDecision::Allow, false)
+        ))); // A conflicting queued receipt has no resume authority.
+        assert!(!durable_allow_was_acknowledged(&Err(
+            PostApprovalError::AlreadyRecorded(RecordedApprovalDecision::Timeout, false)
         )));
     }
 
@@ -13047,7 +13622,7 @@ mod tests {
                 let (decision, ()) = tokio::join!(decision_fut, responder);
 
                 assert_eq!(
-                    decision,
+                    decision.map(|approval| approval.decision),
                     Ok(if response.is_approved() {
                         astra_thin_client::ApprovalDecision::Allow
                     } else {
@@ -13224,63 +13799,118 @@ mod tests {
 
     #[serial_test::serial]
     #[tokio::test]
-    async fn server_exit_plan_approval_uses_plan_review_and_stages_selected_mode() {
-        let server = MockServer::start().await;
-        let api = astra_thin_client::ThinClient::new(&server.uri(), None).expect("thin client");
-        let temp = tempdir().expect("tempdir");
-        let executor = std::sync::Arc::new(crate::edge_tools::ToolExecutor::new(temp.path()));
-        let (plan_tx, mut plan_rx) = tokio::sync::mpsc::channel::<
-            crate::cli::chat_stream::PlanReviewRequest,
-        >(chat_stream::INTERACTIVE_REQUEST_CHANNEL_CAPACITY);
-        executor.set_plan_review_request_tx(Some(plan_tx));
-        let mut pm =
-            crate::cli::permission_manager::PermissionManager::with_project(false, temp.path());
-        let mut host = CliSseStreamHost::from_edge_ctx(
-            EdgeSseContext {
-                api: &api,
-                token: "tok",
-                executor_id: "edge-test",
-                executor: executor.clone(),
-                render_policy: RenderPolicy::Stream,
-                perm_manager: Some(&mut pm),
-                cancel_token: None,
-                stream_event_tx: None,
-                stream_event_sink: None,
-                approval_request_tx: None,
-                ask_user_request_tx: None,
-                skill_resolver: None,
-                compensate_non_file_on_failure: false,
+    async fn server_exit_plan_approval_updates_local_state_only_after_confirmation() {
+        for (response, queued_outcome, applies) in [
+            (
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true})),
+                None,
+                true,
+            ),
+            (
+                ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                    "error_code": astra_thin_client::RUN_INTERACTION_SUPERSEDED_CODE
+                })),
+                None,
+                false,
+            ),
+            (
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"queued":true})),
+                Some("resumed"),
+                true,
+            ),
+            (
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"queued":true})),
+                Some("superseded"),
+                false,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/approval/respond"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let api = astra_thin_client::ThinClient::new(&server.uri(), None).expect("thin client");
+            let temp = tempdir().expect("tempdir");
+            let executor = std::sync::Arc::new(crate::edge_tools::ToolExecutor::new(temp.path()));
+            executor.set_active_session_id("session");
+            let (plan_tx, mut plan_rx) =
+                tokio::sync::mpsc::channel::<crate::cli::chat_stream::PlanReviewRequest>(
+                    chat_stream::INTERACTIVE_REQUEST_CHANNEL_CAPACITY,
+                );
+            executor.set_plan_review_request_tx(Some(plan_tx));
+            let mut pm =
+                crate::cli::permission_manager::PermissionManager::with_project(false, temp.path());
+            let mut host = CliSseStreamHost::from_edge_ctx(
+                EdgeSseContext {
+                    api: &api,
+                    token: "tok",
+                    executor_id: "edge-test",
+                    executor: executor.clone(),
+                    render_policy: RenderPolicy::Stream,
+                    perm_manager: Some(&mut pm),
+                    cancel_token: None,
+                    stream_event_tx: None,
+                    stream_event_sink: None,
+                    approval_request_tx: None,
+                    ask_user_request_tx: None,
+                    skill_resolver: None,
+                    compensate_non_file_on_failure: false,
 
-                incremental_state: None,
-                request_session_execution_lease: None,
-            },
-            80,
-            false,
-        );
+                    incremental_state: None,
+                    request_session_execution_lease: None,
+                },
+                80,
+                false,
+            );
 
-        let decision_fut = host.resolve_cloud_approval_via_tui(
-            "exit_plan_mode",
-            Some("1. Verify the journey\n2. Ship"),
-            Some("Review plan"),
-            astra_thin_client::ApprovalKind::Standard,
-        );
-        let responder = async {
-            let request = plan_rx.recv().await.expect("plan review request");
-            assert_eq!(request.plan_markdown, "1. Verify the journey\n2. Ship");
-            request
-                .response_tx
-                .send(crate::cli::chat_stream::PlanReviewDecision::Approve {
-                    mode: Some(crate::cli::permission_manager::PermissionMode::AcceptEdits),
-                })
-                .expect("send plan decision");
-        };
-        let (decision, ()) = tokio::join!(decision_fut, responder);
+            let decision_fut = host.resolve_approval(
+                "plan-1",
+                "exit_plan_mode",
+                astra_thin_client::ApprovalKind::Standard,
+                Some("session"),
+                Some("run"),
+                Some("1. Verify the journey\n2. Ship"),
+                Some("Review plan"),
+            );
+            let responder = async {
+                let request = plan_rx.recv().await.expect("plan review request");
+                assert_eq!(request.plan_markdown, "1. Verify the journey\n2. Ship");
+                request
+                    .response_tx
+                    .send(crate::cli::chat_stream::PlanReviewDecision::Approve {
+                        mode: Some(crate::cli::permission_manager::PermissionMode::AcceptEdits),
+                    })
+                    .expect("send plan decision");
+            };
+            let (decision, ()) = tokio::join!(decision_fut, responder);
 
-        assert_eq!(decision, Ok(astra_thin_client::ApprovalDecision::Allow));
-        assert_eq!(
-            executor.take_pending_permission_mode_change(),
-            Some(crate::cli::permission_manager::PermissionMode::AcceptEdits)
-        );
+            if let Some(disposition) = queued_outcome {
+                assert_eq!(decision.decision, "queued");
+                assert!(executor.take_pending_permission_mode_change().is_none());
+                host.on_accepted_sse_event(&serde_json::json!({
+                    "type":"approval_resolved", "run_id":"different-run", "request_id":"plan-1",
+                    "disposition":"resumed","decision":"allow"
+                }))
+                .await
+                .unwrap();
+                assert!(executor.take_pending_permission_mode_change().is_none());
+                host.on_accepted_sse_event(&serde_json::json!({
+                    "type":"approval_resolved", "run_id":"run", "request_id":"plan-1",
+                    "disposition":disposition, "decision":"allow"
+                }))
+                .await
+                .unwrap();
+            }
+            assert_eq!(
+                executor.take_pending_permission_mode_change(),
+                applies.then_some(crate::cli::permission_manager::PermissionMode::AcceptEdits)
+            );
+            assert_eq!(executor.take_pending_round_tool_boost().is_some(), applies);
+        }
     }
 
     #[serial_test::serial]
@@ -14495,10 +15125,11 @@ mod tests {
                 !deadline,
                 "server deadline cancels child invocations, not the parent"
             );
+            let expected_status = if deadline { "rejected" } else { "cancelled" };
             assert!(
                 results
                     .iter()
-                    .all(|result| result.status == "rejected" && result.duration_ms == 0)
+                    .all(|result| { result.status == expected_status && result.duration_ms == 0 })
             );
             assert!(results.iter().all(|result| {
                 !astra_turn_core::headless_tool_journal::journal_record_edge_tool_result(result)
@@ -14510,7 +15141,12 @@ mod tests {
                     if deadline {
                         result.output.contains("deadline") && result.output.contains("not started")
                     } else {
-                        result.output.contains("Cancelled")
+                        result.tool_result_fields.as_ref().is_some_and(|fields| {
+                            fields.get("error_kind").and_then(Value::as_str) == Some("cancelled")
+                                && astra_tools::execution_outcome::execution_was_not_started(Some(
+                                    fields,
+                                ))
+                        })
                     }
                 }),
                 "deadline and caller cancellation must remain distinguishable: {results:?}"
@@ -15894,7 +16530,13 @@ mod tests {
         if matches!(slow_id, "both" | "auth_and_denied" | "conflict_and_denied") {
             assert!(failure.message.contains("callback-1"));
             assert!(failure.message.contains("callback-2"));
+            assert!(!failure.message.contains("reported success"));
         } else {
+            assert!(
+                failure
+                    .message
+                    .starts_with("Read reported success on this device.")
+            );
             assert!(failure.message.contains(slow_id));
         }
         if slow_id == "auth_and_denied" {
@@ -16138,7 +16780,7 @@ mod tests {
         })
         .await
         .expect("callback failure must be observed while another tool runs");
-        assert!(warning.contains(&started[0]), "{warning}");
+        assert!(warning.contains("Finishing work"), "{warning}");
         assert!(
             !cancel.is_cancelled(),
             "started work retains its physical owner"
@@ -16204,69 +16846,41 @@ mod tests {
     #[tokio::test]
     async fn closed_edge_admission_stops_only_unstarted_tools_and_preserves_callbacks() {
         let (fixture, mut arrivals) = ParallelBatchFixture::new().await;
-        let sem = astra_turn_core::parallel_tool_exec::shared_tool_semaphore();
-        let capacity = astra_turn_core::parallel_tool_exec::max_concurrent_tool_executions();
-        let _held = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            sem.acquire_many_owned(u32::try_from(capacity - 2).unwrap()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let _held_capacity = hold_all_but_one_tool_execution_slot().await;
         let workspace = tempdir().unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
         let mut host = fixture.host(workspace.path(), Some(&cancel));
         let (observer, edge) = host.split();
-        let requests = ["one", "two", "three", "four"]
-            .into_iter()
-            .map(|id| parallel_recall("owner", id))
-            .collect();
-        let mut batch = Box::pin(edge.execute_tools_batch(requests));
-        let mut started = Vec::new();
-        let mut releases = Vec::new();
-        for _ in 0..2 {
-            let (id, release) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                tokio::select! {
-                    _ = &mut batch => panic!("two tools must start"),
-                    arrival = arrivals.recv() => arrival.unwrap(),
-                }
-            })
-            .await
-            .unwrap();
-            started.push(id);
-            releases.push(release);
-        }
+        let requests: Vec<_> = ["one", "two"].map(|id| parallel_recall("owner", id)).into();
+        let mut batch = Box::pin(edge.execute_tools_batch(requests.clone()));
+        let (started, release) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                _ = &mut batch => panic!("the active tool must still hold its execution slot"),
+                arrival = arrivals.recv() => arrival.unwrap(),
+            }
+        })
+        .await
+        .expect("first tool reaches its executor");
         observer.on_edge_admission_closed();
-        assert!(
-            !cancel.is_cancelled(),
-            "stream observation and started work retain their owner"
-        );
-        for release in releases {
-            release.send(()).unwrap();
-        }
+        assert!(!cancel.is_cancelled());
+        release.send(()).unwrap();
         let results = tokio::time::timeout(std::time::Duration::from_secs(5), batch)
             .await
-            .expect("started tools and all callbacks must settle");
-        assert!(
-            arrivals.try_recv().is_err(),
-            "queued tools must not start after a final run error"
-        );
+            .expect("both callbacks settle");
+        fixture.assert_settlements(&requests, &results).await;
         for result in &results {
-            if started.contains(&result.request_id) {
+            if result.request_id == started {
                 assert_eq!(result.status, "completed");
             } else {
                 assert_eq!(
-                    result
-                        .tool_result_fields
-                        .as_ref()
-                        .and_then(|fields| fields.get("execution_started")),
-                    Some(&Value::Bool(false))
+                    result.tool_result_fields.as_ref().unwrap()["execution_started"],
+                    false
                 );
             }
         }
-        assert_eq!(
-            fixture.callbacks.received_requests().await.unwrap().len(),
-            4
+        assert!(
+            arrivals.try_recv().is_err(),
+            "the queued tool never reached its executor"
         );
         assert!(!cancel.is_cancelled());
     }
@@ -16833,6 +17447,64 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
+    async fn callback_405_reports_what_happened_to_the_local_tool() {
+        let (fixture, _) = ParallelBatchFixture::new().await;
+        Mock::given(method("POST"))
+            .and(path("/tools/result"))
+            .respond_with(ResponseTemplate::new(405).set_body_string(
+                r#"<html><textarea>{"traceid":"callback-trace-42"}</textarea></html>"#,
+            ))
+            .with_priority(1)
+            .expect(2)
+            .mount(&fixture.callbacks)
+            .await;
+        let workspace = tempdir().unwrap();
+        for (id, expired, expected) in [
+            ("executed", false, "Bash reported success on this device."),
+            ("rejected", true, "Bash was not started."),
+        ] {
+            let mut host = fixture.host(workspace.path(), None);
+            let mut request = parallel_batch_request(
+                "owner",
+                id,
+                "bash",
+                serde_json::json!({"command":"printf x >> proof.txt"}),
+            );
+            if expired {
+                request.execution_deadline_at = tokio::time::Instant::now();
+                request.execution_deadline_unix_ms = 1;
+            }
+            let results = host.execute_tools_batch(vec![request]).await;
+            assert_eq!(
+                results[0].status,
+                if expired { "rejected" } else { "completed" },
+                "{}",
+                results[0].output
+            );
+            let failure = host.callback_failure.as_ref().unwrap();
+            let (shown, detail) = failure
+                .message
+                .split_once(crate::cli::ui_adapter::ERROR_DETAILS)
+                .unwrap();
+            assert!(shown.starts_with(expected), "{shown}");
+            assert!(
+                detail.contains("405") && detail.contains("callback-trace-42"),
+                "{detail}"
+            );
+            assert!(!detail.contains("<html>"));
+            assert_eq!(
+                std::fs::read_to_string(workspace.path().join("proof.txt")).unwrap(),
+                "x"
+            );
+        }
+        assert_eq!(
+            fixture.callbacks.received_requests().await.unwrap().len(),
+            2
+        );
+    }
+
+    #[tokio::test]
     async fn successive_callback_failures_keep_identity_and_strongest_category() {
         let (fixture, _) = ParallelBatchFixture::new().await;
         let workspace = tempdir().unwrap();
@@ -16871,7 +17543,7 @@ mod tests {
                 status: reqwest::StatusCode::from_u16(status).unwrap(),
                 body: body.into(),
             };
-            host.record_tool_result_callback_failures(&[(run.into(), request.into(), error)]);
+            host.record_tool_result_callback_failures(&[(run.into(), request.into(), error)], []);
             assert_eq!(host.callback_failure.as_ref().unwrap().kind, expected);
             assert_eq!(host.callback_failure_run_id.as_deref(), Some(run));
         }
@@ -16916,7 +17588,7 @@ mod tests {
             },
         );
         let result = {
-            let post = host.post_tool_result_with_auth_retry(&body);
+            let post = host.post_tool_result_with_auth_retry(&body, None);
             tokio::pin!(post);
             tokio::select! {
                 _ = arrived.notified() => physical.cancel(),
@@ -17773,6 +18445,8 @@ mod tests {
         }
     }
 
+    // This barrier needs two process-wide tool permits at the same time.
+    #[serial_test::serial]
     #[tokio::test]
     async fn failed_callback_preserves_completions_for_backpressured_observer() {
         let (fixture, mut arrivals) = ParallelBatchFixture::new().await;
@@ -18102,11 +18776,14 @@ mod tests {
         assert!(!after_ack.contains("before acknowledgement"));
         let (fixture, _) = ParallelBatchFixture::new().await;
         let mut host = fixture.host(workspace.path(), None);
-        host.record_tool_result_callback_failures(&[(
-            "child-run".into(),
-            "child-request".into(),
-            astra_thin_client::ThinClientError::CallbackBookkeepingFailed("synthetic".into()),
-        )]);
+        host.record_tool_result_callback_failures(
+            &[(
+                "child-run".into(),
+                "child-request".into(),
+                astra_thin_client::ThinClientError::CallbackBookkeepingFailed("synthetic".into()),
+            )],
+            [],
+        );
         let message = &host.callback_failure.as_ref().unwrap().message;
         assert!(message.contains("server acknowledged"));
         assert!(!message.contains("unacknowledged"));
@@ -18574,19 +19251,32 @@ mod tests {
     #[serial_test::serial]
     #[tokio::test]
     async fn cloud_approval_always_persists_benign_project_scope() {
-        for (tool, detail, kind) in [
+        for (tool, detail, kind, queued) in [
             (
                 "write_file",
                 "src/main.rs",
                 astra_thin_client::ApprovalKind::Standard,
+                false,
             ),
             (
                 "bash",
                 "cargo test --lib",
                 astra_thin_client::ApprovalKind::Explicit,
+                true,
             ),
         ] {
             let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/approval/respond"))
+                .and(wiremock::matchers::body_partial_json(
+                    serde_json::json!({"decision":"allow_session"}),
+                ))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"queued":queued})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
             let api = astra_thin_client::ThinClient::new(&server.uri(), None).expect("thin client");
             let temp = tempdir().expect("tempdir");
             let executor = std::sync::Arc::new(crate::edge_tools::ToolExecutor::new(temp.path()));
@@ -18633,8 +19323,15 @@ mod tests {
                     80,
                     false,
                 );
-                let decision_fut =
-                    host.resolve_cloud_approval_via_tui(tool, Some(detail), None, kind);
+                let decision_fut = host.resolve_approval(
+                    "approval",
+                    tool,
+                    kind,
+                    Some("session"),
+                    Some("run"),
+                    Some(detail),
+                    None,
+                );
                 let responder = async {
                     let request = approval_rx.recv().await.expect("approval request");
                     assert_eq!(
@@ -18648,13 +19345,26 @@ mod tests {
                         .expect("send response");
                 };
                 let (decision, ()) = tokio::join!(decision_fut, responder);
+                if queued {
+                    assert!(host.cloud_pre_approved.is_empty());
+                    assert!(!temp.path().join(".astra/permissions.json").exists());
+                    host.on_accepted_sse_event(&serde_json::json!({
+                        "type":"approval_resolved", "run_id":"run", "request_id":"approval",
+                        "decision":"allow_session", "disposition":"resumed"
+                    }))
+                    .await
+                    .unwrap();
+                }
                 let second = tokio::time::timeout(
                     std::time::Duration::from_secs(1),
                     host.resolve_cloud_approval_via_tui(tool, Some(&later_detail), None, kind),
                 )
                 .await
                 .expect("the matching family must not prompt again");
-                assert_eq!(second, Ok(astra_thin_client::ApprovalDecision::Allow));
+                assert_eq!(
+                    second.map(|approval| approval.decision),
+                    Ok(astra_thin_client::ApprovalDecision::Allow)
+                );
                 assert!(matches!(
                     approval_rx.try_recv(),
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty)
@@ -18662,10 +19372,7 @@ mod tests {
                 decision
             };
 
-            assert_eq!(
-                decision,
-                Ok(astra_thin_client::ApprovalDecision::AllowSession)
-            );
+            assert_eq!(decision.decision, if queued { "queued" } else { "allow" });
 
             let saved: crate::cli::permission_manager::PermissionSettings = serde_json::from_slice(
                 &std::fs::read(temp.path().join(".astra/permissions.json"))
@@ -18788,7 +19495,7 @@ mod tests {
                 request.response_tx.send(response).unwrap();
             };
             let (decision, ()) = tokio::join!(decision, responder);
-            assert_eq!(decision, Ok(expected));
+            assert_eq!(decision.map(|approval| approval.decision), Ok(expected));
         }
     }
 
@@ -18796,6 +19503,15 @@ mod tests {
     #[tokio::test]
     async fn cloud_approval_always_sensitive_write_is_session_only() {
         let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/approval/respond"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"decision":"allow_session"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .expect(1)
+            .mount(&server)
+            .await;
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).expect("thin client");
         let temp = tempdir().expect("tempdir");
         let executor = std::sync::Arc::new(crate::edge_tools::ToolExecutor::new(temp.path()));
@@ -18829,11 +19545,14 @@ mod tests {
                 80,
                 false,
             );
-            let decision_fut = host.resolve_cloud_approval_via_tui(
+            let decision_fut = host.resolve_approval(
+                "approval",
                 "write_file",
+                astra_thin_client::ApprovalKind::Standard,
+                Some("session"),
+                Some("run"),
                 Some(".env"),
                 None,
-                astra_thin_client::ApprovalKind::Standard,
             );
             let responder = async {
                 let request = approval_rx.recv().await.expect("approval request");
@@ -18858,10 +19577,7 @@ mod tests {
             decision
         };
 
-        assert_eq!(
-            decision,
-            Ok(astra_thin_client::ApprovalDecision::AllowSession)
-        );
+        assert_eq!(decision.decision, "allow");
 
         let args = serde_json::json!({"path": ".env"});
         assert!(matches!(
@@ -18886,6 +19602,15 @@ mod tests {
     #[tokio::test]
     async fn explicit_cloud_approval_always_git_destructive_is_session_only() {
         let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/approval/respond"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"decision":"allow_session"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .expect(1)
+            .mount(&server)
+            .await;
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).expect("thin client");
         let temp = tempdir().expect("tempdir");
         let executor = std::sync::Arc::new(crate::edge_tools::ToolExecutor::new(temp.path()));
@@ -18920,11 +19645,14 @@ mod tests {
                 80,
                 false,
             );
-            let decision_fut = host.resolve_cloud_approval_via_tui(
+            let decision_fut = host.resolve_approval(
+                "approval",
                 "bash",
+                astra_thin_client::ApprovalKind::Explicit,
+                Some("session"),
+                Some("run"),
                 Some(command),
                 None,
-                astra_thin_client::ApprovalKind::Explicit,
             );
             let responder = async {
                 let request = approval_rx.recv().await.expect("approval request");
@@ -18949,10 +19677,7 @@ mod tests {
             decision
         };
 
-        assert_eq!(
-            decision,
-            Ok(astra_thin_client::ApprovalDecision::AllowSession)
-        );
+        assert_eq!(decision.decision, "allow");
         assert_eq!(
             pm.preflight_cloud_approval_decision(
                 "bash",
@@ -19130,6 +19855,8 @@ mod tests {
         edge_tool_result_401_refresh_acknowledges_once(None, "owner_during_refresh", false).await;
         edge_tool_result_401_refresh_acknowledges_once(None, "owner_during_refresh", true).await;
         edge_tool_result_401_refresh_acknowledges_once(None, "retry_unauthorized", true).await;
+        edge_tool_result_401_refresh_acknowledges_once(None, "retry_superseded", true).await;
+        edge_tool_result_401_refresh_acknowledges_once(None, "rotation_before_replay", true).await;
         for transition in [
             "current_profile",
             "replacement",
@@ -19180,7 +19907,12 @@ mod tests {
         } else {
             astra_thin_client::paths::TOOLS_RESULT
         };
-        let should_post = matches!(transition, "unchanged" | "current_profile");
+        let rotate_before_replay = transition == "rotation_before_replay";
+        let should_post = rotate_before_replay
+            || matches!(
+                transition,
+                "unchanged" | "current_profile" | "retry_superseded"
+            );
         let should_send_initial = should_post
             || matches!(
                 transition,
@@ -19191,13 +19923,21 @@ mod tests {
             )
             || (!approval && transition == "proactive_refresh_failure");
         let refresh_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let initial_post = std::sync::Arc::new(tokio::sync::Notify::new());
+        let received = initial_post.clone();
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path(callback_path))
             .and(header("authorization", format!("Bearer {initial_token}")))
-            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
-                "error": "expired"
-            })))
+            .respond_with(move |_: &wiremock::Request| {
+                if rotate_before_replay {
+                    received.notify_one();
+                    ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(90))
+                } else {
+                    ResponseTemplate::new(401)
+                        .set_body_json(serde_json::json!({"error": "expired"}))
+                }
+            })
             .expect(if should_send_initial { 1 } else { 0 })
             .mount(&server)
             .await;
@@ -19234,17 +19974,17 @@ mod tests {
             )
             .mount(&server)
             .await;
+        let fresh_response = match transition {
+            "retry_unauthorized" => ResponseTemplate::new(401),
+            "retry_superseded" => ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                "error_code": astra_thin_client::RUN_INTERACTION_SUPERSEDED_CODE
+            })),
+            _ => ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})),
+        };
         Mock::given(method("POST"))
             .and(path(callback_path))
             .and(header("authorization", "Bearer fresh-token"))
-            .respond_with(
-                ResponseTemplate::new(if transition == "retry_unauthorized" {
-                    401
-                } else {
-                    200
-                })
-                .set_body_json(serde_json::json!({"ok": true})),
-            )
+            .respond_with(fresh_response)
             .expect(if should_post || transition == "retry_unauthorized" {
                 1
             } else {
@@ -19322,20 +20062,40 @@ mod tests {
                 tool_name: Some("read_file".into()),
                 approval_kind: None,
             };
-            let post = host.post_approval_with_auth_retry(&approval_body);
-            tokio::pin!(post);
-            if transition == "owner_during_refresh" {
-                tokio::select! {
-                    _ = refresh_started.notified() => {},
-                    _ = &mut post => panic!("refresh must begin under the original owner"),
+            let result = {
+                let owner = host.owner_auth_snapshot.clone().unwrap();
+                let post = host.post_approval_with_auth_retry(&approval_body);
+                tokio::pin!(post);
+                if rotate_before_replay {
+                    tokio::select! {
+                        _ = initial_post.notified() => {},
+                        result = &mut post => panic!("approval ended before credential rotation: {result:?}"),
+                    }
+                    let token = crate::cli::session::session_runtime::owner_access_token(
+                        &api,
+                        &owner,
+                        Some(initial_token),
+                    )
+                    .await;
+                    assert_eq!(token.as_deref(), Some("fresh-token"));
+                    // Lose the first receipt after the new credential is available.
+                    tokio::time::pause();
+                    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+                    tokio::time::resume();
                 }
-                crate::cli::cli_config::cli_utils::install_cli_profile_identity(
-                    "other-profile",
-                    Some("other-user".into()),
-                )
-                .unwrap();
-            }
-            let result = post.await;
+                if transition == "owner_during_refresh" {
+                    tokio::select! {
+                        _ = refresh_started.notified() => {},
+                        _ = &mut post => panic!("refresh must begin under the original owner"),
+                    }
+                    crate::cli::cli_config::cli_utils::install_cli_profile_identity(
+                        "other-profile",
+                        Some("other-user".into()),
+                    )
+                    .unwrap();
+                }
+                post.await
+            };
             if transition == "owner_during_refresh" {
                 let error = result.as_ref().expect_err("changed owner cannot retry");
                 assert!(
@@ -19364,9 +20124,17 @@ mod tests {
                         && *second == reqwest::StatusCode::UNAUTHORIZED
                 ));
             }
-            result.is_ok()
+            if transition == "retry_superseded" {
+                assert!(matches!(result, Err(PostApprovalError::Superseded)));
+                assert!(host.approval_was_superseded("test-run", "approval-1"));
+                assert!(host.callback_failure.is_none());
+                assert!(!durable_allow_was_acknowledged(&result));
+                true
+            } else {
+                result.is_ok()
+            }
         } else if transition == "cancel_during_refresh" {
-            let post = host.post_tool_result_with_auth_retry(&body);
+            let post = host.post_tool_result_with_auth_retry(&body, None);
             tokio::pin!(post);
             tokio::select! {
                 _ = refresh_started.notified() => physical_cancel.cancel(),
@@ -19377,7 +20145,7 @@ mod tests {
                 .expect("cancellation must preserve the 401 without waiting for refresh")
                 .is_ok()
         } else if transition == "owner_during_refresh" {
-            let post = host.post_tool_result_with_auth_retry(&body);
+            let post = host.post_tool_result_with_auth_retry(&body, None);
             tokio::pin!(post);
             tokio::select! {
                 _ = refresh_started.notified() => {},
@@ -19413,17 +20181,18 @@ mod tests {
             let details = super::edge_callback_error_details(&error);
             assert!(details.contains("401"));
             assert!(details.contains("refresh did not settle"));
-            host.record_tool_result_callback_failures(&[(
-                body.run_id.clone(),
-                body.request_id.clone(),
-                error,
-            )]);
+            host.record_tool_result_callback_failures(
+                &[(body.run_id.clone(), body.request_id.clone(), error)],
+                [],
+            );
             let message = &host.callback_failure.as_ref().unwrap().message;
             assert!(message.contains("req-1"));
             assert!(message.contains("refresh did not settle"));
             false
         } else {
-            host.post_tool_result_with_auth_retry(&body).await.is_ok()
+            host.post_tool_result_with_auth_retry(&body, None)
+                .await
+                .is_ok()
         };
 
         assert_eq!(posted, should_post);
@@ -19594,7 +20363,7 @@ mod tests {
         );
 
         let err = host
-            .post_tool_result_with_auth_retry(&body)
+            .post_tool_result_with_auth_retry(&body, None)
             .await
             .expect_err("terminal auth failure");
 
@@ -20525,7 +21294,7 @@ mod tests {
         let mut result = TurnResult::new();
         result.core.full_text = "Final answer\n<think>hidden partial".to_string();
 
-        sanitize_final_stream_text(&mut result);
+        sanitize_final_stream_text(&mut result, false);
 
         assert!(!turn_has_tool_work(&result));
         assert_eq!(result.core.full_text.trim(), "Final answer");
@@ -20537,7 +21306,7 @@ mod tests {
         let mut explanation = TurnResult::new();
         explanation.core.full_text =
             "The literal <invoke name=\"bash\"> tag appears in this review.".to_string();
-        sanitize_final_stream_text(&mut explanation);
+        sanitize_final_stream_text(&mut explanation, false);
         assert!(
             explanation
                 .core
@@ -20548,12 +21317,102 @@ mod tests {
 
         let mut tool_turn = TurnResult::new();
         tool_turn.core.has_tool_calls = true;
-        tool_turn.core.full_text = "I will call a tool.\n<invoke name=\"bash\">\n<parameter name=\"command\">pwd</parameter>".to_string();
-        sanitize_final_stream_text(&mut tool_turn);
+        let recorded_text = "I will call a tool.\n<invoke name=\"bash\">\n<parameter name=\"command\">pwd</parameter>";
+        tool_turn.core.full_text = recorded_text.to_owned();
+        tool_turn.core.recorded_run_output.text = Some(recorded_text.to_owned());
+        sanitize_final_stream_text(&mut tool_turn, false);
         assert!(turn_has_tool_work(&tool_turn));
         assert!(!tool_turn.core.full_text.contains("<invoke"));
         assert!(!tool_turn.core.full_text.contains("<parameter"));
         assert!(!tool_turn.core.full_text.contains("pwd</parameter>"));
+        assert_eq!(
+            tool_turn.core.recorded_run_output.text.as_deref(),
+            Some(recorded_text)
+        );
+
+        let mut explanation_after_tool = TurnResult::new();
+        explanation_after_tool.core.has_tool_calls = true;
+        explanation_after_tool.core.full_text =
+            "A literal <invoke name=\"bash\"> appears in this review.".to_string();
+        sanitize_final_stream_text(&mut explanation_after_tool, false);
+        assert_eq!(
+            explanation_after_tool.core.full_text,
+            "A literal <invoke name=\"bash\"> appears in this review."
+        );
+    }
+
+    #[test]
+    fn root_answer_remains_raw_only_for_an_admitted_action() {
+        use astra_turn_types::tool_ledger_receipt::{
+            ToolLedgerReceipt, ToolLedgerResultClassCounts,
+        };
+        use serde_json::json;
+
+        let raw = "Based on the supplied query, here is the context.\n\n## Answer\ncanonical answer<think>private reasoning</think>\n<invoke name=\"bash\">\n<parameter name=\"command\">pwd</parameter>";
+        let receipt = ToolLedgerReceipt::new(
+            "root",
+            1,
+            1,
+            1,
+            0,
+            ToolLedgerResultClassCounts {
+                succeeded: 1,
+                ..Default::default()
+            },
+            1,
+            "a".repeat(64),
+            true,
+        );
+        for status in ["completed", "failed"] {
+            let mut ordinary = TurnResult::new();
+            let mut pending = Vec::new();
+            let mut events = vec![
+                json!({"type":"session_info", "session_id":"session", "run_id":"root"}),
+                json!({"type":"text_done", "run_id":"root", "full_text":raw}),
+                json!({"type":"usage", "usage_scope":"run_total", "run_id":"root",
+                    "input_tokens":23, "output_tokens":7, "tool_call_count":1}),
+            ];
+            let mut terminal = json!({"type":"run_finished", "run_id":"root",
+                "owner_generation":1, "status":status, "tool_ledger_receipt":receipt});
+            if status == "failed" {
+                terminal["error_kind"] = json!("server_error");
+                terminal["error"] = json!("provider fixture declined");
+            }
+            events.push(terminal);
+            if status == "completed" {
+                events.push(json!({"type":"turn_complete", "run_id":"root",
+                    "continuation_owner":"server", "tool_calls_count":1,
+                    "observation_tool_calls_count":0, "tools_used":["read_file"],
+                    "llm_rounds":2, "tool_ledger_receipt":receipt}));
+            }
+            for event in events {
+                super::dispatch_chat_turn_sse_event_block(
+                    &format!("data: {event}\n\n"),
+                    &mut ordinary.core,
+                    &mut pending,
+                );
+            }
+            assert_eq!(
+                ordinary
+                    .core
+                    .observed_root_terminal()
+                    .unwrap()
+                    .status
+                    .as_str(),
+                status
+            );
+            let mut scoped = TurnResult::new();
+            scoped.core = ordinary.core.clone();
+            super::sanitize_final_stream_text(&mut ordinary, false);
+            super::sanitize_final_stream_text(&mut scoped, true);
+            assert_eq!(
+                ordinary.full_text,
+                "Based on the supplied query, here is the context.\n\n## Answer\ncanonical answer"
+            );
+            assert_eq!(ordinary.core.recorded_run_output.text.as_deref(), Some(raw));
+            assert_eq!(scoped.full_text, raw);
+            assert_eq!(scoped.core.recorded_run_output.text.as_deref(), Some(raw));
+        }
     }
 
     // ── Edge-path skill execution tests ─────────────────────────────────────
@@ -21154,7 +22013,7 @@ mod tests {
         assert!(matches!(
             rx.recv().await,
             Some(chat_stream::StreamEvent::SystemWarning(message))
-                if message.contains("request") && message.contains("403")
+                if message.contains("Finishing work") && !message.contains("403")
         ));
     }
 

@@ -2,7 +2,7 @@ use astra_core::{MatrixOneSettings, SharedPool};
 use astra_services::{
     AuthPrincipal, AuthPrincipalOrigin, AuthProviderAuthorizedRequestContext, AuthUserRecord,
     DatabaseSessionService, ProviderSessionCreationIdentity, SessionCreateRequestData,
-    SessionService,
+    SessionListFilter, SessionService,
     resource_governor::{DatabaseResourceGovernor, LimitCheck, ResourceGovernor, ResourceLimits},
 };
 use axum::http::StatusCode;
@@ -10,9 +10,7 @@ use sqlx::{Connection, MySqlConnection};
 use std::sync::Arc;
 use uuid::Uuid;
 
-#[tokio::test]
-#[ignore = "requires live DB: run with ASTRA_TEST_DB_IT=1"]
-async fn provider_creation_reserves_daily_quota_once_in_its_transaction() {
+async fn quota_database() -> (MySqlConnection, String, MatrixOneSettings, SharedPool) {
     assert_eq!(std::env::var("ASTRA_TEST_DB_IT").as_deref(), Ok("1"));
     let mut settings = MatrixOneSettings::from_env();
     settings.database = "mysql".into();
@@ -29,6 +27,118 @@ async fn provider_creation_reserves_daily_quota_once_in_its_transaction() {
         .await
         .unwrap();
     let pool = SharedPool::new(&settings).await.unwrap();
+    (admin, database, settings, pool)
+}
+
+#[tokio::test]
+#[ignore = "requires live DB: run with ASTRA_TEST_DB_IT=1"]
+async fn web_session_creation_replays_after_the_first_receipt_is_lost() {
+    let (mut admin, database, settings, pool) = quota_database().await;
+    let governor = DatabaseResourceGovernor::new(pool.clone());
+    governor.ensure_tables().await.unwrap();
+    let writer = DatabaseSessionService::new(settings.clone()).with_pool(pool.clone());
+    let other_writer = DatabaseSessionService::new(settings).with_pool(pool.clone());
+    let owner = "web-session-owner".to_string();
+    governor
+        .set_limits(
+            &owner,
+            ResourceLimits {
+                max_sessions_per_day: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+    let chat_id = format!("web-{}", Uuid::new_v4());
+    let request = SessionCreateRequestData {
+        agent_id: None,
+        title: Some("Original Chat".into()),
+        metadata: Some(serde_json::Map::from_iter([
+            ("source".into(), serde_json::json!("web_v1")),
+            ("web_chat_id".into(), serde_json::json!(chat_id)),
+        ])),
+    };
+
+    let (first, concurrent) = tokio::join!(
+        writer.create_session_with_resource_quota(owner.clone(), request.clone(), &governor),
+        other_writer.create_session_with_resource_quota(owner.clone(), request.clone(), &governor),
+    );
+    let replay = other_writer
+        .create_session_with_resource_quota(
+            owner.clone(),
+            SessionCreateRequestData {
+                title: Some("Changed retry title".into()),
+                ..request.clone()
+            },
+            &governor,
+        )
+        .await;
+    let other_owner = writer
+        .create_session_with_resource_quota("web-other-owner".into(), request.clone(), &governor)
+        .await;
+    let mut distinct = request.clone();
+    distinct.metadata.as_mut().unwrap().insert(
+        "web_chat_id".into(),
+        serde_json::json!(format!("web-{}", Uuid::new_v4())),
+    );
+    let rejected = writer
+        .create_session_with_resource_quota(owner.clone(), distinct, &governor)
+        .await;
+    let cold = other_writer
+        .list_sessions(SessionListFilter {
+            user_id: owner.clone(),
+            source: Some("web_v1".into()),
+            web_chat_id: Some(chat_id),
+            limit: 2,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let creates: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM auth_audit_logs WHERE user_id = ? AND action = 'session_create'",
+    )
+    .bind(&owner)
+    .fetch_one(pool.get())
+    .await
+    .unwrap();
+    let usage = governor.get_usage(&owner).await;
+    let deletion = if let Ok((first, _)) = &first {
+        let deleted = writer
+            .delete_session(first.session_id.clone(), owner.clone())
+            .await;
+        let after_delete = other_writer
+            .create_session_with_resource_quota(owner, request, &governor)
+            .await;
+        Some((deleted, after_delete))
+    } else {
+        None
+    };
+    pool.get().close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE `{database}`")))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+
+    let first = first.unwrap().0;
+    assert_eq!(concurrent.unwrap().0.session_id, first.session_id);
+    let replay = replay.unwrap().0;
+    assert_eq!(replay.session_id, first.session_id);
+    assert_eq!(replay.title, first.title);
+    assert_ne!(other_owner.unwrap().0.session_id, first.session_id);
+    assert!(Uuid::parse_str(&first.session_id).is_ok());
+    assert_eq!(rejected.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(cold.sessions.len(), 1);
+    assert_eq!(cold.sessions[0].session_id, first.session_id);
+    assert_eq!(creates, 1);
+    assert_eq!(usage.sessions_created, 1);
+    let (deleted, after_delete) = deletion.unwrap();
+    deleted.unwrap();
+    assert_eq!(after_delete.unwrap_err().0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+#[ignore = "requires live DB: run with ASTRA_TEST_DB_IT=1"]
+async fn provider_creation_reserves_daily_quota_once_in_its_transaction() {
+    let (mut admin, database, settings, pool) = quota_database().await;
     let governor = DatabaseResourceGovernor::new(pool.clone());
     let sessions = DatabaseSessionService::new(settings)
         .with_pool(pool.clone())
