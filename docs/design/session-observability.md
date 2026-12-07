@@ -247,7 +247,9 @@ threshold observation itself does not produce a user warning or pause the run.
 Tool activity continues on its existing progress path.
 Loop observation counts are not bridge failures: an introspection snapshot
 must not present them as a bridge circuit breaker. Bridge diagnostics are
-omitted when no authoritative bridge snapshot is available.
+omitted when no authoritative bridge snapshot is available. The current loop
+guard state remains available in the stall snapshot, including as evidence for
+distinguishing a changed state from an unchanged introspection result.
 
 The CLI/TUI publishes an interruption as a separate lifecycle warning even
 when the model emitted no answer text. A notice-only fallback stored in the

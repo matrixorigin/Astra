@@ -179,6 +179,9 @@ pub fn local_reflect_from_snapshot(
             if !snapshot.alerts.is_empty() {
                 lines.push(format!("alerts: {}", snapshot.alerts.join(", ")));
             }
+            if let Some(state) = &snapshot.stall_state.loop_guard_state {
+                lines.push(format!("loop_guard: {state}"));
+            }
             if let Some(ref cb) = snapshot.circuit_breaker {
                 lines.push(format!("circuit_breaker: {}", cb.state));
             }
@@ -205,6 +208,9 @@ pub fn local_reflect_from_snapshot(
         }
 
         ObservationFacet::Stall => {
+            if let Some(state) = &snapshot.stall_state.loop_guard_state {
+                lines.push(format!("loop_guard: {state}"));
+            }
             if let Some(ref cb) = snapshot.circuit_breaker {
                 lines.push(format!(
                     "circuit_breaker: {} consecutive_failures={}",
@@ -448,7 +454,7 @@ mod tests {
 
     #[test]
     fn local_reflect_from_snapshot_stall() {
-        let snapshot = IntrospectSnapshot {
+        let mut snapshot = IntrospectSnapshot {
             circuit_breaker: Some(CircuitBreakerSnapshot {
                 state: "tripped".to_string(),
                 failure_count: 1,
@@ -460,5 +466,10 @@ mod tests {
         let summary = local_reflect_from_snapshot(&snapshot, ObservationFacet::Stall);
         assert!(summary.contains("circuit_breaker: tripped"));
         assert!(summary.contains("consecutive_failures=5"));
+        snapshot.circuit_breaker = None;
+        snapshot.stall_state.loop_guard_state = Some("recovering".into());
+        let summary = local_reflect_from_snapshot(&snapshot, ObservationFacet::Stall);
+        assert!(summary.contains("loop_guard: recovering"));
+        assert!(!summary.contains("failures"));
     }
 }

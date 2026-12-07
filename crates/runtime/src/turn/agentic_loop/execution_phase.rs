@@ -5785,7 +5785,13 @@ fn build_circuit_breaker_signal(
         .tool_call_records
         .iter()
         .skip(records_start)
-        .any(tool_record_is_workspace_mutation);
+        // A known non-execution cannot have changed the workspace. Preserve
+        // the conservative break in a read-only streak when an executor may
+        // have run but its outcome is unknown.
+        .any(|record| {
+            (record.was_executed() || record.outcome_is_unknown())
+                && tool_record_is_workspace_mutation(record)
+        });
     RoundSignal {
         tool_signatures,
         produced_mutation,
@@ -13965,6 +13971,37 @@ mod tests {
             "old records cannot be attributed to the current tool batch"
         );
         assert!(build_circuit_breaker_signal(&state, 0).produced_mutation);
+    }
+
+    #[test]
+    fn circuit_breaker_signal_does_not_treat_unexecuted_writes_as_mutations() {
+        use astra_services::session_journal::ToolCallDisposition;
+
+        let mut state = make_state();
+        for disposition in [
+            ToolCallDisposition::Rejected,
+            ToolCallDisposition::Suppressed,
+            ToolCallDisposition::Reused,
+            ToolCallDisposition::Deferred,
+        ] {
+            state.stall.tool_call_records = vec![ToolCallRecord {
+                name: "write_file".into(),
+                disposition: Some(disposition),
+                ..Default::default()
+            }];
+            assert!(
+                !build_circuit_breaker_signal(&state, 0).produced_mutation,
+                "{disposition:?} is not a workspace mutation"
+            );
+        }
+
+        for disposition in [ToolCallDisposition::Executed, ToolCallDisposition::Unknown] {
+            state.stall.tool_call_records[0].disposition = Some(disposition);
+            assert!(
+                build_circuit_breaker_signal(&state, 0).produced_mutation,
+                "{disposition:?} must not be treated as a confirmed read-only action"
+            );
+        }
     }
 
     #[test]

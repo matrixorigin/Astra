@@ -1222,6 +1222,14 @@ fn build_introspect_snapshot_with_tool_admission(
         .collect();
     let stall_state = astra_turn_core::introspect::StallSnapshotSummary {
         events,
+        loop_guard_state: Some(
+            state
+                .stall
+                .circuit_breaker
+                .state()
+                .operator_label()
+                .to_string(),
+        ),
         introspection_count: state.stall.introspection_count,
         advisory_signals: {
             let mut corrections = Vec::new();
@@ -16062,6 +16070,14 @@ mod parallel_execution_tests {
             assert_eq!(state.llm_rounds_completed as usize, tool_rounds + 2);
             let snapshot = build_introspect_snapshot(&state, String::new(), None);
             assert!(snapshot.circuit_breaker.is_none());
+            assert_eq!(
+                snapshot.stall_state.loop_guard_state.as_deref(),
+                Some(if tool_rounds >= 3 {
+                    "recovering"
+                } else {
+                    "monitoring"
+                })
+            );
             assert!(
                 !astra_turn_core::introspect::render_stall_state(&snapshot)
                     .contains("Bridge Circuit Breaker")
