@@ -739,6 +739,16 @@ pub trait AgenticLoopHost: Send {
     /// next provider wait. This is progress evidence, never retry authority.
     fn on_provider_recovery(&mut self, _state: &AgenticLoopState, _reason: astra_core::ErrorKind) {}
 
+    /// Publish the existing repetition observation without interrupting the run.
+    fn on_repetition_advisory(&mut self) {
+        if !self.is_quiet() {
+            self.emit_headless_line(
+                HeadlessStderrStyle::Yellow,
+                astra_services::runs::REPEATED_TOOL_PATTERN_WARNING.to_owned(),
+            );
+        }
+    }
+
     /// Asynchronous hosts publish admission at the background task's boundary.
     fn owns_semantic_admission_timing(&self) -> bool {
         false
@@ -16215,7 +16225,9 @@ mod parallel_execution_tests {
                     )))
                     .collect(),
             )
-            .with_valid_tools(&["read_file"]);
+            .with_valid_tools(&["read_file"])
+            .with_interaction_mode(TurnInteractionMode::Auto)
+            .with_quiet(false);
             assert!(
                 run_agentic_loop_with_host(&mut host, &mut state)
                     .await
@@ -16224,6 +16236,16 @@ mod parallel_execution_tests {
             assert_eq!(host.turn_count(), 41);
             assert!(state.interruption.is_none(), "{:?}", state.interruption);
             assert_eq!(state.final_text, "observations complete");
+            assert_eq!(
+                host.emitted_lines
+                    .iter()
+                    .filter(|line| {
+                        line.as_str() == astra_services::runs::REPEATED_TOOL_PATTERN_WARNING
+                    })
+                    .count(),
+                1,
+                "a continuing pattern should produce one user-facing notice"
+            );
             assert_eq!(
                 pauses.load(std::sync::atomic::Ordering::Relaxed),
                 0,
@@ -16253,6 +16275,50 @@ mod parallel_execution_tests {
                     >= 3,
                 "must exercise the former pause condition, not merely many calls"
             );
+        }
+
+        #[tokio::test]
+        async fn provider_retry_does_not_report_a_single_tool_round_as_repetition() {
+            let (mut state, _sink, _trace) = setup_harness_state(HarnessLimits::default(), 10);
+            state.stall.circuit_breaker =
+                astra_turn_core::loop_circuit_breaker::LoopCircuitBreaker::new(
+                    astra_turn_core::loop_circuit_breaker::BreakerConfig {
+                        stall_threshold: 1,
+                        repetition_threshold: 1,
+                        half_open_patience: 1,
+                        ..Default::default()
+                    },
+                );
+            let mut host = MockHost::new(vec![edge_tool_result(
+                vec![make_edge_tool_with_args(
+                    "read_file",
+                    json!({"path": "/tmp/observation.txt"}),
+                    "observed once",
+                )],
+                100,
+                20,
+                Some(50),
+            )])
+            .with_valid_tools(&["read_file"])
+            .with_quiet(false);
+            host.terminal_provider_error = Some(
+                astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::StreamTransport,
+                    "provider stream failed",
+                )
+                .with_details_json(
+                    json!({"partial_full_text":"", "partial_reasoning":"provisional", "tool_calls":[]})
+                        .to_string(),
+                ),
+            );
+
+            let _ = run_agentic_loop_with_host(&mut host, &mut state).await;
+
+            assert_eq!(state.stall.turn_sigs.len(), 1);
+            assert!(state.stall.circuit_breaker.rounds_completed() >= 2);
+            assert!(host.emitted_lines.iter().all(|line| {
+                line.as_str() != astra_services::runs::REPEATED_TOOL_PATTERN_WARNING
+            }));
         }
 
         // ── E2E 3: Observe-only sink captures data ──────────────────────

@@ -240,6 +240,14 @@ A run may appear stuck because of:
 
 The projection should expose the specific reason and next action.
 
+When the existing tool-round repetition observation reaches its advisory
+threshold, the server emits one `repeated_tool_pattern` warning for the turn,
+including in automatic interaction mode. It reports that some requests repeated
+and recognizes that monitoring and verification can require them. It does not
+determine whether the results changed or whether the work is useful. The event
+uses the existing live warning stream and is not stored for replay. It does not
+pause the run or change tool admission.
+
 The CLI/TUI publishes an interruption as a separate lifecycle warning even
 when the model emitted no answer text. A notice-only fallback stored in the
 final result is not evidence that a text delta was displayed. Completed tool

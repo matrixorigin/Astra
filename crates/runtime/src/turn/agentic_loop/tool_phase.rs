@@ -1694,6 +1694,8 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             )
             .cloned()
             .collect::<Vec<_>>();
+        // Preflight records a repetition event once per turn, on a tool round.
+        let stall_event_count = state.stall.events.len();
         agentic_round_stall_preflight(
             turn_index,
             &attempted_logical_calls,
@@ -1701,6 +1703,14 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             &mut state.stall.events,
             &mut state.turn_guard,
         );
+        if state.stall.events[stall_event_count..]
+            .iter()
+            .any(|(kind, _)| {
+                kind == astra_turn_core::agentic_stall_preflight::REPETITION_THRESHOLD_EVENT
+            })
+        {
+            host.on_repetition_advisory();
+        }
 
         let valid_tool_names = host.valid_tool_names().clone();
         let deferred_tool_names = host.deferred_tool_names();

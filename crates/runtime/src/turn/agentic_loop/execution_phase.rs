@@ -3797,15 +3797,6 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                     round = state.llm_rounds_completed,
                     "circuit breaker threshold recorded as advisory evidence"
                 );
-                if show_policy_feedback_status && !prep.quiet {
-                    host.emit_headless_line(
-                        HeadlessStderrStyle::Yellow,
-                        format!(
-                            "↻ Repetition threshold observed at round {}; continuing with advisory evidence.",
-                            state.llm_rounds_completed
-                        ),
-                    );
-                }
             }
             astra_turn_core::loop_circuit_breaker::BreakerAction::HardRoundLimitReached {
                 rounds,

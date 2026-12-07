@@ -13318,7 +13318,11 @@ impl ServerAgenticLoopHost {
     }
 
     fn retain_emitted_event(&mut self, event: Value, streaming_turn: bool) {
-        if event["type"] == "runtime_wait" {
+        // Repetition is a live hint derived from already recorded tool rounds.
+        if event["type"] == "runtime_wait"
+            || (event["type"] == "warning"
+                && event["code"] == astra_services::runs::REPEATED_TOOL_PATTERN_WARNING_CODE)
+        {
             return;
         }
         // Streaming deltas are already delivered on the live lane. Retaining
@@ -22855,6 +22859,14 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             "error_kind": reason.as_str(),
             "attempt": 1,
             "message": format!("{} did not produce a usable response. Attempting one recovery with the retained conversation and tool evidence.", state.current_model_identity().unwrap_or("The selected model")),
+        }));
+    }
+
+    fn on_repetition_advisory(&mut self) {
+        self.emit_progress_event(json!({
+            "type": "warning",
+            "code": astra_services::runs::REPEATED_TOOL_PATTERN_WARNING_CODE,
+            "message": astra_services::runs::REPEATED_TOOL_PATTERN_WARNING,
         }));
     }
 
@@ -38676,6 +38688,49 @@ mod tests {
         assert_eq!(host.emitted_events.len(), 1);
         assert_eq!(host.emitted_events[0]["type"], "headless_line");
         assert_eq!(host.emitted_events[0]["content"], "test line");
+    }
+
+    #[test]
+    fn repetition_advisory_reaches_the_client_in_auto_mode() {
+        use astra_turn_core::chat_turn_sse_dispatch::{
+            ChatTurnSseAccum, SseRenderEffect, dispatch_chat_turn_sse_event_block,
+        };
+
+        let mut host = test_host_builder("u", "s")
+            .with_interactive_client(true)
+            .with_interaction_mode(Some(RequestedTurnInteractionMode::Auto))
+            .build();
+        assert!(host.is_quiet());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        host.set_event_tx(tx);
+        host.on_repetition_advisory();
+        assert!(host.emitted_events.is_empty());
+        let event = rx
+            .try_recv()
+            .expect("the attached client receives the notice");
+        assert!(
+            !crate::server::run::lifecycle::run_state::live_delta_event_for_persistence(&event)
+        );
+        let projected = astra_services::runs::transform_run_event_for_client(event);
+        assert_eq!(
+            projected["code"],
+            astra_services::runs::REPEATED_TOOL_PATTERN_WARNING_CODE
+        );
+
+        let mut accum = ChatTurnSseAccum::default();
+        let mut pending = Vec::new();
+        let effects = dispatch_chat_turn_sse_event_block(
+            &format!("data: {projected}\n\n"),
+            &mut accum,
+            &mut pending,
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [SseRenderEffect::SystemWarning(message)]
+                if message == astra_services::runs::REPEATED_TOOL_PATTERN_WARNING
+        ));
+        assert!(accum.error_message.is_none());
+        assert!(!accum.stream_complete);
     }
 
     #[test]
