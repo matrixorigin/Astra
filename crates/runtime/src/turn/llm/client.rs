@@ -4736,17 +4736,17 @@ fn strip_internal_runtime_markers_with_ids(
     preserve_responses: bool,
 ) {
     use astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD;
-    // Providers can reuse an ID in different rounds. Give a reference an
-    // occurrence number only when the selected history would be ambiguous.
-    let mut result_counts = HashMap::<String, usize>::new();
+    // Providers can reuse IDs in later rounds. Assign each result its ordinal
+    // in the existing prefix so appending a reuse cannot rewrite old notices.
     let mut result_occurrences = HashMap::<String, usize>::new();
     if messages.iter().any(|message| {
         astra_turn_core::compression_types::duplicate_output_reference(message).is_some()
     }) {
+        let mut result_counts = HashMap::<&str, usize>::new();
         for message in messages.iter().filter(|message| message["role"] == "tool") {
             if let Some(id) = message.get("tool_call_id").and_then(Value::as_str) {
                 let displayed = provider_ids.get(id).map_or(id, String::as_str);
-                let count = result_counts.entry(displayed.to_string()).or_default();
+                let count = result_counts.entry(displayed).or_default();
                 *count += 1;
                 result_occurrences.insert(id.to_string(), *count);
             }
@@ -4777,10 +4777,7 @@ fn strip_internal_runtime_markers_with_ids(
                     == astra_turn_core::compression_types::duplicate_output_notice(target)
             {
                 let displayed = provider_ids.get(target).map_or(target, String::as_str);
-                let occurrence = result_occurrences
-                    .get(target)
-                    .filter(|_| result_counts.get(displayed).copied().unwrap_or_default() > 1);
-                let reference = match occurrence {
+                let reference = match result_occurrences.get(target) {
                     Some(occurrence) => format!("{displayed}, occurrence {occurrence}"),
                     None => displayed.to_string(),
                 };
@@ -26733,22 +26730,169 @@ mod tests {
         }
     }
 
-    #[test]
-    fn append_only_reasoning_replay_never_rewrites_the_sent_prefix() {
+    fn append_only_test_capability() -> CacheCapability {
         use astra_turn_core::cache_placement::{
             CacheProtocol, CacheReuseScope, VolatileDeliveryPolicy,
         };
-
-        let capability = CacheCapability {
+        CacheCapability {
             protocol: CacheProtocol::OpenAiAutoPrefix,
             volatile_placement: VolatilePlacement::AppendOnlyUserTail,
             volatile_delivery: VolatileDeliveryPolicy::RequiredOnly,
             reuse_scope: Some(CacheReuseScope::IntraTurnRounds),
-        };
+        }
+    }
+
+    fn append_only_test_request(history: &mut Vec<Value>, thinking: &ThinkingConfig) -> Vec<Value> {
+        let capability = append_only_test_capability();
+        let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
+        state.current_round_index = 1;
+        state.messages = history.to_vec();
+        let messages = crate::turn::llm::context::assemble_wire_messages(
+            crate::turn::llm::context::LlmWireAssemblyInput {
+                artifact_recovery_route:
+                    crate::turn::wire_assembly::ArtifactRecoveryRoute::Unavailable,
+                system_messages: vec![json!({"role":"system", "content":"stable"})],
+                volatile_preamble: Vec::new(),
+                compacted_messages: history.to_vec(),
+                state: &mut state,
+                thinking,
+                session_id: "session",
+                provider: "openai",
+                model_name: "deployment",
+                cache_capability: Some(capability),
+                cache_cfg: &crate::turn::prompt_cache::PromptCacheConfig::default(),
+            },
+        )
+        .expect("production wire assembly");
+        assert!(
+            state.messages.starts_with(history),
+            "request projection must not rewrite canonical history"
+        );
+        *history = state.messages;
+        let messages =
+            consolidate_system_messages_for_provider(&messages, "openai", Some(capability));
+        validate_append_only_transport_history(&messages, "openai", Some(capability)).unwrap();
+        build_provider_request_body_with_cache_capability(
+            &messages,
+            &[],
+            "deployment",
+            "openai",
+            Some(128),
+            None,
+            true,
+            thinking,
+            None,
+            Some(capability),
+        )["messages"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn artifact_test_pair(id: &str, provider_id: &str, content: &str) -> [Value; 2] {
+        use astra_turn_core::tool_result_storage as storage;
+
+        let artifact =
+            storage::prepare_tool_result_for_compaction("run-1", id, "read", content).unwrap();
+        let mut result = json!({"role":"tool", "tool_call_id":id, "content":content});
+        storage::mark_tool_result_run_id(&mut result, Some("run-1")).unwrap();
+        storage::mark_tool_result_artifact_descriptor(&mut result, Some(&artifact.descriptor))
+            .unwrap();
+        [
+            json!({"role":"assistant", "tool_calls":[{
+                "id":id, astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD:provider_id, "type":"function",
+                "function":{"name":"read", "arguments":"{}"}
+            }]}),
+            result,
+        ]
+    }
+
+    #[test]
+    fn appended_reused_provider_id_keeps_the_sent_duplicate_reference() {
+        let evidence = "identical artifact evidence ".repeat(300);
+        let mut history = vec![json!({"role":"user", "content":"inspect"})];
+        history.extend(artifact_test_pair("c1", "p", &evidence));
+        history.extend(artifact_test_pair("c2", "q", &evidence));
+        let first = append_only_test_request(&mut history, &ThinkingConfig::Off);
+        let later = "different artifact evidence ".repeat(300);
+        history.extend(artifact_test_pair("c3", "p", &later));
+        let second = append_only_test_request(&mut history, &ThinkingConfig::Off);
+
+        assert!(
+            second.starts_with(&first),
+            "reusing a provider ID in a later round must not change an earlier reference"
+        );
+        let first_bytes = serde_json::to_vec(&first).unwrap();
+        let second_bytes = serde_json::to_vec(&second).unwrap();
+        assert!(second_bytes.starts_with(&first_bytes[..first_bytes.len() - 1]));
+        let reference = first
+            .iter()
+            .find(|message| message["role"] == "tool" && message["tool_call_id"] == "q")
+            .unwrap();
+        assert_eq!(
+            reference["content"],
+            "[identical output retained in tool result p, occurrence 1]"
+        );
+        history.extend(artifact_test_pair("c4", "r", &later));
+        let third = append_only_test_request(&mut history, &ThinkingConfig::Off);
+        assert!(third.starts_with(&second));
+        let later_reference = third
+            .iter()
+            .find(|message| message["role"] == "tool" && message["tool_call_id"] == "r")
+            .unwrap();
+        assert_eq!(
+            later_reference["content"],
+            "[identical output retained in tool result p, occurrence 2]"
+        );
+    }
+
+    #[test]
+    fn append_only_restored_tool_suffix_preserves_provider_prefix() {
+        // A restored suffix may begin with completed tool pairs. A later human
+        // message must not make an already projected duplicate reappear.
+        let evidence = "identical artifact evidence ".repeat(300);
+        let mut resumed = Vec::new();
+        resumed.extend(artifact_test_pair("c5", "s", &evidence));
+        resumed.extend(artifact_test_pair("c6", "t", &evidence));
+        let before_user = append_only_test_request(&mut resumed, &ThinkingConfig::Off);
+        assert!(before_user.iter().any(|message| {
+            message["role"] == "tool"
+                && message["tool_call_id"] == "t"
+                && message["content"]
+                    == "[identical output retained in tool result s, occurrence 1]"
+        }));
+        let retry = append_only_test_request(&mut resumed, &ThinkingConfig::Off);
+        assert!(
+            retry == before_user,
+            "retrying a restored tool suffix must preserve the sent request"
+        );
+        let mut continuation = json!({"role":"assistant", "content":"continued"});
+        continuation[astra_core::model_wire::responses::CONTINUATION_KEY] = json!({
+            "connection_id":"00000000-0000-0000-0000-000000000001",
+            "model":"prior-model",
+            astra_core::model_wire::responses::HISTORY_INCOMPLETE:true,
+        });
+        assert!(astra_core::model_wire::responses::validated_continuation(&continuation).is_some());
+        resumed.push(continuation);
+        let after_continuation = append_only_test_request(&mut resumed, &ThinkingConfig::Off);
+        assert!(
+            after_continuation.starts_with(&retry),
+            "a later anchorless reasoning continuation must not rewrite earlier evidence"
+        );
+        resumed.push(json!({"role":"user", "content":"continue"}));
+        let after_user = append_only_test_request(&mut resumed, &ThinkingConfig::Off);
+        assert!(
+            after_user.starts_with(&after_continuation),
+            "a later human message must not rewrite restored tool observations"
+        );
+    }
+
+    #[test]
+    fn append_only_reasoning_replay_never_rewrites_the_sent_prefix() {
         let thinking = ThinkingConfig::Enabled {
             budget_tokens: 1024,
         };
-        let first = vec![
+        let mut history = vec![
             json!({"role": "user", "content": "work"}),
             json!({
                 "role": "assistant",
@@ -26762,67 +26906,16 @@ mod tests {
             }),
             json!({"role": "tool", "tool_call_id": "call-1", "content": "ok"}),
         ];
-        let mut second = first.clone();
-        second.push(json!({
+        let first_wire = append_only_test_request(&mut history, &thinking);
+        history.push(json!({
             "role": "assistant",
             "content": "continue",
             "reasoning_content": "second decision",
         }));
 
-        let assemble = |history: Vec<Value>| {
-            let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
-            state.current_round_index = 1;
-            state.messages = history.clone();
-            crate::turn::llm::context::assemble_wire_messages(
-                crate::turn::llm::context::LlmWireAssemblyInput {
-                    artifact_recovery_route:
-                        crate::turn::wire_assembly::ArtifactRecoveryRoute::Unavailable,
-                    system_messages: vec![json!({"role": "system", "content": "stable"})],
-                    volatile_preamble: Vec::new(),
-                    compacted_messages: history,
-                    state: &mut state,
-                    thinking: &thinking,
-                    session_id: "session",
-                    provider: "openai",
-                    model_name: "deployment",
-                    cache_capability: Some(capability),
-                    cache_cfg: &crate::turn::prompt_cache::PromptCacheConfig::default(),
-                },
-            )
-            .expect("production wire assembly")
-        };
-        let first = assemble(first);
-        let second = assemble(second);
-
-        let first_body = build_provider_request_body_with_cache_capability(
-            &first,
-            &[],
-            "deployment",
-            "openai",
-            Some(128),
-            None,
-            true,
-            &thinking,
-            None,
-            Some(capability),
-        );
-        let second_body = build_provider_request_body_with_cache_capability(
-            &second,
-            &[],
-            "deployment",
-            "openai",
-            Some(128),
-            None,
-            true,
-            &thinking,
-            None,
-            Some(capability),
-        );
-
-        let first_wire = first_body["messages"].as_array().unwrap();
-        let second_wire = second_body["messages"].as_array().unwrap();
+        let second_wire = append_only_test_request(&mut history, &thinking);
         assert!(
-            second_wire.starts_with(first_wire),
+            second_wire.starts_with(&first_wire),
             "a later reasoning response must only extend the immutable provider prefix"
         );
         assert_eq!(

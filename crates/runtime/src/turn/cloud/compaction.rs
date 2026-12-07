@@ -44,7 +44,7 @@ pub(crate) fn prepare_conversation_summary(
         .iter()
         .map(astra_core::model_wire::responses::without_continuation)
         .collect();
-    let authority = authority_retention(&semantic, None, None)?;
+    let authority = authority_retention(&semantic, None, None, true)?;
     let mut keep: Vec<_> = messages
         .iter()
         .enumerate()
@@ -65,7 +65,7 @@ pub(crate) fn prepare_conversation_summary(
         .collect();
     retain_latest_tool_batch(&semantic, &mut keep);
     close_retained_dependencies(&semantic, &mut keep);
-    if authority_retention(&semantic, Some(&keep), None)?.active != authority.active {
+    if authority_retention(&semantic, Some(&keep), None, true)?.active != authority.active {
         return None;
     }
     let first_removed = keep.iter().position(|keep| !keep)?;
@@ -619,6 +619,7 @@ fn authority_retention(
     messages: &[Value],
     keep: Option<&[bool]>,
     protect: Option<&dyn Fn(&[Value]) -> Vec<bool>>,
+    require_human_anchor: bool,
 ) -> Option<AuthorityRetention> {
     let additional = protect.map(|select| select(messages));
     if additional
@@ -670,8 +671,11 @@ fn authority_retention(
             astra_turn_types::parse_append_only_runtime_authority_frame(message).ok()?;
             let kind = astra_turn_types::runtime_authority_kind(message)?;
             if plan.active[index] {
-                let anchor = human.filter(|anchor| *anchor < index)?;
-                plan.protected[anchor] = true;
+                match human.filter(|anchor| *anchor < index) {
+                    Some(anchor) => plan.protected[anchor] = true,
+                    None if require_human_anchor => return None,
+                    None => {}
+                }
                 plan.protected[index] = true;
                 if matches!(
                     kind,
@@ -694,7 +698,7 @@ fn authority_retention(
             }
         }
     }
-    if reasoning_needs_anchor {
+    if reasoning_needs_anchor && require_human_anchor {
         return None;
     }
     if plan.protected.iter().any(|protected| *protected) {
@@ -909,8 +913,16 @@ fn compact_duplicate_outputs(
     messages: &mut [Value],
     retain_first_artifact: bool,
 ) -> CompressionResult {
-    let head_end = protected_head_end(messages);
-    let Some(authority) = authority_retention(messages, None, None) else {
+    // Request projection preserves the first full result and every call pair.
+    // A later first human message must not change earlier result projections.
+    let head_end = if retain_first_artifact {
+        0
+    } else {
+        protected_head_end(messages)
+    };
+    // The request view keeps all messages, so an anchorless frame can remain
+    // protected without permitting an anchorless canonical history rewrite.
+    let Some(authority) = authority_retention(messages, None, None, !retain_first_artifact) else {
         return CompressionResult::default();
     };
     let referenced = referenced_tool_results(messages);
@@ -984,8 +996,11 @@ fn compact_duplicate_outputs(
                             .entry(target)
                             .or_insert_with(|| artifact_result_matches_body(retained))))
                 {
+                    // An occurrence cannot exceed the number of messages up to
+                    // its target. Unlike the full history length, this bound
+                    // stays fixed when later turns are appended.
                     let (wire_extra_bytes, wire_extra_tokens) =
-                        duplicate_notice_wire_overhead(target_id, retained_call, messages.len());
+                        duplicate_notice_wire_overhead(target_id, retained_call, target + 1);
                     replacements.push((index, target, wire_extra_bytes, wire_extra_tokens));
                 }
             } else {
@@ -1268,7 +1283,7 @@ pub(crate) fn compact_tiered_impl_with_protection(
     let mut compacted = messages.to_vec();
     if tier != CompactionTier::Normal
         && serialized_message_chars(messages) > budget_chars
-        && let Some(authority) = authority_retention(messages, None, protect)
+        && let Some(authority) = authority_retention(messages, None, protect, true)
     {
         compact_duplicate_tool_outputs(&mut compacted);
         if authority
@@ -1302,7 +1317,7 @@ pub(crate) fn compact_tiered_impl_with_protection(
             later_kinds.insert(kind);
         }
         close_retained_dependencies(&compacted, &mut keep);
-        if authority_retention(&compacted, Some(&keep), protect)
+        if authority_retention(&compacted, Some(&keep), protect, true)
             .is_some_and(|retained| retained.active == authority.active)
         {
             let mut index = 0;
@@ -2925,6 +2940,56 @@ mod mechanical_owner_tests {
                 duplicate_output_targets(changed.as_array().unwrap())[3],
                 None,
                 "invalid link {pointer}"
+            );
+        }
+    }
+
+    #[test]
+    fn appended_messages_do_not_change_duplicate_projection_at_the_savings_boundary() {
+        use astra_turn_core::tool_result_storage as storage;
+
+        for length in [187, 188, 189] {
+            let content = "x".repeat(length);
+            let pair = |id: &str, provider_id: &str| {
+                let artifact =
+                    storage::prepare_tool_result_for_compaction("run-1", id, "read", &content)
+                        .unwrap();
+                let mut result = json!({"role":"tool", "tool_call_id":id, "content":content});
+                storage::mark_tool_result_run_id(&mut result, Some("run-1")).unwrap();
+                storage::mark_tool_result_artifact_descriptor(
+                    &mut result,
+                    Some(&artifact.descriptor),
+                )
+                .unwrap();
+                [
+                    json!({"role":"assistant", "tool_calls":[{
+                        "id":id, astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD:provider_id, "type":"function",
+                        "function":{"name":"read", "arguments":"{}"}
+                    }]}),
+                    result,
+                ]
+            };
+            let mut history = vec![json!({"role":"user", "content":"inspect"})];
+            history.extend(pair("c1", "provider-1"));
+            history.extend(pair("c2", "provider-2"));
+            history.extend([
+                json!({"role":"assistant", "content":"progress"}),
+                json!({"role":"user", "content":"continue"}),
+                json!({"role":"assistant", "content":"progress"}),
+                json!({"role":"user", "content":"continue"}),
+            ]);
+            assert_eq!(history.len(), 9);
+            let mut first = history.clone();
+            compact_duplicate_artifact_outputs_for_request(&mut first);
+            if length == 188 {
+                assert_eq!(duplicate_output_reference(&first[4]), Some("c1"));
+            }
+            history.push(json!({"role":"assistant", "content":"more progress"}));
+            compact_duplicate_artifact_outputs_for_request(&mut history);
+            assert_eq!(
+                &history[..first.len()],
+                first.as_slice(),
+                "adding a message changed a prior result of length {length}"
             );
         }
     }

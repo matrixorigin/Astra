@@ -224,10 +224,14 @@ call name, arguments, plain-text output and result metadata match. Provider and
 canonical invocation IDs identify separate calls, not different observations.
 When results carry artifact descriptors, both descriptors must be bound to their
 own call and run, identify identical bytes, and the retained full result must
-match those bytes. Provider-visible references use the provider's call ID and
-disambiguate IDs reused across rounds. If a link no longer resolves on restore,
-report the missing evidence and retain the source's identity-bound artifact
-handle when one exists; normal reader authorization still applies.
+match those bytes. Request-local projection retains the first full result and
+derives reference identity and savings from the existing prefix, including for
+anchorless restored histories. This projection does not rewrite earlier results
+on retries or later messages. Canonical rewrites still require their authority
+anchors. Provider-visible references always include the provider call ID and
+its occurrence through the retained result. If a link no longer resolves on
+restore, report the missing evidence and retain the source's identity-bound
+artifact handle when one exists; normal reader authorization still applies.
 Each call/result pair is retained; the runtime never merges executions or
 upgrades their outcome. Ambiguous IDs, structured/array
 payloads and already-compacted output are not candidates. A reference must save

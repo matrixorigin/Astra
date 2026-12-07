@@ -3981,7 +3981,9 @@ mod context_cache_contract_tests {
             let encoded = body.to_string();
             assert_eq!(encoded.matches("<tool-result-window>").count(), 1);
             if index > 0 {
-                assert!(encoded.contains("[identical output retained in tool result provider-0]"));
+                assert!(encoded.contains(
+                    "[identical output retained in tool result provider-0, occurrence 1]"
+                ));
             }
             // Tail-placed runtime guidance can move independently of the
             // conversation. Earlier assistant/tool messages stay byte-stable.
@@ -4007,7 +4009,9 @@ mod context_cache_contract_tests {
         let trimmed = [&history[..1], &history[3..]].concat();
         let body = request(&trimmed, "openai").to_string();
         assert_eq!(body.matches("<tool-result-window>").count(), 1);
-        assert!(body.contains("[identical output retained in tool result provider-1]"));
+        assert!(
+            body.contains("[identical output retained in tool result provider-1, occurrence 1]")
+        );
 
         // A provider may reuse an ID in another round. The model-visible
         // reference must still identify the retained occurrence unambiguously.
