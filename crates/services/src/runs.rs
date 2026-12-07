@@ -28103,15 +28103,10 @@ const EXTERNAL_CLIENT_ALLOWLIST: &[&str] = &[
     "work_task_board_update",
 ];
 
-pub const REPEATED_TOOL_PATTERN_WARNING_CODE: &str = "repeated_tool_pattern";
-pub const REPEATED_TOOL_PATTERN_WARNING: &str =
-    "Some tool requests have repeated. This can be expected when monitoring or verifying.";
-
 fn project_client_warning(event: serde_json::Value) -> serde_json::Value {
     // Do not expose arbitrary internal warnings or adjacent config/provider payloads.
-    // Messages come from typed, bounded runtime producers.
-    let Some(code @ ("hook_configuration" | REPEATED_TOOL_PATTERN_WARNING_CODE)) =
-        event.get("code").and_then(serde_json::Value::as_str)
+    // Hook messages come from the typed, redacted hook producer.
+    let Some(code @ "hook_configuration") = event.get("code").and_then(serde_json::Value::as_str)
     else {
         return serde_json::Value::Null;
     };
@@ -28127,9 +28122,6 @@ fn project_client_warning(event: serde_json::Value) -> serde_json::Value {
     else {
         return serde_json::Value::Null;
     };
-    if code == REPEATED_TOOL_PATTERN_WARNING_CODE && message != REPEATED_TOOL_PATTERN_WARNING {
-        return serde_json::Value::Null;
-    }
     let mut projected = serde_json::json!({
         "type": "warning", "code": code, "message": message,
     });
@@ -29779,41 +29771,6 @@ mod tests {
                 .is_null()
             );
         }
-    }
-
-    #[test]
-    fn repetition_warning_is_safe_for_live_delivery_and_replay() {
-        let data = serde_json::json!({
-            "code": super::REPEATED_TOOL_PATTERN_WARNING_CODE,
-            "message": super::REPEATED_TOOL_PATTERN_WARNING,
-            "private": "SECRET",
-        });
-        let expected = serde_json::json!({
-            "type": "warning",
-            "code": super::REPEATED_TOOL_PATTERN_WARNING_CODE,
-            "message": super::REPEATED_TOOL_PATTERN_WARNING,
-            "index": 7,
-        });
-        let mut live = data.clone();
-        live["type"] = "warning".into();
-        live["index"] = 7.into();
-        let replay = serde_json::json!({"event_type": "warning", "data": data, "index": 7});
-        for event in [live, replay] {
-            let projected = super::transform_run_event_for_client(event);
-            assert_eq!(projected, expected);
-            assert_eq!(
-                super::transform_run_event_for_client(projected.clone()),
-                projected
-            );
-        }
-        assert!(
-            super::transform_run_event_for_client(serde_json::json!({
-                "type": "warning",
-                "code": super::REPEATED_TOOL_PATTERN_WARNING_CODE,
-                "message": "SECRET",
-            }))
-            .is_null()
-        );
     }
 
     #[tokio::test(start_paused = true)]
