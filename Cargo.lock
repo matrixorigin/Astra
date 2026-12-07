@@ -374,6 +374,7 @@ name = "astra-mcp"
 version = "0.2.17"
 dependencies = [
  "astra-core",
+ "astra-text-utils",
  "astra-turn-core",
  "astra-turn-types",
  "axum",

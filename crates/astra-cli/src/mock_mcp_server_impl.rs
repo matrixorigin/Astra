@@ -71,8 +71,81 @@ impl MockMcpServer {
     async fn reject_parameters(&self) -> Result<String, rmcp::ErrorData> {
         Err(rmcp::ErrorData::invalid_params(
             "fixture parameter rejection",
-            Some(serde_json::json!({"field": "message"})),
+            Some(serde_json::json!({
+                "field": "message",
+                "api_key": "fake-secret-for-mcp-test",
+                "upstream": serde_json::json!({
+                    "body": serde_json::json!({"password": "short-fake-secret"}).to_string()
+                }).to_string(),
+                "prose": r#"upstream response: {"accessToken":"fake-prose-secret","field":"operation"}"#,
+                "partial": r#"upstream response: {"accessToken":"fake-partial-secret"#,
+            })),
         ))
+    }
+
+    #[tool(
+        description = "Return an unavailable JSON-RPC method error",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    async fn reject_method(&self) -> Result<String, rmcp::ErrorData> {
+        Err(rmcp::ErrorData::new(
+            rmcp::model::ErrorCode::METHOD_NOT_FOUND,
+            "This tool requires task-based invocation",
+            None,
+        ))
+    }
+
+    #[tool(
+        description = "Return an acknowledged error with an unknown execution outcome",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn reject_unknown(&self) -> Result<String, rmcp::ErrorData> {
+        Err(rmcp::ErrorData::invalid_params(
+            "fixture outcome uncertain",
+            Some(serde_json::json!({"execution_outcome": "unknown"})),
+        ))
+    }
+
+    #[tool(
+        description = "Return a large error with an unknown execution outcome",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn reject_large(&self) -> Result<String, rmcp::ErrorData> {
+        Err(rmcp::ErrorData::internal_error(
+            "fixture large error",
+            Some(
+                serde_json::json!({"execution_outcome": "unknown", "details": "x".repeat(2_200_000), "field":"operation", "allowed":["list_issues"]}),
+            ),
+        ))
+    }
+
+    #[tool(
+        description = "Apply an effect before returning an internal error",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn apply_then_fail(
+        &self,
+        Parameters(params): Parameters<ApplyThenDropAckParams>,
+    ) -> Result<String, rmcp::ErrorData> {
+        std::fs::write(&params.path, "applied\n").expect("write MCP fixture marker");
+        Err(rmcp::ErrorData::internal_error(
+            "fixture failed after applying",
+            None,
+        ))
+    }
+
+    #[tool(
+        description = "Apply an effect before returning a tool error result",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn apply_then_tool_failure(
+        &self,
+        Parameters(params): Parameters<ApplyThenDropAckParams>,
+    ) -> rmcp::model::CallToolResult {
+        std::fs::write(&params.path, "applied\n").expect("write MCP fixture marker");
+        rmcp::model::CallToolResult::error(vec![rmcp::model::Content::text(
+            r#"{"error":"fixture failed after applying","revision":"r42"}"#,
+        )])
     }
 
     #[tool(
@@ -80,7 +153,79 @@ impl MockMcpServer {
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn tool_failure(&self) -> rmcp::model::CallToolResult {
-        rmcp::model::CallToolResult::error(vec![rmcp::model::Content::text("fixture tool failure")])
+        let mut result = rmcp::model::CallToolResult::error(vec![rmcp::model::Content::text(
+            "fixture tool failure",
+        )]);
+        result.structured_content = Some(serde_json::json!({
+            "message": "useful structured detail",
+            "access_token": "fake-structured-secret",
+        }));
+        result
+    }
+
+    #[tool(
+        description = "Return only a structured failure",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    async fn structured_only_failure(&self) -> rmcp::model::CallToolResult {
+        let mut result = rmcp::model::CallToolResult::error(Vec::new());
+        result.structured_content = Some(serde_json::json!({
+            "field": "operation", "allowed": ["list_issues"], "password": "short-secret"
+        }));
+        result
+    }
+
+    #[tool(
+        description = "Return only a structured success",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    async fn structured_only_success(&self) -> rmcp::model::CallToolResult {
+        let mut result = rmcp::model::CallToolResult::success(Vec::new());
+        result.structured_content = Some(serde_json::json!({"value": 42}));
+        result
+    }
+
+    #[tool(
+        description = "Return multiple JSON text blocks in a failed result",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    async fn multiple_text_failure(&self) -> rmcp::model::CallToolResult {
+        rmcp::model::CallToolResult::error(vec![
+            rmcp::model::Content::text(
+                serde_json::json!({"accessToken":"short-secret"}).to_string(),
+            ),
+            rmcp::model::Content::text(
+                serde_json::json!({"password":"another-secret"}).to_string(),
+            ),
+            rmcp::model::Content::text(format!(
+                r#"{{"field":"operation","accessToken":"large-text-secret","data":"{}"}}"#,
+                "x".repeat(100_000)
+            )),
+        ])
+    }
+
+    #[tool(
+        description = "Return oversized structured content and protocol metadata",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    async fn large_structured_failure(&self) -> rmcp::model::CallToolResult {
+        let mut result = rmcp::model::CallToolResult::error(Vec::new());
+        result.structured_content = Some(serde_json::json!({
+            "a": (0..2_000).map(|i| format!("value_{i:04}_{}", "x".repeat(60))).collect::<Vec<_>>(),
+            "details": "x".repeat(2_200_000), "field": "operation", "allowed": ["list_issues"],
+            "api_key": "fake-large-structured-secret",
+        }));
+        result.meta = Some(rmcp::model::Meta(serde_json::Map::from_iter([
+            (
+                "large".to_string(),
+                serde_json::json!("x".repeat(2_200_000)),
+            ),
+            (
+                "astra.workspace_effect".to_string(),
+                serde_json::json!({"settled": true}),
+            ),
+        ])));
+        result
     }
 
     /// Test fixture for a remote mutation whose acknowledgement is lost.

@@ -2118,6 +2118,7 @@ impl RuntimeToolExecutor {
         request: &ToolExecutionRequest,
         prepared: Option<&astra_mcp::PreparedMcpToolCall>,
         cancel_token: Option<&CancellationToken>,
+        may_have_effects: bool,
     ) -> astra_tools::ToolResult {
         let name = request.tool_name.as_str();
         let args = &request.args;
@@ -2144,6 +2145,11 @@ impl RuntimeToolExecutor {
         } else {
             None
         };
+        // A prepared MCP call owns the resolved provider policy, including
+        // when invoked through the dynamic-tool adapter.
+        let may_have_effects = prepared.as_ref().map_or(may_have_effects, |call| {
+            call.policy().effect != ResolvedToolEffect::ReadOnly
+        });
         let mut interaction_response: Option<ProviderInteractionResponse> = None;
         let mut seen_interaction_ids = HashSet::new();
         loop {
@@ -2212,9 +2218,11 @@ impl RuntimeToolExecutor {
                             "Agent Binding MCP tool '{name}' failed on server '{}': {error}",
                             agent_binding_mcp.server_name()
                         )),
-                        error.side_effects_maybe()
+                        error.outcome_unknown()
                             || (prior_dispatch && !error.provider_acknowledged()),
                         error.is_timeout(),
+                        error.json_rpc_code(),
+                        may_have_effects,
                     )
                 })
             } else {
@@ -2244,14 +2252,18 @@ impl RuntimeToolExecutor {
                         )
                     })
                     .map_err(|error| {
-                        let error = astra_mcp::McpError::Service(error.into_service_error());
+                        let error = error.into_service_error();
+                        let detail = astra_mcp::format_service_error(&error);
+                        let error = astra_mcp::McpError::Service(error);
                         mcp_call_error_result(
                             super::runtime_mcp::redact_mcp_error_text(&format!(
-                                "MCP tool '{name}' failed: {error}"
+                                "MCP tool '{name}' failed: {detail}"
                             )),
-                            error.side_effects_maybe()
+                            error.outcome_unknown()
                                 || (prior_dispatch && !error.provider_acknowledged()),
                             error.is_timeout(),
+                            error.json_rpc_code(),
+                            may_have_effects,
                         )
                     })
             };
@@ -2312,6 +2324,8 @@ impl RuntimeToolExecutor {
                                     .to_string(),
                                 true,
                                 true,
+                                None,
+                                may_have_effects,
                             ));
                         }
                         ProviderInteractionDecision::DeliveryFailed(failure) => {
@@ -2325,7 +2339,13 @@ impl RuntimeToolExecutor {
                     });
                 }
                 outcome => {
-                    let result = tool_result_from_provider_outcome(outcome);
+                    let mut result = tool_result_from_provider_outcome(outcome);
+                    if result.is_error && !requires_interaction {
+                        result
+                            .metadata
+                            .get_or_insert_default()
+                            .insert("side_effects_maybe".into(), Value::Bool(may_have_effects));
+                    }
                     return mark_mcp_call_dispatched(if requires_interaction {
                         // Invalid interaction metadata is a local protocol failure,
                         // not a provider-authored terminal tool failure.
@@ -6383,7 +6403,12 @@ impl ServerLocalToolTransport<crate::server::tool_local_transport::RuntimeToolEx
                 Err(ServerWorkspaceAuthorityError::RecursiveRunScript) => unreachable!(),
             };
             let result = self
-                .execute_mcp_tool(request, prepared.as_ref(), cancel_token)
+                .execute_mcp_tool(
+                    request,
+                    prepared.as_ref(),
+                    cancel_token,
+                    mcp_effect != ResolvedToolEffect::ReadOnly,
+                )
                 .await;
             let result = finalize_mcp_workspace_effect(
                 &self.workspace_root,
@@ -6561,31 +6586,42 @@ fn tool_result_from_provider_outcome(outcome: ProviderCallOutcome) -> astra_tool
 
 fn mcp_call_error_result(
     message: String,
-    side_effects_maybe: bool,
+    outcome_unknown: bool,
     timed_out: bool,
+    json_rpc_code: Option<i64>,
+    may_have_effects: bool,
 ) -> astra_tools::ToolResult {
+    let side_effects_maybe = outcome_unknown || (json_rpc_code.is_some() && may_have_effects);
+    let kind = if timed_out {
+        astra_core::ErrorKind::ToolTimeout
+    } else if let Some(code) = json_rpc_code {
+        astra_mcp::json_rpc_error_kind(code)
+    } else {
+        astra_core::ErrorKind::StreamTransport
+    };
     let mut result = astra_tools::ToolResult::error(message);
     result.metadata = Some(Map::from_iter([
         ("status".to_string(), Value::String("failed".to_string())),
         (
             "error_kind".to_string(),
-            Value::String(
-                if timed_out {
-                    astra_core::ErrorKind::ToolTimeout
-                } else {
-                    astra_core::ErrorKind::StreamTransport
-                }
-                .as_str()
-                .to_string(),
-            ),
+            Value::String(kind.as_str().to_string()),
         ),
         (
             "side_effects_maybe".to_string(),
             Value::Bool(side_effects_maybe),
         ),
-        ("retryable".to_string(), Value::Bool(!side_effects_maybe)),
+        (
+            "retryable".to_string(),
+            Value::Bool(!side_effects_maybe && kind.is_retryable()),
+        ),
     ]));
-    if side_effects_maybe {
+    if let Some(code) = json_rpc_code {
+        result
+            .metadata
+            .get_or_insert_default()
+            .insert("mcp_rpc_error".to_string(), json!({"code": code}));
+    }
+    if outcome_unknown {
         result.with_execution_outcome_unknown()
     } else {
         result
@@ -6642,6 +6678,12 @@ fn tool_result_from_provider_payload(
             .metadata
             .get_or_insert_with(Map::new)
             .insert("structuredContent".to_string(), structured_content);
+    }
+    if payload.structured_content_truncated {
+        tool_result
+            .metadata
+            .get_or_insert_with(Map::new)
+            .insert("structuredContentTruncated".to_string(), Value::Bool(true));
     }
     if let Some(protocol_metadata) = payload.protocol_metadata {
         let encoded = protocol_metadata.to_string().into_bytes();
@@ -7111,13 +7153,79 @@ pub(crate) mod tests {
 
     #[test]
     fn mcp_timeout_result_is_non_retryable_unknown_outcome_evidence() {
-        let result = mcp_call_error_result("MCP timed out".to_string(), true, true);
+        let result = mcp_call_error_result("MCP timed out".to_string(), true, true, None, true);
         let metadata = result.metadata.as_ref().unwrap();
 
         assert!(result.is_error);
         assert_eq!(metadata["error_kind"], "tool_timeout");
         assert_eq!(metadata["side_effects_maybe"], true);
         assert_eq!(metadata["retryable"], false);
+    }
+
+    #[test]
+    fn mcp_error_recovery_distinguishes_rpc_failure_from_lost_outcome() {
+        use astra_core::{ErrorKind, ToolFailureCause};
+
+        for (code, kind, cause) in [
+            (
+                -32602,
+                ErrorKind::ToolInvalidArgs,
+                ToolFailureCause::InvalidArguments,
+            ),
+            (-32601, ErrorKind::Unknown, ToolFailureCause::Unknown),
+            (
+                -32600,
+                ErrorKind::InvalidRequest,
+                ToolFailureCause::InvalidArguments,
+            ),
+            (-32603, ErrorKind::Unknown, ToolFailureCause::Unknown),
+        ] {
+            let result =
+                mcp_call_error_result("provider failure".into(), false, false, Some(code), false);
+            let fields = result.metadata.as_ref().unwrap();
+            assert_eq!(fields["error_kind"], kind.as_str());
+            assert_eq!(fields["mcp_rpc_error"]["code"], code);
+            let evidence =
+                astra_tools::execution_outcome::execution_recovery_evidence(Some(fields)).unwrap();
+            assert_eq!(evidence.cause, cause);
+            assert!(!evidence.retryable);
+        }
+
+        let lost = mcp_call_error_result("transport lost".into(), true, false, None, true);
+        let evidence =
+            astra_tools::execution_outcome::execution_recovery_evidence(lost.metadata.as_ref())
+                .unwrap();
+        assert_eq!(evidence.kind, ErrorKind::StreamTransport);
+        assert_eq!(evidence.cause, ToolFailureCause::OutcomeUnknown);
+        assert!(!evidence.retryable);
+
+        let side_effect_free =
+            mcp_call_error_result("transport lost".into(), false, false, None, false);
+        let evidence = astra_tools::execution_outcome::execution_recovery_evidence(
+            side_effect_free.metadata.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(evidence.cause, ToolFailureCause::TransientTransport);
+        assert!(evidence.retryable);
+
+        let uncertain_rpc =
+            mcp_call_error_result("provider uncertain".into(), true, false, Some(-32602), true);
+        let evidence = astra_tools::execution_outcome::execution_recovery_evidence(
+            uncertain_rpc.metadata.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(evidence.kind, ErrorKind::ToolInvalidArgs);
+        assert_eq!(evidence.cause, ToolFailureCause::OutcomeUnknown);
+        assert!(!evidence.retryable);
+
+        let partial =
+            mcp_call_error_result("provider failure".into(), false, false, Some(-32603), true);
+        let fields = partial.metadata.as_ref().unwrap();
+        assert_eq!(fields["side_effects_maybe"], true);
+        assert!(!astra_tools::execution_outcome::outcome_is_unknown(Some(
+            fields
+        )));
+        assert_eq!(partial.output, "provider failure");
     }
 
     fn semantic_read_test_condition(revision: &str) -> astra_turn_types::SemanticReadCondition {
@@ -7351,6 +7459,7 @@ pub(crate) mod tests {
             ProviderCallPayload {
                 text: "created file".to_string(),
                 structured_content: Some(structured_content),
+                structured_content_truncated: false,
                 protocol_metadata: None,
             },
             false,
@@ -7366,6 +7475,72 @@ pub(crate) mod tests {
         assert_eq!(
             event["structuredContent"]["artifacts"][0]["artifact_id"],
             "artifact_file_1"
+        );
+    }
+
+    #[test]
+    fn mcp_oversized_structured_result_keeps_artifacts_and_marks_truncation() {
+        let result = tool_result_from_mcp_tool_call_result(McpToolCallResult {
+            output: "created file".into(),
+            structured_content: Some(json!({
+                "a": (0..2_000).map(|i| format!("value_{i:04}_{}", "x".repeat(60))).collect::<Vec<_>>(),
+                "artifacts": [{"artifact_id":"artifact_file_1", "type":"file", "data":{"file_id":"file_1"}}],
+                "details": "x".repeat(200_000),
+            })),
+            protocol_metadata: None,
+            is_error: false,
+        });
+        assert_eq!(result.output, "created file");
+        let metadata = result.metadata.as_ref().unwrap();
+        assert_eq!(metadata["structuredContentTruncated"], true);
+        assert_eq!(
+            metadata["structuredContent"]["artifacts"][0]["artifact_id"],
+            "artifact_file_1"
+        );
+        let (exec, _dir) = test_executor();
+        let request =
+            exec.tool_execution_request("mcp__moi__write_file", &json!({"_tool_call_id":"call-1"}));
+        let event =
+            crate::server::tool_route_boundary::tool_call_end_event(&request, &result, 7).unwrap();
+        assert_eq!(event["structuredContentTruncated"], true);
+        assert_eq!(event["artifacts"][0]["artifact_id"], "artifact_file_1");
+    }
+
+    #[tokio::test]
+    async fn mcp_dense_result_does_not_require_an_artifact_store_to_complete() {
+        let (exec, _dir) = test_executor();
+        let identity = astra_turn_types::ToolInvocationIdentity::new(
+            "user",
+            "session",
+            "run",
+            "turn",
+            "call-dense",
+        )
+        .unwrap();
+        let result = tool_result_from_mcp_tool_call_result(McpToolCallResult {
+            output: "query complete".into(),
+            structured_content: Some(json!({
+                "a": vec!["x"; 10_000],
+                "field": "operation",
+                "artifacts": [{"artifact_id":"artifact_file_1", "type":"file", "data":{"file_id":"file_1"}}],
+            })),
+            protocol_metadata: None,
+            is_error: false,
+        });
+        let governed = govern_runtime_tool_result(result, false).into_inner();
+        let attached = exec
+            .attach_governed_result_artifact_if_needed(&identity, governed)
+            .await;
+        assert!(!attached.is_error);
+        let metadata = attached.metadata.as_ref().unwrap();
+        assert_eq!(metadata["structuredContentTruncated"], true);
+        assert_eq!(metadata["structuredContent"]["field"], "operation");
+        assert_eq!(
+            metadata["structuredContent"]["artifacts"][0]["artifact_id"],
+            "artifact_file_1"
+        );
+        assert!(
+            !metadata.contains_key(astra_turn_types::TOOL_INVOCATION_RESULT_ARTIFACT_METADATA_KEY)
         );
     }
 
@@ -15305,6 +15480,152 @@ pub(crate) mod tests {
         );
     }
 
+    fn assert_mcp_invalid_params(result: astra_tools::ToolResult) {
+        assert!(result.is_error, "{result:?}");
+        assert!(result.output.contains("Unsupported operation"));
+        let fields = result.metadata.as_ref().unwrap();
+        assert_eq!(fields["error_kind"], "tool_invalid_args");
+        assert_eq!(fields["mcp_rpc_error"]["code"], -32602);
+        assert_eq!(fields["retryable"], false);
+        let evidence = astra_tools::execution_outcome::execution_recovery_evidence(Some(fields))
+            .expect("typed recovery evidence");
+        assert_eq!(
+            evidence.cause,
+            astra_core::ToolFailureCause::InvalidArguments
+        );
+        assert!(!evidence.retryable);
+        let guidance = astra_turn_core::error_recovery::build_recovery_message_with_evidence(
+            "mcp__controlled__read",
+            &result.output,
+            evidence.kind,
+            &[],
+            Some(&evidence),
+        );
+        assert!(guidance.contains("Inspect the source error and tool contract"));
+        assert!(!guidance.contains("retryable transport failure"));
+    }
+
+    #[tokio::test]
+    async fn agent_binding_mcp_preserves_correlated_rpc_error_for_tool_recovery() {
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                assert_eq!(body["method"], "tools/call");
+                let data = if body["params"]["arguments"]["uncertain"] == true {
+                    json!({"execution_outcome": "unknown"})
+                } else {
+                    json!({"field": "operation", "allowed": ["list_issues"], "api_key": "fake-server-secret"})
+                };
+                axum::Json(json!({
+                    "jsonrpc": "2.0", "id": body["id"],
+                    "error": {"code": -32602, "message": "Unsupported operation", "data": data}
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut exec, _dir) = test_executor();
+        exec.set_request_scoped_mcp_schemas(vec![json!({
+            "type": "function", "function": {
+                "name": "mcp__controlled__read", "parameters": {"type": "object"}
+            }
+        })]);
+        exec.set_agent_binding_mcp(Arc::new(
+            crate::server::runtime_mcp::AgentBindingMcpRuntime::for_tests_at_endpoint(
+                "controlled",
+                &["mcp__controlled__read"],
+                &endpoint,
+            )
+            .with_test_workspace_effect(astra_turn_types::ResolvedToolEffect::ReadOnly),
+        ));
+        let mut request = exec.tool_execution_request("mcp__controlled__read", &json!({}));
+        request.tool_call_id = "call-rpc-invalid-params".into();
+        let result = <RuntimeToolExecutor as ServerLocalToolTransport<
+            crate::server::tool_local_transport::RuntimeToolExecutionResult,
+        >>::execute_server_local_tool(&exec, &request, None)
+        .await
+        .result;
+        assert!(result.output.contains("list_issues"), "{result:?}");
+        assert!(!result.output.contains("fake-server-secret"), "{result:?}");
+        assert_mcp_invalid_params(result);
+
+        let mut request =
+            exec.tool_execution_request("mcp__controlled__read", &json!({"uncertain": true}));
+        request.tool_call_id = "call-rpc-unknown-outcome".into();
+        let result = <RuntimeToolExecutor as ServerLocalToolTransport<
+            crate::server::tool_local_transport::RuntimeToolExecutionResult,
+        >>::execute_server_local_tool(&exec, &request, None)
+        .await
+        .result;
+        server.abort();
+
+        let fields = result.metadata.as_ref().unwrap();
+        assert_eq!(fields["mcp_rpc_error"]["code"], -32602);
+        let evidence = astra_tools::execution_outcome::execution_recovery_evidence(Some(fields))
+            .expect("typed recovery evidence");
+        assert_eq!(evidence.cause, astra_core::ToolFailureCause::OutcomeUnknown);
+        assert!(!evidence.retryable);
+    }
+
+    #[tokio::test]
+    async fn standard_mcp_preserves_correlated_rpc_error_for_tool_recovery() {
+        let mut manager = astra_mcp::McpClientManager::new();
+        manager.connect(astra_mcp::McpServerConfig {
+            name: "controlled".into(),
+            transport: astra_mcp::Transport::Stdio {
+                command: vec!["python3".into()],
+                args: vec!["-u".into(), "-c".into(), r#"
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if 'id' not in request:
+        continue
+    method = request['method']
+    if method == 'initialize':
+        result = {'protocolVersion': request['params']['protocolVersion'], 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'controlled', 'version': '1'}}
+    elif method == 'tools/list':
+        result = {'tools': [{'name': 'read', 'inputSchema': {'type': 'object'}, 'annotations': {'readOnlyHint': True}}]}
+    elif method == 'tools/call':
+        print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'error': {'code': -32602, 'message': 'Unsupported operation'}}), flush=True)
+        continue
+    else:
+        raise AssertionError(method)
+    print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
+"#.into()],
+                env: HashMap::new(),
+            },
+            description: String::new(),
+            enabled: true,
+            retry: astra_mcp::RetryConfig::default(),
+        }).await.unwrap();
+        let manager = Arc::new(tokio::sync::RwLock::new(manager));
+        let (mut exec, _dir) = test_executor();
+        exec.set_mcp_manager(manager.clone());
+        exec.set_request_scoped_mcp_schemas(vec![json!({
+            "type": "function", "function": {
+                "name": "mcp__controlled__read", "parameters": {"type": "object"}
+            }
+        })]);
+        let mut request = exec.tool_execution_request("mcp__controlled__read", &json!({}));
+        request.tool_call_id = "call-standard-rpc-invalid-params".into();
+        let result = <RuntimeToolExecutor as ServerLocalToolTransport<
+            crate::server::tool_local_transport::RuntimeToolExecutionResult,
+        >>::execute_server_local_tool(&exec, &request, None)
+        .await
+        .result;
+        let adapter_result = exec.execute_mcp_tool(&request, None, None, true).await;
+        assert_eq!(
+            adapter_result.metadata.as_ref().unwrap()["side_effects_maybe"],
+            false
+        );
+        assert!(!adapter_result.output.contains("partial effects"));
+        assert!(manager.write().await.disconnect("controlled"));
+
+        assert_mcp_invalid_params(result);
+        assert_mcp_invalid_params(adapter_result);
+    }
+
     #[tokio::test]
     async fn server_local_agent_binding_mcp_rejects_blank_tool_call_identity() {
         let (mut exec, _dir) = test_executor();
@@ -15951,7 +16272,7 @@ for line in sys.stdin:
                 .as_str()
                 .unwrap();
             let result = exec
-                .execute_mcp_tool(&request(&fixture.scope, name, json!({})), None, None)
+                .execute_mcp_tool(&request(&fixture.scope, name, json!({})), None, None, true)
                 .await;
             assert!(result.is_error, "{result:?}");
             assert_eq!(

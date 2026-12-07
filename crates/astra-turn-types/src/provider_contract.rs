@@ -1409,6 +1409,8 @@ pub struct ProviderCallPayload {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_content: Option<Value>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub structured_content_truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol_metadata: Option<Value>,
 }
@@ -1915,11 +1917,13 @@ mod tests {
         let success = ProviderCallOutcome::Success(ProviderCallPayload {
             text: "error: this is quoted documentation".to_string(),
             structured_content: None,
+            structured_content_truncated: false,
             protocol_metadata: None,
         });
         let failure = ProviderCallOutcome::ToolFailure(ProviderCallPayload {
             text: "ok".to_string(),
             structured_content: None,
+            structured_content_truncated: false,
             protocol_metadata: None,
         });
 

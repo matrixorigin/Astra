@@ -73,6 +73,12 @@ fn credential_patterns_for_stream(streaming: bool) -> &'static [CredentialPatter
         }};
     }
 
+    macro_rules! quoted_secret_key {
+        () => {
+            r"(?:password|passwd|secret(?:[_-]?key)?|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?access[_-]?key|authorization|credential)"
+        };
+    }
+
     let patterns = if streaming {
         &STREAMING_PATTERNS
     } else {
@@ -129,6 +135,30 @@ fn credential_patterns_for_stream(streaming: bool) -> &'static [CredentialPatter
                 label: "CONNECTION_CREDENTIAL",
                 secret_capture: None,
             },
+            pat_min!(
+                concat!(
+                    r#"(?i)\\+['"]"#, quoted_secret_key!(),
+                    r#"\\+['"]\s*[=:]\s*\\+['"](?P<secret>(?:\\\\(?:\\.|[^\\'"\r\n])|\\[^'"\r\n]|[^\\'"\r\n]){{{},}})"#,
+                ),
+                1,
+                "SECRET_ASSIGNMENT",
+                Some("secret")
+            ),
+            pat_min!(
+                concat!(
+                    r#"(?i)['"]"#, quoted_secret_key!(),
+                    r#"['"]\s*[=:]\s*['"](?P<secret>(?:\\.|[^\\'"\r\n]){{{},}})"#,
+                ),
+                1,
+                "SECRET_ASSIGNMENT",
+                Some("secret")
+            ),
+            pat_min!(
+                r#"(?i)\\*['"]token\\*['"]\s*[=:]\s*\\*['"](?P<secret>[A-Za-z0-9._:/+=-]{{{},}})"#,
+                20,
+                "SECRET_ASSIGNMENT",
+                Some("secret")
+            ),
             pat_min!(
                 r#"(?i)(?:password|passwd|secret_key|api_key|apikey|access_token|auth_token|secret_access_key|\[\s*['"]?(?:password|passwd|secret_key|api_key|apikey|access_token|auth_token|secret_access_key)['"]?\s*\]|['"](?:password|passwd|secret_key|api_key|apikey|access_token|auth_token|secret_access_key)['"])\s*[=:]\s*['"]?(?P<secret>[^\s'"]{{{},}})"#,
                 12,
@@ -698,6 +728,22 @@ fn pem_block_end(text: &str, header: regex::Match<'_>) -> (usize, bool) {
 
 const DISPLAY_SECRET_FIELD_MARKER: &str = "[REDACTED:SECRET_FIELD]";
 
+/// Whether the field name identifies credentials without relying on a value's
+/// shape. This context also applies to strings inside its object or array.
+pub fn json_field_contains_unconditional_credentials(key: &str) -> bool {
+    is_high_confidence_secret_key(Some(key), "")
+}
+
+/// Apply the same key-aware decision to a complete value before an untrusted
+/// field is clipped. A short preview alone may not reveal a token's shape.
+pub fn credential_json_field_redaction(key: &str, value: &str) -> Option<&'static str> {
+    (is_high_confidence_secret_key(Some(key), value)
+        && !value.trim().is_empty()
+        && !is_explicit_placeholder_value(value)
+        && (!value.trim().starts_with(MARKER_PREFIX) || !is_exact_opaque_reference(value)))
+    .then_some(DISPLAY_SECRET_FIELD_MARKER)
+}
+
 /// Apply the non-owning display boundary to every string nested in a JSON
 /// value. Callback metadata is extensible, so sanitizing only the top-level
 /// output would leave status/fields usable as a raw secret lane. Object keys
@@ -706,6 +752,66 @@ const DISPLAY_SECRET_FIELD_MARKER: &str = "[REDACTED:SECRET_FIELD]";
 /// excluded to avoid turning ordinary cursors into secrets.
 pub fn redact_credentials_in_json(value: &mut Value) -> usize {
     redact_json_value(value, None)
+}
+
+/// Redact provider-owned JSON that may contain JSON-encoded upstream errors.
+/// Ordinary protocol fields use `redact_credentials_in_json`, which deliberately
+/// does not reinterpret strings such as function arguments.
+pub fn redact_credentials_in_json_with_embedded_json(value: &mut Value) -> usize {
+    fn redact_embedded(value: &mut Value, depth: usize) -> usize {
+        match value {
+            Value::String(text) => {
+                let input = text.trim();
+                if !input.starts_with(['{', '[', '"']) {
+                    return 0;
+                }
+                let Ok(mut embedded) = serde_json::from_str::<Value>(input) else {
+                    return 0;
+                };
+                if depth >= 16 {
+                    *text = "[REDACTED: embedded JSON nesting limit]".to_string();
+                    return 1;
+                }
+                let count = redact_credentials_in_json(&mut embedded)
+                    + redact_embedded(&mut embedded, depth + 1);
+                if count > 0 {
+                    *text = embedded.to_string();
+                }
+                count
+            }
+            Value::Array(values) => values
+                .iter_mut()
+                .map(|value| redact_embedded(value, depth.saturating_add(1)))
+                .sum(),
+            Value::Object(values) => {
+                let mut count = 0;
+                let mut renamed = Vec::new();
+                for (key, value) in values.iter_mut() {
+                    count += redact_embedded(value, depth.saturating_add(1));
+                    let (safe_key, redactions) = redact_credentials_for_display(key);
+                    count += redactions;
+                    if redactions > 0 {
+                        renamed.push((key.clone(), safe_key));
+                    }
+                }
+                // Avoid rescanning earlier collisions for every provider key.
+                let mut suffix = 2;
+                for (key, safe_key) in renamed {
+                    let value = values.remove(&key).expect("JSON key exists");
+                    let mut unique_key = safe_key.clone();
+                    while values.contains_key(&unique_key) {
+                        unique_key = format!("{safe_key} [{suffix}]");
+                        suffix += 1;
+                    }
+                    values.insert(unique_key, value);
+                }
+                count
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+        }
+    }
+
+    redact_credentials_in_json(value) + redact_embedded(value, 0)
 }
 
 /// Redact one structured field while retaining its key-aware fallback. This
@@ -727,26 +833,24 @@ fn redact_json_value(value: &mut Value, object_key: Option<&str>) -> usize {
             // boundary parses valid tool arguments separately; this fallback
             // only performs display redaction and never rewrites JSON inside a
             // string.
-            let exact_opaque_reference = is_exact_opaque_reference(&original);
-            if count == 0
-                && !exact_opaque_reference
-                && !is_explicit_placeholder_value(&original)
-                && is_high_confidence_secret_key(object_key, &original)
-                && !original.trim().is_empty()
+            if let Some(replacement) =
+                object_key.and_then(|key| credential_json_field_redaction(key, &original))
             {
-                *text = DISPLAY_SECRET_FIELD_MARKER.to_string();
-                count = 1;
+                *text = replacement.to_string();
+                count = count.max(1);
             }
             count
         }
         Value::Array(values) => values
             .iter_mut()
-            .map(|value| redact_json_value(value, None))
+            .map(|value| redact_json_value(value, object_key))
             .sum(),
         Value::Object(values) => {
             let mut count = 0;
+            let inherited =
+                object_key.filter(|key| json_field_contains_unconditional_credentials(key));
             for (key, child) in values.iter_mut() {
-                count += redact_json_value(child, Some(key));
+                count += redact_json_value(child, inherited.or(Some(key)));
             }
             count
         }
@@ -1752,6 +1856,8 @@ mod tests {
     fn streaming_display_never_exposes_known_secret_prefixes() {
         for (prefix, secret, suffix) in [
             ("password=", "zzzzzzzzzzzz", "\n"),
+            (r#"{"accessToken":""#, "zzzzzzzzzzzz", r#""}"#),
+            (r#"{\"accessKey\":\""#, "zzzzzzzzzzzz", r#"\"}"#),
             ("Bearer ", "zzzzzzzzzzzz", "\n"),
             ("AKIA", "ZZZZZZZZZZZZZZZZ", "\n"),
             ("ghp_", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "\n"),
@@ -2845,6 +2951,88 @@ mod tests {
                 .as_str()
                 .is_some_and(|text| text.contains("[REDACTED:"))
         );
+    }
+
+    #[test]
+    fn provider_error_projection_redacts_encoded_json_without_rewriting_safe_text() {
+        let nested = serde_json::json!({
+            "body": serde_json::json!({"api_key":"short-secret", "field":"operation"}).to_string()
+        });
+        let original_safe = serde_json::json!({"body":"{ \"field\": \"operation\" }"}).to_string();
+        let mut value = serde_json::json!({"upstream": nested.to_string(), "safe":original_safe});
+        assert!(redact_credentials_in_json_with_embedded_json(&mut value) > 0);
+        assert!(!value.to_string().contains("short-secret"));
+        assert_eq!(value["safe"], original_safe);
+        assert!(value.to_string().contains("operation"));
+
+        let mut prose = serde_json::json!({
+            "message": r#"upstream returned {\"api_key\":\"fake-long-secret-value-123456\"}"#
+        });
+        assert!(redact_credentials_in_json_with_embedded_json(&mut prose) > 0);
+        assert!(!prose.to_string().contains("fake-long-secret-value-123456"));
+        let mut short_prose = serde_json::json!({
+            "message": r#"upstream returned {\"api_key\":\"short\"}"#
+        });
+        assert!(redact_credentials_in_json_with_embedded_json(&mut short_prose) > 0);
+        assert!(!short_prose.to_string().contains("short"));
+        for message in [
+            r#"upstream returned {"accessToken":"fake-secret","field":"operation"}"#,
+            r#"upstream returned {"accessToken":"fake-secret"#,
+            r#"upstream returned {"accessKey":"fake-secret","field":"operation"}"#,
+            r#"upstream returned {"token":"fake-secret-longer-than-20","field":"operation"}"#,
+            r#"upstream returned {\"accessToken\":\"fake-secret\",\"field\":\"operation\"}"#,
+            r#"upstream returned {"accessToken":"fake\"secret","field":"operation"}"#,
+        ] {
+            let mut value = serde_json::json!({"message": message});
+            assert!(redact_credentials_in_json_with_embedded_json(&mut value) > 0);
+            let safe = value["message"].as_str().unwrap();
+            assert!(!safe.contains("fake"));
+            assert!(!safe.contains("secret"));
+            if message.contains("operation") {
+                assert!(safe.contains("operation"), "{safe}");
+            }
+        }
+        let (safe, _) = redact_credentials_for_display(r#"password=abc\long-secret-value"#);
+        assert!(!safe.contains("long-secret-value"));
+        let mut compound = serde_json::json!({
+            "password": "unmatched-secret-prefix token=another-secret-value-123456"
+        });
+        redact_credentials_in_json_with_embedded_json(&mut compound);
+        assert!(!compound.to_string().contains("unmatched-secret-prefix"));
+
+        let mut nested = serde_json::json!({"field":"safe"}).to_string();
+        for _ in 0..12 {
+            nested = serde_json::json!({"body":nested}).to_string();
+        }
+        let mut nested = serde_json::json!({"upstream":nested});
+        assert!(redact_credentials_in_json_with_embedded_json(&mut nested) > 0);
+        assert!(nested.to_string().contains("nesting limit"));
+
+        let mut keyed = serde_json::json!({
+            "https://user:short-secret@example.test/path": "details"
+        });
+        assert!(redact_credentials_in_json_with_embedded_json(&mut keyed) > 0);
+        assert!(!keyed.to_string().contains("short-secret"));
+        assert!(keyed.to_string().contains("details"));
+        let mut colliding = serde_json::json!({
+            "https://a:secret1@example.test/": "first",
+            "https://b:secret2@example.test/": "second",
+        });
+        redact_credentials_in_json_with_embedded_json(&mut colliding);
+        assert_eq!(colliding.as_object().unwrap().len(), 2);
+        assert!(!colliding.to_string().contains("secret1"));
+        assert!(!colliding.to_string().contains("secret2"));
+
+        let mut containers = serde_json::json!({
+            "api_key": ["fake-array-secret"],
+            "credentials": {"token": "fake-nested-secret", "status": "user_approved"},
+            "result": {"field": "operation"},
+        });
+        redact_credentials_in_json(&mut containers);
+        assert!(!containers.to_string().contains("fake-array-secret"));
+        assert!(!containers.to_string().contains("fake-nested-secret"));
+        assert_eq!(containers["credentials"]["status"], "user_approved");
+        assert_eq!(containers["result"]["field"], "operation");
     }
 
     #[test]

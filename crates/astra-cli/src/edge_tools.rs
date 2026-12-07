@@ -5503,9 +5503,7 @@ impl ToolExecutor {
         } else {
             astra_text_utils::credential_redaction::redact_credentials_for_display(&output).0
         };
-        if matches!(name, "agent" | "agent_fanout")
-            && let Some(fields) = tool_result_fields.as_mut()
-        {
+        if let Some(fields) = tool_result_fields.as_mut() {
             for (key, value) in fields {
                 astra_text_utils::credential_redaction::redact_credentials_in_json_field(
                     value, key,
