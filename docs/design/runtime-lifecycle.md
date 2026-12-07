@@ -555,9 +555,12 @@ duration cannot create a new clock window. Per-operation timeouts, cancellation,
 capacity admission and execution-health checks remain independent.
 
 The existing infrastructure circuit breaker retains its independent absolute
-round ceiling (1000 by default) as a final runaway-execution backstop. Slice
-renewal and recovery do not reset its observations. Reaching that ceiling stops
-before another provider call, cancels unfinished children through the canonical
+model-round ceiling (1000 by default) as a final runaway-execution backstop.
+Loop-level provider retries count toward that ceiling but do not repeat the
+preceding tool round's behavioral observation. One logical round can contain
+multiple physical provider attempts. Signature observations advance only for
+settled tool rounds; slice renewal and recovery do not reset them. Reaching that
+ceiling stops before another provider call, cancels unfinished children through the canonical
 runtime cancellation owner, and checkpoints an incomplete result. Repetition
 advice alone never establishes that a legitimate long investigation has stalled.
 
@@ -601,8 +604,11 @@ in model context. Exact observable-result identity and `round_activity` remain
 advisory evidence; persistence of a signal does not prove ignored feedback.
 Policy feedback schema v4 includes current, bounded recovery evidence from
 TurnGuard alongside behavioral observations. One pre-provider policy projection
-owns model-facing signature/operation repetition feedback; post-tool evaluation retains health,
-audit and checkpoint responsibilities without a second prompt producer.
+owns model-facing signature/operation repetition feedback; post-tool policy
+evaluation retains health, audit and checkpoint responsibilities without a
+second policy prompt producer. The existing breaker separately records its
+pattern observations at settled tool boundaries and delivers any advisory
+through the existing volatile context lane.
 Recovery snapshots survive same-execution replay and are refreshed at tool
 boundaries, including clearing recovered pressure. They are not reconstructed
 from historical warning events or suppressed by optional semantic judgments.

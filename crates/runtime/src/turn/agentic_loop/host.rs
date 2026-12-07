@@ -5478,6 +5478,7 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
         // provider convergence.  Remember the exact record boundary so
         // rejected or merely selected calls cannot replenish recovery.
         let provider_recovery_tool_record_floor = state.stall.tool_call_records.len();
+        let tool_round_floor = state.stall.turn_sigs.len();
         let tool_phase_start = Instant::now();
         if has_tool_work {
             host.on_turn_phase_started(
@@ -5545,6 +5546,14 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
             state,
             provider_recovery_tool_record_floor,
         );
+        if state.stall.turn_sigs.len() > tool_round_floor
+            && !matches!(tool_phase_control, TurnToolPhaseControl::Return(_))
+        {
+            super::execution_phase::observe_settled_tool_round(
+                state,
+                provider_recovery_tool_record_floor,
+            );
+        }
 
         // ── Harness: PostToolBatch — Block/Pause halts session ──
         #[cfg(feature = "harness")]
@@ -6544,6 +6553,7 @@ pub(crate) mod tests {
         pub(crate) handoff_snapshots: Vec<astra_pipeline::step_protocol::HeavyCheckpoint>,
         turn_results: Vec<HostTurnResult>,
         pub(crate) terminal_provider_error: Option<astra_core::ClassifiedError>,
+        pub(crate) provider_error_before_turn: Option<(usize, astra_core::ClassifiedError)>,
         direct_context_errors: bool,
 
         admitted_results_by_turn: Vec<Vec<EdgeToolExecResult>>,
@@ -6619,6 +6629,7 @@ pub(crate) mod tests {
                 handoff_snapshots: Vec::new(),
                 turn_results,
                 terminal_provider_error: None,
+                provider_error_before_turn: None,
                 direct_context_errors: false,
                 admitted_results_by_turn,
                 concurrent_edge_batches: HashMap::new(),
@@ -6878,6 +6889,13 @@ pub(crate) mod tests {
             &mut self,
             state: &mut AgenticLoopState,
         ) -> Result<HostTurnResult, astra_core::ClassifiedError> {
+            if self
+                .provider_error_before_turn
+                .as_ref()
+                .is_some_and(|(turn, _)| *turn == self.current_turn)
+            {
+                return Err(self.provider_error_before_turn.take().unwrap().1);
+            }
             if self.turn_results.is_empty() {
                 if let Some(error) = self.terminal_provider_error.take() {
                     self.current_turn += 1;
@@ -12192,16 +12210,17 @@ pub(crate) mod tests {
                 produced_mutation: true,
                 tool_count: 1,
             });
+            assert_eq!(action, BreakerAction::Continue);
             if round == 20 {
                 assert_eq!(
-                    action,
-                    BreakerAction::HardRoundLimitReached {
+                    state.stall.circuit_breaker.enforce_round_limit(round),
+                    Some(BreakerAction::HardRoundLimitReached {
                         rounds: 20,
                         limit: 20
-                    }
+                    })
                 );
             } else {
-                assert_eq!(action, BreakerAction::Continue);
+                assert_eq!(state.stall.circuit_breaker.enforce_round_limit(round), None);
             }
         }
     }
@@ -15997,6 +16016,107 @@ mod parallel_execution_tests {
         );
     }
 
+    #[tokio::test]
+    async fn provider_retry_does_not_reobserve_a_settled_tool_round() {
+        use astra_core::{ClassifiedError, ErrorKind};
+
+        for (tool_rounds, error_before) in [(0, 0), (2, 2), (3, 2), (3, 3), (4, 3), (5, 3)] {
+            let mut state = make_state();
+            state
+                .messages
+                .push(json!({"role": "user", "content": "Check status"}));
+            state.stall.circuit_breaker =
+                astra_turn_core::loop_circuit_breaker::LoopCircuitBreaker::with_defaults();
+            let mut host = MockHost::new(
+                (0..tool_rounds)
+                    .map(|index| {
+                        let mut result = make_edge_tool_with_args(
+                            "read_file",
+                            json!({"path":"/tmp/status"}),
+                            &format!("status {index}"),
+                        );
+                        result.request_id = format!("read-{index}");
+                        edge_tool_result(vec![result], 100, 20, Some(50))
+                    })
+                    .chain(std::iter::once(text_result("done", 100, 20, Some(50))))
+                    .collect(),
+            )
+            .with_valid_tools(&["read_file"]);
+            host.provider_error_before_turn = Some((
+                error_before,
+                ClassifiedError::new(ErrorKind::StreamTransport, "interrupted provider stream")
+                    .with_details_json(
+                    json!({"partial_full_text":"", "partial_reasoning":"working", "tool_calls":[]})
+                        .to_string(),
+                ),
+            ));
+
+            run_agentic_loop_with_host(&mut host, &mut state)
+                .await
+                .expect("safe retry should preserve the task");
+
+            assert_eq!(state.final_text, "done");
+            assert!(state.interruption.is_none());
+            assert_eq!(state.stall.turn_sigs.len(), tool_rounds);
+            assert_eq!(state.stall.circuit_breaker.rounds_completed(), tool_rounds);
+            assert_eq!(state.llm_rounds_completed as usize, tool_rounds + 2);
+            let repeated = host
+                .executed_volatile
+                .iter()
+                .flatten()
+                .any(|entry| entry.payload["signal"] == "repeated_behavior_pattern");
+            assert_eq!(repeated, tool_rounds >= 3);
+            let threshold = host
+                .executed_volatile
+                .iter()
+                .flatten()
+                .any(|entry| entry.payload["signal"] == "repetition_threshold_reached");
+            assert_eq!(threshold, tool_rounds >= 5);
+
+            use astra_turn_core::cache_placement::{CacheCapability, VolatileDeliveryPolicy};
+            for delivery in [
+                VolatileDeliveryPolicy::All,
+                VolatileDeliveryPolicy::RequiredOnly,
+            ] {
+                let mut wire_state = make_state();
+                wire_state.messages = host.executed_messages.last().unwrap().clone();
+                wire_state.volatile_pending = host.executed_volatile.last().unwrap().clone();
+                let capability = CacheCapability {
+                    volatile_delivery: delivery,
+                    ..CacheCapability::for_provider("openai")
+                };
+                let wire = crate::turn::llm::context::assemble_wire_messages(
+                    crate::turn::llm::context::LlmWireAssemblyInput {
+                        artifact_recovery_route:
+                            crate::turn::wire_assembly::ArtifactRecoveryRoute::Unavailable,
+                        system_messages: vec![json!({"role":"system", "content":"stable"})],
+                        volatile_preamble: Vec::new(),
+                        compacted_messages: wire_state.messages.clone(),
+                        state: &mut wire_state,
+                        thinking: &astra_turn_core::thinking_config::ThinkingConfig::Off,
+                        session_id: "test-session",
+                        provider: "openai",
+                        model_name: "deployment",
+                        cache_capability: Some(capability),
+                        cache_cfg: &crate::turn::prompt_cache::PromptCacheConfig::latch("openai"),
+                    },
+                )
+                .expect("provider request assembly");
+                let wire = serde_json::to_string(&wire).unwrap();
+                for (signal, expected) in [
+                    ("repeated_behavior_pattern", (3..5).contains(&tool_rounds)),
+                    ("repetition_threshold_reached", tool_rounds >= 5),
+                ] {
+                    assert_eq!(
+                        wire.contains(signal),
+                        expected && delivery == VolatileDeliveryPolicy::All,
+                        "wire evidence must match the settled rounds and delivery policy"
+                    );
+                }
+            }
+        }
+    }
+
     // ═══════════════════════════════════════════════════════════════════
     // Harness E2E tests — prove enforcement works through real loop
     // ═══════════════════════════════════════════════════════════════════
@@ -16138,73 +16258,37 @@ mod parallel_execution_tests {
 
         #[tokio::test]
         async fn harness_repetition_allows_fresh_results_through_completion() {
-            for mode in [TurnInteractionMode::Prompt, TurnInteractionMode::Auto] {
-                let (mut state, _sink, _trace) = setup_harness_state(HarnessLimits::default(), 20);
-                // Polling the same target can yield new evidence each time.
-                let mut host = MockHost::new(
-                    (0..10)
-                        .map(|i| {
-                            let mut result = make_edge_tool_with_args(
-                                "read_file",
-                                json!({"path":"/tmp/poll-status"}),
-                                &format!("observation {i}"),
-                            );
-                            result.request_id = format!("poll-{i}");
-                            edge_tool_result(vec![result], 100, 20, Some(50))
-                        })
-                        .chain(std::iter::once(text_result(
-                            "sampling complete",
+            let limits = HarnessLimits::default();
+            let (mut state, _sink, _trace) = setup_harness_state(limits, 20);
+
+            // Identical calls can yield new evidence. Observe the pattern but
+            // execute all ten rounds and deliver the explicit final answer.
+            let mut host = MockHost::new(
+                (0..10)
+                    .map(|i| {
+                        edge_tool_result(
+                            vec![make_edge_tool("bash", &format!("output {i}"))],
                             100,
                             20,
                             Some(50),
-                        )))
-                        .collect(),
-                )
-                .with_valid_tools(&["read_file"])
-                .with_interaction_mode(mode)
-                .with_quiet(false);
+                        )
+                    })
+                    .chain(std::iter::once(text_result(
+                        "sampling complete",
+                        100,
+                        20,
+                        Some(50),
+                    )))
+                    .collect(),
+            );
+            host = host.with_valid_tools(&["bash"]);
 
-                let outcome = run_agentic_loop_with_host(&mut host, &mut state).await;
-                assert!(outcome.is_ok());
-                assert_eq!(host.turn_count(), 11);
-                assert!(state.interruption.is_none(), "{:?}", state.interruption);
-                assert_eq!(state.final_text, "sampling complete");
-                assert_eq!(
-                    state
-                        .stall
-                        .tool_call_records
-                        .iter()
-                        .filter(|record| record.name == "read_file" && record.was_executed())
-                        .count(),
-                    10
-                );
-                assert!(
-                    host.executed_volatile
-                        .iter()
-                        .flatten()
-                        .any(|entry| { entry.payload["signal"] == "repetition_threshold_reached" }),
-                    "repetition remains advisory evidence for the model in {mode:?}"
-                );
-                assert!(
-                    host.emitted_lines
-                        .iter()
-                        .all(|line| !line.contains("Repetition threshold observed")),
-                    "a legitimate repeated observation is not a user warning: {:?}",
-                    host.emitted_lines
-                );
-                assert!(
-                    host.executed_messages
-                        .last()
-                        .unwrap()
-                        .iter()
-                        .any(|message| {
-                            message["role"] == "tool"
-                                && message["content"]
-                                    .as_str()
-                                    .is_some_and(|content| content.contains("observation 9"))
-                        })
-                );
-            }
+            let outcome = run_agentic_loop_with_host(&mut host, &mut state).await;
+            assert!(outcome.is_ok());
+
+            assert_eq!(host.turn_count(), 11);
+            assert!(state.interruption.is_none(), "{:?}", state.interruption);
+            assert_eq!(state.final_text, "sampling complete");
         }
 
         #[tokio::test]

@@ -234,9 +234,21 @@ impl LoopCircuitBreaker {
         self.state
     }
 
-    /// Total rounds observed.
+    /// Total behavioral rounds observed.
     pub fn rounds_completed(&self) -> usize {
         self.total_observed
+    }
+
+    /// Enforce the infrastructure ceiling against the caller's model rounds.
+    pub fn enforce_round_limit(&mut self, rounds: usize) -> Option<BreakerAction> {
+        if rounds < self.config.absolute_max_rounds {
+            return None;
+        }
+        self.state = BreakerState::Open;
+        Some(BreakerAction::HardRoundLimitReached {
+            rounds,
+            limit: self.config.absolute_max_rounds,
+        })
     }
 
     /// Consecutive read-only rounds since the last reset point.
@@ -277,7 +289,7 @@ impl LoopCircuitBreaker {
         self.introspect_emissions_since_last_write
     }
 
-    /// Record a round and get the action to take.
+    /// Record one behavioral round and get advisory evidence for the next decision.
     pub fn observe(&mut self, signal: RoundSignal) -> BreakerAction {
         // Track consecutive read-only streak for periodic introspection.
         if signal.produced_mutation || signal.tool_count == 0 {
@@ -296,16 +308,6 @@ impl LoopCircuitBreaker {
         self.total_observed = self.total_observed.saturating_add(1);
         if self.rounds.len() > self.history_limit {
             self.rounds.drain(..self.rounds.len() - self.history_limit);
-        }
-
-        // Infrastructure hard ceiling — an actual budget boundary, distinct
-        // from all behavioral pattern observations.
-        if self.total_observed >= self.config.absolute_max_rounds {
-            self.state = BreakerState::Open;
-            return BreakerAction::HardRoundLimitReached {
-                rounds: self.total_observed,
-                limit: self.config.absolute_max_rounds,
-            };
         }
 
         match self.state {
@@ -616,10 +618,14 @@ mod tests {
         }
         assert_eq!(
             cb.observe(signal(&["write"], true)),
-            BreakerAction::HardRoundLimitReached {
+            BreakerAction::Continue
+        );
+        assert_eq!(
+            cb.enforce_round_limit(110),
+            Some(BreakerAction::HardRoundLimitReached {
                 rounds: 110,
                 limit: 110
-            }
+            })
         );
         assert_eq!(cb.rounds_completed(), 110);
         assert_eq!(cb.rounds.len(), 9);
@@ -934,13 +940,13 @@ mod tests {
                 BreakerAction::Continue
             );
         }
-        // Round 5 hits the ceiling.
+        // The ceiling uses model rounds, independently of tool signals.
         assert_eq!(
-            cb.observe(signal(&["write_file:f5"], true)),
-            BreakerAction::HardRoundLimitReached {
+            cb.enforce_round_limit(5),
+            Some(BreakerAction::HardRoundLimitReached {
                 rounds: 5,
                 limit: 5,
-            }
+            })
         );
     }
 
