@@ -387,6 +387,10 @@ export function chatRunInputPath(runId: string): string {
   return `/chat/runs/${encodeURIComponent(runId)}/input`;
 }
 
+export function chatRunUserIntentsPath(runId: string): string {
+  return `/chat/runs/${encodeURIComponent(runId)}/intents`;
+}
+
 export function chatRunPausePath(runId: string): string {
   return `/chat/runs/${encodeURIComponent(runId)}/pause`;
 }
