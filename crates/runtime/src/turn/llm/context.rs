@@ -1436,6 +1436,12 @@ pub(crate) fn assemble_wire_messages_with_drained(
     drained: &[crate::turn::agentic_loop::host::VolatileInjection],
     protocol: astra_core::model_wire::LlmProviderProtocol,
 ) -> Result<crate::turn::wire_assembly::LlmMessageAssembly, astra_core::ClassifiedError> {
+    // This is a disposable request view. Keep the first complete immutable
+    // result and compact only later identical observations, leaving canonical
+    // history and previously sent result bodies intact.
+    crate::turn::cloud::compaction::compact_duplicate_artifact_outputs_for_request(
+        &mut input.compacted_messages,
+    );
     crate::turn::wire_assembly::project_artifact_recovery_guidance(
         &mut input.volatile_preamble,
         &input.compacted_messages,
@@ -3883,6 +3889,152 @@ mod context_cache_contract_tests {
                 }));
             }
         }
+    }
+
+    #[test]
+    fn repeated_artifact_windows_are_projected_once_and_survive_history_trimming() {
+        use astra_turn_core::tool_result_storage as storage;
+        let dir = tempfile::tempdir().unwrap();
+        let source = storage::persist_tool_result_with_descriptor(
+            dir.path(),
+            "run-1",
+            "source",
+            "reader",
+            &"source evidence ".repeat(9_000),
+        )
+        .unwrap();
+        let artifact = storage::session_tool_result_artifact_uri_for_descriptor(&source.descriptor);
+        let args = json!({"artifact":artifact, "offset":65000, "max_bytes":35000});
+        let mut history = vec![json!({"role":"user", "content":"inspect the artifact"})];
+        let mut window = String::new();
+        let thinking = astra_turn_core::thinking_config::ThinkingConfig::Off;
+        let request = |messages: &[Value], provider: &str| {
+            let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
+            state.messages = messages.to_vec();
+            let cache_cfg = PromptCacheConfig::latch(provider);
+            let wire = assemble_wire_messages(LlmWireAssemblyInput {
+                artifact_recovery_route:
+                    crate::turn::wire_assembly::ArtifactRecoveryRoute::Unavailable,
+                system_messages: vec![json!({"role":"system", "content":"stable"})],
+                volatile_preamble: Vec::new(),
+                compacted_messages: messages.to_vec(),
+                state: &mut state,
+                thinking: &thinking,
+                session_id: "artifact-session",
+                provider,
+                model_name: "fixture-model",
+                cache_capability: None,
+                cache_cfg: &cache_cfg,
+            })
+            .unwrap();
+            assert_eq!(
+                state.messages, messages,
+                "request projection changed canonical history"
+            );
+            crate::turn::llm::client::build_provider_request_body(
+                &wire,
+                &[],
+                "fixture-model",
+                provider,
+                Some(1024),
+                None,
+                false,
+                &thinking,
+            )
+        };
+        let mut previous: Option<Vec<Value>> = None;
+        for index in 0..3 {
+            // Each call reads the actual artifact and persists its own result;
+            // projection must not bypass either execution or recovery.
+            let result = storage::resolve_session_tool_result_artifact_request(dir.path(), &args)
+                .unwrap()
+                .unwrap();
+            if index == 0 {
+                window = result.clone();
+            } else {
+                assert_eq!(result, window);
+            }
+            assert!(result.contains("Bytes: [65000..100000)"));
+            let id = format!("canonical-{index}");
+            let persisted = storage::persist_tool_result_with_descriptor(
+                dir.path(),
+                "run-1",
+                &id,
+                "introspect",
+                &result,
+            )
+            .unwrap();
+            let mut message = json!({"role":"tool", "tool_call_id":id, "content":result});
+            storage::mark_tool_result_run_id(&mut message, Some("run-1")).unwrap();
+            storage::mark_tool_result_artifact_descriptor(
+                &mut message,
+                Some(&persisted.descriptor),
+            )
+            .unwrap();
+            history.extend([
+                json!({"role":"assistant", "tool_calls":[{"id":id, "type":"function",
+                    astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD:format!("provider-{index}"),
+                    "function":{"name":"introspect", "arguments":args.to_string()}}]}),
+                message,
+            ]);
+            let body = request(&history, "openai");
+            let encoded = body.to_string();
+            assert_eq!(encoded.matches("<tool-result-window>").count(), 1);
+            if index > 0 {
+                assert!(encoded.contains("[identical output retained in tool result provider-0]"));
+            }
+            // Tail-placed runtime guidance can move independently of the
+            // conversation. Earlier assistant/tool messages stay byte-stable.
+            let messages = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| matches!(message["role"].as_str(), Some("assistant" | "tool")))
+                .cloned()
+                .collect::<Vec<_>>();
+            if let Some(previous) = &previous {
+                assert!(
+                    messages.starts_with(previous),
+                    "new results must not rewrite earlier assistant/tool messages"
+                );
+            }
+            previous = Some(messages);
+            let anthropic = request(&history, "anthropic").to_string();
+            assert_eq!(anthropic.matches("<tool-result-window>").count(), 1);
+        }
+        // Request-local links are rebuilt from the retained full messages.
+        // Removing the earlier pair must not strand the remaining evidence.
+        let trimmed = [&history[..1], &history[3..]].concat();
+        let body = request(&trimmed, "openai").to_string();
+        assert_eq!(body.matches("<tool-result-window>").count(), 1);
+        assert!(body.contains("[identical output retained in tool result provider-1]"));
+
+        // A provider may reuse an ID in another round. The model-visible
+        // reference must still identify the retained occurrence unambiguously.
+        let mut reused_ids = history.clone();
+        for index in [1, 3, 5] {
+            reused_ids[index]["tool_calls"][0]
+                [astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD] = json!("reused");
+        }
+        let body = request(&reused_ids, "openai").to_string();
+        assert_eq!(body.matches("<tool-result-window>").count(), 1);
+        assert!(body.contains("[identical output retained in tool result reused, occurrence 1]"));
+
+        let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
+        state.messages = history;
+        let tools = vec![tool("introspect")];
+        let restricted = HashSet::new();
+        let edge = Map::new();
+        let cache = PromptCacheConfig::latch("openai");
+        let pipeline = assemble_context_pipeline(context_contract_input(
+            &mut state,
+            ToolSurfacePlan::from_visible_tools(&tools, &restricted),
+            RuntimeSignals::new(&edge, None),
+            &cache,
+        ))
+        .unwrap();
+        let body = request(&pipeline.messages, "openai").to_string();
+        assert_eq!(body.matches("<tool-result-window>").count(), 1);
     }
 
     #[test]

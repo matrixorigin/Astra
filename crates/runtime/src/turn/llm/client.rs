@@ -4087,6 +4087,9 @@ fn build_provider_request_body_with_cache_capability(
                 .get(astra_turn_core::tool::result::advisory::TOOL_RESULT_ADVISORIES_FIELD)
                 .is_some()
             || message
+                .get(astra_turn_core::compression_types::DUPLICATE_OUTPUT_CALL_ID_FIELD)
+                .is_some()
+            || message
                 .get("tool_calls")
                 .and_then(Value::as_array)
                 .is_some_and(|calls| {
@@ -4733,6 +4736,22 @@ fn strip_internal_runtime_markers_with_ids(
     preserve_responses: bool,
 ) {
     use astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD;
+    // Providers can reuse an ID in different rounds. Give a reference an
+    // occurrence number only when the selected history would be ambiguous.
+    let mut result_counts = HashMap::<String, usize>::new();
+    let mut result_occurrences = HashMap::<String, usize>::new();
+    if messages.iter().any(|message| {
+        astra_turn_core::compression_types::duplicate_output_reference(message).is_some()
+    }) {
+        for message in messages.iter().filter(|message| message["role"] == "tool") {
+            if let Some(id) = message.get("tool_call_id").and_then(Value::as_str) {
+                let displayed = provider_ids.get(id).map_or(id, String::as_str);
+                let count = result_counts.entry(displayed.to_string()).or_default();
+                *count += 1;
+                result_occurrences.insert(id.to_string(), *count);
+            }
+        }
+    }
     for message in messages {
         if message["role"] == "assistant" {
             if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
@@ -4750,6 +4769,25 @@ fn strip_internal_runtime_markers_with_ids(
                 }
             }
         } else if message["role"] == "tool" {
+            // Duplicate links use canonical invocation IDs internally. The
+            // provider sees its own IDs, which can differ across model calls.
+            if let Some(target) =
+                astra_turn_core::compression_types::duplicate_output_reference(message)
+                && message["content"]
+                    == astra_turn_core::compression_types::duplicate_output_notice(target)
+            {
+                let displayed = provider_ids.get(target).map_or(target, String::as_str);
+                let occurrence = result_occurrences
+                    .get(target)
+                    .filter(|_| result_counts.get(displayed).copied().unwrap_or_default() > 1);
+                let reference = match occurrence {
+                    Some(occurrence) => format!("{displayed}, occurrence {occurrence}"),
+                    None => displayed.to_string(),
+                };
+                message["content"] = json!(
+                    astra_turn_core::compression_types::duplicate_output_notice(&reference)
+                );
+            }
             if let Some(original) = message
                 .get("tool_call_id")
                 .and_then(Value::as_str)
