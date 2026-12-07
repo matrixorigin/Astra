@@ -3529,9 +3529,14 @@ pub fn print_text(d: &JournalDigest) {
                 if let Some(batch_id) = group.batch_id.as_deref() {
                     scope.push_str(&format!(" · {batch_id}"));
                 }
-                if group.parallel == Some(true) || group.call_count > 1 {
+                if group.call_count > 1 {
                     scope.push_str(&format!(" · {} calls", group.call_count));
                 }
+                scope.push_str(match group.parallel {
+                    Some(true) => " · parallel",
+                    Some(false) => " · serial",
+                    None => " · concurrency unknown",
+                });
                 let mut status = if group.fail_count > 0 {
                     format!("{} ok / {} fail", group.ok_count, group.fail_count)
                 } else {
