@@ -237,6 +237,8 @@ async fn slowdown_is_not_shortened_for_a_final_poll() {
 #[tokio::test]
 async fn ambiguous_server_failures_are_not_replayed() {
     for response in [
+        ResponseTemplate::new(403).set_body_json(serde_json::json!({"error": "gateway_denied"})),
+        ResponseTemplate::new(400).set_body_json(serde_json::json!({"error": "server_error"})),
         ResponseTemplate::new(429),
         ResponseTemplate::new(503),
         ResponseTemplate::new(400)
@@ -563,6 +565,28 @@ async fn browser_login_requests_offline_scope_only_when_uc_advertises_it() {
     }
 }
 
+// Drive the synthetic browser concurrently with login so a failed callback
+// fails the test directly, even if login is still waiting for a connection.
+async fn deliver_browser_code(authorization: tokio::sync::oneshot::Receiver<String>) {
+    let raw = authorization.await.expect("login must launch the browser");
+    let url = url::Url::parse(&raw).unwrap();
+    let query: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
+    let mut callback = url::Url::parse(&query["redirect_uri"]).unwrap();
+    callback
+        .query_pairs_mut()
+        .append_pair("state", &query["state"])
+        .append_pair("code", "test-code");
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(callback)
+        .send()
+        .await
+        .expect("loopback callback must reach Astra");
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn browser_deadline_after_exchange_revokes_unpublished_offline_grant() {
@@ -620,20 +644,14 @@ async fn browser_deadline_after_exchange_revokes_unpublished_offline_grant() {
         scope: "openid profile email astra:user aistudio:user".into(),
         resource: "astra-api".into(),
     };
+    let (browser, authorization) = tokio::sync::oneshot::channel();
     let login = super::super::login_with_observer(
         &api,
         discovery,
         Arc::new(|_| Ok(())),
         false,
         async |raw| {
-            let url = reqwest::Url::parse(&raw).unwrap();
-            let query: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
-            let mut callback = reqwest::Url::parse(&query["redirect_uri"]).unwrap();
-            callback
-                .query_pairs_mut()
-                .append_pair("state", &query["state"])
-                .append_pair("code", "test-code");
-            tokio::spawn(async move { reqwest::get(callback).await.unwrap() });
+            browser.send(raw).unwrap();
             Ok(())
         },
     );
@@ -645,7 +663,7 @@ async fn browser_deadline_after_exchange_revokes_unpublished_offline_grant() {
         tokio::time::advance(Duration::from_secs(301)).await;
         tokio::time::resume();
     };
-    let (result, ()) = tokio::join!(login, expire);
+    let (result, (), ()) = tokio::join!(login, expire, deliver_browser_code(authorization));
     assert!(result.is_err());
     assert!(
         astra_credentials::native::NativeStore::new()
@@ -749,6 +767,7 @@ async fn browser_exchange_deadline_settles_issued_grant_without_replacing_creden
             scope: "openid profile email astra:user aistudio:user".into(),
             resource: "astra-api".into(),
         };
+        let (browser, authorization) = tokio::sync::oneshot::channel();
         let login = super::super::login_with_observer(
             &api,
             discovery,
@@ -758,14 +777,7 @@ async fn browser_exchange_deadline_settles_issued_grant_without_replacing_creden
                 tokio::time::pause();
                 tokio::time::advance(Duration::from_secs(295)).await;
                 tokio::time::resume();
-                let url = url::Url::parse(&raw).unwrap();
-                let query: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
-                let mut callback = reqwest::Url::parse(&query["redirect_uri"]).unwrap();
-                callback
-                    .query_pairs_mut()
-                    .append_pair("state", &query["state"])
-                    .append_pair("code", "test-code");
-                tokio::spawn(async move { reqwest::get(callback).await.unwrap() });
+                browser.send(raw).unwrap();
                 Ok(())
             },
         );
@@ -781,7 +793,7 @@ async fn browser_exchange_deadline_settles_issued_grant_without_replacing_creden
             }
             tokio::time::resume();
         };
-        let (result, ()) = tokio::join!(login, expire);
+        let (result, (), ()) = tokio::join!(login, expire, deliver_browser_code(authorization));
         server.abort();
         let error = result.unwrap_err();
         assert_eq!(store.current().unwrap().generation, old.generation);

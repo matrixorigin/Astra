@@ -88,7 +88,7 @@ pub(crate) async fn browser_login(
     method: LoginMethod,
     observer: LoginObserver,
     terminal_workspace_prompt: bool,
-) -> Result<(), String> {
+) -> Result<Option<&'static str>, String> {
     browser_login_with_launcher(
         api,
         profile,
@@ -107,7 +107,7 @@ pub(crate) async fn browser_login_with_launcher(
     observer: LoginObserver,
     terminal_workspace_prompt: bool,
     launch: impl AsyncFnOnce(String) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<Option<&'static str>, String> {
     match method {
         LoginMethod::Uc(discovery) => {
             crate::cli::native_auth::require_no_environment_bearer()?;
@@ -123,7 +123,7 @@ pub(crate) async fn browser_login_with_launcher(
                 || observer(LoginProgress::Completing),
             )
             .await?;
-            Ok(())
+            Ok(None)
         }
         LoginMethod::Password => Err("Password authentication requires the account form".into()),
     }

@@ -10446,12 +10446,18 @@ pub(crate) async fn run_tui_session(
                             // Settle any published owner even if callback completion failed.
                             // An unpublished/cancelled exchange drops the unused finalizer.
                             let mut identity = retirement.finish_browser(&previous_owner, uc, &api).await?;
-                            if let Err(error) = login {
-                                if previous_auth.is_current() {
-                                    return Err(error);
+                            let warning = match login {
+                                Ok(warning) => warning,
+                                Err(error) if previous_auth.is_current() => return Err(error),
+                                Err(_) => {
+                                    tracing::warn!(reason = "published_login_completion_unconfirmed", "browser login reported an error after identity publication");
+                                    Some("Sign-in was saved, but browser completion was not confirmed. Retry /login if the new connection is unavailable.")
                                 }
-                                tracing::warn!(reason = "published_login_completion_unconfirmed", "browser login reported an error after identity publication");
-                                identity.retirement_notice.get_or_insert_with(|| "Sign-in was saved, but browser completion was not confirmed. Retry /login if the new connection is unavailable.".into());
+                            };
+                            if let Some(warning) = warning {
+                                let notice = identity.retirement_notice.get_or_insert_with(String::new);
+                                if !notice.is_empty() { notice.push(' '); }
+                                notice.push_str(warning);
                             }
                             Ok(LoginEffect::Completed { uc, identity })
                         });

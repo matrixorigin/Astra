@@ -17,6 +17,9 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 enum Scenario {
     Success,
     OfflineGrantDeclined,
+    RevokePreviousFailure,
+    InterruptedTokenBody,
+    CancelEmptyRefresh,
     BadNonce,
     PrepareFailure,
     CancelPending,
@@ -67,7 +70,17 @@ async fn journey(scenario: Scenario) {
     let form = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
     let revoked = Arc::new(Mutex::new(Vec::<String>::new()));
     let held_lock = Arc::new(Mutex::new(None::<std::fs::File>));
+    let (cancel_sent, resume_exchange) = std::sync::mpsc::channel();
+    let resume_exchange = Mutex::new(resume_exchange);
     let token_requested = Arc::new(tokio::sync::Notify::new());
+    let offline = matches!(
+        scenario,
+        Scenario::Success
+            | Scenario::OfflineGrantDeclined
+            | Scenario::RevokePreviousFailure
+            | Scenario::InterruptedTokenBody
+            | Scenario::CancelEmptyRefresh
+    );
     Mock::given(path("/auth/methods"))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(serde_json::json!({"uc": {
@@ -83,7 +96,7 @@ async fn journey(scenario: Scenario) {
             "issuer": issuer, "authorization_endpoint": environment.authorization_endpoint,
             "token_endpoint": environment.token_endpoint, "revocation_endpoint": environment.revocation_endpoint,
             "jwks_uri": environment.jwks_uri,
-            "astra_cli_offline_access_supported": matches!(scenario, Scenario::Success | Scenario::OfflineGrantDeclined),
+            "astra_cli_offline_access_supported": offline,
             "device_authorization_endpoint": format!("{issuer}/protocol/openid-connect/auth/device")
         })))
         .expect(1).mount(&server).await;
@@ -96,12 +109,11 @@ async fn journey(scenario: Scenario) {
                 .into_owned()
                 .collect::<BTreeMap<_, _>>();
             assert_eq!(parsed["client_id"], "astra-cli");
-            let expected_scope =
-                if matches!(scenario, Scenario::Success | Scenario::OfflineGrantDeclined) {
-                    "openid profile email astra:user aistudio:user offline_access"
-                } else {
-                    "openid profile email astra:user aistudio:user"
-                };
+            let expected_scope = if offline {
+                "openid profile email astra:user aistudio:user offline_access"
+            } else {
+                "openid profile email astra:user aistudio:user"
+            };
             assert_eq!(parsed["scope"], expected_scope);
             assert_eq!(parsed["code_challenge_method"], "S256");
             assert!(!parsed["nonce"].is_empty());
@@ -130,6 +142,12 @@ async fn journey(scenario: Scenario) {
             let saved = token_form.lock().unwrap();
             assert_eq!(URL_SAFE_NO_PAD.encode(Sha256::digest(parsed["code_verifier"].as_bytes())), saved["code_challenge"]);
             requested.notify_one();
+            if scenario == Scenario::InterruptedTokenBody {
+                return ResponseTemplate::new(200).set_body_string(r#"{"refresh_token":"#);
+            }
+            if scenario == Scenario::CancelEmptyRefresh {
+                resume_exchange.lock().unwrap().recv_timeout(Duration::from_secs(15)).unwrap();
+            }
             if scenario == Scenario::CancelPending {
                 return ResponseTemplate::new(400).set_body_json(serde_json::json!({"error": "authorization_pending"}));
             }
@@ -139,7 +157,7 @@ async fn journey(scenario: Scenario) {
             let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
             header.kid = Some("synthetic".into());
             let response = ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "access_token": "new-access", "refresh_token": "new-refresh", "token_type": "Bearer", "expires_in": 300,
+                "access_token": "new-access", "refresh_token": if scenario == Scenario::CancelEmptyRefresh { "" } else { "new-refresh" }, "token_type": "Bearer", "expires_in": 300,
                 "scope": if scenario == Scenario::OfflineGrantDeclined { "openid profile email astra:user aistudio:user" } else { &saved["scope"] },
                 "id_token": jsonwebtoken::encode(&header, &claims, &encoding).unwrap()
             }));
@@ -190,7 +208,11 @@ async fn journey(scenario: Scenario) {
                 .into_owned()
                 .collect::<BTreeMap<_, _>>();
             revocations.lock().unwrap().push(parsed["token"].clone());
-            ResponseTemplate::new(200)
+            ResponseTemplate::new(if scenario == Scenario::RevokePreviousFailure {
+                503
+            } else {
+                200
+            })
         })
         .mount(&server)
         .await;
@@ -301,9 +323,15 @@ async fn journey(scenario: Scenario) {
     }
     if matches!(
         scenario,
-        Scenario::CancelPending | Scenario::CancelInFlight | Scenario::CancelLock
+        Scenario::CancelPending
+            | Scenario::CancelInFlight
+            | Scenario::CancelEmptyRefresh
+            | Scenario::CancelLock
     ) {
-        let ready = if matches!(scenario, Scenario::CancelPending | Scenario::CancelInFlight) {
+        let ready = if matches!(
+            scenario,
+            Scenario::CancelPending | Scenario::CancelInFlight | Scenario::CancelEmptyRefresh
+        ) {
             token_requested
         } else {
             lock_waiting
@@ -312,6 +340,9 @@ async fn journey(scenario: Scenario) {
             .await
             .unwrap();
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
+    }
+    if scenario == Scenario::CancelEmptyRefresh {
+        cancel_sent.send(()).unwrap();
     }
     let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
         .await
@@ -322,9 +353,19 @@ async fn journey(scenario: Scenario) {
     assert!(!output.contains("new-refresh") && !output.contains("old-refresh"));
     if matches!(
         scenario,
-        Scenario::Success | Scenario::DeadlineInFlight | Scenario::WorkspaceCancel
+        Scenario::Success
+            | Scenario::RevokePreviousFailure
+            | Scenario::DeadlineInFlight
+            | Scenario::WorkspaceCancel
     ) {
         assert!(status.success(), "{output}");
+        if scenario == Scenario::RevokePreviousFailure {
+            assert!(
+                output.contains("previous Astra CLI authorization")
+                    && output.contains("administrator"),
+                "{output}"
+            );
+        }
         let current = store.current().unwrap();
         assert_eq!(current.subject, "new-user");
         assert_eq!(current.session_id, "new-session");
@@ -334,7 +375,17 @@ async fn journey(scenario: Scenario) {
     } else {
         assert!(!status.success(), "{output}");
         assert_eq!(std::fs::read(auth.join("auth.json")).unwrap(), before);
-        if scenario == Scenario::CancelPending {
+        if matches!(
+            scenario,
+            Scenario::InterruptedTokenBody | Scenario::CancelEmptyRefresh
+        ) {
+            assert!(
+                output.contains("remote sign-in outcome could not be confirmed")
+                    && output.contains("administrator"),
+                "{output}"
+            );
+            assert!(revoked.lock().unwrap().is_empty());
+        } else if scenario == Scenario::CancelPending {
             assert!(revoked.lock().unwrap().is_empty());
         } else {
             assert_eq!(*revoked.lock().unwrap(), vec!["new-refresh"]);
@@ -393,4 +444,19 @@ async fn device_login_public_lock_wait_can_be_interrupted_without_late_commit() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn device_login_public_lock_wait_has_a_deadline() {
     journey(Scenario::LockTimeout).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_login_public_warns_when_previous_revocation_fails() {
+    journey(Scenario::RevokePreviousFailure).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_login_public_reports_interrupted_token_response() {
+    journey(Scenario::InterruptedTokenBody).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_login_public_reports_empty_refresh_after_interrupt() {
+    journey(Scenario::CancelEmptyRefresh).await;
 }

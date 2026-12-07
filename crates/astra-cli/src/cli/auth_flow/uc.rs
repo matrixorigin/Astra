@@ -122,7 +122,7 @@ pub(crate) async fn login_with_observer(
     observer: super::LoginObserver,
     terminal_workspace_prompt: bool,
     launch: impl AsyncFnOnce(String) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<Option<&'static str>, String> {
     let store = NativeStore::new()?;
     store.prepare_for_login()?;
     let LoginDiscovery {
@@ -224,7 +224,11 @@ pub(crate) async fn login_with_observer(
             tokio::time::Instant::now() + Duration::from_secs(2),
         )
         .await;
-        let (session, bootstrap) = result?;
+        let PublishedLogin {
+            session,
+            bootstrap,
+            warning,
+        } = result?;
         // Login is already committed. Workspace selection is optional, and a
         // queue/list/prompt failure cannot undo authentication success.
         if terminal_workspace_prompt
@@ -235,7 +239,7 @@ pub(crate) async fn login_with_observer(
                 "Workspace selection: {error}. Sign-in remains active; use `astra auth workspace` later."
             );
         }
-        return Ok(());
+        return Ok(warning);
     }
     Err("too many invalid UC callbacks".into())
 }
@@ -293,7 +297,7 @@ fn callback_code(
         .ok_or_else(|| "missing authorization code".into())
 }
 
-const BROWSER_TOKEN_UNCONFIRMED: &str = "The remote sign-in outcome could not be confirmed. Your local sign-in was kept. Contact your administrator to check for an unused Astra CLI authorization before starting another sign-in.";
+const TOKEN_UNCONFIRMED: &str = "The remote sign-in outcome could not be confirmed. Your local credentials were kept. A remote authorization may still be active. Contact your administrator to check for an unused Astra CLI authorization before starting another sign-in.";
 
 #[derive(Deserialize)]
 struct OAuthError {
@@ -330,9 +334,13 @@ async fn exchange_browser_tokens(
     // Do not send a code after cancellation. If the exchange was already
     // polled, settle that same request to recover a potentially issued grant.
     if started.load(Ordering::SeqCst) {
-        let (_, response) =
-            settle_in_flight(request.as_mut(), interrupt, true, BROWSER_TOKEN_UNCONFIRMED).await;
-        revoke_new_session(environment, &response?.refresh_token).await;
+        let (_, response) = settle_in_flight(request.as_mut(), interrupt, true).await;
+        return Err(unpublished_login_error(
+            environment,
+            &response?.refresh_token,
+            stop_reason.into(),
+        )
+        .await);
     }
     Err(stop_reason.into())
 }
@@ -341,7 +349,6 @@ async fn settle_in_flight<F, T>(
     mut request: Pin<&mut F>,
     interrupt: &mut LoginInterrupt,
     mut stopped: bool,
-    unconfirmed: &str,
 ) -> (bool, Result<T, String>)
 where
     F: Future<Output = Result<T, String>>,
@@ -358,7 +365,10 @@ where
             }
         }
     };
-    (stopped, result.unwrap_or_else(|_| Err(unconfirmed.into())))
+    (
+        stopped,
+        result.unwrap_or_else(|_| Err(TOKEN_UNCONFIRMED.into())),
+    )
 }
 
 async fn exchange_code(
@@ -379,15 +389,9 @@ async fn exchange_code(
         ])
         .send()
         .await
-        .map_err(|_| BROWSER_TOKEN_UNCONFIRMED)?;
+        .map_err(|_| TOKEN_UNCONFIRMED)?;
     if response.status().is_success() {
-        let tokens: TokenResponse = native::bounded_json(response)
-            .await
-            .map_err(|_| BROWSER_TOKEN_UNCONFIRMED)?;
-        if tokens.refresh_token.is_empty() {
-            return Err(BROWSER_TOKEN_UNCONFIRMED.into());
-        }
-        return Ok(tokens);
+        return read_login_tokens(response).await;
     }
     // A status from a gateway alone does not establish that UC rejected the
     // code before issuing a grant. Require a recognized OAuth rejection.
@@ -407,7 +411,19 @@ async fn exchange_code(
     {
         return Err("UC rejected the authorization code. No local session was changed.".into());
     }
-    Err(BROWSER_TOKEN_UNCONFIRMED.into())
+    Err(TOKEN_UNCONFIRMED.into())
+}
+
+// A successful status can precede a truncated body. Both grants are
+// single-use and can leave a remote session even if its token was lost.
+async fn read_login_tokens(response: reqwest::Response) -> Result<TokenResponse, String> {
+    let tokens: TokenResponse = native::bounded_json(response)
+        .await
+        .map_err(|_| TOKEN_UNCONFIRMED)?;
+    if tokens.refresh_token.trim().is_empty() {
+        return Err(TOKEN_UNCONFIRMED.into());
+    }
+    Ok(tokens)
 }
 
 // Once a refresh token is known, a timeout or interrupt must leave time to
@@ -430,25 +446,37 @@ async fn prepare_received_tokens(
         _ = interrupt.recv() => Err("Sign-in stopped before credential publication. No local session was changed.".into()),
         outcome = preparation => outcome.map_err(|_| "UC product sign-in timed out".to_string()).and_then(|result| result),
     };
-    if result.is_err() {
-        revoke_new_session(environment, &tokens.refresh_token).await;
+    match result {
+        Err(reason) => {
+            Err(unpublished_login_error(environment, &tokens.refresh_token, reason).await)
+        }
+        ok => ok,
     }
-    result
 }
 
-async fn revoke_new_session(environment: &Environment, refresh_token: &str) {
-    if refresh_token.is_empty() {
-        return;
-    }
-    if !matches!(
+async fn revoke_with_deadline(environment: &Environment, refresh_token: &str) -> bool {
+    matches!(
         tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            native::revoke(environment, refresh_token),
+            Duration::from_secs(2),
+            native::revoke(environment, refresh_token)
         )
         .await,
         Ok(Ok(()))
-    ) {
-        eprintln!("The new remote session could not be confirmed revoked.");
+    )
+}
+
+// Preserve the original failure and report whether UC confirmed cleanup.
+async fn unpublished_login_error(
+    environment: &Environment,
+    refresh_token: &str,
+    reason: String,
+) -> String {
+    if revoke_with_deadline(environment, refresh_token).await {
+        reason
+    } else {
+        format!(
+            "{reason} UC could not confirm revocation. Ask your administrator to check and revoke the unused Astra CLI authorization before signing in again."
+        )
     }
 }
 
@@ -516,12 +544,18 @@ async fn controlled_write<T: Send + 'static>(
     }
 }
 
+struct PublishedLogin {
+    session: NativeSession,
+    bootstrap: MoiBootstrap,
+    warning: Option<&'static str>,
+}
+
 async fn publish_prepared_login(
     store: &NativeStore,
     session: NativeSession,
     bootstrap: MoiBootstrap,
     interrupt: &mut LoginInterrupt,
-) -> Result<(NativeSession, MoiBootstrap), String> {
+) -> Result<PublishedLogin, String> {
     // The browser deadline has ended. Publication is the success boundary;
     // neither revocation nor result-page delivery may reverse it.
     let writer_store = store.clone();
@@ -536,8 +570,12 @@ async fn publish_prepared_login(
     let committed = match result {
         Ok(Ok(committed)) => committed,
         Ok(Err(error)) => {
-            revoke_new_session(&session.environment, &session.refresh_token).await;
-            return Err(error);
+            return Err(unpublished_login_error(
+                &session.environment,
+                &session.refresh_token,
+                error,
+            )
+            .await);
         }
         Err(_) => {
             return Err("Credential publication could not be confirmed. Inspect `astra auth status` before signing in again.".into());
@@ -548,23 +586,20 @@ async fn publish_prepared_login(
             "Sign-in was saved, but its durability after a system crash could not be confirmed. Check `astra auth status` after restarting."
         );
     }
-    let published = committed.session;
-    let old = committed.previous;
-    if let Some(old) = old {
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            native::revoke(&old.environment, &old.refresh_token),
-        )
-        .await
-        {
-            Ok(Ok(())) => (),
-            Ok(Err(error)) => {
-                tracing::warn!(error = %error, "previous UC session revocation failed")
-            }
-            Err(_) => tracing::warn!("previous UC session revocation timed out"),
-        }
+    let mut warning = None;
+    if let Some(old) = committed.previous
+        && !revoke_with_deadline(&old.environment, &old.refresh_token).await
+    {
+        tracing::warn!("previous UC authorization revocation unconfirmed");
+        warning = Some(
+            "Your new sign-in was saved. UC could not confirm revocation. Ask your administrator to check and revoke the previous Astra CLI authorization, which may still be active.",
+        );
     }
-    Ok((published, bootstrap))
+    Ok(PublishedLogin {
+        session: committed.session,
+        bootstrap,
+        warning,
+    })
 }
 
 #[derive(Deserialize)]
@@ -817,10 +852,16 @@ mod tests {
         })).unwrap();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(10);
         let mut interrupt = LoginInterrupt::new().unwrap();
-        let (published, _) = publish_prepared_login(&store, prepared, bootstrap, &mut interrupt)
+        let published = publish_prepared_login(&store, prepared, bootstrap, &mut interrupt)
             .await
             .unwrap();
         assert!(tokio::time::Instant::now() > deadline);
+        assert!(
+            published
+                .warning
+                .is_some_and(|warning| warning.contains("previous Astra CLI authorization"))
+        );
+        let published = published.session;
         assert_ne!(published.generation, old.generation);
         assert_eq!(store.current().unwrap().generation, published.generation);
         assert_eq!(

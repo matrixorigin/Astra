@@ -1,3 +1,4 @@
+use super::TOKEN_UNCONFIRMED;
 use astra_credentials::native::{self, Environment, NativeStore, TokenResponse};
 use astra_services::auth::uc::UcDiscovery;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -10,7 +11,6 @@ use tokio::time::Instant;
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const EXPIRED: &str = "Device sign-in expired. Run `astra login --device-code` to start again.";
 const MAX_WAIT_SECS: u64 = 600;
-const TOKEN_UNCONFIRMED: &str = "The device sign-in outcome could not be confirmed. No local session was changed. Start a new sign-in request; the previous grant will not be retried.";
 const STOPPED: &str = "Device sign-in stopped. No local session was changed.";
 
 // Deliberately not Debug: the grant secret must never be rendered or logged.
@@ -151,14 +151,13 @@ async fn exchange(
     };
     let status = response.status();
     if status.is_success() {
-        return native::bounded_json(response)
+        return super::read_login_tokens(response)
             .await
-            .map(PollResponse::Tokens)
-            .map_err(|_| TOKEN_UNCONFIRMED.into());
+            .map(PollResponse::Tokens);
     }
     // A proxy or issuer can fail after consuming the grant. A status alone
     // cannot prove that it is safe to send the same grant again.
-    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+    if !status.is_client_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return Err(TOKEN_UNCONFIRMED.into());
     }
     let error: super::OAuthError = native::bounded_json(response)
@@ -167,10 +166,17 @@ async fn exchange(
     match error.error.as_str() {
         "authorization_pending" => Ok(PollResponse::Pending),
         "slow_down" => Ok(PollResponse::SlowDown),
-        "temporarily_unavailable" => Err(TOKEN_UNCONFIRMED.into()),
         "access_denied" => Err("Device sign-in was denied. No local session was changed.".into()),
         "expired_token" => Err(EXPIRED.into()),
-        _ => Err("UC rejected device sign-in. Start again; no local session was changed.".into()),
+        "invalid_request"
+        | "invalid_client"
+        | "invalid_grant"
+        | "unauthorized_client"
+        | "unsupported_grant_type"
+        | "invalid_scope" => {
+            Err("UC rejected device sign-in. Start again; no local session was changed.".into())
+        }
+        _ => Err(TOKEN_UNCONFIRMED.into()),
     }
 }
 
@@ -214,18 +220,23 @@ async fn poll(
             biased;
             _ = interrupt.recv() => {
                 if !started.load(Ordering::SeqCst) { return Err(STOPPED.into()); }
-                super::settle_in_flight(request.as_mut(), interrupt, true, TOKEN_UNCONFIRMED).await
+                super::settle_in_flight(request.as_mut(), interrupt, true).await
             },
             _ = tokio::time::sleep_until(deadline) => {
                 if !started.load(Ordering::SeqCst) { return Err(grant.deadline_error()); }
-                super::settle_in_flight(request.as_mut(), interrupt, false, TOKEN_UNCONFIRMED).await
+                super::settle_in_flight(request.as_mut(), interrupt, false).await
             },
             result = &mut request => (false, result),
         };
         let response = response?;
         if stopped {
             if let PollResponse::Tokens(tokens) = response {
-                super::revoke_new_session(environment, &tokens.refresh_token).await;
+                return Err(super::unpublished_login_error(
+                    environment,
+                    &tokens.refresh_token,
+                    STOPPED.into(),
+                )
+                .await);
             }
             return Err(STOPPED.into());
         }
@@ -319,8 +330,14 @@ pub(crate) async fn login_device_code(
         &mut interrupt,
     )
     .await?;
-    let (session, bootstrap) =
-        super::publish_prepared_login(&store, session, bootstrap, &mut interrupt).await?;
+    let super::PublishedLogin {
+        session,
+        bootstrap,
+        warning,
+    } = super::publish_prepared_login(&store, session, bootstrap, &mut interrupt).await?;
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
     if let Err(error) =
         super::choose_workspace(&store, &session, bootstrap, None, &mut interrupt).await
     {

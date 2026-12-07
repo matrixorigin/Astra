@@ -86,7 +86,7 @@ in memory. Pending, denial, expiry and failures before publication preserve the
 previous local sign-in. Ctrl+C stops authorization waiting. An already-sent token
 request is settled for up to 15 seconds after cancellation or the local deadline;
 if cancellation wins, Astra attempts to revoke a received token without publishing.
-An uncertain token response is reported explicitly and never replays the grant.
+If the response is lost or contains no usable refresh token, ask your administrator to check for an unused Astra CLI authorization before signing in again. Astra keeps the existing local credentials.
 
 Product preparation has a 60-second timeout and can be cancelled. Credential
 publication waits at most 10 seconds for the local lock and checks cancellation
@@ -98,6 +98,8 @@ If directory sync fails after rename, the new sign-in is already visible: Astra
 warns that crash durability is unconfirmed and still attempts to revoke the old
 session. It never treats that outcome as a failed, uncommitted login or revokes
 the newly saved session. Revocation attempts have a separate two-second timeout.
+If UC cannot confirm revocation of the previous authorization, Astra reports a
+warning in the terminal or workbench. The new sign-in remains active.
 
 The CLI waits at most 600 seconds, or the server's shorter device-code lifetime.
 A longer server lifetime is accepted, but reaching the local limit reports a
@@ -174,8 +176,7 @@ their existing endpoint selection.
 The browser callback renders a self-contained result page rather than raw JSON.
 Login preparation has a five-minute deadline; after credentials are durably
 published, browser delivery or bounded revocation of the superseded session
-cannot turn the successful login into a timeout. Failed old-session revocation
-is logged and that session remains subject to UC's normal expiration policy.
+cannot turn the successful login into a timeout. Astra warns the user if UC cannot confirm revocation of the previous session.
 
 A refused/DNS connection before the refresh request is sent remains retryable;
 an interrupted response or rejected rotation does not. This includes HTTP 5xx:
