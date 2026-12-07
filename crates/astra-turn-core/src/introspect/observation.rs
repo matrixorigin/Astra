@@ -429,12 +429,12 @@ pub(crate) fn evidence_revision(
             .collect::<Vec<_>>(),
         "stall_state": {
             "events": snapshot.stall_state.events,
+            "loop_guard_state": snapshot.stall_state.loop_guard_state,
             "advisory_signals": snapshot.stall_state.advisory_signals,
         },
         "circuit_breaker": snapshot.circuit_breaker.as_ref().map(|breaker| {
-            // The host currently exposes a read-only streak through the
-            // consecutive-failures field. A state transition is evidence;
-            // the changing streak/counter is acquisition telemetry.
+            // State transitions are evidence; changing bridge counters are
+            // acquisition telemetry.
             json!({"state": breaker.state})
         }),
         "injection_freshness": snapshot
@@ -774,12 +774,15 @@ fn introspect_summary(snapshot: &IntrospectSnapshot, request: &IntrospectRequest
                 format!("{} recent tool errors recorded", snapshot.tool_errors.len())
             }
         }
-        ObservationFacet::Stall => format!(
-            "Stall guard: {} events, {} introspections, {} advisory signals",
-            snapshot.stall_state.events.len(),
-            snapshot.stall_state.introspection_count,
-            snapshot.stall_state.advisory_signals.len(),
-        ),
+        ObservationFacet::Stall => {
+            let state = snapshot.stall_state.loop_guard_state.as_deref().unwrap_or("unknown");
+            format!(
+                "Stall guard: state={state}, {} events, {} introspections, {} advisory signals",
+                snapshot.stall_state.events.len(),
+                snapshot.stall_state.introspection_count,
+                snapshot.stall_state.advisory_signals.len(),
+            )
+        }
         _ if !snapshot.alerts.is_empty() => {
             format!(
                 "Runtime snapshot has {} active alerts",
@@ -1076,6 +1079,7 @@ fn build_introspect_observations(
 
         ObservationFacet::Stall => {
             if !snapshot.stall_state.events.is_empty()
+                || snapshot.stall_state.loop_guard_state.is_some()
                 || snapshot.stall_state.introspection_count > 0
             {
                 observations.push(ObservationRecord {
@@ -1560,7 +1564,10 @@ fn build_introspect_graph_slice(
         request.facet,
         ObservationFacet::Stall | ObservationFacet::Overview
     ) {
-        if !snapshot.stall_state.events.is_empty() || snapshot.stall_state.introspection_count > 0 {
+        if !snapshot.stall_state.events.is_empty()
+            || snapshot.stall_state.loop_guard_state.is_some()
+            || snapshot.stall_state.introspection_count > 0
+        {
             push_graph_node(
                 &mut nodes,
                 &mut node_refs,
@@ -1570,12 +1577,18 @@ fn build_introspect_graph_slice(
                     kind: ObservationGraphNodeKind::Event,
                     label: "stall_telemetry".to_string(),
                     summary: Some(format!(
-                        "Stall guard: {} events, {} introspections",
+                        "Stall guard: state={}, {} events, {} introspections",
+                        snapshot
+                            .stall_state
+                            .loop_guard_state
+                            .as_deref()
+                            .unwrap_or("unknown"),
                         snapshot.stall_state.events.len(),
                         snapshot.stall_state.introspection_count,
                     )),
                     metadata: Some(serde_json::json!({
                         "event_count": snapshot.stall_state.events.len(),
+                        "loop_guard_state": snapshot.stall_state.loop_guard_state,
                         "introspection_count": snapshot.stall_state.introspection_count,
                         "advisory_signals": snapshot.stall_state.advisory_signals,
                     })),
@@ -1768,6 +1781,7 @@ mod tests {
                 events: vec!["introspect observation".into(), "external stall".into()],
                 advisory_signals: vec!["reflect churn".into(), "real gap".into()],
                 introspection_count: 1,
+                ..Default::default()
             },
             invocation_lifecycle: Some(InvocationLifecycleSnapshot::default()),
             ..Default::default()
@@ -1909,6 +1923,21 @@ mod tests {
         let mut stall = base.clone();
         stall.stall_state.events.push("sig_stall @ turn 4".into());
         assert_ne!(first, evidence_revision(&stall, &request));
+
+        let mut loop_guard = base.clone();
+        loop_guard.stall_state.loop_guard_state = Some("monitoring".into());
+        let monitoring_revision = evidence_revision(&loop_guard, &request);
+        loop_guard.stall_state.introspection_count += 1;
+        assert_eq!(
+            monitoring_revision,
+            evidence_revision(&loop_guard, &request)
+        );
+        loop_guard.stall_state.loop_guard_state = Some("recovering".into());
+        assert_ne!(
+            monitoring_revision,
+            evidence_revision(&loop_guard, &request),
+            "a loop-guard state change must remain visible as changed evidence"
+        );
 
         let mut breaker = base.clone();
         breaker.circuit_breaker = Some(CircuitBreakerSnapshot {
@@ -2262,6 +2291,7 @@ mod tests {
         let snapshot = IntrospectSnapshot {
             stall_state: StallSnapshotSummary {
                 events: vec!["sig_stall @ turn 5".into()],
+                loop_guard_state: Some("recovering".into()),
                 introspection_count: 2,
                 advisory_signals: vec!["parallel_batching".into()],
             },
@@ -2304,6 +2334,7 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(metadata["event_count"], 1);
+        assert_eq!(metadata["loop_guard_state"], "recovering");
         assert_eq!(metadata["introspection_count"], 2);
         assert!(metadata.get("nudge_count").is_none());
 
@@ -2313,6 +2344,8 @@ mod tests {
             &introspect_summary(&snapshot, &request),
         );
         assert!(observations.iter().any(|obs| obs.kind == "stall_telemetry"));
+        let report = build_introspect_report(&snapshot, &request);
+        assert!(report.summary.contains("state=recovering"));
         assert!(
             observations
                 .iter()
@@ -2331,6 +2364,39 @@ mod tests {
         );
         assert!(observations.iter().any(|obs| obs.kind == "stall_telemetry"));
         assert!(build_introspect_action_hints(&introspection_only, &observations).is_empty());
+
+        introspection_only.stall_state.introspection_count = 0;
+        let state_only = build_introspect_report(&introspection_only, &request);
+        assert!(state_only.summary.contains("state=recovering"));
+        assert!(
+            state_only
+                .model_projection(4096)
+                .contains("state=recovering")
+        );
+        assert!(
+            state_only
+                .observations
+                .iter()
+                .any(|obs| obs.kind == "stall_telemetry")
+        );
+        assert!(state_only.graph_slice.nodes.iter().any(|node| {
+            node.label == "stall_telemetry"
+                && node
+                    .summary
+                    .as_deref()
+                    .is_some_and(|summary| summary.contains("state=recovering"))
+        }));
+
+        introspection_only.stall_state.loop_guard_state = Some("monitoring".into());
+        let monitoring = build_introspect_report(&introspection_only, &request);
+        assert!(monitoring.summary.contains("state=monitoring"));
+        assert!(
+            monitoring
+                .observations
+                .iter()
+                .all(|observation| observation.severity == "info")
+        );
+        assert!(monitoring.action_hints.is_empty());
     }
 
     #[test]

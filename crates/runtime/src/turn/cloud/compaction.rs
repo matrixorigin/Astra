@@ -1,12 +1,13 @@
 use crate::prompts::{CompactConfig, CompactionTier};
 use astra_turn_core::compression_types::{
-    CompressionResult, DUPLICATE_OUTPUT_CALL_ID_FIELD, TokenBudget, calls_have_same_identity,
-    duplicate_output_reference, duplicate_output_referenced_targets as referenced_tool_results,
-    duplicate_output_targets, matching_result_attribution, unique_tool_observations,
+    CompressionResult, DUPLICATE_OUTPUT_CALL_ID_FIELD, TokenBudget, artifact_result_matches_body,
+    calls_have_same_identity, duplicate_output_notice, duplicate_output_reference,
+    duplicate_output_referenced_targets as referenced_tool_results, duplicate_output_targets,
+    matching_result_attribution, unique_tool_observations,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub(crate) struct PrefixSummaryCompaction {
     pub messages: Vec<Value>,
@@ -43,7 +44,7 @@ pub(crate) fn prepare_conversation_summary(
         .iter()
         .map(astra_core::model_wire::responses::without_continuation)
         .collect();
-    let authority = authority_retention(&semantic, None, None)?;
+    let authority = authority_retention(&semantic, None, None, true)?;
     let mut keep: Vec<_> = messages
         .iter()
         .enumerate()
@@ -64,7 +65,7 @@ pub(crate) fn prepare_conversation_summary(
         .collect();
     retain_latest_tool_batch(&semantic, &mut keep);
     close_retained_dependencies(&semantic, &mut keep);
-    if authority_retention(&semantic, Some(&keep), None)?.active != authority.active {
+    if authority_retention(&semantic, Some(&keep), None, true)?.active != authority.active {
         return None;
     }
     let first_removed = keep.iter().position(|keep| !keep)?;
@@ -543,7 +544,7 @@ fn tool_pair_spans(messages: &[Value]) -> Vec<(usize, usize)> {
 }
 
 /// Invocation pairing is bidirectional; a dedup reference has a one-way
-/// dependency on its later evidence. Retaining evidence must not force all
+/// dependency on its retained evidence. Retaining evidence must not force all
 /// obsolete references to survive. Each message and span is visited once.
 fn close_retained_dependencies(messages: &[Value], keep: &mut [bool]) {
     let spans = tool_pair_spans(messages);
@@ -618,6 +619,7 @@ fn authority_retention(
     messages: &[Value],
     keep: Option<&[bool]>,
     protect: Option<&dyn Fn(&[Value]) -> Vec<bool>>,
+    require_human_anchor: bool,
 ) -> Option<AuthorityRetention> {
     let additional = protect.map(|select| select(messages));
     if additional
@@ -669,8 +671,11 @@ fn authority_retention(
             astra_turn_types::parse_append_only_runtime_authority_frame(message).ok()?;
             let kind = astra_turn_types::runtime_authority_kind(message)?;
             if plan.active[index] {
-                let anchor = human.filter(|anchor| *anchor < index)?;
-                plan.protected[anchor] = true;
+                match human.filter(|anchor| *anchor < index) {
+                    Some(anchor) => plan.protected[anchor] = true,
+                    None if require_human_anchor => return None,
+                    None => {}
+                }
                 plan.protected[index] = true;
                 if matches!(
                     kind,
@@ -693,7 +698,7 @@ fn authority_retention(
             }
         }
     }
-    if reasoning_needs_anchor {
+    if reasoning_needs_anchor && require_human_anchor {
         return None;
     }
     if plan.protected.iter().any(|protected| *protected) {
@@ -746,8 +751,18 @@ fn truncate_tool_text(
     byte_limit: bool,
     synthetic: bool,
     duplicate_target: Option<&str>,
+    wire_overhead: (usize, u64),
 ) -> TruncationProgress {
-    if is_recoverable_tool_result(message) || duplicate_output_reference(message).is_some() {
+    let (wire_extra_bytes, wire_extra_tokens) = wire_overhead;
+    // A validated duplicate may retain its own immutable descriptor while
+    // referencing an identical full result. Ordinary truncation must never
+    // replace a recoverable result or an existing evidence reference.
+    if duplicate_output_reference(message).is_some()
+        || (is_recoverable_tool_result(message)
+            && (duplicate_target.is_none()
+                || astra_turn_core::tool_result_storage::tool_result_artifact_descriptor(message)
+                    .is_none()))
+    {
         return TruncationProgress::default();
     }
     let parts = tool_text_parts(message);
@@ -814,12 +829,12 @@ fn truncate_tool_text(
     }
     let after_tokens = message_tokens(message);
     let after_size = serialized_value_size(message);
-    if after_tokens < before_tokens
+    if after_tokens.saturating_add(wire_extra_tokens) < before_tokens
         && (synthetic || after_size.0 < before_size.0)
-        && after_size.1 < before_size.1
+        && after_size.1.saturating_add(wire_extra_bytes) < before_size.1
     {
         return TruncationProgress {
-            tokens_freed: before_tokens - after_tokens,
+            tokens_freed: before_tokens - after_tokens - wire_extra_tokens,
         };
     }
     // Small bodies and marker overhead are genuine no-ops, including metadata.
@@ -848,21 +863,88 @@ fn truncate_tool_text(
     TruncationProgress::default()
 }
 
+/// Account for both possible provider-visible IDs and an occurrence suffix.
+/// The target's canonical ID remains the only stored dependency identity.
+fn duplicate_notice_wire_overhead(target: &str, call: &Value, count: usize) -> (usize, u64) {
+    let original = duplicate_output_notice(target);
+    let provider =
+        astra_turn_core::tool::args::shape::provider_tool_call_id(call).unwrap_or(target);
+    let candidates =
+        [target, provider].map(|id| duplicate_output_notice(&format!("{id}, occurrence {count}")));
+    let encoded_len = |text: &str| {
+        serde_json::to_string(text)
+            .expect("a string is always JSON serializable")
+            .len()
+    };
+    let bytes = candidates
+        .iter()
+        .map(|text| encoded_len(text))
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(encoded_len(&original));
+    let tokens = candidates
+        .iter()
+        .map(|text| crate::prompts::estimate_str_tokens(text))
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(crate::prompts::estimate_str_tokens(&original));
+    (bytes, tokens as u64)
+}
+
 #[allow(clippy::ptr_arg)] // Fixed engine stages share a mutable candidate-vector interface.
 pub(crate) fn compact_duplicate_tool_outputs(messages: &mut Vec<Value>) -> CompressionResult {
-    let head_end = protected_head_end(messages);
-    let Some(authority) = authority_retention(messages, None, None) else {
+    compact_duplicate_outputs(messages, false)
+}
+
+/// Keep the first artifact result in a disposable provider projection so
+/// later identical observations do not rewrite previously sent result bodies.
+pub(crate) fn compact_duplicate_artifact_outputs_for_request(messages: &mut [Value]) {
+    let mut seen = HashSet::new();
+    if messages
+        .iter()
+        .filter_map(astra_turn_core::tool_result_storage::tool_result_artifact_descriptor)
+        .any(|artifact| !seen.insert((artifact.run_id, artifact.byte_len, artifact.content_sha256)))
+    {
+        compact_duplicate_outputs(messages, true);
+    }
+}
+
+fn compact_duplicate_outputs(
+    messages: &mut [Value],
+    retain_first_artifact: bool,
+) -> CompressionResult {
+    // Request projection preserves the first full result and every call pair.
+    // A later first human message must not change earlier result projections.
+    let head_end = if retain_first_artifact {
+        0
+    } else {
+        protected_head_end(messages)
+    };
+    // The request view keeps all messages, so an anchorless frame can remain
+    // protected without permitting an anchorless canonical history rewrite.
+    let Some(authority) = authority_retention(messages, None, None, !retain_first_artifact) else {
         return CompressionResult::default();
     };
     let referenced = referenced_tool_results(messages);
     let replacements = {
         let observations = unique_tool_observations(messages);
-        let mut latest = HashMap::new();
+        let mut retained_by_key = HashMap::new();
+        let mut verified_artifacts = HashMap::new();
+        let mut valid_artifact_pairing = None;
         let mut replacements = Vec::new();
-        for (index, message) in messages.iter().enumerate().rev() {
+        for position in 0..messages.len() {
+            let index = if retain_first_artifact {
+                position
+            } else {
+                messages.len() - position - 1
+            };
+            let message = &messages[index];
+            let artifact =
+                astra_turn_core::tool_result_storage::tool_result_artifact_descriptor(message);
             if message.get("role").and_then(Value::as_str) != Some("tool")
                 || message.get("_synthetic").and_then(Value::as_bool) == Some(true)
-                || is_recoverable_tool_result(message)
+                || (retain_first_artifact && artifact.is_none())
+                || (artifact.is_none() && is_recoverable_tool_result(message))
             {
                 continue;
             }
@@ -893,12 +975,12 @@ pub(crate) fn compact_duplicate_tool_outputs(messages: &mut Vec<Value>) -> Compr
                 continue;
             }
             let key = (name, arguments, content);
-            if let Some(&later) = latest.get(&key) {
-                let retained: &Value = &messages[later];
-                let later_id = retained["tool_call_id"]
+            if let Some(&target) = retained_by_key.get(&key) {
+                let retained: &Value = &messages[target];
+                let target_id = retained["tool_call_id"]
                     .as_str()
                     .expect("validated result id");
-                let Some(&(_, retained_call)) = observations.get(later_id) else {
+                let Some(&(_, retained_call)) = observations.get(target_id) else {
                     continue;
                 };
                 let calls_match = calls_have_same_identity(call, retained_call);
@@ -907,23 +989,34 @@ pub(crate) fn compact_duplicate_tool_outputs(messages: &mut Vec<Value>) -> Compr
                     && !referenced[index]
                     && calls_match
                     && matching_result_attribution(message, retained)
+                    && (artifact.is_none()
+                        || (*valid_artifact_pairing.get_or_insert_with(|| {
+                            astra_turn_types::validate_canonical_tool_pairing(messages).is_ok()
+                        }) && *verified_artifacts
+                            .entry(target)
+                            .or_insert_with(|| artifact_result_matches_body(retained))))
                 {
-                    replacements.push((index, later));
+                    // An occurrence cannot exceed the number of messages up to
+                    // its target. Unlike the full history length, this bound
+                    // stays fixed when later turns are appended.
+                    let (wire_extra_bytes, wire_extra_tokens) =
+                        duplicate_notice_wire_overhead(target_id, retained_call, target + 1);
+                    replacements.push((index, target, wire_extra_bytes, wire_extra_tokens));
                 }
             } else {
-                latest.insert(key, index);
+                retained_by_key.insert(key, index);
             }
         }
         replacements
     };
     let mut result = CompressionResult::default();
     let mut count = 0;
-    for (index, later) in replacements {
-        let target_id = messages[later]["tool_call_id"]
+    for (index, target, wire_extra_bytes, wire_extra_tokens) in replacements {
+        let target_id = messages[target]["tool_call_id"]
             .as_str()
             .expect("validated result id")
             .to_owned();
-        let stub = format!("[identical output retained in tool result {target_id}]");
+        let stub = duplicate_output_notice(&target_id);
         // The typed evidence link and synthetic marker participate in the same
         // byte/token gain check as the replacement text.
         let freed = truncate_tool_text(
@@ -933,6 +1026,7 @@ pub(crate) fn compact_duplicate_tool_outputs(messages: &mut Vec<Value>) -> Compr
             false,
             true,
             Some(&target_id),
+            (wire_extra_bytes, wire_extra_tokens),
         )
         .tokens_freed;
         if freed > 0 {
@@ -1189,7 +1283,7 @@ pub(crate) fn compact_tiered_impl_with_protection(
     let mut compacted = messages.to_vec();
     if tier != CompactionTier::Normal
         && serialized_message_chars(messages) > budget_chars
-        && let Some(authority) = authority_retention(messages, None, protect)
+        && let Some(authority) = authority_retention(messages, None, protect, true)
     {
         compact_duplicate_tool_outputs(&mut compacted);
         if authority
@@ -1223,7 +1317,7 @@ pub(crate) fn compact_tiered_impl_with_protection(
             later_kinds.insert(kind);
         }
         close_retained_dependencies(&compacted, &mut keep);
-        if authority_retention(&compacted, Some(&keep), protect)
+        if authority_retention(&compacted, Some(&keep), protect, true)
             .is_some_and(|retained| retained.active == authority.active)
         {
             let mut index = 0;
@@ -2794,7 +2888,8 @@ mod mechanical_owner_tests {
                     "a replacement longer than the result",
                     true,
                     true,
-                    None
+                    None,
+                    (0, 0)
                 )
                 .tokens_freed,
                 0
@@ -2845,6 +2940,56 @@ mod mechanical_owner_tests {
                 duplicate_output_targets(changed.as_array().unwrap())[3],
                 None,
                 "invalid link {pointer}"
+            );
+        }
+    }
+
+    #[test]
+    fn appended_messages_do_not_change_duplicate_projection_at_the_savings_boundary() {
+        use astra_turn_core::tool_result_storage as storage;
+
+        for length in [187, 188, 189] {
+            let content = "x".repeat(length);
+            let pair = |id: &str, provider_id: &str| {
+                let artifact =
+                    storage::prepare_tool_result_for_compaction("run-1", id, "read", &content)
+                        .unwrap();
+                let mut result = json!({"role":"tool", "tool_call_id":id, "content":content});
+                storage::mark_tool_result_run_id(&mut result, Some("run-1")).unwrap();
+                storage::mark_tool_result_artifact_descriptor(
+                    &mut result,
+                    Some(&artifact.descriptor),
+                )
+                .unwrap();
+                [
+                    json!({"role":"assistant", "tool_calls":[{
+                        "id":id, astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD:provider_id, "type":"function",
+                        "function":{"name":"read", "arguments":"{}"}
+                    }]}),
+                    result,
+                ]
+            };
+            let mut history = vec![json!({"role":"user", "content":"inspect"})];
+            history.extend(pair("c1", "provider-1"));
+            history.extend(pair("c2", "provider-2"));
+            history.extend([
+                json!({"role":"assistant", "content":"progress"}),
+                json!({"role":"user", "content":"continue"}),
+                json!({"role":"assistant", "content":"progress"}),
+                json!({"role":"user", "content":"continue"}),
+            ]);
+            assert_eq!(history.len(), 9);
+            let mut first = history.clone();
+            compact_duplicate_artifact_outputs_for_request(&mut first);
+            if length == 188 {
+                assert_eq!(duplicate_output_reference(&first[4]), Some("c1"));
+            }
+            history.push(json!({"role":"assistant", "content":"more progress"}));
+            compact_duplicate_artifact_outputs_for_request(&mut history);
+            assert_eq!(
+                &history[..first.len()],
+                first.as_slice(),
+                "adding a message changed a prior result of length {length}"
             );
         }
     }

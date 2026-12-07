@@ -705,11 +705,21 @@ mod tests {
         let result = CallToolResult::error(vec![
             Content::text(serde_json::json!({"accessToken":"short-secret"}).to_string()),
             Content::text(serde_json::json!({"password":"another-secret"}).to_string()),
+            Content::text(
+                serde_json::json!({"api_key":[473829,"fake-secret"], "field":"operation"})
+                    .to_string(),
+            ),
         ]);
-        let output = extract_tool_call_result(&result).output;
+        let output = extract_tool_call_result(&result)
+            .project_for_delivery()
+            .0
+            .output;
         assert!(!output.contains("short-secret"));
         assert!(!output.contains("another-secret"));
-        assert_eq!(output.lines().count(), 2);
+        assert!(!output.contains("fake-secret"));
+        assert!(!output.contains("473829"));
+        assert!(output.contains("operation"));
+        assert_eq!(output.lines().count(), 3);
 
         let large =
             serde_json::json!({"accessToken":"short-secret", "details":"x".repeat(200_000)});

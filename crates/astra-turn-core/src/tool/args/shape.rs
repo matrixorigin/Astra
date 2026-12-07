@@ -1,5 +1,6 @@
 use astra_core::canonical_names::normalize_name;
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 
 pub fn tool_call_name(tool_call: &Value) -> Option<&str> {
     if tool_call.get("name").is_some()
@@ -71,6 +72,36 @@ pub fn provider_tool_call_id(call: &Value) -> Option<&str> {
                 && id.trim() == *id
                 && !id.chars().any(char::is_control)
         })
+}
+
+/// Canonical and provider IDs must each identify one call within a group.
+pub(crate) fn ambiguous_tool_call_ids(calls: &[Value]) -> HashSet<&str> {
+    if calls.len() < 2 {
+        return HashSet::new();
+    }
+    let mut canonical_counts = HashMap::new();
+    let mut provider_counts = HashMap::new();
+    for call in calls {
+        if let Some(id) = call
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            *canonical_counts.entry(id).or_insert(0usize) += 1;
+            *provider_counts
+                .entry(provider_tool_call_id(call).unwrap_or(id))
+                .or_insert(0usize) += 1;
+        }
+    }
+    calls
+        .iter()
+        .filter_map(|call| {
+            let id = call.get("id")?.as_str().filter(|id| !id.is_empty())?;
+            let provider_id = provider_tool_call_id(call).unwrap_or(id);
+            (canonical_counts.get(id) != Some(&1) || provider_counts.get(provider_id) != Some(&1))
+                .then_some(id)
+        })
+        .collect()
 }
 
 pub fn canonicalize_tool_call_for_execution(tool_call: &Value) -> Result<Value, &'static str> {

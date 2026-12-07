@@ -377,6 +377,7 @@ async fn mcp_acknowledged_rpc_error_preserves_correction_through_callback_and_pi
             "short-fake-secret",
             "fake-prose-secret",
             "fake-partial-secret",
+            "473829",
         ] {
             assert!(!observed.contains(secret));
         }
@@ -450,6 +451,8 @@ async fn mcp_large_error_is_bounded_before_callback() {
     assert!(callback.output.contains("error data truncated"));
     assert!(callback.output.contains("list_issues"));
     assert!(callback.output.contains("operation"));
+    assert!(callback.output.contains("artifact_file_1469"));
+    assert!(!callback.output.contains("473829"));
     assert!(
         message["content"]
             .as_str()
@@ -538,9 +541,26 @@ async fn mcp_multiple_json_text_blocks_are_redacted_through_callback() {
     ] {
         assert!(!text.contains("short-secret"));
         assert!(!text.contains("another-secret"));
+        assert!(!text.contains("fake-short-escaped-secret"));
+        assert!(!text.contains("fake-nested-array-secret"));
         assert!(!text.contains("large-text-secret"));
+        assert!(!text.contains("473829"));
         assert!(text.contains("operation"));
     }
+}
+
+#[tokio::test]
+async fn mcp_duplicate_json_is_safe_through_callback_model_and_journal() {
+    let (callback, message, record, _) =
+        callback_through_pipeline("duplicate_json_failure", false).await;
+    let callback = serde_json::to_string(&callback).unwrap();
+    let model = message["content"].as_str().unwrap();
+    let journal = serde_json::to_string(&record).unwrap();
+    for text in [&callback, model, &journal] {
+        assert!(!text.contains("fake-shadowed-secret"));
+    }
+    assert!(callback.contains("operation"));
+    assert!(model.contains("operation"));
 }
 
 #[tokio::test]
@@ -553,6 +573,10 @@ async fn mcp_large_structured_result_fits_callback_and_preserves_execution_facts
     assert!(fields.get("mcp_protocol_metadata").is_none());
     assert_eq!(fields["structuredContentTruncated"], true);
     assert_eq!(fields["structuredContent"]["field"], "operation");
+    assert_eq!(
+        fields["structuredContent"]["entries"][1]["artifact_id"],
+        "artifact_file_1469"
+    );
     let content = message["content"].as_str().unwrap();
     assert!(
         !serde_json::to_string(&callback)
@@ -560,6 +584,8 @@ async fn mcp_large_structured_result_fits_callback_and_preserves_execution_facts
             .contains("fake-large-structured-secret")
     );
     assert!(!content.contains("fake-large-structured-secret"));
+    assert!(!content.contains("473829"));
+    assert!(content.contains("artifact_file_1469"), "{content}");
     assert!(content.contains("list_issues"), "{content}");
     assert!(content.contains("operation"), "{content}");
     assert!(content.contains("structuredContentTruncated"), "{content}");
