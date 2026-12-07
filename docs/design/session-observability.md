@@ -240,6 +240,17 @@ A run may appear stuck because of:
 
 The projection should expose the specific reason and next action.
 
+Repeated tool requests can be normal monitoring or verification, including
+when their results change. The existing repetition observation remains
+advisory evidence, subject to the model's configured delivery policy. The
+threshold observation itself does not produce a user warning or pause the run.
+Tool activity continues on its existing progress path.
+Loop observation counts are not bridge failures: an introspection snapshot
+must not present them as a bridge circuit breaker. Bridge diagnostics are
+omitted when no authoritative bridge snapshot is available. The current loop
+guard state remains available in the stall snapshot, including as evidence for
+distinguishing a changed state from an unchanged introspection result.
+
 The CLI/TUI publishes an interruption as a separate lifecycle warning even
 when the model emitted no answer text. A notice-only fallback stored in the
 final result is not evidence that a text delta was displayed. Completed tool

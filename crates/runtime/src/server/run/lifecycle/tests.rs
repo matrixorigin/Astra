@@ -32242,16 +32242,17 @@ fn build_initial_state_uses_the_displayed_tool_execution_policy() {
                 produced_mutation: true,
                 tool_count: 1,
             });
+            assert_eq!(action, BreakerAction::Continue);
             if round == limit {
                 assert_eq!(
-                    action,
-                    BreakerAction::HardRoundLimitReached {
+                    state.stall.circuit_breaker.enforce_round_limit(round),
+                    Some(BreakerAction::HardRoundLimitReached {
                         rounds: limit,
                         limit
-                    }
+                    })
                 );
             } else {
-                assert_eq!(action, BreakerAction::Continue);
+                assert_eq!(state.stall.circuit_breaker.enforce_round_limit(round), None);
             }
         }
     }
@@ -32525,15 +32526,11 @@ fn build_initial_state_shared_assembly_preserves_supplied_execution_facts() {
     assert!(state.budget_wrapup_injected);
     assert_eq!(state.budget_wrapup_ignored_rounds, 1);
     assert_eq!(
-        state.stall.circuit_breaker.observe(RoundSignal {
-            tool_signatures: Default::default(),
-            produced_mutation: true,
-            tool_count: 1,
-        }),
-        BreakerAction::HardRoundLimitReached {
+        state.stall.circuit_breaker.enforce_round_limit(20),
+        Some(BreakerAction::HardRoundLimitReached {
             rounds: 20,
             limit: 20
-        }
+        })
     );
 }
 
