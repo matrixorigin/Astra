@@ -330,7 +330,7 @@ pub(crate) fn build_export_markdown(
 #[cfg(test)]
 mod export_tests {
     use super::{build_export_markdown, format_tool_calls_md};
-    use astra_services::session_journal::{JournalEvent, ToolCallRecord};
+    use astra_services::session_journal::{JournalEvent, ToolCallDisposition, ToolCallRecord};
     use astra_services::session_workspace;
 
     /// Construct a JournalEvent from a JSON value — avoids listing all fields.
@@ -456,10 +456,7 @@ mod export_tests {
             ..Default::default()
         };
 
-        for disposition in [
-            session_journal::ToolCallDisposition::Unknown,
-            session_journal::ToolCallDisposition::Rejected,
-        ] {
+        for disposition in [ToolCallDisposition::Unknown, ToolCallDisposition::Rejected] {
             let intervening = ToolCallRecord {
                 name: "bash".into(),
                 round: Some(0),
