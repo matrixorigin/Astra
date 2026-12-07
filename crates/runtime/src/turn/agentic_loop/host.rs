@@ -16025,6 +16025,72 @@ mod parallel_execution_tests {
     }
 
     #[tokio::test]
+    async fn read_only_streak_requires_settled_read_observations() {
+        use astra_services::session_journal::ToolCallDisposition;
+
+        for (name, should_observe_reads) in [("write_file", false), ("read_file", true)] {
+            let mut state = make_state();
+            state.max_turns = 20;
+            state.remaining_turns = 20;
+            state
+                .messages
+                .push(json!({"role": "user", "content": "Inspect the files"}));
+            state.stall.circuit_breaker =
+                astra_turn_core::loop_circuit_breaker::LoopCircuitBreaker::with_defaults();
+
+            let mut host = MockHost::new(
+                (0..12)
+                    .map(|index| {
+                        let path = format!("/tmp/file-{index}");
+                        if should_observe_reads {
+                            let mut result =
+                                make_edge_tool_with_args(name, json!({"path": path}), "contents");
+                            result.request_id = format!("read-{index}");
+                            edge_tool_result(vec![result], 100, 20, Some(50))
+                        } else {
+                            let call = json!({
+                                "id": format!("write-{index}"), "type": "function",
+                                "function": {"name": name, "arguments": json!({"path": path, "content": "x"}).to_string()}
+                            });
+                            server_tool_result(vec![call], Vec::new(), 100, 20, Some(50))
+                        }
+                    })
+                    .chain(std::iter::once(text_result("done", 100, 20, Some(50))))
+                    .collect(),
+            )
+            .with_valid_tools(if should_observe_reads {
+                &["read_file"]
+            } else {
+                &[]
+            });
+
+            run_agentic_loop_with_host(&mut host, &mut state)
+                .await
+                .expect("the task should continue after each tool result");
+
+            assert_eq!(state.final_text, "done", "{name}");
+            assert_eq!(state.stall.tool_call_records.len(), 12, "{name}");
+            assert!(
+                state.stall.tool_call_records.iter().all(|record| {
+                    record.effective_disposition()
+                        == if should_observe_reads {
+                            ToolCallDisposition::Executed
+                        } else {
+                            ToolCallDisposition::Rejected
+                        }
+                }),
+                "{name}"
+            );
+            let warned = host
+                .executed_volatile
+                .iter()
+                .flatten()
+                .any(|entry| entry.payload["signal"] == "read_only_streak");
+            assert_eq!(warned, should_observe_reads, "{name}");
+        }
+    }
+
+    #[tokio::test]
     async fn provider_retry_does_not_reobserve_a_settled_tool_round() {
         use astra_core::{ClassifiedError, ErrorKind};
 

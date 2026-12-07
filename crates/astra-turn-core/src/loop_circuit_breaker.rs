@@ -18,7 +18,8 @@ pub struct RoundSignal {
     pub tool_signatures: BTreeSet<crate::stall::StallSignature>,
     /// Whether this round produced a mutation (file write, shell with side effects).
     pub produced_mutation: bool,
-    /// Number of tool calls this round.
+    /// Settled read-only observations in this round, or zero when the batch
+    /// cannot be classified as read-only. Signatures still describe all attempts.
     pub tool_count: usize,
 }
 
@@ -294,9 +295,8 @@ impl LoopCircuitBreaker {
         // Track consecutive read-only streak for periodic introspection.
         if signal.produced_mutation || signal.tool_count == 0 {
             self.consecutive_read_only = 0;
-            // A mutation (or pure answer round) means the agent is making
-            // progress — reset the introspect emission counter so a later
-            // read-only streak gets a fresh budget of self-check prompts.
+            // Only an observed mutation resets the introspection budget;
+            // a batch without confirmed reads is not evidence of progress.
             if signal.produced_mutation {
                 self.introspect_emissions_since_last_write = 0;
             }
@@ -405,7 +405,7 @@ impl LoopCircuitBreaker {
         // include N-1 pre-observation stale rounds and would falsely
         // condemn a single post-observation round that genuinely pivoted.
         let broke_pattern = latest.produced_mutation
-            || latest.tool_count == 0
+            || latest.tool_signatures.is_empty()
             || latest
                 .tool_signatures
                 .iter()
@@ -447,8 +447,7 @@ impl LoopCircuitBreaker {
             return false;
         }
         let tail = &self.rounds[self.rounds.len() - n..];
-        // All recent rounds: no mutations and zero tool calls (empty rounds)
-        // OR all exploration-only (no mutations).
+        // All recent rounds contain settled read-only observations.
         tail.iter()
             .all(|r| !r.produced_mutation && r.tool_count > 0)
             && self.no_new_patterns_in_tail(n)
@@ -1433,6 +1432,27 @@ mod tests {
         };
         assert_eq!(cb.observe(empty), BreakerAction::Continue);
         assert_eq!(cb.state(), BreakerState::Closed);
+    }
+
+    #[test]
+    fn half_open_keeps_detecting_repeated_unsettled_attempts() {
+        let mut cb = LoopCircuitBreaker::with_defaults();
+        let rejected = RoundSignal {
+            tool_signatures: sig(&["write_file:denied"]),
+            produced_mutation: false,
+            tool_count: 0,
+        };
+        assert_eq!(cb.observe(rejected.clone()), BreakerAction::Continue);
+        assert_eq!(cb.observe(rejected.clone()), BreakerAction::Continue);
+        assert_eq!(cb.observe(rejected.clone()), BreakerAction::PatternObserved);
+        cb.acknowledge_pattern_observation();
+        assert_eq!(cb.observe(rejected.clone()), BreakerAction::Continue);
+        assert_eq!(cb.state(), BreakerState::HalfOpen);
+        assert_eq!(
+            cb.observe(rejected),
+            BreakerAction::AdvisoryThresholdReached
+        );
+        assert_eq!(cb.consecutive_read_only(), 0);
     }
 
     /// HalfOpen still raises a strong advisory if model keeps hitting only the trip-time

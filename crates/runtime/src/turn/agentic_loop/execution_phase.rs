@@ -5776,22 +5776,41 @@ fn build_circuit_breaker_signal(
     state: &AgenticLoopState,
     records_start: usize,
 ) -> astra_turn_core::loop_circuit_breaker::RoundSignal {
+    use astra_services::session_journal::ToolCallDisposition;
     use astra_turn_core::loop_circuit_breaker::RoundSignal;
 
     let tool_signatures = state.stall.turn_sigs.last().cloned().unwrap_or_default();
-    let tool_count = tool_signatures.len();
-    let produced_mutation = state
-        .stall
-        .tool_call_records
-        .iter()
-        .skip(records_start)
-        // A known non-execution cannot have changed the workspace. Preserve
-        // the conservative break in a read-only streak when an executor may
-        // have run but its outcome is unknown.
-        .any(|record| {
-            (record.was_executed() || record.outcome_is_unknown())
-                && tool_record_is_workspace_mutation(record)
-        });
+    let records = state.stall.tool_call_records.iter().skip(records_start);
+    let produced_mutation = records.clone().any(|record| {
+        record.was_executed()
+            && !record.outcome_is_unknown()
+            && tool_record_is_workspace_mutation(record)
+    });
+    // A signature records an attempted call, not a read. Classify the whole
+    // batch conservatively: unknown, rejected, or non-read-only calls cannot
+    // establish a read-only investigation, even alongside successful reads.
+    let tool_count = if produced_mutation {
+        0
+    } else {
+        records
+            .clone()
+            .try_fold(0, |count, record| {
+                let observed = match record.effective_disposition() {
+                    ToolCallDisposition::Executed => true,
+                    ToolCallDisposition::Reused => record.ok,
+                    _ => false,
+                };
+                if record.outcome_is_unknown() || !observed {
+                    return None;
+                }
+                let args = super::lifecycle::extract_tool_args(record.authoritative_args_full());
+                astra_turn_core::tool::categories::classify(&record.name, args.as_ref())
+                    .category
+                    .is_read_only()
+                    .then_some(count + 1)
+            })
+            .unwrap_or(0)
+    };
     RoundSignal {
         tool_signatures,
         produced_mutation,
@@ -13974,34 +13993,105 @@ mod tests {
     }
 
     #[test]
-    fn circuit_breaker_signal_does_not_treat_unexecuted_writes_as_mutations() {
-        use astra_services::session_journal::ToolCallDisposition;
+    fn circuit_breaker_signal_requires_settled_read_only_evidence() {
+        use astra_services::session_journal::ToolCallDisposition::{
+            Deferred, Executed, Rejected, Reused, Suppressed, Unknown,
+        };
+
+        const OPAQUE_BASH: &str =
+            r#"{"command":"python3 -c 'open(\"src/lib.rs\",\"w\").write(\"x\")'"}"#;
 
         let mut state = make_state();
-        for disposition in [
-            ToolCallDisposition::Rejected,
-            ToolCallDisposition::Suppressed,
-            ToolCallDisposition::Reused,
-            ToolCallDisposition::Deferred,
+        state.stall.turn_sigs.push(
+            [astra_turn_core::stall::StallSignature::new(
+                "write_file",
+                b"attempt",
+            )]
+            .into_iter()
+            .collect(),
+        );
+        for (name, disposition, args, expected_reads, expected_mutation) in [
+            ("write_file", Rejected, None, 0, false),
+            ("write_file", Suppressed, None, 0, false),
+            ("write_file", Reused, None, 0, false),
+            ("write_file", Deferred, None, 0, false),
+            ("write_file", Executed, None, 0, true),
+            ("write_file", Unknown, None, 0, false),
+            ("read_file", Executed, None, 1, false),
+            ("read_file", Reused, None, 1, false),
+            ("read_file", Rejected, None, 0, false),
+            ("read_file", Unknown, None, 0, false),
+            (
+                "bash",
+                Executed,
+                Some(r#"{"command":"rg needle ."}"#),
+                1,
+                false,
+            ),
+            ("bash", Executed, Some(OPAQUE_BASH), 0, false),
+            ("bash", Unknown, Some(OPAQUE_BASH), 0, false),
+            (
+                "bash",
+                Unknown,
+                Some(r#"{"command":"[REDACTED:secret]"}"#),
+                0,
+                false,
+            ),
+            ("bash", Unknown, None, 0, false),
         ] {
             state.stall.tool_call_records = vec![ToolCallRecord {
-                name: "write_file".into(),
+                name: name.into(),
                 disposition: Some(disposition),
+                args_full: args.map(str::to_owned),
+                ok: matches!(disposition, Executed | Reused),
                 ..Default::default()
             }];
-            assert!(
-                !build_circuit_breaker_signal(&state, 0).produced_mutation,
-                "{disposition:?} is not a workspace mutation"
+            let signal = build_circuit_breaker_signal(&state, 0);
+            assert_eq!(
+                signal.tool_count, expected_reads,
+                "{name} {disposition:?} {args:?}"
+            );
+            assert_eq!(
+                signal.produced_mutation, expected_mutation,
+                "{name} {disposition:?} {args:?}"
+            );
+            assert_eq!(
+                signal.tool_signatures.len(),
+                1,
+                "attempts remain available to repetition detection"
             );
         }
 
-        for disposition in [ToolCallDisposition::Executed, ToolCallDisposition::Unknown] {
-            state.stall.tool_call_records[0].disposition = Some(disposition);
-            assert!(
-                build_circuit_breaker_signal(&state, 0).produced_mutation,
-                "{disposition:?} must not be treated as a confirmed read-only action"
-            );
-        }
+        state.stall.tool_call_records = vec![
+            ToolCallRecord {
+                name: "read_file".into(),
+                ok: true,
+                disposition: Some(Executed),
+                ..Default::default()
+            },
+            ToolCallRecord {
+                name: "write_file".into(),
+                disposition: Some(Rejected),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            build_circuit_breaker_signal(&state, 0).tool_count,
+            0,
+            "a mixed batch is not a read-only investigation"
+        );
+        state.stall.tool_call_records[1] = ToolCallRecord {
+            name: "read_file".into(),
+            ok: true,
+            disposition: Some(Executed),
+            error_kind: Some(astra_core::ErrorKind::ToolOutcomeUnknown),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_circuit_breaker_signal(&state, 0).tool_count,
+            0,
+            "unknown outcome outranks the executed disposition"
+        );
     }
 
     #[test]

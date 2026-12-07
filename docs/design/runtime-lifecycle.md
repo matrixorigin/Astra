@@ -559,10 +559,14 @@ model-round ceiling (1000 by default) as a final runaway-execution backstop.
 Loop-level provider retries count toward that ceiling but do not repeat the
 preceding tool round's behavioral observation. One logical round can contain
 multiple physical provider attempts. Signature observations advance only for
-settled tool rounds; slice renewal and recovery do not reset them. A rejected,
-suppressed, reused or deferred write is not evidence of a new mutation. If a
-write's outcome is unknown, the read-only detector conservatively allows for
-possible side effects. Reaching the ceiling stops before another provider call,
+settled tool rounds; slice renewal and recovery do not reset them. Attempted
+signatures remain eligible for repetition detection even when a call is not
+executed. Read-only streaks require settled or reused observations classified as
+read-only by the existing tool registry; unobserved, unknown or unclassified
+calls make the batch inconclusive.
+A rejected, suppressed, reused or deferred write is not evidence of a new
+mutation, and an unknown outcome is not treated as a confirmed mutation.
+Reaching the ceiling stops before another provider call,
 cancels unfinished children through the canonical runtime cancellation owner,
 and checkpoints an incomplete result. Repetition advice alone never establishes
 that a legitimate long investigation has stalled.
