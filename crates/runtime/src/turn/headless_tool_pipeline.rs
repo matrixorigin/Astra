@@ -559,18 +559,31 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         // Exact observed callbacks already spent capacity before this dispatcher
         // runs. Charge each fact once, independently of proposal order or batch
         // partitioning, so no new Server work can consume their slots.
-        let observed: HashSet<_> = (0..pipeline.ctx.tool_calls.len())
-            .filter_map(|item| {
-                let slot = pipeline.resolve_slot(item);
-                if pipeline.ctx.pre_resolved_ids.contains(slot.id.as_str()) {
-                    return None;
-                }
-                pipeline
-                    .exact_edge_callback_index(&slot)
-                    .filter(|&index| !pipeline.consumed_edge[index])
-            })
-            .collect();
-        pipeline.executed_this_turn = observed.len() as u32;
+        if !pipeline.ctx.edge_tool_round.is_empty() {
+            let observed: HashSet<_> = pipeline
+                .ctx
+                .tool_calls
+                .iter()
+                .filter_map(|call| {
+                    // The round boundary has already validated this canonical
+                    // identity. Precharge does not need to decode arguments.
+                    let id = call.get("id")?.as_str()?;
+                    let name = astra_turn_core::tool::args::shape::tool_call_name(call)?;
+                    if pipeline.ctx.pre_resolved_ids.contains(id) {
+                        return None;
+                    }
+                    pipeline
+                        .exact_edge_callback_index(id, name)
+                        .filter(|&index| {
+                            !pipeline.consumed_edge[index]
+                                && !astra_tools::execution_outcome::execution_was_not_started(
+                                    pipeline.ctx.edge_tool_round[index].tool_result_fields(),
+                                )
+                        })
+                })
+                .collect();
+            pipeline.executed_this_turn = observed.len() as u32;
+        }
         pipeline
     }
 
@@ -624,22 +637,23 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         )
     }
 
-    fn exact_edge_callback_index(&self, slot: &HeadlessResolvedToolSlot) -> Option<usize> {
+    fn exact_edge_callback_index(&self, id: &str, name: &str) -> Option<usize> {
         let mut index = None;
         for (candidate, edge) in self.ctx.edge_tool_round.iter().enumerate() {
-            if edge.tool_call_id() != Some(slot.id.as_str()) {
+            if edge.tool_call_id() != Some(id) {
                 continue;
             }
             if index.replace(candidate).is_some() {
                 return None;
             }
         }
-        index.filter(|&candidate| self.ctx.edge_tool_round[candidate].tool_name() == slot.name)
+        index.filter(|&candidate| self.ctx.edge_tool_round[candidate].tool_name() == name)
     }
 
     fn is_edge_callback_slot(&self, item: usize) -> bool {
         let slot = self.resolve_slot(item);
-        self.exact_edge_callback_index(&slot).is_some()
+        self.exact_edge_callback_index(&slot.id, &slot.name)
+            .is_some()
     }
 
     /// Whether an edge result has already been consumed as execution custody
@@ -3687,13 +3701,15 @@ mod tests {
         assert_eq!(records[0].batch_id, records[1].batch_id);
         assert_eq!(records[3].batch_id, records[4].batch_id);
         assert_ne!(records[0].batch_id, records[3].batch_id);
-        assert!(records[2].batch_id.is_none());
+        assert!(records[2].batch_id.is_some());
+        assert_ne!(records[2].batch_id, records[0].batch_id);
+        assert_ne!(records[2].batch_id, records[3].batch_id);
         assert_eq!(
             records
                 .iter()
                 .map(|record| record.parallel)
                 .collect::<Vec<_>>(),
-            [Some(true), Some(true), None, Some(true), Some(true)]
+            [Some(true), Some(true), Some(false), Some(true), Some(true)]
         );
     }
 
@@ -4472,9 +4488,9 @@ mod tests {
             ("error_kind".into(), json!("tool_timeout")),
         ]));
         unknown.is_err = true;
-        pipeline
-            .record_execution_in_batch(unknown, Some("test-batch"))
-            .await;
+        unknown.batch_id = Some("test-batch".into());
+        unknown.parallel = Some(true);
+        pipeline.record_execution(unknown).await;
 
         let record = &pipeline.ctx.tool_call_records[1];
         assert_eq!(record.batch_id.as_deref(), Some("test-batch"));

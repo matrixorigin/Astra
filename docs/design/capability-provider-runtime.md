@@ -446,7 +446,7 @@ rejected at discovery. Only the host-authorized binding resolver trusts this
 metadata; ordinary MCP hints cannot grant scheduling authority. The same resolver
 handles initial inventory and lazy capability descriptions. Older Astra versions
 ignore the new metadata and retain their existing serial scheduling for writes.
-The runtime's parallel record describes a permitted concurrent dispatch batch,
+The runtime's parallel record describes an observed concurrent dispatch batch,
 not a guarantee of simultaneous progress inside a provider or across resource
 limits. Several calls in one model round do not establish parallel execution and
 do not justify coaching the model that parallel execution occurred.
@@ -455,10 +455,17 @@ The dispatcher counts permitted, pending Server calls against the remaining
 turn budget before executing a batch. Exact matched, already-observed Edge calls
 are charged once before any new Server admission, independently of proposal order
 or serial/concurrent partitioning; recording them does not charge them again.
+Consistent producer evidence that execution never started does not spend a slot;
+uncertain outcomes still do. Matching uses the already-validated call identity,
+without decoding arguments again or scanning a Server-only round.
 Preparation-stage validation and permission rejections do not reserve a slot.
 Observed Edge results retain their historical facts even if they exceed the budget.
 Execution groups reuse the dispatch action identity: concurrent Server siblings
 share a `batch_id`, while serial dispatch boundaries have distinct identities.
+The existing transport dispatch facts determine which concurrent candidates
+actually entered execution: pre-dispatch schema rejection is not a batch member,
+and a lone dispatched sibling is not recorded as parallel. Projections join
+members by dispatch identity even when another receipt separates them in record order.
 `round` groups model proposals independently of execution ordering. Edge overlap
 without execution evidence remains unknown and cannot establish verification
 precedence over a same-round workspace mutation. CLI exports and digest JSON

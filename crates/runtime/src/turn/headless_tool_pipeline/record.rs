@@ -1351,6 +1351,10 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             }
             if rec.was_executed() {
                 rec.start_offset_ms = start_offset_ms;
+            }
+            if !astra_tools::execution_outcome::execution_was_not_started(
+                execution.tool_result_fields.as_ref(),
+            ) {
                 rec.batch_id = batch_id;
                 rec.parallel = parallel;
             }

@@ -456,10 +456,23 @@ mod export_tests {
             ..Default::default()
         };
 
-        let block = format_tool_calls_md(&[first, second]);
-        assert!(block.contains("Round 0 · batch b-0-0 · 2 parallel calls"));
-        assert!(block.contains("`Reading: src/lib.rs` ✓ (11ms)"));
-        assert!(block.contains("`Grep: SessionState` ✓ (7ms)"));
+        for disposition in [
+            session_journal::ToolCallDisposition::Unknown,
+            session_journal::ToolCallDisposition::Rejected,
+        ] {
+            let intervening = ToolCallRecord {
+                name: "bash".into(),
+                round: Some(0),
+                disposition: Some(disposition),
+                ..Default::default()
+            };
+            let block = format_tool_calls_md(&[first.clone(), intervening, second.clone()]);
+            assert!(block.contains("Round 0 · batch b-0-0 · 2 parallel calls"));
+            assert!(!block.contains("1 parallel calls"), "{block}");
+            assert!(block.contains("concurrency unknown"), "{block}");
+            assert!(block.contains("`Reading: src/lib.rs` ✓ (11ms)"));
+            assert!(block.contains("`Grep: SessionState` ✓ (7ms)"));
+        }
     }
 
     #[test]

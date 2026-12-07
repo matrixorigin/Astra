@@ -384,7 +384,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         // budget policy must not replace it with a synthetic skip.  A
         // signature-only match is intentionally insufficient authority.
         let has_exact_edge_result = self
-            .exact_edge_callback_index(&slot)
+            .exact_edge_callback_index(&slot.id, &slot.name)
             .is_some_and(|index| !self.consumed_edge[index]);
 
         if !has_exact_edge_result

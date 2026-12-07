@@ -2943,7 +2943,9 @@ mod tests {
             &[
                 json!({
                     "name":"operation", "side_effect_class":"write",
-                    "inputSchema":{"type":"object"}, "metadata":{"parallelizable":parallelizable}
+                    "inputSchema":{"type":"object", "properties":{"index":{"type":"integer"}},
+                    "required":["index"], "additionalProperties":false},
+                    "metadata":{"parallelizable":parallelizable}
                 }),
                 json!({
                     "name":"barrier", "side_effect_class":"write",
@@ -2962,6 +2964,7 @@ mod tests {
         );
         // The request-bound provider owns its workspace; do not bind an Astra host workspace.
         executor.enable_durable_invocations();
+        executor.set_current_edge_provider_schemas(&bundle.schemas);
         executor.set_request_scoped_mcp_schemas(bundle.schemas);
         executor.set_provider_policy_index(bundle.provider_policy_index);
         executor.set_agent_binding_mcp(bundle.agent_binding_mcp.unwrap());
@@ -3198,13 +3201,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn binding_parallelizable_batches_record_only_dispatched_siblings() {
+        use astra_services::session_journal::ToolPreDispatchRejection;
+        use axum::{Router, routing::post};
+
+        for (parallelizable, count) in [(true, 2), (true, 3), (false, 2), (false, 3)] {
+            let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let observed = received.clone();
+            let app = Router::new().route(
+                "/mcp",
+                post(move |Json(request): Json<Value>| {
+                    observed
+                        .lock()
+                        .unwrap()
+                        .push(request["params"]["arguments"]["index"].as_u64().unwrap());
+                    async move {
+                        Json(json!({"jsonrpc":"2.0", "id":request["id"],
+                            "result":{"content":[{"type":"text","text":"done"}],"isError":false}}))
+                    }
+                }),
+            );
+            let mut calls = binding_calls(count);
+            calls[1]["function"]["arguments"] = json!(r#"{"index":"invalid"}"#);
+            let records = binding_batch_fixture(parallelizable, count, calls, &[], app).await;
+            let mut actual = received.lock().unwrap().clone();
+            actual.sort_unstable();
+            let expected = if count == 2 { vec![0] } else { vec![0, 2] };
+            assert_eq!(actual, expected);
+            let record = |id: &str| {
+                records
+                    .iter()
+                    .find(|record| record.tool_call_id.as_deref() == Some(id))
+                    .unwrap()
+            };
+            let rejected = record("operation-1");
+            assert_eq!(
+                rejected.pre_dispatch_rejection,
+                Some(ToolPreDispatchRejection::ProviderSchemaValidation)
+            );
+            assert!(!rejected.was_executed(), "{rejected:?}");
+            assert!(rejected.batch_id.is_none());
+            assert!(rejected.parallel.is_none());
+            let first = record("operation-0");
+            assert!(first.was_executed());
+            assert_eq!(first.parallel, Some(parallelizable && count == 3));
+            assert!(first.batch_id.is_some());
+            if count == 3 {
+                let last = record("operation-2");
+                assert!(last.was_executed());
+                assert_eq!(last.parallel, Some(parallelizable));
+                assert_eq!(first.batch_id == last.batch_id, parallelizable);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn binding_parallelizable_mixed_edge_calls_preserve_turn_budget() {
         use astra_turn_core::sse_stream_host::EdgeToolExecResult;
         use axum::{Router, routing::post};
 
         for parallelizable in [true, false] {
             for edge_position in [0, 1, 2] {
-                for budget in [1, 2] {
+                for (budget, execution_fact) in [
+                    (1, "executed"),
+                    (2, "executed"),
+                    (3, "executed"),
+                    (2, "not_executed"),
+                    (2, "unknown"),
+                ] {
                     let received = Arc::new(std::sync::Mutex::new(Vec::new()));
                     let observed = received.clone();
                     let app = Router::new().route(
@@ -3226,7 +3290,7 @@ mod tests {
                         json!({"id":"edge-read","type":"function",
                         "function":{"name":"read_file","arguments":r#"{"path":"README.md"}"#}}),
                     );
-                    let edge = [EdgeToolExecResult {
+                    let mut edge = [EdgeToolExecResult {
                         request_id: "edge-read".into(),
                         tool: "read_file".into(),
                         args: json!({"path":"README.md"}),
@@ -3248,29 +3312,58 @@ mod tests {
                         work_attribution: None,
                         execution_completion: None,
                     }];
+                    if execution_fact != "executed" {
+                        edge[0].status = "failed".into();
+                        let fields = edge[0].tool_result_fields.as_mut().unwrap();
+                        fields.insert("execution_fact".into(), json!(execution_fact));
+                        if execution_fact == "not_executed" {
+                            fields.insert("execution_started".into(), json!(false));
+                            fields.insert("side_effects_maybe".into(), json!(false));
+                            fields.insert("disposition".into(), json!("rejected"));
+                            edge[0].output = "deadline expired before execution".into();
+                        } else {
+                            edge[0].output = "execution outcome unavailable".into();
+                        }
+                    }
                     let records =
                         binding_batch_fixture(parallelizable, budget, calls, &edge, app).await;
                     let mut actual = received.lock().unwrap().clone();
                     actual.sort_unstable();
+                    let available = budget - u32::from(execution_fact != "not_executed");
                     assert_eq!(
                         actual,
-                        (0..u64::from(budget - 1)).collect::<Vec<_>>(),
-                        "parallel={parallelizable}, edge_position={edge_position}, budget={budget}"
+                        (0..u64::from(available.min(2))).collect::<Vec<_>>(),
+                        "parallel={parallelizable}, edge_position={edge_position}, budget={budget}, fact={execution_fact}"
                     );
                     let receipt = records
                         .iter()
                         .find(|r| r.tool_call_id.as_deref() == Some("edge-read"))
                         .unwrap();
-                    assert!(receipt.was_executed(), "{receipt:?}");
-                    assert_eq!(receipt.result_full.as_deref(), Some("already read on Edge"));
+                    assert_eq!(
+                        receipt.was_executed(),
+                        execution_fact == "executed",
+                        "{receipt:?}"
+                    );
+                    assert_eq!(
+                        receipt.result_full.as_deref(),
+                        Some(edge[0].output.as_str())
+                    );
+                    if execution_fact == "not_executed" {
+                        assert_eq!(
+                            receipt.effective_disposition(),
+                            astra_services::session_journal::ToolCallDisposition::Rejected
+                        );
+                    } else if execution_fact == "unknown" {
+                        assert!(receipt.outcome_is_unknown(), "{receipt:?}");
+                    }
                     for index in 0..2 {
                         let id = format!("operation-{index}");
                         let record = records
                             .iter()
                             .find(|r| r.tool_call_id.as_deref() == Some(&id))
                             .unwrap();
-                        assert_eq!(record.was_executed(), index < budget - 1, "{record:?}");
-                        if index >= budget - 1 {
+                        assert_eq!(record.was_executed(), index < available, "{record:?}");
+                        if index >= available {
                             assert!(
                                 record
                                     .result_full
