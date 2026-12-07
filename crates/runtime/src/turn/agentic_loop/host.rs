@@ -1331,16 +1331,6 @@ fn build_introspect_snapshot_with_tool_admission(
         ));
     }
 
-    let circuit_breaker = {
-        let cb = &state.stall.circuit_breaker;
-        Some(astra_turn_core::introspect::CircuitBreakerSnapshot {
-            state: cb.state().operator_label().to_string(),
-            failure_count: cb.rounds_completed() as u64,
-            success_count: 0, // LoopCircuitBreaker does not expose success count
-            consecutive_failures: cb.consecutive_read_only() as u64,
-        })
-    };
-
     let mut execution_errors = recent_tool_errors.into_iter();
     let mut admission_errors = state
         .stall
@@ -1411,7 +1401,9 @@ fn build_introspect_snapshot_with_tool_admission(
             &state.step_recorder,
             state.current_run_id.as_deref(),
         ),
-        circuit_breaker,
+        // This field represents the bridge breaker. The loop's observation
+        // counts are not bridge failures and must not be projected as such.
+        circuit_breaker: None,
         thinking: Some(state.thinking.clone()),
     };
 
@@ -5546,15 +5538,6 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
             state,
             provider_recovery_tool_record_floor,
         );
-        if state.stall.turn_sigs.len() > tool_round_floor
-            && !matches!(tool_phase_control, TurnToolPhaseControl::Return(_))
-        {
-            super::execution_phase::observe_settled_tool_round(
-                state,
-                provider_recovery_tool_record_floor,
-            );
-        }
-
         // ── Harness: PostToolBatch — Block/Pause halts session ──
         #[cfg(feature = "harness")]
         if harness_has_tool_batch && !harness_blocked_tools {
@@ -5589,7 +5572,11 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
 
         // ── Harness: PostTurn — Block/Pause halts session ──
         #[cfg(feature = "harness")]
-        match harness_at!(&state.harness, astra_harness::HookPoint::PostTurn, state) {
+        let resume_same_iteration = match harness_at!(
+            &state.harness,
+            astra_harness::HookPoint::PostTurn,
+            state
+        ) {
             astra_harness::HookVerdict::Block { reason } => {
                 tracing::warn!(reason = %reason, "harness blocked session at PostTurn");
                 set_harness_interruption(
@@ -5612,9 +5599,7 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
                         "harness pause recovery limit exceeded at PostTurn; forcing text-only finalization"
                     );
                     force_text_only_harness_finalization(state, &reason);
-                    if !matches!(tool_phase_control, TurnToolPhaseControl::WaitForInput(_)) {
-                        continue;
-                    }
+                    !matches!(tool_phase_control, TurnToolPhaseControl::WaitForInput(_))
                 } else {
                     tracing::info!(
                         count = harness_pause_recovery_count,
@@ -5623,10 +5608,25 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
                     );
                     state.push_volatile(VolatileKind::HarnessBoundary, reason);
                     apply_harness_pause_recovery_threshold(state, recovery_threshold);
+                    false
                 }
-                // Fall through to continue the loop
             }
-            astra_harness::HookVerdict::Continue => {}
+            astra_harness::HookVerdict::Continue => false,
+        };
+        #[cfg(not(feature = "harness"))]
+        let resume_same_iteration = false;
+
+        if state.stall.turn_sigs.len() > tool_round_floor
+            && (resume_same_iteration
+                || !matches!(tool_phase_control, TurnToolPhaseControl::Return(_)))
+        {
+            super::execution_phase::observe_settled_tool_round(
+                state,
+                provider_recovery_tool_record_floor,
+            );
+        }
+        if resume_same_iteration {
+            continue;
         }
 
         match tool_phase_control {
@@ -16060,6 +16060,12 @@ mod parallel_execution_tests {
             assert_eq!(state.stall.turn_sigs.len(), tool_rounds);
             assert_eq!(state.stall.circuit_breaker.rounds_completed(), tool_rounds);
             assert_eq!(state.llm_rounds_completed as usize, tool_rounds + 2);
+            let snapshot = build_introspect_snapshot(&state, String::new(), None);
+            assert!(snapshot.circuit_breaker.is_none());
+            assert!(
+                !astra_turn_core::introspect::render_stall_state(&snapshot)
+                    .contains("Bridge Circuit Breaker")
+            );
             let repeated = host
                 .executed_volatile
                 .iter()
@@ -16188,6 +16194,72 @@ mod parallel_execution_tests {
                 sink.clone() as Arc<dyn SnapshotSink>,
             );
             (state, sink, trace)
+        }
+
+        #[tokio::test]
+        async fn harness_recovery_precedes_the_settled_round_observation() {
+            struct PauseFourthTurn(std::sync::atomic::AtomicUsize);
+            impl HarnessKernel for PauseFourthTurn {
+                fn snapshot(&self) -> Option<astra_harness::RuntimeSnapshot> {
+                    None
+                }
+
+                fn on_record(&self, record: &DecisionRecord) -> HookVerdict {
+                    if record.point == HookPoint::PostTurn
+                        && self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 3
+                    {
+                        HookVerdict::Pause {
+                            reason: "recover before observing the round".into(),
+                            recovery_threshold: None,
+                        }
+                    } else {
+                        HookVerdict::Continue
+                    }
+                }
+            }
+
+            let (mut state, sink, _trace) = setup_harness_state(HarnessLimits::default(), 10);
+            state.harness = crate::turn::harness_adapter::HarnessSlot::new(
+                Arc::new(PauseFourthTurn(std::sync::atomic::AtomicUsize::new(0))),
+                sink as Arc<dyn SnapshotSink>,
+            );
+            state.stall.circuit_breaker =
+                astra_turn_core::loop_circuit_breaker::LoopCircuitBreaker::new(
+                    astra_turn_core::loop_circuit_breaker::BreakerConfig {
+                        stall_threshold: 100,
+                        repetition_threshold: 100,
+                        read_only_stall_threshold: 4,
+                        ..Default::default()
+                    },
+                );
+            let mut host = MockHost::new(
+                (0..4)
+                    .map(|index| {
+                        let mut result = make_edge_tool_with_args(
+                            "read_file",
+                            json!({"path": format!("/tmp/observation-{index}")}),
+                            "evidence",
+                        );
+                        result.request_id = format!("read-{index}");
+                        edge_tool_result(vec![result], 100, 20, Some(50))
+                    })
+                    .chain(std::iter::once(text_result("done", 100, 20, Some(50))))
+                    .collect(),
+            )
+            .with_valid_tools(&["read_file"]);
+
+            run_agentic_loop_with_host(&mut host, &mut state)
+                .await
+                .expect("harness recovery continues the task");
+            assert_eq!(state.final_text, "done");
+            assert_eq!(state.stall.circuit_breaker.rounds_completed(), 4);
+            assert_eq!(state.stall.introspection_count, 0);
+            assert!(
+                host.executed_volatile
+                    .iter()
+                    .flatten()
+                    .all(|entry| { entry.payload["signal"] != "read_only_streak" })
+            );
         }
 
         // ── E2E 1: Budget verifier blocks loop on turn limit ────────────

@@ -8,7 +8,7 @@
 //!
 //! | Method | Purpose |
 //! |--------|---------|
-//! | `enrich_snapshot()` | Add live alerts/circuit state without rewriting canonical feedback |
+//! | `enrich_snapshot()` | Add live alerts without rewriting canonical feedback |
 //! | `local_reflect_from_snapshot()` | Local reflect text from the authoritative runtime snapshot |
 //! | `build_live_metrics()` | Return a pure-data `LiveMetrics` struct |
 //!
@@ -26,8 +26,8 @@
 
 use astra_core::ObservationFacet;
 use astra_turn_core::introspect::{
-    CircuitBreakerSnapshot, IntrospectSnapshot, prompt_cache_fresh_input_tokens,
-    prompt_cache_read_share_pct, prompt_cache_stable_prefix_tokens, turn_budget_label,
+    IntrospectSnapshot, prompt_cache_fresh_input_tokens, prompt_cache_read_share_pct,
+    prompt_cache_stable_prefix_tokens, turn_budget_label,
 };
 
 use super::providers::{LiveRuntimeProvider, SessionStateProvider};
@@ -59,8 +59,6 @@ pub struct LiveMetrics {
     pub turns_remaining: u32,
     pub budget_max: u32,
     pub circuit_breaker_state: String,
-    pub circuit_breaker_failures: u64,
-    pub circuit_breaker_consecutive_failures: u64,
     pub phase_label: &'static str,
     pub alerts: Vec<String>,
 }
@@ -95,8 +93,6 @@ impl InspectionService<'_> {
             turns_remaining: self.session.remaining_turns(),
             budget_max: self.session.max_turns(),
             circuit_breaker_state: cb_state.to_string(),
-            circuit_breaker_failures: 0,             // filled by caller
-            circuit_breaker_consecutive_failures: 0, // filled by caller
             phase_label: self.session.current_phase_label(),
             alerts,
         }
@@ -111,16 +107,6 @@ impl InspectionService<'_> {
     pub fn enrich_snapshot(&self, snapshot: &mut IntrospectSnapshot) {
         let metrics = self.build_live_metrics();
         snapshot.alerts.extend(metrics.alerts);
-
-        // Circuit breaker enrichment (only if caller didn't already set it).
-        if snapshot.circuit_breaker.is_none() {
-            snapshot.circuit_breaker = Some(CircuitBreakerSnapshot {
-                state: metrics.circuit_breaker_state,
-                failure_count: metrics.circuit_breaker_failures,
-                success_count: 0,
-                consecutive_failures: metrics.circuit_breaker_consecutive_failures,
-            });
-        }
     }
 }
 
@@ -266,7 +252,7 @@ mod tests {
     use super::*;
     use crate::turn::agentic_loop::host::{self, AgenticLoopState};
     use crate::turn::local_provider::LocalSessionProvider;
-    use astra_turn_core::introspect::IntrospectSnapshot;
+    use astra_turn_core::introspect::{CircuitBreakerSnapshot, IntrospectSnapshot};
 
     fn sample_frame(
         session_turn: u32,
@@ -361,7 +347,7 @@ mod tests {
             let mut snapshot = IntrospectSnapshot::default();
             svc.enrich_snapshot(&mut snapshot);
             assert!(snapshot.runtime_feedback.is_none());
-            assert!(snapshot.circuit_breaker.is_some());
+            assert!(snapshot.circuit_breaker.is_none());
         });
     }
 
