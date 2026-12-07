@@ -10407,7 +10407,6 @@ pub(crate) async fn run_tui_session(
                             }
                         };
                         login_retired_memory = Some((previous_auth.clone(), previous_memory));
-                        let previous_owner = astra_services::local_owner_scope();
                         if external_skill_discovery_pending {
                             external_skill_discovery.abort();
                             let _ = (&mut external_skill_discovery).await;
@@ -10443,22 +10442,7 @@ pub(crate) async fn run_tui_session(
                                 let _ = tx.send(progress);
                                 Ok(())
                             }), false).await;
-                            // Settle any published owner even if callback completion failed.
-                            // An unpublished/cancelled exchange drops the unused finalizer.
-                            let mut identity = retirement.finish_browser(&previous_owner, uc, &api).await?;
-                            let warning = match login {
-                                Ok(warning) => warning,
-                                Err(error) if previous_auth.is_current() => return Err(error),
-                                Err(_) => {
-                                    tracing::warn!(reason = "published_login_completion_unconfirmed", "browser login reported an error after identity publication");
-                                    Some("Sign-in was saved, but browser completion was not confirmed. Retry /login if the new connection is unavailable.")
-                                }
-                            };
-                            if let Some(warning) = warning {
-                                let notice = identity.retirement_notice.get_or_insert_with(String::new);
-                                if !notice.is_empty() { notice.push(' '); }
-                                notice.push_str(warning);
-                            }
+                            let identity = retirement.settle_browser_login(&previous_auth, uc, &api, login).await?;
                             Ok(LoginEffect::Completed { uc, identity })
                         });
                     }

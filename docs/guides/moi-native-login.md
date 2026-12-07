@@ -62,7 +62,10 @@ If browser sign-in is cancelled or times out while exchanging the authorization
 code, Astra briefly waits for that exchange and attempts to revoke a grant it
 receives. If the outcome cannot be confirmed, the existing local sign-in is
 preserved. Contact your administrator to check for an unused Astra CLI
-authorization before signing in again. Astra does not resend the original code.
+authorization before signing in again. If the CLI could not connect to UC at
+all, restore connectivity and sign in again. After a successful replacement,
+a revocation warning lists the previous issuer, subject and session ID so an
+administrator can identify that specific session.
 
 ## Sign in from a headless terminal
 

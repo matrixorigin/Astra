@@ -88,7 +88,7 @@ pub(crate) async fn browser_login(
     method: LoginMethod,
     observer: LoginObserver,
     terminal_workspace_prompt: bool,
-) -> Result<Option<&'static str>, String> {
+) -> Result<Option<String>, String> {
     browser_login_with_launcher(
         api,
         profile,
@@ -107,7 +107,7 @@ pub(crate) async fn browser_login_with_launcher(
     observer: LoginObserver,
     terminal_workspace_prompt: bool,
     launch: impl AsyncFnOnce(String) -> Result<(), String>,
-) -> Result<Option<&'static str>, String> {
+) -> Result<Option<String>, String> {
     match method {
         LoginMethod::Uc(discovery) => {
             crate::cli::native_auth::require_no_environment_bearer()?;
@@ -963,6 +963,38 @@ impl SessionAuthRetirement {
             self.retire_runtime().await;
         }
         result
+    }
+
+    pub(crate) async fn settle_browser_login(
+        self,
+        previous: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
+        uc: bool,
+        api: &astra_thin_client::ThinClient,
+        login: Result<Option<String>, String>,
+    ) -> Result<BrowserIdentity, String> {
+        // Callback delivery can fail after credentials were committed. Always
+        // settle the published identity before deciding which result to show.
+        let identity = self.finish_browser(&previous.owner_scope, uc, api).await;
+        let warning = match login {
+            Ok(warning) => warning,
+            Err(error) if previous.is_current() => return Err(error),
+            Err(_) => {
+                tracing::warn!(
+                    reason = "published_login_completion_unconfirmed",
+                    "browser login reported an error after identity publication"
+                );
+                Some("Sign-in was saved, but browser completion was not confirmed. Retry /login if the new connection is unavailable.".into())
+            }
+        };
+        let mut identity = identity?;
+        if let Some(warning) = warning {
+            let notice = identity.retirement_notice.get_or_insert_with(String::new);
+            if !notice.is_empty() {
+                notice.push(' ');
+            }
+            notice.push_str(&warning);
+        }
+        Ok(identity)
     }
 
     /// Browser publication is the first point at which a changed owner is known.

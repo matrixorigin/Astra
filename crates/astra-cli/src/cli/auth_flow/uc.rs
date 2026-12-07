@@ -122,7 +122,7 @@ pub(crate) async fn login_with_observer(
     observer: super::LoginObserver,
     terminal_workspace_prompt: bool,
     launch: impl AsyncFnOnce(String) -> Result<(), String>,
-) -> Result<Option<&'static str>, String> {
+) -> Result<Option<String>, String> {
     let store = NativeStore::new()?;
     store.prepare_for_login()?;
     let LoginDiscovery {
@@ -389,7 +389,13 @@ async fn exchange_code(
         ])
         .send()
         .await
-        .map_err(|_| TOKEN_UNCONFIRMED)?;
+        .map_err(|error| {
+            if error.is_connect() && !error.is_timeout() {
+                "Could not connect to UC to exchange the authorization code. Check your connection and sign in again."
+            } else {
+                TOKEN_UNCONFIRMED
+            }
+        })?;
     if response.status().is_success() {
         return read_login_tokens(response).await;
     }
@@ -547,7 +553,15 @@ async fn controlled_write<T: Send + 'static>(
 struct PublishedLogin {
     session: NativeSession,
     bootstrap: MoiBootstrap,
-    warning: Option<&'static str>,
+    warning: Option<String>,
+}
+
+// Never render a partial identifier as if it named a revocation target.
+fn revocation_identifier(value: &str) -> String {
+    if value.len() > 2048 {
+        return "[too long to display]".into();
+    }
+    value.escape_default().to_string()
 }
 
 async fn publish_prepared_login(
@@ -591,9 +605,12 @@ async fn publish_prepared_login(
         && !revoke_with_deadline(&old.environment, &old.refresh_token).await
     {
         tracing::warn!("previous UC authorization revocation unconfirmed");
-        warning = Some(
-            "Your new sign-in was saved. UC could not confirm revocation. Ask your administrator to check and revoke the previous Astra CLI authorization, which may still be active.",
-        );
+        warning = Some(format!(
+            "Your new sign-in was saved. Ask your administrator to check and revoke the previous Astra CLI authorization (issuer={}, subject={}, session={}). UC could not confirm its revocation.",
+            revocation_identifier(&old.environment.issuer),
+            revocation_identifier(&old.subject),
+            revocation_identifier(&old.session_id),
+        ));
     }
     Ok(PublishedLogin {
         session: committed.session,
@@ -856,11 +873,11 @@ mod tests {
             .await
             .unwrap();
         assert!(tokio::time::Instant::now() > deadline);
-        assert!(
-            published
-                .warning
-                .is_some_and(|warning| warning.contains("previous Astra CLI authorization"))
-        );
+        let warning = published.warning.expect("old session revocation timed out");
+        assert!(warning.contains(&format!(
+            "issuer={issuer}, subject=user, session=old-session"
+        )));
+        assert!(!warning.contains("new-session"));
         let published = published.session;
         assert_ne!(published.generation, old.generation);
         assert_eq!(store.current().unwrap().generation, published.generation);

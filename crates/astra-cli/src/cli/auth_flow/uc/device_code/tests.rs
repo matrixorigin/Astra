@@ -569,7 +569,11 @@ async fn browser_login_requests_offline_scope_only_when_uc_advertises_it() {
 // fails the test directly, even if login is still waiting for a connection.
 async fn deliver_browser_code(authorization: tokio::sync::oneshot::Receiver<String>) {
     let raw = authorization.await.expect("login must launch the browser");
-    let url = url::Url::parse(&raw).unwrap();
+    deliver_browser_url(&raw).await;
+}
+
+async fn deliver_browser_url(raw: &str) {
+    let url = url::Url::parse(raw).unwrap();
     let query: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
     let mut callback = url::Url::parse(&query["redirect_uri"]).unwrap();
     callback
@@ -585,6 +589,99 @@ async fn deliver_browser_code(authorization: tokio::sync::oneshot::Receiver<Stri
         .await
         .expect("loopback callback must reach Astra");
     assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn first_workbench_login_distinguishes_refused_and_unconfirmed_exchanges() {
+    use crate::cli::auth_flow::SessionAuthRetirement;
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    let _home = crate::test_utils::HomeGuard::temp();
+    let _auth = crate::test_utils::ProcessEnvGuard::remove("MOI_AUTH_DIR");
+    for refused in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let issuer = format!("{origin}/realms/test");
+        let metadata = serde_json::json!({
+            "issuer": issuer, "authorization_endpoint": format!("{origin}/authorize"),
+            "token_endpoint": format!("{issuer}/protocol/openid-connect/token"),
+            "revocation_endpoint": format!("{issuer}/protocol/openid-connect/revoke"),
+            "jwks_uri": format!("{issuer}/protocol/openid-connect/certs"),
+            "astra_cli_offline_access_supported": true
+        });
+        let app = Router::new()
+            .route(
+                "/realms/test/.well-known/openid-configuration",
+                get(move || async move { ([("connection", "close")], Json(metadata)) }),
+            )
+            .route(
+                "/realms/test/protocol/openid-connect/token",
+                post(|| async { "{" }),
+            );
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap()
+        });
+        let api = astra_thin_client::ThinClient::new(&origin, None).unwrap();
+        let previous = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+        let retirement = SessionAuthRetirement {
+            runtime: None,
+            finalization: None,
+        };
+        let discovery = UcDiscovery {
+            issuer,
+            client_id: "astra-cli".into(),
+            moi_api_url: origin,
+            scope: "openid profile email astra:user aistudio:user".into(),
+            resource: "astra-api".into(),
+        };
+        let (browser, authorization) = tokio::sync::oneshot::channel();
+        let login = super::super::login_with_observer(
+            &api,
+            discovery,
+            std::sync::Arc::new(|_| Ok(())),
+            false,
+            async |raw| {
+                browser.send(raw).unwrap();
+                Ok(())
+            },
+        );
+        let callback = async {
+            let raw = authorization.await.unwrap();
+            if refused {
+                let _ = stop.send(());
+                server.await.unwrap();
+                deliver_browser_url(&raw).await;
+            } else {
+                deliver_browser_url(&raw).await;
+                let _ = stop.send(());
+                server.await.unwrap();
+            }
+        };
+        // Only withdraw the issuer after discovery/authorization have succeeded.
+        let (result, ()) = tokio::join!(login, callback);
+        let error = retirement
+            .settle_browser_login(&previous, true, &api, result)
+            .await
+            .err()
+            .expect("first sign-in must fail");
+        if refused {
+            assert!(
+                error.contains("Check your connection and sign in again"),
+                "{error}"
+            );
+        } else {
+            assert_eq!(error, super::super::TOKEN_UNCONFIRMED);
+        }
+    }
 }
 
 #[tokio::test]

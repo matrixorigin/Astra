@@ -36,8 +36,8 @@ async fn journey(scenario: Scenario) {
     let server = MockServer::start().await;
     let origin = server.uri();
     let issuer = format!("{origin}/realms/test");
-    let environment = Environment {
-        issuer: issuer.clone(),
+    let environment_for = |issuer: &str| Environment {
+        issuer: issuer.to_owned(),
         astra_url: origin.clone(),
         moi_url: origin.clone(),
         authorization_endpoint: format!("{origin}/authorize"),
@@ -45,13 +45,19 @@ async fn journey(scenario: Scenario) {
         revocation_endpoint: format!("{issuer}/protocol/openid-connect/revoke"),
         jwks_uri: format!("{issuer}/protocol/openid-connect/certs"),
     };
+    let environment = environment_for(&issuer);
+    let previous_issuer = if scenario == Scenario::RevokePreviousFailure {
+        format!("{origin}/realms/previous")
+    } else {
+        issuer.clone()
+    };
     let home = tempfile::tempdir().unwrap();
     let auth = home.path().join("auth");
     let store = NativeStore::with_directory(auth.clone());
     store.prepare_for_login().unwrap();
     store
         .publish(NativeSession {
-            environment: environment.clone(),
+            environment: environment_for(&previous_issuer),
             generation: String::new(),
             subject: "previous-user".into(),
             session_id: "old-session".into(),
@@ -202,7 +208,10 @@ async fn journey(scenario: Scenario) {
         }))).mount(&server).await;
     let revocations = revoked.clone();
     Mock::given(method("POST"))
-        .and(path("/realms/test/protocol/openid-connect/revoke"))
+        .and(path(
+            url::Url::parse(&previous_issuer).unwrap().path().to_owned()
+                + "/protocol/openid-connect/revoke",
+        ))
         .respond_with(move |request: &wiremock::Request| {
             let parsed = url::form_urlencoded::parse(&request.body)
                 .into_owned()
@@ -362,7 +371,10 @@ async fn journey(scenario: Scenario) {
         if scenario == Scenario::RevokePreviousFailure {
             assert!(
                 output.contains("previous Astra CLI authorization")
-                    && output.contains("administrator"),
+                    && output.contains("administrator")
+                    && output.contains(&format!("issuer={previous_issuer}"))
+                    && output.contains("subject=previous-user")
+                    && output.contains("session=old-session"),
                 "{output}"
             );
         }
@@ -381,7 +393,8 @@ async fn journey(scenario: Scenario) {
         ) {
             assert!(
                 output.contains("remote sign-in outcome could not be confirmed")
-                    && output.contains("administrator"),
+                    && output.contains("administrator")
+                    && !output.contains("session=old-session"),
                 "{output}"
             );
             assert!(revoked.lock().unwrap().is_empty());
