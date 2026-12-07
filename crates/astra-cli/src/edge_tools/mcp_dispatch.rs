@@ -7,45 +7,49 @@ use serde_json::Value;
 
 use super::{ToolExecutionOutcome, ToolExecutor};
 
-fn acknowledged_mcp_error_outcome(error: &astra_mcp::McpError) -> ToolExecutionOutcome {
-    let mut outcome = ToolExecutionOutcome::error(format!("Error: {error}"));
+fn acknowledged_mcp_error_outcome(
+    detail: String,
+    error: &astra_mcp::McpError,
+    may_have_effects: bool,
+) -> ToolExecutionOutcome {
+    let mut outcome = ToolExecutionOutcome::error(detail);
     let mut fields = serde_json::Map::from_iter([
         (
             "dispatch_certainty".into(),
             Value::String("dispatched".into()),
         ),
         ("execution_fact".into(), Value::String("failed".into())),
-        ("side_effects_maybe".into(), Value::Bool(false)),
+        ("side_effects_maybe".into(), Value::Bool(may_have_effects)),
     ]);
-    if let astra_mcp::McpError::Service(rmcp::ServiceError::McpError(rpc_error)) = error {
-        let kind = match rpc_error.code {
-            rmcp::model::ErrorCode::INVALID_PARAMS => astra_core::ErrorKind::ToolInvalidArgs,
-            rmcp::model::ErrorCode::METHOD_NOT_FOUND => astra_core::ErrorKind::ToolNotFound,
-            rmcp::model::ErrorCode::INVALID_REQUEST | rmcp::model::ErrorCode::PARSE_ERROR => {
-                astra_core::ErrorKind::InvalidRequest
-            }
-            _ => astra_core::ErrorKind::Unknown,
-        };
+    if let Some(code) = error.json_rpc_code() {
+        let kind = astra_mcp::json_rpc_error_kind(code);
         fields.insert("error_kind".into(), Value::String(kind.as_str().into()));
         fields.insert(
-            "mcp_rpc_error".into(),
-            serde_json::to_value(rpc_error).expect("MCP error is serializable"),
+            "retryable".into(),
+            Value::Bool(!may_have_effects && kind.is_retryable()),
         );
     }
     outcome.tool_result_fields = Some(fields);
     outcome
 }
 
-fn mcp_result_to_tool_outcome(result: astra_mcp::McpToolCallResult) -> ToolExecutionOutcome {
+fn mcp_result_to_tool_outcome(
+    result: astra_mcp::McpToolCallResult,
+    may_have_effects: bool,
+) -> ToolExecutionOutcome {
     let workspace_effect_settled = result.workspace_effect_is_settled();
+    let (result, truncated) = result.project_for_delivery();
     let mut fields = serde_json::Map::new();
     if let Some(content) = result.structured_content {
-        fields.insert("mcp_structured_content".to_string(), content);
-    }
-    if let Some(metadata) = result.protocol_metadata {
-        fields.insert("mcp_protocol_metadata".to_string(), metadata);
+        fields.insert("structuredContent".to_string(), content);
+        if truncated {
+            fields.insert("structuredContentTruncated".into(), Value::Bool(true));
+        }
     }
     fields.insert("mcp_call_dispatched".to_string(), Value::Bool(true));
+    if result.is_error {
+        fields.insert("side_effects_maybe".into(), Value::Bool(may_have_effects));
+    }
     fields.insert(
         "workspace_effect_settled".to_string(),
         Value::Bool(workspace_effect_settled),
@@ -117,15 +121,17 @@ impl ToolExecutor {
         // server did not apply the operation. Reconnect may restore the server
         // for later invocations, but must never replay this invocation.
         let mut outcome = match prepared.call(args.clone(), None).await {
-            Ok(result) => {
-                mcp_result_to_tool_outcome(astra_mcp::extract_tool_call_result_with_limit(
+            Ok(result) => mcp_result_to_tool_outcome(
+                astra_mcp::extract_tool_call_result_with_limit(
                     &result,
                     crate::mcp_client::MAX_RESULT_CONTENT_LENGTH,
-                ))
-            }
+                ),
+                prepared.policy().effect != astra_turn_types::ResolvedToolEffect::ReadOnly,
+            ),
             Err(e) => {
+                let detail = astra_mcp::format_service_error(&e);
                 let error = astra_mcp::McpError::Service(e);
-                if error.side_effects_maybe() {
+                let mut outcome = if error.outcome_unknown() {
                     if !error.provider_acknowledged() {
                         let mut mgr = manager_arc.write().await;
                         // Another caller may already have replaced this connection.
@@ -143,7 +149,7 @@ impl ToolExecutor {
                         }
                     }
                     let mut outcome = ToolExecutionOutcome::error(format!(
-                        "Error: MCP tool '{original_name}' on server '{server_name}' has an unknown outcome ({error}). Check the server state before deciding whether to call it again."
+                        "Error: MCP tool '{original_name}' on server '{server_name}' has an unknown outcome ({detail}). Check the server state before deciding whether to call it again."
                     ));
                     outcome.tool_result_fields = Some(serde_json::Map::from_iter([
                         (
@@ -152,7 +158,17 @@ impl ToolExecutor {
                                 astra_core::ErrorKind::ToolOutcomeUnknown.as_str().into(),
                             ),
                         ),
-                        ("dispatch_certainty".into(), Value::String("unknown".into())),
+                        (
+                            "dispatch_certainty".into(),
+                            Value::String(
+                                if error.provider_acknowledged() {
+                                    "dispatched"
+                                } else {
+                                    "unknown"
+                                }
+                                .into(),
+                            ),
+                        ),
                         ("execution_fact".into(), Value::String("unknown".into())),
                         ("side_effects_maybe".into(), Value::Bool(true)),
                         ("retryable".into(), Value::Bool(false)),
@@ -161,8 +177,19 @@ impl ToolExecutor {
                     outcome
                 } else {
                     // A JSON-RPC error is an acknowledgement, not a lost result.
-                    acknowledged_mcp_error_outcome(&error)
+                    acknowledged_mcp_error_outcome(
+                        detail,
+                        &error,
+                        prepared.policy().effect != astra_turn_types::ResolvedToolEffect::ReadOnly,
+                    )
+                };
+                if let Some(code) = error.json_rpc_code() {
+                    outcome
+                        .tool_result_fields
+                        .get_or_insert_with(Default::default)
+                        .insert("mcp_rpc_error".into(), serde_json::json!({"code": code}));
                 }
+                outcome
             }
         };
         outcome
@@ -304,20 +331,31 @@ mod tests {
 
     #[test]
     fn mcp_status_is_preserved_independently_of_result_text() {
-        let successful = super::mcp_result_to_tool_outcome(astra_mcp::McpToolCallResult {
-            output: "Error: this is successful server-provided content".to_string(),
-            structured_content: None,
-            protocol_metadata: None,
-            is_error: false,
-        });
+        let successful = super::mcp_result_to_tool_outcome(
+            astra_mcp::McpToolCallResult {
+                output: "Error: this is successful server-provided content".to_string(),
+                structured_content: None,
+                protocol_metadata: None,
+                is_error: false,
+            },
+            false,
+        );
         assert!(!successful.is_error);
 
-        let failed = super::mcp_result_to_tool_outcome(astra_mcp::McpToolCallResult {
-            output: r#"{"status":"completed","data":"partial"}"#.to_string(),
-            structured_content: None,
-            protocol_metadata: None,
-            is_error: true,
-        });
+        let failed = super::mcp_result_to_tool_outcome(
+            astra_mcp::McpToolCallResult {
+                output: r#"{"status":"completed","data":"partial"}"#.to_string(),
+                structured_content: None,
+                protocol_metadata: None,
+                is_error: true,
+            },
+            true,
+        );
         assert!(failed.is_error);
+        assert_eq!(
+            failed.tool_result_fields.unwrap()["side_effects_maybe"],
+            true
+        );
+        assert_eq!(failed.output, r#"{"status":"completed","data":"partial"}"#);
     }
 }

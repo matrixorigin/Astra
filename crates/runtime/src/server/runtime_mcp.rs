@@ -375,6 +375,7 @@ fn apply_agent_binding_semantic_read_contract(
 #[error("{detail}")]
 pub(crate) struct AgentBindingMcpRpcError {
     detail: String,
+    json_rpc_code: Option<i64>,
     outcome_unknown: bool,
     timed_out: bool,
     provider_acknowledged: bool,
@@ -382,6 +383,10 @@ pub(crate) struct AgentBindingMcpRpcError {
 }
 
 impl AgentBindingMcpRpcError {
+    pub(crate) fn json_rpc_code(&self) -> Option<i64> {
+        self.json_rpc_code
+    }
+
     pub(crate) fn provider_acknowledged(&self) -> bool {
         self.provider_acknowledged
     }
@@ -390,7 +395,7 @@ impl AgentBindingMcpRpcError {
         self.cancelled_before_dispatch
     }
 
-    pub(crate) fn side_effects_maybe(&self) -> bool {
+    pub(crate) fn outcome_unknown(&self) -> bool {
         self.outcome_unknown
     }
 
@@ -439,6 +444,7 @@ fn agent_binding_mcp_http_client() -> &'static reqwest::Client {
 fn agent_binding_mcp_rpc_error(detail: impl Into<String>) -> AgentBindingMcpRpcError {
     AgentBindingMcpRpcError {
         detail: detail.into(),
+        json_rpc_code: None,
         outcome_unknown: false,
         timed_out: false,
         provider_acknowledged: false,
@@ -453,6 +459,7 @@ pub(crate) fn capability_source_rpc_error(detail: String) -> AgentBindingMcpRpcE
 fn agent_binding_mcp_provider_error(detail: impl Into<String>) -> AgentBindingMcpRpcError {
     AgentBindingMcpRpcError {
         detail: detail.into(),
+        json_rpc_code: None,
         outcome_unknown: false,
         timed_out: false,
         provider_acknowledged: true,
@@ -463,6 +470,7 @@ fn agent_binding_mcp_provider_error(detail: impl Into<String>) -> AgentBindingMc
 fn agent_binding_mcp_timeout_error(detail: impl Into<String>) -> AgentBindingMcpRpcError {
     AgentBindingMcpRpcError {
         detail: detail.into(),
+        json_rpc_code: None,
         outcome_unknown: true,
         timed_out: true,
         provider_acknowledged: false,
@@ -1241,24 +1249,21 @@ fn json_rpc_result(value: Value, request_id: &Value) -> Result<Value, AgentBindi
         ));
     }
     if let Some(error) = value.get("error") {
-        if error.get("code").and_then(Value::as_i64).is_none()
-            || error.get("message").and_then(Value::as_str).is_none()
-        {
+        let Some((code, message)) = error
+            .get("code")
+            .and_then(Value::as_i64)
+            .zip(error.get("message").and_then(Value::as_str))
+        else {
             return Err(agent_binding_mcp_rpc_error(
                 "Agent Binding MCP response has an invalid JSON-RPC error",
             ));
-        }
-        let code = error
-            .get("code")
-            .map(Value::to_string)
-            .unwrap_or_else(|| "unknown".to_string());
-        let message = error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown MCP JSON-RPC error");
-        let mut failure = agent_binding_mcp_provider_error(format!(
-            "Agent Binding MCP JSON-RPC error {code}: {message}"
+        };
+        let mut failure = agent_binding_mcp_provider_error(astra_mcp::format_json_rpc_error(
+            code,
+            message,
+            error.get("data"),
         ));
+        failure.json_rpc_code = Some(code);
         failure.outcome_unknown = error
             .pointer("/data/execution_outcome")
             .and_then(Value::as_str)
@@ -1577,6 +1582,8 @@ fn agent_binding_tool_call_arguments(args: &Value) -> Value {
 fn extract_agent_binding_mcp_tool_result(
     result: &Value,
 ) -> Result<McpToolCallResult, AgentBindingMcpRpcError> {
+    use std::borrow::Cow;
+
     let mut parts = Vec::new();
     let structured_content = result.get("structuredContent").cloned();
     let protocol_metadata = result.get("_meta").cloned();
@@ -1585,26 +1592,16 @@ fn extract_agent_binding_mcp_tool_result(
             if item.get("type").and_then(Value::as_str) == Some("text")
                 && let Some(text) = item.get("text").and_then(Value::as_str)
             {
-                parts.push(text.to_string());
+                parts.push(Cow::Borrowed(text));
                 continue;
             }
-            parts.push(item.to_string());
+            parts.push(Cow::Owned(item.to_string()));
         }
-    } else if let Some(structured) = structured_content.as_ref() {
-        parts.push(structured.to_string());
-    } else if !result.is_null() {
-        parts.push(result.to_string());
+    } else if structured_content.is_none() && !result.is_null() {
+        parts.push(Cow::Owned(result.to_string()));
     }
 
-    let mut text = parts.join("\n");
-    if text.len() > MAX_RESULT_CONTENT_LENGTH {
-        let end = text.floor_char_boundary(MAX_RESULT_CONTENT_LENGTH);
-        text = format!(
-            "{}\n\n[OUTPUT TRUNCATED - exceeded {} char limit]",
-            &text[..end],
-            MAX_RESULT_CONTENT_LENGTH
-        );
-    }
+    let text = astra_mcp::project_result_texts(parts, MAX_RESULT_CONTENT_LENGTH);
 
     let is_error = result
         .get("isError")
@@ -1998,7 +1995,7 @@ impl crate::server::semantic_read_freshness::ProviderSemanticFreshnessSource
                 provider_binding = %self.server_name,
                 native_tool,
                 timed_out = error.is_timeout(),
-                transport_outcome_unknown = error.side_effects_maybe(),
+                transport_outcome_unknown = error.outcome_unknown(),
                 "Agent Binding semantic read freshness preparation failed; executing uncached"
             );
             crate::server::semantic_read_freshness::ProviderSemanticFreshnessSourceError::SourceFailed
@@ -2355,7 +2352,7 @@ mod tests {
             } else {
                 let error = result.unwrap_err();
                 assert!(error.is_timeout());
-                assert!(error.side_effects_maybe());
+                assert!(error.outcome_unknown());
                 assert!(!error.provider_acknowledged);
             }
         }
@@ -2464,7 +2461,7 @@ mod tests {
             .expect("cancellation must settle within its 120-second budget, not the one-hour RPC budget")
             .unwrap_err();
         assert!(error.is_timeout());
-        assert!(error.side_effects_maybe());
+        assert!(error.outcome_unknown());
         assert!(!error.provider_acknowledged);
         server.abort();
     }
@@ -2486,7 +2483,8 @@ mod tests {
                 .expect_err("foreign or malformed response cannot settle this exchange")
                 .after_send(AgentBindingMcpRpcRisk::ToolInvocation);
             assert!(!error.provider_acknowledged);
-            assert!(error.side_effects_maybe());
+            assert_eq!(error.json_rpc_code(), None);
+            assert!(error.outcome_unknown());
         }
         let stream = concat!(
             "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n",
@@ -2500,11 +2498,10 @@ mod tests {
         );
         let matching_error =
             json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32000,"message":"rejected"}});
-        assert!(
-            decode_agent_binding_mcp_rpc_response(&matching_error.to_string(), &id)
-                .unwrap_err()
-                .provider_acknowledged
-        );
+        let error =
+            decode_agent_binding_mcp_rpc_response(&matching_error.to_string(), &id).unwrap_err();
+        assert!(error.provider_acknowledged);
+        assert_eq!(error.json_rpc_code(), Some(-32000));
         // JSON-RPC identity is typed; numeric 1 and string "1" differ.
         assert!(
             decode_agent_binding_mcp_rpc_response(
@@ -2564,12 +2561,12 @@ mod tests {
         let declined = call("declined").await.unwrap_err();
         assert!(declined.provider_acknowledged());
         assert!(!declined.is_timeout());
-        assert!(!declined.side_effects_maybe());
+        assert!(!declined.outcome_unknown());
         assert!(declined.detail.contains("fixture declined"));
         let bad_status = call("unexpected_success").await.unwrap_err();
         assert!(!bad_status.provider_acknowledged());
         assert!(!bad_status.is_timeout());
-        assert!(bad_status.side_effects_maybe());
+        assert!(bad_status.outcome_unknown());
         assert!(bad_status.detail.contains("HTTP 502"));
         server.abort();
     }
@@ -2596,7 +2593,7 @@ mod tests {
                 .await
                 .unwrap_err();
                 assert_eq!(error.provider_acknowledged, matching);
-                assert_eq!(error.side_effects_maybe(), !matching);
+                assert_eq!(error.outcome_unknown(), !matching);
                 server.abort();
             }
         }
@@ -2619,7 +2616,7 @@ mod tests {
         .await
         .unwrap_err();
         disconnected.await.unwrap();
-        assert!(error.side_effects_maybe());
+        assert!(error.outcome_unknown());
         assert!(!error.provider_acknowledged);
     }
 
@@ -2728,7 +2725,7 @@ mod tests {
             } else {
                 let error =
                     result.expect_err("stale settlement cannot discharge current execution");
-                assert!(error.side_effects_maybe());
+                assert!(error.outcome_unknown());
                 assert!(!error.provider_acknowledged);
             }
             assert_eq!(cancel_count.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -2760,7 +2757,7 @@ mod tests {
     fn agent_binding_timeout_preserves_unknown_outcome_evidence() {
         let error = agent_binding_mcp_timeout_error("timed out");
 
-        assert!(error.side_effects_maybe());
+        assert!(error.outcome_unknown());
         assert!(error.is_timeout());
     }
 
@@ -2808,7 +2805,7 @@ mod tests {
                         .unwrap_err();
                     assert!(!error.to_string().contains(reference));
                     assert!(!error.to_string().contains(&endpoint));
-                    assert_eq!(error.side_effects_maybe(), effectful && raw_error);
+                    assert_eq!(error.outcome_unknown(), effectful && raw_error);
                     assert_eq!(error.provider_acknowledged, !raw_error);
                 }
             }
@@ -2874,15 +2871,15 @@ mod tests {
         let prepare_timeout = agent_binding_mcp_timeout_error("timed out")
             .after_send(AgentBindingMcpRpcRisk::SideEffectFree);
         assert!(prepare_timeout.is_timeout());
-        assert!(!prepare_timeout.side_effects_maybe());
+        assert!(!prepare_timeout.outcome_unknown());
 
         let malformed_tool_response = agent_binding_mcp_rpc_error("malformed response")
             .after_send(AgentBindingMcpRpcRisk::ToolInvocation);
-        assert!(malformed_tool_response.side_effects_maybe());
+        assert!(malformed_tool_response.outcome_unknown());
 
         let acknowledged_provider_error = agent_binding_mcp_provider_error("rejected")
             .after_send(AgentBindingMcpRpcRisk::ToolInvocation);
-        assert!(!acknowledged_provider_error.side_effects_maybe());
+        assert!(!acknowledged_provider_error.outcome_unknown());
     }
 
     #[test]
@@ -2968,14 +2965,14 @@ mod tests {
         let error = decode_agent_binding_mcp_rpc_response(r#"{"jsonrpc":"2.0","id":"call","error":{"code":-32000,"message":"cannot confirm","data":{"execution_outcome":"unknown"}}}"#, &json!("call"))
             .unwrap_err().after_send(AgentBindingMcpRpcRisk::ToolInvocation);
         assert!(error.provider_acknowledged);
-        assert!(error.side_effects_maybe());
+        assert!(error.outcome_unknown());
         let rejected = decode_agent_binding_mcp_rpc_response(
             r#"{"jsonrpc":"2.0","id":"call","error":{"code":-32000,"message":"denied"}}"#,
             &json!("call"),
         )
         .unwrap_err()
         .after_send(AgentBindingMcpRpcRisk::ToolInvocation);
-        assert!(!rejected.side_effects_maybe());
+        assert!(!rejected.outcome_unknown());
     }
 
     #[test]
@@ -3013,7 +3010,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert_eq!(error.side_effects_maybe(), uncertain);
+            assert_eq!(error.outcome_unknown(), uncertain);
             assert!(error.detail.contains("byte budget"));
         }
         server.abort();
@@ -3064,7 +3061,7 @@ mod tests {
         .await
         .expect_err("side-effect-free preparation must honor its deadline");
         assert!(prepare.is_timeout());
-        assert!(!prepare.side_effects_maybe());
+        assert!(!prepare.outcome_unknown());
 
         let tool_call = post_agent_binding_mcp_rpc_with_risk(
             &endpoint,
@@ -3076,7 +3073,7 @@ mod tests {
         .await
         .expect_err("tool invocation must honor its deadline");
         assert!(tool_call.is_timeout());
-        assert!(tool_call.side_effects_maybe());
+        assert!(tool_call.outcome_unknown());
         server.abort();
     }
 
@@ -3601,7 +3598,7 @@ mod tests {
             )
             .await
             .expect_err("pre-cancelled call must not dispatch");
-        assert!(!pre_cancelled.side_effects_maybe());
+        assert!(!pre_cancelled.outcome_unknown());
 
         for invalid_tool_call_id in ["", " \t"] {
             let missing_identity_error = bundle
@@ -3963,6 +3960,33 @@ mod tests {
             result.protocol_metadata,
             Some(json!({"requestId": "request-1"}))
         );
+
+        for raw in [
+            json!({"content":[],"structuredContent":{"field":"operation"},"isError":true}),
+            json!({"structuredContent":{"field":"operation"},"isError":true}),
+        ] {
+            let result = extract_agent_binding_mcp_tool_result(&raw).unwrap();
+            let astra_turn_types::ProviderCallOutcome::ToolFailure(payload) =
+                result.into_provider_outcome()
+            else {
+                panic!("provider failure must remain a tool failure");
+            };
+            assert_eq!(
+                serde_json::from_str::<Value>(&payload.text).unwrap()["field"],
+                "operation"
+            );
+        }
+
+        let result = extract_agent_binding_mcp_tool_result(&json!({
+            "content":[
+                {"type":"text", "text":json!({"accessToken":"short-secret"}).to_string()},
+                {"type":"text", "text":json!({"password":"another-secret"}).to_string()}
+            ],
+            "isError":true,
+        }))
+        .unwrap();
+        assert!(!result.output.contains("short-secret"));
+        assert!(!result.output.contains("another-secret"));
     }
 
     #[test]
@@ -3982,7 +4006,7 @@ mod tests {
         ] {
             let error = extract_capability_source_result(&invalid)
                 .expect_err("invalid tool acknowledgement cannot succeed");
-            assert!(error.side_effects_maybe());
+            assert!(error.outcome_unknown());
             assert!(!error.provider_acknowledged);
         }
         let result = extract_capability_source_result(&json!({"content":[],"isError":true}))

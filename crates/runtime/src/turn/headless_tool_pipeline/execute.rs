@@ -747,6 +747,21 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                 }
             },
         );
+        if is_err
+            && !outcome_unknown
+            && source_error_kind != Some(astra_core::ErrorKind::ToolOutcomeUnknown)
+            && !source_recovery_evidence.as_ref().is_some_and(|evidence| {
+                evidence.cause == astra_core::ToolFailureCause::OutcomeUnknown
+            })
+            && execution
+                .tool_result_fields
+                .as_ref()
+                .and_then(|fields| fields.get("side_effects_maybe"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            advisories.push("This failed call may have produced partial effects. Check the provider state before repeating a state-changing action.".to_string());
+        }
         // A known nonzero command exit stays an error in the tool response and
         // journal, but supplies no evidence that the shell surface is unhealthy.
         let observed_shell_exit = is_err

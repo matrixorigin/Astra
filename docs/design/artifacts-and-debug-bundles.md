@@ -118,12 +118,16 @@ does not pretty-print or otherwise rewrite those bytes: descriptor hashes,
 byte ranges and recovery windows must all address the same source. Formatting
 belongs to bounded display projections.
 
-The model-facing tool-result reference is `artifact://session/tool-result/result_<sha256>`
+The model receives a bounded sanitized preview together with its tool-result
+artifact reference. The model-facing reference is `artifact://session/tool-result/result_<sha256>`
 (or `guidance_<sha256>` for the separately identified runtime-guidance document).
 The digest addresses a small immutable descriptor manifest in the same
 owner/session-local tool-result store. It covers the producer run, call,
 document kind, byte length and content digest. The reader verifies the manifest
 and then verifies the original payload through the existing bounded reader.
+When complete result delivery is unavailable, the model receives any bounded
+sanitized preview alongside an explicit incomplete-delivery error. The preview
+does not establish a complete result or change the recorded execution outcome.
 Serialized manifests have a 64 KiB metadata bound, enforced before publication
 and by a bounded read before hashing or decoding; payload paging limits remain
 independent. Immutable replay requires a regular file for both payloads and

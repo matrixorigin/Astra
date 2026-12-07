@@ -152,7 +152,7 @@ pub fn build_recovery_message_with_evidence(
         match evidence.cause {
             astra_core::ToolFailureCause::InvalidArguments => {
                 return format!(
-                    "⚠ {tool_name} could not use the supplied arguments or target. Inspect the source error, correct the target or named fields, and make one new call; do not repeat the identical request."
+                    "⚠ {tool_name} reported invalid request parameters. Inspect the source error and tool contract to decide how to correct the request."
                 );
             }
             astra_core::ToolFailureCause::PermissionBoundary => {
@@ -350,9 +350,7 @@ pub fn build_recovery_message_with_evidence(
                     error_str.chars().take(200).collect::<String>()
                 );
                 format!(
-                    "⚠ {} failed with an unclassified tool error. Do NOT retry the identical call. \
-                     Use structured facts first: verify the tool name, required arguments, selected provider/runtime, and workspace preconditions; \
-                     retry only with corrected arguments or switch to a capability-equivalent tool that is visible in the current surface.",
+                    "⚠ {} failed with an unclassified tool error. Inspect the source error and available structured facts to decide how to proceed.",
                     tool_name
                 )
             }
@@ -974,6 +972,24 @@ mod tests {
         );
         assert!(!message.contains("unclassified"), "{message}");
         assert!(!message.contains("provider/runtime"), "{message}");
+    }
+
+    #[test]
+    fn unclassified_tool_error_leaves_recovery_to_the_model() {
+        let evidence = astra_core::ToolFailureEvidence::from_error_kind(ErrorCategory::Unknown);
+        let message = build_recovery_message_with_evidence(
+            "mcp__provider__read",
+            "Service warming up. Try again in 5 seconds.",
+            ErrorCategory::Unknown,
+            &[],
+            Some(&evidence),
+        );
+        assert!(message.contains("Inspect the source error"), "{message}");
+        assert!(!message.contains("Do NOT retry"), "{message}");
+        assert!(
+            !message.contains("retry only with corrected arguments"),
+            "{message}"
+        );
     }
 
     #[test]

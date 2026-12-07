@@ -560,7 +560,21 @@ body consumption, so a cache optimization cannot inherit the provider tool's
 execution timeout. Its timeout is side-effect-free and therefore certain. In
 contrast, transport failure after a real tool request may have been sent is
 `OutcomeUnknown`; an explicit JSON-RPC provider error remains an acknowledged
-failure. Retry policy must preserve that distinction.
+failure, but does not prove that an effectful tool made no changes. MCP's CLI,
+Server, and Agent Binding paths preserve the correlated code and a bounded,
+redacted provider message and error data. Oversized JSON fields are clipped or
+omitted with an explicit notice; small independent fields are considered before
+larger siblings. Structured content is bounded against the existing invocation
+metadata contract, leaving room for runtime facts. Text previews retain safe
+content after redaction, including for oversized JSON and ordinary log lines.
+Model-visible MCP results include both text and structured content when they
+differ; truncated structured content is marked. CLI callbacks carry extracted
+execution facts rather than unused raw protocol metadata. Partial-effect guidance
+is runtime-owned and does not modify the provider result. Invalid parameters are
+classified as such; a missing RPC method and unknown provider codes do not imply
+a missing tool or resource. An explicitly unknown execution outcome still takes
+precedence over retry guidance, regardless of the error code.
+Provider text blocks are redacted before they are joined or clipped.
 
 ## Durable invocation ledger
 
