@@ -75,7 +75,7 @@ fn credential_patterns_for_stream(streaming: bool) -> &'static [CredentialPatter
 
     macro_rules! quoted_secret_key {
         () => {
-            r"(?:password|passwd|secret(?:[_-]?key)?|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?access[_-]?key|authorization|credential)"
+            r"(?:password|passwd|secret(?:[_-]?key)?|[a-z0-9_-]*api[_-]?key|[a-z0-9_-]*access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?access[_-]?key|authorization|credentials?)"
         };
     }
 
@@ -154,7 +154,22 @@ fn credential_patterns_for_stream(streaming: bool) -> &'static [CredentialPatter
                 Some("secret")
             ),
             pat_min!(
+                concat!(
+                    r#"(?i)\\*['"]"#, quoted_secret_key!(),
+                    r#"\\*['"]\s*[=:]\s*(?P<secret>-?[0-9]{{{},}}[0-9.eE+-]*)"#,
+                ),
+                1,
+                "SECRET_ASSIGNMENT",
+                Some("secret")
+            ),
+            pat_min!(
                 r#"(?i)\\*['"]token\\*['"]\s*[=:]\s*\\*['"](?P<secret>[A-Za-z0-9._:/+=-]{{{},}})"#,
+                20,
+                "SECRET_ASSIGNMENT",
+                Some("secret")
+            ),
+            pat_min!(
+                r#"(?i)\\*['"]token\\*['"]\s*[=:]\s*(?P<secret>-?[0-9]{{{},}}[0-9.eE+-]*)"#,
                 20,
                 "SECRET_ASSIGNMENT",
                 Some("secret")
@@ -744,6 +759,153 @@ pub fn credential_json_field_redaction(key: &str, value: &str) -> Option<&'stati
     .then_some(DISPLAY_SECRET_FIELD_MARKER)
 }
 
+// Return the value offset and its known credential key, or an escape offset
+// when the key cannot be identified without decoding the surrounding text.
+fn unparsed_credential_json(text: &str) -> Option<(usize, Option<&str>)> {
+    if !text.contains([':', '=', '\\']) {
+        return None;
+    }
+    static FIELD: OnceLock<Regex> = OnceLock::new();
+    let field = FIELD
+        .get_or_init(|| {
+            Regex::new(
+                r#"(?:"(?P<quoted>[^"\\\r\n]+)"|\b(?P<bare>[\p{L}\p{N}_-]+))\s*[=:]\s*(?P<value>"|[\[{0-9-])"#,
+            )
+            .expect("unparsed JSON field regex")
+        })
+        .captures_iter(text)
+        .find_map(|captures| {
+            let key = captures.name("quoted").or_else(|| captures.name("bare"))?;
+            // A complete value is classified below. This shape admits every
+            // key that could identify a credential before its value is known.
+            is_high_confidence_secret_key(Some(key.as_str()), "01234567890123456789")
+                .then(|| (captures.name("value").expect("field value").start(), Some(key.as_str())))
+        });
+    static ESCAPED_FIELD: OnceLock<Regex> = OnceLock::new();
+    let escaped_prefix = &text[..field.map_or(text.len(), |(index, _)| index)];
+    let escaped_field = ESCAPED_FIELD
+        .get_or_init(|| {
+            Regex::new(r#"\\+"(?P<key>[\p{L}\p{N}_-]+)\\+"\s*[=:]\s*(?P<value>\\+"|[\[{0-9-])"#)
+                .expect("escaped JSON field regex")
+        })
+        .captures_iter(escaped_prefix)
+        .find_map(|captures| {
+            let key = captures.name("key")?.as_str();
+            let possible = is_high_confidence_secret_key(Some(key), "01234567890123456789");
+            // Unconditional ASCII keys already have a shared plaintext
+            // redaction pattern. Conditional or unsupported keys must fail
+            // closed because their escaped value cannot be decoded here.
+            let reserved = key
+                .get(.."_astra_tool_result_".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("_astra_tool_result_"));
+            let value = captures.name("value")?;
+            let scalar = matches!(text.as_bytes()[value.start()], b'\\' | b'-' | b'0'..=b'9');
+            let plaintext_safe = key.is_ascii()
+                && is_high_confidence_secret_key(Some(key), "")
+                && !reserved
+                && scalar;
+            (possible && !plaintext_safe).then(|| (value.start(), None))
+        });
+    let candidate = match (field, escaped_field) {
+        (Some(left), Some(right)) => Some(if left.0 <= right.0 { left } else { right }),
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
+    };
+    // Scan for escapes only before the next field. This keeps repeated
+    // independent fields linear even if a later suffix contains escapes.
+    let prefix = &text[..candidate.map_or(text.len(), |(index, _)| index)];
+    if !prefix.contains('\\') {
+        return candidate;
+    }
+    static ESCAPED_KEY: OnceLock<Regex> = OnceLock::new();
+    static KEY: OnceLock<Regex> = OnceLock::new();
+    static DELIMITER: OnceLock<Regex> = OnceLock::new();
+    let escaped_key = ESCAPED_KEY
+        .get_or_init(|| {
+            Regex::new(r#""(?P<key>(?:\\.|[^"\\\r\n])*?\\.(?:\\.|[^"\\\r\n])*?)"\s*:"#)
+                .expect("JSON key escape regex")
+        })
+        .captures_iter(prefix)
+        .find_map(|captures| {
+            let whole = captures.get(0)?;
+            if whole.start() > 0 && prefix.as_bytes()[whole.start() - 1] == b'\\' {
+                return None;
+            }
+            let key = captures.name("key")?;
+            Some(key.start() + key.as_str().find('\\')?)
+        });
+    let key = KEY
+        .get_or_init(|| {
+            Regex::new(r#"\\u[0-9a-fA-F]{4}(?:[^"\\]|\\[^"])*\\*"\s*:"#)
+                .expect("escaped JSON key regex")
+        })
+        .find(prefix)
+        .map(|matched| matched.start());
+    // An encoded quote, colon, backslash, or bracket can conceal the
+    // boundaries of an embedded key until a surrounding JSON string decodes.
+    let delimiter = DELIMITER
+        .get_or_init(|| {
+            Regex::new(r"\\u00(?:22|3[aA]|5[bBcCdD]|7[bBdD])")
+                .expect("escaped JSON delimiter regex")
+        })
+        .find(prefix)
+        .map(|matched| matched.start());
+    if let Some(index) = escaped_key.into_iter().chain(key).chain(delimiter).min() {
+        Some((index, None))
+    } else {
+        candidate
+    }
+}
+
+/// Redact credential fields in unparsed provider text. A number at the end of
+/// a truncated fragment is not a complete value, even if JSON accepts it.
+pub fn redact_unparsed_credential_json(text: &mut String, input_truncated: bool) -> usize {
+    if unparsed_credential_json(text).is_none() {
+        return 0;
+    }
+    let mut rendered = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let mut count = 0;
+    while let Some((offset, key)) = unparsed_credential_json(&text[cursor..]) {
+        let offset = cursor + offset;
+        rendered.push_str(&text[cursor..offset]);
+        if let Some(key) = key {
+            // Decode one complete field, not the surrounding prose or
+            // later text blocks. Its original key supplies the policy context.
+            let mut stream =
+                serde_json::Deserializer::from_str(&text[offset..]).into_iter::<Value>();
+            if let Some(Ok(mut value)) = stream.next() {
+                let end = offset + stream.byte_offset();
+                if input_truncated && end == text.len() && value.is_number() {
+                    rendered.push_str("[REDACTED:UNPARSED_JSON]");
+                    cursor = end;
+                    count += 1;
+                    continue;
+                }
+                let redacted = redact_credentials_in_json_field(&mut value, key)
+                    + redact_credentials_in_json_with_embedded_json(&mut value);
+                if redacted == 0 {
+                    rendered.push_str(&text[offset..end]);
+                } else {
+                    rendered.push_str(&value.to_string());
+                    count += redacted;
+                }
+                cursor = end;
+                continue;
+            }
+        }
+        rendered.push_str("[REDACTED:UNPARSED_JSON]");
+        cursor = text.len();
+        count += 1;
+        break;
+    }
+    rendered.push_str(&text[cursor..]);
+    if count > 0 {
+        *text = rendered;
+    }
+    count
+}
+
 /// Apply the non-owning display boundary to every string nested in a JSON
 /// value. Callback metadata is extensible, so sanitizing only the top-level
 /// output would leave status/fields usable as a raw secret lane. Object keys
@@ -762,22 +924,21 @@ pub fn redact_credentials_in_json_with_embedded_json(value: &mut Value) -> usize
         match value {
             Value::String(text) => {
                 let input = text.trim();
-                if !input.starts_with(['{', '[', '"']) {
-                    return 0;
+                if input.starts_with(['{', '[', '"'])
+                    && let Ok(mut embedded) = serde_json::from_str::<Value>(input)
+                {
+                    if depth >= 16 {
+                        *text = "[REDACTED: embedded JSON nesting limit]".to_string();
+                        return 1;
+                    }
+                    let count = redact_embedded(&mut embedded, depth + 1)
+                        + redact_credentials_in_json(&mut embedded);
+                    if count > 0 {
+                        *text = embedded.to_string();
+                    }
+                    return count;
                 }
-                let Ok(mut embedded) = serde_json::from_str::<Value>(input) else {
-                    return 0;
-                };
-                if depth >= 16 {
-                    *text = "[REDACTED: embedded JSON nesting limit]".to_string();
-                    return 1;
-                }
-                let count = redact_credentials_in_json(&mut embedded)
-                    + redact_embedded(&mut embedded, depth + 1);
-                if count > 0 {
-                    *text = embedded.to_string();
-                }
-                count
+                redact_unparsed_credential_json(text, false)
             }
             Value::Array(values) => values
                 .iter_mut()
@@ -811,7 +972,7 @@ pub fn redact_credentials_in_json_with_embedded_json(value: &mut Value) -> usize
         }
     }
 
-    redact_credentials_in_json(value) + redact_embedded(value, 0)
+    redact_embedded(value, 0) + redact_credentials_in_json(value)
 }
 
 /// Redact one structured field while retaining its key-aware fallback. This
@@ -824,9 +985,7 @@ pub fn redact_credentials_in_json_field(value: &mut Value, key: &str) -> usize {
 fn redact_json_value(value: &mut Value, object_key: Option<&str>) -> usize {
     match value {
         Value::String(text) => {
-            let original = text.clone();
-            let (redacted, mut count) = redact_credentials_for_display(&original);
-            *text = redacted;
+            let (redacted, mut count) = redact_credentials_for_display(text);
             // A generic JSON boundary must not parse protocol-specific
             // `function.arguments`, but it still has to redact credential
             // syntax contained in that string.  The assistant-message
@@ -834,10 +993,12 @@ fn redact_json_value(value: &mut Value, object_key: Option<&str>) -> usize {
             // only performs display redaction and never rewrites JSON inside a
             // string.
             if let Some(replacement) =
-                object_key.and_then(|key| credential_json_field_redaction(key, &original))
+                object_key.and_then(|key| credential_json_field_redaction(key, text))
             {
                 *text = replacement.to_string();
                 count = count.max(1);
+            } else if count > 0 {
+                *text = redacted;
             }
             count
         }
@@ -854,7 +1015,17 @@ fn redact_json_value(value: &mut Value, object_key: Option<&str>) -> usize {
             }
             count
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+        Value::Number(number) => {
+            if object_key.is_some_and(|key| {
+                credential_json_field_redaction(key, &number.to_string()).is_some()
+            }) {
+                *value = Value::String(DISPLAY_SECRET_FIELD_MARKER.to_string());
+                1
+            } else {
+                0
+            }
+        }
+        Value::Null | Value::Bool(_) => 0,
     }
 }
 
@@ -2925,6 +3096,104 @@ mod tests {
             assert_eq!(redact_credentials_in_json(&mut value), 1, "{secret}");
             assert_eq!(value["credentials"], DISPLAY_SECRET_FIELD_MARKER);
         }
+    }
+
+    #[test]
+    fn structured_numeric_credentials_are_redacted_without_hiding_domain_numbers() {
+        let mut value = serde_json::json!({
+            "password": 473829,
+            "credentials": {"accessKey": 731945},
+            "api_key": [918273],
+            "token": 3,
+            "accessToken": 10_000_000_000_000_000_001u64,
+            "page_token": 10_000_000_000_000_000_001u64,
+            "count": 42,
+            "enabled": true,
+        });
+        redact_credentials_in_json_with_embedded_json(&mut value);
+        assert_eq!(value["password"], DISPLAY_SECRET_FIELD_MARKER);
+        assert_eq!(
+            value["credentials"]["accessKey"],
+            DISPLAY_SECRET_FIELD_MARKER
+        );
+        assert_eq!(value["api_key"][0], DISPLAY_SECRET_FIELD_MARKER);
+        assert_eq!(value["token"], 3);
+        assert_eq!(value["accessToken"], DISPLAY_SECRET_FIELD_MARKER);
+        assert_eq!(value["page_token"], 10_000_000_000_000_000_001u64);
+        assert_eq!(value["count"], 42);
+        assert_eq!(value["enabled"], true);
+
+        let mut long_token = serde_json::json!({"token": 10_000_000_000_000_000_001u64});
+        redact_credentials_in_json(&mut long_token);
+        assert_eq!(long_token["token"], DISPLAY_SECRET_FIELD_MARKER);
+    }
+
+    #[test]
+    fn provider_text_decodes_json_before_redaction_and_fails_closed_on_unparsed_escapes() {
+        for text in [
+            r#"{"\u0070assword":473829,"field":"operation"}"#,
+            r#"{"password":473829,"field":"operation"}"#,
+        ] {
+            let mut encoded = serde_json::json!({"message": text});
+            redact_credentials_in_json_with_embedded_json(&mut encoded);
+            let parsed: Value = serde_json::from_str(encoded["message"].as_str().unwrap()).unwrap();
+            assert!(
+                parsed["password"]
+                    .as_str()
+                    .is_some_and(|value| value.starts_with("[REDACTED:"))
+            );
+            assert_eq!(parsed["field"], "operation");
+        }
+
+        for text in [
+            r#"upstream: {"\u0070assword":"fake-secret","field":"operation"}"#,
+            r#"upstream: {"\u0070assword":"fake-secret"#,
+            r#"upstream: {"foo\n_api_key":"fake-secret","field":"operation"}"#,
+            r#"upstream: {\"\u0070assword\":\"fake-secret\"}"#,
+            r#"upstream: {\"sessionToken\":\"fake-secret-value-123456\",\"field\":\"operation\"}"#,
+            r#"upstream: {\"sessionToken\":473829,\"field\":\"operation\"}"#,
+            r#"upstream: {\"api_key\":[\"fake-secret\"],\"field\":\"operation\"}"#,
+            r#"upstream: {\u0022\u0070assword\u0022\u003a\u0022fake-secret\u0022}"#,
+            r#"upstream: {"api_key":{"value":"fake-secret"}}"#,
+            r#"upstream: {"api_key":[473829,"fake-secret"]}"#,
+            "upstream: {\"api_key\":\n {\"value\":\"fake-secret\"},\"field\":\"operation\"}",
+            "upstream: {\"api_key\":\n {\"value\":\"fake-secret\"",
+        ] {
+            let mut value = serde_json::json!({"message": text});
+            redact_credentials_in_json_with_embedded_json(&mut value);
+            let safe = value["message"].as_str().unwrap();
+            assert!(safe.starts_with("upstream:"));
+            assert!(!safe.contains("fake-secret"));
+            assert!(!safe.contains("473829"));
+        }
+
+        let mut value = serde_json::json!({
+            "message": r#"upstream: {"api_key":[473829,"fake-secret"],"field":"operation"} after"#
+        });
+        redact_credentials_in_json_with_embedded_json(&mut value);
+        let safe = value["message"].as_str().unwrap();
+        assert!(!safe.contains("473829"));
+        assert!(!safe.contains("fake-secret"));
+        assert!(safe.contains("operation"));
+        assert!(safe.ends_with(" after"));
+
+        for text in [
+            r#"source: "\u0061" is an escaped character"#,
+            r#"upstream: {"message":"\u0061","field":"operation"}"#,
+            r#"upstream: {"pageToken":"ordinary-token-value-123456","field":"operation"}"#,
+            r#"upstream: {"revisionToken":"ordinary-token-value-123456","field":"operation"}"#,
+        ] {
+            let mut value = serde_json::json!({"message": text});
+            assert_eq!(redact_credentials_in_json_with_embedded_json(&mut value), 0);
+            assert_eq!(value["message"], text);
+        }
+
+        let mut full = r#"upstream: {"sessionToken":123"#.to_string();
+        let mut fragment = full.clone();
+        assert_eq!(redact_unparsed_credential_json(&mut full, false), 0);
+        assert!(full.contains("123"));
+        assert!(redact_unparsed_credential_json(&mut fragment, true) > 0);
+        assert!(!fragment.contains("123"));
     }
 
     #[test]

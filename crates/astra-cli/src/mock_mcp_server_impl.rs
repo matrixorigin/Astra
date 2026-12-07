@@ -74,6 +74,7 @@ impl MockMcpServer {
             Some(serde_json::json!({
                 "field": "message",
                 "api_key": "fake-secret-for-mcp-test",
+                "password": 473829,
                 "upstream": serde_json::json!({
                     "body": serde_json::json!({"password": "short-fake-secret"}).to_string()
                 }).to_string(),
@@ -113,9 +114,14 @@ impl MockMcpServer {
     async fn reject_large(&self) -> Result<String, rmcp::ErrorData> {
         Err(rmcp::ErrorData::internal_error(
             "fixture large error",
-            Some(
-                serde_json::json!({"execution_outcome": "unknown", "details": "x".repeat(2_200_000), "field":"operation", "allowed":["list_issues"]}),
-            ),
+            Some(serde_json::json!({
+                "execution_outcome": "unknown", "details": "x".repeat(2_200_000),
+                "field": "operation", "allowed": ["list_issues"], "password": 473829,
+                "entries": [
+                    {"details": "y".repeat(200_000)},
+                    {"artifact_id": "artifact_file_1469", "field": "operation"}
+                ]
+            })),
         ))
     }
 
@@ -197,8 +203,11 @@ impl MockMcpServer {
             rmcp::model::Content::text(
                 serde_json::json!({"password":"another-secret"}).to_string(),
             ),
+            rmcp::model::Content::text(
+                r#"upstream: {"\u0070assword":"fake-short-escaped-secret"}"#,
+            ),
             rmcp::model::Content::text(format!(
-                r#"{{"field":"operation","accessToken":"large-text-secret","data":"{}"}}"#,
+                r#"{{"field":"operation","\u0070assword":"large-text-secret","accessKey":473829,"api_key":["fake-nested-array-secret"],"data":"{}"}}"#,
                 "x".repeat(100_000)
             )),
         ])
@@ -214,6 +223,10 @@ impl MockMcpServer {
             "a": (0..2_000).map(|i| format!("value_{i:04}_{}", "x".repeat(60))).collect::<Vec<_>>(),
             "details": "x".repeat(2_200_000), "field": "operation", "allowed": ["list_issues"],
             "api_key": "fake-large-structured-secret",
+            "entries": [
+                {"details": "y".repeat(200_000)},
+                {"artifact_id": "artifact_file_1469", "field": "operation", "password": 473829}
+            ],
         }));
         result.meta = Some(rmcp::model::Meta(serde_json::Map::from_iter([
             (

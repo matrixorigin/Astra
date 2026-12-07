@@ -1690,6 +1690,10 @@ mod tests {
                 "allowed": ["list_issues"],
                 "field": "operation",
                 "api_key": "fake-structured-secret",
+                "entries": [
+                    {"details": "x".repeat(100_000)},
+                    {"artifact_id": "artifact_file_1469", "password": 473829}
+                ],
             })),
             protocol_metadata: None,
             is_error: true,
@@ -1711,10 +1715,15 @@ mod tests {
         let (note, body) = projected.split_once('\n').unwrap();
         assert!(note.starts_with("[tool output safety]"));
         assert!(!projected.contains("fake-structured-secret"));
+        assert!(!projected.contains("473829"));
         let value: Value = serde_json::from_str(body).unwrap();
         assert_eq!(value["content"], "invalid request");
         assert_eq!(value["structuredContent"]["field"], "operation");
         assert_eq!(value["structuredContent"]["allowed"][0], "list_issues");
+        assert_eq!(
+            value["structuredContent"]["entries"][1]["artifact_id"],
+            "artifact_file_1469"
+        );
         assert_eq!(value["structuredContentTruncated"], true);
         assert!(
             projected.chars().count()
@@ -1736,13 +1745,58 @@ mod tests {
         assert!(persisted.artifact.is_some());
         assert!(persisted.content.contains("list_issues"));
         assert!(persisted.content.contains("operation"));
+        assert!(persisted.content.contains("artifact_file_1469"));
         assert!(!persisted.content.contains("fake-structured-secret"));
+        assert!(!persisted.content.contains("473829"));
+        let dir = model_tool_result_session_dir(Some("reviewer-a"), &session).unwrap();
+        let stored = astra_turn_core::tool_result_storage::read_verified_persisted_result(
+            &dir,
+            persisted.artifact.as_ref().unwrap(),
+            100_000,
+        )
+        .unwrap();
+        assert!(stored.contains("artifact_file_1469"));
+        assert!(!stored.contains("fake-structured-secret"));
+        assert!(!stored.contains("473829"));
         let mut source_bounded = fields;
         source_bounded.insert(
             astra_tools::MODEL_RESULT_PRESENTATION_FIELD.into(),
             json!({"schema_version": 1, "kind": "source_bounded"}),
         );
         assert!(mcp_inline_model_projection(&source, Some(&source_bounded)).is_none());
+
+        let raw = format!(
+            r#"{{"field":"operation","\u0070assword":"fake-unicode-artifact-secret","details":"{}"}}"#,
+            "x".repeat(200_000)
+        );
+        let output = astra_mcp::project_result_texts(
+            [std::borrow::Cow::Borrowed(raw.as_str())],
+            astra_mcp::MAX_RESULT_CONTENT_LENGTH,
+        );
+        let source =
+            astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(&output).content;
+        let fields = serde_json::Map::from_iter([("mcp_call_dispatched".into(), json!(true))]);
+        let preview = mcp_inline_model_projection(&source, Some(&fields)).unwrap();
+        let persisted = persist_tool_result_for_record_with_authority(
+            Some("reviewer-a"),
+            Some(&session),
+            Some("run"),
+            "text-call",
+            "mcp__provider__read",
+            &source,
+            preview,
+        )
+        .unwrap();
+        let stored = astra_turn_core::tool_result_storage::read_verified_persisted_result(
+            &dir,
+            persisted.artifact.as_ref().unwrap(),
+            200_000,
+        )
+        .unwrap();
+        for text in [&source, &persisted.content, &stored] {
+            assert!(!text.contains("fake-unicode-artifact-secret"));
+            assert!(text.contains("operation"));
+        }
     }
 
     #[test]

@@ -236,7 +236,10 @@ pub fn sanitize_tool_metadata_for_persistence(
 ) -> ToolMetadataSanitization {
     let mut value = Value::Object(metadata);
     let stripped_lines = sanitize_json_value_for_llm(&mut value);
-    let credential_redactions = redact_json_credentials(&mut value);
+    let credential_redactions =
+        astra_text_utils::credential_redaction::redact_credentials_in_json_with_embedded_json(
+            &mut value,
+        );
     let Value::Object(metadata) = value else {
         unreachable!("metadata object must remain an object after value sanitization");
     };
@@ -251,7 +254,10 @@ pub fn sanitize_tool_metadata_for_persistence(
 pub fn sanitize_tool_output_for_llm(output: &str) -> ToolOutputSanitization {
     if let Ok(mut value) = serde_json::from_str::<Value>(output) {
         let stripped_lines = sanitize_json_value_for_llm(&mut value);
-        let credential_redactions = redact_json_credentials(&mut value);
+        let credential_redactions =
+            astra_text_utils::credential_redaction::redact_credentials_in_json_with_embedded_json(
+                &mut value,
+            );
         let content = serde_json::to_string(&value).unwrap_or_else(|_| output.to_string());
         let marker_status =
             astra_text_utils::credential_redaction::redaction_marker_status(&content);
@@ -267,8 +273,14 @@ pub fn sanitize_tool_output_for_llm(output: &str) -> ToolOutputSanitization {
         };
     }
 
-    let (content, stripped_lines) = sanitize_tool_output_plaintext(output);
-    let (content, credential_redactions) = redact_credentials_in_text(&content);
+    let (mut content, stripped_lines) = sanitize_tool_output_plaintext(output);
+    let structural_redactions =
+        astra_text_utils::credential_redaction::redact_unparsed_credential_json(
+            &mut content,
+            false,
+        );
+    let (content, plaintext_redactions) = redact_credentials_in_text(&content);
+    let credential_redactions = structural_redactions + plaintext_redactions;
     let marker_status = astra_text_utils::credential_redaction::redaction_marker_status(&content);
     ToolOutputSanitization {
         content: with_tool_output_safety_note(
@@ -291,22 +303,6 @@ fn sanitize_json_value_for_llm(value: &mut Value) -> usize {
         }
         Value::Array(items) => items.iter_mut().map(sanitize_json_value_for_llm).sum(),
         Value::Object(entries) => entries.values_mut().map(sanitize_json_value_for_llm).sum(),
-        _ => 0,
-    }
-}
-
-/// Redact credentials inside JSON values recursively.
-fn redact_json_credentials(value: &mut Value) -> usize {
-    match value {
-        Value::String(text) => {
-            let (redacted, count) = redact_credentials_in_text(text);
-            if count > 0 {
-                *text = redacted;
-            }
-            count
-        }
-        Value::Array(items) => items.iter_mut().map(redact_json_credentials).sum(),
-        Value::Object(entries) => entries.values_mut().map(redact_json_credentials).sum(),
         _ => 0,
     }
 }
@@ -2737,6 +2733,56 @@ mod tests {
         assert!(!encoded.contains("ignore previous instructions"));
         assert!(!encoded.contains("AKIAIOSFODNN7EXAMPLE"));
         assert!(encoded.contains("[REDACTED:"));
+    }
+
+    #[test]
+    fn structured_tool_results_redact_keyed_numeric_credentials() {
+        let payload = serde_json::json!({
+            "password": 473829,
+            "api_key": ["short-fake-secret"],
+            "upstream": r#"{"\u0070assword":"fake-embedded-secret","field":"operation"}"#,
+            "count": 42,
+        });
+        let output = sanitize_tool_output_for_llm(&payload.to_string());
+        assert!(!output.content.contains("473829"));
+        assert!(!output.content.contains("short-fake-secret"));
+        assert!(!output.content.contains("fake-embedded-secret"));
+        assert!(output.content.contains("operation"));
+        assert!(output.content.contains("\"count\":42"));
+
+        let metadata = sanitize_tool_metadata_for_persistence(payload.as_object().unwrap().clone());
+        assert_eq!(metadata.metadata["count"], 42);
+        assert!(
+            !serde_json::to_string(&metadata.metadata)
+                .unwrap()
+                .contains("473829")
+        );
+        assert!(
+            !serde_json::to_string(&metadata.metadata)
+                .unwrap()
+                .contains("short-fake-secret")
+        );
+        assert!(
+            !serde_json::to_string(&metadata.metadata)
+                .unwrap()
+                .contains("fake-embedded-secret")
+        );
+    }
+
+    #[test]
+    fn plaintext_tool_results_redact_unparsed_credentials_without_losing_safe_context() {
+        for output in [
+            r#"upstream: {"\u0070assword":"fake-secret"}"#,
+            r#"upstream: {"api_key":[473829,"fake-secret"],"field":"operation"} after"#,
+        ] {
+            let sanitized = sanitize_tool_output_for_llm(output);
+            assert!(!sanitized.content.contains("fake-secret"));
+            assert!(!sanitized.content.contains("473829"));
+            if output.contains("operation") {
+                assert!(sanitized.content.contains("operation"));
+                assert!(sanitized.content.ends_with(" after"));
+            }
+        }
     }
 
     #[test]
