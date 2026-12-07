@@ -1797,6 +1797,36 @@ mod tests {
             assert!(!text.contains("fake-unicode-artifact-secret"));
             assert!(text.contains("operation"));
         }
+
+        let hidden = r#"{"data":{"\u0070assword":"fake-duplicate-artifact-secret"},"data":{},"field":"operation"}"#;
+        let raw = json!({"message":hidden,"details":"x".repeat(20_000)}).to_string();
+        let output = astra_mcp::project_result_texts(
+            [std::borrow::Cow::Borrowed(raw.as_str())],
+            astra_mcp::MAX_RESULT_CONTENT_LENGTH,
+        );
+        let source =
+            astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(&output).content;
+        let preview = mcp_inline_model_projection(&source, Some(&fields)).unwrap();
+        let persisted = persist_tool_result_for_record_with_authority(
+            Some("reviewer-a"),
+            Some(&session),
+            Some("run"),
+            "duplicate-call",
+            "mcp__provider__read",
+            &source,
+            preview,
+        )
+        .unwrap();
+        let stored = astra_turn_core::tool_result_storage::read_verified_persisted_result(
+            &dir,
+            persisted.artifact.as_ref().unwrap(),
+            100_000,
+        )
+        .unwrap();
+        for text in [&source, &persisted.content, &stored] {
+            assert!(!text.contains("fake-duplicate-artifact-secret"));
+            assert!(text.contains("operation"));
+        }
     }
 
     #[test]

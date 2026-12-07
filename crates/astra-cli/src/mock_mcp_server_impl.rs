@@ -214,6 +214,18 @@ impl MockMcpServer {
     }
 
     #[tool(
+        description = "Return an error containing ambiguous nested JSON",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    async fn duplicate_json_failure(&self) -> rmcp::model::CallToolResult {
+        let hidden =
+            r#"{"data":{"\u0070assword":"fake-shadowed-secret"},"data":{},"field":"operation"}"#;
+        rmcp::model::CallToolResult::error(vec![rmcp::model::Content::text(
+            serde_json::json!({"message":hidden}).to_string(),
+        )])
+    }
+
+    #[tool(
         description = "Return oversized structured content and protocol metadata",
         annotations(read_only_hint = true, destructive_hint = false)
     )]

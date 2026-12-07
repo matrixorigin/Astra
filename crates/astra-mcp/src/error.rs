@@ -187,6 +187,12 @@ mod tests {
         assert!(detail.contains("operation"), "{detail}");
         assert!(!detail.contains("fake-secret-for-test"), "{detail}");
 
+        let duplicate =
+            r#"{"\u0070assword":"fake-hidden-secret","password":"","field":"operation"}"#;
+        let detail = format_json_rpc_error(-32602, duplicate, None);
+        assert!(!detail.contains("fake-hidden-secret"));
+        assert!(detail.contains("operation"));
+
         let detail = format_json_rpc_error(
             -32602,
             "Invalid parameters",

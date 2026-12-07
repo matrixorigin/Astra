@@ -550,6 +550,20 @@ async fn mcp_multiple_json_text_blocks_are_redacted_through_callback() {
 }
 
 #[tokio::test]
+async fn mcp_duplicate_json_is_safe_through_callback_model_and_journal() {
+    let (callback, message, record, _) =
+        callback_through_pipeline("duplicate_json_failure", false).await;
+    let callback = serde_json::to_string(&callback).unwrap();
+    let model = message["content"].as_str().unwrap();
+    let journal = serde_json::to_string(&record).unwrap();
+    for text in [&callback, model, &journal] {
+        assert!(!text.contains("fake-shadowed-secret"));
+    }
+    assert!(callback.contains("operation"));
+    assert!(model.contains("operation"));
+}
+
+#[tokio::test]
 async fn mcp_large_structured_result_fits_callback_and_preserves_execution_facts() {
     let (callback, message, _, _) =
         callback_through_pipeline("large_structured_failure", false).await;

@@ -569,8 +569,11 @@ metadata contract, leaving room for runtime facts. Array projections keep the
 original positions and explicitly mark omitted elements. High-confidence
 credential fields are redacted even when their values are numeric. Manageable
 JSON text is decoded before projection; if oversized or malformed text cannot be
-decoded, a suffix that may conceal a credential is omitted explicitly. Other
-text previews retain safe content, including ordinary log lines.
+decoded, a suffix that may conceal a credential is omitted explicitly. JSON
+with duplicate object keys is conservatively normalized to its sanitized
+last-value view so overwritten values cannot bypass redaction; unrelated
+fields remain available. Other text previews retain safe content, including
+ordinary log lines.
 Model-visible MCP results include both text and structured content when they
 differ; truncated structured content is marked. CLI callbacks carry extracted
 execution facts rather than unused raw protocol metadata. Partial-effect guidance

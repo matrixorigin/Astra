@@ -857,6 +857,89 @@ fn unparsed_credential_json(text: &str) -> Option<(usize, Option<&str>)> {
     }
 }
 
+/// A successfully parsed JSON value cannot prove its original text safe if a
+/// duplicate key hid an earlier value. Check the decoded keys before retaining
+/// that text, including duplicates inside overwritten objects and arrays.
+fn has_ambiguous_json_keys(input: &str) -> bool {
+    use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+
+    // Two object entries require at least two literal colons. Colons inside
+    // strings can cause an extra check, but cannot hide an actual duplicate.
+    if input.bytes().filter(|byte| *byte == b':').nth(1).is_none() {
+        return false;
+    }
+
+    struct UniqueKeys;
+
+    impl<'de> DeserializeSeed<'de> for UniqueKeys {
+        type Value = ();
+
+        fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for UniqueKeys {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("JSON without duplicate object keys")
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_str<E>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_seq<A>(self, mut sequence: A) -> Result<(), A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            while sequence.next_element_seed(UniqueKeys)?.is_some() {}
+            Ok(())
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut keys = HashSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !keys.insert(key) {
+                    return Err(serde::de::Error::custom("duplicate JSON object key"));
+                }
+                map.next_value_seed(UniqueKeys)?;
+            }
+            Ok(())
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_str(input);
+    UniqueKeys.deserialize(&mut deserializer).is_err()
+}
+
 /// Redact credential fields in unparsed provider text. A number at the end of
 /// a truncated fragment is not a complete value, even if JSON accepts it.
 pub fn redact_unparsed_credential_json(text: &mut String, input_truncated: bool) -> usize {
@@ -884,11 +967,13 @@ pub fn redact_unparsed_credential_json(text: &mut String, input_truncated: bool)
                 }
                 let redacted = redact_credentials_in_json_field(&mut value, key)
                     + redact_credentials_in_json_with_embedded_json(&mut value);
-                if redacted == 0 {
+                if redacted == 0 && !has_ambiguous_json_keys(&text[offset..end]) {
                     rendered.push_str(&text[offset..end]);
                 } else {
                     rendered.push_str(&value.to_string());
-                    count += redacted;
+                    // Discarding ambiguous source fields is a conservative
+                    // redaction even when the surviving value is harmless.
+                    count += redacted.max(1);
                 }
                 cursor = end;
                 continue;
@@ -933,10 +1018,13 @@ pub fn redact_credentials_in_json_with_embedded_json(value: &mut Value) -> usize
                     }
                     let count = redact_embedded(&mut embedded, depth + 1)
                         + redact_credentials_in_json(&mut embedded);
-                    if count > 0 {
+                    let ambiguous = count == 0 && has_ambiguous_json_keys(input);
+                    if count > 0 || ambiguous {
                         *text = embedded.to_string();
                     }
-                    return count;
+                    // Propagate ambiguity so an enclosing JSON string cannot
+                    // restore the discarded raw fields.
+                    return count + usize::from(ambiguous);
                 }
                 redact_unparsed_credential_json(text, false)
             }
@@ -3194,6 +3282,53 @@ mod tests {
         assert!(full.contains("123"));
         assert!(redact_unparsed_credential_json(&mut fragment, true) > 0);
         assert!(!fragment.contains("123"));
+    }
+
+    #[test]
+    fn embedded_duplicate_keys_cannot_hide_credentials_in_overwritten_values() {
+        for text in [
+            r#"{"\u0070assword":"fake-hidden-secret","password":"","field":"operation"}"#,
+            r#"{"data":{"\u0070assword":"fake-hidden-secret"},"data":{},"field":"operation"}"#,
+            r#"{"d\u0061ta":[{"\u0070assword":"fake-hidden-secret"}],"data":[],"field":"operation"}"#,
+            r#"{"\u0070assword":473829,"password":null,"field":"operation"}"#,
+        ] {
+            for input in [
+                text.to_string(),
+                serde_json::json!({"message":text}).to_string(),
+            ] {
+                let mut value = serde_json::json!({"upstream": input});
+                assert!(redact_credentials_in_json_with_embedded_json(&mut value) > 0);
+                let encoded = value.to_string();
+                assert!(!encoded.contains("fake-hidden-secret"), "{encoded}");
+                assert!(!encoded.contains("473829"), "{encoded}");
+                assert!(encoded.contains("operation"), "{encoded}");
+            }
+        }
+
+        for safe in [
+            r#"{ "data": {"value": 1}, "field": "operation" }"#,
+            r#"{ "\u0064ata": [{"value":1},{"value":2}], "field": "operation" }"#,
+        ] {
+            let mut value = serde_json::json!({"upstream": safe});
+            assert_eq!(redact_credentials_in_json_with_embedded_json(&mut value), 0);
+            assert_eq!(value["upstream"], safe);
+        }
+
+        // Even without a known credential, ambiguous JSON is normalized to
+        // the parser's last-value semantics while unrelated evidence remains.
+        let mut ambiguous =
+            serde_json::json!({"upstream": r#"{"value":1,"value":2,"field":"operation"}"#});
+        assert!(redact_credentials_in_json_with_embedded_json(&mut ambiguous) > 0);
+        let normalized: Value =
+            serde_json::from_str(ambiguous["upstream"].as_str().unwrap()).unwrap();
+        assert_eq!(normalized["value"], 2);
+        assert_eq!(normalized["field"], "operation");
+
+        let mut prose = r#"upstream: {"sessionToken":{"data":{"\u0070assword":"fake-hidden-secret"},"data":{}},"field":"operation"} after"#.to_string();
+        assert!(redact_unparsed_credential_json(&mut prose, false) > 0);
+        assert!(!prose.contains("fake-hidden-secret"));
+        assert!(prose.contains("operation"));
+        assert!(prose.ends_with(" after"));
     }
 
     #[test]

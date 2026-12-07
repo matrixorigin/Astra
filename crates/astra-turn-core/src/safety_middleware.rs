@@ -2770,6 +2770,25 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_keys_in_embedded_results_are_safe_for_model_and_persistence() {
+        let inner =
+            r#"{"data":{"\u0070assword":"fake-hidden-secret"},"data":{},"field":"operation"}"#;
+        let payload = serde_json::json!({"message": inner, "count": 42});
+        let output = sanitize_tool_output_for_llm(&payload.to_string());
+        assert!(!output.content.contains("fake-hidden-secret"));
+        assert!(output.content.contains("operation"));
+        assert!(output.content.contains("\"count\":42"));
+
+        let metadata = sanitize_tool_metadata_for_persistence(payload.as_object().unwrap().clone());
+        assert!(
+            !Value::Object(metadata.metadata.clone())
+                .to_string()
+                .contains("fake-hidden-secret")
+        );
+        assert_eq!(metadata.metadata["count"], 42);
+    }
+
+    #[test]
     fn plaintext_tool_results_redact_unparsed_credentials_without_losing_safe_context() {
         for output in [
             r#"upstream: {"\u0070assword":"fake-secret"}"#,
