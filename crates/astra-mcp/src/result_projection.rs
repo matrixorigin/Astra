@@ -3,6 +3,12 @@
 use serde_json::{Map, Value};
 
 const OMITTED: &str = "[omitted: MCP result size limit]";
+const ARRAY_OMITTED: &str = "[omitted]";
+const SMALL_ENTRY_BYTES: usize = 256;
+
+fn small_sibling_budget(budget: usize, count: usize) -> usize {
+    (budget / count.max(1)).max((budget / 4).min(SMALL_ENTRY_BYTES))
+}
 
 pub(crate) fn truncate_text(text: String, budget: usize) -> String {
     if text.len() <= budget {
@@ -29,11 +35,17 @@ fn project_oversized_string(
     }
     const NOTICE: &str = " [truncated]";
     let prefix_len = budget.saturating_sub(NOTICE.len() + 2);
-    let prefix = &text[..text.floor_char_boundary(prefix_len.min(text.len()))];
+    let end = text.floor_char_boundary(prefix_len.min(text.len()));
+    let prefix = &text[..end];
+    let mut prefix = prefix.to_string();
+    astra_text_utils::credential_redaction::redact_unparsed_credential_json(
+        &mut prefix,
+        end < text.len(),
+    );
     if !prefix.is_empty() {
         let safe =
             astra_text_utils::credential_redaction::redact_credentials_for_display_streaming(
-                prefix,
+                &prefix,
                 usize::MAX,
             )
             .ok()?
@@ -70,6 +82,20 @@ fn project_oversized_string(
 /// Bound an untrusted provider message before copying or parsing a huge string.
 pub(crate) fn project_text(text: &str, budget: usize) -> String {
     if text.len() > budget {
+        // Decode manageable JSON before projecting it, so escaped keys and
+        // nested values use the same classifier as structured MCP content.
+        if text.len() <= astra_turn_types::TOOL_INVOCATION_RESULT_MAX_BYTES
+            && budget > "\n[truncated]".len() + 4
+            && text.trim_start().starts_with(['{', '[', '"'])
+            && let Ok(value) = serde_json::from_str::<Value>(text)
+        {
+            let (safe, truncated) = project_json(&value, budget - "\n[truncated]".len());
+            let mut rendered = safe.to_string();
+            if truncated {
+                rendered.push_str("\n[truncated]");
+            }
+            return rendered;
+        }
         return project_oversized_string(text, None, budget)
             .and_then(|(value, _, _)| value.as_str().map(ToString::to_string))
             .unwrap_or_else(|| OMITTED.to_string());
@@ -92,10 +118,10 @@ pub fn project_json(value: &Value, budget: usize) -> (Value, bool) {
 
         if astra_turn_types::json_serialized_fits(value, budget as u64).unwrap_or(false) {
             let mut safe = value.clone();
+            redact_credentials_in_json_with_embedded_json(&mut safe);
             if let Some(key) = key {
                 redact_credentials_in_json_field(&mut safe, key);
             }
-            redact_credentials_in_json_with_embedded_json(&mut safe);
             let size = serde_json::to_vec(&safe).ok()?.len();
             if size <= budget {
                 return Some((safe, size, false));
@@ -110,9 +136,12 @@ pub fn project_json(value: &Value, budget: usize) -> (Value, bool) {
                 let mut suffix = 2;
                 // Preserve small independent fields before spending the rest
                 // of the budget on large siblings, irrespective of key order.
-                let share = budget / fields.len().max(1);
-                let (small, large): (Vec<_>, Vec<_>) = fields.iter().partition(|(_, value)| {
-                    astra_turn_types::json_serialized_fits(*value, share as u64).unwrap_or(false)
+                let share = small_sibling_budget(budget, fields.len());
+                let (small, large): (Vec<_>, Vec<_>) = fields.iter().partition(|(key, value)| {
+                    // Include the key in the budget; a tiny value can
+                    // otherwise hide a very large field.
+                    astra_turn_types::json_serialized_fits(&(*key, *value), share as u64)
+                        .unwrap_or(false)
                 });
                 let small_len = small.len();
                 let mut large_remaining = large.len();
@@ -165,25 +194,95 @@ pub fn project_json(value: &Value, budget: usize) -> (Value, bool) {
                 Some((Value::Object(projected), size, truncated))
             }
             Value::Array(values) if budget >= 2 => {
+                fn insert_array_entry(
+                    projected: &mut Vec<Option<Value>>,
+                    size: &mut usize,
+                    index: usize,
+                    value: &Value,
+                    key: Option<&str>,
+                    budget: usize,
+                    divisor: usize,
+                ) -> Option<bool> {
+                    let placeholder_size = ARRAY_OMITTED.len() + 2;
+                    let replacing = index < projected.len();
+                    let overhead = if replacing {
+                        if projected[index].is_some() {
+                            return None;
+                        }
+                        0
+                    } else {
+                        let gaps = index - projected.len();
+                        gaps.checked_mul(placeholder_size + 1)?
+                            .checked_sub(usize::from(projected.is_empty() && gaps > 0))?
+                            .checked_add(usize::from(index > 0))?
+                    };
+                    let available = budget
+                        .checked_sub(*size)?
+                        .checked_add(if replacing { placeholder_size } else { 0 })?
+                        .checked_sub(overhead)?;
+                    let entry_budget = (available / divisor).max(OMITTED.len() + 2).min(available);
+                    let (value, value_size, truncated) = project(value, key, entry_budget)?;
+                    if replacing {
+                        *size = *size - placeholder_size + value_size;
+                        projected[index] = Some(value);
+                    } else {
+                        projected.resize(index, None);
+                        projected.push(Some(value));
+                        *size += overhead + value_size;
+                    }
+                    Some(truncated)
+                }
+
                 let mut projected = Vec::new();
                 let mut size = 2;
                 let mut truncated = false;
-                for value in values {
-                    let overhead = usize::from(!projected.is_empty());
-                    let Some(remaining) = budget.checked_sub(size + overhead) else {
-                        truncated = true;
-                        break;
-                    };
-                    if let Some((value, value_size, clipped)) = project(value, key, remaining) {
-                        projected.push(value);
-                        size += overhead + value_size;
-                        truncated |= clipped;
-                    } else {
-                        truncated = true;
-                        break;
+                // A long array must not turn a compact correction or artifact
+                // into a "large" entry merely by dividing its budget by N.
+                let share = small_sibling_budget(budget, values.len());
+                let is_small = |value: &Value| {
+                    astra_turn_types::json_serialized_fits(value, share as u64).unwrap_or(false)
+                };
+                let mut large_remaining = 0;
+                // Reserve small independent entries before projecting large
+                // ones, including placeholders for their original positions.
+                for (index, value) in values.iter().enumerate() {
+                    if !is_small(value) {
+                        large_remaining += 1;
+                        continue;
                     }
+                    truncated |=
+                        insert_array_entry(&mut projected, &mut size, index, value, key, budget, 1)
+                            .unwrap_or(true);
                 }
-                Some((Value::Array(projected), size, truncated))
+                for (index, value) in values.iter().enumerate() {
+                    if is_small(value) {
+                        continue;
+                    }
+                    truncated |= insert_array_entry(
+                        &mut projected,
+                        &mut size,
+                        index,
+                        value,
+                        key,
+                        budget,
+                        large_remaining,
+                    )
+                    .unwrap_or(true);
+                    large_remaining -= 1;
+                }
+                truncated |= projected.iter().any(Option::is_none);
+                Some((
+                    Value::Array(
+                        projected
+                            .into_iter()
+                            .map(|value| {
+                                value.unwrap_or_else(|| Value::String(ARRAY_OMITTED.to_string()))
+                            })
+                            .collect(),
+                    ),
+                    size,
+                    truncated,
+                ))
             }
             Value::String(text) => project_oversized_string(text, key, budget),
             _ => None,
@@ -340,6 +439,269 @@ mod tests {
         assert_eq!(safe["allowed"][0], "list_issues");
         assert_eq!(safe["artifacts"][0]["artifact_id"], "artifact_file_1");
         assert!(!safe["a"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn oversized_array_preserves_later_evidence_in_original_order() {
+        let input = json!([
+            {"details": "x".repeat(200_000)},
+            {"artifact_id": "artifact_file_1", "allowed": ["list_issues"]},
+        ]);
+        let (safe, truncated) = project_json(&input, 10_000);
+        assert!(truncated);
+        assert!(safe.to_string().len() <= 10_000);
+        assert!(safe[0]["details"].as_str().unwrap().starts_with('x'));
+        assert_eq!(safe[1]["artifact_id"], "artifact_file_1");
+        assert_eq!(safe[1]["allowed"][0], "list_issues");
+
+        let input = json!([
+            10_000_000_000_000_000_000u64,
+            10_000_000_000_000_000_001u64,
+            {"id": "A"},
+        ]);
+        let (safe, truncated) = project_json(&input, 48);
+        assert!(truncated);
+        assert!(safe.to_string().len() <= 48);
+        assert_eq!(safe[0], 10_000_000_000_000_000_000u64);
+        assert_eq!(safe[1], ARRAY_OMITTED);
+        assert_eq!(safe[2]["id"], "A");
+
+        let input = json!([
+            10_000_000_000_000_000_000u64,
+            {"details": "x".repeat(200_000)},
+            {"id": "A"}
+        ]);
+        let (safe, truncated) = project_json(&input, 44);
+        assert!(truncated);
+        assert!(safe.to_string().len() <= 44);
+        assert_eq!(safe[0], ARRAY_OMITTED);
+        assert_eq!(safe[2]["id"], "A");
+    }
+
+    #[test]
+    fn array_projection_respects_budgets_without_shifting_entries() {
+        let input = json!([
+            {"details": "x".repeat(500)},
+            10_000_000_000_000_000_000u64,
+            {"id": "evidence"},
+            {"password": 473829},
+        ]);
+        for budget in 4..256 {
+            let (safe, truncated) = project_json(&input, budget);
+            assert!(safe.to_string().len() <= budget, "budget={budget}");
+            assert!(!safe.to_string().contains("473829"), "budget={budget}");
+            if let Some(values) = safe.as_array() {
+                assert!(values.len() <= 4);
+                if values.len() > 2 && values[2] != ARRAY_OMITTED {
+                    assert!(values[2].is_object(), "budget={budget}");
+                    if let Some(id) = values[2].get("id") {
+                        assert_eq!(id, "evidence", "budget={budget}");
+                    }
+                }
+                if values.iter().any(|value| value == ARRAY_OMITTED) {
+                    assert!(truncated, "budget={budget}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_uniform_arrays_keep_a_useful_prefix_under_a_small_budget() {
+        let input = json!(vec!["x"; 2_000]);
+        let (safe, truncated) = project_json(&input, 1_000);
+        assert!(truncated);
+        assert!(safe.to_string().len() <= 1_000);
+        let values = safe.as_array().unwrap();
+        assert!(values.len() > 100);
+        assert!(values.iter().all(|value| value == "x"));
+    }
+
+    #[test]
+    fn many_large_array_entries_do_not_starve_a_small_artifact() {
+        let mut input = vec![json!({"details": "x".repeat(5_000)}); 40];
+        input.push(json!({
+            "artifact_id": "artifact_file_1469",
+            "allowed": ["list_issues"]
+        }));
+        let (safe, truncated) = project_json(&Value::Array(input), 2_000);
+        assert!(truncated);
+        assert!(safe.to_string().len() <= 2_000);
+        assert_eq!(safe[40]["artifact_id"], "artifact_file_1469");
+        assert_eq!(safe[40]["allowed"][0], "list_issues");
+    }
+
+    #[test]
+    fn many_large_object_fields_do_not_starve_small_evidence() {
+        let mut input = Map::new();
+        for index in 0..40 {
+            input.insert(format!("details_{index:02}"), json!("x".repeat(5_000)));
+        }
+        input.insert(
+            "evidence".into(),
+            json!({"artifact_id": "artifact_file_1469", "allowed": ["list_issues"]}),
+        );
+        let (safe, truncated) = project_json(&Value::Object(input), 2_000);
+        assert!(truncated);
+        assert!(safe.to_string().len() <= 2_000);
+        assert_eq!(safe["evidence"]["artifact_id"], "artifact_file_1469");
+        assert_eq!(safe["evidence"]["allowed"][0], "list_issues");
+
+        let mut input = Map::new();
+        input.insert(format!("a{}", "x".repeat(1_940)), json!(1));
+        input.insert(
+            "evidence".into(),
+            json!({"artifact_id": "artifact_file_1469", "allowed": ["list_issues"]}),
+        );
+        let (safe, truncated) = project_json(&Value::Object(input), 2_000);
+        assert!(truncated);
+        assert!(safe.to_string().len() <= 2_000);
+        assert_eq!(safe["evidence"]["artifact_id"], "artifact_file_1469");
+    }
+
+    #[test]
+    fn oversized_text_never_exposes_unicode_escaped_or_numeric_credentials() {
+        for secret in [
+            r#"{"\u0070assword":"fake-secret-473829""#,
+            r#"{"password":473829"#,
+        ] {
+            let text = format!("{secret},\"details\":\"{}\"}}", "x".repeat(200_000));
+            let safe = project_text(&text, 10_000);
+            assert!(!safe.contains("fake-secret-473829"));
+            assert!(!safe.contains("473829"));
+            assert!(safe.len() <= 10_000);
+        }
+
+        let text = format!(
+            r#"{{"field":"operation","\u0070assword":"fake-secret","details":"{}"}}"#,
+            "x".repeat(200_000)
+        );
+        let safe = project_text(&text, 10_000);
+        assert!(safe.contains("operation"));
+        assert!(safe.contains("details"));
+        assert!(!safe.contains("fake-secret"));
+
+        // Prose, malformed JSON, and JSON exceeding the decode budget cannot
+        // establish the meaning of an escaped key. Keep only the safe prefix.
+        for text in [
+            r#"operation: {"\u0070assword":"fake-secret"}"#.to_string(),
+            r#"operation: {"\u0070assword":"fake-secret"#.to_string(),
+            format!(
+                r#"operation: {{"\u0070assword":"fake-secret","details":"{}"}}"#,
+                "x".repeat(300_000)
+            ),
+        ] {
+            let text = format!("{text}{}", "y".repeat(20_000));
+            let safe = project_text(&text, 10_000);
+            assert!(safe.contains("operation"));
+            assert!(safe.contains("truncated"));
+            assert!(!safe.contains("fake-secret"));
+        }
+
+        let oversized = format!(
+            r#"{{"field":"operation","\u0070assword":"fake-secret","details":"{}"}}"#,
+            "x".repeat(300_000)
+        );
+        let safe = project_text(&oversized, 10_000);
+        assert!(!safe.contains("fake-secret"));
+        assert!(safe.contains("truncated") || safe.contains("omitted"));
+        let (nested, _) = project_json(&json!({"message": oversized}), 10_000);
+        assert!(!nested.to_string().contains("fake-secret"));
+
+        for padding in 9_940..10_010 {
+            let text = format!(
+                r#"{}{{"\u0070assword":"fake-boundary-secret"}}{}"#,
+                "x".repeat(padding),
+                "x".repeat(100)
+            );
+            let safe = project_text(&text, 10_000);
+            assert!(!safe.contains(r#""\u0070assword":"f"#));
+        }
+
+        for length in [200_000, 300_000] {
+            let text = format!(
+                r#"{{"field":"operation","api_key":[473829,"fake-array-secret"],"details":"{}"}}"#,
+                "x".repeat(length)
+            );
+            let safe = project_text(&text, 10_000);
+            assert!(!safe.contains("473829"));
+            assert!(!safe.contains("fake-array-secret"));
+            assert!(safe.contains("operation"));
+            assert!(safe.len() <= 10_000);
+        }
+
+        let text = format!(
+            r#"{{"page_token":42,"token":10000000000000000001,"details":"{}"}}"#,
+            "x".repeat(300_000)
+        );
+        let safe = project_text(&text, 10_000);
+        assert!(safe.contains(r#""page_token":42"#));
+        assert!(!safe.contains("10000000000000000001"));
+
+        for key in ["sessionToken", "providerSessionToken"] {
+            let text = format!(
+                r#"{{"field":"operation","{key}":"fakeSessionToken1234567890","details":"{}"}}"#,
+                "x".repeat(300_000)
+            );
+            let safe = project_text(&text, 10_000);
+            assert!(!safe.contains("fakeSessionToken1234567890"), "key={key}");
+            assert!(safe.contains("operation"));
+        }
+
+        for key in [
+            "password",
+            "passwd",
+            "api_key",
+            "accessToken",
+            "sessionToken",
+            "providerSessionToken",
+            "private_key",
+            "credentials",
+        ] {
+            for (value, escaped_value, secret) in [
+                (
+                    r#""fakeSecretToken1234567890""#,
+                    r#"\"fakeSecretToken1234567890\""#,
+                    "fakeSecretToken1234567890",
+                ),
+                (
+                    "10000000000000000001",
+                    "10000000000000000001",
+                    "10000000000000000001",
+                ),
+            ] {
+                let plain = format!(
+                    r#"{{"field":"operation","{key}":{value},"details":"{}"}}"#,
+                    "x".repeat(300_000)
+                );
+                let escaped = format!(
+                    r#"upstream: {{\"{key}\":{escaped_value},\"field\":\"operation\"}}{}"#,
+                    "x".repeat(20_000)
+                );
+                for text in [plain, escaped] {
+                    let safe = project_text(&text, 10_000);
+                    assert!(!safe.contains(secret), "key={key}");
+                    assert!(safe.len() <= 10_000);
+                }
+            }
+        }
+
+        for padding in 9_940..10_010 {
+            let text = format!(
+                r#"{}{{"sessionToken":"fakeSessionToken1234567890"}}{}"#,
+                "x".repeat(padding),
+                "x".repeat(100)
+            );
+            let safe = project_text(&text, 10_000);
+            assert!(!safe.contains(r#""sessionToken":"f"#));
+
+            let text = format!(
+                r#"{}{{"sessionToken":10000000000000000001}}{}"#,
+                "x".repeat(padding),
+                "x".repeat(100)
+            );
+            let safe = project_text(&text, 10_000);
+            assert!(!safe.contains(r#""sessionToken":1"#), "padding={padding}");
+        }
     }
 
     #[test]

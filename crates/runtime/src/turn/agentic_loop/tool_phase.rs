@@ -5050,10 +5050,10 @@ esac
         let frame = snapshot.runtime_feedback.as_ref().unwrap();
         assert!(frame.cache_hit_ratio().is_some_and(|ratio| ratio > 0.0));
         assert_eq!(frame.progress.slice_rounds_remaining, 8);
-        assert!(
-            snapshot.circuit_breaker.is_some(),
-            "circuit_breaker should be enriched"
-        );
+        assert!(snapshot.circuit_breaker.is_none());
+        let stall = astra_turn_core::introspect::render_stall_state(&snapshot);
+        assert!(!stall.contains("Bridge Circuit Breaker"));
+        assert!(!stall.contains("failures=1"));
         assert_eq!(snapshot.lifecycle_summary, "lifecycle-first");
     }
 
@@ -5068,7 +5068,7 @@ esac
             build_introspect_snapshot(&state, "zero-state".to_string(), Some(&inspection));
 
         assert!(snapshot.runtime_feedback.is_none());
-        assert!(snapshot.circuit_breaker.is_some());
+        assert!(snapshot.circuit_breaker.is_none());
         // Alerts should be empty when no errors/no pressure.
         assert!(
             snapshot.alerts.is_empty(),

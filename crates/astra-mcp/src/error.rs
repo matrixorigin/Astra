@@ -187,6 +187,28 @@ mod tests {
         assert!(detail.contains("operation"), "{detail}");
         assert!(!detail.contains("fake-secret-for-test"), "{detail}");
 
+        let duplicate =
+            r#"{"\u0070assword":"fake-hidden-secret","password":"","field":"operation"}"#;
+        let detail = format_json_rpc_error(-32602, duplicate, None);
+        assert!(!detail.contains("fake-hidden-secret"));
+        assert!(detail.contains("operation"));
+
+        let detail = format_json_rpc_error(
+            -32602,
+            "Invalid parameters",
+            Some(&serde_json::json!({
+                "password": 473829,
+                "allowed": ["list_issues"],
+                "entries": [
+                    {"details": "x".repeat(200_000)},
+                    {"artifact_id": "artifact_file_1469", "field": "operation"}
+                ]
+            })),
+        );
+        assert!(!detail.contains("473829"));
+        assert!(detail.contains("artifact_file_1469"));
+        assert!(detail.contains("operation"));
+
         let large = serde_json::json!({"details": "x".repeat(2_200_000)});
         let detail = format_json_rpc_error(-32603, "Internal error", Some(&large));
         assert!(detail.contains("error data truncated"), "{detail}");

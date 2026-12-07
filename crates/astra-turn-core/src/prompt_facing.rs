@@ -6,7 +6,8 @@
 //! display projection for canonical history.
 
 use crate::compression_types::{
-    DUPLICATE_OUTPUT_CALL_ID_FIELD, duplicate_output_reference, duplicate_output_targets,
+    DUPLICATE_OUTPUT_CALL_ID_FIELD, duplicate_output_notice, duplicate_output_reference,
+    duplicate_output_targets,
 };
 use crate::conversation_log::SessionStateCompact;
 use astra_turn_types::{
@@ -271,6 +272,42 @@ fn sanitize_canonical_continuation_messages_impl(
             .rposition(astra_turn_types::is_human_user_message)
             .unwrap_or(0);
     }
+    // A retained duplicate may now refer to an earlier full result. Keep its
+    // human anchor and producer if a boundary would otherwise strand the link.
+    // Scan backwards so newly retained references are closed in the same pass.
+    if duplicate_targets[start..]
+        .iter()
+        .flatten()
+        .any(|target| *target < start)
+    {
+        let mut anchor = 0;
+        let mut call_anchors = std::collections::HashMap::new();
+        let mut anchors = vec![0; messages.len()];
+        for (index, message) in messages.iter().enumerate() {
+            if astra_turn_types::is_human_user_message(message) {
+                anchor = index;
+            }
+            if message["role"] == "assistant" {
+                for call in message["tool_calls"].as_array().into_iter().flatten() {
+                    if let Some(id) = call["id"].as_str() {
+                        call_anchors.insert(id, anchor);
+                    }
+                }
+            } else if message["role"] == "tool"
+                && let Some(id) = message["tool_call_id"].as_str()
+            {
+                anchors[index] = call_anchors.get(id).copied().unwrap_or(0);
+            }
+        }
+        for index in (0..messages.len()).rev() {
+            if index >= start
+                && let Some(target) = duplicate_targets[index]
+                && target < start
+            {
+                start = anchors[target];
+            }
+        }
+    }
     let messages = messages
         .into_iter()
         .enumerate()
@@ -283,10 +320,22 @@ fn sanitize_canonical_continuation_messages_impl(
             if !keep {
                 return None;
             }
-            if duplicate_targets[index].is_none()
-                && let Some(object) = message.as_object_mut()
-            {
-                object.remove(DUPLICATE_OUTPUT_CALL_ID_FIELD);
+            if duplicate_targets[index].is_none() {
+                let dangling = duplicate_output_reference(&message)
+                    .is_some_and(|target| message["content"] == duplicate_output_notice(target));
+                if dangling {
+                    let handle = crate::tool_result_storage::tool_result_artifact_descriptor(&message)
+                        .map(|descriptor| {
+                            crate::tool_result_storage::session_tool_result_artifact_uri_for_descriptor(&descriptor)
+                        });
+                    message["content"] = json!(match handle {
+                        Some(handle) => format!("The referenced duplicate output is unavailable in this context. The original result may be available using artifact handle {handle}."),
+                        None => "The referenced duplicate output is unavailable in this context.".to_string(),
+                    });
+                }
+                if let Some(object) = message.as_object_mut() {
+                    object.remove(DUPLICATE_OUTPUT_CALL_ID_FIELD);
+                }
             }
             astra_turn_types::clear_turn_message_provenance(&mut message);
             Some(message)
@@ -549,24 +598,13 @@ fn append_complete_tool_group(
 
     let mut matched_calls = Vec::new();
     let mut matched_results = Vec::new();
-    let mut call_counts = std::collections::HashMap::<&str, usize>::new();
-    let mut provider_counts = std::collections::HashMap::<&str, usize>::new();
+    let ambiguous = crate::tool::args::shape::ambiguous_tool_call_ids(calls);
     let mut missing_result = false;
-    for call in calls {
-        if let Some(id) = call.get("id").and_then(Value::as_str)
-            && !id.is_empty()
-        {
-            *call_counts.entry(id).or_default() += 1;
-            let provider_id = crate::tool::args::shape::provider_tool_call_id(call).unwrap_or(id);
-            *provider_counts.entry(provider_id).or_default() += 1;
-        }
-    }
     for call in calls {
         let Some(id) = call.get("id").and_then(Value::as_str) else {
             continue;
         };
-        let provider_id = crate::tool::args::shape::provider_tool_call_id(call).unwrap_or(id);
-        if call_counts.get(id) != Some(&1) || provider_counts.get(provider_id) != Some(&1) {
+        if id.is_empty() || ambiguous.contains(id) {
             continue;
         }
         match results_by_id.get(id) {
@@ -1016,6 +1054,55 @@ mod tests {
         result["tool_call_id"] = json!("different-call");
         let projected = super::project_tool_result(&result, "different-call");
         assert!(tool_result_artifact_descriptor(&projected).is_none());
+    }
+
+    #[test]
+    fn canonical_restore_keeps_earlier_duplicate_evidence_across_a_boundary() {
+        use crate::tool_result_storage as storage;
+        let call = |id: &str| {
+            json!({"role":"assistant", "tool_calls":[{
+                "id":id, "type":"function", "function":{"name":"introspect", "arguments":"{}"}
+            }]})
+        };
+        let artifact_result = |id: &str, content: &str| {
+            let artifact = storage::prepare_tool_result_for_compaction(
+                "run",
+                id,
+                "introspect",
+                "complete evidence",
+            )
+            .unwrap();
+            let mut result = json!({"role":"tool", "tool_call_id":id, "content":content});
+            storage::mark_tool_result_run_id(&mut result, Some("run")).unwrap();
+            storage::mark_tool_result_artifact_descriptor(&mut result, Some(&artifact.descriptor))
+                .unwrap();
+            result
+        };
+        let mut duplicate = artifact_result(
+            "later",
+            "[identical output retained in tool result earlier]",
+        );
+        duplicate["_synthetic"] = json!(true);
+        duplicate[crate::compression_types::DUPLICATE_OUTPUT_CALL_ID_FIELD] = json!("earlier");
+        let messages = vec![
+            json!({"role":"user", "content":"first request"}),
+            call("earlier"),
+            artifact_result("earlier", "complete evidence"),
+            json!({"role":"system", "content":"compacted", "_compact_boundary":true}),
+            json!({"role":"user", "content":"continue"}),
+            call("later"),
+            duplicate,
+        ];
+        let restored =
+            super::sanitize_canonical_continuation_messages_with_turn_semantics(messages).unwrap();
+        assert!(
+            restored
+                .iter()
+                .any(|message| message["content"] == "complete evidence")
+        );
+        let targets = crate::compression_types::duplicate_output_targets(&restored);
+        assert_eq!(targets.iter().flatten().count(), 1);
+        astra_turn_types::validate_canonical_tool_pairing(&restored).unwrap();
     }
 
     #[test]
