@@ -47,28 +47,60 @@ fn record_reports_workspace_change(record: &ToolCallRecord) -> bool {
             ))
 }
 
-fn parallel_mutator_batches(records: &[ToolCallRecord]) -> HashMap<&str, Vec<usize>> {
-    let mut batches: HashMap<&str, Vec<usize>> = HashMap::new();
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ExecutionOverlapGroup<'a> {
+    Batch(&'a str),
+    Round(u32),
+}
+
+fn parallel_mutator_batches(
+    records: &[ToolCallRecord],
+) -> HashMap<ExecutionOverlapGroup<'_>, Vec<usize>> {
+    let mut groups: HashMap<ExecutionOverlapGroup<'_>, Vec<usize>> = HashMap::new();
     for (index, record) in records.iter().enumerate() {
-        if record_reports_workspace_change(record)
-            && let Some(batch_id) = record.batch_id.as_deref()
-        {
-            batches.entry(batch_id).or_default().push(index);
+        if !record_reports_workspace_change(record) {
+            continue;
+        }
+        if let Some(batch) = record.batch_id.as_deref() {
+            groups
+                .entry(ExecutionOverlapGroup::Batch(batch))
+                .or_default()
+                .push(index);
+        }
+        if let Some(round) = record.round {
+            groups
+                .entry(ExecutionOverlapGroup::Round(round))
+                .or_default()
+                .push(index);
         }
     }
-    batches
+    groups
 }
 
 fn has_parallel_mutating_peer(
     record: &ToolCallRecord,
     index: usize,
-    batches: &HashMap<&str, Vec<usize>>,
+    batches: &HashMap<ExecutionOverlapGroup<'_>, Vec<usize>>,
+    records: &[ToolCallRecord],
 ) -> bool {
-    record.batch_id.as_deref().is_some_and(|batch_id| {
+    let same_batch = record.batch_id.as_deref().is_some_and(|batch| {
         batches
-            .get(batch_id)
+            .get(&ExecutionOverlapGroup::Batch(batch))
             .is_some_and(|indices| indices.iter().any(|peer| *peer != index))
-    })
+    });
+    // Pre-observed Edge receipts do not establish overlap or ordering relative
+    // to their model-round peers. Unknown timing cannot grant verification proof.
+    same_batch
+        || record.round.is_some_and(|round| {
+            batches
+                .get(&ExecutionOverlapGroup::Round(round))
+                .is_some_and(|indices| {
+                    indices.iter().any(|peer| {
+                        *peer != index
+                            && (record.batch_id.is_none() || records[*peer].batch_id.is_none())
+                    })
+                })
+        })
 }
 
 #[cfg(test)]
@@ -368,13 +400,66 @@ pub(crate) mod tests {
         writer.batch_id = Some("parallel-verify".into());
         verifier.batch_id = writer.batch_id.clone();
         let hooks = [hook("./verify")];
+        writer.round = Some(0);
+        verifier.round = Some(0);
+        let mut unknown_writer = writer.clone();
+        unknown_writer.batch_id = None;
+        let mut unknown_verifier = verifier.clone();
+        unknown_verifier.batch_id = None;
         for pair in [
             [writer.clone(), verifier.clone()],
             [verifier.clone(), writer.clone()],
+            [unknown_writer.clone(), unknown_verifier],
+            [unknown_writer, verifier.clone()],
         ] {
             let mut frontier = VerificationFrontier::default();
             frontier.advance(Some("/app"), &hooks, &pair).unwrap();
             assert_eq!(frontier.missing(), Some(vec!["same label".into()]));
+        }
+    }
+
+    #[test]
+    fn serial_verifier_after_parallel_or_serial_dispatch_boundary_proves_writes() {
+        for parallel_writes in [false, true] {
+            let mut ledger =
+                astra_turn_core::invocation_ledger::InMemoryInvocationLedger::default();
+            let mut writer = executed_with_args(
+                &mut ledger,
+                "writer",
+                "write_file",
+                serde_json::json!({"path":"/app/answer.txt","content":"new"}),
+            );
+            writer.round = Some(0);
+            writer.batch_id = Some("write-group".into());
+            writer.parallel = Some(parallel_writes);
+            let mut records = vec![writer.clone()];
+            if parallel_writes {
+                let mut peer = executed_with_args(
+                    &mut ledger,
+                    "peer",
+                    "write_file",
+                    serde_json::json!({"path":"/app/other.txt","content":"peer"}),
+                );
+                peer.round = writer.round;
+                peer.batch_id = writer.batch_id;
+                peer.parallel = Some(true);
+                records.push(peer);
+            }
+            let mut verifier = executed_with_args(
+                &mut ledger,
+                "verifier",
+                "bash",
+                serde_json::json!({"command":"./verify"}),
+            );
+            verifier.round = Some(0);
+            verifier.batch_id = Some("serial-check".into());
+            verifier.parallel = Some(false);
+            records.push(verifier);
+            let mut frontier = VerificationFrontier::default();
+            frontier
+                .advance(Some("/app"), &[hook("./verify")], &records)
+                .unwrap();
+            assert_eq!(frontier.missing(), Some(Vec::new()));
         }
     }
 
@@ -1238,7 +1323,7 @@ impl VerificationFrontier {
                 continue;
             }
             let parallel_mutating_peer =
-                has_parallel_mutating_peer(record, index, &parallel_mutators);
+                has_parallel_mutating_peer(record, index, &parallel_mutators, suffix);
             let evidence = Evidence {
                 ordinal: self.processed_through,
                 invocation: record

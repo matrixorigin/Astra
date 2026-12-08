@@ -302,6 +302,13 @@ fn persist_tool_document_for_record_with_authority(
             name,
             full_model_result_str,
             kind,
+            kind.is_result()
+                .then_some(inline_model_result_str.as_str())
+                .filter(|preview| {
+                    !preview.is_empty()
+                        && preview.chars().count()
+                            <= astra_turn_core::tool_result_storage::TOOL_RESULT_PREVIEW_CHARS
+                }),
         )
         .map(Some)
     } else {
@@ -412,11 +419,15 @@ fn model_tool_result_for_followup(
     if presentation == astra_tools::ModelResultPresentation::Generic
         && journal_result.delivery_unavailable
     {
-        return serde_json::json!({
+        let mut result = serde_json::json!({
             "result_delivery_complete": false,
             "error": {"code": "result_delivery_unavailable",
                 "message": "The complete result could not be delivered. This does not change the execution outcome. Do not repeat an executed action merely to recover its output; report the delivery gap."},
-        }).to_string();
+        });
+        if !inline_model_result_str.is_empty() {
+            result["partial_result"] = Value::String(inline_model_result_str);
+        }
+        return result.to_string();
     }
     if presentation == astra_tools::ModelResultPresentation::Generic
         && journal_result.artifact.is_some()
@@ -437,6 +448,117 @@ fn model_projection_before_artifact_replacement(
     } else {
         truncate_tool_result_for_model(tool_name, full_model_result)
     }
+}
+
+/// Project both MCP content channels for the model without changing the
+/// executor's text result or inventing runtime-authored provider content.
+fn mcp_result_for_model<'a>(
+    text: &'a str,
+    fields: Option<&serde_json::Map<String, Value>>,
+) -> std::borrow::Cow<'a, str> {
+    let Some(fields) = fields
+        .filter(|fields| fields.get("mcp_call_dispatched").and_then(Value::as_bool) == Some(true))
+    else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    let Some(structured) = fields.get("structuredContent") else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    let truncated = fields
+        .get("structuredContentTruncated")
+        .and_then(Value::as_bool)
+        == Some(true);
+    if let Ok(parsed) = serde_json::from_str::<Value>(text)
+        && ((&parsed == structured && !truncated)
+            || (parsed.get("structuredContent") == Some(structured)
+                && parsed
+                    .get("structuredContentTruncated")
+                    .and_then(Value::as_bool)
+                    == Some(truncated)))
+    {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut content = serde_json::Map::new();
+    if !text.trim().is_empty() {
+        content.insert("content".into(), Value::String(text.to_string()));
+    }
+    content.insert("structuredContent".into(), structured.clone());
+    if truncated {
+        content.insert("structuredContentTruncated".into(), Value::Bool(true));
+    }
+    std::borrow::Cow::Owned(Value::Object(content).to_string())
+}
+
+/// Keep MCP feedback within the model budget while preserving independent
+/// structured fields or the safe head and tail of text results.
+fn mcp_inline_model_projection(
+    source: &str,
+    fields: Option<&serde_json::Map<String, Value>>,
+) -> Option<String> {
+    let fields = fields.filter(|fields| {
+        fields.get("mcp_call_dispatched").and_then(Value::as_bool) == Some(true)
+            && astra_tools::model_result_presentation(Some(fields))
+                == astra_tools::ModelResultPresentation::Generic
+    })?;
+    let limit = astra_turn_core::tool_result_sanitize::MAX_TOOL_RESULT_CHARS;
+    if source.chars().count() <= limit {
+        return None;
+    }
+    let preview_budget = astra_turn_core::tool_result_storage::TOOL_RESULT_PREVIEW_CHARS;
+    let text_preview = || {
+        let mut budget = preview_budget;
+        loop {
+            let preview = astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
+                source, budget,
+            );
+            let preview_len = preview.chars().count();
+            if preview_len <= preview_budget {
+                return preview;
+            }
+            budget = budget.saturating_sub(preview_len - preview_budget);
+        }
+    };
+    if !fields.contains_key("structuredContent") {
+        return Some(text_preview());
+    }
+    let (prefix, document): (Option<&str>, Value) = match serde_json::from_str(source) {
+        Ok(document) => (None, document),
+        Err(_) => {
+            let Some((prefix, body)) = source.split_once('\n') else {
+                return Some(text_preview());
+            };
+            let Ok(document) = serde_json::from_str(body) else {
+                return Some(text_preview());
+            };
+            (Some(prefix), document)
+        }
+    };
+    const ENVELOPE_BYTES: usize =
+        r#"{"structuredContent":,"structuredContentTruncated":true}"#.len();
+    let prefix_chars = prefix.map_or(0, |prefix| prefix.chars().count() + 1);
+    let budget = preview_budget.saturating_sub(prefix_chars);
+    if budget <= ENVELOPE_BYTES + 4 {
+        return Some(text_preview());
+    }
+    let (mut projected, truncated) =
+        astra_mcp::project_mcp_result_json(&document, budget.saturating_sub(ENVELOPE_BYTES));
+    if truncated {
+        if document.get("structuredContent").is_some() {
+            projected
+                .as_object_mut()?
+                .insert("structuredContentTruncated".into(), Value::Bool(true));
+        } else {
+            projected = serde_json::json!({
+                "structuredContent": projected,
+                "structuredContentTruncated": true,
+            });
+        }
+    }
+    let projected = projected.to_string();
+    Some(match prefix {
+        Some(prefix) => format!("{prefix}\n{projected}"),
+        None => projected,
+    })
 }
 
 /// Extract and validate the lossless Work-board update before the model
@@ -706,6 +828,9 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             mut is_err,
             error_kind: source_error_kind,
             executed_ms,
+            start_offset_ms,
+            batch_id,
+            parallel,
         } = executed;
         let tool_search_produced =
             (execution.name == "tool_search").then(|| execution.result_str.clone());
@@ -923,8 +1048,10 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             error_kind = Some(astra_core::ErrorKind::ContractViolation);
         }
 
-        let mut journal_result_source =
-            tool_result_content_for_model_unbounded(&execution.name, &execution.result_str);
+        let mut journal_result_source = tool_result_content_for_model_unbounded(
+            &execution.name,
+            &mcp_result_for_model(&execution.result_str, execution.tool_result_fields.as_ref()),
+        );
         if execution.name == "tool_search" && journal_result_source != execution.result_str {
             let failure = astra_tools::tool_search::selection_presentation_failure();
             execution.result_str = failure.output.clone();
@@ -944,13 +1071,20 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             is_err = true;
             error_kind = Some(astra_core::ErrorKind::ContractViolation);
         }
-        let journal_result_inline = if journal_result_source.len() <= TOOL_RESULT_ARTIFACT_MAX_BYTES
+        let mut journal_result_inline = if journal_result_source.len()
+            <= TOOL_RESULT_ARTIFACT_MAX_BYTES
         {
-            model_projection_before_artifact_replacement(
-                &execution.name,
+            mcp_inline_model_projection(
                 &journal_result_source,
-                astra_tools::model_result_presentation(execution.tool_result_fields.as_ref()),
+                execution.tool_result_fields.as_ref(),
             )
+            .unwrap_or_else(|| {
+                model_projection_before_artifact_replacement(
+                    &execution.name,
+                    &journal_result_source,
+                    astra_tools::model_result_presentation(execution.tool_result_fields.as_ref()),
+                )
+            })
         } else {
             String::new()
         };
@@ -995,7 +1129,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                 &execution.id,
                 &execution.name,
                 &journal_result_source,
-                journal_result_inline,
+                journal_result_inline.clone(),
             )
             .and_then(|result| {
                 if full_guidance == inline_guidance {
@@ -1042,6 +1176,11 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                         execution_ok_on_delivery_error.map(|ok| !ok),
                     );
                     execution.result_str = failure.clone();
+                    journal_result_source.clone_from(&failure);
+                    journal_result_inline.clone_from(&failure);
+                    for key in ["structuredContent", "structuredContentTruncated"] {
+                        fields.remove(key);
+                    }
                     for (key, value) in failure_metadata {
                         if key != "error_kind" || !fields.contains_key(&key) {
                             fields.insert(key, value);
@@ -1210,9 +1349,14 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                             .collect()
                     });
             }
-            if let Some(start) = self.ctx.turn_start {
-                rec.start_offset_ms =
-                    Some((start.elapsed().as_millis() as u64).saturating_sub(executed_ms));
+            if rec.was_executed() {
+                rec.start_offset_ms = start_offset_ms;
+            }
+            if !astra_tools::execution_outcome::execution_was_not_started(
+                execution.tool_result_fields.as_ref(),
+            ) {
+                rec.batch_id = batch_id;
+                rec.parallel = parallel;
             }
             rec.round = Some(self.ctx.llm_round);
         }
@@ -1307,7 +1451,9 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                     },
                 );
         }
-        self.executed_this_turn += 1;
+        if !execution.is_edge_tool {
+            self.executed_this_turn += 1;
+        }
 
         let observed_workspace_mutation = self.ctx.tool_call_records.last().is_some_and(|record| {
             record.name == "bash"
@@ -1386,24 +1532,17 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             executed_ms,
         );
 
-        let full_model_result_str =
-            tool_result_content_for_model_unbounded(&execution.name, &execution.result_str);
+        let full_model_result_str = journal_result_source.clone();
         let structural_model_projection =
             work_receipt_for_model(&execution.name, &full_model_result_str);
         let result_presentation =
             astra_tools::model_result_presentation(execution.tool_result_fields.as_ref());
-        let model_result_str = structural_model_projection.clone().unwrap_or_else(|| {
-            model_projection_before_artifact_replacement(
-                &execution.name,
-                &full_model_result_str,
-                result_presentation,
-            )
-        });
-        // Work receipts are already durably retained in the canonical journal
-        // above.  Keep the compact typed projection inline so the model can
-        // act on item IDs/status without replacing it with an opaque artifact
-        // handle.  Ordinary large/lossy results retain the existing artifact
-        // replacement behavior.
+        let model_result_str = structural_model_projection
+            .clone()
+            .unwrap_or_else(|| journal_result_inline.clone());
+        // Work receipts are already durably retained in the canonical journal.
+        // Keep their compact typed projection inline. Other large results use
+        // their bounded preview and the existing artifact reference.
         let mut model_result_fields = tool_result_fields_for_model_roundtrip(
             &execution.name,
             &full_model_result_str,
@@ -1428,9 +1567,8 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         // Online feedback must evaluate the exact sanitized projection that
         // crossed the model boundary. `result_full` may intentionally point
         // at an out-of-line artifact, so do not make the evaluator recover a
-        // model-visible identity from storage presentation. Generic artifact
-        // replacements are not evidence: the model received only a pointer
-        // and can request a native recovery window if needed.
+        // model-visible identity from storage presentation. A generic preview
+        // accompanied by an artifact is not complete evidence.
         if let Some(record) = self.ctx.tool_call_records.last_mut() {
             record.runtime_model_result_full = if !is_err
                 && (journal_result.artifact.is_none()
@@ -1509,6 +1647,187 @@ mod tests {
     use super::*;
     use astra_services::session_journal::JournalDirGuard;
     use astra_services::session_journal::ToolCallDisposition;
+
+    #[test]
+    fn mcp_model_projection_keeps_both_content_channels_without_duplication() {
+        let structured = json!({"field":"operation", "allowed":["list_issues"]});
+        let fields = serde_json::Map::from_iter([
+            ("mcp_call_dispatched".into(), json!(true)),
+            ("structuredContent".into(), structured.clone()),
+        ]);
+        let combined = mcp_result_for_model("invalid request", Some(&fields));
+        assert_eq!(
+            serde_json::from_str::<Value>(&combined).unwrap(),
+            json!({
+                "content":"invalid request", "structuredContent":structured
+            })
+        );
+        let only_structured = fields["structuredContent"].to_string();
+        assert_eq!(
+            mcp_result_for_model(&only_structured, Some(&fields)),
+            only_structured
+        );
+        let mut truncated_fields = fields.clone();
+        truncated_fields.insert("structuredContentTruncated".into(), json!(true));
+        let truncated = json!({
+            "structuredContent": structured,
+            "structuredContentTruncated": true,
+        })
+        .to_string();
+        assert_eq!(
+            mcp_result_for_model(&truncated, Some(&truncated_fields)),
+            truncated
+        );
+        assert_eq!(mcp_result_for_model("unchanged", None), "unchanged");
+    }
+
+    #[test]
+    fn mcp_model_budget_preserves_independent_correction_fields() {
+        let (result, truncated) = astra_mcp::McpToolCallResult {
+            output: "invalid request".into(),
+            structured_content: Some(json!({
+                "a": (0..1_000).map(|i| format!("value_{i:04}_{}", "x".repeat(40))).collect::<Vec<_>>(),
+                "allowed": ["list_issues"],
+                "field": "operation",
+                "api_key": "fake-structured-secret",
+                "entries": [
+                    {"details": "x".repeat(100_000)},
+                    {"artifact_id": "artifact_file_1469", "password": 473829}
+                ],
+            })),
+            protocol_metadata: None,
+            is_error: true,
+        }
+        .project_for_delivery();
+        let fields = serde_json::Map::from_iter([
+            ("mcp_call_dispatched".into(), json!(true)),
+            (
+                "structuredContent".into(),
+                result.structured_content.unwrap(),
+            ),
+            ("structuredContentTruncated".into(), json!(truncated)),
+        ]);
+        let source = mcp_result_for_model(&result.output, Some(&fields));
+        let source =
+            astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(&source).content;
+        assert!(source.starts_with("[tool output safety]"));
+        let projected = mcp_inline_model_projection(&source, Some(&fields)).unwrap();
+        let (note, body) = projected.split_once('\n').unwrap();
+        assert!(note.starts_with("[tool output safety]"));
+        assert!(!projected.contains("fake-structured-secret"));
+        assert!(!projected.contains("473829"));
+        let value: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(value["content"], "invalid request");
+        assert_eq!(value["structuredContent"]["field"], "operation");
+        assert_eq!(value["structuredContent"]["allowed"][0], "list_issues");
+        assert_eq!(
+            value["structuredContent"]["entries"][1]["artifact_id"],
+            "artifact_file_1469"
+        );
+        assert_eq!(value["structuredContentTruncated"], true);
+        assert!(
+            projected.chars().count()
+                <= astra_turn_core::tool_result_storage::TOOL_RESULT_PREVIEW_CHARS
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = JournalDirGuard::new(temp.path());
+        let session = format!("mcp-preview-{}", uuid::Uuid::new_v4());
+        let persisted = persist_tool_result_for_record_with_authority(
+            Some("reviewer-a"),
+            Some(&session),
+            Some("run"),
+            "call",
+            "mcp__provider__read",
+            &source,
+            projected,
+        )
+        .unwrap();
+        assert!(persisted.artifact.is_some());
+        assert!(persisted.content.contains("list_issues"));
+        assert!(persisted.content.contains("operation"));
+        assert!(persisted.content.contains("artifact_file_1469"));
+        assert!(!persisted.content.contains("fake-structured-secret"));
+        assert!(!persisted.content.contains("473829"));
+        let dir = model_tool_result_session_dir(Some("reviewer-a"), &session).unwrap();
+        let stored = astra_turn_core::tool_result_storage::read_verified_persisted_result(
+            &dir,
+            persisted.artifact.as_ref().unwrap(),
+            100_000,
+        )
+        .unwrap();
+        assert!(stored.contains("artifact_file_1469"));
+        assert!(!stored.contains("fake-structured-secret"));
+        assert!(!stored.contains("473829"));
+        let mut source_bounded = fields;
+        source_bounded.insert(
+            astra_tools::MODEL_RESULT_PRESENTATION_FIELD.into(),
+            json!({"schema_version": 1, "kind": "source_bounded"}),
+        );
+        assert!(mcp_inline_model_projection(&source, Some(&source_bounded)).is_none());
+
+        let raw = format!(
+            r#"{{"field":"operation","\u0070assword":"fake-unicode-artifact-secret","details":"{}"}}"#,
+            "x".repeat(200_000)
+        );
+        let output = astra_mcp::project_result_texts(
+            [std::borrow::Cow::Borrowed(raw.as_str())],
+            astra_mcp::MAX_RESULT_CONTENT_LENGTH,
+        );
+        let source =
+            astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(&output).content;
+        let fields = serde_json::Map::from_iter([("mcp_call_dispatched".into(), json!(true))]);
+        let preview = mcp_inline_model_projection(&source, Some(&fields)).unwrap();
+        let persisted = persist_tool_result_for_record_with_authority(
+            Some("reviewer-a"),
+            Some(&session),
+            Some("run"),
+            "text-call",
+            "mcp__provider__read",
+            &source,
+            preview,
+        )
+        .unwrap();
+        let stored = astra_turn_core::tool_result_storage::read_verified_persisted_result(
+            &dir,
+            persisted.artifact.as_ref().unwrap(),
+            200_000,
+        )
+        .unwrap();
+        for text in [&source, &persisted.content, &stored] {
+            assert!(!text.contains("fake-unicode-artifact-secret"));
+            assert!(text.contains("operation"));
+        }
+
+        let hidden = r#"{"data":{"\u0070assword":"fake-duplicate-artifact-secret"},"data":{},"field":"operation"}"#;
+        let raw = json!({"message":hidden,"details":"x".repeat(20_000)}).to_string();
+        let output = astra_mcp::project_result_texts(
+            [std::borrow::Cow::Borrowed(raw.as_str())],
+            astra_mcp::MAX_RESULT_CONTENT_LENGTH,
+        );
+        let source =
+            astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(&output).content;
+        let preview = mcp_inline_model_projection(&source, Some(&fields)).unwrap();
+        let persisted = persist_tool_result_for_record_with_authority(
+            Some("reviewer-a"),
+            Some(&session),
+            Some("run"),
+            "duplicate-call",
+            "mcp__provider__read",
+            &source,
+            preview,
+        )
+        .unwrap();
+        let stored = astra_turn_core::tool_result_storage::read_verified_persisted_result(
+            &dir,
+            persisted.artifact.as_ref().unwrap(),
+            100_000,
+        )
+        .unwrap();
+        for text in [&source, &persisted.content, &stored] {
+            assert!(!text.contains("fake-duplicate-artifact-secret"));
+            assert!(text.contains("operation"));
+        }
+    }
 
     #[test]
     fn tool_search_presentation_requires_the_complete_producer_result() {
@@ -1879,6 +2198,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn generic_artifact_result_keeps_bounded_preview_and_reference() {
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = JournalDirGuard::new(temp.path());
+        let session = format!("artifact-preview-{}", uuid::Uuid::new_v4());
+        let source = format!(
+            "allowed: list_issues\n{}\nfield: operation",
+            "x".repeat(10_000)
+        );
+        let fields = serde_json::Map::from_iter([("mcp_call_dispatched".into(), json!(true))]);
+        let inline = mcp_inline_model_projection(&source, Some(&fields)).unwrap();
+        let journal = persist_tool_result_for_record_with_authority(
+            Some("reviewer-a"),
+            Some(&session),
+            Some("run"),
+            "call",
+            "mcp__provider__read",
+            &source,
+            inline.clone(),
+        )
+        .unwrap();
+        assert!(journal.artifact.is_some());
+        let dir = model_tool_result_session_dir(Some("reviewer-a"), &session).unwrap();
+        assert_eq!(
+            astra_turn_core::tool_result_storage::read_verified_persisted_result(
+                &dir,
+                journal.artifact.as_ref().unwrap(),
+                100_000,
+            )
+            .unwrap(),
+            source
+        );
+        let delivered = model_tool_result_for_followup(
+            astra_tools::ModelResultPresentation::Generic,
+            inline,
+            &journal,
+        );
+        assert!(delivered.contains("list_issues"));
+        assert!(delivered.contains("operation"));
+        assert!(delivered.contains("artifact://session/tool-result/"));
+        assert_eq!(delivered.matches("list_issues").count(), 1);
+    }
+
     #[tokio::test]
     async fn durable_record_io_failure_retains_result_but_reports_incomplete_model_delivery() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1929,12 +2291,13 @@ mod tests {
         assert!(persisted.artifact.is_none());
         let delivery: Value = serde_json::from_str(&model_tool_result_for_followup(
             astra_tools::ModelResultPresentation::Generic,
-            inline,
+            inline.clone(),
             &persisted,
         ))
         .unwrap();
         assert_eq!(delivery["result_delivery_complete"], false);
         assert_eq!(delivery["error"]["code"], "result_delivery_unavailable");
+        assert_eq!(delivery["partial_result"], inline);
         assert!(
             ctx.fanout_admission
                 .retained_direct_child_result("child")

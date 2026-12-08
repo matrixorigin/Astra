@@ -643,6 +643,9 @@ pub struct VolatileSnapshotEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StallSnapshotSummary {
     pub events: Vec<String>,
+    /// Current loop-guard state, when observed by the runtime owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_guard_state: Option<String>,
     /// Total circuit-breaker introspection emissions this turn.
     pub introspection_count: u32,
     /// Advisory labels emitted this turn; these are observations, not
@@ -1670,6 +1673,7 @@ pub fn render_stall_state(s: &IntrospectSnapshot) -> String {
     let st = &s.stall_state;
     let any_advisory = !st.advisory_signals.is_empty();
     if st.events.is_empty()
+        && st.loop_guard_state.is_none()
         && st.introspection_count == 0
         && !any_advisory
         && s.circuit_breaker.is_none()
@@ -1678,6 +1682,9 @@ pub fn render_stall_state(s: &IntrospectSnapshot) -> String {
             .to_string();
     }
     let mut out = String::from("## Stall / Loop-Guard\n");
+    if let Some(state) = &st.loop_guard_state {
+        out.push_str(&format!("Loop guard state: {state}\n"));
+    }
     out.push_str(&format!(
         "Circuit-breaker introspections: {}\n",
         st.introspection_count,
@@ -3299,9 +3306,11 @@ mod tests {
 
         let mut snap = IntrospectSnapshot::default();
         snap.stall_state.introspection_count = 1;
+        snap.stall_state.loop_guard_state = Some("recovering".into());
         snap.stall_state.advisory_signals = vec!["parallel_batching_force".into()];
         snap.stall_state.events = vec!["sig_stall @ turn 5".into()];
         let out = render_stall_state(&snap);
+        assert!(out.contains("Loop guard state: recovering"));
         assert!(out.contains("Circuit-breaker introspections: 1"));
         assert!(out.contains("sig_stall @ turn 5"));
         assert!(out.contains("parallel_batching_force"));

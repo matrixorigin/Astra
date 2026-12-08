@@ -61,6 +61,123 @@ fn run_journal(root: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
+fn interrupted_digest_preserves_the_unknown_reads_from_a_legacy_round() {
+    let root = tempfile::tempdir().unwrap();
+    let _journals = JournalDirGuard::new(root.path().join("state/sessions"));
+    let sid = "08c07fee-79f3-41d0-abce-ed8fc7e08d69";
+    let owner = OwnerScope::user(local_profile_owner_id("default", None).unwrap()).unwrap();
+    let path = journal_file_path_for_owner(&owner, sid).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let read = json!({"name":"list_dir","args_preview":"fixtures/notes","ms":0,"ok":false,"disposition":"unknown"});
+    let round = json!({"type":"llm_round","ts":"t1","session_id":sid,
+        "turn":2,"round":0,"tool_calls":[read,read]});
+    let terminal = json!({"type":"turn_error","ts":"t2","session_id":sid,
+        "turn":2,"error":"user_interrupted"});
+    std::fs::write(&path, format!("{round}\n{terminal}\n")).unwrap();
+    let output = run_journal(
+        root.path(),
+        &["digest", sid, "--format", "json", "--focus", "all"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let digest: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        digest["aggregates"]["reported_root_tool_outcomes_unknown"],
+        2
+    );
+    assert_eq!(digest["aggregates"]["reported_root_tool_calls"], 0);
+    let groups = digest["turn_errors"][0]["tool_groups"].as_array().unwrap();
+    assert_eq!(
+        groups
+            .iter()
+            .map(|g| g["unknown_count"].as_u64())
+            .collect::<Vec<_>>(),
+        [Some(1), Some(1)]
+    );
+    let text = run_journal(
+        root.path(),
+        &["digest", sid, "--format", "text", "--focus", "all"],
+    );
+    assert!(text.status.success(), "{text:?}");
+    assert!(
+        String::from_utf8(text.stdout)
+            .unwrap()
+            .contains("Listing: fixtures/notes")
+    );
+    // A distinct root attempt on this turn makes an anonymous pairing unsafe.
+    let other = json!({"type":"turn","ts":"t3","session_id":sid,"turn":2,
+        "metadata":{"run_id":"another"}});
+    std::fs::write(path, format!("{round}\n{terminal}\n{other}\n")).unwrap();
+    let output = run_journal(
+        root.path(),
+        &["digest", sid, "--format", "json", "--focus", "all"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let digest: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        digest["aggregates"]["reported_root_tool_outcomes_unknown"],
+        0
+    );
+    let error = &digest["turn_errors"][0];
+    assert_eq!(error["error"], "user_interrupted");
+    assert!(error.get("tool_groups").is_none());
+}
+
+#[test]
+fn interrupted_digest_uses_the_receipt_in_either_carrier() {
+    let root = tempfile::tempdir().unwrap();
+    let _journals = JournalDirGuard::new(root.path().join("state/sessions"));
+    let sid = "75a27f58-dabb-48f9-9c76-a8fa41cca054";
+    let owner = OwnerScope::user(local_profile_owner_id("default", None).unwrap()).unwrap();
+    let path = journal_file_path_for_owner(&owner, sid).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let receipt = json!({"name":"list_dir","ok":true,"ms":1,"disposition":"executed",
+        "tool_call_id":"read","invocation_identity":{"user_id":"owner","session_id":sid,
+        "run_id":"first","turn_chain_id":"chain","invocation_id":"read"}});
+    let mut unknown = receipt.clone();
+    unknown["disposition"] = json!("unknown");
+    unknown["ok"] = json!(false);
+    let mut failed = receipt.clone();
+    failed["ok"] = json!(false);
+    let mut started_unknown = receipt.clone();
+    started_unknown["ok"] = json!(false);
+    started_unknown["error_kind"] = json!("tool_outcome_unknown");
+    for (round_calls, terminal_call, executions, ok, unresolved, ledger_unknown) in [
+        (json!([receipt]), &unknown, 0, 1, 0, 0),
+        (json!([unknown]), &receipt, 1, 1, 0, 0),
+        (json!([receipt]), &started_unknown, 1, 1, 0, 0),
+        // The other started invocation has no record or receipt.
+        (json!([receipt]), &started_unknown, 2, 1, 0, 1),
+        // Conflicting receipts cannot settle the terminal.
+        (json!([receipt, failed]), &unknown, 0, 0, 1, 1),
+    ] {
+        let round = json!({"type":"llm_round","ts":"t1","session_id":sid,"metadata":{"run_id":"first"},
+            "turn":2,"round":0,"tool_calls":round_calls});
+        let mut terminal = json!({"type":"turn_error","ts":"t2","session_id":sid,"metadata":{"run_id":"first"},
+            "turn":2,"error":"user_interrupted","tool_count":executions,"tool_calls":[terminal_call]});
+        if terminal_call == &unknown || terminal_call == &started_unknown {
+            terminal["tool_outcomes"] = json!({"requested":executions.max(1),"executed":executions,"succeeded":0,
+                "failed":0,"started_unknown":executions,"unknown":u32::from(terminal_call == &unknown),"rejected":0,"reused":0,
+                "suppressed":0,"deferred":0});
+        }
+        std::fs::write(&path, format!("{round}\n{terminal}\n")).unwrap();
+        let output = run_journal(
+            root.path(),
+            &["digest", sid, "--format", "json", "--focus", "all"],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let digest: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let group = &digest["turn_errors"][0]["tool_groups"][0];
+        assert_eq!(group["ok_count"], ok);
+        assert_eq!(group["unknown_count"], unresolved);
+        assert_eq!(
+            digest["aggregates"]["reported_root_tool_outcomes_unknown"],
+            ledger_unknown
+        );
+        assert_eq!(digest["aggregates"]["reported_root_tool_calls"], executions);
+    }
+}
+
+#[test]
 fn journal_commands_share_terminal_accounting_through_the_cli() {
     let root = tempfile::tempdir().unwrap();
     let _journals = JournalDirGuard::new(root.path().join("state/sessions"));

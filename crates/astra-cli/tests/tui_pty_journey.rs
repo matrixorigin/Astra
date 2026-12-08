@@ -61,6 +61,27 @@ impl PtyAstra {
         access_token: &str,
         launch_args: &[&str],
     ) -> Self {
+        let mut args = launch_args.to_vec();
+        args.extend(["--model", model]);
+        Self::spawn_with_args(home, api_url, access_token, &args)
+    }
+
+    fn spawn_with_args(
+        home: &std::path::Path,
+        api_url: &str,
+        access_token: &str,
+        launch_args: &[&str],
+    ) -> Self {
+        Self::spawn_with_env(home, api_url, access_token, launch_args, &[])
+    }
+
+    fn spawn_with_env(
+        home: &std::path::Path,
+        api_url: &str,
+        access_token: &str,
+        launch_args: &[&str],
+        extra_env: &[(&str, &std::ffi::OsStr)],
+    ) -> Self {
         let size = Winsize {
             ws_row: 30,
             ws_col: 100,
@@ -81,8 +102,6 @@ impl PtyAstra {
                 api_url,
                 "--profile",
                 "pty-journey",
-                "--model",
-                model,
                 "--no-instructions",
                 "interactive",
             ])
@@ -100,6 +119,7 @@ impl PtyAstra {
             .env_remove("ASTRA_CLI_CREDENTIALS_DIR")
             .env_remove("TMUX")
             .env_remove("ZELLIJ_SESSION_NAME")
+            .envs(extra_env.iter().copied())
             .stdin(Stdio::from(stdin))
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(slave));
@@ -1595,6 +1615,87 @@ async fn deferred_plan_keeps_later_guidance_behind_earlier_messages() {
     }
 }
 
+fn save_picker_model(home: &std::path::Path, api_url: &str) -> std::path::PathBuf {
+    let mut first = PtyAstra::spawn(home, api_url);
+    first.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    first.paste_and_submit("/model");
+    first.wait_for("Select model", UI_TRANSITION_TIMEOUT);
+    first.write(b"test-model");
+    first.write(b"\r");
+    first.wait_for("Set model to test-model", UI_TRANSITION_TIMEOUT);
+    first.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(first.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+
+    let owners = std::fs::read_dir(home.join(".astra/sessions/v1/users")).unwrap();
+    owners
+        .flatten()
+        .filter_map(|owner| {
+            std::fs::read_dir(owner.path().join("model-preferences"))
+                .ok()?
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|p| p.extension().is_some_and(|ext| ext == "json"))
+        })
+        .next()
+        .expect("picker saved a model preference")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarted_cli_sends_the_offering_confirmed_in_the_picker() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::ToolThenComplete)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let preference = save_picker_model(home.path(), &mock.base_url);
+    let lock = std::fs::File::open(preference.with_extension("lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let mut next = PtyAstra::spawn_with_args(home.path(), &mock.base_url, "pty-journey-token", &[]);
+    next.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    next.paste_and_submit("use my selected model");
+    next.wait_for("Approval", UI_TRANSITION_TIMEOUT);
+    let requests = mock.received_requests();
+    let request = requests
+        .iter()
+        .find(|request| request["message"] == "use my selected model")
+        .unwrap();
+    assert_eq!(
+        request["requested_model_policy"],
+        serde_json::json!({
+            "mode": "fixed", "selector": {"kind": "offering_id", "offering_id": "offer-test-model"}
+        })
+    );
+    next.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(next.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_saved_model_preserves_the_picker_and_the_original_preference() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::ToolThenComplete)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let preference = save_picker_model(home.path(), &mock.base_url);
+    std::fs::write(&preference, b"invalid JSON").unwrap();
+    let mut recovered =
+        PtyAstra::spawn_with_args(home.path(), &mock.base_url, "pty-journey-token", &[]);
+    recovered.wait_for("Cannot read saved /model choice", UI_TRANSITION_TIMEOUT);
+    // With no usable default the CLI automatically opens the recovery picker.
+    recovered.wait_for("Select model", UI_TRANSITION_TIMEOUT);
+    recovered.write(b"test-model");
+    recovered.write(b"\r");
+    recovered.wait_for("Set model to test-model", UI_TRANSITION_TIMEOUT);
+    recovered.wait_for("could not be saved", UI_TRANSITION_TIMEOUT);
+    recovered.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(recovered.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+    assert_eq!(std::fs::read(&preference).unwrap(), b"invalid JSON");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn active_model_picker_requests_next_round_without_interrupting() {
     use axum::{Json, extract::Path, routing::post};
@@ -2478,6 +2579,48 @@ async fn config_save_updates_composer_tips_in_the_current_terminal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_reasoning_keeps_the_streamed_sentence_together_in_a_real_pty() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start_with_held_orchestration(MockScenario::AgentThenComplete)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.resize(48, 100);
+    astra.paste_and_submit("Start the review.");
+    astra.wait_for("Parent acknowledged", UI_TRANSITION_TIMEOUT);
+
+    let send = |kind: &str, content: &str| {
+        mock.send_held_stream_event(serde_json::json!({
+            "type": kind, "content": content, "model_item_id": "model-attempt-A"
+        }));
+    };
+    send("text_delta", "Can");
+    astra.wait_for("Can", UI_TRANSITION_TIMEOUT);
+    send("reasoning_delta", "check");
+    send("text_delta", " I");
+    send("reasoning_delta", " the result");
+    send("reasoning_done", "");
+    send("text_delta", " help?");
+    astra.wait_for_screen("one continuous reply", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.contains("Can I help?")
+    });
+    mock.release_held_response();
+    astra.wait_for_screen("settled reply", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.contains(" total")
+            && screen.contains("Can I help?")
+            && screen.matches("Thought").count() == 1
+            && screen.contains("Thought · 1 line")
+    });
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settled_explain_report_expands_evidence_and_prepares_a_follow_up() {
     let _journey = pty_journey_lock().lock().await;
     let mock =
@@ -2618,6 +2761,146 @@ async fn exit_after_a_completed_turn_prints_a_copyable_resume_command() {
     let output = String::from_utf8_lossy(&astra.output);
     assert!(output.contains("Resume this session with:"), "{output}");
     assert!(output.contains("astra --resume mock-session"), "{output}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_status_shortcut_keeps_the_draft_until_the_user_sends_it() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let _journey = pty_journey_lock().lock().await;
+    let checks = Arc::new(AtomicUsize::new(0));
+    let first_started = Arc::new(tokio::sync::Notify::new());
+    let release_first = Arc::new(tokio::sync::Notify::new());
+    let count = checks.clone();
+    let started = first_started.clone();
+    let release = release_first.clone();
+    let routes = axum::Router::new().route(
+        "/sessions/mock-session/cancel",
+        axum::routing::get(move |headers: axum::http::HeaderMap| {
+            let count = count.clone();
+            let started = started.clone();
+            let release = release.clone();
+            async move {
+                assert_eq!(headers["authorization"], "Bearer pty-journey-token");
+                let ready = count.fetch_add(1, Ordering::SeqCst) > 0;
+                if !ready {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                axum::Json(serde_json::json!({
+                    "session_id": "mock-session", "status":"active", "execution_settled":ready,
+                    "execution_blocker": if ready { None } else { Some("unresolved_tool") }
+                }))
+            }
+        }),
+    );
+    let mock = astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_response(routes)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("open this conversation");
+    astra.wait_for("Sending", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/session status details");
+    astra.wait_for("when this turn finishes", UI_TRANSITION_TIMEOUT);
+    mock.release_held_response();
+    astra.wait_for(
+        "no tool delivery details on this device",
+        UI_TRANSITION_TIMEOUT,
+    );
+    assert_eq!(checks.load(Ordering::SeqCst), 0);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[200~continue from here\x1b[201~");
+    astra.wait_for("continue from here", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1bs");
+    tokio::time::timeout(UI_TRANSITION_TIMEOUT, first_started.notified())
+        .await
+        .unwrap();
+    // The edited draft proves the second shortcut was handled before we release the first GET.
+    astra.write(b"\x1bs!");
+    astra.wait_for("continue from here!", UI_TRANSITION_TIMEOUT);
+    release_first.notify_one();
+    astra.wait_for("no confirmed outcome", UI_TRANSITION_TIMEOUT);
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+    astra.write(b"\x7f\x1bs");
+    astra.wait_for_screen(
+        "ready with the same draft",
+        UI_TRANSITION_TIMEOUT,
+        |screen| {
+            screen.contains("ready for your next message")
+                && screen.contains("› continue from here")
+        },
+    );
+    assert_eq!(mock.received_requests().len(), 1);
+    assert_eq!(checks.load(Ordering::SeqCst), 2);
+    assert!(mock.cancellation_requests().is_empty());
+    astra.write(b"\r");
+    mock.release_held_response();
+    astra.wait_for("(turn 2)", UI_TRANSITION_TIMEOUT);
+    assert_eq!(mock.received_requests()[1]["message"], "continue from here");
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_uses_the_cleaned_ordinary_root_answer() {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_answer(
+        axum::Router::new(),
+        "Visible completed answer.<think>private draft</think>",
+    )
+    .await
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let bin = home.path().join("clipboard-bin");
+    std::fs::create_dir(&bin).unwrap();
+    let clipboard = bin.join("wl-copy");
+    std::fs::write(
+        &clipboard,
+        "#!/bin/sh\nexec /bin/cat > \"$HOME/copied-answer\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&clipboard, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+    let path =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited_path)))
+            .unwrap();
+    let mut astra = PtyAstra::spawn_with_env(
+        home.path(),
+        &mock.base_url,
+        "pty-journey-token",
+        &["--model", "mock-model"],
+        &[
+            ("PATH", path.as_os_str()),
+            ("WAYLAND_DISPLAY", OsStr::new("test")),
+        ],
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Report the saved result.");
+    astra.wait_for("Sending", UI_TRANSITION_TIMEOUT);
+    mock.release_held_response();
+    astra.wait_for("Visible completed answer.", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    let screen = astra.current_screen();
+    assert!(screen.contains("Visible completed answer."), "{screen}");
+    assert!(!screen.contains("private draft"), "{screen}");
+    astra.paste_and_submit("/copy");
+    astra.wait_for("Copied ", UI_TRANSITION_TIMEOUT);
+    assert_eq!(
+        std::fs::read(home.path().join("copied-answer")).unwrap(),
+        b"Visible completed answer."
+    );
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

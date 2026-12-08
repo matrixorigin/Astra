@@ -227,6 +227,10 @@ fn batched_control_accounting_requires_the_exact_eight_session_contract() {
     )));
 }
 
+// The production watcher cannot issue another durable control read sooner
+// than this interval, regardless of how slowly the provider or CI runs.
+const CONTROL_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
 // The account/session snapshot is cached for 30 seconds. A slow fixture can
 // cross that boundary independently of readonly tool rounds. Attribute only
 // this exact query, at most once per request, while retaining the raw total.
@@ -1003,42 +1007,75 @@ async fn long_answer_preserves_the_complete_public_user_preference() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1; provider is scripted localhost HTTP"]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
 async fn ordinary_chat_and_readonly_rounds_have_bounded_total_sql() {
     assert_readonly_scenario_budgets(&[
-        ("ordinary", 0, false, false),
-        ("discovery", 1, false, false),
-        ("discovery", 3, false, false),
-        ("agent_list", 1, false, false),
-        ("agent_list", 3, false, false),
+        ("ordinary", 0, false, false, false, false),
+        ("discovery", 1, false, false, false, false),
+        ("discovery", 3, false, false, false, false),
+        ("agent_list", 1, false, false, false, false),
+        ("agent_list", 3, false, false, false, false),
     ])
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1; provider is scripted localhost HTTP"]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
 async fn warm_chat_and_readonly_rounds_have_bounded_total_sql() {
     assert_readonly_scenario_budgets(&[
-        ("ordinary", 0, true, false),
-        ("agent_list", 3, true, false),
+        ("ordinary", 0, true, false, false, true),
+        ("agent_list", 3, true, false, false, true),
+        ("ordinary", 0, true, false, true, true),
+        ("agent_list", 3, true, false, true, true),
     ])
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1; provider is scripted localhost HTTP"]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
 async fn held_chat_and_readonly_rounds_have_bounded_total_sql() {
     assert_readonly_scenario_budgets(&[
-        ("ordinary", 0, false, true),
-        ("agent_list", 3, false, true),
+        ("ordinary", 0, false, true, false, false),
+        ("agent_list", 3, false, true, false, false),
     ])
     .await;
 }
 
-// Each group retains its ordinary baseline and exact SQL comparison. Separate
-// test processes keep nine schema/fixture lifecycles from sharing one timeout;
-// each group retains the strict-online-ci 60-second limit.
-async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool)]) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn warm_held_chat_and_readonly_rounds_have_bounded_total_sql() {
+    assert_readonly_scenario_budgets(&[
+        ("ordinary", 0, true, true, false, true),
+        ("agent_list", 3, true, true, false, true),
+        ("agent_list", 3, true, true, true, true),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn cold_action_chat_and_readonly_rounds_have_bounded_total_sql() {
+    assert_readonly_scenario_budgets(&[
+        ("ordinary", 0, false, false, false, false),
+        ("agent_list", 3, false, false, false, false),
+        ("ordinary", 0, false, false, true, false),
+        ("agent_list", 3, false, false, true, false),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn detached_cursor_chat_and_readonly_rounds_have_bounded_total_sql() {
+    assert_readonly_scenario_budgets(&[
+        ("ordinary", 0, true, false, false, false),
+        ("ordinary", 0, true, false, true, false),
+    ])
+    .await;
+}
+
+// Keep each group with its matching control and within the per-test CI timeout.
+async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool, bool, bool)]) {
     const WARM_INPUT: &str = "Remember the first turn.";
     const WARM_REPLY: &str = "Warm context ready.";
     require_system_e2e_env();
@@ -1047,7 +1084,9 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool)
         .expect("this integration binary owns its SQL subscriber");
 
     let mut budgets = Vec::new();
-    for &(scenario, readonly_rounds, warm_context, held_for_control) in scenarios {
+    for &(scenario, readonly_rounds, warm_context, held_for_control, with_action, attach_cursor) in
+        scenarios
+    {
         let executes_agent = scenario == "agent_list";
         let tool_call_count = readonly_rounds + usize::from(executes_agent);
         let b = bootstrap().await;
@@ -1099,7 +1138,8 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool)
         }
         let release = Arc::new(tokio::sync::Notify::new());
         if held_for_control {
-            let ProviderResponse::OpenAi(first) = responses.remove(0) else {
+            let measured_response = usize::from(warm_context);
+            let ProviderResponse::OpenAi(first) = responses.remove(measured_response) else {
                 panic!("controlled scenario starts with the ordinary provider response");
             };
             let mut delta = first["choices"][0]["message"].clone();
@@ -1119,7 +1159,7 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool)
             )
             .into_bytes();
             responses.insert(
-                0,
+                measured_response,
                 ProviderResponse::Stream {
                     content_type: "text/event-stream",
                     chunks: vec![chunk, b"data: [DONE]\n\n".to_vec()],
@@ -1175,7 +1215,7 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool)
             wait_for_chat_observers(b.ctx.app_state.metrics_registry(), 1).await;
             let cursor = terminal["canonical_context_cursor"].clone();
             assert!(cursor.is_object(), "{terminal}");
-            Some(cursor)
+            attach_cursor.then_some(cursor)
         } else {
             None
         };
@@ -1195,6 +1235,10 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool)
         });
         if let Some(cursor) = attached_cursor {
             payload["attached_session_cursor"] = cursor;
+        }
+        let action_id = with_action.then(uuid::Uuid::new_v4);
+        if let Some(action_id) = action_id {
+            payload["client_action_id"] = json!(action_id);
         }
         let request = axum::http::Request::builder()
             .method("POST")
@@ -1278,7 +1322,8 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool)
         )
         .await;
         let samples = capture.0.lock().unwrap().take().unwrap();
-        let execution_ms = execution_started.elapsed().as_secs_f64() * 1000.0;
+        let execution_elapsed = execution_started.elapsed();
+        let execution_ms = execution_elapsed.as_secs_f64() * 1000.0;
         let observations = b.ctx.memoria.observations.lock().await;
         assert_eq!(observations.len(), 1 + usize::from(warm_context));
         let messages = observations.last().unwrap()["messages"].as_array().unwrap();
@@ -1307,6 +1352,17 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool)
             .find(|event| event["type"] == "session_info")
             .and_then(|event| event["run_id"].as_str())
             .unwrap();
+        if let Some(action_id) = action_id {
+            assert_eq!(
+                run_id,
+                astra_services::runs::RunStartIdempotency::chat_action_run_id(
+                    &b.ctx.user_id,
+                    &b.ctx.session_id,
+                    action_id
+                ),
+                "the measured request must use the action-aware Run opening",
+            );
+        }
         let receipt: String = sqlx::query_scalar(
             "SELECT terminal_receipt_json FROM agent_runs WHERE user_id = ? AND run_id = ?",
         )
@@ -1351,6 +1407,11 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool)
         if held_for_control {
             assert!(control_observation_sql > 0);
         }
+        let max_control_polls = execution_elapsed.as_millis() / CONTROL_WATCH_INTERVAL.as_millis();
+        assert!(
+            control_observation_sql as u128 <= max_control_polls,
+            "durable control reads exceeded their production frequency: {control_observation_sql} in {execution_elapsed:?}"
+        );
 
         let transactions = transaction_windows(&samples);
         let after_response_sql = samples
@@ -1369,6 +1430,10 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool)
                         && sql.contains("FROM agent_run_events")
                         && sql.contains("UNION ALL")),
                 "an unchanged opening control tail must not load permission or input history: {sql}"
+            );
+            assert!(
+                !sql.contains("FROM work_establishment_operations"),
+                "ordinary chat must not perform implicit Work recovery: {sql}"
             );
         }
         assert!(
@@ -1463,7 +1528,7 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool)
                     .any(|message| message["role"] == "tool")
             );
         }
-        if scenario == "ordinary" && !warm_context && !held_for_control {
+        if scenario == "ordinary" && !warm_context && !held_for_control && !with_action {
             use astra_services::session_restore::SessionRestoreService;
             let restore = SessionRestoreService::new(b.ctx.pool.clone());
             let extra_ids = (0..19)
@@ -1518,7 +1583,7 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool)
         }
         b.ctx.close().await;
         eprintln!(
-            "chat_sql_budget scenario={scenario} warm_context={warm_context} readonly_rounds={readonly_rounds} tool_calls={tool_call_count} held_for_control={held_for_control} control_polls={control_observation_sql} total_sql={}",
+            "chat_sql_budget scenario={scenario} warm_context={warm_context} attach_cursor={attach_cursor} with_action={with_action} readonly_rounds={readonly_rounds} tool_calls={tool_call_count} held_for_control={held_for_control} control_polls={control_observation_sql} total_sql={}",
             statements.len()
         );
         if let Some(path) = std::env::var_os("ASTRA_TEST_SQL_BUDGET_REPORT") {
@@ -1531,7 +1596,7 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool)
                     })
                 })
                 .collect::<Vec<_>>();
-            let record = json!({"scenario":scenario, "warm_context":warm_context, "readonly_rounds": readonly_rounds, "tool_calls":tool_call_count, "total_sql": statements.len(), "control_observation_sql":control_observation_sql, "held_for_control":held_for_control, "execution_ms":execution_ms, "statements": statements, "statement_timings":statement_timings, "transactions":transactions, "after_response_sql":after_response_sql});
+            let record = json!({"scenario":scenario, "warm_context":warm_context, "attach_cursor":attach_cursor, "with_action":with_action, "readonly_rounds": readonly_rounds, "tool_calls":tool_call_count, "total_sql": statements.len(), "control_observation_sql":control_observation_sql, "held_for_control":held_for_control, "execution_ms":execution_ms, "statements": statements, "statement_timings":statement_timings, "transactions":transactions, "after_response_sql":after_response_sql});
             use std::io::Write as _;
             let mut report = std::fs::OpenOptions::new()
                 .create(true)
@@ -1545,37 +1610,57 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool)
             readonly_rounds,
             warm_context,
             held_for_control,
+            with_action,
+            attach_cursor,
             control_observation_sql,
             statements,
         ));
     }
-    for (scenario, rounds, warm_context, held, polls, statements) in &budgets {
-        // Keep every query in the total budget, including periodic controls.
+    let execution_query_count = |statements: &[String], polls: usize| {
+        statements.len() - polls - authentication_snapshot_count(statements)
+    };
+    for (scenario, rounds, warm_context, held, with_action, attach_cursor, polls, statements) in
+        &budgets
+    {
+        // Ordinary turns retain the raw limit. Only the held controls
+        // separately account for the real polls bounded above.
+        let held_polls = if *held { *polls } else { 0 };
         assert!(
-            statements.len() <= 20,
-            "{scenario} (warm={warm_context}, polls={polls}) used {} SQL statements including transactions and drained work:\n{}",
+            statements.len() - held_polls <= 20,
+            "{scenario} (warm={warm_context}, held={held}, polls={polls}) used {} SQL statements including controls, transactions and drained work:\n{}",
             statements.len(),
             statements.join("\n")
         );
-        let authentication_reads = authentication_snapshot_count(statements);
-        if *scenario == "ordinary" {
+        if !with_action && *scenario == "ordinary" {
             continue;
         }
-        let baseline = budgets
+        // Within an action pair compare the same workload. The existing
+        // readonly budget still compares against the ordinary chat control.
+        let (control_name, control_rounds) = if *with_action {
+            (*scenario, *rounds)
+        } else {
+            ("ordinary", 0)
+        };
+        let (_, _, _, _, _, _, control_polls, control_sql) = budgets
             .iter()
-            .find(|(name, _, warm, baseline_held, _, _)| {
-                *name == "ordinary" && warm == warm_context && baseline_held == held
-            })
-            .unwrap();
-        // Explain exact periodic reads and at most one request-auth cache
-        // miss. The independent raw total budget above never deducts a query.
-        let expected = baseline.5.len() as i64 + *polls as i64 - baseline.4 as i64
-            + authentication_reads as i64
-            - authentication_snapshot_count(&baseline.5) as i64;
+            .find(
+                |(name, rounds, warm, control_held, action, attached, _, _)| {
+                    *name == control_name
+                        && *rounds == control_rounds
+                        && warm == warm_context
+                        && control_held == held
+                        && attached == attach_cursor
+                        && !action
+                },
+            )
+            .expect("matching legacy SQL control");
+        // Allow only the measured periodic controls and request-auth cache
+        // variation; the independent ordinary total still counts every query.
         assert_eq!(
-            statements.len() as i64,
-            expected,
-            "{scenario} {rounds} readonly rounds (warm={warm_context}, polls={polls}) must add no SQL beyond exact periodic controls and one request-auth cache miss"
+            execution_query_count(statements, *polls),
+            execution_query_count(control_sql, *control_polls),
+            "{scenario} {rounds} readonly rounds with_action={with_action} (warm={warm_context}, attach_cursor={attach_cursor}, polls={polls}) changed the execution SQL budget:\n{}",
+            statements.join("\n"),
         );
     }
 }

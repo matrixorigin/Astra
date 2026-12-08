@@ -377,7 +377,7 @@ rm() {
                 "cargo nextest run --locked -p astra-cli --lib --bins "
                 "--test cli_pipe --test process_supervisor "
                 "--test shell_execution_boundaries --test cli_mcp_setup "
-                "--test worktree_lifecycle --profile ci"
+                "--test worktree_lifecycle --test stdio_approval --profile ci"
             ),
             "Preserve the complete selected offline CLI inventory without test filters",
         )

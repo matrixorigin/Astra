@@ -26,7 +26,7 @@ mod draw;
 mod event;
 mod event_loop;
 mod external_editor;
-mod file_writer;
+pub(crate) mod file_writer;
 mod frame_rate_limiter;
 mod frame_requester;
 mod glyphs;

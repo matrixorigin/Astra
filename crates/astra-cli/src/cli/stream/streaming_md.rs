@@ -177,6 +177,42 @@ const BUFFERED_TAGS: &[SuppressedTag] = &[
     SuppressedTag::WithAttrs("tool_call"),
 ];
 
+/// Find the first possible private or tool markup in a live preview. The
+/// caller holds an incomplete delimiter and defers the rest of the item once
+/// it is confirmed; the canonical final projection can then decide whether a
+/// tool-like tag was actually part of an ordinary answer. The boolean is true
+/// for a confirmed delimiter and false for an incomplete prefix.
+pub(crate) fn preview_markup_boundary(text: &str) -> Option<(usize, bool)> {
+    for (pos, _) in text.match_indices('<') {
+        let tail = &text[pos..];
+        let name_tail = tail[1..].strip_prefix('/').unwrap_or(&tail[1..]);
+        for tag in SUPPRESSED_TAGS.iter().chain(BUFFERED_TAGS) {
+            let (name, with_attrs) = match tag {
+                SuppressedTag::Simple(name) => (*name, false),
+                SuppressedTag::WithAttrs(name) => (*name, true),
+            };
+            if name.starts_with(name_tail) {
+                return Some((pos, false));
+            }
+            if let Some(rest) = name_tail.strip_prefix(name)
+                && (rest.starts_with('>') || with_attrs && rest.starts_with(char::is_whitespace))
+            {
+                return Some((pos, true));
+            }
+        }
+        // The final projection also handles these residual and DSML forms.
+        for prefix in ["<parameter", "<function=", "<|", "<｜"] {
+            if prefix.starts_with(tail) {
+                return Some((pos, false));
+            }
+            if tail.starts_with(prefix) {
+                return Some((pos, true));
+            }
+        }
+    }
+    None
+}
+
 /// Strip all suppressed XML tags (and their content) from `text` in-place.
 ///
 /// Handles:
@@ -350,85 +386,6 @@ pub(crate) fn find_attr_tag_open(text: &str, name: &str, from: usize) -> Option<
     }
 }
 
-/// Strip leading narration from text in-place.
-///
-/// LLMs sometimes prepend phrases like "Now I have enough context..." before
-/// the actual answer.  This function removes such preambles by detecting:
-/// - Lines starting with common narration patterns
-/// - Keeps content starting from markdown structure (headers, bold, lists)
-pub(crate) fn strip_leading_narration(text: &mut String) {
-    // Patterns that indicate narration (case-insensitive matching)
-    const NARRATION_STARTS: &[&str] = &[
-        "now i have",
-        "now let me",
-        "let me ",
-        "i'll ",
-        "i will ",
-        "i need to",
-        "i can see",
-        "i can now",
-        "based on ",
-        "looking at ",
-    ];
-
-    // Patterns that indicate actual content (should NOT be stripped)
-    const CONTENT_MARKERS: &[&str] = &[
-        "**",   // Bold (common for headers like **Summary**)
-        "# ",   // Markdown header
-        "## ",  // Markdown header
-        "### ", // Markdown header
-        "- ",   // List item
-        "* ",   // List item
-        "1. ",  // Numbered list
-        "```",  // Code block
-        "| ",   // Table
-        "---",  // Horizontal rule
-        "___",  // Horizontal rule
-    ];
-
-    // If text starts with content marker, don't touch it
-    let trimmed = text.trim_start();
-    for marker in CONTENT_MARKERS {
-        if trimmed.starts_with(marker) {
-            return;
-        }
-    }
-
-    // Check if we start with narration
-    let lower = trimmed.to_lowercase();
-    let mut is_narration = false;
-    for pattern in NARRATION_STARTS {
-        if lower.starts_with(pattern) {
-            is_narration = true;
-            break;
-        }
-    }
-
-    if !is_narration {
-        return;
-    }
-
-    // Find the first content marker and strip everything before it
-    let mut earliest_content = None;
-    for marker in CONTENT_MARKERS {
-        if let Some(pos) = text.find(marker) {
-            match earliest_content {
-                None => earliest_content = Some(pos),
-                Some(prev) if pos < prev => earliest_content = Some(pos),
-                _ => {}
-            }
-        }
-    }
-
-    if let Some(pos) = earliest_content {
-        // Find the start of the line containing the content marker
-        let line_start = text[..pos].rfind('\n').map(|p| p + 1).unwrap_or(0);
-        if line_start > 0 {
-            text.drain(..line_start);
-        }
-    }
-}
-
 /// Returns `true` when `text` contains an opened but not-yet-closed XML tag
 /// from the known set of LLM thinking tags.  Used to suppress premature
 /// rendering of text that will be stripped once the closing tag arrives.
@@ -533,7 +490,7 @@ mod tests {
     use super::{
         StreamingMarkdown, could_become_suppressed_tag, find_attr_tag_open,
         find_last_block_boundary, has_open_xml_tag, make_skin, render_md, rendered_to_lines,
-        strip_leading_narration, strip_xml_tags_inplace,
+        strip_xml_tags_inplace,
     };
 
     #[test]
@@ -777,41 +734,6 @@ mod tests {
         let mut s = "<think>hidden</think>visible</think>more".to_string();
         strip_xml_tags_inplace(&mut s);
         assert_eq!(s, "visiblemore");
-    }
-
-    #[test]
-    fn strip_leading_narration_removes_preamble() {
-        let mut s = "Now I have enough context.\n\n**Summary**: The change is good.".to_string();
-        strip_leading_narration(&mut s);
-        assert_eq!(s, "**Summary**: The change is good.");
-    }
-
-    #[test]
-    fn strip_leading_narration_preserves_content_start() {
-        let mut s = "**Summary**: The change is good.".to_string();
-        strip_leading_narration(&mut s);
-        assert_eq!(s, "**Summary**: The change is good.");
-    }
-
-    #[test]
-    fn strip_leading_narration_removes_let_me() {
-        let mut s = "Let me analyze this.\n\n# Review\n\nLooks good.".to_string();
-        strip_leading_narration(&mut s);
-        assert_eq!(s, "# Review\n\nLooks good.");
-    }
-
-    #[test]
-    fn strip_leading_narration_keeps_non_narration() {
-        let mut s = "This PR adds a new feature.\n\n**Details**: ...".to_string();
-        strip_leading_narration(&mut s);
-        assert_eq!(s, "This PR adds a new feature.\n\n**Details**: ...");
-    }
-
-    #[test]
-    fn strip_leading_narration_handles_list_content() {
-        let mut s = "Based on my analysis:\n\n- Item 1\n- Item 2".to_string();
-        strip_leading_narration(&mut s);
-        assert_eq!(s, "- Item 1\n- Item 2");
     }
 
     // ── unified suppressed tag registry ───────────────────────────────────

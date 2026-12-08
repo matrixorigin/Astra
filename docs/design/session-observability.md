@@ -124,6 +124,14 @@ root terminal zero is authoritative for the root; it does not establish child
 usage or executions. Missing
 scalars contribute no known executions. Digest's outcome counts may also include
 rejected or reused requests, so they need not equal tree's execution count.
+For a root error terminal, digest also shows unresolved tool calls observed in
+rounds for the same turn and run. A settled receipt in either carrier can resolve
+the other carrier's unknown outcome for the same canonical invocation. When
+run IDs are absent, a single tool-bearing legacy round can supply anonymous
+observations for the turn's sole, empty root error terminal. Competing attempts
+or conflicting producer IDs prevent that association. The digest reports such
+observations separately from the terminal's execution count.
+
 Diff's `prompt` and `completion` are fresh input and output; its `total`
 also includes cache reads and writes and is complete only when all four
 buckets are known. Known terminal totals do not
@@ -232,6 +240,17 @@ A run may appear stuck because of:
 
 The projection should expose the specific reason and next action.
 
+Repeated tool requests can be normal monitoring or verification, including
+when their results change. The existing repetition observation remains
+advisory evidence, subject to the model's configured delivery policy. The
+threshold observation itself does not produce a user warning or pause the run.
+Tool activity continues on its existing progress path.
+Loop observation counts are not bridge failures: an introspection snapshot
+must not present them as a bridge circuit breaker. Bridge diagnostics are
+omitted when no authoritative bridge snapshot is available. The current loop
+guard state remains available in the stall snapshot, including as evidence for
+distinguishing a changed state from an unchanged introspection result.
+
 The CLI/TUI publishes an interruption as a separate lifecycle warning even
 when the model emitted no answer text. A notice-only fallback stored in the
 final result is not evidence that a text delta was displayed. Completed tool
@@ -294,6 +313,41 @@ replay, and canonical callback journal recording. Such rejection does not
 replenish provider recovery. A missing target, failed content match, unchanged workspace or
 `ToolInvalidArgs` kind alone cannot establish that execution never began;
 later failures retain their source-owned facts.
+
+Cancellation retains its typed cause and the execution owner's facts. An
+undispatched call is rejected with `execution_fact=not_executed`. A local
+search that returns after cancellation retains its captured output and reports
+that execution started. A lost terminal after dispatch retains uncertainty
+about execution. The Edge delivery path derives possible side effects from the
+tool contract, so a read-only tool can have an unknown outcome without possible
+state changes. Replaying an unresolved invocation reuses its recorded tool
+contract. Argument-dependent built-in effects remain conservative when only an
+argument hash is available. The CLI digest includes attempts with a known
+cancellation in its failure details, including those whose execution outcome
+remains unknown. Undispatched and unknown executions stay outside ledger
+execution failure counts.
+
+CLI and headless tool batches use a cancellation-aware wait for shared
+execution capacity. Headless admission uses the earlier of the step and run
+cutoffs. An expired or cancelled admission settles without dispatch, even
+when a permit was acquired before the cutoff. The transport handoff rechecks
+admission. Known invocation receipts and terminal Edge callbacks do not wait
+for execution capacity. Receipt lookups have their own concurrency limit.
+After concurrent admission stops, receipt queueing, hot lookup, and
+archive recovery share one short receipt budget. A read
+that cannot establish the outcome preserves the cancellation or deadline cause
+and leaves execution unknown. When cancellation interrupts a remote wait,
+the existing dispatch settlement and any exact receipt read share one short
+budget. Unconfirmed receipt persistence does not erase proof of non-delivery.
+
+A tool's concurrent batch identity comes from the scheduler that dispatched
+it. Multiple calls in one model round can span several independent batches or
+serial boundaries. A concurrent batch identifies scheduling and does not
+measure time overlap. Headless records the handoff to the admitted transport.
+A missing terminal receipt preserves known batch
+membership. Callback records without a scheduling observation leave
+the batch fields unset. The digest reports `parallel: null` when it has no
+scheduling evidence.
 
 Malformed non-critical stream events should be isolated when possible. Identity or cursor corruption should fail closed with structured error and should not corrupt durable run state.
 
@@ -508,6 +562,63 @@ base-cursor comparison, file-generation checks, fsync and exact-record readback.
 Actual append/durability failures, uncertain settlement and invalid continuation
 still fail closed. The stdio app-server requires durable local thread
 continuation and rejects this policy before admitting a turn.
+
+## Recovering a stdio chat action
+
+A frontend can submit a bound chat turn with a version 4 `actionId` and the
+`chatActionScope` from `initialize`, passed as `actionScope`. App-server
+offers this capability when it can bind the configured API and a Server-issued
+account. It uses the action ID for its RPC turn and passes it to `POST /chat/stream`.
+Pass the same scope to `thread/start` or `thread/resume` when binding a Session
+for that action.
+An admitted Run is keyed by the authenticated user, Session, and action. The
+Server compares the request with the existing admission and accepts at most one
+executor. Workspace observations such as Git branch and dirty state may change
+between attempts. The winner retains the context that arrived with its request.
+
+The frontend owns its local outbox. It saves each queued draft before dispatch
+and keeps its frozen input, scope, and action ID until the Server confirms settlement.
+After a process restart it invokes `turn/observe` with the original `threadId`
+with the same `actionId` and `actionScope`. When the current account or API
+differs, the action remains pending. App-server uses the existing durable Run
+stream and its cursor. `turn/admitted` confirms the binding, `turn/status` reports connection
+or stop progress, and `turn/completed` carries the Run result. A
+`turn/deferred` notification retires a local attempt while keeping its action
+pending. An action that is not yet visible may be resubmitted under the same ID.
+
+Reconnect uses a read-only stream. Indexed terminal facts and final text can be
+replayed across Server owners. The owner pod can also supply a bounded live
+text preview without storing token deltas. A pending Stop targets the exact Run
+once the Server establishes its binding. If the action has no visible Run yet,
+`DELETE /chat/actions/{action_id}?session_id=…` can record Stop in the existing
+opening key. A delayed admission rolls back when Stop won that key. The
+frontend confirms cancellation after receiving the scoped receipt and continues
+trying when the result remains uncertain. An incomplete tool ledger leaves
+the related effects unconfirmed while the recovered answer remains available.
+The live preview belongs to the current `model_item_id`: an initial snapshot
+replaces that item and subsequent updates carry only new text. A new model
+item replaces the preview, and reconnect starts with a fresh snapshot. Preview
+text that could contain private or tool markup is deferred until the canonical
+answer and tool facts settle. The completed structured answer preserves the
+Server's recorded text verbatim, including literal markup. The local
+continuation keeps that same answer and its introductory prose. Neither
+preview updates nor their cursor are stored in SQL.
+
+A scoped thread resume binds the authenticated Server Session before its first
+turn or after history exists. The Server loads canonical Context when it admits
+the next action. Observation and Stop use the action's Server scope separately
+from local execution. A local continuation write failure is reported as an
+error notification and requests a thread refresh while retaining the confirmed
+Server result. After refresh, a scoped action can use canonical Server Context
+while its local continuation is unreadable. The local projection stays intact
+until its continuation can be verified. The direct stream settles a matching
+Run terminal after the HTTP response confirms the original action. A matching
+Run's recorded `text_done` and available Run usage can be delivered even when
+the later execution-summary frame is lost. The app-server publishes the
+recorded output before the terminal notification and requests a thread refresh
+when local output delivery is uncertain.
+If the receipt or terminal is unavailable, observation uses the original action
+key and the durable stream.
 
 ## User-facing diagnostics
 

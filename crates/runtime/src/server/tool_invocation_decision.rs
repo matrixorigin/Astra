@@ -1132,7 +1132,8 @@ mod tests {
 
         request.runtime_process_authorization = Some(std::sync::Arc::new(
             astra_services::runs::RuntimeProcessAuthorizationContext {
-                authorization: "Bearer request-scoped".to_string(),
+                managed_workspace_id: "workspace-a".into(),
+                actor_edge_user_id: "runner-owner".into(),
             },
         ));
         request.runtime_process_authorization_required = true;

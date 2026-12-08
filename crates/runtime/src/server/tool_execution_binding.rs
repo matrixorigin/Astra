@@ -312,8 +312,8 @@ pub struct ToolExecutionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_offer: Option<SelectedToolOfferSnapshot>,
     pub policy: ToolPolicySnapshot,
-    /// Provider authorization injected only into bash on the provider-selected
-    /// Edge executor. The credential is never serialized into durable snapshots.
+    /// Request-scoped authority for delivering Product credentials to Bash.
+    /// The credential is resolved at live dispatch and stays out of snapshots.
     #[serde(skip)]
     pub runtime_process_authorization:
         Option<Arc<astra_services::runs::RuntimeProcessAuthorizationContext>>,
@@ -638,6 +638,16 @@ impl ExecutionBindingState {
 }
 
 impl ToolExecutionRequest {
+    pub(crate) fn may_have_side_effects(&self) -> bool {
+        self.policy.resolved_provider_policy.as_ref().map_or_else(
+            || {
+                !astra_turn_core::tool::categories::registry()
+                    .is_read_only_for_recovery(&self.tool_name, Some(&self.args))
+            },
+            |policy| !policy.is_read_only(),
+        )
+    }
+
     fn with_execution_binding_generation(mut self, generation: Option<u64>) -> Self {
         self.policy.execution_binding_generation = generation;
         self

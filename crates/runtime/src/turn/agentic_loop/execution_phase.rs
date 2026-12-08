@@ -3751,118 +3751,38 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
 
     refresh_context_pressure_advisory(state);
 
-    // ── Circuit breaker observation ──────────────────────────────────────
-    // Feed the previous round's signal to the circuit breaker. The runtime
-    // treats loop-pattern detectors as observation, not authority: repeated
-    // read/search/tool patterns can be valid work. Only infrastructure hard
-    // ceilings may terminate the turn here. Advisory signals are recorded for
-    // telemetry and introspection but do not inject extra user messages.
-    if state.llm_rounds_completed > 0 {
-        let signal = build_circuit_breaker_signal(state);
-        let action = state.stall.circuit_breaker.observe(signal);
-        match action {
-            astra_turn_core::loop_circuit_breaker::BreakerAction::PatternObserved => {
-                state.push_volatile_payload(
-                    super::host::VolatileKind::CircuitBreaker,
-                    serde_json::json!({
-                        "signal": "repeated_behavior_pattern",
-                        "round": state.llm_rounds_completed,
-                        "assessment": "The recent tool pattern may be repetitive. Treat this as evidence when choosing the next action; continue if the repetition is justified by the task."
-                    }),
-                );
-                state
-                    .stall
-                    .circuit_breaker
-                    .acknowledge_pattern_observation();
-                tracing::info!(
-                    target: "astra::loop_guard",
-                    tier = "circuit_breaker_advisory",
-                    round = state.llm_rounds_completed,
-                    "circuit breaker observation delivered as advisory evidence"
-                );
-            }
-            astra_turn_core::loop_circuit_breaker::BreakerAction::AdvisoryThresholdReached => {
-                let diagnosis = interruption_diagnosis_summary(state);
-                state.push_volatile_payload(
-                    super::host::VolatileKind::CircuitBreaker,
-                    serde_json::json!({
-                        "signal": "repetition_threshold_reached",
-                        "round": state.llm_rounds_completed,
-                        "diagnosis": diagnosis,
-                        "assessment": "A behavior-pattern detector reached its configured threshold. This is advisory evidence, not a budget or safety boundary; decide whether to change approach or continue with the current evidence."
-                    }),
-                );
-                tracing::warn!(
-                    target: "astra::loop_guard",
-                    tier = "circuit_breaker_threshold_advisory",
-                    round = state.llm_rounds_completed,
-                    "circuit breaker threshold recorded as advisory evidence"
-                );
-                if show_policy_feedback_status && !prep.quiet {
-                    host.emit_headless_line(
-                        HeadlessStderrStyle::Yellow,
-                        format!(
-                            "↻ Repetition threshold observed at round {}; continuing with advisory evidence.",
-                            state.llm_rounds_completed
-                        ),
-                    );
-                }
-            }
-            astra_turn_core::loop_circuit_breaker::BreakerAction::HardRoundLimitReached {
-                rounds,
-                limit,
-            } => {
-                let detail = format!("Infrastructure round limit reached: {rounds}/{limit} rounds");
-                let _cancelled = super::lifecycle::cancel_unfinished_child_agents(
-                    host,
-                    state,
-                    &detail,
-                    astra_turn_core::orchestration_types::CancellationOrigin::Runtime,
-                )
-                .await;
-                state.interruption = Some(InterruptionRecord::new(
-                    InterruptionKind::BudgetExhausted,
-                    ResumeAction::ContinueImmediately,
-                    interruption_state_summary(state, Some(detail.clone())),
-                ));
-                if !prep.quiet {
-                    host.emit_headless_line(
-                        HeadlessStderrStyle::Yellow,
-                        format!("⚠ {detail}; preserving completed work."),
-                    );
-                }
-                try_write_heavy_checkpoint(state);
-                state.step_recorder.end_turn(false);
-                return Ok(TurnExecutionControl::Return(AgenticLoopOutcome::Completed));
-            }
-            astra_turn_core::loop_circuit_breaker::BreakerAction::Introspect {
-                consecutive_read_only,
-            } => {
-                state.stall.introspection_count = state.stall.introspection_count.saturating_add(1);
-                let emission_index = state.stall.introspection_count;
-                state.push_volatile_payload(
-                    super::host::VolatileKind::CircuitBreaker,
-                    serde_json::json!({
-                        "signal": "read_only_streak",
-                        "consecutive_read_only": consecutive_read_only,
-                        "round": state.llm_rounds_completed,
-                        "assessment": "Review whether the current read-only investigation is still producing new evidence. This signal does not require stopping or changing tools."
-                    }),
-                );
-                tracing::info!(
-                    target: "astra::loop_guard",
-                    tier = "circuit_breaker_introspect_advisory",
-                    round = state.llm_rounds_completed,
-                    consecutive_read_only,
-                    emission = emission_index,
-                    "circuit breaker introspection signal delivered as advisory evidence"
-                );
-            }
-            astra_turn_core::loop_circuit_breaker::BreakerAction::Continue => {}
-            // BreakerAction is #[non_exhaustive] — future soft-intervention
-            // variants should default to a no-op so the loop continues.
-            _ => {}
+    // Loop-level model rounds, including failed rounds, own the hard ceiling.
+    // Behavioral observations are recorded separately at the tool boundary.
+    if let Some(astra_turn_core::loop_circuit_breaker::BreakerAction::HardRoundLimitReached {
+        rounds,
+        limit,
+    }) = state
+        .stall
+        .circuit_breaker
+        .enforce_round_limit(state.llm_rounds_completed as usize)
+    {
+        let detail = format!("Infrastructure round limit reached: {rounds}/{limit} rounds");
+        let _cancelled = super::lifecycle::cancel_unfinished_child_agents(
+            host,
+            state,
+            &detail,
+            astra_turn_core::orchestration_types::CancellationOrigin::Runtime,
+        )
+        .await;
+        state.interruption = Some(InterruptionRecord::new(
+            InterruptionKind::BudgetExhausted,
+            ResumeAction::ContinueImmediately,
+            interruption_state_summary(state, Some(detail.clone())),
+        ));
+        if !prep.quiet {
+            host.emit_headless_line(
+                HeadlessStderrStyle::Yellow,
+                format!("⚠ {detail}; preserving completed work."),
+            );
         }
+        try_write_heavy_checkpoint(state);
+        state.step_recorder.end_turn(false);
+        return Ok(TurnExecutionControl::Return(AgenticLoopOutcome::Completed));
     }
 
     // ── Harness: PreLlmRequest — Block/Pause prevents LLM call ──
@@ -5779,48 +5699,118 @@ pub(crate) fn parallel_batching_advisory_message(streak: usize, original_query: 
     )
 }
 
-/// Build a `RoundSignal` from the current loop state for the circuit breaker.
-/// Uses the latest `turn_sigs` entry and checks `tool_call_records` for mutations.
+/// Record one settled tool round as advisory evidence. Provider retries never
+/// pass through this boundary and cannot repeat the preceding round's signal.
+pub(crate) fn observe_settled_tool_round(state: &mut AgenticLoopState, records_start: usize) {
+    use astra_turn_core::loop_circuit_breaker::BreakerAction;
+
+    let signal = build_circuit_breaker_signal(state, records_start);
+    match state.stall.circuit_breaker.observe(signal) {
+        BreakerAction::PatternObserved => {
+            state.push_volatile_payload(
+                super::host::VolatileKind::CircuitBreaker,
+                serde_json::json!({
+                    "signal": "repeated_behavior_pattern",
+                    "round": state.llm_rounds_completed,
+                    "assessment": "The recent tool pattern may be repetitive. Treat this as evidence when choosing the next action; continue if the repetition is justified by the task."
+                }),
+            );
+            state
+                .stall
+                .circuit_breaker
+                .acknowledge_pattern_observation();
+            tracing::info!(
+                target: "astra::loop_guard",
+                tier = "circuit_breaker_advisory",
+                round = state.llm_rounds_completed,
+                "circuit breaker observation recorded as advisory evidence"
+            );
+        }
+        BreakerAction::AdvisoryThresholdReached => {
+            let diagnosis = interruption_diagnosis_summary(state);
+            state.push_volatile_payload(
+                super::host::VolatileKind::CircuitBreaker,
+                serde_json::json!({
+                    "signal": "repetition_threshold_reached",
+                    "round": state.llm_rounds_completed,
+                    "diagnosis": diagnosis,
+                    "assessment": "A behavior-pattern detector reached its configured threshold. This is advisory evidence, not a budget or safety boundary; decide whether to change approach or continue with the current evidence."
+                }),
+            );
+            tracing::warn!(
+                target: "astra::loop_guard",
+                tier = "circuit_breaker_threshold_advisory",
+                round = state.llm_rounds_completed,
+                "circuit breaker threshold recorded as advisory evidence"
+            );
+        }
+        BreakerAction::Introspect {
+            consecutive_read_only,
+        } => {
+            state.stall.introspection_count = state.stall.introspection_count.saturating_add(1);
+            let emission_index = state.stall.introspection_count;
+            state.push_volatile_payload(
+                super::host::VolatileKind::CircuitBreaker,
+                serde_json::json!({
+                    "signal": "read_only_streak",
+                    "consecutive_read_only": consecutive_read_only,
+                    "round": state.llm_rounds_completed,
+                    "assessment": "Review whether the current read-only investigation is still producing new evidence. This signal does not require stopping or changing tools."
+                }),
+            );
+            tracing::info!(
+                target: "astra::loop_guard",
+                tier = "circuit_breaker_introspect_advisory",
+                round = state.llm_rounds_completed,
+                consecutive_read_only,
+                emission = emission_index,
+                "circuit breaker introspection signal recorded as advisory evidence"
+            );
+        }
+        // Hard limits are checked against model rounds before inference.
+        _ => {}
+    }
+}
+
+/// Build a signal from the current tool batch, never from an older result.
 fn build_circuit_breaker_signal(
     state: &AgenticLoopState,
+    records_start: usize,
 ) -> astra_turn_core::loop_circuit_breaker::RoundSignal {
+    use astra_services::session_journal::ToolCallDisposition;
     use astra_turn_core::loop_circuit_breaker::RoundSignal;
 
     let tool_signatures = state.stall.turn_sigs.last().cloned().unwrap_or_default();
-    let tool_count = tool_signatures.len();
-    if state.llm_rounds_completed == 0 {
-        return RoundSignal {
-            tool_signatures,
-            produced_mutation: false,
-            tool_count,
-        };
-    }
-
-    // Check only the most recently completed round. The previous implementation
-    // scanned the last `max_tools_per_turn` records, so a single mutation could
-    // mask many later read-only rounds and delay stall detection.
-    let latest_round = state.llm_rounds_completed - 1;
-    let latest_round_records: Vec<_> = state
-        .stall
-        .tool_call_records
-        .iter()
-        .filter(|record| record.round == Some(latest_round))
-        .collect();
-    let produced_mutation = if !latest_round_records.is_empty() {
-        latest_round_records
-            .iter()
-            .any(|record| tool_record_is_workspace_mutation(record))
+    let records = state.stall.tool_call_records.iter().skip(records_start);
+    let produced_mutation = records.clone().any(|record| {
+        record.was_executed()
+            && !record.outcome_is_unknown()
+            && tool_record_is_workspace_mutation(record)
+    });
+    // A signature records an attempted call, not a read. Classify the whole
+    // batch conservatively: unknown, rejected, or non-read-only calls cannot
+    // establish a read-only investigation, even alongside successful reads.
+    let tool_count = if produced_mutation {
+        0
     } else {
-        // Legacy records may not carry round metadata; fall back to the old
-        // bounded scan only when the batch is fully legacy. Partial round
-        // metadata is treated as authoritative for per-round classification.
-        state
-            .stall
-            .tool_call_records
-            .iter()
-            .rev()
-            .take(state.max_tools_per_turn as usize)
-            .any(tool_record_is_workspace_mutation)
+        records
+            .clone()
+            .try_fold(0, |count, record| {
+                let observed = match record.effective_disposition() {
+                    ToolCallDisposition::Executed => true,
+                    ToolCallDisposition::Reused => record.ok,
+                    _ => false,
+                };
+                if record.outcome_is_unknown() || !observed {
+                    return None;
+                }
+                let args = super::lifecycle::extract_tool_args(record.authoritative_args_full());
+                astra_turn_core::tool::categories::classify(&record.name, args.as_ref())
+                    .category
+                    .is_read_only()
+                    .then_some(count + 1)
+            })
+            .unwrap_or(0)
     };
     RoundSignal {
         tool_signatures,
@@ -12876,7 +12866,7 @@ mod tests {
             ..Default::default()
         });
 
-        let signal = build_circuit_breaker_signal(&state);
+        let signal = build_circuit_breaker_signal(&state, 1);
 
         assert!(
             !signal.produced_mutation,
@@ -13984,7 +13974,7 @@ mod tests {
     }
 
     #[test]
-    fn circuit_breaker_signal_ignores_round_zero_records_before_any_round_completes() {
+    fn circuit_breaker_signal_uses_only_new_tool_records() {
         let mut state = make_state();
         state.llm_rounds_completed = 0;
         state.stall.tool_call_records.push(ToolCallRecord {
@@ -13994,11 +13984,114 @@ mod tests {
             ..Default::default()
         });
 
-        let signal = build_circuit_breaker_signal(&state);
+        let signal = build_circuit_breaker_signal(&state, 1);
 
         assert!(
             !signal.produced_mutation,
-            "round 0 records are not latest completed work before any round completes"
+            "old records cannot be attributed to the current tool batch"
+        );
+        assert!(build_circuit_breaker_signal(&state, 0).produced_mutation);
+    }
+
+    #[test]
+    fn circuit_breaker_signal_requires_settled_read_only_evidence() {
+        use astra_services::session_journal::ToolCallDisposition::{
+            Deferred, Executed, Rejected, Reused, Suppressed, Unknown,
+        };
+
+        const OPAQUE_BASH: &str =
+            r#"{"command":"python3 -c 'open(\"src/lib.rs\",\"w\").write(\"x\")'"}"#;
+
+        let mut state = make_state();
+        state.stall.turn_sigs.push(
+            [astra_turn_core::stall::StallSignature::new(
+                "write_file",
+                b"attempt",
+            )]
+            .into_iter()
+            .collect(),
+        );
+        for (name, disposition, args, expected_reads, expected_mutation) in [
+            ("write_file", Rejected, None, 0, false),
+            ("write_file", Suppressed, None, 0, false),
+            ("write_file", Reused, None, 0, false),
+            ("write_file", Deferred, None, 0, false),
+            ("write_file", Executed, None, 0, true),
+            ("write_file", Unknown, None, 0, false),
+            ("read_file", Executed, None, 1, false),
+            ("read_file", Reused, None, 1, false),
+            ("read_file", Rejected, None, 0, false),
+            ("read_file", Unknown, None, 0, false),
+            (
+                "bash",
+                Executed,
+                Some(r#"{"command":"rg needle ."}"#),
+                1,
+                false,
+            ),
+            ("bash", Executed, Some(OPAQUE_BASH), 0, false),
+            ("bash", Unknown, Some(OPAQUE_BASH), 0, false),
+            (
+                "bash",
+                Unknown,
+                Some(r#"{"command":"[REDACTED:secret]"}"#),
+                0,
+                false,
+            ),
+            ("bash", Unknown, None, 0, false),
+        ] {
+            state.stall.tool_call_records = vec![ToolCallRecord {
+                name: name.into(),
+                disposition: Some(disposition),
+                args_full: args.map(str::to_owned),
+                ok: matches!(disposition, Executed | Reused),
+                ..Default::default()
+            }];
+            let signal = build_circuit_breaker_signal(&state, 0);
+            assert_eq!(
+                signal.tool_count, expected_reads,
+                "{name} {disposition:?} {args:?}"
+            );
+            assert_eq!(
+                signal.produced_mutation, expected_mutation,
+                "{name} {disposition:?} {args:?}"
+            );
+            assert_eq!(
+                signal.tool_signatures.len(),
+                1,
+                "attempts remain available to repetition detection"
+            );
+        }
+
+        state.stall.tool_call_records = vec![
+            ToolCallRecord {
+                name: "read_file".into(),
+                ok: true,
+                disposition: Some(Executed),
+                ..Default::default()
+            },
+            ToolCallRecord {
+                name: "write_file".into(),
+                disposition: Some(Rejected),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            build_circuit_breaker_signal(&state, 0).tool_count,
+            0,
+            "a mixed batch is not a read-only investigation"
+        );
+        state.stall.tool_call_records[1] = ToolCallRecord {
+            name: "read_file".into(),
+            ok: true,
+            disposition: Some(Executed),
+            error_kind: Some(astra_core::ErrorKind::ToolOutcomeUnknown),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_circuit_breaker_signal(&state, 0).tool_count,
+            0,
+            "unknown outcome outranks the executed disposition"
         );
     }
 
@@ -15311,6 +15404,64 @@ mod tests {
         assert_eq!(error.kind, astra_core::ErrorKind::ContextWindow);
         assert_eq!(error.details_json.as_deref(), Some(details.as_str()));
         assert_eq!(host.turn_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn provider_retry_still_counts_toward_the_hard_round_limit() {
+        let mut state = make_state();
+        state.llm_rounds_completed = 1;
+        state.remaining_turns = 3;
+        state.stall.circuit_breaker =
+            astra_turn_core::loop_circuit_breaker::LoopCircuitBreaker::new(
+                astra_turn_core::loop_circuit_breaker::BreakerConfig {
+                    absolute_max_rounds: 2,
+                    ..Default::default()
+                },
+            );
+        let mut interrupted = DirectErrorHost::new(
+            astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::StreamTransport,
+                "provider stream interrupted",
+            )
+            .with_details_json(
+                serde_json::json!({
+                    "partial_full_text":"", "partial_reasoning":"working", "tool_calls":[]
+                })
+                .to_string(),
+            ),
+        );
+        let control = execute_turn_and_ingest_phase(
+            &mut interrupted,
+            &mut state,
+            1,
+            TurnIterationPrep {
+                quiet: true,
+                turn_start_time: Instant::now(),
+            },
+        )
+        .await
+        .expect("safe provider recovery");
+        assert!(matches!(control, TurnExecutionControl::ContinueLoop));
+        assert_eq!(state.llm_rounds_completed, 2);
+
+        let mut retry = MockHost::new(vec![text_result("must not run", 1, 1, None)]);
+        let control = execute_turn_and_ingest_phase(
+            &mut retry,
+            &mut state,
+            2,
+            TurnIterationPrep {
+                quiet: true,
+                turn_start_time: Instant::now(),
+            },
+        )
+        .await
+        .expect("hard limit is a typed boundary");
+        assert!(matches!(control, TurnExecutionControl::Return(_)));
+        assert_eq!(retry.turn_count(), 0);
+        assert_eq!(
+            state.interruption.as_ref().unwrap().kind,
+            InterruptionKind::BudgetExhausted
+        );
     }
 
     #[tokio::test]

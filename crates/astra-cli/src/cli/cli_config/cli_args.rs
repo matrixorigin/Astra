@@ -805,6 +805,14 @@ pub(crate) enum SessionCmd {
     List(SessionListArgs),
     /// Show session details
     Show(SessionShowArgs),
+    /// Check whether session execution has finished
+    Status {
+        /// Session ID, or the exact run ID with --run
+        id: String,
+        /// Inspect a single run
+        #[arg(long)]
+        run: bool,
+    },
     /// Save a compact continuation for an idle Server-backed session
     SaveContinuation(SessionIdArgs),
     /// Close an active session

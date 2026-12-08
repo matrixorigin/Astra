@@ -553,6 +553,24 @@ async fn handle_edge_connection(
         }
     };
 
+    let managed_registration = (is_moi_managed_executor(&edge_agent_id)
+        && provider_registration_id.as_deref() == Some("moi")
+        && astra_server_types::edge_ws_protocol::supports_runtime_process_authorization(
+            capabilities.as_ref(),
+        ))
+    .then(|| ManagedEdgeRegistration::new(token));
+    let managed_registration_scope = match &principal.origin {
+        astra_services::AuthPrincipalOrigin::ProviderAuthorizedRequest(context)
+            if managed_registration.is_some() =>
+        {
+            Some((
+                context.external_subject.as_str(),
+                context.provider_scope_id.as_str(),
+            ))
+        }
+        _ => None,
+    };
+
     let relay_supports_protected_write =
         astra_server_types::edge_ws_protocol::supports_protected_bash_write(capabilities.as_ref());
 
@@ -988,6 +1006,7 @@ async fn handle_edge_connection(
         registration_lease.current.materialization_id.clone(),
         Some(edge_id_for_registry.clone()),
         provider_registration_id,
+        managed_registration,
         pool_tx,
     );
     let _ = forward_generation_tx.send(pool_generation);
@@ -1801,6 +1820,17 @@ async fn handle_edge_connection(
                                         state.edge_connection_pool.mark_provider_stage_input_unconfirmed(
                                             &user_id, &edge_agent_id, &request_id,
                                             delivery_generation, &input_id,
+                                        );
+                                    }
+                                }
+                                Ok(EdgeClientMessage::ManagedRegistrationRenewed { registration }) => {
+                                    if let Some((subject, workspace_id)) = managed_registration_scope
+                                        && state.auth_service.matches_managed_registration_renewal(
+                                            registration.token(), subject, workspace_id, &edge_agent_id,
+                                        )
+                                    {
+                                        state.edge_connection_pool.renew_managed_registration(
+                                            &user_id, &edge_agent_id, pool_generation, registration,
                                         );
                                     }
                                 }
@@ -3020,7 +3050,7 @@ pub(super) fn validate_edge_capabilities(
     transport: ToolTransportKind,
 ) -> Result<serde_json::Value, String> {
     let capabilities = capabilities.ok_or_else(|| "edge capabilities are required".to_string())?;
-    let runtime_process_authorization_v1 =
+    let runtime_process_authorization_v2 =
         astra_server_types::edge_ws_protocol::supports_runtime_process_authorization(Some(
             &capabilities,
         ));
@@ -3105,9 +3135,9 @@ pub(super) fn validate_edge_capabilities(
             .map_err(|_| "capacity providers could not be serialized".to_string())?;
     }
     let mut accepted = serde_json::Map::new();
-    if runtime_process_authorization_v1 {
+    if runtime_process_authorization_v2 {
         accepted.insert(
-            astra_server_types::edge_ws_protocol::RUNTIME_PROCESS_AUTHORIZATION_V1_CAPABILITY
+            astra_server_types::edge_ws_protocol::RUNTIME_PROCESS_AUTHORIZATION_V2_CAPABILITY
                 .to_string(),
             serde_json::Value::Bool(true),
         );
@@ -3435,7 +3465,7 @@ mod tests {
     fn validate_edge_capabilities_preserves_known_protocol_versions_only() {
         let mut capabilities = edge_advertisement_with_tools(&["read_file"]);
         capabilities["protocol_capabilities"] = serde_json::json!({
-            "runtime_process_authorization_v1": true,
+            "runtime_process_authorization_v2": true,
             "w3c_trace_context_v1": true,
             "unrecognized_future_protocol": true,
         });
@@ -3449,7 +3479,7 @@ mod tests {
 
         assert_eq!(
             sanitized["protocol_capabilities"]
-                [astra_server_types::edge_ws_protocol::RUNTIME_PROCESS_AUTHORIZATION_V1_CAPABILITY],
+                [astra_server_types::edge_ws_protocol::RUNTIME_PROCESS_AUTHORIZATION_V2_CAPABILITY],
             true
         );
         assert_eq!(

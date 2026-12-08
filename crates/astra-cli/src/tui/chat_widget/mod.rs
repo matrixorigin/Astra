@@ -1854,6 +1854,10 @@ pub(crate) struct ChatWidget {
     history_cell_ids: Vec<u64>,
     active_cell: Option<Box<dyn HistoryCell>>,
     active_cell_id: Option<u64>,
+    /// Late reasoning for the active answer's explicit model item. Keep the
+    /// answer editable until an actual transcript boundary, even if its next
+    /// text delta consists of only a closing Markdown fence or punctuation.
+    late_reasoning: Option<ReasoningCell>,
     /// Typed facts for the settled report and artifact. Do not build a graph
     /// on the event or draw path while the turn is still running.
     explain_analyze_events: Option<Vec<astra_turn_types::ExplainAnalyzeEventV1>>,
@@ -1944,6 +1948,7 @@ impl ChatWidget {
             history_cell_ids: Vec::new(),
             active_cell: None,
             active_cell_id: None,
+            late_reasoning: None,
             explain_analyze_events: None,
             explain_analyze_delivery_degraded: false,
             explain_analyze_snapshot_pending: false,
@@ -3389,6 +3394,17 @@ impl ChatWidget {
     }
 
     fn on_reasoning_delta(&mut self, delta: &str, model_item_id: Option<&str>) {
+        if let Some(id) = model_item_id.filter(|id| !id.trim().is_empty())
+            && self.active_cell.as_deref().is_some_and(|cell| {
+                cell_kind(cell) == CellKind::Assistant && cell.model_item_id() == Some(id)
+            })
+        {
+            let reasoning = self
+                .late_reasoning
+                .get_or_insert_with(|| ReasoningCell::for_interleaved_answer(id));
+            reasoning.push_delta(delta);
+            return;
+        }
         self.park_active_tool();
         // Reasoning can resume or arrive after visible answer/tool output from
         // providers that interleave lanes. Keep the active-cell slot type-stable
@@ -3422,7 +3438,18 @@ impl ChatWidget {
         }
     }
 
+    fn commit_late_reasoning(&mut self) {
+        if let Some(mut reasoning) = self.late_reasoning.take()
+            && !reasoning.text().trim().is_empty()
+        {
+            reasoning.finalize();
+            self.commit_cell(Box::new(reasoning));
+        }
+    }
+
     fn on_reasoning_done(&mut self) {
+        // A text delta can also stop the spinner. Keep any late reasoning with
+        // its active answer until the model item is committed.
         if matches!(
             self.active_cell.as_deref().map(cell_kind),
             Some(CellKind::Tool)
@@ -4738,6 +4765,7 @@ impl ChatWidget {
     /// Take the currently-live cell, finalise it, append to
     /// history, and persist. No-op when `active_cell` is None.
     fn commit_active(&mut self) {
+        self.commit_late_reasoning();
         let Some(mut cell) = self.active_cell.take() else {
             debug_assert!(self.active_cell_id.is_none());
             debug_assert!(self.active_tool_use_id.is_none());

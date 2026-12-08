@@ -329,7 +329,10 @@ impl McpConnection {
             }
             Err(error) => {
                 self.error_count.fetch_add(1, Ordering::Relaxed);
-                let error = error.to_string();
+                let error = match error {
+                    crate::McpToolCallError::Service(error) => crate::format_service_error(error),
+                    crate::McpToolCallError::CancelledBeforeDispatch => error.to_string(),
+                };
                 *self.last_error.write().await = Some(error.clone());
                 success = false;
                 error_msg = Some(error.clone());

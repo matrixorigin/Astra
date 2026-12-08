@@ -50,8 +50,10 @@ fn format_tool_calls_md(calls: &[session_journal::ToolCallRecord]) -> String {
         if let Some(batch_id) = group.batch_id {
             header.push_str(&format!(" · batch {batch_id}"));
         }
-        if group.parallel || group.calls.len() > 1 {
-            header.push_str(&format!(" · {} parallel calls", group.calls.len()));
+        match group.parallel {
+            Some(true) => header.push_str(&format!(" · {} parallel calls", group.calls.len())),
+            Some(false) => header.push_str(" · serial"),
+            None => header.push_str(" · concurrency unknown"),
         }
         out.push_str(&format!("- **{header}**\n"));
         for tc in &group.calls {
@@ -328,7 +330,7 @@ pub(crate) fn build_export_markdown(
 #[cfg(test)]
 mod export_tests {
     use super::{build_export_markdown, format_tool_calls_md};
-    use astra_services::session_journal::{JournalEvent, ToolCallRecord};
+    use astra_services::session_journal::{JournalEvent, ToolCallDisposition, ToolCallRecord};
     use astra_services::session_workspace;
 
     /// Construct a JournalEvent from a JSON value — avoids listing all fields.
@@ -454,10 +456,37 @@ mod export_tests {
             ..Default::default()
         };
 
-        let block = format_tool_calls_md(&[first, second]);
-        assert!(block.contains("Round 0 · batch b-0-0 · 2 parallel calls"));
-        assert!(block.contains("`Reading: src/lib.rs` ✓ (11ms)"));
-        assert!(block.contains("`Grep: SessionState` ✓ (7ms)"));
+        for disposition in [ToolCallDisposition::Unknown, ToolCallDisposition::Rejected] {
+            let intervening = ToolCallRecord {
+                name: "bash".into(),
+                round: Some(0),
+                disposition: Some(disposition),
+                ..Default::default()
+            };
+            let block = format_tool_calls_md(&[first.clone(), intervening, second.clone()]);
+            assert!(block.contains("Round 0 · batch b-0-0 · 2 parallel calls"));
+            assert!(!block.contains("1 parallel calls"), "{block}");
+            assert!(block.contains("concurrency unknown"), "{block}");
+            assert!(block.contains("`Reading: src/lib.rs` ✓ (11ms)"));
+            assert!(block.contains("`Grep: SessionState` ✓ (7ms)"));
+        }
+    }
+
+    #[test]
+    fn format_tool_calls_md_does_not_infer_parallelism_from_group_size() {
+        for (parallel, expected) in [(None, "concurrency unknown"), (Some(false), "serial")] {
+            let calls = ["write_file", "bash"].map(|name| ToolCallRecord {
+                name: name.into(),
+                ok: true,
+                round: Some(0),
+                batch_id: Some("legacy-round-group".into()),
+                parallel,
+                ..Default::default()
+            });
+            let rendered = format_tool_calls_md(&calls);
+            assert!(rendered.contains(expected), "{rendered}");
+            assert!(!rendered.contains("parallel calls"), "{rendered}");
+        }
     }
 
     // ── /export edge case tests ──
@@ -1360,6 +1389,9 @@ async fn apply_restored_session(
     if use_server_canonical && !restored_owner.is_current() {
         return Err("Server restore owner changed before local workspace publication".into());
     }
+    let saved_model = state
+        .model_preference_for_rebind(Some(&restored.session_id))
+        .await;
     persist_resumed_workspace_metadata(
         &restored,
         local_turn_count,
@@ -1382,13 +1414,18 @@ async fn apply_restored_session(
     if let Some(mode) = restored_permission_mode {
         state.perm_manager.set_mode(mode);
     }
-    // Restored effective selection is a baseline, not a new explicit request.
-    if !matches!(
-        state.cli_context.requested_model_policy,
-        Some(astra_turn_types::RequestedModelPolicy::Fixed { .. })
-    ) {
-        state.model = normalize_model_override(restored.model.as_deref())
-            .map(|model| model.to_string().into());
+    // Only an explicit user preference may become a fixed request.
+    if let Some(choice) = saved_model {
+        state.apply_saved_model(choice);
+    } else {
+        state.drop_previous_model_preference();
+        if !matches!(
+            state.cli_context.requested_model_policy,
+            Some(astra_turn_types::RequestedModelPolicy::Fixed { .. })
+        ) {
+            state.model = normalize_model_override(restored.model.as_deref())
+                .map(|model| model.to_string().into());
+        }
     }
     apply_prepared_workspace_restore(state, &prepared_workspace);
 
@@ -3139,6 +3176,58 @@ mod resume_tests {
             Some("chosen-offering")
         );
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn authenticated_resume_uses_the_session_choice_after_the_local_default_changes() {
+        let (_tmp, _dir) = crate::tests::isolated_sessions_dir();
+        let _credentials = crate::tests::isolate_credentials();
+        let session_id = "resume-model-choice";
+        write_profile_with_token(session_id);
+        let server = MockServer::start().await;
+        mock_canonical_resume(&server, session_id, 1).await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let start = || {
+            let mut state = SessionState::default();
+            state.initialize_model_preferences(&api).unwrap();
+            state
+        };
+        let mut first = start();
+        first.set_session_id(session_id);
+        first
+            .remember_model_selection(Some(&"kimi".into()))
+            .unwrap();
+        start()
+            .remember_model_selection(Some(&"deepseek".into()))
+            .unwrap();
+        let mut resumed = start();
+        assert_eq!(resumed.model.as_deref(), Some("deepseek"));
+        restore_session_into_state(session_id, None, &api, &mut resumed)
+            .await
+            .unwrap();
+        assert_eq!(resumed.model.as_deref(), Some("kimi"));
+        assert!(matches!(resumed.cli_context.requested_model_policy,
+            Some(astra_turn_types::RequestedModelPolicy::Fixed { selector:
+                astra_turn_types::ModelSelector::ConfiguredName { ref model_name, .. } }) if model_name == "kimi"));
+        server.verify().await;
+        server.reset().await;
+        mock_canonical_resume(&server, session_id, 1).await;
+        first.remember_model_selection(None).unwrap();
+        let mut second = start();
+        second.set_session_id("other-session");
+        second
+            .remember_model_selection(Some(&"deepseek".into()))
+            .unwrap();
+        let mut resumed = start();
+        assert_eq!(resumed.model.as_deref(), Some("deepseek"));
+        restore_session_into_state(session_id, None, &api, &mut resumed)
+            .await
+            .unwrap();
+        assert!(matches!(
+            resumed.cli_context.requested_model_policy,
+            Some(astra_turn_types::RequestedModelPolicy::Inherit)
+        ));
     }
 
     #[serial_test::serial]

@@ -176,6 +176,13 @@ impl StreamRootIdentity {
         self.run_id.as_deref()
     }
 
+    fn session_run_id(&self) -> Option<&str> {
+        match self.authority {
+            StreamRootAuthority::SessionInfo => self.run_id(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn observe_event(&mut self, event: &Value) -> Result<(), String> {
         let Some(run_id) = event
             .get("run_id")
@@ -232,6 +239,13 @@ impl StreamRootIdentity {
     }
 }
 
+/// Recorded output carried by the physical Run's terminal frames.
+#[derive(Debug, Clone, Default)]
+pub struct RecordedRunOutput {
+    pub text: Option<String>,
+    pub usage: Option<(u64, u64)>,
+}
+
 /// State collected from one `/chat/turn` SSE stream (excluding edge executor bookkeeping).
 #[derive(Debug, Clone, Default)]
 pub struct ChatTurnSseAccum {
@@ -257,6 +271,8 @@ pub struct ChatTurnSseAccum {
     pub run_terminal: Option<DurableRunTerminal>,
     pub turn_diagnostics: Option<astra_services::session_journal::JournalEvent>,
     pub full_text: String,
+    /// Root output kept separate from the mutable preview until terminal settlement.
+    pub recorded_run_output: RecordedRunOutput,
     /// Thinking / reasoning chunks (for models that stream reasoning separately).
     pub reasoning_content: String,
     /// Renderer edge state. A provider may emit tens of thousands of
@@ -405,10 +421,31 @@ impl ChatTurnSseAccum {
         self.error_message.is_some() && !self.pending_attempt_error
     }
 
+    fn completed_run_without_execution_summary(&self) -> bool {
+        !self.server_loop_terminal
+            && self
+                .observed_root_terminal()
+                .is_some_and(|terminal| terminal.status == DurableRunTerminalStatus::Completed)
+    }
+
     /// Enforce terminal evidence for a Server-owned admission without losing
     /// observed execution facts or replacing an existing failure.
-    pub fn require_server_terminal_evidence(&mut self) {
-        if let Some(error) = self.remote_admission_error(None) {
+    pub fn require_server_terminal_evidence(&mut self, chat_action_admitted: bool) {
+        if !chat_action_admitted
+            && self.error_kind == Some(astra_core::ErrorKind::StreamTransport)
+            && self.error_code.as_deref() == Some(astra_server_types::RUN_EXECUTION_SUMMARY_MISSING)
+        {
+            self.error_kind = Some(astra_core::ErrorKind::ContractViolation);
+        } else if chat_action_admitted
+            && self.error_kind.is_none()
+            && self.error_message.is_none()
+            && self.completed_run_without_execution_summary()
+        {
+            // A clean close can follow the Run receipt before the execution summary.
+            self.error_kind = Some(astra_core::ErrorKind::StreamTransport);
+            self.error_message =
+                Some("The stream ended before delivering the Run execution summary.".into());
+        } else if let Some(error) = self.remote_admission_error(None) {
             self.error_kind = Some(error.kind);
             self.error_message = Some(error.message);
         }
@@ -520,6 +557,16 @@ pub enum DurableRunTerminalStatus {
 }
 
 impl DurableRunTerminalStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+            Self::Delegated => "delegated",
+            Self::Paused => "paused",
+        }
+    }
+
     pub fn from_wire(value: &str) -> Option<Self> {
         match value {
             "completed" => Some(Self::Completed),
@@ -1022,14 +1069,17 @@ fn apply_one_event(
     {
         let _ = accum.root_identity.bind_legacy_hint(existing);
     }
-    if etype == "error"
-        && accum.root_identity.run_id().is_some_and(|root| {
-            event
-                .get("run_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| id != root)
-        })
-    {
+    // These frames can change the root's answer or outcome. Unscoped
+    // legacy frames belong to this physical stream's Run.
+    if matches!(
+        etype,
+        "error" | "text_delta" | "text_done" | "turn_complete" | "turn_done"
+    ) && accum.root_identity.run_id().is_some_and(|root| {
+        event
+            .get("run_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id != root)
+    }) {
         return;
     }
     if matches!(etype, "session_info" | "run_started") {
@@ -1141,7 +1191,17 @@ fn apply_one_event(
                 // The render lane only receives a new chunk for an empty
                 // accumulator; a changed terminal value is projected by the
                 // final stream result, avoiding duplicate append effects.
-                accum.full_text = ft.to_string();
+                if accum.run_terminal.is_none()
+                    && event["run_id"]
+                        .as_str()
+                        .is_some_and(|run_id| accum.root_identity.session_run_id() == Some(run_id))
+                {
+                    accum.recorded_run_output.text = Some(ft.to_owned());
+                }
+                if accum.full_text != ft {
+                    accum.full_text.clear();
+                    accum.full_text.push_str(ft);
+                }
                 if was_empty && !ft.is_empty() {
                     if accum.thinking_active {
                         accum.thinking_active = false;
@@ -1783,6 +1843,18 @@ fn apply_one_event(
                 };
             accum.usage_is_run_total = usage_scope == Some("run_total");
             if accum.usage_is_run_total {
+                // The Server emits run totals on the root stream before its
+                // terminal receipt. Explicit child identity cannot replace them.
+                if accum.run_terminal.is_none()
+                    && accum.root_identity.session_run_id().is_some_and(|run_id| {
+                        event
+                            .get("run_id")
+                            .is_none_or(|owner| owner.as_str() == Some(run_id))
+                    })
+                {
+                    accum.recorded_run_output.usage =
+                        validated.input_tokens().zip(validated.output_tokens());
+                }
                 accum.run_total_tool_calls = event
                     .get("tool_call_count")
                     .or_else(|| nested.and_then(|usage| usage.get("tool_call_count")))
@@ -1984,6 +2056,15 @@ fn apply_one_event(
                         .and_then(|v| v.as_str())
                         .and_then(astra_core::ErrorKind::parse_tag)
                 });
+            if accum.error_kind == Some(astra_core::ErrorKind::ContractViolation)
+                && accum.error_code.as_deref()
+                    == Some(astra_server_types::RUN_EXECUTION_SUMMARY_MISSING)
+                && accum.completed_run_without_execution_summary()
+            {
+                // The Server's close diagnostic concerns delivery of the
+                // later summary. Identity and receipt conflicts remain sticky.
+                accum.error_kind = Some(astra_core::ErrorKind::StreamTransport);
+            }
             accum.pending_attempt_error = true;
             // An error observed after the durable terminal cannot be
             // retroactively superseded by that earlier terminal.
@@ -4658,6 +4739,64 @@ mod tests {
     }
 
     #[test]
+    fn answer_text_respects_the_physical_run_before_rendering() {
+        let mut root = ChatTurnSseAccum::default();
+        let mut child = ChatTurnSseAccum::default();
+        let mut pending = Vec::new();
+        for (accum, run_id) in [(&mut root, "root"), (&mut child, "child")] {
+            let identity = format!(r#","session_id":"session","run_id":"{run_id}""#);
+            dispatch_chat_turn_sse_event_block(
+                &sse("session_info", &identity),
+                accum,
+                &mut pending,
+            );
+        }
+        let child_answer = sse(
+            "text_done",
+            r#","run_id":"child","model_item_id":"child-answer","full_text":"Child result""#,
+        );
+        let effects = dispatch_chat_turn_sse_event_block(&child_answer, &mut root, &mut pending);
+        assert!(effects.is_empty());
+        assert!(root.full_text.is_empty());
+        assert!(root.model_item_id.is_none());
+
+        let effects = dispatch_chat_turn_sse_event_block(&child_answer, &mut child, &mut pending);
+        assert!(effects.iter().any(|effect| {
+            matches!(effect, SseRenderEffect::StreamText { text, .. } if text == "Child result")
+        }));
+        assert_eq!(
+            child.recorded_run_output.text.as_deref(),
+            Some("Child result")
+        );
+
+        let legacy_delta = sse(
+            "text_delta",
+            r#","model_item_id":"root-answer","content":"Root preview""#,
+        );
+        let effects = dispatch_chat_turn_sse_event_block(&legacy_delta, &mut root, &mut pending);
+        assert!(effects.iter().any(|effect| {
+            matches!(effect, SseRenderEffect::StreamText { text, .. } if text == "Root preview")
+        }));
+        let child_delta = sse(
+            "text_delta",
+            r#","run_id":"child","model_item_id":"child-answer","content":"Child preview""#,
+        );
+        let child_summary = sse(
+            "turn_complete",
+            r#","run_id":"child","continuation_owner":"server","assistant_text":"Child result""#,
+        );
+        for frame in [&child_delta, &child_summary] {
+            let effects = dispatch_chat_turn_sse_event_block(frame, &mut root, &mut pending);
+            assert!(effects.is_empty());
+        }
+        assert!(!root.server_loop_terminal);
+        assert!(root.error_kind.is_none());
+        assert_eq!(root.full_text, "Root preview");
+        assert_eq!(root.model_item_id.as_deref(), Some("root-answer"));
+        assert!(root.recorded_run_output.text.is_none());
+    }
+
+    #[test]
     fn thinking_delta_captures_reasoning() {
         let mut a = ChatTurnSseAccum::default();
         let block = format!(
@@ -5810,33 +5949,26 @@ mod tests {
     }
 
     #[test]
-    fn text_done_replaces_a_divergent_streamed_prefix() {
-        let a_default = ChatTurnSseAccum::default();
-        let mut a = ChatTurnSseAccum {
-            full_text: "already set".to_string(),
-            ..a_default
-        };
-        let effects = dispatch_chat_turn_sse_event_block(
-            &sse("text_done", ",\"full_text\":\"should not overwrite\""),
-            &mut a,
-            &mut vec![],
-        );
-        assert_eq!(a.full_text, "should not overwrite");
-        assert!(
-            effects.is_empty(),
-            "text_done after streamed deltas must not duplicate the answer"
-        );
-    }
-
-    #[test]
-    fn text_done_fills_empty_full_text() {
-        let mut a = ChatTurnSseAccum::default();
-        dispatch_chat_turn_sse_event_block(
-            &sse("text_done", ",\"full_text\":\"complete response\""),
-            &mut a,
-            &mut vec![],
-        );
-        assert_eq!(a.full_text, "complete response");
+    fn text_done_repairs_the_answer_without_repeating_streamed_text() {
+        for (prefix, render_replay) in [("", true), ("divergent prefix", false)] {
+            let mut accum = ChatTurnSseAccum {
+                full_text: prefix.to_string(),
+                ..Default::default()
+            };
+            let effects = dispatch_chat_turn_sse_event_block(
+                &sse("text_done", ",\"full_text\":\"complete response\""),
+                &mut accum,
+                &mut vec![],
+            );
+            assert_eq!(accum.full_text, "complete response");
+            assert_eq!(
+                effects
+                    .iter()
+                    .any(|effect| matches!(effect, SseRenderEffect::StreamText { .. })),
+                render_replay,
+                "a replay fills an empty display but must not append to an existing prefix"
+            );
+        }
     }
 
     // ── Additional edge-case tests ─────────────────────────────────────────

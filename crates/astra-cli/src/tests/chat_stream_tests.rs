@@ -1605,6 +1605,7 @@ async fn stream_chat_sse_late_binds_fresh_request_then_persists_canonical_turn()
     let (event_tx, mut event_rx) = crate::cli::chat_stream::stream_event_channel();
 
     let mut result = stream_chat_sse(ChatTurnParams {
+        client_action_id: None,
         attached_session_cursor: None,
         api: &api,
         token: "fake-token",
@@ -1788,6 +1789,7 @@ async fn stream_chat_sse_simple_text_response() {
     let mut pm = PermissionManager::new(true);
 
     let result = stream_chat_sse(ChatTurnParams {
+        client_action_id: None,
         attached_session_cursor: None,
         api: &api,
         token: "fake-token",
@@ -1913,6 +1915,7 @@ async fn stream_chat_sse_preserves_existing_session_id_for_server_scoped_trace()
 
     let (event_tx, mut event_rx) = crate::cli::chat_stream::stream_event_channel();
     let turn = stream_chat_sse(ChatTurnParams {
+        client_action_id: None,
         attached_session_cursor: None,
         api: &api,
         token: "fake-token",
@@ -2057,6 +2060,7 @@ async fn stream_chat_sse_preserves_server_rounds_without_a_local_spawner() {
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(20),
         stream_chat_sse(ChatTurnParams {
+            client_action_id: None,
             attached_session_cursor: None,
             api: &api,
             token: "fake-token",
@@ -2168,6 +2172,7 @@ async fn stream_chat_sse_api_error_propagated() {
     let mut pm = PermissionManager::new(true);
 
     let result = stream_chat_sse(ChatTurnParams {
+        client_action_id: None,
         attached_session_cursor: None,
         api: &api,
         token: "fake-token",
@@ -2286,6 +2291,7 @@ async fn stream_chat_sse_rejects_client_tool_continuation() {
         let mut pm = PermissionManager::new(true); // auto-approve
 
         let result = stream_chat_sse(ChatTurnParams {
+            client_action_id: None,
             attached_session_cursor: None,
             api: &api,
             token: "fake-token",
@@ -2478,6 +2484,7 @@ async fn stream_chat_sse_rejects_transaction_before_tool_execution() {
     let mut pm = PermissionManager::new(true);
 
     let result = stream_chat_sse(ChatTurnParams {
+        client_action_id: None,
         attached_session_cursor: None,
         api: &api,
         token: "fake-token",
@@ -2619,6 +2626,7 @@ async fn stream_chat_sse_submits_one_server_owned_turn_without_client_cursor() {
     let mut config = astra_config::RuntimeConfig::default();
     config.tool_surface.pinned_tools = vec!["glob".into(), "-read_file".into()];
     let result = stream_chat_sse(ChatTurnParams {
+        client_action_id: None,
         attached_session_cursor: None,
         api: &api,
         token: "fake-token",
@@ -2785,6 +2793,7 @@ async fn stream_chat_sse_does_not_retry_server_conflicts_with_client_cursor_stat
     let mut pm = PermissionManager::new(true);
 
     let failure = stream_chat_sse(ChatTurnParams {
+        client_action_id: None,
         attached_session_cursor: None,
         api: &api,
         token: "fake-token",
@@ -3762,9 +3771,13 @@ async fn user_cancel_during_callback_failures_preserves_scoped_evidence() {
         failure.partial.failure_kind,
         Some(astra_core::ErrorKind::Cancelled)
     );
-    assert!(failure.partial.callback_client_detached);
+    assert!(failure.partial.callback_failure.is_some());
     assert_eq!(
-        failure.partial.callback_error_kind,
+        failure
+            .partial
+            .callback_failure
+            .as_ref()
+            .map(|failure| failure.kind),
         Some(astra_core::ErrorKind::Auth)
     );
     assert!(failure.error.contains("req-one"), "{}", failure.error);
@@ -3878,9 +3891,13 @@ async fn callback_failure_and_authoritative_terminal_are_both_retained() {
                 .expect("terminal and callback must settle")
                 .expect_err("a failed callback must remain observable with a terminal");
         assert!(failure.error.contains("req-terminal"), "{}", failure.error);
-        assert!(failure.partial.callback_client_detached);
+        assert!(failure.partial.callback_failure.is_some());
         assert_eq!(
-            failure.partial.callback_error_kind,
+            failure
+                .partial
+                .callback_failure
+                .as_ref()
+                .map(|failure| failure.kind),
             Some(astra_core::ErrorKind::Unknown)
         );
         if malformed {
@@ -3902,6 +3919,7 @@ async fn callback_failure_and_authoritative_terminal_are_both_retained() {
             .expect("the authoritative root terminal is retained");
         assert_eq!(root.run_id, "terminal-run");
         if completed {
+            assert!(!failure.error.contains("[unknown]"), "{}", failure.error);
             assert_eq!(
                 root.status,
                 astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus::Completed
@@ -3956,8 +3974,7 @@ async fn session_lease_failure_is_not_reported_as_a_callback_failure() {
         .expect("identity failure must settle")
         .expect_err("changed session must fail");
     assert!(lease.failure().is_some());
-    assert!(!failure.partial.callback_client_detached);
-    assert!(failure.partial.callback_error_kind.is_none());
+    assert!(failure.partial.callback_failure.is_none());
     assert!(failure.partial.remote_cancel_required);
     assert!(
         failure.error.contains("session identity"),

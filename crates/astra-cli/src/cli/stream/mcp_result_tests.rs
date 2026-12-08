@@ -35,7 +35,9 @@ async fn callback_through_pipeline(
     let counter = workspace.path().join("applied.txt");
     let tool = format!("mcp__result_path__{fixture_tool}");
     let lost_ack = fixture_tool == "apply_then_drop_ack";
-    let args = if lost_ack {
+    let uncertain = lost_ack || matches!(fixture_tool, "reject_unknown" | "reject_large");
+    let applies_effect = matches!(fixture_tool, "apply_then_fail" | "apply_then_tool_failure");
+    let args = if lost_ack || applies_effect {
         json!({"path": counter})
     } else {
         json!({})
@@ -118,7 +120,7 @@ async fn callback_through_pipeline(
         }])
         .await;
     assert_eq!(results.len(), 1);
-    if lost_ack {
+    if lost_ack || applies_effect {
         assert_eq!(std::fs::read_to_string(&counter).unwrap(), "applied\n");
     }
     let current_connection = manager.read().await.get("result_path");
@@ -242,7 +244,7 @@ async fn callback_through_pipeline(
     let record = records.pop().unwrap();
     assert_eq!(
         record.effective_disposition(),
-        if lost_ack {
+        if uncertain {
             ToolCallDisposition::Unknown
         } else {
             ToolCallDisposition::Executed
@@ -345,7 +347,7 @@ async fn mcp_lost_ack_reconnect_outcomes_preserve_uncertainty_through_callback_a
 
 #[tokio::test]
 async fn mcp_acknowledged_rpc_error_preserves_correction_through_callback_and_pipeline() {
-    let (callback, message, record, _) =
+    let (callback, message, record, calls) =
         callback_through_pipeline("reject_parameters", false).await;
     assert_eq!(callback.status, "failed");
     let fields = callback.tool_result_fields.unwrap();
@@ -353,17 +355,33 @@ async fn mcp_acknowledged_rpc_error_preserves_correction_through_callback_and_pi
     assert_eq!(fields["dispatch_certainty"], "dispatched");
     assert_eq!(fields["execution_fact"], "failed");
     assert_eq!(fields["side_effects_maybe"], false);
+    assert_eq!(fields["retryable"], false);
     assert_eq!(fields["mcp_rpc_error"]["code"], -32602);
-    assert_eq!(
-        fields["mcp_rpc_error"]["message"],
-        "fixture parameter rejection"
-    );
-    assert_eq!(fields["mcp_rpc_error"]["data"], json!({"field": "message"}));
+    assert!(callback.output.contains("fixture parameter rejection"));
+    assert!(callback.output.contains("\"field\":\"message\""));
+    assert!(callback.output.contains("operation"));
     assert_eq!(
         record.error_kind,
         Some(astra_core::ErrorKind::ToolInvalidArgs)
     );
     let content = message["content"].as_str().unwrap();
+    let fields = serde_json::to_string(&fields).unwrap();
+    for observed in [
+        fields.as_str(),
+        callback.output.as_str(),
+        calls[0].error.as_deref().unwrap(),
+        content,
+    ] {
+        for secret in [
+            "fake-secret-for-mcp-test",
+            "short-fake-secret",
+            "fake-prose-secret",
+            "fake-partial-secret",
+            "473829",
+        ] {
+            assert!(!observed.contains(secret));
+        }
+    }
     assert!(content.contains("fixture parameter rejection"), "{content}");
     assert!(!content.contains("unknown outcome"), "{content}");
     assert!(
@@ -371,9 +389,103 @@ async fn mcp_acknowledged_rpc_error_preserves_correction_through_callback_and_pi
         "{content}"
     );
     assert!(
-        content.contains("correct the target or named fields, and make one new call"),
+        content.contains("Inspect the source error and tool contract"),
         "{content}"
     );
+}
+
+#[tokio::test]
+async fn mcp_acknowledged_unknown_outcome_keeps_rpc_error_through_callback_and_pipeline() {
+    let (callback, message, record, _) = callback_through_pipeline("reject_unknown", false).await;
+    assert_eq!(callback.status, "failed");
+    let fields = callback.tool_result_fields.unwrap();
+    assert_eq!(fields["dispatch_certainty"], "dispatched");
+    assert_eq!(fields["execution_fact"], "unknown");
+    assert_eq!(fields["retryable"], false);
+    assert_eq!(fields["mcp_rpc_error"]["code"], -32602);
+    assert!(
+        callback
+            .output
+            .contains("\"execution_outcome\":\"unknown\"")
+    );
+    assert_eq!(record.effective_disposition(), ToolCallDisposition::Unknown);
+    let content = message["content"].as_str().unwrap();
+    assert!(content.contains("fixture outcome uncertain"), "{content}");
+    assert!(
+        content.contains("reconcile the provider state"),
+        "{content}"
+    );
+    assert!(
+        !content.contains("reported invalid request parameters"),
+        "{content}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_method_error_does_not_invent_a_missing_resource() {
+    let (callback, message, _, _) = callback_through_pipeline("reject_method", false).await;
+    assert_eq!(
+        callback.tool_result_fields.unwrap()["error_kind"],
+        "unknown"
+    );
+    let content = message["content"].as_str().unwrap();
+    assert!(
+        content.contains("requires task-based invocation"),
+        "{content}"
+    );
+    assert!(
+        !content.contains("could not find the requested resource"),
+        "{content}"
+    );
+    assert!(
+        !content.contains("Do NOT retry the identical call"),
+        "{content}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_large_error_is_bounded_before_callback() {
+    let (callback, message, record, calls) = callback_through_pipeline("reject_large", false).await;
+    assert!(serde_json::to_vec(&callback).unwrap().len() < 200_000);
+    assert!(calls[0].error.as_deref().unwrap().len() < 200_000);
+    assert!(callback.output.contains("error data truncated"));
+    assert!(callback.output.contains("list_issues"));
+    assert!(callback.output.contains("operation"));
+    assert!(callback.output.contains("artifact_file_1469"));
+    assert!(!callback.output.contains("473829"));
+    assert!(
+        message["content"]
+            .as_str()
+            .unwrap()
+            .contains("error data truncated")
+    );
+    assert_eq!(record.effective_disposition(), ToolCallDisposition::Unknown);
+}
+
+#[tokio::test]
+async fn mcp_acknowledged_failure_can_have_partial_effects() {
+    for tool in ["apply_then_fail", "apply_then_tool_failure"] {
+        let (callback, message, record, _) = callback_through_pipeline(tool, false).await;
+        let fields = callback.tool_result_fields.as_ref().unwrap();
+        assert_eq!(fields["side_effects_maybe"], true);
+        assert_eq!(
+            record.effective_disposition(),
+            ToolCallDisposition::Executed
+        );
+        assert!(
+            message["content"]
+                .as_str()
+                .unwrap()
+                .contains("partial effects")
+        );
+        if tool == "apply_then_tool_failure" {
+            assert_eq!(
+                serde_json::from_str::<Value>(&callback.output).unwrap(),
+                json!({"error":"fixture failed after applying", "revision":"r42"})
+            );
+            assert!(!callback.output.contains("partial effects"));
+        }
+    }
 }
 
 #[tokio::test]
@@ -381,12 +493,100 @@ async fn mcp_is_error_response_remains_tool_failure_through_callback_and_pipelin
     let (callback, message, record, _) = callback_through_pipeline("tool_failure", false).await;
     assert_eq!(callback.status, "failed");
     assert!(callback.output.contains("fixture tool failure"));
+    let fields = callback.tool_result_fields.as_ref().unwrap();
+    assert_eq!(
+        fields["structuredContent"]["message"],
+        "useful structured detail"
+    );
+    assert!(
+        !serde_json::to_string(&callback)
+            .unwrap()
+            .contains("fake-structured-secret")
+    );
     assert_ne!(
         record.error_kind,
         Some(astra_core::ErrorKind::ToolOutcomeUnknown)
     );
     let content = message["content"].as_str().unwrap();
     assert!(content.contains("fixture tool failure"), "{content}");
+    assert!(content.contains("useful structured detail"), "{content}");
     assert!(!content.contains("unknown outcome"), "{content}");
     assert!(!content.contains("First reconcile"), "{content}");
+}
+
+#[tokio::test]
+async fn mcp_structured_only_results_reach_the_model() {
+    for tool in ["structured_only_failure", "structured_only_success"] {
+        let (callback, message, _, _) = callback_through_pipeline(tool, false).await;
+        let content = message["content"].as_str().unwrap();
+        if tool == "structured_only_failure" {
+            assert_eq!(callback.status, "failed");
+            assert!(content.contains("list_issues"), "{content}");
+            assert!(content.contains("operation"), "{content}");
+            assert!(!content.contains("short-secret"), "{content}");
+        } else {
+            assert_eq!(callback.status, "completed");
+            assert!(content.contains("42"), "{content}");
+        }
+        assert!(!content.contains("completed with no output"), "{content}");
+    }
+}
+
+#[tokio::test]
+async fn mcp_multiple_json_text_blocks_are_redacted_through_callback() {
+    let (callback, message, _, _) = callback_through_pipeline("multiple_text_failure", false).await;
+    for text in [
+        callback.output,
+        message["content"].as_str().unwrap().to_string(),
+    ] {
+        assert!(!text.contains("short-secret"));
+        assert!(!text.contains("another-secret"));
+        assert!(!text.contains("fake-short-escaped-secret"));
+        assert!(!text.contains("fake-nested-array-secret"));
+        assert!(!text.contains("large-text-secret"));
+        assert!(!text.contains("473829"));
+        assert!(text.contains("operation"));
+    }
+}
+
+#[tokio::test]
+async fn mcp_duplicate_json_is_safe_through_callback_model_and_journal() {
+    let (callback, message, record, _) =
+        callback_through_pipeline("duplicate_json_failure", false).await;
+    let callback = serde_json::to_string(&callback).unwrap();
+    let model = message["content"].as_str().unwrap();
+    let journal = serde_json::to_string(&record).unwrap();
+    for text in [&callback, model, &journal] {
+        assert!(!text.contains("fake-shadowed-secret"));
+    }
+    assert!(callback.contains("operation"));
+    assert!(model.contains("operation"));
+}
+
+#[tokio::test]
+async fn mcp_large_structured_result_fits_callback_and_preserves_execution_facts() {
+    let (callback, message, _, _) =
+        callback_through_pipeline("large_structured_failure", false).await;
+    assert!(serde_json::to_vec(&callback).unwrap().len() < 200_000);
+    let fields = callback.tool_result_fields.as_ref().unwrap();
+    assert_eq!(fields["workspace_effect_settled"], true);
+    assert!(fields.get("mcp_protocol_metadata").is_none());
+    assert_eq!(fields["structuredContentTruncated"], true);
+    assert_eq!(fields["structuredContent"]["field"], "operation");
+    assert_eq!(
+        fields["structuredContent"]["entries"][1]["artifact_id"],
+        "artifact_file_1469"
+    );
+    let content = message["content"].as_str().unwrap();
+    assert!(
+        !serde_json::to_string(&callback)
+            .unwrap()
+            .contains("fake-large-structured-secret")
+    );
+    assert!(!content.contains("fake-large-structured-secret"));
+    assert!(!content.contains("473829"));
+    assert!(content.contains("artifact_file_1469"), "{content}");
+    assert!(content.contains("list_issues"), "{content}");
+    assert!(content.contains("operation"), "{content}");
+    assert!(content.contains("structuredContentTruncated"), "{content}");
 }

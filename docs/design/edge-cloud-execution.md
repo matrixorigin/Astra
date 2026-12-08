@@ -98,12 +98,26 @@ HTTP and policy failures retain typed failure metadata through search and local
 tool callbacks; a failed connection is not reported as an unreadable search page.
 
 Provider-authorized CLI turns retain the request-scoped Edge ledger callback
-transport. WebSocket process grants and the connected-runner capability check
-apply to remote Edge WebSocket execution, not to the CLI's own callbacks.
-A missing CLI callback lane cannot fall through to a remote runner or relay.
+transport. A missing CLI callback lane blocks delivery to the selected CLI.
 Issuer hydration projects the selected transport and preserves explicit tool
 restrictions; an explicitly supplied incompatible dispatch descriptor remains
 an error.
+
+For MOI service runs on the initiating user's registered `runner-*` or `sbx-*`
+executor, Astra checks for `runtime_process_authorization_v2` before admitting
+Bash. The existing pre-dispatch authorization call carries a
+service signature and the selected socket's current registration. Its URL must
+match the executor authorization route on the configured MOI token-check
+gateway. Renewal updates the registration on the same authenticated socket.
+The registration and Product key stay out of tool arguments and durable
+dispatch records.
+
+The WebSocket delivers the authorized MOI Product key for the Bash subprocess
+as `MOI_API_KEY`. External runners also receive `MOI_ENDPOINT` and
+`MOI_WORKSPACE_ID` from MOI. Managed sandboxes use their provisioned values.
+Astra uses the task grant for server-to-server authorization with MOI.
+Shared executors retain ordinary Bash through the existing executor IAM check.
+
 New HTTP chat Sessions are created through the existing Session service only
 after canonical request preparation and constraints pass. Session creation and
 Run admission remain separate: a later I/O failure, caller disconnect or crash

@@ -363,6 +363,8 @@ pub enum AdmittedToolCallControl {
 #[derive(Clone, Debug, Default)]
 pub struct AdmittedToolCallOutcome {
     pub results: Vec<EdgeToolExecResult>,
+    /// Batch number assigned by the delivery owner at dispatch, keyed by call ID.
+    pub(crate) concurrent_edge_batches: std::collections::HashMap<String, usize>,
     /// Server-owned preflight failures rejoin canonical admission rejections.
     pub pre_execution_rejections: Vec<RejectedToolCall>,
     pub control: AdmittedToolCallControl,
@@ -402,10 +404,7 @@ impl From<Vec<EdgeToolExecResult>> for AdmittedToolCallOutcome {
     fn from(results: Vec<EdgeToolExecResult>) -> Self {
         Self {
             results,
-            pre_execution_rejections: Vec::new(),
-            control: AdmittedToolCallControl::Continue,
-            delegation_model_admissions: std::collections::HashMap::new(),
-            auxiliary_usage: None,
+            ..Self::default()
         }
     }
 }
@@ -1223,6 +1222,14 @@ fn build_introspect_snapshot_with_tool_admission(
         .collect();
     let stall_state = astra_turn_core::introspect::StallSnapshotSummary {
         events,
+        loop_guard_state: Some(
+            state
+                .stall
+                .circuit_breaker
+                .state()
+                .operator_label()
+                .to_string(),
+        ),
         introspection_count: state.stall.introspection_count,
         advisory_signals: {
             let mut corrections = Vec::new();
@@ -1332,16 +1339,6 @@ fn build_introspect_snapshot_with_tool_admission(
         ));
     }
 
-    let circuit_breaker = {
-        let cb = &state.stall.circuit_breaker;
-        Some(astra_turn_core::introspect::CircuitBreakerSnapshot {
-            state: cb.state().operator_label().to_string(),
-            failure_count: cb.rounds_completed() as u64,
-            success_count: 0, // LoopCircuitBreaker does not expose success count
-            consecutive_failures: cb.consecutive_read_only() as u64,
-        })
-    };
-
     let mut execution_errors = recent_tool_errors.into_iter();
     let mut admission_errors = state
         .stall
@@ -1412,7 +1409,9 @@ fn build_introspect_snapshot_with_tool_admission(
             &state.step_recorder,
             state.current_run_id.as_deref(),
         ),
-        circuit_breaker,
+        // This field represents the bridge breaker. The loop's observation
+        // counts are not bridge failures and must not be projected as such.
+        circuit_breaker: None,
         thinking: Some(state.thinking.clone()),
     };
 
@@ -3002,8 +3001,6 @@ pub const RECENT_ROUNDS_RING_CAPACITY: usize = 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VolatileKind {
-    /// Observation that a tool batch executed in parallel.
-    ToolBatchCoaching,
     /// Authoritative budget/turn/round context. Actual budget enforcement is
     /// owned by the runtime; this lane tells the model which boundary is active.
     BudgetAdvisory,
@@ -3169,10 +3166,9 @@ impl VolatileKind {
             Self::PolicyAdvisory | Self::BehaviorAdvisory => {
                 VolatileDeliveryClass::DecisionFeedback
             }
-            Self::ToolBatchCoaching
-            | Self::CircuitBreaker
-            | Self::ContextPressure
-            | Self::StopHookEvidence => VolatileDeliveryClass::AdvisoryEvidence,
+            Self::CircuitBreaker | Self::ContextPressure | Self::StopHookEvidence => {
+                VolatileDeliveryClass::AdvisoryEvidence
+            }
         }
     }
 
@@ -5484,6 +5480,7 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
         // provider convergence.  Remember the exact record boundary so
         // rejected or merely selected calls cannot replenish recovery.
         let provider_recovery_tool_record_floor = state.stall.tool_call_records.len();
+        let tool_round_floor = state.stall.turn_sigs.len();
         let tool_phase_start = Instant::now();
         if has_tool_work {
             host.on_turn_phase_started(
@@ -5551,7 +5548,6 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
             state,
             provider_recovery_tool_record_floor,
         );
-
         // ── Harness: PostToolBatch — Block/Pause halts session ──
         #[cfg(feature = "harness")]
         if harness_has_tool_batch && !harness_blocked_tools {
@@ -5586,7 +5582,11 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
 
         // ── Harness: PostTurn — Block/Pause halts session ──
         #[cfg(feature = "harness")]
-        match harness_at!(&state.harness, astra_harness::HookPoint::PostTurn, state) {
+        let resume_same_iteration = match harness_at!(
+            &state.harness,
+            astra_harness::HookPoint::PostTurn,
+            state
+        ) {
             astra_harness::HookVerdict::Block { reason } => {
                 tracing::warn!(reason = %reason, "harness blocked session at PostTurn");
                 set_harness_interruption(
@@ -5609,9 +5609,7 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
                         "harness pause recovery limit exceeded at PostTurn; forcing text-only finalization"
                     );
                     force_text_only_harness_finalization(state, &reason);
-                    if !matches!(tool_phase_control, TurnToolPhaseControl::WaitForInput(_)) {
-                        continue;
-                    }
+                    !matches!(tool_phase_control, TurnToolPhaseControl::WaitForInput(_))
                 } else {
                     tracing::info!(
                         count = harness_pause_recovery_count,
@@ -5620,10 +5618,25 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
                     );
                     state.push_volatile(VolatileKind::HarnessBoundary, reason);
                     apply_harness_pause_recovery_threshold(state, recovery_threshold);
+                    false
                 }
-                // Fall through to continue the loop
             }
-            astra_harness::HookVerdict::Continue => {}
+            astra_harness::HookVerdict::Continue => false,
+        };
+        #[cfg(not(feature = "harness"))]
+        let resume_same_iteration = false;
+
+        if state.stall.turn_sigs.len() > tool_round_floor
+            && (resume_same_iteration
+                || !matches!(tool_phase_control, TurnToolPhaseControl::Return(_)))
+        {
+            super::execution_phase::observe_settled_tool_round(
+                state,
+                provider_recovery_tool_record_floor,
+            );
+        }
+        if resume_same_iteration {
+            continue;
         }
 
         match tool_phase_control {
@@ -6550,9 +6563,11 @@ pub(crate) mod tests {
         pub(crate) handoff_snapshots: Vec<astra_pipeline::step_protocol::HeavyCheckpoint>,
         turn_results: Vec<HostTurnResult>,
         pub(crate) terminal_provider_error: Option<astra_core::ClassifiedError>,
+        pub(crate) provider_error_before_turn: Option<(usize, astra_core::ClassifiedError)>,
         direct_context_errors: bool,
 
         admitted_results_by_turn: Vec<Vec<EdgeToolExecResult>>,
+        concurrent_edge_batches: HashMap<String, usize>,
         pre_execution_rejection: Option<String>,
         current_turn: usize,
         pub(crate) provider_call_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
@@ -6624,8 +6639,10 @@ pub(crate) mod tests {
                 handoff_snapshots: Vec::new(),
                 turn_results,
                 terminal_provider_error: None,
+                provider_error_before_turn: None,
                 direct_context_errors: false,
                 admitted_results_by_turn,
+                concurrent_edge_batches: HashMap::new(),
                 pre_execution_rejection: None,
                 current_turn: 0,
                 valid_tools: HashSet::new(),
@@ -6882,6 +6899,13 @@ pub(crate) mod tests {
             &mut self,
             state: &mut AgenticLoopState,
         ) -> Result<HostTurnResult, astra_core::ClassifiedError> {
+            if self
+                .provider_error_before_turn
+                .as_ref()
+                .is_some_and(|(turn, _)| *turn == self.current_turn)
+            {
+                return Err(self.provider_error_before_turn.take().unwrap().1);
+            }
             if self.turn_results.is_empty() {
                 if let Some(error) = self.terminal_provider_error.take() {
                     self.current_turn += 1;
@@ -6983,7 +7007,11 @@ pub(crate) mod tests {
                 "scripted callbacks must belong to this admitted provider batch"
             );
             if !scripted.is_empty() {
-                return scripted.into();
+                return AdmittedToolCallOutcome {
+                    results: scripted,
+                    concurrent_edge_batches: std::mem::take(&mut self.concurrent_edge_batches),
+                    ..Default::default()
+                };
             }
             if !self.admission_hook_enabled {
                 return AdmittedToolCallOutcome::default();
@@ -9039,6 +9067,37 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn edge_batch_identity_survives_a_missing_receipt() {
+        let read = make_edge_tool_with_args("read_file", json!({"path":"readme"}), "contents");
+        let mut missing = make_edge_tool_with_args("list_dir", json!({"path":"."}), "cancelled");
+        missing.status = "cancelled".into();
+        missing.tool_result_fields.get_or_insert_default().extend([
+            ("execution_fact".into(), json!("unknown")),
+            ("error_kind".into(), json!("cancelled")),
+            ("side_effects_maybe".into(), json!(false)),
+        ]);
+        let mut host = MockHost::new(vec![
+            edge_tool_result(vec![read, missing], 20, 10, Some(50)),
+            text_result("done", 15, 5, Some(30)),
+        ])
+        .with_valid_tools(&["read_file", "list_dir"]);
+        host.concurrent_edge_batches =
+            HashMap::from([("req-read_file".into(), 0), ("req-list_dir".into(), 0)]);
+        let mut state = make_state();
+
+        let _ = run_agentic_loop_with_host(&mut host, &mut state).await;
+
+        let records = &state.stall.tool_call_records;
+        let read = records.iter().find(|r| r.name == "read_file").unwrap();
+        let missing = records.iter().find(|r| r.name == "list_dir").unwrap();
+        assert!(read.was_executed());
+        assert!(missing.outcome_is_unknown());
+        assert!(read.batch_id.is_some());
+        assert_eq!(missing.batch_id, read.batch_id);
+        assert_eq!(missing.parallel, Some(true));
+    }
+
+    #[tokio::test]
     async fn edge_completion_window_accepts_independent_verifier_batch() {
         let write =
             make_edge_tool_with_args("write_file", json!({"path": "src/output.txt"}), "written");
@@ -9133,14 +9192,13 @@ pub(crate) mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let batch_id = verifier_records[0]
-            .batch_id
-            .as_deref()
-            .expect("verifier batch identity");
-        assert!(!batch_id.is_empty());
-        assert!(verifier_records.iter().all(|record| {
-            record.batch_id.as_deref() == Some(batch_id) && record.parallel == Some(true)
-        }));
+        assert_eq!(verifier_records.len(), 2);
+        assert!(
+            verifier_records
+                .iter()
+                .all(|record| { record.batch_id.is_none() && record.parallel.is_none() }),
+            "mock receipts do not carry dispatch observations"
+        );
         assert_eq!(host.text_only_turns, vec![false, false]);
         assert_eq!(
             state.final_text,
@@ -12162,16 +12220,17 @@ pub(crate) mod tests {
                 produced_mutation: true,
                 tool_count: 1,
             });
+            assert_eq!(action, BreakerAction::Continue);
             if round == 20 {
                 assert_eq!(
-                    action,
-                    BreakerAction::HardRoundLimitReached {
+                    state.stall.circuit_breaker.enforce_round_limit(round),
+                    Some(BreakerAction::HardRoundLimitReached {
                         rounds: 20,
                         limit: 20
-                    }
+                    })
                 );
             } else {
-                assert_eq!(action, BreakerAction::Continue);
+                assert_eq!(state.stall.circuit_breaker.enforce_round_limit(round), None);
             }
         }
     }
@@ -15967,6 +16026,187 @@ mod parallel_execution_tests {
         );
     }
 
+    #[tokio::test]
+    async fn read_only_streak_requires_settled_read_observations() {
+        use astra_services::session_journal::ToolCallDisposition;
+
+        for (name, should_observe_reads) in [("write_file", false), ("read_file", true)] {
+            let mut state = make_state();
+            state.max_turns = 20;
+            state.remaining_turns = 20;
+            state
+                .messages
+                .push(json!({"role": "user", "content": "Inspect the files"}));
+            state.stall.circuit_breaker =
+                astra_turn_core::loop_circuit_breaker::LoopCircuitBreaker::with_defaults();
+
+            let mut host = MockHost::new(
+                (0..12)
+                    .map(|index| {
+                        let path = format!("/tmp/file-{index}");
+                        if should_observe_reads {
+                            let mut result =
+                                make_edge_tool_with_args(name, json!({"path": path}), "contents");
+                            result.request_id = format!("read-{index}");
+                            edge_tool_result(vec![result], 100, 20, Some(50))
+                        } else {
+                            let call = json!({
+                                "id": format!("write-{index}"), "type": "function",
+                                "function": {"name": name, "arguments": json!({"path": path, "content": "x"}).to_string()}
+                            });
+                            server_tool_result(vec![call], Vec::new(), 100, 20, Some(50))
+                        }
+                    })
+                    .chain(std::iter::once(text_result("done", 100, 20, Some(50))))
+                    .collect(),
+            )
+            .with_valid_tools(if should_observe_reads {
+                &["read_file"]
+            } else {
+                &[]
+            });
+
+            run_agentic_loop_with_host(&mut host, &mut state)
+                .await
+                .expect("the task should continue after each tool result");
+
+            assert_eq!(state.final_text, "done", "{name}");
+            assert_eq!(state.stall.tool_call_records.len(), 12, "{name}");
+            assert!(
+                state.stall.tool_call_records.iter().all(|record| {
+                    record.effective_disposition()
+                        == if should_observe_reads {
+                            ToolCallDisposition::Executed
+                        } else {
+                            ToolCallDisposition::Rejected
+                        }
+                }),
+                "{name}"
+            );
+            let warned = host
+                .executed_volatile
+                .iter()
+                .flatten()
+                .any(|entry| entry.payload["signal"] == "read_only_streak");
+            assert_eq!(warned, should_observe_reads, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_retry_does_not_reobserve_a_settled_tool_round() {
+        use astra_core::{ClassifiedError, ErrorKind};
+
+        for (tool_rounds, error_before) in [(0, 0), (2, 2), (3, 2), (3, 3), (4, 3), (5, 3)] {
+            let mut state = make_state();
+            state
+                .messages
+                .push(json!({"role": "user", "content": "Check status"}));
+            state.stall.circuit_breaker =
+                astra_turn_core::loop_circuit_breaker::LoopCircuitBreaker::with_defaults();
+            let mut host = MockHost::new(
+                (0..tool_rounds)
+                    .map(|index| {
+                        let mut result = make_edge_tool_with_args(
+                            "read_file",
+                            json!({"path":"/tmp/status"}),
+                            &format!("status {index}"),
+                        );
+                        result.request_id = format!("read-{index}");
+                        edge_tool_result(vec![result], 100, 20, Some(50))
+                    })
+                    .chain(std::iter::once(text_result("done", 100, 20, Some(50))))
+                    .collect(),
+            )
+            .with_valid_tools(&["read_file"]);
+            host.provider_error_before_turn = Some((
+                error_before,
+                ClassifiedError::new(ErrorKind::StreamTransport, "interrupted provider stream")
+                    .with_details_json(
+                    json!({"partial_full_text":"", "partial_reasoning":"working", "tool_calls":[]})
+                        .to_string(),
+                ),
+            ));
+
+            run_agentic_loop_with_host(&mut host, &mut state)
+                .await
+                .expect("safe retry should preserve the task");
+
+            assert_eq!(state.final_text, "done");
+            assert!(state.interruption.is_none());
+            assert_eq!(state.stall.turn_sigs.len(), tool_rounds);
+            assert_eq!(state.stall.circuit_breaker.rounds_completed(), tool_rounds);
+            assert_eq!(state.llm_rounds_completed as usize, tool_rounds + 2);
+            let snapshot = build_introspect_snapshot(&state, String::new(), None);
+            assert!(snapshot.circuit_breaker.is_none());
+            assert_eq!(
+                snapshot.stall_state.loop_guard_state.as_deref(),
+                Some(if tool_rounds >= 3 {
+                    "recovering"
+                } else {
+                    "monitoring"
+                })
+            );
+            assert!(
+                !astra_turn_core::introspect::render_stall_state(&snapshot)
+                    .contains("Bridge Circuit Breaker")
+            );
+            let repeated = host
+                .executed_volatile
+                .iter()
+                .flatten()
+                .any(|entry| entry.payload["signal"] == "repeated_behavior_pattern");
+            assert_eq!(repeated, tool_rounds >= 3);
+            let threshold = host
+                .executed_volatile
+                .iter()
+                .flatten()
+                .any(|entry| entry.payload["signal"] == "repetition_threshold_reached");
+            assert_eq!(threshold, tool_rounds >= 5);
+
+            use astra_turn_core::cache_placement::{CacheCapability, VolatileDeliveryPolicy};
+            for delivery in [
+                VolatileDeliveryPolicy::All,
+                VolatileDeliveryPolicy::RequiredOnly,
+            ] {
+                let mut wire_state = make_state();
+                wire_state.messages = host.executed_messages.last().unwrap().clone();
+                wire_state.volatile_pending = host.executed_volatile.last().unwrap().clone();
+                let capability = CacheCapability {
+                    volatile_delivery: delivery,
+                    ..CacheCapability::for_provider("openai")
+                };
+                let wire = crate::turn::llm::context::assemble_wire_messages(
+                    crate::turn::llm::context::LlmWireAssemblyInput {
+                        artifact_recovery_route:
+                            crate::turn::wire_assembly::ArtifactRecoveryRoute::Unavailable,
+                        system_messages: vec![json!({"role":"system", "content":"stable"})],
+                        volatile_preamble: Vec::new(),
+                        compacted_messages: wire_state.messages.clone(),
+                        state: &mut wire_state,
+                        thinking: &astra_turn_core::thinking_config::ThinkingConfig::Off,
+                        session_id: "test-session",
+                        provider: "openai",
+                        model_name: "deployment",
+                        cache_capability: Some(capability),
+                        cache_cfg: &crate::turn::prompt_cache::PromptCacheConfig::latch("openai"),
+                    },
+                )
+                .expect("provider request assembly");
+                let wire = serde_json::to_string(&wire).unwrap();
+                for (signal, expected) in [
+                    ("repeated_behavior_pattern", (3..5).contains(&tool_rounds)),
+                    ("repetition_threshold_reached", tool_rounds >= 5),
+                ] {
+                    assert_eq!(
+                        wire.contains(signal),
+                        expected && delivery == VolatileDeliveryPolicy::All,
+                        "wire evidence must match the settled rounds and delivery policy"
+                    );
+                }
+            }
+        }
+    }
+
     // ═══════════════════════════════════════════════════════════════════
     // Harness E2E tests — prove enforcement works through real loop
     // ═══════════════════════════════════════════════════════════════════
@@ -16038,6 +16278,72 @@ mod parallel_execution_tests {
                 sink.clone() as Arc<dyn SnapshotSink>,
             );
             (state, sink, trace)
+        }
+
+        #[tokio::test]
+        async fn harness_recovery_precedes_the_settled_round_observation() {
+            struct PauseFourthTurn(std::sync::atomic::AtomicUsize);
+            impl HarnessKernel for PauseFourthTurn {
+                fn snapshot(&self) -> Option<astra_harness::RuntimeSnapshot> {
+                    None
+                }
+
+                fn on_record(&self, record: &DecisionRecord) -> HookVerdict {
+                    if record.point == HookPoint::PostTurn
+                        && self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 3
+                    {
+                        HookVerdict::Pause {
+                            reason: "recover before observing the round".into(),
+                            recovery_threshold: None,
+                        }
+                    } else {
+                        HookVerdict::Continue
+                    }
+                }
+            }
+
+            let (mut state, sink, _trace) = setup_harness_state(HarnessLimits::default(), 10);
+            state.harness = crate::turn::harness_adapter::HarnessSlot::new(
+                Arc::new(PauseFourthTurn(std::sync::atomic::AtomicUsize::new(0))),
+                sink as Arc<dyn SnapshotSink>,
+            );
+            state.stall.circuit_breaker =
+                astra_turn_core::loop_circuit_breaker::LoopCircuitBreaker::new(
+                    astra_turn_core::loop_circuit_breaker::BreakerConfig {
+                        stall_threshold: 100,
+                        repetition_threshold: 100,
+                        read_only_stall_threshold: 4,
+                        ..Default::default()
+                    },
+                );
+            let mut host = MockHost::new(
+                (0..4)
+                    .map(|index| {
+                        let mut result = make_edge_tool_with_args(
+                            "read_file",
+                            json!({"path": format!("/tmp/observation-{index}")}),
+                            "evidence",
+                        );
+                        result.request_id = format!("read-{index}");
+                        edge_tool_result(vec![result], 100, 20, Some(50))
+                    })
+                    .chain(std::iter::once(text_result("done", 100, 20, Some(50))))
+                    .collect(),
+            )
+            .with_valid_tools(&["read_file"]);
+
+            run_agentic_loop_with_host(&mut host, &mut state)
+                .await
+                .expect("harness recovery continues the task");
+            assert_eq!(state.final_text, "done");
+            assert_eq!(state.stall.circuit_breaker.rounds_completed(), 4);
+            assert_eq!(state.stall.introspection_count, 0);
+            assert!(
+                host.executed_volatile
+                    .iter()
+                    .flatten()
+                    .all(|entry| { entry.payload["signal"] != "read_only_streak" })
+            );
         }
 
         // ── E2E 1: Budget verifier blocks loop on turn limit ────────────

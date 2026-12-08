@@ -842,7 +842,6 @@ impl AgenticRunLifecycleService {
                 runtime_context,
                 agent_context,
                 None,
-                None,
             )
             .await
             .map_err(invalid_resume)?;

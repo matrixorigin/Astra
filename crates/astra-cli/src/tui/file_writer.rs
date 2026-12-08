@@ -18,6 +18,7 @@ pub(crate) struct TuiFileWriteError {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TuiFileWriteEvent {
     Failed(TuiFileWriteError),
+    ModelPreferenceFailed(TuiFileWriteError),
     ProjectionFailed {
         kind: BackgroundProjectionKind,
         error: TuiFileWriteError,
@@ -67,6 +68,11 @@ enum WriteCommand {
         target: &'static str,
         path: PathBuf,
         lines: Vec<String>,
+    },
+    ModelPreference {
+        target: &'static str,
+        path: PathBuf,
+        write: Box<dyn FnOnce() -> std::io::Result<()> + Send>,
     },
     Flush(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
@@ -151,7 +157,25 @@ impl TuiFileWriter {
         );
     }
 
+    pub(crate) fn persist_model_preference(
+        &self,
+        target: &'static str,
+        path: PathBuf,
+        write: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) {
+        self.try_enqueue(
+            target,
+            path.clone(),
+            WriteCommand::ModelPreference {
+                target,
+                path,
+                write: Box::new(write),
+            },
+        );
+    }
+
     fn try_enqueue(&self, target: &'static str, path: PathBuf, command: WriteCommand) {
+        let preference = matches!(command, WriteCommand::ModelPreference { .. });
         if let Err(error) = self.tx.try_send(command) {
             let message = match error {
                 mpsc::error::TrySendError::Full(_) => {
@@ -159,13 +183,16 @@ impl TuiFileWriter {
                 }
                 mpsc::error::TrySendError::Closed(_) => "write worker is unavailable".to_string(),
             };
-            let _ = self
-                .error_tx
-                .send(TuiFileWriteEvent::Failed(TuiFileWriteError {
-                    target,
-                    path,
-                    message,
-                }));
+            let error = TuiFileWriteError {
+                target,
+                path,
+                message,
+            };
+            let _ = self.error_tx.send(if preference {
+                TuiFileWriteEvent::ModelPreferenceFailed(error)
+            } else {
+                TuiFileWriteEvent::Failed(error)
+            });
         }
     }
 
@@ -223,6 +250,25 @@ async fn run_writer(
             } => {
                 if let Err(error) = rewrite_lines(&path, &lines).await {
                     report_error(&error_tx, target, path, error);
+                }
+            }
+            WriteCommand::ModelPreference {
+                target,
+                path,
+                write,
+            } => {
+                if let Err(error) = tokio::task::spawn_blocking(write)
+                    .await
+                    .map_err(std::io::Error::other)
+                    .and_then(|result| result)
+                {
+                    let _ = error_tx.send(TuiFileWriteEvent::ModelPreferenceFailed(
+                        TuiFileWriteError {
+                            target,
+                            path,
+                            message: error.to_string(),
+                        },
+                    ));
                 }
             }
             WriteCommand::Flush(ack) => {

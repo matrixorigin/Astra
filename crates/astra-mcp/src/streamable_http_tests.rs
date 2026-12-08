@@ -375,7 +375,7 @@ async fn public_connection_preserves_discovery_and_reports_unknown_after_dispatc
     .await
     .expect("must reject response before EOF")
     .unwrap_err();
-    assert!(McpError::Service(error).side_effects_maybe());
+    assert!(McpError::Service(error).outcome_unknown());
     assert_eq!(
         fixture.calls.load(Ordering::SeqCst),
         2,

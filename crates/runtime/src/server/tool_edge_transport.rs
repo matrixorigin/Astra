@@ -1,11 +1,19 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use astra_server_types::edge_connection_pool::EdgeInvocationDeliveryError;
+use astra_server_types::edge_ws_protocol::{
+    ManagedEdgeRegistration, RuntimeProcessAuthorizationContext, RuntimeProductConnection,
+};
+use astra_services::multi_agent::EdgeDispatchIdentity;
 use astra_services::multi_agent::edge_dispatch::{
     EDGE_DISPATCH_CANCELLED_REASON, EDGE_EXACT_RESULT_READS, EdgeDispatchServerReceipt,
     EdgeDispatchServerReceiptKind, EdgeDispatchService,
 };
-use serde_json::Value;
+use base64::Engine;
+use hmac::Mac;
+use serde_json::{Map, Value};
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use super::tool_edge_selection::{select_capable_connected_edge, select_capable_edge_agent};
@@ -15,11 +23,13 @@ use super::tool_transport_errors::{
 };
 use super::tool_transport_metadata::{
     RUN_BLOCKED_REASON_EXECUTOR_OFFLINE, RUN_BLOCKED_REASON_TRANSPORT_DISCONNECTED,
-    RUN_BLOCKED_REASON_TRANSPORT_UNAVAILABLE, TOOL_ERROR_KIND_CANCELLED,
-    TOOL_ERROR_KIND_ROUTE_MISMATCH, TOOL_ERROR_KIND_TOOL_TIMEOUT, attach_runtime_error_metadata,
-    attach_runtime_policy_metadata, binding_event_fields, cancelled_runtime_tool_result,
+    RUN_BLOCKED_REASON_TRANSPORT_UNAVAILABLE, TOOL_ERROR_KIND_ROUTE_MISMATCH,
+    TOOL_ERROR_KIND_TOOL_TIMEOUT, attach_runtime_error_metadata, attach_runtime_policy_metadata,
+    attach_runtime_result_binding, binding_event_fields, cancelled_runtime_tool_result,
 };
 use super::tool_transport_plan::{EdgeBoundExecutionPlan, EdgeTransportAttempt};
+
+const EDGE_CANCELLATION_SETTLEMENT_BUDGET: Duration = Duration::from_millis(250);
 
 pub(crate) async fn execute_edge_bound(
     request: ToolExecutionRequest,
@@ -34,7 +44,7 @@ pub(crate) async fn execute_edge_bound(
         .as_ref()
         .is_some_and(|token| token.is_cancelled())
     {
-        return cancelled_runtime_tool_result(&request, binding, request.executor.transport, false);
+        return cancelled_runtime_tool_result(&request, binding, request.executor.transport);
     }
     if matches!(request.executor.status, ExecutorStatus::Offline) {
         return edge_unavailable_result(&request, binding);
@@ -237,32 +247,22 @@ async fn recover_edge_result(
         .result_json
         .as_deref()
         .ok_or("retained outcome body unavailable")?;
-    let identity = astra_services::multi_agent::EdgeDispatchIdentity::new(
+    let identity = EdgeDispatchIdentity::new(
         &row.edge_owner_user_id,
         &request.session_id,
         &request.run_id,
         &row.turn_chain_id,
         &row.request_id,
     );
-    if let Some(receipt) =
-        EdgeDispatchServerReceipt::parse_matching(body, &identity, &row.edge_agent_id)
-    {
-        return Ok(Some(unclaimed_relay_result(request, binding, receipt.kind)));
+    EdgeDispatchReceipts {
+        request,
+        binding,
+        plan,
+        identity: &identity,
+        edge_agent_id: &row.edge_agent_id,
     }
-    let result = super::tool_execution_service::canonical_edge_completion(
-        &identity,
-        &row.edge_agent_id,
-        body,
-    )
-    .map_err(|_| "retained outcome body failed validation")?;
-    let is_error = astra_thin_client::tool_result_status_is_error(&result.status)
-        .expect("canonical result has a known status");
-    Ok(Some(plan.delivered_result_with_fields(
-        result.output,
-        is_error,
-        ToolTransportKind::EdgeLedger,
-        result.tool_result_fields,
-    )))
+    .decode(body, ToolTransportKind::EdgeLedger)
+    .map(Some)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -281,7 +281,6 @@ async fn try_edge_websocket(
             request,
             binding,
             ToolTransportKind::EdgeWs,
-            false,
         ));
     }
     let Some(pool) = pool else {
@@ -301,6 +300,9 @@ async fn try_edge_websocket(
         .as_ref()
         .map(|w| w.workspace_id.as_str());
     let selected_executor = plan.selected_executor_id();
+    let managed_workspace = plan
+        .runtime_process_authorization()
+        .map(|context| context.managed_workspace_id.as_str());
     let provider_scope = plan
         .approved_bash_write()
         .and_then(|scope| match &scope.authority {
@@ -331,6 +333,20 @@ async fn try_edge_websocket(
         }
         pinned = edge;
         (std::slice::from_ref(&pinned), owner.as_str())
+    } else if let Some(workspace_id) = managed_workspace {
+        let Some(agent_id) = selected_executor else {
+            return EdgeTransportAttempt::Unavailable("executor_binding_missing");
+        };
+        let provider = astra_turn_types::ProviderRunOwner {
+            provider_id: "moi".into(),
+            provider_scope_id: workspace_id.into(),
+        };
+        let Some((owner, edge)) = pool.find_provider_edge(agent_id, &provider) else {
+            return EdgeTransportAttempt::Unavailable("no_connected_edge");
+        };
+        pinned = edge;
+        cross_owner = owner;
+        (std::slice::from_ref(&pinned), cross_owner.as_str())
     } else if let Some(agent_id) = selected_executor {
         if let Some(edge) = pool.find_user_edge_by_agent_and_workspace(
             &request.user_id,
@@ -382,7 +398,24 @@ async fn try_edge_websocket(
             );
         }
     }
-    if plan.runtime_process_authorization().is_some()
+    if let Some(workspace_id) = managed_workspace
+        && (!astra_server_types::edge_ws_protocol::runtime_process_authorization_applies_to_tool(
+            &request.tool_name,
+        ) || plan.runtime_edge_dispatch_authorization().is_none()
+            || edge.provider_id.as_deref() != Some("moi")
+            || edge.workspace_id.as_deref() != Some(workspace_id))
+    {
+        return EdgeTransportAttempt::AdmissionRejected(
+            "managed Bash requires the authenticated MOI executor binding".into(),
+        );
+    }
+    // Shared executors retain ordinary Bash with live IAM reauthorization.
+    // Only the initiating user's registered executor can receive that user's key.
+    let product_workspace = plan
+        .runtime_process_authorization()
+        .filter(|authorization| authorization.executor_belongs_to_actor(edge_owner_user_id))
+        .map(|authorization| authorization.managed_workspace_id.as_str());
+    if product_workspace.is_some()
         && !astra_server_types::edge_ws_protocol::supports_runtime_process_authorization(
             edge.capabilities.as_ref(),
         )
@@ -411,7 +444,7 @@ async fn try_edge_websocket(
         Err(reason) => return EdgeTransportAttempt::AdmissionRejected(reason),
     };
     let plan = &plan;
-    let dispatch_identity = astra_services::multi_agent::EdgeDispatchIdentity::new(
+    let dispatch_identity = EdgeDispatchIdentity::new(
         edge_owner_user_id,
         &request.session_id,
         &request.run_id,
@@ -426,15 +459,26 @@ async fn try_edge_websocket(
             )));
         }
     };
-    let deliver = |body: &str| {
-        delivered_dispatch_result(
-            request,
-            binding,
-            plan,
-            &dispatch_identity,
-            &edge.edge_agent_id,
-            body,
-        )
+    let receipts = EdgeDispatchReceipts {
+        request,
+        binding,
+        plan,
+        identity: &dispatch_identity,
+        edge_agent_id: &edge.edge_agent_id,
+    };
+    let cancelled_result = || {
+        Box::pin(async {
+            receipts
+                .recover_interrupted(
+                    dispatch.as_ref(),
+                    ToolTransportKind::EdgeWs,
+                    Instant::now() + EDGE_CANCELLATION_SETTLEMENT_BUDGET,
+                )
+                .await
+                .unwrap_or_else(|| {
+                    edge_cancellation_result(request, binding, ToolTransportKind::EdgeWs, false)
+                })
+        })
     };
     let admission = if let Some(connection_id) = connection_id {
         dispatch
@@ -451,50 +495,72 @@ async fn try_edge_websocket(
             .await
             .map(Some)
     };
-    match admission {
+    let process_context = match admission {
         Ok(Some(astra_services::multi_agent::EdgeDirectDispatchAdmission::Claimed)) => {
-            if let Some(authorization) = plan.runtime_edge_dispatch_authorization()
-                && let Err(error) = authorize_edge_dispatch(authorization, request).await
-            {
-                let terminalized = dispatch
-                    .fail_dispatch(
-                        &dispatch_identity,
-                        &edge.edge_agent_id,
-                        "provider authorization denied before delivery",
+            let registration = product_workspace
+                .map(|_| {
+                    pool.managed_registration(edge_owner_user_id, edge)
+                        .ok_or_else(|| {
+                            "the selected executor's active registration is unavailable".to_owned()
+                        })
+                })
+                .transpose();
+            let authorization = match (registration, plan.runtime_edge_dispatch_authorization()) {
+                (Ok(registration), Some(authorization)) => {
+                    authorize_edge_dispatch(
+                        authorization,
+                        request,
+                        registration.as_ref().zip(product_workspace),
                     )
-                    .await;
-                if !matches!(&terminalized, Ok(true)) {
-                    dispatch.record_unconfirmed_direct_settlement();
+                    .await
                 }
-                return match terminalized {
-                    Ok(true) => EdgeTransportAttempt::AdmissionRejected(error),
-                    Ok(false) => EdgeTransportAttempt::AdmissionOutcomeUnknown(
-                        "provider authorization was denied but the durable claim was no longer fail-able"
-                            .to_string(),
-                    ),
-                    Err(_) => EdgeTransportAttempt::AdmissionOutcomeUnknown(
-                        "provider authorization was denied but the durable claim could not be closed"
-                            .to_string(),
-                    ),
-                };
+                (Ok(_), None) => Ok(None),
+                (Err(error), _) => Err(error),
+            };
+            match authorization {
+                Ok(process_context) => process_context,
+                Err(error) => {
+                    let terminalized = dispatch
+                        .fail_dispatch(
+                            &dispatch_identity,
+                            &edge.edge_agent_id,
+                            "provider authorization denied before delivery",
+                        )
+                        .await;
+                    if !matches!(&terminalized, Ok(true)) {
+                        dispatch.record_unconfirmed_direct_settlement();
+                    }
+                    let outcome = match terminalized {
+                        Ok(true) => EdgeTransportAttempt::AdmissionRejected(error),
+                        Ok(false) => EdgeTransportAttempt::AdmissionOutcomeUnknown(
+                            "provider authorization was denied but the durable claim was no longer fail-able"
+                                .to_string(),
+                        ),
+                        Err(_) => EdgeTransportAttempt::AdmissionOutcomeUnknown(
+                            "provider authorization was denied but the durable claim could not be closed"
+                                .to_string(),
+                        ),
+                    };
+                    return outcome;
+                }
             }
         }
         Ok(Some(astra_services::multi_agent::EdgeDirectDispatchAdmission::Observing)) => {
             let wait = dispatch.wait_result(&dispatch_identity, plan.wait_timeout());
             let result = if let Some(token) = cancel_token.as_ref() {
                 tokio::select! {
-                    _ = token.cancelled() => {
-                        // Observing does not own the physical dispatch claim.
-                        // Stop this wait without cancelling another owner.
-                        return EdgeTransportAttempt::Delivered(edge_cancellation_result(request, binding, false));
-                    }
+                    biased;
                     result = wait => result,
+                    _ = token.cancelled() => {
+                        // An observer must not cancel another owner's dispatch.
+                        return EdgeTransportAttempt::Delivered(cancelled_result().await);
+                    }
                 }
             } else {
                 wait.await
             };
             return match result {
-                Ok(Some(result_json)) => deliver(&result_json),
+                Ok(Some(result_json)) => receipts.deliver(&result_json),
                 Ok(None) => {
                     EdgeTransportAttempt::TransportDisconnected("terminal result not received")
                 }
@@ -507,7 +573,7 @@ async fn try_edge_websocket(
         Ok(Some(astra_services::multi_agent::EdgeDirectDispatchAdmission::Terminal(
             result_json,
         ))) => {
-            return deliver(&result_json);
+            return receipts.deliver(&result_json);
         }
         Ok(None) => {
             tracing::debug!(
@@ -526,7 +592,7 @@ async fn try_edge_websocket(
         Err(astra_services::multi_agent::EdgeDispatchAdmissionError::OutcomeUnknown(error)) => {
             return EdgeTransportAttempt::AdmissionOutcomeUnknown(error.to_string());
         }
-    }
+    };
     tracing::info!(
         target: "astra_runtime::edge_dispatch_diag",
         tool = %request.tool_name,
@@ -579,7 +645,7 @@ async fn try_edge_websocket(
                 edge_agent_id: &edge.edge_agent_id,
                 tool: &request.tool_name,
                 args: &request.args,
-                runtime_process_authorization: plan.runtime_process_authorization(),
+                runtime_process_authorization: process_context.as_ref(),
                 timeout_secs: plan.execution_timeout_secs(),
                 execution_deadline_unix_ms: plan.execution_deadline_unix_ms(),
                 execution_timeout_ms: plan.execution_timeout_ms(),
@@ -601,14 +667,21 @@ async fn try_edge_websocket(
     );
     let edge_result = match edge_result {
         Ok(result) => result,
-        Err(astra_server_types::edge_connection_pool::EdgeInvocationDeliveryError::NotSent(
-            reason,
-        )) => {
-            let mut result = astra_tools::ToolResult::error(reason.to_owned());
-            let fields = result.metadata.get_or_insert_with(serde_json::Map::new);
-            fields.insert("execution_fact".into(), serde_json::json!("not_executed"));
-            fields.insert("execution_started".into(), serde_json::json!(false));
-            fields.insert("retryable".into(), serde_json::json!(false));
+        Err(
+            error @ (EdgeInvocationDeliveryError::NotSent(_)
+            | EdgeInvocationDeliveryError::CancelledBeforeEnqueue),
+        ) => {
+            let mut result = if let EdgeInvocationDeliveryError::NotSent(reason) = error {
+                let mut result =
+                    astra_tools::ToolResult::error(reason.to_owned()).with_execution_not_started();
+                result
+                    .metadata
+                    .get_or_insert_default()
+                    .insert("retryable".into(), Value::Bool(false));
+                result
+            } else {
+                cancelled_runtime_tool_result(request, binding, ToolTransportKind::EdgeWs)
+            };
             let receipt = astra_thin_client::ToolResultRequest::new_with_hash(
                 astra_thin_client::ToolResultRequestParts {
                     session_id: dispatch_identity.session_id.clone(),
@@ -626,12 +699,12 @@ async fn try_edge_websocket(
                 .expect("typed Edge result contains only serializable protocol fields");
             // Preserve proof of non-delivery even if receipt persistence is
             // uncertain. This owner never attempted socket delivery.
-            if !matches!(
-                dispatch
-                    .deliver_result(&dispatch_identity, &edge.edge_agent_id, &receipt)
-                    .await,
-                Ok(true)
-            ) {
+            let settlement = timeout_at(
+                Instant::now() + EDGE_CANCELLATION_SETTLEMENT_BUDGET,
+                dispatch.deliver_result(&dispatch_identity, &edge.edge_agent_id, &receipt),
+            )
+            .await;
+            if !matches!(settlement, Ok(Ok(true))) {
                 dispatch.record_unconfirmed_direct_settlement();
                 result
                     .metadata
@@ -643,9 +716,10 @@ async fn try_edge_websocket(
             }
             return EdgeTransportAttempt::Delivered(result);
         }
-        Err(astra_server_types::edge_connection_pool::EdgeInvocationDeliveryError::Unknown(
-            reason,
-        )) => {
+        Err(EdgeInvocationDeliveryError::CancelledAfterEnqueue) => {
+            return EdgeTransportAttempt::Delivered(cancelled_result().await);
+        }
+        Err(EdgeInvocationDeliveryError::Unknown(reason)) => {
             return EdgeTransportAttempt::TransportDisconnected(reason);
         }
     };
@@ -662,36 +736,111 @@ async fn try_edge_websocket(
 async fn authorize_edge_dispatch(
     authorization: &astra_services::runs::RuntimeEdgeDispatchAuthorizationContext,
     request: &ToolExecutionRequest,
-) -> Result<(), String> {
+    managed: Option<(&ManagedEdgeRegistration, &str)>,
+) -> Result<Option<RuntimeProcessAuthorizationContext>, String> {
     let client = astra_core::net::client_builder_for_target(&authorization.endpoint_url)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(5))
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(Duration::from_secs(if managed.is_some() { 20 } else { 10 }))
         .build()
         .map_err(|_| "runtime executor authorization client is unavailable".to_string())?;
-    let response = client
+    #[derive(serde::Serialize)]
+    struct DispatchRequest<'a> {
+        task_id: &'a str,
+        executor_id: &'a str,
+        run_id: &'a str,
+        turn_chain_id: &'a str,
+        tool_call_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        edge_registration: Option<&'a ManagedEdgeRegistration>,
+    }
+    let body = serde_json::to_vec(&DispatchRequest {
+        task_id: &authorization.task_id,
+        executor_id: &authorization.executor_id,
+        run_id: &request.run_id,
+        turn_chain_id: &request.turn_chain_id,
+        tool_call_id: &request.tool_call_id,
+        edge_registration: managed.map(|(registration, _)| registration),
+    })
+    .map_err(|_| "runtime executor authorization request could not be encoded".to_string())?;
+    let mut bearer = reqwest::header::HeaderValue::from_str(&authorization.authorization)
+        .map_err(|_| "runtime executor authorization grant is invalid".to_string())?;
+    bearer.set_sensitive(true);
+    let mut builder = client
         .post(&authorization.endpoint_url)
-        .header(reqwest::header::AUTHORIZATION, &authorization.authorization)
-        .json(&serde_json::json!({
-            "task_id": authorization.task_id,
-            "executor_id": authorization.executor_id,
-            "run_id": request.run_id,
-            "turn_chain_id": request.turn_chain_id,
-            "tool_call_id": request.tool_call_id,
-        }))
+        .header(reqwest::header::AUTHORIZATION, bearer)
+        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    if managed.is_some() {
+        let key = super::edge::edge_service_status_handler::backend_service_key()
+            .ok_or("managed Bash service authentication is unavailable")?;
+        let grant = authorization
+            .authorization
+            .strip_prefix("Bearer ")
+            .ok_or("managed Bash grant is invalid")?;
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes())
+            .map_err(|_| "managed Bash service authentication is unavailable".to_string())?;
+        mac.update(b"moi-managed-bash-dispatch-v1\n");
+        mac.update(grant.as_bytes());
+        mac.update(b"\n");
+        mac.update(&body);
+        let signature =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        let mut signature = reqwest::header::HeaderValue::from_str(&signature)
+            .map_err(|_| "managed Bash service authentication is unavailable".to_string())?;
+        signature.set_sensitive(true);
+        builder = builder.header("X-Astra-Managed-Bash-Signature", signature);
+    }
+    let response = builder
+        .body(body)
         .send()
         .await
         .map_err(|_| "runtime executor authorization service is unavailable".to_string())?;
-    if response.status().is_success() {
-        return Ok(());
+    match (response.status(), managed) {
+        (reqwest::StatusCode::OK, Some((_, managed_workspace))) => {
+            #[derive(serde::Deserialize)]
+            struct ProductCredential {
+                api_key: String,
+                endpoint: Option<String>,
+                workspace_id: Option<String>,
+            }
+            let credential = response
+                .json::<ProductCredential>()
+                .await
+                .map_err(|_| "managed Bash Product credential is unavailable".to_string())?;
+            if !RuntimeProcessAuthorizationContext::valid_product_api_key(&credential.api_key) {
+                return Err("managed Bash Product credential is invalid".to_string());
+            }
+            let product_connection = match (credential.endpoint, credential.workspace_id) {
+                (Some(endpoint), Some(workspace_id))
+                    if workspace_id == managed_workspace
+                        && reqwest::Url::parse(&endpoint).is_ok_and(|url| {
+                            matches!(url.scheme(), "http" | "https")
+                                && url.host_str().is_some()
+                                && url.username().is_empty()
+                                && url.password().is_none()
+                                && url.query().is_none()
+                                && url.fragment().is_none()
+                        }) =>
+                {
+                    Some(RuntimeProductConnection {
+                        endpoint,
+                        workspace_id,
+                    })
+                }
+                (None, None) if authorization.executor_id.starts_with("sbx-") => None,
+                _ => return Err("managed Bash Product connection is invalid".into()),
+            };
+            Ok(Some(RuntimeProcessAuthorizationContext {
+                product_api_key: credential.api_key,
+                product_connection,
+            }))
+        }
+        (status, None) if status.is_success() => Ok(None),
+        (reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN, _) => {
+            Err("current runtime executor authorization was denied".to_string())
+        }
+        _ => Err("runtime executor authorization service did not confirm dispatch".to_string()),
     }
-    if matches!(
-        response.status(),
-        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-    ) {
-        return Err("current runtime executor authorization was denied".to_string());
-    }
-    Err("runtime executor authorization service did not confirm dispatch".to_string())
 }
 
 async fn try_edge_dispatch(
@@ -714,7 +863,6 @@ async fn try_edge_dispatch(
             request,
             binding,
             ToolTransportKind::EdgeLedger,
-            false,
         ));
     }
     // Cross-user dispatch: if the plan names a specific executor (sandbox edge),
@@ -747,8 +895,7 @@ async fn try_edge_dispatch(
                     return EdgeTransportAttempt::Delivered(cancelled_runtime_tool_result(
                         request,
                         binding,
-                        ToolTransportKind::EdgeLedger,
-                        false,
+                        ToolTransportKind::EdgeLedger
                     ));
                 }
                 result = find_agent => result,
@@ -786,8 +933,7 @@ async fn try_edge_dispatch(
                     return EdgeTransportAttempt::Delivered(cancelled_runtime_tool_result(
                         request,
                         binding,
-                        ToolTransportKind::EdgeLedger,
-                        false,
+                        ToolTransportKind::EdgeLedger
                     ));
                 }
                 result = list_agents => result,
@@ -819,7 +965,6 @@ async fn try_edge_dispatch(
             request,
             binding,
             ToolTransportKind::EdgeLedger,
-            false,
         ));
     }
     if plan.approved_bash_write().is_some()
@@ -847,7 +992,7 @@ async fn try_edge_dispatch(
     // identity, not the request user_id. The edge relay polls its own user_id,
     // so sandbox service-account edges would never see rows keyed to the real
     // user. request.user_id is preserved in session/run/turn fields for tracing.
-    let identity = astra_services::multi_agent::EdgeDispatchIdentity::new(
+    let identity = EdgeDispatchIdentity::new(
         &agent.user_id,
         &request.session_id,
         &request.run_id,
@@ -868,15 +1013,12 @@ async fn try_edge_dispatch(
             )));
         }
     };
-    let deliver = |body: &str| {
-        delivered_dispatch_result(
-            request,
-            binding,
-            plan,
-            &identity,
-            &agent.edge_agent_id,
-            body,
-        )
+    let receipts = EdgeDispatchReceipts {
+        request,
+        binding,
+        plan,
+        identity: &identity,
+        edge_agent_id: &agent.edge_agent_id,
     };
     match dispatch
         .admit_dispatch_with_wake_target(
@@ -891,7 +1033,7 @@ async fn try_edge_dispatch(
     {
         Ok(astra_services::multi_agent::EdgeDispatchAdmission::Pending) => {}
         Ok(astra_services::multi_agent::EdgeDispatchAdmission::Terminal(result_json)) => {
-            return deliver(&result_json);
+            return receipts.deliver(&result_json);
         }
         Err(astra_services::multi_agent::EdgeDispatchAdmissionError::Rejected(error)) => {
             return EdgeTransportAttempt::AdmissionRejected(error);
@@ -903,22 +1045,36 @@ async fn try_edge_dispatch(
     let wait_result = dispatch.wait_result(&identity, plan.wait_timeout());
     let result_json = if let Some(token) = cancel_token.as_ref() {
         tokio::select! {
+            biased;
+            result = wait_result => result,
             _ = token.cancelled() => {
-                let cancelled_before_claim = match dispatch
-                    .fail_dispatch(&identity, &agent.edge_agent_id, EDGE_DISPATCH_CANCELLED_REASON)
-                    .await
+                let deadline = Instant::now() + EDGE_CANCELLATION_SETTLEMENT_BUDGET;
+                let cancelled_before_claim = match timeout_at(
+                    deadline,
+                    dispatch.fail_dispatch(&identity, &agent.edge_agent_id, EDGE_DISPATCH_CANCELLED_REASON),
+                ).await
                 {
-                    Ok(updated) => updated,
-                    Err(error) => {
+                    Ok(Ok(updated)) => updated,
+                    Ok(Err(error)) => {
                         tracing::warn!(%error, %request_id, "failed to mark dispatch as cancelled");
                         false
                     }
+                    Err(_) => {
+                        tracing::warn!(%request_id, "timed out marking dispatch as cancelled");
+                        false
+                    }
                 };
+                if !cancelled_before_claim
+                    && let Some(result) = receipts.recover_interrupted(
+                        dispatch.as_ref(), ToolTransportKind::EdgeLedger, deadline,
+                    ).await
+                {
+                    return EdgeTransportAttempt::Delivered(result);
+                }
                 return EdgeTransportAttempt::Delivered(edge_cancellation_result(
-                    request, binding, cancelled_before_claim,
+                    request, binding, ToolTransportKind::EdgeLedger, cancelled_before_claim,
                 ));
             }
-            result = wait_result => result,
         }
     } else {
         wait_result.await
@@ -964,19 +1120,8 @@ async fn try_edge_dispatch(
             Ok(Ok(TimeoutReconciliation::Terminal(
                 EdgeDispatchTerminal::UnvalidatedToolResult(body),
             ))) => {
-                if let Ok(result) = super::tool_execution_service::canonical_edge_completion(
-                    &identity,
-                    &agent.edge_agent_id,
-                    body.json(),
-                ) {
-                    let is_error = astra_thin_client::tool_result_status_is_error(&result.status)
-                        .expect("canonical result has a known status");
-                    return EdgeTransportAttempt::Delivered(plan.delivered_result_with_fields(
-                        result.output,
-                        is_error,
-                        ToolTransportKind::EdgeLedger,
-                        result.tool_result_fields,
-                    ));
+                if let Ok(result) = receipts.decode(body.json(), ToolTransportKind::EdgeLedger) {
+                    return EdgeTransportAttempt::Delivered(result);
                 }
             }
             Ok(Err(error)) => {
@@ -992,14 +1137,17 @@ async fn try_edge_dispatch(
             .is_some_and(|token| token.is_cancelled())
         {
             return EdgeTransportAttempt::Delivered(edge_cancellation_result(
-                request, binding, false,
+                request,
+                binding,
+                ToolTransportKind::EdgeLedger,
+                false,
             ));
         }
         return EdgeTransportAttempt::TransportDisconnected(
             "terminal result unconfirmed at the dispatch deadline",
         );
     };
-    deliver(&result_json)
+    receipts.deliver(&result_json)
 }
 
 fn edge_registry_lookup_failed(
@@ -1026,15 +1174,21 @@ fn unclaimed_relay_result(
 ) -> astra_tools::ToolResult {
     match kind {
         EdgeDispatchServerReceiptKind::Cancelled => {
-            return edge_cancellation_result(request, binding, true);
+            return edge_cancellation_result(request, binding, ToolTransportKind::EdgeLedger, true);
         }
         EdgeDispatchServerReceiptKind::ExpiredBeforeClaim => {}
     }
+    let side_effects_maybe = request.may_have_side_effects();
+    let detail = unconfirmed_execution_detail(side_effects_maybe);
     let message = format!(
-        "Tool '{}' timed out before this Edge relay request was claimed. Execution through another delivery path has not been ruled out; inspect its effects before retrying.",
+        "Tool '{}' timed out before this Edge relay request was claimed. Execution through another delivery path has not been ruled out. {detail}",
         request.tool_name
     );
-    let mut metadata = binding_event_fields(&request.workspace, &request.executor);
+    let mut metadata = super::tool_transport_metadata::delivered_binding_event_fields(
+        &request.workspace,
+        &request.executor,
+        ToolTransportKind::EdgeLedger,
+    );
     attach_runtime_policy_metadata(&mut metadata, binding);
     let mut error = astra_runtime_env::RuntimeError::new(
         astra_runtime_env::RuntimeErrorKind::ToolTimeout,
@@ -1044,84 +1198,127 @@ fn unclaimed_relay_result(
     error.retryable = false;
     attach_runtime_error_metadata(&mut metadata, &error, TOOL_ERROR_KIND_TOOL_TIMEOUT);
     metadata.insert("dispatch_fact".into(), "expired_before_claim".into());
-    astra_tools::ToolResult {
+    let mut result = astra_tools::ToolResult {
         output: message,
         metadata: Some(metadata),
         is_error: true,
         exit_semantics: None,
     }
-    .with_execution_outcome_unknown()
+    .with_execution_outcome_unknown();
+    set_edge_effect_risk(result.metadata.get_or_insert_default(), side_effects_maybe);
+    result
+}
+
+fn unconfirmed_execution_detail(side_effects_maybe: bool) -> &'static str {
+    if side_effects_maybe {
+        "The tool may have changed state. Inspect the outcome before retrying."
+    } else {
+        "The tool is read-only and may still be running."
+    }
 }
 
 fn edge_cancellation_result(
     request: &ToolExecutionRequest,
     binding: &astra_runtime_env::RunBinding,
+    transport: ToolTransportKind,
     cancelled_before_claim: bool,
 ) -> astra_tools::ToolResult {
-    let mut result =
-        cancelled_runtime_tool_result(request, binding, ToolTransportKind::EdgeLedger, false);
+    let side_effects_maybe = request.may_have_side_effects();
+    let detail = unconfirmed_execution_detail(side_effects_maybe);
     let message = if cancelled_before_claim {
         format!(
-            "Tool '{}' was cancelled before this Edge relay request was claimed. Execution through another delivery path has not been ruled out; inspect its effects before retrying.",
+            "Tool '{}' was cancelled before this Edge relay request was claimed. Execution through another delivery path has not been ruled out. {detail}",
             request.tool_name
         )
     } else {
         format!(
-            "Cancellation was requested for tool '{}', but whether it started or caused effects is unknown. Inspect the outcome before retrying.",
+            "Cancellation was requested for tool '{}', but whether it started is unknown. {detail}",
             request.tool_name
         )
     };
-    result.output = serde_json::json!({
-        "status": "cancelled",
-        "error_kind": TOOL_ERROR_KIND_CANCELLED,
-        "error": message,
-        "retryable": false,
-        "next_action": "inspect_effects_before_retry",
-    })
-    .to_string();
-    if let Some(fields) = result.metadata.as_mut() {
-        if cancelled_before_claim {
-            fields.insert("dispatch_fact".into(), "cancelled_before_claim".into());
-        }
-        fields.insert(
-            "next_action".into(),
-            Value::String("inspect_effects_before_retry".into()),
-        );
+    let mut result =
+        astra_tools::cancelled_tool_result_without_receipt(message, side_effects_maybe);
+    attach_runtime_result_binding(
+        &mut result,
+        &request.workspace,
+        &request.executor,
+        binding,
+        transport,
+    );
+    if cancelled_before_claim {
+        result
+            .metadata
+            .get_or_insert_default()
+            .insert("dispatch_fact".into(), "cancelled_before_claim".into());
     }
-    result.with_execution_outcome_unknown()
+    result
 }
 
-fn delivered_dispatch_result(
-    request: &ToolExecutionRequest,
-    binding: &astra_runtime_env::RunBinding,
-    plan: &EdgeBoundExecutionPlan,
-    identity: &astra_services::multi_agent::EdgeDispatchIdentity,
-    edge_agent_id: &str,
-    result_json: &str,
-) -> EdgeTransportAttempt {
-    if let Some(receipt) =
-        EdgeDispatchServerReceipt::parse_matching(result_json, identity, edge_agent_id)
-    {
-        return EdgeTransportAttempt::Delivered(unclaimed_relay_result(
-            request,
-            binding,
-            receipt.kind,
-        ));
-    }
-    let transport = ToolTransportKind::EdgeLedger;
-    match serde_json::from_str::<astra_thin_client::ToolResultRequest>(result_json) {
-        Ok(request) => {
-            let is_error = astra_thin_client::tool_result_status_is_error(&request.status).unwrap_or(true);
-            EdgeTransportAttempt::Delivered(plan.delivered_result_with_fields(
-                request.output, is_error, transport, request.tool_result_fields,
-            ))
+/// All durable reads for this invocation share the same receipt validation.
+struct EdgeDispatchReceipts<'a> {
+    request: &'a ToolExecutionRequest,
+    binding: &'a astra_runtime_env::RunBinding,
+    plan: &'a EdgeBoundExecutionPlan,
+    identity: &'a EdgeDispatchIdentity,
+    edge_agent_id: &'a str,
+}
+
+impl EdgeDispatchReceipts<'_> {
+    fn decode(
+        &self,
+        body: &str,
+        transport: ToolTransportKind,
+    ) -> Result<astra_tools::ToolResult, &'static str> {
+        if let Some(receipt) =
+            EdgeDispatchServerReceipt::parse_matching(body, self.identity, self.edge_agent_id)
+        {
+            return Ok(unclaimed_relay_result(
+                self.request,
+                self.binding,
+                receipt.kind,
+            ));
         }
-        Err(error) => EdgeTransportAttempt::Delivered(
-            plan.delivered_result_with_fields(
-                format!("Error: the recorded dispatch result could not be decoded: {error}. The operation may have completed; inspect its effects before retrying."),
-                true, transport, None,
-            ).with_execution_outcome_unknown(),
-        ),
+        let result = super::tool_execution_service::canonical_edge_completion(
+            self.identity,
+            self.edge_agent_id,
+            body,
+        )
+        .map_err(|_| "retained outcome body failed validation")?;
+        let is_error = astra_thin_client::tool_result_status_is_error(&result.status)
+            .expect("canonical result has a known status");
+        Ok(self.plan.delivered_result_with_fields(
+            result.output,
+            is_error,
+            transport,
+            result.tool_result_fields,
+        ))
+    }
+
+    fn deliver(&self, body: &str) -> EdgeTransportAttempt {
+        match self.decode(body, ToolTransportKind::EdgeLedger) {
+            Ok(result) => EdgeTransportAttempt::Delivered(result),
+            Err(reason) => EdgeTransportAttempt::TransportDisconnected(reason),
+        }
+    }
+
+    async fn recover_interrupted(
+        &self,
+        dispatch: &dyn EdgeDispatchService,
+        transport: ToolTransportKind,
+        deadline: Instant,
+    ) -> Option<astra_tools::ToolResult> {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let _permit = EDGE_EXACT_RESULT_READS.try_acquire().ok()?;
+        let body = timeout_at(
+            deadline,
+            dispatch.wait_result(self.identity, Some(Duration::ZERO)),
+        )
+        .await
+        .ok()?
+        .ok()??;
+        self.decode(&body, transport).ok()
     }
 }
 
@@ -1206,6 +1403,13 @@ pub(crate) fn edge_admission_rejected_result(
     }
 }
 
+fn set_edge_effect_risk(metadata: &mut Map<String, Value>, side_effects_maybe: bool) {
+    metadata.insert("side_effects_maybe".into(), Value::Bool(side_effects_maybe));
+    if !side_effects_maybe {
+        metadata.remove("next_action");
+    }
+}
+
 fn edge_transport_failure_result(
     request: &ToolExecutionRequest,
     binding: &astra_runtime_env::RunBinding,
@@ -1249,10 +1453,11 @@ fn edge_transport_failure_result(
         "Edge tool route failed"
     );
     if outcome_may_be_unknown {
-        // An unconfirmed durable outcome does not prove that execution began.
+        // A lost route does not prove that execution started.
         metadata.remove("execution_started");
         metadata.remove("runtime_error");
         astra_tools::execution_outcome::insert_unknown_execution_fact(&mut metadata);
+        set_edge_effect_risk(&mut metadata, request.may_have_side_effects());
         metadata.insert(
             "outcome_certainty".to_string(),
             Value::String("unknown".to_string()),

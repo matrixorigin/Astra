@@ -6847,7 +6847,6 @@ async fn rejected_root_wiring_fails_before_installing_the_agent_provider() {
                 workspace.path(),
                 None,
                 None,
-                None,
                 Some(Arc::new(CancellationToken::new())),
                 #[cfg(feature = "harness")]
                 None,
@@ -6932,7 +6931,6 @@ async fn closed_root_publication_fence_returns_before_installing_the_agent_provi
             &Default::default(),
             execution_authority.owner_generation,
             workspace.path(),
-            None,
             None,
             None,
             Some(Arc::new(CancellationToken::new())),
@@ -7030,7 +7028,6 @@ async fn stale_root_wiring_preserves_the_current_owner_publication() {
             &Default::default(),
             old_owner.owner_generation,
             workspace.path(),
-            None,
             None,
             None,
             None,
@@ -13722,6 +13719,204 @@ async fn db_opening_wake_preserves_prebind_and_remote_guidance() {
     }
 }
 
+fn gated_chat_request(
+    llm: &GatedTerminalTestLlm,
+    message: &str,
+    session_id: &str,
+) -> ChatRequestData {
+    let mut request = prepared_test_request(message);
+    request.session_id = Some(session_id.to_string());
+    request.provider_runtime_authorized = true;
+    request.admitted_model_execution = None;
+    request.runtime_auth = Some(RuntimeAuthRequest {
+        authorization: "Bearer gated-test-provider".to_string(),
+    });
+    request.capability_descriptors =
+        Some(astra_services::runs::RuntimeCapabilityDescriptorsRequest {
+            model_gateway: Some(test_runtime_descriptor(
+                "gated-test-gateway",
+                "model_gateway",
+                &format!("{}/chat/completions", llm.base_url),
+            )),
+            ..Default::default()
+        });
+    request.execution_policy.skill_auto_route =
+        astra_services::runs::SkillAutoRouteExecutionPolicy::Disabled;
+    request
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
+async fn chat_action_admits_once_and_observes_the_canonical_result_after_disconnect() {
+    let pool = setup_lifecycle_run_db_it().await;
+    let user = format!("chat-action-user-{}", Uuid::new_v4());
+    let session = format!("chat-action-session-{}", Uuid::new_v4());
+    let run = RunStartIdempotency::chat_action_run_id(&user, &session, Uuid::new_v4());
+    crate::server::run::insert_active_run_session_fixture(&pool, &user, &session).await;
+    let service = db_backed_test_service(&pool, "chat-action-owner");
+    let llm = spawn_gated_terminal_test_llm().await;
+    let request = |fingerprint: &str| {
+        let mut request = gated_chat_request(&llm, "Recover this chat action.", &session);
+        request.run_start_idempotency = Some(
+            RunStartIdempotency::new(RunStartIdempotencyKind::ChatAction, &run, fingerprint)
+                .unwrap(),
+        );
+        request
+    };
+
+    let (first, concurrent) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(
+            service.stream_chat(user.clone(), request(&"12".repeat(32))),
+            service.stream_chat(user.clone(), request(&"12".repeat(32)))
+        )
+    })
+    .await
+    .expect("bounded concurrent start");
+    let (mut started, duplicate) = match (first, concurrent) {
+        (Ok(started), Err(duplicate)) | (Err(duplicate), Ok(started)) => (started, duplicate),
+        _ => panic!("exactly one original executor must win admission"),
+    };
+    assert_eq!(started.run_id, run);
+    assert_eq!(
+        duplicate.1.0.error_code.as_deref(),
+        Some("chat_action_admitted")
+    );
+    let live = started.event_rx.as_mut().expect("original stream");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = live.recv().await {
+            if event["type"] == "text_delta" {
+                assert_eq!(event["content"], "done");
+                return;
+            }
+        }
+        panic!("the original stream closed before its first delta");
+    })
+    .await
+    .expect("text must be available before the observer subscribes");
+    drop(started);
+    let changed = err(service
+        .stream_chat(user.clone(), request(&"34".repeat(32)))
+        .await);
+    assert_eq!(
+        changed.1.0.error_code.as_deref(),
+        Some("idempotency_mismatch")
+    );
+    let mut resumed = ok(service
+        .stream_run_live(run.clone(), user.clone(), 0, RunAttachmentMode::ChatAction)
+        .await);
+    let mut second = ok(service
+        .stream_run_live(run.clone(), user.clone(), 0, RunAttachmentMode::ChatAction)
+        .await);
+    async fn next_preview(stream: &mut ChatStreamRecord) -> Value {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let live = stream.event_rx.as_mut().expect("live observation");
+            while let Some(event) = live.recv().await {
+                if matches!(event["type"].as_str(), Some("text_snapshot" | "text_delta")) {
+                    return event;
+                }
+            }
+            panic!("observation closed before the preview update");
+        })
+        .await
+        .expect("active progress must be observable")
+    }
+    let (first_preview, second_preview) =
+        tokio::join!(next_preview(&mut resumed), next_preview(&mut second));
+    assert_eq!(first_preview["type"], "text_snapshot");
+    assert_eq!(first_preview["text"], "done");
+    assert_eq!(second_preview, first_preview);
+    let model_item_id = first_preview["model_item_id"]
+        .as_str()
+        .expect("physical model item");
+
+    // Exercise the observer fanout while the provider remains gated. Fill
+    // the preview, then reconnect at the cap before a new model item starts.
+    let filler = "x".repeat(128 * 1024);
+    let mut transferred = 4;
+    for content in [" more", filler.as_str()] {
+        let event = json!({"type":"text_delta", "run_id":run,
+            "model_item_id":model_item_id, "content":content});
+        {
+            let mut runs = service.runs.write().await;
+            let active = runs.get_mut(&run).unwrap();
+            push_active_run_live_event(active, event.clone());
+            active.live_tx.as_ref().unwrap().send(event).unwrap();
+        }
+        let (first, second_event) =
+            tokio::join!(next_preview(&mut resumed), next_preview(&mut second));
+        assert_eq!(first["type"], "text_delta");
+        assert_eq!(first["model_item_id"], model_item_id);
+        let sent = first["content"].as_str().unwrap();
+        assert!(content.starts_with(sent));
+        transferred += sent.len();
+        assert_eq!(second_event, first);
+    }
+    assert_eq!(transferred, 128 * 1024);
+    let mut reconnected = ok(service
+        .stream_run_live(run.clone(), user.clone(), 0, RunAttachmentMode::ChatAction)
+        .await);
+    let capped = next_preview(&mut reconnected).await;
+    assert_eq!(capped["type"], "text_snapshot");
+    assert_eq!(capped["model_item_id"], model_item_id);
+    assert_eq!(capped["text"].as_str().unwrap().len(), 128 * 1024);
+    let event = json!({"type":"text_delta", "run_id":run,
+        "model_item_id":"next-model-item", "content":"new message"});
+    {
+        let mut runs = service.runs.write().await;
+        let active = runs.get_mut(&run).unwrap();
+        push_active_run_live_event(active, event.clone());
+        active.live_tx.as_ref().unwrap().send(event).unwrap();
+    }
+    let (first, second_event, third) = tokio::join!(
+        next_preview(&mut resumed),
+        next_preview(&mut second),
+        next_preview(&mut reconnected)
+    );
+    assert_eq!(first["type"], "text_snapshot");
+    assert_eq!(first["model_item_id"], "next-model-item");
+    assert_eq!(first["text"], "new message");
+    assert_eq!(second_event, first);
+    assert_eq!(third, first);
+    drop(second);
+    drop(reconnected);
+    assert_eq!(llm.requests.load(Ordering::SeqCst), 1);
+
+    llm.release_blocked.notify_one();
+    let events = tokio::time::timeout(Duration::from_secs(20), collect_chat_stream(resumed))
+        .await
+        .expect("canonical result should settle");
+    let projected =
+        crate::server::run::handlers::transform_stream_run_events_for_client(&run, events);
+    let terminal = projected
+        .iter()
+        .find(|event| event["type"] == "run_finished")
+        .unwrap();
+    assert_eq!(terminal["status"], "completed");
+    assert_eq!(terminal["tool_ledger_receipt"]["run_id"], run);
+    let reader = db_backed_test_service(&pool, "chat-action-observer");
+    let cold = ok(reader
+        .stream_run_live(run.clone(), user.clone(), 0, RunAttachmentMode::ChatAction)
+        .await);
+    let cold = crate::server::run::handlers::transform_stream_run_events_for_client(
+        &run,
+        collect_chat_stream(cold).await,
+    );
+    assert!(
+        cold.iter()
+            .any(|event| event["type"] == "text_done" && event["full_text"] == "done")
+    );
+    assert_eq!(
+        cold.iter()
+            .filter(|event| event["type"] == "run_finished")
+            .count(),
+        1
+    );
+    assert_eq!(llm.requests.load(Ordering::SeqCst), 1);
+    assert!(service.drain_background_tasks(Duration::from_secs(5)).await);
+    cleanup_lifecycle_run_fixture(&pool, &user, &run).await;
+    crate::server::run::cleanup_run_session_fixture(&pool, &user, &session).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
 async fn db_multi_user_sessions_keep_provider_capacity_isolated_and_reusable() {
@@ -13754,27 +13949,8 @@ async fn db_multi_user_sessions_keep_provider_capacity_isolated_and_reusable() {
     );
     let llm = spawn_gated_terminal_test_llm().await;
 
-    let authorized_request = |message: &str, session_id: &str| {
-        let mut request = prepared_test_request(message);
-        request.session_id = Some(session_id.to_string());
-        request.provider_runtime_authorized = true;
-        request.admitted_model_execution = None;
-        request.runtime_auth = Some(RuntimeAuthRequest {
-            authorization: "Bearer gated-test-provider".to_string(),
-        });
-        request.capability_descriptors =
-            Some(astra_services::runs::RuntimeCapabilityDescriptorsRequest {
-                model_gateway: Some(test_runtime_descriptor(
-                    "gated-test-gateway",
-                    "model_gateway",
-                    &format!("{}/chat/completions", llm.base_url),
-                )),
-                ..Default::default()
-            });
-        request.execution_policy.skill_auto_route =
-            astra_services::runs::SkillAutoRouteExecutionPolicy::Disabled;
-        request
-    };
+    let authorized_request =
+        |message: &str, session_id: &str| gated_chat_request(&llm, message, session_id);
 
     let blocked_stream = ok(tokio::time::timeout(
         Duration::from_secs(5),
@@ -19100,6 +19276,179 @@ fn native_edge_execution_request(executor_id: &str, root: &str) -> ChatRequestDa
     request
 }
 
+async fn streamed_ledger_fixture(
+    pool: &SharedPool,
+    gateway: &crate::server::provider_test_support::ProviderGateway,
+    owner: &str,
+    session: &str,
+    sender: astra_server_types::edge_connection_pool::EdgeWsSender,
+) -> (AgenticRunLifecycleService, ChatRequestData) {
+    let registrations = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
+    registrations.register_with_capabilities_registry_and_materialization_id(
+        owner,
+        "fixture-cli",
+        None,
+        Some("/edge".into()),
+        None,
+        None,
+        Some("fixture-registry".into()),
+        Some("fixture-materialization".into()),
+        sender,
+    );
+    let service = db_backed_test_service(pool, "fixture-pod")
+        .with_edge_connection_pool(registrations)
+        .with_fixture_workspace_provider(
+            Arc::new(tempfile::tempdir().unwrap()),
+            "fixture-control-plane",
+        )
+        .with_model_service(Arc::new(ActiveTestModelService::new(format!(
+            "{}/v1",
+            gateway.base_url
+        ))));
+    crate::server::run::insert_active_run_session_fixture(pool, owner, session).await;
+    let mut request = native_edge_execution_request("fixture-cli", "/edge");
+    request.session_id = Some(session.into());
+    request.interactive_client = true;
+    request.execution_policy.turn_intent =
+        astra_services::runs::TurnIntentExecutionPolicy::FixedDefault;
+    request.execution_policy.skill_auto_route =
+        astra_services::runs::SkillAutoRouteExecutionPolicy::Disabled;
+    (service, request)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1; provider is localhost fixture"]
+async fn disconnected_cli_executor_preserves_results_and_releases_session() {
+    use crate::server::provider_test_support::{ProviderGateway, ProviderResponse, ProviderScript};
+    let reads = ["verified", "missing"].map(|id| json!({
+        "id": id, "type":"function",
+        "function":{"name":"invoke_tool","arguments":json!({"name":"read_file","arguments":{"path":format!("{id}.txt")}}).to_string()}
+    }));
+    let answer = |content: &str| {
+        ProviderResponse::OpenAi(json!({"choices":[{
+            "message":{"role":"assistant","content":content},"finish_reason":"stop"
+        }]}))
+    };
+    let gateway = ProviderGateway::start(vec![ProviderScript::new(
+        "two local reads, synthesis, and a new user turn",
+        |req| req.path == "/v1/chat/completions" && req.body["stream"] == true,
+        vec![
+            ProviderResponse::OpenAi(json!({"choices": [{
+                "message": {"role": "assistant", "tool_calls": reads},
+                "finish_reason": "tool_calls"
+            }]})),
+            answer("The first note confirms blue. The second note could not be verified."),
+            answer("Ready."),
+        ],
+    )])
+    .await;
+    let pool = setup_lifecycle_run_db_it().await;
+    let owner = format!("cli-owner-{}", Uuid::new_v4());
+    let session = format!("cli-session-{}", Uuid::new_v4());
+    let (sender, _registration) = mpsc::channel(1);
+    let (svc, mut request) =
+        streamed_ledger_fixture(&pool, &gateway, &owner, &session, sender).await;
+    request.allow_tools = Some(vec!["read_file".into()]);
+    request.message = "Read both notes and summarize what you can confirm.".into();
+    let mut stream = ok(svc.stream_chat(owner.clone(), request.clone()).await);
+    let mut receiver = stream.event_rx.take().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut paths = std::collections::HashSet::new();
+        while let Some(event) = receiver.recv().await {
+            assert_ne!(event["type"], "run_error", "{event}");
+            if event["type"] != "tool_request" {
+                continue;
+            }
+            let path = event["args"]["path"].as_str().unwrap();
+            assert!(paths.insert(path.to_owned()), "duplicate dispatch for {path}");
+            if path == "verified.txt" {
+                let request_id = event["request_id"].as_str().unwrap();
+                let identity = astra_services::multi_agent::EdgeDispatchIdentity::new(
+                    &owner, &session, &stream.run_id, event["turn_chain_id"].as_str().unwrap(), request_id,
+                );
+                svc.edge_callback_ledger.lock().await.insert(
+                    astra_turn_core::edge_ledger::tool_callback_key(&identity),
+                    json!({"kind":"tool_result","body":{"request_id":request_id,"edge_agent_id":"fixture-cli","status":"completed","output":"verified color: blue"}}),
+                );
+            }
+            if paths.contains("verified.txt") && paths.contains("missing.txt") {
+                return;
+            }
+        }
+        panic!("stream ended before both tools were dispatched");
+    }).await.expect("tool dispatch");
+    drop(receiver);
+    let observer = ok(svc
+        .stream_run_live(
+            stream.run_id.clone(),
+            owner.clone(),
+            0,
+            RunAttachmentMode::UntilPause,
+        )
+        .await);
+    tokio::time::timeout(
+        astra_turn_core::edge_ledger::TOOL_RESULT_DELIVERY_GRACE + Duration::from_secs(5),
+        collect_chat_stream(observer),
+    )
+    .await
+    .expect("the original executor's detach must settle the run even with another observer");
+    let durable = svc
+        .run_engine
+        .load_run(&owner, &stream.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(durable.status, STATUS_COMPLETED, "{:?}", durable.events);
+    assert_eq!(
+        durable
+            .events
+            .iter()
+            .filter(|event| replay_event_type(event) == Some("tool_request"))
+            .count(),
+        2,
+        "{:?}",
+        durable.events
+    );
+    {
+        let requests = gateway.requests.lock().await;
+        assert_eq!(requests.len(), 2);
+        let messages = requests[1].body["messages"].as_array().unwrap();
+        let outputs = messages
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| m["content"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(outputs.len(), 2, "{outputs:?}");
+        assert!(
+            outputs.iter().any(|s| s.contains("verified color: blue")),
+            "{outputs:?}"
+        );
+        assert!(
+            outputs
+                .iter()
+                .any(|s| s.contains("disconnected") && s.contains("confirmed")),
+            "{outputs:?}"
+        );
+    }
+    request.message = "Continue".into();
+    let followup = ok(svc.stream_chat(owner.clone(), request).await);
+    let followup_run = followup.run_id.clone();
+    tokio::time::timeout(Duration::from_secs(10), collect_chat_stream(followup))
+        .await
+        .expect("the next message completes in the same session");
+    assert_eq!(
+        svc.run_engine
+            .load_run(&owner, &followup_run)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        STATUS_COMPLETED
+    );
+    gateway.assert_complete();
+    crate::server::run::cleanup_run_session_fixture(&pool, &owner, &session).await;
+}
+
 #[tokio::test]
 async fn missing_edge_registration_preserves_code_and_pre_admission_proof_in_sse() {
     let service = test_service().with_edge_connection_pool(
@@ -20403,7 +20752,21 @@ fn authorized_edge_dispatch_request() -> astra_services::runs::ChatRequestData {
     request
 }
 
-fn edge_runtime_advertisement(edge_agent_id: &str, process_authorization_v1: bool) -> Value {
+fn managed_bash_dispatch_request() -> astra_services::runs::ChatRequestData {
+    let mut request = authorized_edge_dispatch_request();
+    request.execution_authentication = Some(
+        astra_services::auth::ExecutionAuthenticationProvenance::ProviderRequest {
+            user_id: "user-1".into(),
+            provider_id: "moi".into(),
+            external_subject: "user-1".into(),
+            provider_scope_id: "workspace-a".into(),
+            request_authorization_id: "moi-provider-v1:moi:request:nonce".into(),
+        },
+    );
+    request
+}
+
+fn edge_runtime_advertisement(edge_agent_id: &str, process_authorization_v2: bool) -> Value {
     let registry = astra_runtime_env::ToolRegistry::builtins();
     let binding = astra_runtime_env::RunBinding::resolve(
         astra_runtime_env::WorkspaceBinding::edge_workspace(
@@ -20419,118 +20782,154 @@ fn edge_runtime_advertisement(edge_agent_id: &str, process_authorization_v1: boo
         astra_runtime_env::RuntimeEnvironmentAdvertisement::new(binding),
     )
     .expect("serialize edge runtime advertisement");
-    if process_authorization_v1 {
-        advertisement["protocol_capabilities"] = json!({
-            "runtime_process_authorization_v1": true,
-        });
-    }
+    let process_protocol = if process_authorization_v2 {
+        "runtime_process_authorization_v2"
+    } else {
+        "runtime_process_authorization_v1"
+    };
+    advertisement["protocol_capabilities"][process_protocol] = json!(true);
     advertisement
 }
 
 #[tokio::test]
-async fn provider_edge_requires_process_authorization_support_before_host_start() {
+async fn managed_runner_bash_requires_trusted_gateway_and_process_capability() {
+    use astra_server_types::edge_ws_protocol::ManagedEdgeRegistration;
+
     let pool = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
-    let (old_tx, _old_rx) = tokio::sync::mpsc::channel(1);
-    let old_advertisement = edge_runtime_advertisement("runner-r1", false);
-    assert!(
-        old_advertisement["binding"]["tool_surface"]["tool_names"]
-            .as_array()
-            .is_some_and(|tools| tools.iter().any(|tool| tool == "bash")),
-        "the pre-v1 Edge must advertise Bash to exercise the mixed-version regression"
-    );
-    pool.register_with_capabilities(
-        "user-1",
-        "runner-r1",
-        Some("old-runner".to_string()),
-        Some("/workspace".to_string()),
-        Some(old_advertisement),
-        None,
-        old_tx,
-    );
-    let service = test_service().with_edge_connection_pool(pool.clone());
-    let mut request = authorized_edge_dispatch_request();
-    let descriptors = request
-        .capability_descriptors
-        .as_mut()
-        .expect("authorized edge descriptor");
+    let auth = astra_services::auth::DatabaseAuthService::new(
+        astra_core::MatrixOneSettings::mock(),
+        astra_core::JwtSettings {
+            secret_key: "jwt-fixture".into(),
+            algorithm: "HS256".into(),
+            access_token_expire_minutes: 60,
+            refresh_token_expire_days: 7,
+        },
+    )
+    .with_edge_token_auth(astra_core::EdgeTokenAuthConfig {
+        key: "registration-fixture".into(),
+        check_endpoint: "http://127.0.0.1/api/v1/astra/edge-tokens/check".into(),
+    });
+    let service = test_service()
+        .with_auth_service(Arc::new(auth))
+        .with_edge_connection_pool(pool.clone());
+    let mut request = managed_bash_dispatch_request();
+    let descriptors = request.capability_descriptors.as_mut().unwrap();
     descriptors.model_gateway = Some(test_runtime_descriptor(
         "moi-model-gateway",
         "model_gateway",
         "http://127.0.0.1/model-gateway",
     ));
-    request.context = Some(serde_json::Map::from_iter([(
-        "edge_tools".to_string(),
-        json!([{"function": {"name": "bash", "parameters": {}}}]),
-    )]));
-
+    descriptors.edge_agent.as_mut().unwrap().endpoint_url =
+        "http://external.example/api/v1/runtime-executors/authorize".into();
     let error = service
         .validate_request_constraints("user-1", &request)
         .await
-        .expect_err("a pre-v1 Edge must be rejected before its Bash surface reaches the host");
+        .unwrap_err();
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.1.0.error_code.as_deref(),
+        Some("runtime_executor_authorization_invalid")
+    );
+
+    request
+        .capability_descriptors
+        .as_mut()
+        .unwrap()
+        .edge_agent
+        .as_mut()
+        .unwrap()
+        .endpoint_url =
+        "http://127.0.0.1/api/v1/runtime-executors/authorize?moi_route_owner=core".into();
+    let register = |supports_product_credentials, tx| {
+        pool.commit_authenticated_reconnect(
+            pool.begin_reconnect("external_authorized:moi:user-1", "runner-r1"),
+            "external_authorized:moi:user-1",
+            "runner-r1",
+            None,
+            Some("/workspace".into()),
+            Some(edge_runtime_advertisement(
+                "runner-r1",
+                supports_product_credentials,
+            )),
+            Some("workspace-a".into()),
+            None,
+            Some("checkout".into()),
+            None,
+            Some("moi".into()),
+            Some(ManagedEdgeRegistration::new("registration-fixture".into())),
+            tx,
+        );
+    };
+    let (old_tx, _old_rx) = tokio::sync::mpsc::channel(1);
+    register(false, old_tx);
+    let error = service
+        .validate_request_constraints("user-1", &request)
+        .await
+        .expect_err("a legacy Runner cannot receive Product credentials");
     assert_eq!(error.0, StatusCode::PRECONDITION_FAILED);
     assert_eq!(
         error.1.0.error_code.as_deref(),
         Some("runtime_executor_upgrade_required")
     );
 
+    let mut shared = request.clone();
+    if let Some(astra_services::auth::ExecutionAuthenticationProvenance::ProviderRequest {
+        external_subject,
+        ..
+    }) = shared.execution_authentication.as_mut()
+    {
+        *external_subject = "another-user".into();
+    } else {
+        panic!("expected an authenticated MOI service request");
+    }
+    service
+        .validate_request_constraints("another-user", &shared)
+        .await
+        .expect("shared Runner Bash keeps its ordinary execution lane");
+
     let (current_tx, _current_rx) = tokio::sync::mpsc::channel(1);
-    pool.register_with_capabilities(
-        "user-1",
-        "runner-r1",
-        Some("current-runner".to_string()),
-        Some("/workspace".to_string()),
-        Some(edge_runtime_advertisement("runner-r1", true)),
-        None,
-        current_tx,
-    );
+    register(true, current_tx);
     service
         .validate_request_constraints("user-1", &request)
         .await
-        .expect("a v1-capable Edge keeps the existing Bash surface");
+        .expect("a compatible Runner can receive Product credentials");
 }
 
 #[test]
-fn provider_edge_bash_uses_runtime_auth_without_an_extra_capability() {
-    let mut request = authorized_edge_dispatch_request();
-    request.capability_descriptors = None;
+fn managed_bash_process_context_requires_the_authenticated_moi_service() {
+    let request = managed_bash_dispatch_request();
     let context = AgenticRunLifecycleService::runtime_process_authorization_context(&request)
         .expect("valid provider runtime context")
-        .expect("edge process authorization");
-    assert_eq!(context.authorization, "Bearer runtime-grant");
+        .expect("managed Bash process authorization");
+    assert_eq!(context.managed_workspace_id, "workspace-a");
 
-    let mut ordinary_edge_ws = request.clone();
-    ordinary_edge_ws
-        .executor_binding
-        .as_mut()
-        .expect("executor binding")
-        .transport = Some(astra_services::runs::ToolTransportKindRequest::EdgeWs);
+    for (mut request, executor) in [
+        (authorized_edge_dispatch_request(), "runner-r1"),
+        (request.clone(), "eph-reserved"),
+    ] {
+        request.executor_binding.as_mut().unwrap().executor_id = Some(executor.into());
+        assert!(
+            AgenticRunLifecycleService::runtime_process_authorization_context(&request)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    let mut ordinary = request.clone();
+    ordinary.executor_binding.as_mut().unwrap().transport =
+        Some(astra_services::runs::ToolTransportKindRequest::EdgeWs);
     assert!(
-        AgenticRunLifecycleService::runtime_process_authorization_context(&ordinary_edge_ws)
+        AgenticRunLifecycleService::runtime_process_authorization_context(&ordinary)
             .unwrap()
-            .is_some(),
-        "ordinary edge WebSocket execution uses the same runtime authorization"
-    );
-
-    let mut server_workspace = request.clone();
-    server_workspace.workspace_binding = Some(astra_services::runs::WorkspaceBindingRequest {
-        kind: astra_services::runs::WorkspaceBindingRequestKind::ServerSandbox,
-        display_name: Some("Server sandbox".to_string()),
-        root: None,
-        source: None,
-        authority: None,
-    });
-    assert!(
-        AgenticRunLifecycleService::runtime_process_authorization_context(&server_workspace)
-            .is_err()
+            .is_none()
     );
 
     let mut untrusted = request;
-    untrusted.provider_runtime_authorized = false;
+    untrusted.execution_authentication = None;
     assert!(
         AgenticRunLifecycleService::runtime_process_authorization_context(&untrusted)
             .unwrap()
-            .is_none(),
-        "an untrusted request has no provider runtime authorization to inject"
+            .is_none()
     );
 }
 
@@ -22622,6 +23021,7 @@ fn active_run_live_event_projection_excludes_transient_agent_activity() {
         input_wake: tokio::sync::watch::channel(-1).0,
         guidance_wake: tokio::sync::watch::channel(-1).0,
         live_tx: None,
+        live_text: None,
         attached_event_tx: None,
         waiting_for: None,
         execution_live: true,
@@ -23070,6 +23470,7 @@ fn merge_cancelled_run_events_preserves_order_and_usage() {
         input_wake: tokio::sync::watch::channel(-1).0,
         guidance_wake: tokio::sync::watch::channel(-1).0,
         live_tx: None,
+        live_text: None,
         attached_event_tx: None,
         waiting_for: None,
         execution_live: false,
@@ -23190,55 +23591,11 @@ async fn streamed_edge_approval_reaches_current_observer_before_cancellation() {
     let pool = setup_lifecycle_run_db_it().await;
     let owner = format!("stream-approval-owner-{}", Uuid::new_v4());
     let session = format!("stream-approval-session-{}", Uuid::new_v4());
-    let edge_pool = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
-    let (edge_sender, _edge_receiver) = tokio::sync::mpsc::channel(1);
-    edge_pool.register_with_capabilities_registry_and_materialization_id(
-        &owner,
-        "approval-edge",
-        None,
-        Some("/edge".into()),
-        None,
-        None,
-        Some("approval-edge-registry".into()),
-        Some("approval-edge-materialization".into()),
-        edge_sender,
-    );
-    let svc = db_backed_test_service(&pool, "stream-approval-test")
-        .with_edge_connection_pool(edge_pool)
-        .with_fixture_workspace_provider(
-            Arc::new(tempfile::tempdir().unwrap()),
-            "stream-approval-control-plane",
-        )
-        .with_model_service(Arc::new(ActiveTestModelService::new(format!(
-            "{}/v1",
-            gateway.base_url
-        ))));
-    crate::server::run::insert_active_run_session_fixture(&pool, &owner, &session).await;
-    let mut request = test_request("write notes after approval");
-    request.session_id = Some(session.clone());
-    request.interactive_client = true;
+    let (sender, _registration) = mpsc::channel(1);
+    let (svc, mut request) =
+        streamed_ledger_fixture(&pool, &gateway, &owner, &session, sender).await;
+    request.message = "write notes after approval".into();
     request.allow_tools = Some(vec!["write_file".into()]);
-    request.edge_executor_id = Some("approval-edge".into());
-    request.workspace_binding = Some(astra_services::runs::WorkspaceBindingRequest {
-        kind: astra_services::runs::WorkspaceBindingRequestKind::EdgeWorkspace,
-        display_name: None,
-        root: Some("/edge".into()),
-        source: Some(astra_services::runs::WorkspaceSourceRequest::EdgePath {
-            path: "/edge".into(),
-        }),
-        authority: Some(astra_services::runs::WorkspaceAuthorityRequest::ReadWrite),
-    });
-    request.executor_binding = Some(astra_services::runs::ExecutorBindingRequest {
-        kind: astra_services::runs::ExecutorBindingRequestKind::EdgeAgent,
-        executor_id: Some("approval-edge".into()),
-        display_name: None,
-        transport: Some(astra_services::runs::ToolTransportKindRequest::EdgeLedger),
-        status: Some(astra_services::runs::ExecutorStatusRequest::Online),
-    });
-    request.execution_policy.turn_intent =
-        astra_services::runs::TurnIntentExecutionPolicy::FixedDefault;
-    request.execution_policy.skill_auto_route =
-        astra_services::runs::SkillAutoRouteExecutionPolicy::Disabled;
     let mut stream = ok(svc.stream_chat(owner.clone(), request).await);
     let mut receiver = stream.event_rx.take().unwrap();
     let approval = tokio::time::timeout(Duration::from_secs(5), async {
@@ -25867,6 +26224,8 @@ async fn production_fanout_sparse_timer_flushes_only_after_deadline_and_commit()
         "session".into(),
     )
     .build();
+    let disconnected = CancellationToken::new();
+    host.client_executor_disconnected = Some(disconnected.clone());
     let (tx, rx) = mpsc::channel(8);
     let (delivery, mut events) = svc.prepare_stream_delivery(
         "owner",
@@ -25876,6 +26235,7 @@ async fn production_fanout_sparse_timer_flushes_only_after_deadline_and_commit()
         &mut host,
         (tx.clone(), rx),
     );
+    let mut observer = run.live_tx.as_ref().unwrap().subscribe();
     svc.runs.write().await.insert("sparse-run".into(), run);
     let canary = json!({"type": "agent_spawned", "agent_id": "sparse-canary"});
     let before = store.counters.lock().unwrap().append_calls;
@@ -25891,15 +26251,21 @@ async fn production_fanout_sparse_timer_flushes_only_after_deadline_and_commit()
         events.try_recv().is_err(),
         "uncommitted event must remain private"
     );
+    assert_eq!(store.counters.lock().unwrap().append_calls, before + 1);
+    drop(events);
+    assert!(
+        disconnected.is_cancelled(),
+        "receiver closure is independent of storage"
+    );
     tokio::time::advance(append_delay).await;
-    let event = tokio::time::timeout(Duration::from_millis(1), events.recv())
+    let event = tokio::time::timeout(Duration::from_millis(1), observer.recv())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(event, canary);
     assert_eq!(store.counters.lock().unwrap().append_calls, before + 1);
     assert!(
-        events.try_recv().is_err(),
+        observer.try_recv().is_err(),
         "no terminal or capacity flush was injected"
     );
     delivery.host_event_bridge.abort();
@@ -29586,17 +29952,25 @@ async fn durable_edge_host_sink_closes_guidance_superseded_approval_wait() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(
-        Duration::from_secs(1),
-        crate::server::server_loop_host::HostInteractionSink::resolve_superseded_approval(
-            &sink,
-            "edge-approval-request",
-            "write_file",
-        ),
-    )
-    .await
-    .expect("guidance must fence the approval without waiting for the client deadline")
-    .expect("superseded approval must release its exact wait without allowing the tool");
+    for _ in 0..2 {
+        let decision = tokio::time::timeout(
+            Duration::from_secs(1),
+            crate::server::server_loop_host::HostInteractionSink::resolve_edge_approval(
+                &sink,
+                "edge-approval-request",
+                "write_file",
+                crate::server::server_loop_host::EdgeApprovalSettlement::Deny,
+                Some("newer user guidance superseded the unstarted approval"),
+            ),
+        )
+        .await
+        .expect("guidance must fence the approval without waiting for the client deadline")
+        .expect("the original approval must be closed durably");
+        assert_eq!(
+            decision,
+            crate::server::server_loop_host::EdgeApprovalSettlement::Deny
+        );
+    }
     let resumed = svc
         .run_engine
         .load_run("user-1", "edge-approval-guidance")
@@ -29605,10 +29979,17 @@ async fn durable_edge_host_sink_closes_guidance_superseded_approval_wait() {
         .unwrap();
     assert_eq!(resumed.status, STATUS_RUNNING);
     assert_eq!(resumed.waiting_for, None);
-    assert!(resumed.events.iter().any(|event| {
-        event.get("event_type").and_then(Value::as_str) == Some("approval_resolved")
-            && event.pointer("/data/outcome").and_then(Value::as_str) == Some("denied")
-    }));
+    assert_eq!(
+        resumed
+            .events
+            .iter()
+            .filter(|event| {
+                event.get("event_type").and_then(Value::as_str) == Some("approval_resolved")
+                    && event.pointer("/data/outcome").and_then(Value::as_str) == Some("denied")
+            })
+            .count(),
+        1
+    );
     assert_eq!(
         resumed
             .events
@@ -29628,6 +30009,7 @@ async fn durable_edge_host_sink_closes_guidance_superseded_approval_wait() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn serial_edge_approvals_each_own_a_complete_wait_resume_lifecycle() {
+    use crate::server::server_loop_host::{EdgeApprovalSettlement, HostInteractionSink};
     let svc = test_service();
     svc.run_engine
         .start_run("edge-serial-approvals", "user-1", "edge-serial-session")
@@ -29673,19 +30055,23 @@ async fn serial_edge_approvals_each_own_a_complete_wait_resume_lifecycle() {
         assert_eq!(waiting.status, STATUS_WAITING);
         assert_eq!(waiting.waiting_for.as_deref(), Some("tool_approval"));
 
-        crate::server::server_loop_host::HostInteractionSink::resolve_edge_approval(
-            &sink,
-            request_id,
-            "read_file",
-            if approved {
-                crate::server::server_loop_host::EdgeApprovalSettlement::Allow
-            } else {
-                crate::server::server_loop_host::EdgeApprovalSettlement::Deny
-            },
-            None,
-        )
-        .await
-        .unwrap();
+        let decision = if approved {
+            EdgeApprovalSettlement::Allow
+        } else {
+            EdgeApprovalSettlement::Deny
+        };
+        for requested in [decision, EdgeApprovalSettlement::Deny] {
+            let recorded = HostInteractionSink::resolve_edge_approval(
+                &sink,
+                request_id,
+                "read_file",
+                requested,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(recorded, decision);
+        }
         let resumed = svc
             .run_engine
             .load_run("user-1", "edge-serial-approvals")
@@ -31906,16 +32292,17 @@ fn build_initial_state_uses_the_displayed_tool_execution_policy() {
                 produced_mutation: true,
                 tool_count: 1,
             });
+            assert_eq!(action, BreakerAction::Continue);
             if round == limit {
                 assert_eq!(
-                    action,
-                    BreakerAction::HardRoundLimitReached {
+                    state.stall.circuit_breaker.enforce_round_limit(round),
+                    Some(BreakerAction::HardRoundLimitReached {
                         rounds: limit,
                         limit
-                    }
+                    })
                 );
             } else {
-                assert_eq!(action, BreakerAction::Continue);
+                assert_eq!(state.stall.circuit_breaker.enforce_round_limit(round), None);
             }
         }
     }
@@ -32189,15 +32576,11 @@ fn build_initial_state_shared_assembly_preserves_supplied_execution_facts() {
     assert!(state.budget_wrapup_injected);
     assert_eq!(state.budget_wrapup_ignored_rounds, 1);
     assert_eq!(
-        state.stall.circuit_breaker.observe(RoundSignal {
-            tool_signatures: Default::default(),
-            produced_mutation: true,
-            tool_count: 1,
-        }),
-        BreakerAction::HardRoundLimitReached {
+        state.stall.circuit_breaker.enforce_round_limit(20),
+        Some(BreakerAction::HardRoundLimitReached {
             rounds: 20,
             limit: 20
-        }
+        })
     );
 }
 
@@ -40342,7 +40725,7 @@ fn child_edge_ws_uses_runtime_dispatch_while_thin_client_uses_callback_lane() {
         ),
     );
     assert!(
-        !child_uses_client_tool_delivery(true, Some(&edge_ws)),
+        !uses_client_tool_delivery(Some(&edge_ws)),
         "a connected edge executor must receive child tools through runtime dispatch"
     );
 
@@ -40359,11 +40742,8 @@ fn child_edge_ws_uses_runtime_dispatch_while_thin_client_uses_callback_lane() {
             ExecutorStatus::Online,
         ),
     );
-    assert!(child_uses_client_tool_delivery(true, Some(&thin_client)));
-    assert!(
-        !child_uses_client_tool_delivery(false, Some(&thin_client)),
-        "a callback transport is not executable when the parent has no delivery lane"
-    );
+    assert!(uses_client_tool_delivery(Some(&thin_client)));
+    assert!(!uses_client_tool_delivery(None));
 }
 
 #[tokio::test]
@@ -41362,6 +41742,10 @@ async fn db_cancel_observation_does_not_promote_stale_local_retirement_over_remo
     assert_eq!(
         error.error_code.as_deref(),
         Some("cancellation_recovery_required")
+    );
+    assert_eq!(
+        error.metadata,
+        Some(json!({"run_id": run, "session_id": session}))
     );
     let settled = service.cancel_run(run.clone(), user.clone()).await.unwrap();
     assert!(settled.execution_settled);

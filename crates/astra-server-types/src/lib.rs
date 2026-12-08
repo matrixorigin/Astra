@@ -56,12 +56,28 @@ pub const WORK_API_MAJOR: &str = "1";
 /// recoverable model/tool error.
 pub const AGENT_INTERACTION_API_MAJOR_HEADER: &str = "x-astra-agent-interaction-api-major";
 pub const AGENT_INTERACTION_API_MAJOR: &str = "3";
+/// An observation resolved the requested chat action within its Session.
+pub const CHAT_ACTION_HEADER: &str = "x-astra-chat-action";
+pub const CHAT_ACTION_STOPPED_BEFORE_ADMISSION: &str = "chat_action_stopped_before_admission";
+pub const RUN_EXECUTION_SUMMARY_MISSING: &str = "run_execution_summary_missing";
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct ChatActionStopResponse {
+    pub action_id: String,
+    pub session_id: String,
+    /// False means the action already owns a Run and uses exact Run cancellation.
+    pub stopped_before_admission: bool,
+}
 
 /// Read-only model catalog response format. Unversioned clients and explicit
 /// `2` retain the published 0.2.12 field set, including protocol-aware
 /// controls and pricing; `3` is the current production projection. This is
 /// not an execution or authorization capability.
 pub const MODEL_CATALOG_VERSION_HEADER: &str = "x-astra-model-catalog-version";
+/// Optional catalog capabilities understood by the requesting client.
+pub const MODEL_CATALOG_FEATURES_HEADER: &str = "x-astra-model-catalog-features";
+/// The client can keep Model default alongside an exact Genesis effort inventory.
+pub const GENESIS_REASONING_EFFORTS_FEATURE: &str = "genesis-reasoning-efforts";
 /// Frozen published 0.2.12 catalog format, also served to unversioned
 /// requests.
 pub const MODEL_CATALOG_VERSION_V2: &str = "2";
@@ -885,6 +901,9 @@ pub struct AuthReauthenticateRequest {
 #[serde(deny_unknown_fields)]
 pub struct ChatRequest {
     pub message: String,
+    /// Stable identity of an interactive submission to a bound Session.
+    #[serde(default)]
+    pub client_action_id: Option<uuid::Uuid>,
     /// Verification obligations supplied by the selected remote workspace.
     #[serde(default)]
     pub completion_checks: Option<astra_turn_types::CompletionCheckDeclarations>,
@@ -974,6 +993,9 @@ pub struct ChatRequest {
 pub struct RunStreamQuery {
     #[serde(default)]
     pub last_index: u32,
+    /// When supplied, the path identifies a client action UUID in this Session.
+    #[serde(default)]
+    pub action_session_id: Option<String>,
     /// Return only the durable backlog through its current high watermark.
     /// Used by attached clients to repair a reported live delivery gap.
     #[serde(default)]

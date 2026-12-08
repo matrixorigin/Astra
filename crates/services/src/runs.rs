@@ -96,6 +96,7 @@ pub type ChatSessionCreation<'a> = futures_util::future::BoxFuture<
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunAttachmentMode {
     UntilPause,
+    ChatAction,
     Follow,
     ReconcilePause,
 }
@@ -376,6 +377,19 @@ pub trait RunLifecycleService: Send + Sync {
             events,
             event_rx: None,
         })
+    }
+
+    /// Record Stop for an exact chat action, or report that it already has a Run.
+    async fn stop_chat_action_before_admission(
+        &self,
+        _user_id: &str,
+        _session_id: &str,
+        _action_id: Uuid,
+    ) -> Result<bool, (StatusCode, Json<ErrorResponse>)> {
+        Err(error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "Chat action stop is unavailable",
+        ))
     }
 
     async fn cancel_run(
@@ -1114,19 +1128,17 @@ pub struct RuntimeCapabilitySkillCatalogSnapshotRequest {
     pub skills: Vec<serde_json::Value>,
 }
 
-/// Request-scoped provider authorization exposed to each bash subprocess on
-/// the provider-selected Edge executor. It is never persisted, logged, or
-/// merged into tool arguments.
-#[derive(Clone, PartialEq, Eq)]
+/// Live Bash dispatch requirements. The Product key exists only after this
+/// invocation passes the synchronous MOI callback.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeProcessAuthorizationContext {
-    pub authorization: String,
+    pub managed_workspace_id: String,
+    pub actor_edge_user_id: String,
 }
 
-impl std::fmt::Debug for RuntimeProcessAuthorizationContext {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RuntimeProcessAuthorizationContext")
-            .field("authorization_present", &!self.authorization.is_empty())
-            .finish()
+impl RuntimeProcessAuthorizationContext {
+    pub fn executor_belongs_to_actor(&self, edge_owner_user_id: &str) -> bool {
+        self.actor_edge_user_id == edge_owner_user_id
     }
 }
 
@@ -1266,6 +1278,7 @@ impl WorkInvocationAttribution {
 pub enum RunStartIdempotencyKind {
     ProviderTask,
     WorkTurn,
+    ChatAction,
 }
 
 /// Selects who owns model choice for one internal run-start request.
@@ -1295,6 +1308,25 @@ pub struct RunStartIdempotency {
 }
 
 impl RunStartIdempotency {
+    const CHAT_ACTION_PREFIX: &str = "act_";
+
+    /// Resolve an interactive action in the authenticated account and Session.
+    /// The global Run key prevents a second admission of that action.
+    pub fn chat_action_run_id(user_id: &str, session_id: &str, action_id: Uuid) -> String {
+        let mut digest = Sha256::new();
+        digest.update(b"astra.chat-action.v1\0");
+        for component in [
+            user_id.as_bytes(),
+            session_id.as_bytes(),
+            action_id.as_bytes(),
+        ] {
+            digest.update((component.len() as u64).to_be_bytes());
+            digest.update(component);
+        }
+        let digest = format!("{:x}", digest.finalize());
+        format!("{}{}", Self::CHAT_ACTION_PREFIX, &digest[..60])
+    }
+
     pub fn new(
         kind: RunStartIdempotencyKind,
         run_id: impl Into<String>,
@@ -1568,6 +1600,42 @@ pub struct ChatRunRecord {
     pub explain: Option<serde_json::Value>,
 }
 
+/// The original CLI execution stream owns its executor binding until the receiver drops.
+/// Observer streams carry an ordinary receiver without that binding.
+#[derive(Debug)]
+pub struct ChatEventReceiver {
+    events: tokio::sync::mpsc::Receiver<serde_json::Value>,
+    _executor: Option<tokio_util::sync::DropGuard>,
+}
+
+impl From<tokio::sync::mpsc::Receiver<serde_json::Value>> for ChatEventReceiver {
+    fn from(events: tokio::sync::mpsc::Receiver<serde_json::Value>) -> Self {
+        Self::new(events, None)
+    }
+}
+
+impl ChatEventReceiver {
+    pub fn new(
+        events: tokio::sync::mpsc::Receiver<serde_json::Value>,
+        executor: Option<tokio_util::sync::CancellationToken>,
+    ) -> Self {
+        Self {
+            events,
+            _executor: executor.map(|token| token.drop_guard()),
+        }
+    }
+
+    pub async fn recv(&mut self) -> Option<serde_json::Value> {
+        self.events.recv().await
+    }
+
+    pub fn try_recv(
+        &mut self,
+    ) -> Result<serde_json::Value, tokio::sync::mpsc::error::TryRecvError> {
+        self.events.try_recv()
+    }
+}
+
 #[derive(Debug)]
 pub struct ChatStreamRecord {
     /// Highest durable position covered when the attachment finished.
@@ -1580,7 +1648,7 @@ pub struct ChatStreamRecord {
     pub events: Vec<serde_json::Value>,
     /// When present, SSE events are streamed incrementally through this
     /// channel. The HTTP handler converts this into a streaming response.
-    pub event_rx: Option<tokio::sync::mpsc::Receiver<serde_json::Value>>,
+    pub event_rx: Option<ChatEventReceiver>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3538,13 +3606,14 @@ pub enum DurableRunStartClaim {
     SessionMismatch {
         bound_session_id: String,
     },
+    StoppedBeforeAdmission,
 }
 
 impl DurableRunStartClaim {
     fn into_started_authority(self) -> Result<DurableRunStartAuthority, String> {
         match self {
             Self::Started { authority } => Ok(authority),
-            Self::Existing { .. } | Self::SessionMismatch { .. } => {
+            Self::Existing { .. } | Self::SessionMismatch { .. } | Self::StoppedBeforeAdmission => {
                 Err("run creation did not acquire fresh execution authority".into())
             }
         }
@@ -5907,14 +5976,15 @@ fn validate_existing_atomic_tool_request(
         object.remove("index");
     }
     let mut candidate = request.tool_request_event.clone();
-    // Work selection can advance after dispatch. Replay consumes the original
-    // producer-owned attribution; every other request fact remains immutable.
+    // A replay observes the original attribution and deadline. Neither a later
+    // Work selection nor a newly calculated wall-clock deadline grants a new dispatch.
     for event in [&mut durable, &mut candidate] {
         if let Some(data) = event
             .get_mut("data")
             .and_then(serde_json::Value::as_object_mut)
         {
             data.remove("work_attribution");
+            data.remove("execution_deadline_unix_ms");
         }
     }
     if durable != candidate {
@@ -6853,6 +6923,16 @@ pub trait RunStateStore: Send + Sync {
         record: DurableRunRecord,
         requested_session_id: Option<&str>,
     ) -> Result<DurableRunStartClaim, String>;
+
+    /// Fence a still-unadmitted interactive action in its owned Session.
+    async fn stop_chat_action_before_admission(
+        &self,
+        _user_id: &str,
+        _session_id: &str,
+        _action_id: Uuid,
+    ) -> Result<bool, RunAdmissionError> {
+        Err(RunAdmissionError::Unsupported)
+    }
 
     /// Load a run owned by a user, with events no newer than the metadata's
     /// event watermark. Concurrent completion belongs to the next snapshot.
@@ -14757,6 +14837,30 @@ fn durable_run_start_receipt_matches(
         && expected.work_binding == actual.work_binding
 }
 
+// A negative opening occupies the same key as a Run's opening. It shares
+// Session cleanup and has no Run metadata, Context, or owner lease.
+const CHAT_ACTION_STOP_OPENING: &str =
+    r#"{"kind":"chat_action_stopped_before_admission","version":1}"#;
+
+async fn chat_action_stop_is_recorded<'e>(
+    executor: impl sqlx::Executor<'e, Database = MySql>,
+    user_id: &str,
+    session_id: &str,
+    run_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let context = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT opening_context_json FROM agent_run_openings
+         WHERE user_id = ? AND run_id = ? AND session_id = ?
+           AND opening_events_json IS NULL AND admitted_model_name IS NULL",
+    )
+    .bind(user_id)
+    .bind(run_id)
+    .bind(session_id)
+    .fetch_optional(executor)
+    .await?;
+    Ok(context.flatten().as_deref() == Some(CHAT_ACTION_STOP_OPENING))
+}
+
 impl DatabaseRunStateStore {
     async fn existing_run_start_claim(
         &self,
@@ -16378,7 +16482,7 @@ impl DatabaseRunStateStore {
             connection.release();
             return Err(RunAdmissionError::SessionBusy);
         }
-        sqlx::query(matrixone_statement_with_null_shape(
+        let opening_insert = sqlx::query(matrixone_statement_with_null_shape(
             "INSERT INTO agent_run_openings (user_id, run_id, session_id, opening_events_json, opening_context_json, admitted_model_name) VALUES (?, ?, ?, ?, ?, ?)",
             [encoded_opening.is_some(), encoded_opening.as_ref().is_some_and(|opening| opening.context_json.is_some()), encoded_opening.as_ref().is_some_and(|opening| opening.admitted_model_name.is_some())],
         ))
@@ -16386,8 +16490,32 @@ impl DatabaseRunStateStore {
         .bind(encoded_opening.as_ref().map(|opening| opening.events_json.as_str()))
         .bind(encoded_opening.as_ref().and_then(|opening| opening.context_json.as_deref()))
         .bind(encoded_opening.as_ref().and_then(|opening| opening.admitted_model_name.as_deref()))
-        .execute(&mut *tx).await
-        .map_err(|source| db_error("insert_run_opening", &record.run_id, source))?;
+        .execute(&mut *tx).await;
+        if let Err(source) = opening_insert {
+            if claim_existing
+                && record
+                    .run_id
+                    .starts_with(RunStartIdempotency::CHAT_ACTION_PREFIX)
+                && astra_core::is_duplicate_key_error(&source)
+            {
+                tx.rollback().await.map_err(|error| {
+                    db_error("rollback_stopped_chat_action", &record.run_id, error)
+                })?;
+                connection.release();
+                if chat_action_stop_is_recorded(
+                    self.pool.get(),
+                    &record.user_id,
+                    &record.session_id,
+                    &record.run_id,
+                )
+                .await
+                .map_err(|error| db_error("read_chat_action_stop", &record.run_id, error))?
+                {
+                    return Ok((DurableRunStartClaim::StoppedBeforeAdmission, None));
+                }
+            }
+            return Err(db_error("insert_run_opening", &record.run_id, source).into());
+        }
         Self::insert_run_event_rows_tx(
             &mut tx,
             &record.run_id,
@@ -18495,6 +18623,91 @@ impl RunStateStore for DatabaseRunStateStore {
     ) -> Result<DurableRunStartClaim, String> {
         self.insert_run_record(record, true, requested_session_id)
             .await
+    }
+
+    async fn stop_chat_action_before_admission(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        action_id: Uuid,
+    ) -> Result<bool, RunAdmissionError> {
+        use crate::session_fork_coordinator::{
+            ProviderSessionScopeRequirement, SessionForkCoordinatorError,
+            authorize_provider_fork_session,
+        };
+
+        let run_id = RunStartIdempotency::chat_action_run_id(user_id, session_id, action_id);
+        let operation = "stop_chat_action_before_admission";
+        let deadline = RunControlDeadline::after(FOREGROUND_RUN_CONTROL_DB_ATTEMPT_TIMEOUT);
+        tokio::time::timeout_at(deadline.at, async {
+            let mut connection = CancellationSafePoolConnection::acquire(self.pool.get())
+                .await
+                .map_err(|source| db_error(operation, &run_id, source))?;
+            let mut tx = connection
+                .begin()
+                .await
+                .map_err(|source| db_error(operation, &run_id, source))?;
+            crate::storage::admit_session_execution_write(&mut tx, session_id, user_id)
+                .await
+                .map_err(|source| match source {
+                    sqlx::Error::RowNotFound => RunAdmissionError::SessionUnavailable,
+                    _ => db_error(operation, &run_id, source).into(),
+                })?;
+            authorize_provider_fork_session(
+                &mut *tx,
+                user_id,
+                session_id,
+                None,
+                self.scope_encryptor.as_deref(),
+                ProviderSessionScopeRequirement::ExistingConversation,
+            )
+            .await
+            .map_err(|error| match error {
+                SessionForkCoordinatorError::Forbidden | SessionForkCoordinatorError::NotFound => {
+                    RunAdmissionError::SessionUnavailable
+                }
+                _ => RunAdmissionError::Persistence(error.to_string()),
+            })?;
+
+            // Order both outcomes with ordinary Run admission on the Session
+            // fence. An exact read of a missing Run alone cannot prove Stop.
+            let admitted_session = sqlx::query_scalar::<_, String>(
+                "SELECT session_id FROM agent_runs WHERE user_id = ? AND run_id = ? FOR UPDATE",
+            )
+            .bind(user_id)
+            .bind(&run_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|source| db_error(operation, &run_id, source))?;
+            if admitted_session.as_deref().is_some_and(|actual| actual != session_id) {
+                return Err(RunAdmissionError::SessionUnavailable);
+            }
+            let stopped = admitted_session.is_none();
+            if stopped
+                && !chat_action_stop_is_recorded(&mut *tx, user_id, session_id, &run_id)
+                    .await
+                    .map_err(|source| db_error(operation, &run_id, source))?
+            {
+                sqlx::query(
+                    "INSERT INTO agent_run_openings (user_id, run_id, session_id, opening_context_json)
+                     VALUES (?, ?, ?, ?)",
+                )
+                .bind(user_id)
+                .bind(&run_id)
+                .bind(session_id)
+                .bind(CHAT_ACTION_STOP_OPENING)
+                .execute(&mut *tx)
+                .await
+                .map_err(|source| db_error(operation, &run_id, source))?;
+            }
+            tx.commit()
+                .await
+                .map_err(|source| db_error(operation, &run_id, source))?;
+            connection.release();
+            Ok(stopped)
+        })
+        .await
+        .map_err(|_| RunAdmissionError::Persistence(deadline.timeout(operation, &run_id)))?
     }
 
     async fn request_run_cancellation(&self, user_id: &str, run_id: &str) -> Result<bool, String> {
@@ -27846,6 +28059,7 @@ const EXTERNAL_CLIENT_ALLOWLIST: &[&str] = &[
     // Streaming assistant content.
     "text_delta",
     "text_done",
+    "text_snapshot",
     "thinking_delta",
     "thinking_done",
     "reasoning_delta",
@@ -28120,6 +28334,21 @@ fn terminal_error_code_from_transition(
         .or_else(|| terminal_error_code_from_message(status, error_message))
 }
 
+fn validated_tool_ledger_receipt(
+    data: &serde_json::Map<String, serde_json::Value>,
+) -> Option<&serde_json::Value> {
+    let value = data.get("tool_ledger_receipt")?;
+    let receipt: astra_turn_types::tool_ledger_receipt::ToolLedgerReceipt =
+        serde_json::from_value(value.clone()).ok()?;
+    (receipt.validate().is_ok()
+        && data.get("run_id").and_then(serde_json::Value::as_str) == Some(receipt.run_id.as_str())
+        && data
+            .get("owner_generation")
+            .and_then(serde_json::Value::as_u64)
+            == Some(receipt.owner_generation))
+    .then_some(value)
+}
+
 pub fn transform_run_event_for_client(event: serde_json::Value) -> serde_json::Value {
     // Already-client-ready shape (`{"type": ..., ...}`): allowlist the
     // `type` value. Drop anything not explicitly safe for external
@@ -28154,6 +28383,16 @@ pub fn transform_run_event_for_client(event: serde_json::Value) -> serde_json::V
                 project_stream_gap(event)
             } else if is_execution_binding {
                 project_execution_binding(event)
+            } else if client_type == "run_finished" {
+                let valid_receipt = event
+                    .as_object()
+                    .and_then(validated_tool_ledger_receipt)
+                    .is_some();
+                let mut event = event;
+                if !valid_receipt && let Some(data) = event.as_object_mut() {
+                    data.remove("tool_ledger_receipt");
+                }
+                event
             } else {
                 event
             };
@@ -28437,6 +28676,12 @@ pub fn transform_run_event_for_client(event: serde_json::Value) -> serde_json::V
                     "waiting_for",
                 ] {
                     insert_if_present(obj, &data, key);
+                }
+                // C0 already persists the exact tool ledger with the terminal.
+                // Preserve that proof on replay without granting it to another
+                // run or generation (or manufacturing a live turn_complete).
+                if let Some(value) = validated_tool_ledger_receipt(&data) {
+                    obj.insert("tool_ledger_receipt".to_string(), value.clone());
                 }
                 if let Some(mut interruption) = data
                     .get("interruption")
@@ -35581,6 +35826,9 @@ mod tests {
                 }
                 DurableRunStartClaim::Started { .. } | DurableRunStartClaim::Existing { .. } => {
                     None
+                }
+                DurableRunStartClaim::StoppedBeforeAdmission => {
+                    panic!("no Stop was requested in this admission race")
                 }
             })
             .expect("one claim rejects the mismatched session");
@@ -45566,6 +45814,50 @@ mod tests {
     }
 
     #[test]
+    fn terminal_replay_exposes_only_the_matching_valid_tool_ledger_receipt() {
+        let receipt = astra_turn_types::tool_ledger_receipt::ToolLedgerReceipt::empty("run-1", 7);
+        let valid = json!(receipt);
+        for (run_id, generation, ledger, expected) in [
+            ("run-1", json!(7), valid.clone(), true),
+            ("other-run", json!(7), valid.clone(), false),
+            ("run-1", json!(8), valid.clone(), false),
+            ("run-1", json!(null), valid.clone(), false),
+            ("run-1", json!(7), json!({"run_id":"run-1"}), false),
+            (
+                "run-1",
+                json!(7),
+                json!({
+                    "run_id":"run-1", "owner_generation":7, "attempted":1,
+                    "terminal":0, "unresolved":1, "result_classes":valid["result_classes"],
+                    "watermark":0, "ledger_root":valid["ledger_root"],
+                    "consistent":true, "digest":valid["digest"]
+                }),
+                false,
+            ),
+        ] {
+            let data = json!({"run_id":run_id, "owner_generation":generation,
+                "status":"completed", "tool_ledger_receipt":ledger});
+            let mut client_event = data.clone();
+            client_event["type"] = json!("run_finished");
+            for event in [
+                json!({"event_type":"run_finished", "index":42, "data":data}),
+                client_event,
+            ] {
+                let event = transform_run_event_for_client(event);
+                assert_eq!(event["type"], "run_finished");
+                assert_eq!(
+                    event.get("tool_ledger_receipt").is_some(),
+                    expected,
+                    "{event}"
+                );
+                if expected {
+                    assert_eq!(event["tool_ledger_receipt"], valid);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn event_transform_to_client_surface_covers_all_event_types() {
         type EventTransformCase<'a> = (&'a str, serde_json::Value, &'a dyn Fn(&serde_json::Value));
         let cases: Vec<EventTransformCase<'_>> = vec![
@@ -47190,6 +47482,7 @@ mod tests {
         event["data"]["work_attribution"] = serde_json::json!({"state":"attempt", "producer_run_id":"guarded-edge-pair", "binding":{
             "work_id":"work", "branch_id":"branch", "item":{"item_id":"item","item_revision":1,"attempt_id":"original-attempt"}
         }});
+        event["data"]["execution_deadline_unix_ms"] = json!(1000);
         let original: WorkInvocationAttribution =
             serde_json::from_value(event["data"]["work_attribution"].clone()).unwrap();
         let request = guarded_tool_request("guarded-edge-pair", "turn:1:round:0:edge:a", &event);
@@ -47215,6 +47508,7 @@ mod tests {
             )
         ));
         let mut changed = event.clone();
+        changed["data"]["execution_deadline_unix_ms"] = json!(2000);
         changed["data"]["work_attribution"]["binding"]["item"]["attempt_id"] =
             serde_json::json!("next-attempt");
         let replay = store
@@ -47231,6 +47525,18 @@ mod tests {
             }
             other => panic!("unexpected replay: {other:?}"),
         }
+        changed["data"]["arguments"]["path"] = json!("/workspace/different.txt");
+        assert!(
+            store
+                .commit_guarded_tool_request(guarded_tool_request(
+                    "guarded-edge-pair",
+                    "turn:1:round:0:edge:a",
+                    &changed
+                ))
+                .await
+                .unwrap_err()
+                .contains("different immutable facts")
+        );
         let run = store
             .load_run("u1", "guarded-edge-pair")
             .await

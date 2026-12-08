@@ -104,18 +104,25 @@ pub(super) fn emit_blocked_tool_result(
     if !quiet && let Some(status_line) = blocked.status_line {
         term.emit_line(HeadlessStderrStyle::Yellow, status_line);
     }
-    let unavailable = matches!(
-        blocked.journal_kind,
-        HeadlessShortCircuitJournalKind::Unavailable
-    )
-    .then(crate::server::tool_plan_gate::plan_mode_unavailable_tool_result);
+    let result = match blocked.journal_kind {
+        HeadlessShortCircuitJournalKind::Cancelled {
+            error_kind: astra_core::ErrorKind::Cancelled,
+        } => Some(astra_tools::cancelled_tool_result(blocked.name, false)),
+        HeadlessShortCircuitJournalKind::Cancelled { error_kind } => Some(
+            astra_tools::ToolResult::error(blocked.err_msg.clone())
+                .with_failure_evidence(astra_core::ToolFailureEvidence::from_error_kind(error_kind))
+                .with_execution_not_started(),
+        ),
+        HeadlessShortCircuitJournalKind::Unavailable => {
+            Some(crate::server::tool_plan_gate::plan_mode_unavailable_tool_result())
+        }
+        _ => None,
+    };
     let (tool_msg, err_tr) = openai_tool_roundtrip_values_with_result_fields(
         blocked.id,
         blocked.name,
         &blocked.err_msg,
-        unavailable
-            .as_ref()
-            .and_then(|result| result.metadata.as_ref()),
+        result.as_ref().and_then(|result| result.metadata.as_ref()),
         astra_turn_core::tool_result_semantics::ToolResultStatus::Failed,
     );
     messages.push(tool_msg);
@@ -359,6 +366,14 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         &mut self,
         item: usize,
     ) -> HeadlessPipelineStage<ValidatedExecution> {
+        self.validate_slot_with_pending_budget(item, 0)
+    }
+
+    pub(super) fn validate_slot_with_pending_budget(
+        &mut self,
+        item: usize,
+        pending: u32,
+    ) -> HeadlessPipelineStage<ValidatedExecution> {
         let slot = self.resolve_slot(item);
         if self.ctx.pre_resolved_ids.contains(slot.id.as_str()) {
             return HeadlessPipelineStage::ShortCircuit;
@@ -369,10 +384,12 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         // budget policy must not replace it with a synthetic skip.  A
         // signature-only match is intentionally insufficient authority.
         let has_exact_edge_result = self
-            .exact_edge_callback_index(&slot)
+            .exact_edge_callback_index(&slot.id, &slot.name)
             .is_some_and(|index| !self.consumed_edge[index]);
 
-        if !has_exact_edge_result && self.executed_this_turn >= self.ctx.max_tools_per_turn {
+        if !has_exact_edge_result
+            && self.executed_this_turn.saturating_add(pending) >= self.ctx.max_tools_per_turn
+        {
             self.emit_turn_budget_stub(&slot);
             return HeadlessPipelineStage::ShortCircuit;
         }

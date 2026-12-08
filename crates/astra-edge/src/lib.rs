@@ -425,7 +425,9 @@ fn valid_runtime_process_authorization(
         && context.is_none_or(|context| {
             astra_server_types::edge_ws_protocol::runtime_process_authorization_applies_to_tool(
                 tool,
-            ) && !context.authorization.trim().is_empty()
+            ) && astra_server_types::edge_ws_protocol::RuntimeProcessAuthorizationContext::valid_product_api_key(
+                &context.product_api_key,
+            )
         })
 }
 
@@ -742,6 +744,7 @@ async fn serve_connection_on_owner(
     let EdgeSocket {
         websocket,
         received,
+        mut managed_registration_updates,
     } = socket;
     let (mut write, mut read) = websocket.split();
     let execution_budget = owner.execution_budget.clone();
@@ -805,6 +808,31 @@ async fn serve_connection_on_owner(
             }, if !draining => {
                 draining = true;
                 tracing::info!("Edge capability withdrawal started; draining admitted invocations");
+            }
+            renewed = async {
+                match managed_registration_updates.as_mut() {
+                    Some(updates) => updates.renewals.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if renewed.is_err() {
+                    managed_registration_updates = None;
+                } else if let Some(updates) = managed_registration_updates.as_mut() {
+                    let renewal = updates.renewals.borrow_and_update().clone();
+                    if let Some(renewal) = renewal
+                        && renewal != updates.registration
+                    {
+                        let frame = EdgeClientMessage::ManagedRegistrationRenewed {
+                            registration: renewal.clone(),
+                        };
+                        send_connection_frame(
+                            &mut write,
+                            Message::Text(serde_json::to_string(&frame)?.into()),
+                            &shutdown,
+                        ).await?;
+                        updates.registration = renewal;
+                    }
+                }
             }
             joined = tasks.join_next(), if !tasks.is_empty() => {
                 if let Some(Err(error)) = joined {
@@ -2369,7 +2397,8 @@ mod tests {
         use astra_server_types::edge_ws_protocol::RuntimeProcessAuthorizationContext;
 
         let context = RuntimeProcessAuthorizationContext {
-            authorization: "Bearer runtime-grant".to_string(),
+            product_api_key: "fixture-product-key".to_string(),
+            product_connection: None,
         };
         assert!(valid_runtime_process_authorization(
             "bash",

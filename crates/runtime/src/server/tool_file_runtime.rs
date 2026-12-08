@@ -652,17 +652,28 @@ pub(crate) fn file_journal_checkpoint(file_journal: &Mutex<FileEditJournal>) -> 
     })
 }
 
-pub(crate) fn execute_server_write_file(
+pub(crate) async fn execute_server_write_file(
     workspace_root: &Path,
     args: &Value,
     turn_index: u32,
     file_journal: &Mutex<FileEditJournal>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> astra_tools::ToolResult {
-    let prepared = match astra_tools::fs_ops::prepare_write_file(workspace_root, args) {
+    let discovery = astra_tools::fs_ops::FileDiscovery::Cooperative(cancel);
+    let prepared = match astra_tools::fs_ops::prepare_write_file_with_discovery(
+        workspace_root,
+        args,
+        discovery,
+    )
+    .await
+    {
         Ok(prepared) => prepared,
         Err(error) => return error,
     };
 
+    if let Err(error) = discovery.check_cancelled("write_file") {
+        return error;
+    }
     let result = prepared.apply();
     if !result.is_error && !prepared.is_already_desired() {
         let edit_type = if prepared.original_content_bytes().is_none() {
@@ -697,13 +708,21 @@ pub(crate) fn execute_server_write_file(
     result
 }
 
-pub(crate) fn execute_server_str_replace(
+pub(crate) async fn execute_server_str_replace(
     workspace_root: &Path,
     args: &Value,
     turn_index: u32,
     file_journal: &Mutex<FileEditJournal>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> astra_tools::ToolResult {
-    let prepared = match astra_tools::fs_ops::prepare_str_replace(workspace_root, args) {
+    let discovery = astra_tools::fs_ops::FileDiscovery::Cooperative(cancel);
+    let prepared = match astra_tools::fs_ops::prepare_str_replace_with_discovery(
+        workspace_root,
+        args,
+        discovery,
+    )
+    .await
+    {
         Ok(prepared) => prepared,
         Err(error) => return error,
     };
@@ -712,6 +731,9 @@ pub(crate) fn execute_server_str_replace(
         return prepared.apply();
     }
 
+    if let Err(error) = discovery.check_cancelled("str_replace") {
+        return error;
+    }
     let result = prepared.apply();
     if !result.is_error {
         with_file_journal_mut(
@@ -744,12 +766,14 @@ pub(crate) fn execute_server_str_replace(
     result
 }
 
-pub(crate) fn execute_server_multi_edit(
+pub(crate) async fn execute_server_multi_edit(
     workspace_root: &Path,
     args: &Value,
     turn_index: u32,
     file_journal: &Mutex<FileEditJournal>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> astra_tools::ToolResult {
+    let discovery = astra_tools::fs_ops::FileDiscovery::Cooperative(cancel);
     // The public str_replace contract permits a top-level path to be omitted
     // when every edit carries its own path.  Keep this route on the same
     // owner/journal path as single-file multi_edit instead of forcing a
@@ -761,10 +785,19 @@ pub(crate) fn execute_server_multi_edit(
     if args.get("edits").and_then(Value::as_array).is_some()
         && (args.get("path").and_then(Value::as_str).is_none() || has_per_edit_path)
     {
-        let prepared = match astra_tools::fs_ops::prepare_multi_path_edit(workspace_root, args) {
+        let prepared = match astra_tools::fs_ops::prepare_multi_path_edit_with_discovery(
+            workspace_root,
+            args,
+            discovery,
+        )
+        .await
+        {
             Ok(prepared) => prepared,
             Err(error) => return error,
         };
+        if let Err(error) = discovery.check_cancelled("str_replace") {
+            return error;
+        }
         return prepared.apply_with_committed(|edit| {
             with_file_journal_mut(
                 file_journal,
@@ -794,7 +827,13 @@ pub(crate) fn execute_server_multi_edit(
             );
         });
     }
-    let prepared = match astra_tools::fs_ops::prepare_multi_edit(workspace_root, args) {
+    let prepared = match astra_tools::fs_ops::prepare_multi_edit_with_discovery(
+        workspace_root,
+        args,
+        discovery,
+    )
+    .await
+    {
         Ok(prepared) => prepared,
         Err(error) => return error,
     };
@@ -803,6 +842,9 @@ pub(crate) fn execute_server_multi_edit(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    if let Err(error) = discovery.check_cancelled("str_replace") {
+        return error;
+    }
     let result = prepared.apply();
     if !result.is_error && !dry_run {
         with_file_journal_mut(
@@ -835,18 +877,29 @@ pub(crate) fn execute_server_multi_edit(
     result
 }
 
-pub(crate) fn execute_server_delete_file(
+pub(crate) async fn execute_server_delete_file(
     workspace_root: &Path,
     args: &Value,
     turn_index: u32,
     file_journal: &Mutex<FileEditJournal>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> astra_tools::ToolResult {
-    let prepared = match astra_tools::fs_ops::prepare_delete_file(workspace_root, args) {
+    let discovery = astra_tools::fs_ops::FileDiscovery::Cooperative(cancel);
+    let prepared = match astra_tools::fs_ops::prepare_delete_file_with_discovery(
+        workspace_root,
+        args,
+        discovery,
+    )
+    .await
+    {
         Ok(prepared) => prepared,
         Err(error) => return error,
     };
     let path = prepared.path().to_path_buf();
 
+    if let Err(error) = discovery.check_cancelled("write_file") {
+        return error;
+    }
     let result = prepared.apply();
     if !result.is_error {
         with_file_journal_mut(
@@ -1153,8 +1206,42 @@ mod tests {
         );
     }
 
-    #[test]
-    fn execute_server_write_file_records_create_entry() {
+    #[tokio::test]
+    async fn stop_during_write_discovery_leaves_disk_and_journal_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("seed.txt"), "seed").unwrap();
+        let journal = Mutex::new(FileEditJournal::new(10));
+        let checkpoint = file_journal_checkpoint(&journal);
+        let token = tokio_util::sync::CancellationToken::new();
+        let args = json!({"path":"notes/new.txt","content":"new"});
+        let mut write = std::pin::pin!(execute_server_write_file(
+            dir.path(),
+            &args,
+            3,
+            &journal,
+            Some(&token)
+        ));
+        assert!(
+            futures_util::poll!(&mut write).is_pending(),
+            "missing parent should enter discovery"
+        );
+        token.cancel();
+        let result = write.await;
+        assert!(result.is_error);
+        assert_eq!(
+            serde_json::from_str::<Value>(&result.output).unwrap()["status"],
+            "cancelled"
+        );
+        assert!(!dir.path().join("notes").exists());
+        assert_eq!(file_journal_checkpoint(&journal), checkpoint);
+        let result = execute_server_write_file(dir.path(), &args, 3, &journal, None).await;
+        assert!(!result.is_error, "{}", result.output);
+        assert!(dir.path().join("notes/new.txt").is_file());
+        assert_eq!(journal.lock().unwrap().summary().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn execute_server_write_file_records_create_entry() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal = Mutex::new(FileEditJournal::new(10));
 
@@ -1163,7 +1250,9 @@ mod tests {
             &json!({"path": "note.txt", "content": "hello"}),
             3,
             &journal,
-        );
+            None,
+        )
+        .await;
 
         assert!(output.output.contains("Successfully wrote"));
         assert_eq!(
@@ -1184,8 +1273,8 @@ mod tests {
         assert_eq!(summary[0].2, EditType::Create);
     }
 
-    #[test]
-    fn execute_server_write_file_exact_noop_preserves_journal_checkpoint() {
+    #[tokio::test]
+    async fn execute_server_write_file_exact_noop_preserves_journal_checkpoint() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("note.txt"), "hello\n").expect("seed note");
         let journal = Mutex::new(FileEditJournal::new(10));
@@ -1196,7 +1285,9 @@ mod tests {
             &json!({"path": "note.txt", "content": "hello"}),
             3,
             &journal,
-        );
+            None,
+        )
+        .await;
 
         assert!(!output.is_error, "{output:?}");
         assert_eq!(file_journal_checkpoint(&journal), checkpoint);
@@ -1207,8 +1298,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn execute_server_multi_edit_dry_run_does_not_mutate_or_journal() {
+    #[tokio::test]
+    async fn execute_server_multi_edit_dry_run_does_not_mutate_or_journal() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("note.txt"), "alpha\n").expect("write note");
         let journal = Mutex::new(FileEditJournal::new(10));
@@ -1222,7 +1313,9 @@ mod tests {
             }),
             4,
             &journal,
-        );
+            None,
+        )
+        .await;
 
         assert!(output.output.contains("Dry run"));
         assert!(
@@ -1239,8 +1332,8 @@ mod tests {
         assert!(journal.lock().expect("journal").summary().is_empty());
     }
 
-    #[test]
-    fn execute_server_str_replace_accepts_per_entry_paths_and_journals_each_file() {
+    #[tokio::test]
+    async fn execute_server_str_replace_accepts_per_entry_paths_and_journals_each_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("a.txt"), "alpha\n").expect("write a");
         std::fs::write(dir.path().join("b.txt"), "bravo\n").expect("write b");
@@ -1256,7 +1349,9 @@ mod tests {
             }),
             9,
             &journal,
-        );
+            None,
+        )
+        .await;
 
         assert!(!output.is_error, "got: {}", output.output);
         assert_eq!(
@@ -1278,8 +1373,8 @@ mod tests {
         assert_eq!(journal.lock().expect("journal").summary().len(), 2);
     }
 
-    #[test]
-    fn execute_server_str_replace_honors_per_entry_override_over_top_level_path() {
+    #[tokio::test]
+    async fn execute_server_str_replace_honors_per_entry_override_over_top_level_path() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("a.txt"), "alpha\n").expect("write a");
         std::fs::write(dir.path().join("b.txt"), "bravo\n").expect("write b");
@@ -1296,7 +1391,9 @@ mod tests {
             }),
             10,
             &journal,
-        );
+            None,
+        )
+        .await;
 
         assert!(!output.is_error, "got: {}", output.output);
         assert_eq!(
@@ -1310,14 +1407,15 @@ mod tests {
         assert_eq!(journal.lock().expect("journal").summary().len(), 2);
     }
 
-    #[test]
-    fn execute_server_delete_file_records_delete_entry_only_on_success() {
+    #[tokio::test]
+    async fn execute_server_delete_file_records_delete_entry_only_on_success() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("note.txt"), "hello").expect("write note");
         let journal = Mutex::new(FileEditJournal::new(10));
 
         let output =
-            execute_server_delete_file(dir.path(), &json!({"path": "note.txt"}), 5, &journal);
+            execute_server_delete_file(dir.path(), &json!({"path": "note.txt"}), 5, &journal, None)
+                .await;
 
         assert!(output.output.contains("Successfully deleted"));
         assert_eq!(
@@ -1334,8 +1432,14 @@ mod tests {
         assert_eq!(summary[0].1, 5);
         assert_eq!(summary[0].2, EditType::Delete);
 
-        let failed =
-            execute_server_delete_file(dir.path(), &json!({"path": "missing.txt"}), 6, &journal);
+        let failed = execute_server_delete_file(
+            dir.path(),
+            &json!({"path": "missing.txt"}),
+            6,
+            &journal,
+            None,
+        )
+        .await;
         assert!(failed.output.contains("PATH_RESOLUTION_FAILED"));
         assert_eq!(journal.lock().expect("journal").summary().len(), 1);
     }

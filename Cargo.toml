@@ -32,7 +32,7 @@ exclude = ["vendor/crossterm"]
 resolver = "2"
 
 [workspace.package]
-version = "0.2.16"
+version = "0.2.17"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -84,7 +84,7 @@ regex = "1.12.2"
 reqwest = { version = "0.12.23", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots", "stream", "socks"] }
 serde = { version = "1.0.228", features = ["derive"] }
 # Requests can be serialized, replayed, and decoded by a separate Edge process.
-serde_json = { version = "1.0.145", features = ["float_roundtrip"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 serde_path_to_error = "0.1.20"
 serde_yaml_ng = "0.10.0"
 sha2 = "0.10.9"

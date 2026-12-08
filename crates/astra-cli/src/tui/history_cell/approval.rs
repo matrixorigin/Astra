@@ -27,8 +27,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::HistoryCell;
+use crate::cli::cli_config::cli_formatting::humanize_tool_name;
 use crate::tui::approval::ButtonRow;
-use crate::tui::history_cell::tool::humanize_tool_name;
 use crate::tui::turn_event::TurnEvent;
 
 /// Issue #326 P3 / R1 Major 7: pick the most-alarming colour

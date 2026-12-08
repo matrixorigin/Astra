@@ -8,7 +8,7 @@
 //!
 //! | Method | Purpose |
 //! |--------|---------|
-//! | `enrich_snapshot()` | Add live alerts/circuit state without rewriting canonical feedback |
+//! | `enrich_snapshot()` | Add live alerts without rewriting canonical feedback |
 //! | `local_reflect_from_snapshot()` | Local reflect text from the authoritative runtime snapshot |
 //! | `build_live_metrics()` | Return a pure-data `LiveMetrics` struct |
 //!
@@ -26,8 +26,8 @@
 
 use astra_core::ObservationFacet;
 use astra_turn_core::introspect::{
-    CircuitBreakerSnapshot, IntrospectSnapshot, prompt_cache_fresh_input_tokens,
-    prompt_cache_read_share_pct, prompt_cache_stable_prefix_tokens, turn_budget_label,
+    IntrospectSnapshot, prompt_cache_fresh_input_tokens, prompt_cache_read_share_pct,
+    prompt_cache_stable_prefix_tokens, turn_budget_label,
 };
 
 use super::providers::{LiveRuntimeProvider, SessionStateProvider};
@@ -59,8 +59,6 @@ pub struct LiveMetrics {
     pub turns_remaining: u32,
     pub budget_max: u32,
     pub circuit_breaker_state: String,
-    pub circuit_breaker_failures: u64,
-    pub circuit_breaker_consecutive_failures: u64,
     pub phase_label: &'static str,
     pub alerts: Vec<String>,
 }
@@ -95,8 +93,6 @@ impl InspectionService<'_> {
             turns_remaining: self.session.remaining_turns(),
             budget_max: self.session.max_turns(),
             circuit_breaker_state: cb_state.to_string(),
-            circuit_breaker_failures: 0,             // filled by caller
-            circuit_breaker_consecutive_failures: 0, // filled by caller
             phase_label: self.session.current_phase_label(),
             alerts,
         }
@@ -111,16 +107,6 @@ impl InspectionService<'_> {
     pub fn enrich_snapshot(&self, snapshot: &mut IntrospectSnapshot) {
         let metrics = self.build_live_metrics();
         snapshot.alerts.extend(metrics.alerts);
-
-        // Circuit breaker enrichment (only if caller didn't already set it).
-        if snapshot.circuit_breaker.is_none() {
-            snapshot.circuit_breaker = Some(CircuitBreakerSnapshot {
-                state: metrics.circuit_breaker_state,
-                failure_count: metrics.circuit_breaker_failures,
-                success_count: 0,
-                consecutive_failures: metrics.circuit_breaker_consecutive_failures,
-            });
-        }
     }
 }
 
@@ -193,6 +179,9 @@ pub fn local_reflect_from_snapshot(
             if !snapshot.alerts.is_empty() {
                 lines.push(format!("alerts: {}", snapshot.alerts.join(", ")));
             }
+            if let Some(state) = &snapshot.stall_state.loop_guard_state {
+                lines.push(format!("loop_guard: {state}"));
+            }
             if let Some(ref cb) = snapshot.circuit_breaker {
                 lines.push(format!("circuit_breaker: {}", cb.state));
             }
@@ -219,6 +208,9 @@ pub fn local_reflect_from_snapshot(
         }
 
         ObservationFacet::Stall => {
+            if let Some(state) = &snapshot.stall_state.loop_guard_state {
+                lines.push(format!("loop_guard: {state}"));
+            }
             if let Some(ref cb) = snapshot.circuit_breaker {
                 lines.push(format!(
                     "circuit_breaker: {} consecutive_failures={}",
@@ -266,7 +258,7 @@ mod tests {
     use super::*;
     use crate::turn::agentic_loop::host::{self, AgenticLoopState};
     use crate::turn::local_provider::LocalSessionProvider;
-    use astra_turn_core::introspect::IntrospectSnapshot;
+    use astra_turn_core::introspect::{CircuitBreakerSnapshot, IntrospectSnapshot};
 
     fn sample_frame(
         session_turn: u32,
@@ -361,7 +353,7 @@ mod tests {
             let mut snapshot = IntrospectSnapshot::default();
             svc.enrich_snapshot(&mut snapshot);
             assert!(snapshot.runtime_feedback.is_none());
-            assert!(snapshot.circuit_breaker.is_some());
+            assert!(snapshot.circuit_breaker.is_none());
         });
     }
 
@@ -462,7 +454,7 @@ mod tests {
 
     #[test]
     fn local_reflect_from_snapshot_stall() {
-        let snapshot = IntrospectSnapshot {
+        let mut snapshot = IntrospectSnapshot {
             circuit_breaker: Some(CircuitBreakerSnapshot {
                 state: "tripped".to_string(),
                 failure_count: 1,
@@ -474,5 +466,10 @@ mod tests {
         let summary = local_reflect_from_snapshot(&snapshot, ObservationFacet::Stall);
         assert!(summary.contains("circuit_breaker: tripped"));
         assert!(summary.contains("consecutive_failures=5"));
+        snapshot.circuit_breaker = None;
+        snapshot.stall_state.loop_guard_state = Some("recovering".into());
+        let summary = local_reflect_from_snapshot(&snapshot, ObservationFacet::Stall);
+        assert!(summary.contains("loop_guard: recovering"));
+        assert!(!summary.contains("failures"));
     }
 }

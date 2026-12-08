@@ -287,6 +287,136 @@ fn changed_bytes_arguments_name_or_attribution_are_not_duplicates() {
     }
 }
 
+fn duplicate_artifact_session(count: usize) -> Vec<Value> {
+    use astra_turn_core::tool_result_storage as storage;
+    let content = format!(
+        "<tool-result-window>\n{}\n</tool-result-window>",
+        "evidence ".repeat(4000)
+    );
+    let mut messages = duplicate_session("introspect", count, &content);
+    for index in 0..count {
+        let id = format!("c{index}");
+        messages[2 + index * 2]["tool_calls"][0]
+            [astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD] =
+            json!(format!("provider-{index}"));
+        let result = &mut messages[3 + index * 2];
+        storage::mark_tool_result_run_id(result, Some("run-1")).unwrap();
+        let artifact =
+            storage::prepare_tool_result_for_compaction("run-1", &id, "introspect", &content)
+                .unwrap();
+        storage::mark_tool_result_artifact_descriptor(result, Some(&artifact.descriptor)).unwrap();
+    }
+    messages
+}
+
+#[test]
+fn duplicate_artifact_bodies_keep_each_recovery_descriptor_and_valid_link() {
+    use astra_turn_core::compression_types::duplicate_output_targets;
+    use astra_turn_core::tool_result_storage::tool_result_artifact_descriptor;
+    let original = duplicate_artifact_session(3);
+    let mut messages = original.clone();
+    let outcome = CompactionEngine::aggressive_pipeline()
+        .compress_if_needed(&mut messages, &budget(64_000, 60_000));
+    assert!(outcome.total_tokens_freed > 0);
+    assert_eq!(messages[7], original[7]);
+    for index in [3, 5] {
+        assert_eq!(duplicate_output_targets(&messages)[index], Some(7));
+        assert_eq!(
+            tool_result_artifact_descriptor(&messages[index]),
+            tool_result_artifact_descriptor(&original[index])
+        );
+    }
+    assert_tool_pairs_closed(&messages);
+    let mut corrupted = messages.clone();
+    corrupted[7]["content"] = json!("altered target");
+    assert_eq!(duplicate_output_targets(&corrupted)[3], None);
+    assert_eq!(duplicate_output_targets(&corrupted)[5], None);
+    let mut missing_target = messages.clone();
+    missing_target.truncate(6);
+    let descriptor = tool_result_artifact_descriptor(&missing_target[3]).unwrap();
+    let handle =
+        astra_turn_core::tool_result_storage::session_tool_result_artifact_uri_for_descriptor(
+            &descriptor,
+        );
+    for broken in [corrupted, missing_target] {
+        let recovered = astra_turn_core::prompt_facing::sanitize_canonical_continuation_messages_with_turn_semantics(broken).unwrap();
+        let source = recovered
+            .iter()
+            .find(|message| message["tool_call_id"] == "c0")
+            .unwrap();
+        assert!(source["content"].as_str().unwrap().contains(&handle));
+        assert!(
+            source["content"]
+                .as_str()
+                .unwrap()
+                .contains("unavailable in this context")
+        );
+        assert!(source.get("_astra_duplicate_output_call_id").is_none());
+    }
+    let restored = astra_turn_core::prompt_facing::sanitize_canonical_continuation_messages_with_turn_semantics(messages).unwrap();
+    let references = duplicate_output_targets(&restored);
+    assert_eq!(references.iter().flatten().count(), 2);
+    assert_eq!(
+        restored
+            .iter()
+            .filter(|m| m["content"] == original[7]["content"])
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn duplicate_artifact_bodies_reject_different_evidence_or_untrusted_attribution() {
+    let original = duplicate_artifact_session(2);
+    let descriptor = astra_turn_core::tool_result_storage::TOOL_RESULT_ARTIFACT_DESCRIPTOR_FIELD;
+    let provider_id = astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD;
+    let mut variants = Vec::new();
+    let mut changed = original.clone();
+    changed[5]["content"] = json!("changed result".repeat(2500));
+    variants.push(changed);
+    let mut changed = original.clone();
+    changed[5][descriptor]["content_sha256"] = json!("b".repeat(64));
+    variants.push(changed);
+    let mut changed = original.clone();
+    changed[5][descriptor]["call_id"] = json!("another-call");
+    variants.push(changed);
+    let mut changed = original.clone();
+    changed[5]["_astra_tool_result_run_id"] = json!("another-run");
+    changed[5][descriptor]["run_id"] = json!("another-run");
+    variants.push(changed);
+    let mut changed = original.clone();
+    changed[5]["is_error"] = json!(true);
+    variants.push(changed);
+    let mut changed = original.clone();
+    changed[4]["tool_calls"][0][provider_id] = json!(" invalid ");
+    variants.push(changed);
+    let mut changed = original.clone();
+    changed[4]["tool_calls"][0]["function"]["arguments"] = json!("{\"offset\":1}");
+    variants.push(changed);
+    let mut changed = original.clone();
+    changed.push(json!({"role":"tool", "tool_call_id":"orphan", "content":"unknown"}));
+    variants.push(changed);
+    let mut changed = original.clone();
+    let mut alias = changed[2]["tool_calls"][0].clone();
+    alias["id"] = json!("extra-call");
+    alias["function"]["name"] = json!("other_tool");
+    changed[2]["tool_calls"].as_array_mut().unwrap().push(alias);
+    changed.insert(4, tool_result("extra-call", "other evidence"));
+    variants.push(changed);
+    let mut changed = original.clone();
+    for index in [3, 5] {
+        changed[index]["content"] = json!("same projection, not the persisted bytes".repeat(1000));
+    }
+    variants.push(changed);
+    for original in variants {
+        let mut messages = original.clone();
+        let outcome = CompactionEngine::aggressive_pipeline()
+            .compress_if_needed(&mut messages, &budget(64_000, 60_000));
+        assert_eq!(outcome.total_tokens_freed, 0);
+        assert_eq!(messages, original);
+    }
+}
+
 #[test]
 fn duplicate_result_missing_ids_future_calls_and_structured_payloads_are_not_deduplicated() {
     let original = duplicate_session("read_file", 2, &"observation\n".repeat(200));
@@ -359,6 +489,21 @@ fn references_must_save_bytes_and_tokens_even_with_long_call_ids() {
         .compress_if_needed(&mut messages, &budget(64_000, 35_200));
     assert_eq!(messages, original);
     assert_eq!(outcome.total_tokens_freed, 0);
+
+    for long_id in ["p".repeat(512), "\"\\".repeat(256)] {
+        let mut messages = duplicate_session("custom", 2, &"observation".repeat(30));
+        let provider_id = astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD;
+        messages[2]["tool_calls"][0][provider_id] = json!("source");
+        messages[4]["tool_calls"][0][provider_id] = json!(long_id);
+        let original = messages.clone();
+        let outcome = CompactionEngine::default_pipeline_for(64_000)
+            .compress_if_needed(&mut messages, &budget(64_000, 35_200));
+        assert_eq!(
+            messages, original,
+            "the provider-visible notice would cost more"
+        );
+        assert_eq!(outcome.total_tokens_freed, 0);
+    }
 }
 
 #[test]
@@ -529,6 +674,19 @@ fn canonical_projection_cannot_upgrade_invalid_duplicate_references() {
     CompactionEngine::aggressive_pipeline()
         .compress_if_needed(&mut messages, &budget(64_000, 64_001));
     assert_eq!(messages[3]["_astra_duplicate_output_call_id"], "c1");
+    let mut missing_target = messages.clone();
+    missing_target.truncate(4);
+    let projected =
+        sanitize_canonical_turn_delta_with_turn_semantics(missing_target, false).unwrap();
+    let source = projected
+        .iter()
+        .find(|message| message["tool_call_id"] == "c0")
+        .unwrap();
+    assert_eq!(
+        source["content"],
+        "The referenced duplicate output is unavailable in this context."
+    );
+    assert!(source.get("_astra_duplicate_output_call_id").is_none());
     messages[5]["_synthetic"] = json!(false);
     for (pointer, value) in [
         ("/3/provider_binding", json!("different owner")),

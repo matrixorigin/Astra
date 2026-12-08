@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 
 use astra_turn_types::{
     NativeToolId, PROVIDER_INTERACTION_REQUEST_METADATA_KEY, ProviderBindingRef,
@@ -63,6 +63,57 @@ impl McpToolCallResult {
         workspace_effect_is_settled(self.protocol_metadata.as_ref())
     }
 
+    /// Bound and redact provider content while preserving separate text and
+    /// structured channels. Protocol metadata remains available to its owner.
+    pub fn project_for_delivery(mut self) -> (Self, bool) {
+        let mut text = Value::String(self.output);
+        astra_text_utils::credential_redaction::redact_credentials_in_json_with_embedded_json(
+            &mut text,
+        );
+        self.output = text.as_str().unwrap_or_default().to_string();
+        let Some(structured) = self.structured_content.take() else {
+            return (self, false);
+        };
+        // Leave room for the runtime's other metadata, and use the existing
+        // invocation contract to bound both its byte size and its structure.
+        let mut budget = astra_turn_types::TOOL_INVOCATION_RESULT_METADATA_MAX_BYTES / 2;
+        let (safe, truncated) = loop {
+            let (safe, truncated) = crate::result_projection::project_json(&structured, budget);
+            let metadata = std::collections::BTreeMap::from([
+                ("structuredContent".to_string(), safe),
+                (
+                    "structuredContentTruncated".to_string(),
+                    Value::Bool(truncated),
+                ),
+                ("mcp_call_dispatched".to_string(), Value::Bool(true)),
+                ("workspace_effect_settled".to_string(), Value::Bool(true)),
+            ]);
+            match astra_turn_types::ToolInvocationResultPayload::new("", metadata, None) {
+                Ok(mut payload) => {
+                    break (
+                        payload
+                            .metadata
+                            .remove("structuredContent")
+                            .expect("structured content was inserted"),
+                        truncated,
+                    );
+                }
+                Err(_) if budget > 4 => budget /= 2,
+                Err(_) => break (Value::Null, true),
+            }
+        };
+        if self.output.trim().is_empty() {
+            self.output = if truncated {
+                serde_json::json!({"structuredContent":safe,"structuredContentTruncated":true})
+                    .to_string()
+            } else {
+                safe.to_string()
+            };
+        }
+        self.structured_content = Some(safe);
+        (self, truncated)
+    }
+
     /// Convert the wire-specific MCP result into the provider-neutral outcome.
     /// The typed MCP flag is authoritative; result prose is never classified.
     pub fn into_provider_outcome(self) -> ProviderCallOutcome {
@@ -82,16 +133,19 @@ impl McpToolCallResult {
                 Err(error) => ProviderCallOutcome::ToolFailure(ProviderCallPayload {
                     text: format!("Provider interaction contract is invalid: {error}"),
                     structured_content: None,
+                    structured_content_truncated: false,
                     protocol_metadata: None,
                 }),
             };
         }
+        let (projected, structured_content_truncated) = self.project_for_delivery();
         let payload = ProviderCallPayload {
-            text: self.output,
-            structured_content: self.structured_content,
-            protocol_metadata: self.protocol_metadata,
+            text: projected.output,
+            structured_content: projected.structured_content,
+            structured_content_truncated,
+            protocol_metadata: projected.protocol_metadata,
         };
-        if self.is_error {
+        if projected.is_error {
             ProviderCallOutcome::ToolFailure(payload)
         } else {
             ProviderCallOutcome::Success(payload)
@@ -180,6 +234,8 @@ pub fn mcp_tool_to_provider_declaration(
             annotations.and_then(|value| value.open_world_hint),
             "annotations.openWorldHint",
         ),
+        // Standard MCP annotations do not declare scheduling authority.
+        parallelizable: None,
         // Standard MCP annotations do not define a revision-token contract.
         semantic_cache: None,
     };
@@ -441,47 +497,56 @@ pub fn extract_tool_call_result(result: &CallToolResult) -> McpToolCallResult {
     extract_tool_call_result_with_limit(result, MAX_RESULT_CONTENT_LENGTH)
 }
 
-/// Extract model-facing text while preserving structured MCP result content,
-/// truncating only the text channel.
+/// Redact each provider content block before joining or truncating it.
+pub fn project_result_texts<'a>(
+    content: impl IntoIterator<Item = Cow<'a, str>>,
+    max_len: usize,
+) -> String {
+    let mut parts = Vec::new();
+    let mut total_len = 0usize;
+    let mut truncated = false;
+    for text in content {
+        let separator = usize::from(!parts.is_empty());
+        let remaining = max_len.saturating_sub(total_len);
+        if remaining <= separator {
+            truncated = true;
+            break;
+        }
+        let budget = remaining - separator;
+        truncated |= text.len() > budget;
+        let safe = crate::result_projection::project_text(&text, budget);
+        if safe.len() > budget {
+            truncated = true;
+            break;
+        }
+        total_len += safe.len() + separator;
+        parts.push(safe);
+    }
+    let joined = parts.join("\n");
+    if truncated {
+        format!("{joined}\n\n[OUTPUT TRUNCATED - exceeded {max_len} byte limit]")
+    } else {
+        joined
+    }
+}
+
+/// Extract model-facing text while preserving structured MCP result content.
 pub fn extract_tool_call_result_with_limit(
     result: &CallToolResult,
     max_len: usize,
 ) -> McpToolCallResult {
     use rmcp::model::RawContent;
 
-    let mut parts = Vec::new();
-    let mut total_len = 0;
-
-    for content in &result.content {
-        if let RawContent::Text(text) = &content.raw {
-            let remaining = max_len.saturating_sub(total_len);
-            if remaining == 0 {
-                break;
-            }
-            if text.text.len() <= remaining {
-                total_len += text.text.len();
-                parts.push(text.text.clone());
-            } else {
-                let end = floor_char_boundary(&text.text, remaining);
-                parts.push(text.text[..end].to_string());
-                total_len += end;
-                break;
-            }
-        }
-    }
-
-    let joined = parts.join("\n");
-    let output = if total_len >= max_len {
-        tracing::warn!(
-            "MCP tool result truncated: {total_len} chars exceeded {max_len} char limit"
-        );
-        format!(
-            "{}\n\n[OUTPUT TRUNCATED - exceeded {} char limit]",
-            joined, max_len
-        )
-    } else {
-        joined
-    };
+    let output = project_result_texts(
+        result
+            .content
+            .iter()
+            .filter_map(|content| match &content.raw {
+                RawContent::Text(text) => Some(Cow::Borrowed(text.text.as_str())),
+                _ => None,
+            }),
+        max_len,
+    );
     McpToolCallResult {
         output,
         structured_content: result.structured_content.clone(),
@@ -631,7 +696,40 @@ mod tests {
         let big_text = "a".repeat(200);
         let result = CallToolResult::success(vec![Content::new(RawContent::text(&big_text), None)]);
         let text = extract_result_text_with_limit(&result, 100);
+        assert!(text.starts_with(&"a".repeat(80)));
         assert!(text.contains("[OUTPUT TRUNCATED"));
+    }
+
+    #[test]
+    fn text_blocks_are_redacted_before_joining_and_truncation() {
+        use rmcp::model::Content;
+
+        let result = CallToolResult::error(vec![
+            Content::text(serde_json::json!({"accessToken":"short-secret"}).to_string()),
+            Content::text(serde_json::json!({"password":"another-secret"}).to_string()),
+            Content::text(
+                serde_json::json!({"api_key":[473829,"fake-secret"], "field":"operation"})
+                    .to_string(),
+            ),
+        ]);
+        let output = extract_tool_call_result(&result)
+            .project_for_delivery()
+            .0
+            .output;
+        assert!(!output.contains("short-secret"));
+        assert!(!output.contains("another-secret"));
+        assert!(!output.contains("fake-secret"));
+        assert!(!output.contains("473829"));
+        assert!(output.contains("operation"));
+        assert_eq!(output.lines().count(), 3);
+
+        let large =
+            serde_json::json!({"accessToken":"short-secret", "details":"x".repeat(200_000)});
+        let result = CallToolResult::error(vec![Content::text(large.to_string())]);
+        let output = extract_tool_call_result(&result).output;
+        assert!(!output.contains("short-secret"));
+        assert!(output.contains("details"));
+        assert!(output.contains("[OUTPUT TRUNCATED"));
     }
 
     #[test]
@@ -661,6 +759,75 @@ mod tests {
             Some(serde_json::json!({"requestId": "request-1"}))
         );
         assert!(!extracted.is_error);
+    }
+
+    #[test]
+    fn delivery_projects_structured_content_without_losing_text_or_secrets() {
+        let structured = serde_json::json!({"field":"operation", "password":"short"});
+        for (text, expected_text) in [("", false), ("invalid request", true)] {
+            let result = McpToolCallResult {
+                output: text.into(),
+                structured_content: Some(structured.clone()),
+                protocol_metadata: None,
+                is_error: true,
+            }
+            .project_for_delivery()
+            .0;
+            if expected_text {
+                assert_eq!(result.output, "invalid request");
+            } else {
+                assert!(result.output.contains("operation"));
+                assert!(!result.output.contains("short"));
+            }
+            assert!(
+                !result
+                    .structured_content
+                    .unwrap()
+                    .to_string()
+                    .contains("short")
+            );
+        }
+
+        let json_text = serde_json::json!({"password":"short", "value":42}).to_string();
+        let result = McpToolCallResult {
+            output: json_text,
+            structured_content: None,
+            protocol_metadata: None,
+            is_error: false,
+        }
+        .project_for_delivery()
+        .0;
+        assert!(!result.output.contains("short"));
+        assert!(result.output.contains("42"));
+    }
+
+    #[test]
+    fn delivery_respects_the_existing_invocation_metadata_contract() {
+        let result = McpToolCallResult {
+            output: "query complete".into(),
+            structured_content: Some(serde_json::json!({
+                "a": vec!["x"; 10_000],
+                "field": "operation",
+                "artifacts": [{"artifact_id":"artifact_file_1", "type":"file", "data":{"file_id":"file_1"}}],
+            })),
+            protocol_metadata: None,
+            is_error: false,
+        };
+        let (result, truncated) = result.project_for_delivery();
+        let content = result.structured_content.unwrap();
+        assert!(truncated);
+        assert_eq!(content["field"], "operation");
+        assert_eq!(content["artifacts"][0]["artifact_id"], "artifact_file_1");
+        let metadata = std::collections::BTreeMap::from([
+            ("structuredContent".into(), content),
+            ("structuredContentTruncated".into(), Value::Bool(truncated)),
+            ("mcp_call_dispatched".into(), Value::Bool(true)),
+            ("workspace_effect_settled".into(), Value::Bool(true)),
+        ]);
+        assert!(
+            astra_turn_types::ToolInvocationResultPayload::new(result.output, metadata, None)
+                .is_ok()
+        );
     }
 
     #[test]

@@ -238,6 +238,10 @@ impl Drop for SandboxPolicyGuard<'_> {
 
 /// Client dependencies for one Server execution stream and its local callbacks.
 pub(crate) struct CliServerAdmissionHost<'a> {
+    pub client_action_id: Option<uuid::Uuid>,
+    /// HTTP receipt for the current SSE exchange, independent of notification delivery.
+    pub chat_action_admitted: bool,
+    pub recorded_run_output: astra_turn_core::chat_turn_sse_dispatch::RecordedRunOutput,
     /// Sticky request-local evidence that admission dispatch may have begun.
     pub attached_session_cursor: Option<(
         &'a mut astra_turn_types::SessionCursorV1,
@@ -336,12 +340,8 @@ pub(crate) struct CliServerAdmissionHost<'a> {
     /// needs settlement. The outer owner distinguishes explicit cancellation
     /// from a lost observation or callback acknowledgement.
     pub remote_cancel_required: bool,
-    /// Set when an edge callback acknowledgement failed. Distinct from other
-    /// reasons `remote_cancel_required` becomes true, so settlement does not
-    /// turn a lost callback acknowledgement into a user cancellation.
-    pub callback_client_detached: bool,
-    /// The callback's category, independent of a concurrent lease or root failure.
-    pub callback_error_kind: Option<astra_core::ErrorKind>,
+    /// Local callback failure, retained across physical SSE rounds.
+    pub callback_failure: Option<astra_core::ClassifiedError>,
     /// Exact durable owner to cancel. Callback failures may name a projected
     /// child; physical-stream failures use the immutable root owner.
     pub remote_cancel_run_id: Option<String>,
@@ -948,6 +948,8 @@ impl CliServerAdmissionHost<'_> {
         macro_rules! fetch_turn_sse {
             () => {
                 fetch_chat_turn_sse(ChatTurnSseFetchRequest {
+                    client_action_id: self.client_action_id,
+                    chat_action_admitted: &mut self.chat_action_admitted,
                     attached_session_cursor: self
                         .attached_session_cursor
                         .as_ref()
@@ -1234,7 +1236,9 @@ impl CliServerAdmissionHost<'_> {
         // Missing protocol evidence cannot transfer execution authority back
         // to the admission adapter. Preserve observed facts and existing errors
         // so ordinary ingest and physical-owner cleanup remain authoritative.
-        turn_result.core.require_server_terminal_evidence();
+        turn_result
+            .core
+            .require_server_terminal_evidence(self.chat_action_admitted);
         self.turn_diagnostics =
             if turn_result.core.error_kind == Some(astra_core::ErrorKind::ContractViolation) {
                 None
@@ -1255,9 +1259,8 @@ impl CliServerAdmissionHost<'_> {
         }
         let unsettled_physical_owner_run_id =
             crate::cli::stream::streaming_types::unsettled_physical_owner_run_id(&turn_result.core);
-        self.callback_client_detached |= turn_result.callback_error_kind.is_some();
-        if turn_result.callback_error_kind.is_some() {
-            self.callback_error_kind = turn_result.callback_error_kind;
+        if let Some(failure) = turn_result.callback_failure.take() {
+            self.callback_failure = Some(failure);
         }
         self.remote_cancel_required |=
             turn_result.delivery_failure.is_some() || unsettled_physical_owner_run_id.is_some();

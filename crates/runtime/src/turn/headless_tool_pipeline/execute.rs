@@ -12,6 +12,20 @@ use astra_turn_core::headless_tool_postprocess::{
 use astra_turn_core::headless_tool_stderr_lines::headless_stderr_resource_limit_observed;
 use astra_turn_core::hydrate_reflect::hydrate_reflect_placeholder_if_needed;
 
+// Observe the provider future itself, independently of sibling completion and
+// subsequent serial projection. Tokio's clock also permits deterministic tests.
+pub(super) async fn measure_execution<F: std::future::Future>(
+    future: F,
+) -> (F::Output, Instant, Instant) {
+    let started = tokio::time::Instant::now();
+    let value = future.await;
+    (
+        value,
+        started.into_std(),
+        tokio::time::Instant::now().into_std(),
+    )
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum HeadlessInvocationScope<'a> {
     Durable {
@@ -63,6 +77,7 @@ pub(crate) async fn execute_tool_pure(
     runtime_control_kind: Option<
         astra_turn_core::tool::deferred_activation::RuntimeControlInvocationKind,
     >,
+    batch: Option<&mut crate::server::runtime_tool_executor::ConcurrentToolDispatch>,
 ) -> crate::server::runtime_tool_executor::RuntimeToolDispatchControl {
     let mut dispatch_control =
         crate::server::runtime_tool_executor::RuntimeToolDispatchControl::Continue;
@@ -90,6 +105,7 @@ pub(crate) async fn execute_tool_pure(
                             runtime_control_kind,
                             false,
                             None,
+                            batch,
                         )
                         .await;
                     dispatch_control = deferred.dispatch_control;
@@ -136,7 +152,7 @@ pub(crate) async fn execute_tool_pure(
     dispatch_control
 }
 
-fn apply_runtime_tool_result(
+pub(super) fn apply_runtime_tool_result(
     execution: &mut super::HeadlessResolvedExecution,
     result: astra_tools::ToolResult,
 ) {
@@ -359,6 +375,34 @@ pub(super) use astra_tools::execution_outcome::{
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn parallel_call_timings_exclude_a_delayed_sibling() {
+        let (fast_done, completed) = tokio::sync::oneshot::channel();
+        let (release, delayed) = tokio::sync::oneshot::channel();
+        let fast = super::measure_execution(async {
+            fast_done.send(()).unwrap();
+        });
+        let slow = super::measure_execution(async {
+            delayed.await.unwrap();
+        });
+        let driver = async {
+            completed.await.unwrap();
+            tokio::time::advance(std::time::Duration::from_millis(400)).await;
+            release.send(()).unwrap();
+        };
+        let (((), fast_start, fast_end), ((), slow_start, slow_end), ()) =
+            tokio::join!(fast, slow, driver);
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert_eq!(
+            fast_end.duration_since(fast_start),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            slow_end.duration_since(slow_start),
+            std::time::Duration::from_millis(400)
+        );
+    }
+
     use super::*;
 
     use serde_json::{Map, Value, json};
@@ -617,7 +661,6 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         } = permitted;
 
         self.begin_execution_trace(&execution, idem_key.as_ref());
-        let tool_start = Instant::now();
         let delegation_model_admission = self
             .ctx
             .delegation_model_admissions
@@ -627,7 +670,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             .runtime_control_calls_by_id
             .get(&execution.id)
             .copied();
-        let dispatch_control = execute_tool_pure(
+        let (dispatch_control, tool_start, tool_finished) = measure_execution(execute_tool_pure(
             &mut execution,
             self.ctx.runtime_tool_executor,
             self.ctx.api,
@@ -642,10 +685,12 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             self.ctx.session_turn,
             !self.ctx.edge_tool_round.is_empty(),
             runtime_control_kind,
-        )
+            None,
+        ))
         .await;
 
-        let mut executed = self.postprocess_execution(execution, idem_key, tool_start);
+        let mut executed =
+            self.postprocess_execution(execution, idem_key, tool_start, tool_finished);
         executed.pre_tool_context = pre_tool_context;
         (executed, dispatch_control)
     }
@@ -677,6 +722,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         mut execution: super::HeadlessResolvedExecution,
         idem_key: Option<IdempotencyKey>,
         tool_start: Instant,
+        tool_finished: Instant,
     ) -> ExecutedExecution {
         // TurnGuard/ToolHealth compute result fingerprints before the durable
         // record pass.  Feed them the same executor-boundary value that the
@@ -744,6 +790,21 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                 }
             },
         );
+        if is_err
+            && !outcome_unknown
+            && source_error_kind != Some(astra_core::ErrorKind::ToolOutcomeUnknown)
+            && !source_recovery_evidence.as_ref().is_some_and(|evidence| {
+                evidence.cause == astra_core::ToolFailureCause::OutcomeUnknown
+            })
+            && execution
+                .tool_result_fields
+                .as_ref()
+                .and_then(|fields| fields.get("side_effects_maybe"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            advisories.push("This failed call may have produced partial effects. Check the provider state before repeating a state-changing action.".to_string());
+        }
         // A known nonzero command exit stays an error in the tool response and
         // journal, but supplies no evidence that the shell surface is unhealthy.
         let observed_shell_exit = is_err
@@ -767,7 +828,9 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         let executed_ms = if execution.is_edge_tool && execution.edge_duration_ms > 0 {
             execution.edge_duration_ms
         } else {
-            tool_start.elapsed().as_millis() as u64
+            tool_finished
+                .saturating_duration_since(tool_start)
+                .as_millis() as u64
         };
 
         if !observed_shell_exit {
@@ -810,7 +873,18 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             );
         }
 
+        let start_offset_ms = if execution.is_edge_tool {
+            None
+        } else {
+            self.ctx
+                .turn_start
+                .and_then(|start| tool_start.checked_duration_since(start))
+                .map(|offset| offset.as_millis() as u64)
+        };
         ExecutedExecution {
+            start_offset_ms,
+            batch_id: None,
+            parallel: None,
             execution,
             idem_key,
             pre_tool_context: None,

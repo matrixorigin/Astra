@@ -334,6 +334,7 @@ struct ProviderToolClaims {
     destructive: Option<ProviderClaim<bool>>,
     idempotent: Option<ProviderClaim<bool>>,
     open_world: Option<ProviderClaim<bool>>,
+    parallelizable: Option<ProviderClaim<bool>>,
 }
 ```
 
@@ -428,6 +429,49 @@ struct ResolvedInvocationPolicy {
     result_projection: ResultProjectionPolicy,
 }
 ```
+
+A trusted optional `parallelizable` claim controls scheduling independently of
+effect, approval, idempotency and caching. `true` admits concurrent dispatch;
+`false` requires serial dispatch. Absence or insufficient trust preserves the
+existing effect-derived baseline (trusted read-only tools parallel, others
+serial). Existing `parallel_read_only` snapshots keep their identity and meaning;
+explicit opt-in resolves to `parallel` without relabeling a mutating tool.
+Enable opt-in declarations only after all resolved-snapshot consumers support
+`parallel`; older readers do not recognize that new enum value. Snapshots without
+the claim retain their existing wire representation.
+
+Agent Binding MCP carries this capability in the existing tool
+`metadata.parallelizable` boolean. Invalid values, including explicit null, are
+rejected at discovery. Only the host-authorized binding resolver trusts this
+metadata; ordinary MCP hints cannot grant scheduling authority. The same resolver
+handles initial inventory and lazy capability descriptions. Older Astra versions
+ignore the new metadata and retain their existing serial scheduling for writes.
+The runtime's parallel record describes an observed concurrent dispatch batch,
+not a guarantee of simultaneous progress inside a provider or across resource
+limits. Several calls in one model round do not establish parallel execution and
+do not justify coaching the model that parallel execution occurred.
+
+The dispatcher counts permitted, pending Server calls against the remaining
+turn budget before executing a batch. Exact matched, already-observed Edge calls
+are charged once before any new Server admission, independently of proposal order
+or serial/concurrent partitioning; recording them does not charge them again.
+Consistent producer evidence that execution never started does not spend a slot;
+uncertain outcomes still do. Matching uses the already-validated call identity,
+without decoding arguments again or scanning a Server-only round.
+Preparation-stage validation and permission rejections do not reserve a slot.
+Observed Edge results retain their historical facts even if they exceed the budget.
+Execution groups reuse the dispatch action identity: concurrent Server siblings
+share a `batch_id`, while serial dispatch boundaries have distinct identities.
+The existing transport dispatch facts determine which concurrent candidates
+actually entered execution: pre-dispatch schema rejection is not a batch member,
+and a lone dispatched sibling is not recorded as parallel. Projections join
+members by dispatch identity even when another receipt separates them in record order.
+`round` groups model proposals independently of execution ordering. Edge overlap
+without execution evidence remains unknown and cannot establish verification
+precedence over a same-round workspace mutation. CLI exports and digest JSON
+preserve that uncertainty (`parallel: null`) rather than inferring concurrency
+from group size. Start offsets and durations are captured around each provider
+future, before waiting for siblings or recording results.
 
 Batching, permission, retry, semantic caching, execution, and recording consume
 this one object. Derived booleans such as `is_read_only`, `parallelizable`, and
@@ -560,7 +604,28 @@ body consumption, so a cache optimization cannot inherit the provider tool's
 execution timeout. Its timeout is side-effect-free and therefore certain. In
 contrast, transport failure after a real tool request may have been sent is
 `OutcomeUnknown`; an explicit JSON-RPC provider error remains an acknowledged
-failure. Retry policy must preserve that distinction.
+failure, but does not prove that an effectful tool made no changes. MCP's CLI,
+Server, and Agent Binding paths preserve the correlated code and a bounded,
+redacted provider message and error data. Oversized JSON fields are clipped or
+omitted with an explicit notice; small independent fields are considered before
+larger siblings. Structured content is bounded against the existing invocation
+metadata contract, leaving room for runtime facts. Array projections keep the
+original positions and explicitly mark omitted elements. High-confidence
+credential fields are redacted even when their values are numeric. Manageable
+JSON text is decoded before projection; if oversized or malformed text cannot be
+decoded, a suffix that may conceal a credential is omitted explicitly. JSON
+with duplicate object keys is conservatively normalized to its sanitized
+last-value view so overwritten values cannot bypass redaction; unrelated
+fields remain available. Other text previews retain safe content, including
+ordinary log lines.
+Model-visible MCP results include both text and structured content when they
+differ; truncated structured content is marked. CLI callbacks carry extracted
+execution facts rather than unused raw protocol metadata. Partial-effect guidance
+is runtime-owned and does not modify the provider result. Invalid parameters are
+classified as such; a missing RPC method and unknown provider codes do not imply
+a missing tool or resource. An explicitly unknown execution outcome still takes
+precedence over retry guidance, regardless of the error code.
+Provider text blocks are redacted before they are joined or clipped.
 
 ## Durable invocation ledger
 

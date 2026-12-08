@@ -120,6 +120,8 @@ impl ToolProgressSink {
 /// without plan-specific context (subtask IDs, etc.).
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
+    /// An action-aware Server confirmed that the POST admitted this action.
+    ChatActionAdmitted,
     /// The server assigned the canonical session identity for this execution.
     ///
     /// This is emitted only from an accepted SSE session binding. Consumers
@@ -524,6 +526,7 @@ pub(crate) type CliExecutorObserver =
 /// Parameters for a single agentic chat turn — groups the many arguments
 /// to `stream_chat_sse` into a named struct to reduce cognitive load.
 pub(crate) struct ChatTurnParams<'a> {
+    pub(crate) client_action_id: Option<uuid::Uuid>,
     pub(crate) api: &'a astra_thin_client::ThinClient,
     pub(crate) token: &'a str,
     /// Optional CLI owner snapshot used for in-turn auth refresh owner identity.
@@ -774,6 +777,7 @@ impl<'a> ChatTurnParams<'a> {
         perm_manager: &'a mut PermissionManager,
     ) -> ChatTurnParams<'a> {
         ChatTurnParams {
+            client_action_id: None,
             api: ctx.api,
             token,
             auth_owner: ctx.auth_owner.clone(),

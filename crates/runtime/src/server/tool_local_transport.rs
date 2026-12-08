@@ -6,7 +6,9 @@ use tokio_util::sync::CancellationToken;
 use super::tool_execution_binding::{
     ExecutorBinding, ToolExecutionRequest, ToolTransportKind, WorkspaceBinding,
 };
-use super::tool_transport_metadata::cancelled_runtime_tool_result_for_binding;
+use super::tool_transport_metadata::{
+    attach_runtime_result_binding, cancelled_runtime_tool_result_for_binding,
+};
 
 #[cfg(not(test))]
 const LOCAL_OWNER_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -77,7 +79,6 @@ where
             &request.tool_name,
             binding,
             result_transport,
-            false,
         )
         .into();
     }
@@ -91,19 +92,22 @@ where
                 match tokio::time::timeout(LOCAL_OWNER_CLEANUP_TIMEOUT, execution.as_mut()).await {
                     Ok(settled) => settled,
                     Err(_) => {
-                        let mut result = cancelled_runtime_tool_result_for_binding(
+                        let side_effects_maybe = request.may_have_side_effects();
+                        let detail = if side_effects_maybe {
+                            "Inspect the outcome before retrying."
+                        } else {
+                            "The tool is read-only."
+                        };
+                        let mut result = astra_tools::cancelled_tool_result_without_receipt(
+                            format!("Tool '{}' was cancelled, but the executor did not confirm termination before the cleanup deadline. It may still be running. {detail}", request.tool_name),
+                            side_effects_maybe,
+                        );
+                        attach_runtime_result_binding(
+                            &mut result,
                             result_workspace,
                             result_executor,
-                            &request.tool_name,
                             binding,
                             result_transport,
-                            true,
-                        );
-                        if !result.output.is_empty() {
-                            result.output.push_str("\n\n");
-                        }
-                        result.output.push_str(
-                            "The executor did not confirm termination before the cleanup deadline. The operation or its child processes may still be running; inspect the workspace before retrying.",
                         );
                         result.into()
                     }

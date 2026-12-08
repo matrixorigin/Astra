@@ -1,6 +1,7 @@
 //! Error/limit enrichment and TurnGuard quality for the headless tool round (CLI §5.5).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use crate::guardrails::error_recovery::{ErrorCategory, build_recovery_message_with_evidence};
 use crate::guardrails::turn_guard::TurnGuard;
@@ -174,7 +175,14 @@ impl HeadlessStepDeadline {
 
     #[must_use]
     pub fn is_past_deadline(&self) -> bool {
-        self.elapsed_ms() > self.timeout_ms
+        self.deadline()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    #[must_use]
+    pub fn deadline(&self) -> Option<Instant> {
+        self.start
+            .checked_add(Duration::from_millis(self.timeout_ms))
     }
 
     /// When past deadline: how many tools were not yet written to `tool_results`, and their names.

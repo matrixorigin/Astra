@@ -152,7 +152,7 @@ pub fn build_recovery_message_with_evidence(
         match evidence.cause {
             astra_core::ToolFailureCause::InvalidArguments => {
                 return format!(
-                    "⚠ {tool_name} could not use the supplied arguments or target. Inspect the source error, correct the target or named fields, and make one new call; do not repeat the identical request."
+                    "⚠ {tool_name} reported invalid request parameters. Inspect the source error and tool contract to decide how to correct the request."
                 );
             }
             astra_core::ToolFailureCause::PermissionBoundary => {
@@ -209,8 +209,27 @@ pub fn build_recovery_message_with_evidence(
                 );
             }
             astra_core::ToolFailureCause::InputTooLarge => {
+                use astra_core::ToolRecoveryAction;
+                let mut steps = Vec::new();
+                for action in &evidence.recovery_actions {
+                    match action {
+                        ToolRecoveryAction::ReadTargetedRange => {
+                            steps.push("use a targeted line/range read")
+                        }
+                        ToolRecoveryAction::SearchBeforeRead => {
+                            steps.push("search for the relevant content")
+                        }
+                        ToolRecoveryAction::NarrowScope => steps.push("narrow the path or query"),
+                        _ => {}
+                    }
+                }
+                let guidance = if steps.is_empty() {
+                    "use a smaller input".to_string()
+                } else {
+                    steps.join(" or ")
+                };
                 return format!(
-                    "⚠ {tool_name} rejected an oversized input. Use a targeted line/range read, narrow the path or query, or search for the relevant location before reading full content. This is structured recovery evidence; do not repeat the identical call."
+                    "⚠ {tool_name} rejected an oversized input. To continue, {guidance}."
                 );
             }
             astra_core::ToolFailureCause::ScopeTooBroad => {
@@ -331,9 +350,7 @@ pub fn build_recovery_message_with_evidence(
                     error_str.chars().take(200).collect::<String>()
                 );
                 format!(
-                    "⚠ {} failed with an unclassified tool error. Do NOT retry the identical call. \
-                     Use structured facts first: verify the tool name, required arguments, selected provider/runtime, and workspace preconditions; \
-                     retry only with corrected arguments or switch to a capability-equivalent tool that is visible in the current surface.",
+                    "⚠ {} failed with an unclassified tool error. Inspect the source error and available structured facts to decide how to proceed.",
                     tool_name
                 )
             }
@@ -958,6 +975,24 @@ mod tests {
     }
 
     #[test]
+    fn unclassified_tool_error_leaves_recovery_to_the_model() {
+        let evidence = astra_core::ToolFailureEvidence::from_error_kind(ErrorCategory::Unknown);
+        let message = build_recovery_message_with_evidence(
+            "mcp__provider__read",
+            "Service warming up. Try again in 5 seconds.",
+            ErrorCategory::Unknown,
+            &[],
+            Some(&evidence),
+        );
+        assert!(message.contains("Inspect the source error"), "{message}");
+        assert!(!message.contains("Do NOT retry"), "{message}");
+        assert!(
+            !message.contains("retry only with corrected arguments"),
+            "{message}"
+        );
+    }
+
+    #[test]
     fn command_failure_evidence_never_becomes_a_tool_argument_or_auth_diagnosis() {
         let evidence = astra_core::ToolFailureEvidence::new(
             ErrorCategory::Unknown,
@@ -1022,6 +1057,31 @@ mod tests {
             assert!(message.contains("side effects may be partial"), "{message}");
             assert!(!message.contains("nonzero command status"), "{message}");
         }
+    }
+
+    #[test]
+    fn oversized_workspace_read_recommends_only_supported_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::File::create(root.path().join("large.txt"))
+            .unwrap()
+            .set_len(11 * 1024 * 1024)
+            .unwrap();
+        let result = astra_tools::fs_ops::read_file(
+            root.path(),
+            &serde_json::json!({"path": "large.txt", "start_line": 1, "end_line": 1}),
+        );
+        assert!(result.is_error);
+        let evidence: astra_core::ToolFailureEvidence =
+            serde_json::from_value(result.metadata.unwrap()["recovery_evidence"].clone()).unwrap();
+        let message = build_recovery_message_with_evidence(
+            "read_file",
+            &result.output,
+            evidence.kind,
+            &[],
+            Some(&evidence),
+        );
+        assert!(message.contains("search"), "{message}");
+        assert!(!message.contains("range"), "{message}");
     }
 
     #[test]

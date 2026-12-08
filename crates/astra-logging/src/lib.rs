@@ -25,7 +25,7 @@ pub mod trace_context;
 
 use std::io::{self, IsTerminal};
 
-use tracing_subscriber::{EnvFilter, fmt::time::UtcTime};
+use tracing_subscriber::{EnvFilter, filter::filter_fn, fmt::time::UtcTime, prelude::*};
 
 /// Configuration for [`init_from_env`].
 #[derive(Debug, Clone)]
@@ -130,10 +130,11 @@ fn init_fmt_only(config: &LogInitConfig<'_>) -> Result<(), InitError> {
         .with_file(false)
         .with_line_number(false);
 
+    let safe_wire_logs = filter_fn(is_safe_wire_log);
     let res = match format {
-        LogFormat::Json => base.json().try_init(),
-        LogFormat::Pretty => base.pretty().try_init(),
-        LogFormat::Compact => base.compact().try_init(),
+        LogFormat::Json => base.json().finish().with(safe_wire_logs).try_init(),
+        LogFormat::Pretty => base.pretty().finish().with(safe_wire_logs).try_init(),
+        LogFormat::Compact => base.compact().finish().with(safe_wire_logs).try_init(),
     };
 
     if res.is_ok() {
@@ -146,7 +147,28 @@ fn init_fmt_only(config: &LogInitConfig<'_>) -> Result<(), InitError> {
         }
     }
 
-    res
+    res.map_err(Into::into)
+}
+
+fn is_safe_wire_log(metadata: &tracing::Metadata<'_>) -> bool {
+    // Tungstenite's protocol TRACE events render the raw ToolRequest and
+    // registration frames before Astra's redacted types can handle them.
+    metadata.level() != &tracing::Level::TRACE
+        || !metadata.target().starts_with("tungstenite::protocol")
+}
+
+#[cfg(test)]
+#[test]
+fn trace_logging_excludes_raw_websocket_frames() {
+    let subscriber = tracing_subscriber::registry()
+        .with(EnvFilter::new("trace,tungstenite::protocol::frame=trace"))
+        .with(filter_fn(is_safe_wire_log));
+    tracing::subscriber::with_default(subscriber, || {
+        assert!(!tracing::enabled!(target: "tungstenite::protocol", tracing::Level::TRACE));
+        assert!(!tracing::enabled!(target: "tungstenite::protocol::frame", tracing::Level::TRACE));
+        assert!(tracing::enabled!(target: "tungstenite::protocol", tracing::Level::DEBUG));
+        assert!(tracing::enabled!(target: "astra.edge", tracing::Level::TRACE));
+    });
 }
 
 /// Flush OTLP exporters when the `otel` feature is enabled; no-op otherwise.

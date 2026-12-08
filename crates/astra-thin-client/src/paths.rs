@@ -268,14 +268,13 @@ pub fn session_artifact_download(session_id: &str, artifact_id: &str) -> Option<
     ))
 }
 
-/// A safe path segment contains only alphanumeric, `-`, `_`, or `.` characters
 /// Read-only execution-settlement observation for an exact run.
 pub fn chat_run_cancel(run_id: &str) -> String {
     format!("{}/cancel", chat_run(run_id))
 }
 
-/// and is non-empty. Rejects `/`, `..`, `?`, `#`, `%`, etc.
-fn is_safe_path_segment(s: &str) -> bool {
+/// Whether the string is a single unescaped resource path segment.
+pub fn is_safe_path_segment(s: &str) -> bool {
     !s.is_empty()
         && s != "."
         && s != ".."
@@ -294,6 +293,10 @@ pub fn chat_session_decision_trace(session_id: &str) -> String {
 }
 
 #[inline]
+pub fn chat_action(action_id: &str) -> String {
+    format!("/chat/actions/{action_id}")
+}
+
 pub fn chat_run(run_id: &str) -> String {
     format!("/chat/runs/{run_id}")
 }

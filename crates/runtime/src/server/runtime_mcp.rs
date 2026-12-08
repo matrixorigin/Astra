@@ -43,6 +43,7 @@ const AGENT_BINDING_SEMANTIC_READ_COMPONENT: &str = "provider_runtime_descriptor
 const AGENT_BINDING_SEMANTIC_READ_CONDITION_METADATA_KEY: &str = "astra.semantic_read_condition";
 const AGENT_BINDING_EFFECT_EXTENSION_NAMESPACE: &str = "astra.agent_binding.effect";
 const AGENT_BINDING_EFFECT_EXTENSION_FIELD: &str = "side_effect_class";
+const AGENT_BINDING_METADATA_EXTENSION_NAMESPACE: &str = "astra.agent_binding.metadata";
 
 static AGENT_BINDING_MCP_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
@@ -167,10 +168,28 @@ fn resolve_agent_binding_mcp_snapshot(
             ))
         })
         .collect::<Result<BTreeMap<NativeToolId, PublicToolAlias>, String>>()?;
+    let trust_policy = agent_binding_claim_trust_policy(discovery, semantic_read_enabled);
+    resolve_mcp_snapshot_with_policy(discovery, aliases, trust_policy)
+}
+
+fn agent_binding_claim_trust_policy(
+    discovery: &ProviderDiscoverySnapshot,
+    semantic_read_enabled: bool,
+) -> astra_turn_core::provider_resolution::ProviderClaimTrustPolicy {
     let mut trust_policy = astra_turn_core::provider_resolution::ProviderClaimTrustPolicy {
         standard_protocols: BTreeMap::from([("mcp".to_string(), ProviderClaimTrust::Advisory)]),
         ..Default::default()
     };
+    if discovery
+        .tool_declarations
+        .iter()
+        .any(|tool| tool.claims.parallelizable.is_some())
+    {
+        trust_policy.provider_extensions.insert(
+            AGENT_BINDING_METADATA_EXTENSION_NAMESPACE.to_string(),
+            ProviderClaimTrust::Trusted,
+        );
+    }
     if semantic_read_enabled {
         trust_policy.astra_components.insert(
             AGENT_BINDING_SEMANTIC_READ_COMPONENT.to_string(),
@@ -181,7 +200,7 @@ fn resolve_agent_binding_mcp_snapshot(
         AGENT_BINDING_EFFECT_EXTENSION_NAMESPACE.to_string(),
         ProviderClaimTrust::Trusted,
     );
-    resolve_mcp_snapshot_with_policy(discovery, aliases, trust_policy)
+    trust_policy
 }
 
 fn resolve_mcp_snapshot_with_policy(
@@ -214,6 +233,7 @@ pub(crate) struct AgentBindingMcpRuntime {
 struct AgentBindingMcpTool {
     tool: McpTool,
     side_effect_class: Option<AgentBindingSideEffectClass>,
+    parallelizable: Option<bool>,
     metadata: Option<Value>,
 }
 
@@ -299,9 +319,19 @@ fn agent_binding_tools_to_provider_declarations(
         .map(|tool| {
             let mut declaration = mcp_tool_to_provider_declaration(&tool.tool)?;
             if let Some(metadata) = &tool.metadata {
-                declaration
-                    .extension_fields
-                    .insert("astra.agent_binding.metadata".to_string(), metadata.clone());
+                declaration.extension_fields.insert(
+                    AGENT_BINDING_METADATA_EXTENSION_NAMESPACE.to_string(),
+                    metadata.clone(),
+                );
+            }
+            if let Some(parallelizable) = tool.parallelizable {
+                declaration.claims.parallelizable = Some(ProviderClaim::new(
+                    parallelizable,
+                    ProviderClaimSource::ProviderExtension {
+                        namespace: AGENT_BINDING_METADATA_EXTENSION_NAMESPACE.to_string(),
+                        field: "parallelizable".to_string(),
+                    },
+                ));
             }
             if let Some(side_effect_class) = tool.side_effect_class {
                 apply_agent_binding_side_effect_contract(&mut declaration, side_effect_class);
@@ -375,6 +405,7 @@ fn apply_agent_binding_semantic_read_contract(
 #[error("{detail}")]
 pub(crate) struct AgentBindingMcpRpcError {
     detail: String,
+    json_rpc_code: Option<i64>,
     outcome_unknown: bool,
     timed_out: bool,
     provider_acknowledged: bool,
@@ -382,6 +413,10 @@ pub(crate) struct AgentBindingMcpRpcError {
 }
 
 impl AgentBindingMcpRpcError {
+    pub(crate) fn json_rpc_code(&self) -> Option<i64> {
+        self.json_rpc_code
+    }
+
     pub(crate) fn provider_acknowledged(&self) -> bool {
         self.provider_acknowledged
     }
@@ -390,7 +425,7 @@ impl AgentBindingMcpRpcError {
         self.cancelled_before_dispatch
     }
 
-    pub(crate) fn side_effects_maybe(&self) -> bool {
+    pub(crate) fn outcome_unknown(&self) -> bool {
         self.outcome_unknown
     }
 
@@ -439,6 +474,7 @@ fn agent_binding_mcp_http_client() -> &'static reqwest::Client {
 fn agent_binding_mcp_rpc_error(detail: impl Into<String>) -> AgentBindingMcpRpcError {
     AgentBindingMcpRpcError {
         detail: detail.into(),
+        json_rpc_code: None,
         outcome_unknown: false,
         timed_out: false,
         provider_acknowledged: false,
@@ -453,6 +489,7 @@ pub(crate) fn capability_source_rpc_error(detail: String) -> AgentBindingMcpRpcE
 fn agent_binding_mcp_provider_error(detail: impl Into<String>) -> AgentBindingMcpRpcError {
     AgentBindingMcpRpcError {
         detail: detail.into(),
+        json_rpc_code: None,
         outcome_unknown: false,
         timed_out: false,
         provider_acknowledged: true,
@@ -463,6 +500,7 @@ fn agent_binding_mcp_provider_error(detail: impl Into<String>) -> AgentBindingMc
 fn agent_binding_mcp_timeout_error(detail: impl Into<String>) -> AgentBindingMcpRpcError {
     AgentBindingMcpRpcError {
         detail: detail.into(),
+        json_rpc_code: None,
         outcome_unknown: true,
         timed_out: true,
         provider_acknowledged: false,
@@ -1241,24 +1279,21 @@ fn json_rpc_result(value: Value, request_id: &Value) -> Result<Value, AgentBindi
         ));
     }
     if let Some(error) = value.get("error") {
-        if error.get("code").and_then(Value::as_i64).is_none()
-            || error.get("message").and_then(Value::as_str).is_none()
-        {
+        let Some((code, message)) = error
+            .get("code")
+            .and_then(Value::as_i64)
+            .zip(error.get("message").and_then(Value::as_str))
+        else {
             return Err(agent_binding_mcp_rpc_error(
                 "Agent Binding MCP response has an invalid JSON-RPC error",
             ));
-        }
-        let code = error
-            .get("code")
-            .map(Value::to_string)
-            .unwrap_or_else(|| "unknown".to_string());
-        let message = error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown MCP JSON-RPC error");
-        let mut failure = agent_binding_mcp_provider_error(format!(
-            "Agent Binding MCP JSON-RPC error {code}: {message}"
+        };
+        let mut failure = agent_binding_mcp_provider_error(astra_mcp::format_json_rpc_error(
+            code,
+            message,
+            error.get("data"),
         ));
+        failure.json_rpc_code = Some(code);
         failure.outcome_unknown = error
             .pointer("/data/execution_outcome")
             .and_then(Value::as_str)
@@ -1301,6 +1336,15 @@ fn parse_agent_binding_mcp_tools(
         let side_effect_class =
             parse_agent_binding_side_effect_class(tool_name, normalized.get("side_effect_class"))?;
         let metadata = normalized.get("metadata").cloned();
+        let parallelizable = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("parallelizable"))
+            .map(|value| {
+                value.as_bool().ok_or_else(|| agent_binding_mcp_rpc_error(format!(
+                "Agent Binding MCP tool '{tool_name}' metadata.parallelizable must be a boolean"
+            )))
+            })
+            .transpose()?;
         let tool =
             serde_json::from_value::<McpTool>(Value::Object(normalized)).map_err(|error| {
                 agent_binding_mcp_rpc_error(format!(
@@ -1315,6 +1359,7 @@ fn parse_agent_binding_mcp_tools(
         parsed.push(AgentBindingMcpTool {
             tool,
             side_effect_class,
+            parallelizable,
             metadata,
         });
     }
@@ -1345,14 +1390,7 @@ pub(crate) fn resolve_capability_source_tool(
         NativeToolId::new(&candidate.capability.native_id).map_err(|error| error.to_string())?,
         PublicToolAlias::new(selection_key).map_err(|error| error.to_string())?,
     )]);
-    let policy = astra_turn_core::provider_resolution::ProviderClaimTrustPolicy {
-        standard_protocols: BTreeMap::from([("mcp".to_string(), ProviderClaimTrust::Advisory)]),
-        provider_extensions: BTreeMap::from([(
-            AGENT_BINDING_EFFECT_EXTENSION_NAMESPACE.to_string(),
-            ProviderClaimTrust::Trusted,
-        )]),
-        ..Default::default()
-    };
+    let policy = agent_binding_claim_trust_policy(&discovery, false);
     let snapshot = resolve_mcp_snapshot_with_policy(&discovery, aliases, policy)?;
     let mut schemas = mcp_resolved_provider_snapshot_to_schemas_checked(&snapshot)?;
     if schemas.len() != 1 {
@@ -1577,6 +1615,8 @@ fn agent_binding_tool_call_arguments(args: &Value) -> Value {
 fn extract_agent_binding_mcp_tool_result(
     result: &Value,
 ) -> Result<McpToolCallResult, AgentBindingMcpRpcError> {
+    use std::borrow::Cow;
+
     let mut parts = Vec::new();
     let structured_content = result.get("structuredContent").cloned();
     let protocol_metadata = result.get("_meta").cloned();
@@ -1585,26 +1625,16 @@ fn extract_agent_binding_mcp_tool_result(
             if item.get("type").and_then(Value::as_str) == Some("text")
                 && let Some(text) = item.get("text").and_then(Value::as_str)
             {
-                parts.push(text.to_string());
+                parts.push(Cow::Borrowed(text));
                 continue;
             }
-            parts.push(item.to_string());
+            parts.push(Cow::Owned(item.to_string()));
         }
-    } else if let Some(structured) = structured_content.as_ref() {
-        parts.push(structured.to_string());
-    } else if !result.is_null() {
-        parts.push(result.to_string());
+    } else if structured_content.is_none() && !result.is_null() {
+        parts.push(Cow::Owned(result.to_string()));
     }
 
-    let mut text = parts.join("\n");
-    if text.len() > MAX_RESULT_CONTENT_LENGTH {
-        let end = text.floor_char_boundary(MAX_RESULT_CONTENT_LENGTH);
-        text = format!(
-            "{}\n\n[OUTPUT TRUNCATED - exceeded {} char limit]",
-            &text[..end],
-            MAX_RESULT_CONTENT_LENGTH
-        );
-    }
+    let text = astra_mcp::project_result_texts(parts, MAX_RESULT_CONTENT_LENGTH);
 
     let is_error = result
         .get("isError")
@@ -1998,7 +2028,7 @@ impl crate::server::semantic_read_freshness::ProviderSemanticFreshnessSource
                 provider_binding = %self.server_name,
                 native_tool,
                 timed_out = error.is_timeout(),
-                transport_outcome_unknown = error.side_effects_maybe(),
+                transport_outcome_unknown = error.outcome_unknown(),
                 "Agent Binding semantic read freshness preparation failed; executing uncached"
             );
             crate::server::semantic_read_freshness::ProviderSemanticFreshnessSourceError::SourceFailed
@@ -2355,7 +2385,7 @@ mod tests {
             } else {
                 let error = result.unwrap_err();
                 assert!(error.is_timeout());
-                assert!(error.side_effects_maybe());
+                assert!(error.outcome_unknown());
                 assert!(!error.provider_acknowledged);
             }
         }
@@ -2464,7 +2494,7 @@ mod tests {
             .expect("cancellation must settle within its 120-second budget, not the one-hour RPC budget")
             .unwrap_err();
         assert!(error.is_timeout());
-        assert!(error.side_effects_maybe());
+        assert!(error.outcome_unknown());
         assert!(!error.provider_acknowledged);
         server.abort();
     }
@@ -2486,7 +2516,8 @@ mod tests {
                 .expect_err("foreign or malformed response cannot settle this exchange")
                 .after_send(AgentBindingMcpRpcRisk::ToolInvocation);
             assert!(!error.provider_acknowledged);
-            assert!(error.side_effects_maybe());
+            assert_eq!(error.json_rpc_code(), None);
+            assert!(error.outcome_unknown());
         }
         let stream = concat!(
             "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n",
@@ -2500,11 +2531,10 @@ mod tests {
         );
         let matching_error =
             json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32000,"message":"rejected"}});
-        assert!(
-            decode_agent_binding_mcp_rpc_response(&matching_error.to_string(), &id)
-                .unwrap_err()
-                .provider_acknowledged
-        );
+        let error =
+            decode_agent_binding_mcp_rpc_response(&matching_error.to_string(), &id).unwrap_err();
+        assert!(error.provider_acknowledged);
+        assert_eq!(error.json_rpc_code(), Some(-32000));
         // JSON-RPC identity is typed; numeric 1 and string "1" differ.
         assert!(
             decode_agent_binding_mcp_rpc_response(
@@ -2564,12 +2594,12 @@ mod tests {
         let declined = call("declined").await.unwrap_err();
         assert!(declined.provider_acknowledged());
         assert!(!declined.is_timeout());
-        assert!(!declined.side_effects_maybe());
+        assert!(!declined.outcome_unknown());
         assert!(declined.detail.contains("fixture declined"));
         let bad_status = call("unexpected_success").await.unwrap_err();
         assert!(!bad_status.provider_acknowledged());
         assert!(!bad_status.is_timeout());
-        assert!(bad_status.side_effects_maybe());
+        assert!(bad_status.outcome_unknown());
         assert!(bad_status.detail.contains("HTTP 502"));
         server.abort();
     }
@@ -2596,7 +2626,7 @@ mod tests {
                 .await
                 .unwrap_err();
                 assert_eq!(error.provider_acknowledged, matching);
-                assert_eq!(error.side_effects_maybe(), !matching);
+                assert_eq!(error.outcome_unknown(), !matching);
                 server.abort();
             }
         }
@@ -2619,7 +2649,7 @@ mod tests {
         .await
         .unwrap_err();
         disconnected.await.unwrap();
-        assert!(error.side_effects_maybe());
+        assert!(error.outcome_unknown());
         assert!(!error.provider_acknowledged);
     }
 
@@ -2728,7 +2758,7 @@ mod tests {
             } else {
                 let error =
                     result.expect_err("stale settlement cannot discharge current execution");
-                assert!(error.side_effects_maybe());
+                assert!(error.outcome_unknown());
                 assert!(!error.provider_acknowledged);
             }
             assert_eq!(cancel_count.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -2760,7 +2790,7 @@ mod tests {
     fn agent_binding_timeout_preserves_unknown_outcome_evidence() {
         let error = agent_binding_mcp_timeout_error("timed out");
 
-        assert!(error.side_effects_maybe());
+        assert!(error.outcome_unknown());
         assert!(error.is_timeout());
     }
 
@@ -2808,7 +2838,7 @@ mod tests {
                         .unwrap_err();
                     assert!(!error.to_string().contains(reference));
                     assert!(!error.to_string().contains(&endpoint));
-                    assert_eq!(error.side_effects_maybe(), effectful && raw_error);
+                    assert_eq!(error.outcome_unknown(), effectful && raw_error);
                     assert_eq!(error.provider_acknowledged, !raw_error);
                 }
             }
@@ -2874,15 +2904,539 @@ mod tests {
         let prepare_timeout = agent_binding_mcp_timeout_error("timed out")
             .after_send(AgentBindingMcpRpcRisk::SideEffectFree);
         assert!(prepare_timeout.is_timeout());
-        assert!(!prepare_timeout.side_effects_maybe());
+        assert!(!prepare_timeout.outcome_unknown());
 
         let malformed_tool_response = agent_binding_mcp_rpc_error("malformed response")
             .after_send(AgentBindingMcpRpcRisk::ToolInvocation);
-        assert!(malformed_tool_response.side_effects_maybe());
+        assert!(malformed_tool_response.outcome_unknown());
 
         let acknowledged_provider_error = agent_binding_mcp_provider_error("rejected")
             .after_send(AgentBindingMcpRpcRisk::ToolInvocation);
-        assert!(!acknowledged_provider_error.side_effects_maybe());
+        assert!(!acknowledged_provider_error.outcome_unknown());
+    }
+
+    async fn binding_batch_fixture(
+        parallelizable: bool,
+        max_tools: u32,
+        calls: Vec<Value>,
+        edge: &[astra_turn_core::sse_stream_host::EdgeToolExecResult],
+        app: axum::Router,
+    ) -> Vec<astra_services::session_journal::ToolCallRecord> {
+        use crate::orchestration::{PermissionMode, PermissionSyncContext};
+        use crate::turn::agentic::headless_round::{
+            HeadlessToolRoundCtx, NoopHeadlessTerminal, run_agentic_headless_tool_round,
+        };
+        use astra_pipeline::{
+            step_protocol::InMemoryIdempotencyCache, step_recorder::StepRecorder,
+        };
+        use astra_text_utils::semantic_dedup::SemanticDedup;
+        use astra_turn_core::turn_guard::TurnGuard;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let bundle = prepare_agent_binding_mcp_bundle_from_snapshot(
+            "provider",
+            &endpoint,
+            "Bearer test",
+            None,
+            &[
+                json!({
+                    "name":"operation", "side_effect_class":"write",
+                    "inputSchema":{"type":"object", "properties":{"index":{"type":"integer"}},
+                    "required":["index"], "additionalProperties":false},
+                    "metadata":{"parallelizable":parallelizable}
+                }),
+                json!({
+                    "name":"barrier", "side_effect_class":"write",
+                    "inputSchema":{"type":"object"}, "metadata":{"parallelizable":false}
+                }),
+            ],
+        )
+        .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut executor = crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
+            workspace.path().to_path_buf(),
+            "test-user".into(),
+            "parallel-test".into(),
+            None,
+            None,
+        );
+        // The request-bound provider owns its workspace; do not bind an Astra host workspace.
+        executor.enable_durable_invocations();
+        executor.set_current_edge_provider_schemas(&bundle.schemas);
+        executor.set_request_scoped_mcp_schemas(bundle.schemas);
+        executor.set_provider_policy_index(bundle.provider_policy_index);
+        executor.set_agent_binding_mcp(bundle.agent_binding_mcp.unwrap());
+        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap();
+        let mut messages = Vec::new();
+        let mut results = Vec::new();
+        let mut records = Vec::new();
+        let mut restricted = HashSet::new();
+        let valid = HashSet::from([
+            "mcp__provider__operation".into(),
+            "mcp__provider__barrier".into(),
+            "read_file".into(),
+        ]);
+        let mut guard = TurnGuard::new();
+        let mut recorder = StepRecorder::new("test-user", "parallel-test", "parallel-test");
+        let mut cache = InMemoryIdempotencyCache::new();
+        let mut dedup = SemanticDedup::new(0.95);
+        let mut counts = HashMap::new();
+        let hooks = crate::skills::hooks::ToolEventHookRegistry::default();
+        let mut terminal = NoopHeadlessTerminal;
+        let permission = PermissionSyncContext::shared_root(PermissionMode::Auto);
+        let round = async {
+            run_agentic_headless_tool_round(HeadlessToolRoundCtx {
+                provider_continuation: None,
+                canonical_result_budget: 1024 * 1024,
+                round_records_start: 0,
+                turn_index: 0,
+                session_turn: 1,
+                quiet: true,
+                api: &api,
+                token: "",
+                current_user_id: Some("test-user"),
+                current_session_id: Some(&"parallel-test".to_string()),
+                current_run_id: Some("parallel-run"),
+                current_turn_chain_id: Some("parallel-chain"),
+                durable_dispatch_admission: None,
+                delegation_model_admissions: None,
+                physical_tool_calls: &calls,
+                logical_tool_calls: &calls,
+                deferred_activations_by_call_id: &HashMap::new(),
+                runtime_control_calls_by_id: &HashMap::new(),
+                edge_tool_round: edge,
+                reasoning_content: "",
+                reasoning_signature: "",
+                assistant_content: "",
+                messages: &mut messages,
+                tool_results: &mut results,
+                valid_tool_names: &valid,
+                deferred_tool_names: &HashSet::new(),
+                restricted_tools: &mut restricted,
+                turn_guard: &mut guard,
+                step_recorder: &mut recorder,
+                idempotency_cache: &mut cache,
+                semantic_dedup: &mut dedup,
+                call_counts: &mut counts,
+                max_identical_calls: 3,
+                max_tools_per_turn: max_tools,
+                max_consecutive_empty_name: 3,
+                tool_call_records: &mut records,
+                tool_event_hooks: &hooks,
+                client_skill_execution: None,
+                term: &mut terminal,
+                mailbox: None,
+                permission_context: Some(&permission),
+                progress_emitter: None,
+                pre_resolved_results: &[],
+                runtime_tool_executor: Some(&executor),
+                turn_start: None,
+                llm_round: 0,
+                plan_mode_active: false,
+            })
+            .await
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(10), round).await;
+        server.abort();
+        outcome.expect("provider siblings must rendezvous without waiting for a previous result");
+        records
+    }
+
+    fn binding_calls(count: u32) -> Vec<Value> {
+        (0..count).map(|index| json!({"id":format!("operation-{index}"),"type":"function",
+            "function":{"name":"mcp__provider__operation","arguments":format!("{{\"index\":{index}}}")}})).collect()
+    }
+
+    #[tokio::test]
+    async fn binding_parallelizable_write_calls_reach_provider_before_any_finishes() {
+        use axum::{Router, routing::post};
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let app = Router::new().route(
+            "/mcp",
+            post(move |Json(request): Json<Value>| {
+                let barrier = barrier.clone();
+                async move {
+                    barrier.wait().await;
+                    Json(json!({"jsonrpc":"2.0", "id":request["id"],
+                    "result":{"content":[{"type":"text","text":"done"}],"isError":false}}))
+                }
+            }),
+        );
+        let records = binding_batch_fixture(true, 15, binding_calls(3), &[], app).await;
+        for id in ["operation-0", "operation-1", "operation-2"] {
+            let record = records
+                .iter()
+                .find(|r| r.tool_call_id.as_deref() == Some(id))
+                .unwrap();
+            assert!(record.was_executed(), "{record:?}");
+            assert!(record.error.is_none(), "{record:?}");
+            assert_eq!(record.parallel, Some(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn binding_parallelizable_batch_ids_follow_dispatch_boundaries() {
+        use axum::{Router, routing::post};
+        let rendezvous = Arc::new(tokio::sync::Barrier::new(2));
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = Router::new().route(
+            "/mcp",
+            post(move |Json(request): Json<Value>| {
+                let rendezvous = rendezvous.clone();
+                let observed = observed.clone();
+                async move {
+                    let index = request["params"]["arguments"]["index"].as_u64().unwrap();
+                    if index < 2 {
+                        rendezvous.wait().await;
+                    }
+                    let mut received = observed.lock().unwrap();
+                    if index == 2 {
+                        received.sort_unstable();
+                        assert_eq!(*received, vec![0, 1]);
+                    }
+                    received.push(index);
+                    Json(json!({"jsonrpc":"2.0", "id":request["id"],
+                    "result":{"content":[{"type":"text","text":"done"}],"isError":false}}))
+                }
+            }),
+        );
+        let mut calls = binding_calls(3);
+        calls[2]["function"]["name"] = json!("mcp__provider__barrier");
+        let records = binding_batch_fixture(true, 3, calls, &[], app).await;
+        let first = records
+            .iter()
+            .find(|r| r.tool_call_id.as_deref() == Some("operation-0"))
+            .unwrap();
+        let second = records
+            .iter()
+            .find(|r| r.tool_call_id.as_deref() == Some("operation-1"))
+            .unwrap();
+        let barrier = records
+            .iter()
+            .find(|r| r.tool_call_id.as_deref() == Some("operation-2"))
+            .unwrap();
+        assert_eq!(first.parallel, Some(true));
+        assert_eq!(second.parallel, Some(true));
+        assert!(first.batch_id.is_some());
+        assert_eq!(first.batch_id, second.batch_id);
+        assert!(barrier.was_executed());
+        assert_eq!(barrier.parallel, Some(false));
+        assert!(barrier.batch_id.is_some());
+        assert_ne!(barrier.batch_id, first.batch_id);
+    }
+
+    #[tokio::test]
+    async fn binding_parallelizable_writes_preserve_turn_budget() {
+        use axum::{Router, routing::post};
+        for parallelizable in [false, true] {
+            for (budget, reject_first) in [(5, false), (6, false), (5, true)] {
+                let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let observed = received.clone();
+                let app = Router::new().route(
+                    "/mcp",
+                    post(move |Json(request): Json<Value>| {
+                        observed
+                            .lock()
+                            .unwrap()
+                            .push(request["params"]["arguments"]["index"].as_u64().unwrap());
+                        async move {
+                            Json(json!({"jsonrpc":"2.0", "id":request["id"],
+                        "result":{"content":[{"type":"text","text":"done"}],"isError":false}}))
+                        }
+                    }),
+                );
+                let mut calls = binding_calls(if reject_first { 7 } else { 6 });
+                if reject_first {
+                    calls[0]["function"]["name"] = json!("mcp__provider__missing");
+                }
+                let records = binding_batch_fixture(parallelizable, budget, calls, &[], app).await;
+                let mut actual = received.lock().unwrap().clone();
+                actual.sort_unstable();
+                let first = u64::from(reject_first);
+                assert_eq!(
+                    actual,
+                    (first..first + u64::from(budget)).collect::<Vec<_>>(),
+                    "parallel={parallelizable}, budget={budget}, reject_first={reject_first}"
+                );
+                for index in first..first + u64::from(budget) {
+                    let id = format!("operation-{index}");
+                    assert!(
+                        records
+                            .iter()
+                            .find(|r| r.tool_call_id.as_deref() == Some(&id))
+                            .unwrap()
+                            .was_executed()
+                    );
+                }
+                if !parallelizable {
+                    let executed: Vec<_> = records.iter().filter(|r| r.was_executed()).collect();
+                    for record in &executed {
+                        assert_eq!(record.parallel, Some(false));
+                        assert!(record.batch_id.is_some());
+                    }
+                    for pair in executed.windows(2) {
+                        assert_ne!(pair[0].batch_id, pair[1].batch_id);
+                    }
+                }
+                if budget == 5 {
+                    let id = format!("operation-{}", if reject_first { 6 } else { 5 });
+                    let skipped = records
+                        .iter()
+                        .find(|r| r.tool_call_id.as_deref() == Some(&id))
+                        .unwrap();
+                    assert!(!skipped.was_executed(), "{skipped:?}");
+                    assert!(
+                        skipped
+                            .result_full
+                            .as_deref()
+                            .unwrap_or("")
+                            .contains("budget"),
+                        "{skipped:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn binding_parallelizable_batches_record_only_dispatched_siblings() {
+        use astra_services::session_journal::ToolPreDispatchRejection;
+        use axum::{Router, routing::post};
+
+        for (parallelizable, count) in [(true, 2), (true, 3), (false, 2), (false, 3)] {
+            let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let observed = received.clone();
+            let app = Router::new().route(
+                "/mcp",
+                post(move |Json(request): Json<Value>| {
+                    observed
+                        .lock()
+                        .unwrap()
+                        .push(request["params"]["arguments"]["index"].as_u64().unwrap());
+                    async move {
+                        Json(json!({"jsonrpc":"2.0", "id":request["id"],
+                            "result":{"content":[{"type":"text","text":"done"}],"isError":false}}))
+                    }
+                }),
+            );
+            let mut calls = binding_calls(count);
+            calls[1]["function"]["arguments"] = json!(r#"{"index":"invalid"}"#);
+            let records = binding_batch_fixture(parallelizable, count, calls, &[], app).await;
+            let mut actual = received.lock().unwrap().clone();
+            actual.sort_unstable();
+            let expected = if count == 2 { vec![0] } else { vec![0, 2] };
+            assert_eq!(actual, expected);
+            let record = |id: &str| {
+                records
+                    .iter()
+                    .find(|record| record.tool_call_id.as_deref() == Some(id))
+                    .unwrap()
+            };
+            let rejected = record("operation-1");
+            assert_eq!(
+                rejected.pre_dispatch_rejection,
+                Some(ToolPreDispatchRejection::ProviderSchemaValidation)
+            );
+            assert!(!rejected.was_executed(), "{rejected:?}");
+            assert!(rejected.batch_id.is_none());
+            assert!(rejected.parallel.is_none());
+            let first = record("operation-0");
+            assert!(first.was_executed());
+            assert_eq!(first.parallel, Some(parallelizable && count == 3));
+            assert!(first.batch_id.is_some());
+            if count == 3 {
+                let last = record("operation-2");
+                assert!(last.was_executed());
+                assert_eq!(last.parallel, Some(parallelizable));
+                assert_eq!(first.batch_id == last.batch_id, parallelizable);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn binding_parallelizable_mixed_edge_calls_preserve_turn_budget() {
+        use astra_turn_core::sse_stream_host::EdgeToolExecResult;
+        use axum::{Router, routing::post};
+
+        for parallelizable in [true, false] {
+            for edge_position in [0, 1, 2] {
+                for (budget, execution_fact) in [
+                    (1, "executed"),
+                    (2, "executed"),
+                    (3, "executed"),
+                    (2, "not_executed"),
+                    (2, "unknown"),
+                ] {
+                    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+                    let observed = received.clone();
+                    let app = Router::new().route(
+                        "/mcp",
+                        post(move |Json(request): Json<Value>| {
+                            observed
+                                .lock()
+                                .unwrap()
+                                .push(request["params"]["arguments"]["index"].as_u64().unwrap());
+                            async move {
+                                Json(json!({"jsonrpc":"2.0", "id":request["id"],
+                            "result":{"content":[{"type":"text","text":"done"}],"isError":false}}))
+                            }
+                        }),
+                    );
+                    let mut calls = binding_calls(2);
+                    calls.insert(
+                        edge_position,
+                        json!({"id":"edge-read","type":"function",
+                        "function":{"name":"read_file","arguments":r#"{"path":"README.md"}"#}}),
+                    );
+                    let mut edge = [EdgeToolExecResult {
+                        request_id: "edge-read".into(),
+                        tool: "read_file".into(),
+                        args: json!({"path":"README.md"}),
+                        output: "already read on Edge".into(),
+                        status: "completed".into(),
+                        duration_ms: 1,
+                        tool_result_fields: Some(serde_json::Map::from_iter([(
+                            "runtime_environment_advertisement".to_string(),
+                            serde_json::to_value(
+                                astra_runtime_env::RuntimeEnvironmentAdvertisement::new(
+                                    astra_runtime_env::RunBinding::edge_developer(
+                                        "/workspace/project",
+                                        &astra_runtime_env::ToolRegistry::builtins(),
+                                    ),
+                                ),
+                            )
+                            .unwrap(),
+                        )])),
+                        work_attribution: None,
+                        execution_completion: None,
+                    }];
+                    if execution_fact != "executed" {
+                        edge[0].status = "failed".into();
+                        let fields = edge[0].tool_result_fields.as_mut().unwrap();
+                        fields.insert("execution_fact".into(), json!(execution_fact));
+                        if execution_fact == "not_executed" {
+                            fields.insert("execution_started".into(), json!(false));
+                            fields.insert("side_effects_maybe".into(), json!(false));
+                            fields.insert("disposition".into(), json!("rejected"));
+                            edge[0].output = "deadline expired before execution".into();
+                        } else {
+                            edge[0].output = "execution outcome unavailable".into();
+                        }
+                    }
+                    let records =
+                        binding_batch_fixture(parallelizable, budget, calls, &edge, app).await;
+                    let mut actual = received.lock().unwrap().clone();
+                    actual.sort_unstable();
+                    let available = budget - u32::from(execution_fact != "not_executed");
+                    assert_eq!(
+                        actual,
+                        (0..u64::from(available.min(2))).collect::<Vec<_>>(),
+                        "parallel={parallelizable}, edge_position={edge_position}, budget={budget}, fact={execution_fact}"
+                    );
+                    let receipt = records
+                        .iter()
+                        .find(|r| r.tool_call_id.as_deref() == Some("edge-read"))
+                        .unwrap();
+                    assert_eq!(
+                        receipt.was_executed(),
+                        execution_fact == "executed",
+                        "{receipt:?}"
+                    );
+                    assert_eq!(
+                        receipt.result_full.as_deref(),
+                        Some(edge[0].output.as_str())
+                    );
+                    if execution_fact == "not_executed" {
+                        assert_eq!(
+                            receipt.effective_disposition(),
+                            astra_services::session_journal::ToolCallDisposition::Rejected
+                        );
+                    } else if execution_fact == "unknown" {
+                        assert!(receipt.outcome_is_unknown(), "{receipt:?}");
+                    }
+                    for index in 0..2 {
+                        let id = format!("operation-{index}");
+                        let record = records
+                            .iter()
+                            .find(|r| r.tool_call_id.as_deref() == Some(&id))
+                            .unwrap();
+                        assert_eq!(record.was_executed(), index < available, "{record:?}");
+                        if index >= available {
+                            assert!(
+                                record
+                                    .result_full
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .contains("budget"),
+                                "{record:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn agent_binding_parallelizable_rejects_malformed_declarations() {
+        for value in [Value::Null, json!("true"), json!(1), json!({})] {
+            let result = parse_agent_binding_mcp_tools(json!({"tools":[{
+                "name":"operation", "inputSchema":{"type":"object"},
+                "metadata":{"parallelizable":value}
+            }]}));
+            let error = result
+                .expect_err("an invalid capability must not silently become legacy scheduling");
+            assert!(
+                error
+                    .to_string()
+                    .contains("metadata.parallelizable must be a boolean")
+            );
+        }
+    }
+
+    #[test]
+    fn agent_binding_parallelizable_is_independent_of_effects() {
+        use astra_turn_core::provider_resolution::ProviderApprovalBaseline;
+        use astra_turn_types::ResolvedToolIdempotency;
+        for (effect, declaration, expected) in [
+            ("write", None, false),
+            ("read", None, true),
+            ("write", Some(true), true),
+            ("read", Some(false), false),
+        ] {
+            let mut raw = json!({"name": "operation", "side_effect_class": effect,
+                "inputSchema": {"type": "object"}});
+            if let Some(value) = declaration {
+                raw["metadata"] = json!({"parallelizable": value});
+            }
+            let bundle = prepare_agent_binding_mcp_bundle_from_snapshot(
+                "provider",
+                "https://provider.example/mcp",
+                "Bearer test",
+                None,
+                &[raw],
+            )
+            .unwrap();
+            let policy = bundle
+                .provider_policy_index
+                .resolve("mcp__provider__operation")
+                .unwrap();
+            assert_eq!(
+                policy.parallelizable, expected,
+                "effect={effect}, declaration={declaration:?}"
+            );
+            if effect == "write" {
+                assert!(!policy.is_read_only());
+                assert_eq!(policy.approval, ProviderApprovalBaseline::RequiresApproval);
+                assert_eq!(policy.idempotency, ResolvedToolIdempotency::NonIdempotent);
+                assert_eq!(
+                    policy.semantic_cache,
+                    astra_turn_types::ResolvedSemanticCacheBaseline::Disabled
+                );
+            }
+        }
     }
 
     #[test]
@@ -2968,14 +3522,14 @@ mod tests {
         let error = decode_agent_binding_mcp_rpc_response(r#"{"jsonrpc":"2.0","id":"call","error":{"code":-32000,"message":"cannot confirm","data":{"execution_outcome":"unknown"}}}"#, &json!("call"))
             .unwrap_err().after_send(AgentBindingMcpRpcRisk::ToolInvocation);
         assert!(error.provider_acknowledged);
-        assert!(error.side_effects_maybe());
+        assert!(error.outcome_unknown());
         let rejected = decode_agent_binding_mcp_rpc_response(
             r#"{"jsonrpc":"2.0","id":"call","error":{"code":-32000,"message":"denied"}}"#,
             &json!("call"),
         )
         .unwrap_err()
         .after_send(AgentBindingMcpRpcRisk::ToolInvocation);
-        assert!(!rejected.side_effects_maybe());
+        assert!(!rejected.outcome_unknown());
     }
 
     #[test]
@@ -3013,7 +3567,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert_eq!(error.side_effects_maybe(), uncertain);
+            assert_eq!(error.outcome_unknown(), uncertain);
             assert!(error.detail.contains("byte budget"));
         }
         server.abort();
@@ -3064,7 +3618,7 @@ mod tests {
         .await
         .expect_err("side-effect-free preparation must honor its deadline");
         assert!(prepare.is_timeout());
-        assert!(!prepare.side_effects_maybe());
+        assert!(!prepare.outcome_unknown());
 
         let tool_call = post_agent_binding_mcp_rpc_with_risk(
             &endpoint,
@@ -3076,7 +3630,7 @@ mod tests {
         .await
         .expect_err("tool invocation must honor its deadline");
         assert!(tool_call.is_timeout());
-        assert!(tool_call.side_effects_maybe());
+        assert!(tool_call.outcome_unknown());
         server.abort();
     }
 
@@ -3601,7 +4155,7 @@ mod tests {
             )
             .await
             .expect_err("pre-cancelled call must not dispatch");
-        assert!(!pre_cancelled.side_effects_maybe());
+        assert!(!pre_cancelled.outcome_unknown());
 
         for invalid_tool_call_id in ["", " \t"] {
             let missing_identity_error = bundle
@@ -3963,6 +4517,33 @@ mod tests {
             result.protocol_metadata,
             Some(json!({"requestId": "request-1"}))
         );
+
+        for raw in [
+            json!({"content":[],"structuredContent":{"field":"operation"},"isError":true}),
+            json!({"structuredContent":{"field":"operation"},"isError":true}),
+        ] {
+            let result = extract_agent_binding_mcp_tool_result(&raw).unwrap();
+            let astra_turn_types::ProviderCallOutcome::ToolFailure(payload) =
+                result.into_provider_outcome()
+            else {
+                panic!("provider failure must remain a tool failure");
+            };
+            assert_eq!(
+                serde_json::from_str::<Value>(&payload.text).unwrap()["field"],
+                "operation"
+            );
+        }
+
+        let result = extract_agent_binding_mcp_tool_result(&json!({
+            "content":[
+                {"type":"text", "text":json!({"accessToken":"short-secret"}).to_string()},
+                {"type":"text", "text":json!({"password":"another-secret"}).to_string()}
+            ],
+            "isError":true,
+        }))
+        .unwrap();
+        assert!(!result.output.contains("short-secret"));
+        assert!(!result.output.contains("another-secret"));
     }
 
     #[test]
@@ -3982,7 +4563,7 @@ mod tests {
         ] {
             let error = extract_capability_source_result(&invalid)
                 .expect_err("invalid tool acknowledgement cannot succeed");
-            assert!(error.side_effects_maybe());
+            assert!(error.outcome_unknown());
             assert!(!error.provider_acknowledged);
         }
         let result = extract_capability_source_result(&json!({"content":[],"isError":true}))

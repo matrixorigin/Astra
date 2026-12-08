@@ -233,16 +233,16 @@ pub(super) fn sse_streaming_response(
     session_id: String,
     run_id: String,
     request_id: Option<String>,
-    event_rx: tokio::sync::mpsc::Receiver<serde_json::Value>,
+    event_rx: impl Into<astra_services::runs::ChatEventReceiver>,
 ) -> Response {
-    sse_run_stream_response(session_id, run_id, request_id, event_rx, None)
+    sse_run_stream_response(session_id, run_id, request_id, event_rx.into(), None)
 }
 
 pub(super) fn sse_run_stream_response(
     session_id: String,
     run_id: String,
     request_id: Option<String>,
-    event_rx: tokio::sync::mpsc::Receiver<serde_json::Value>,
+    event_rx: astra_services::runs::ChatEventReceiver,
     attachment_completion: Option<tokio::sync::oneshot::Receiver<i64>>,
 ) -> Response {
     sse_projected_streaming_response(
@@ -273,7 +273,7 @@ pub(super) fn sse_projected_streaming_response(
     session_id: String,
     run_id: String,
     request_id: Option<String>,
-    mut event_rx: tokio::sync::mpsc::Receiver<serde_json::Value>,
+    mut event_rx: astra_services::runs::ChatEventReceiver,
     project_events: SseStreamEventProjector,
     mut attachment_completion: Option<tokio::sync::oneshot::Receiver<i64>>,
 ) -> Response {
@@ -468,6 +468,7 @@ pub(super) fn sse_projected_streaming_response(
                 "type": "error",
                 "run_id": run_id,
                 "message": "durable run terminal omitted authoritative turn_complete",
+                "error_code": astra_server_types::RUN_EXECUTION_SUMMARY_MISSING,
                 "error_kind": "contract_violation",
                 "retryable": false,
             });
@@ -590,7 +591,7 @@ mod tests {
                 "session".into(),
                 "root".into(),
                 None,
-                rx,
+                rx.into(),
                 Some(confirmation),
             );
             let body = axum::body::to_bytes(response.into_body(), 64 * 1024)

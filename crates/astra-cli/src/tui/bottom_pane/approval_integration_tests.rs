@@ -182,6 +182,7 @@ fn esc_leaves_focused_approval_pending_until_explicit_reject() {
 #[test]
 fn esc_with_draft_clears_composer_without_rejecting_approval() {
     let mut bp = BottomPane::new();
+    bp.composer = super::chat_composer::ChatComposer::new_ephemeral();
     let mut approval_rx = enqueue(&mut bp, "bash");
     type_string(&mut bp, "keep this draft");
 
@@ -479,6 +480,7 @@ fn ctrl_enter_accepts_even_with_nonempty_composer() {
 #[test]
 fn draft_cursor_navigation_does_not_move_approval_button_focus() {
     let mut bp = BottomPane::new();
+    bp.composer = super::chat_composer::ChatComposer::new_ephemeral();
     let rx = enqueue(&mut bp, "bash");
     type_string(&mut bp, "abcd");
     assert_eq!(bp.composer.cursor_byte(), 4);

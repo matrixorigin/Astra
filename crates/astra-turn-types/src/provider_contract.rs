@@ -465,6 +465,9 @@ pub struct ResolvedProviderToolClaims {
     pub idempotent: Option<ResolvedProviderClaim<bool>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_world: Option<ResolvedProviderClaim<bool>>,
+    /// Explicit concurrency capability, independent of effects and retry safety.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallelizable: Option<ResolvedProviderClaim<bool>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic_cache: Option<ResolvedProviderClaim<ProviderSemanticCacheContract>>,
 }
@@ -484,7 +487,10 @@ pub enum ResolvedToolEffect {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResolvedConcurrencyBaseline {
+    /// Legacy read-only scheduling when no concurrency capability is declared.
     ParallelReadOnly,
+    /// Explicitly trusted concurrency, including tools with mutating effects.
+    Parallel,
     #[default]
     Serial,
 }
@@ -788,6 +794,9 @@ pub struct ProviderToolClaims {
     pub idempotent: Option<ProviderClaim<bool>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_world: Option<ProviderClaim<bool>>,
+    /// Explicit concurrency capability, independent of effects and retry safety.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallelizable: Option<ProviderClaim<bool>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic_cache: Option<ProviderClaim<ProviderSemanticCacheContract>>,
 }
@@ -1041,6 +1050,10 @@ impl ProviderToolDeclaration {
             self.claims.destructive.as_ref().map(|claim| &claim.source),
             self.claims.idempotent.as_ref().map(|claim| &claim.source),
             self.claims.open_world.as_ref().map(|claim| &claim.source),
+            self.claims
+                .parallelizable
+                .as_ref()
+                .map(|claim| &claim.source),
         ]
         .into_iter()
         .flatten()
@@ -1409,6 +1422,8 @@ pub struct ProviderCallPayload {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_content: Option<Value>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub structured_content_truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol_metadata: Option<Value>,
 }
@@ -1654,6 +1669,7 @@ fn provider_claim_sources(
         claims.destructive.as_ref().map(|claim| &claim.source),
         claims.idempotent.as_ref().map(|claim| &claim.source),
         claims.open_world.as_ref().map(|claim| &claim.source),
+        claims.parallelizable.as_ref().map(|claim| &claim.source),
     ]
     .into_iter()
     .flatten()
@@ -1915,11 +1931,13 @@ mod tests {
         let success = ProviderCallOutcome::Success(ProviderCallPayload {
             text: "error: this is quoted documentation".to_string(),
             structured_content: None,
+            structured_content_truncated: false,
             protocol_metadata: None,
         });
         let failure = ProviderCallOutcome::ToolFailure(ProviderCallPayload {
             text: "ok".to_string(),
             structured_content: None,
+            structured_content_truncated: false,
             protocol_metadata: None,
         });
 
