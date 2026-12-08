@@ -48,7 +48,8 @@ Each Runner model binding retains its current definition and latest publication
 receipt in `runner_model_binding_publications`. The Runner serializes its
 publications and retries the one pending operation after a lost acknowledgement;
 superseded receipts are not needed for recovery. Disabled bindings are removed
-in bounded batches as subsequent publications are accepted.
+from the local journal after acknowledgement and from Server storage in bounded
+batches as subsequent publications are accepted.
 The current inference socket's pool is recorded on its Edge registry entry.
 A device attempt records the socket that last confirmed execution so a
 replacement connection can reconcile immediately.

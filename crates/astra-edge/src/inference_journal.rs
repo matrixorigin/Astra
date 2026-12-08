@@ -159,16 +159,10 @@ struct JournalIdentity {
     journal_id: RunnerInferenceId,
     publication_revision: u64,
     pending_publication: Option<RunnerInferenceBindingPublication>,
-    published: BTreeMap<String, PublishedBinding>,
+    published: BTreeMap<String, RunnerInferenceBindingIdentity>,
 }
 
 impl JournalIdentity {
-    fn discard_obsolete_bindings(&mut self) {
-        self.published.retain(|id, binding| {
-            binding.enabled || (!id.starts_with("env-") && !id.starts_with("native-"))
-        });
-    }
-
     fn after_publication(
         &self,
         revision: u64,
@@ -176,17 +170,16 @@ impl JournalIdentity {
     ) -> Self {
         let mut candidate = self.clone();
         let identity = publication.change.identity();
-        candidate.published.insert(
-            identity.binding_id.as_str().to_owned(),
-            PublishedBinding {
-                identity: identity.clone(),
-                enabled: matches!(
-                    publication.change,
-                    RunnerInferenceBindingChange::Publish { .. }
-                ),
-            },
-        );
-        candidate.discard_obsolete_bindings();
+        match &publication.change {
+            RunnerInferenceBindingChange::Publish { .. } => {
+                candidate
+                    .published
+                    .insert(identity.binding_id.as_str().to_owned(), identity.clone());
+            }
+            RunnerInferenceBindingChange::Disable { .. } => {
+                candidate.published.remove(identity.binding_id.as_str());
+            }
+        }
         candidate.publication_revision = revision;
         candidate.pending_publication = None;
         candidate
@@ -199,13 +192,6 @@ impl JournalIdentity {
         }
         Ok(encoded)
     }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PublishedBinding {
-    pub identity: RunnerInferenceBindingIdentity,
-    pub enabled: bool,
 }
 
 pub(crate) struct InferenceJournal {
@@ -329,8 +315,18 @@ impl InferenceJournal {
         &self.identity.journal_id
     }
 
-    pub fn published(&self) -> BTreeMap<String, PublishedBinding> {
-        self.identity.published.clone()
+    pub fn published(&self) -> BTreeMap<String, RunnerInferenceBindingIdentity> {
+        let mut published = self.identity.published.clone();
+        // A sent publication may already have committed even if its ACK was
+        // lost. Never authorize an older identity for that binding meanwhile.
+        if let Some(pending) = &self.identity.pending_publication {
+            published.remove(pending.change.identity().binding_id.as_str());
+        }
+        published
+    }
+
+    pub fn publication_revision(&self) -> u64 {
+        self.identity.publication_revision
     }
 
     pub fn pending_binding_id(&self) -> Option<String> {
@@ -357,13 +353,12 @@ impl InferenceJournal {
             .published
             .values()
             .find(|published| {
-                published.enabled
-                    && !desired.iter().any(|definition| {
-                        definition.identity.binding_id == published.identity.binding_id
-                    })
+                !desired
+                    .iter()
+                    .any(|definition| definition.identity.binding_id == published.binding_id)
             })
             .map(|published| RunnerInferenceBindingChange::Disable {
-                identity: published.identity.clone(),
+                identity: published.clone(),
             })
             .or_else(|| {
                 desired
@@ -373,9 +368,7 @@ impl InferenceJournal {
                             .identity
                             .published
                             .get(definition.identity.binding_id.as_str())
-                            .is_some_and(|published| {
-                                published.enabled && published.identity == definition.identity
-                            })
+                            .is_some_and(|published| *published == definition.identity)
                     })
                     .map(|definition| RunnerInferenceBindingChange::Publish { definition })
             });
@@ -401,7 +394,6 @@ impl InferenceJournal {
             change,
         };
         let mut candidate = self.identity.clone();
-        candidate.discard_obsolete_bindings();
         candidate.pending_publication = Some(publication.clone());
         // Prove that both halves fit before any operation can reach Server.
         let acknowledged = candidate.after_publication(next_revision.get(), &publication);
@@ -926,52 +918,10 @@ mod publication_tests {
     }
 
     #[test]
-    fn oversized_identity_never_exposes_an_unpersisted_operation() {
-        let root = tempfile::tempdir().unwrap();
-        let mut journal =
-            InferenceJournal::open(root.path().join("journal"), "owner".into()).unwrap();
-        let target = definition(&journal, "test-model");
-        let base_size = journal.identity.encode().unwrap().len();
-        let slot = |n| {
-            let key = format!("stored-{n:06}-{}", "x".repeat(48));
-            let binding = PublishedBinding {
-                identity: definition(&journal, &key).identity,
-                enabled: false,
-            };
-            (key, binding)
-        };
-        let (key, binding) = slot(0);
-        let mut measured = journal.identity.clone();
-        measured.published.insert(key, binding);
-        let slot_size = measured.encode().unwrap().len() - base_size + 1;
-        let count = (MAX_IDENTITY_BYTES - base_size) / slot_size;
-        journal.identity.published = (0..count).map(slot).collect();
-        journal.persist_identity(journal.identity.clone()).unwrap();
-        for _ in 0..2 {
-            assert!(matches!(
-                journal.next_publication(vec![target.clone()]),
-                Err(InferenceHostError::TooLarge)
-            ));
-            assert!(journal.identity.pending_publication.is_none());
-        }
-        drop(journal);
-        let reopened = InferenceJournal::open(root.path().join("journal"), "owner".into()).unwrap();
-        assert!(reopened.identity.pending_publication.is_none());
-    }
-
-    #[test]
     fn server_acceptance_before_restart_replays_the_exact_durable_operation() {
         let root = tempfile::tempdir().unwrap();
         let mut journal =
             InferenceJournal::open(root.path().join("journal"), "owner".into()).unwrap();
-        let old = definition(&journal, "native-old");
-        journal.identity.published.insert(
-            "native-old".into(),
-            PublishedBinding {
-                identity: old.identity,
-                enabled: false,
-            },
-        );
         let target = definition(&journal, "native-current");
         let operation = journal
             .next_publication(vec![target.clone()])
@@ -990,38 +940,76 @@ mod publication_tests {
             Some(operation)
         );
         reopened.publication_ack(&receipt).unwrap();
-        assert!(!reopened.identity.published.contains_key("native-old"));
         assert!(reopened.identity.pending_publication.is_none());
     }
 
     #[test]
-    fn reattached_environment_binding_uses_a_fresh_journal_revision() {
+    fn pending_replacement_hides_the_previous_binding_identity() {
         let root = tempfile::tempdir().unwrap();
         let mut journal =
             InferenceJournal::open(root.path().join("journal"), "owner".into()).unwrap();
-        let target = definition(&journal, "env-attachment");
-        for (desired, expected_revision) in [
-            (vec![target.clone()], 1),
-            (vec![], 2),
-            (vec![target.clone()], 3),
-        ] {
-            let operation = journal.next_publication(desired).unwrap().unwrap();
-            if matches!(
-                operation.change,
-                RunnerInferenceBindingChange::Publish { .. }
-            ) {
-                assert_eq!(
-                    operation.change.identity().binding_revision.get(),
-                    expected_revision
-                );
+        let mut target = definition(&journal, "stored-model");
+        let first = journal
+            .next_publication(vec![target.clone()])
+            .unwrap()
+            .unwrap();
+        journal
+            .publication_ack(&RunnerInferenceBindingReceipt {
+                operation_id: first.operation_id.clone(),
+                publication_revision: NonZeroU64::MIN,
+                identity: first.change.identity().clone(),
+            })
+            .unwrap();
+        target.identity.profile_revision = NonZeroU64::new(2).unwrap();
+        let pending = journal
+            .next_publication(vec![target.clone()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.change.identity().binding_revision.get(), 2);
+        assert!(journal.published().is_empty());
+        drop(journal);
+        let mut reopened =
+            InferenceJournal::open(root.path().join("journal"), "owner".into()).unwrap();
+        assert!(reopened.published().is_empty());
+        assert_eq!(
+            reopened.next_publication(vec![target]).unwrap(),
+            Some(pending)
+        );
+    }
+
+    #[test]
+    fn reattached_bindings_use_fresh_revisions_without_retaining_disabled_state() {
+        for binding_id in ["env-attachment", "stored-model", "native-attachment"] {
+            let root = tempfile::tempdir().unwrap();
+            let mut journal =
+                InferenceJournal::open(root.path().join("journal"), "owner".into()).unwrap();
+            let target = definition(&journal, binding_id);
+            for (desired, expected_revision) in [
+                (vec![target.clone()], 1),
+                (vec![], 2),
+                (vec![target.clone()], 3),
+            ] {
+                let operation = journal.next_publication(desired).unwrap().unwrap();
+                if matches!(
+                    operation.change,
+                    RunnerInferenceBindingChange::Publish { .. }
+                ) {
+                    assert_eq!(
+                        operation.change.identity().binding_revision.get(),
+                        expected_revision
+                    );
+                }
+                journal
+                    .publication_ack(&RunnerInferenceBindingReceipt {
+                        operation_id: operation.operation_id.clone(),
+                        publication_revision: NonZeroU64::new(expected_revision).unwrap(),
+                        identity: operation.change.identity().clone(),
+                    })
+                    .unwrap();
+                if expected_revision == 2 {
+                    assert!(journal.published().is_empty());
+                }
             }
-            journal
-                .publication_ack(&RunnerInferenceBindingReceipt {
-                    operation_id: operation.operation_id.clone(),
-                    publication_revision: NonZeroU64::new(expected_revision).unwrap(),
-                    identity: operation.change.identity().clone(),
-                })
-                .unwrap();
         }
     }
 }

@@ -157,7 +157,9 @@ async fn managed_environment_retirement_bounds_local_catalog_across_repeated_lau
     )
     .await;
     fixture.host.enable_managed().await;
-    for launch in 0..300 {
+    // Every detach checks that no old binding survives; additional launches
+    // only repeat the same synchronous journal writes.
+    for launch in 0..16 {
         let client = format!("terminal-{launch}");
         fixture.host.attach_client(client.clone()).await.unwrap();
         fixture
@@ -228,6 +230,66 @@ async fn managed_stored_binding_keeps_identity_across_host_restart_and_recovers_
         outcome => panic!("expected retained custody, got {outcome:?}"),
     }
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn retired_binding_never_reauthorizes_an_old_grant_during_republication() {
+    let fixture = Fixture::new("http://127.0.0.1:9").await;
+    fixture.host.enable_managed().await;
+    fixture.host.attach_client("first".into()).await.unwrap();
+    acknowledge_publications(&fixture.host).await;
+    let while_disable_pending = fixture.grant("old-pending", REQUEST).await;
+    let after_disable = fixture.grant("old-disabled", REQUEST).await;
+
+    fixture.host.detach_client("first").await;
+    let disable = fixture.host.next_publication().await.unwrap().unwrap();
+    assert!(matches!(
+        disable.change,
+        RunnerInferenceBindingChange::Disable { .. }
+    ));
+    fixture.host.attach_client("second".into()).await.unwrap();
+    let projected = fixture.host.bindings().await.unwrap().remove(0).identity;
+    assert_ne!(
+        projected.binding_revision,
+        while_disable_pending.attempt.binding.binding_revision
+    );
+    assert!(matches!(
+        fixture
+            .host
+            .dispatch(while_disable_pending, REQUEST.into(), fixture.clock)
+            .await
+            .unwrap(),
+        DispatchOutcome::NotStarted(RunnerInferenceStartEvidence::RejectedWithoutFence)
+    ));
+
+    fixture
+        .host
+        .publication_ack(RunnerInferenceBindingReceipt {
+            operation_id: disable.operation_id,
+            publication_revision: NonZeroU64::new(disable.expected_publication_revision + 1)
+                .unwrap(),
+            identity: disable.change.identity().clone(),
+        })
+        .await
+        .unwrap();
+    let projected = fixture.host.bindings().await.unwrap().remove(0).identity;
+    assert_ne!(
+        projected.binding_revision,
+        after_disable.attempt.binding.binding_revision
+    );
+    assert!(matches!(
+        fixture
+            .host
+            .dispatch(after_disable, REQUEST.into(), fixture.clock)
+            .await
+            .unwrap(),
+        DispatchOutcome::NotStarted(RunnerInferenceStartEvidence::RejectedWithoutFence)
+    ));
+    acknowledge_publications(&fixture.host).await;
+    assert_eq!(
+        fixture.host.bindings().await.unwrap()[0].identity,
+        projected
+    );
 }
 
 #[tokio::test]

@@ -480,8 +480,14 @@ impl InferenceHost {
         if config.models.is_empty() && config.chatgpt_models.is_empty() {
             return Ok(Vec::new());
         }
-        let (published, pending) = self
-            .with_journal(|journal| Ok((journal.published(), journal.pending_binding_id())))
+        let (published, pending, publication_revision) = self
+            .with_journal(|journal| {
+                Ok((
+                    journal.published(),
+                    journal.pending_binding_id(),
+                    journal.publication_revision(),
+                ))
+            })
             .await?;
         let candidates = Self::binding_candidates(config, state);
         if reject_overflow && candidates.len() > MAX_BINDINGS {
@@ -493,6 +499,7 @@ impl InferenceHost {
                 let model = &config.models[name];
                 let identity = self.binding_identity(
                     &published,
+                    publication_revision,
                     local_binding_id(name, client),
                     model.binding_revision,
                 )?;
@@ -565,6 +572,7 @@ impl InferenceHost {
                     let definition = RunnerInferenceBindingDefinition {
                         identity: self.binding_identity(
                             &published,
+                            publication_revision,
                             native_binding_id(name, &key),
                             model.binding_revision,
                         )?,
@@ -604,10 +612,7 @@ impl InferenceHost {
             // Configuration and consent can grow outside the IPC attachment
             // lock. Keep already-published bindings and the outstanding
             // operation ahead of new candidates, with a stable tie-breaker.
-            let is_new = |id: &str| {
-                pending.as_deref() != Some(id)
-                    && !published.get(id).is_some_and(|binding| binding.enabled)
-            };
+            let is_new = |id: &str| pending.as_deref() != Some(id) && !published.contains_key(id);
             definitions.sort_unstable_by(|left, right| {
                 let left = left.identity.binding_id.as_str();
                 let right = right.identity.binding_id.as_str();
@@ -701,7 +706,8 @@ impl InferenceHost {
 
     fn binding_identity(
         &self,
-        published: &std::collections::BTreeMap<String, crate::inference_journal::PublishedBinding>,
+        published: &std::collections::BTreeMap<String, RunnerInferenceBindingIdentity>,
+        publication_revision: u64,
         binding_id: String,
         revision: u64,
     ) -> Result<RunnerInferenceBindingIdentity, InferenceHostError> {
@@ -709,15 +715,14 @@ impl InferenceHost {
             NonZeroU64::new(revision).ok_or(InferenceHostError::BindingUnavailable)?;
         let binding_id = RunnerInferenceId::new(binding_id)
             .map_err(|_| InferenceHostError::BindingUnavailable)?;
+        // A not-yet-published binding must already differ from every retired
+        // identity, even before its next publication is acknowledged.
         let binding_revision = match published.get(binding_id.as_str()) {
-            Some(previous)
-                if previous.enabled && previous.identity.profile_revision == profile_revision =>
-            {
-                previous.identity.binding_revision
+            Some(previous) if previous.profile_revision == profile_revision => {
+                previous.binding_revision
             }
-            previous => NonZeroU64::new(
-                previous
-                    .map_or(0, |p| p.identity.binding_revision.get())
+            _ => NonZeroU64::new(
+                publication_revision
                     .checked_add(1)
                     .ok_or(InferenceHostError::Capacity)?,
             )
