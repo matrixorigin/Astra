@@ -449,8 +449,12 @@ compaction of unrelated history preserves the observation. A subsequent tool cal
 ends the previous guidance window. A current memory call or missing tool evidence skips
 observation. A final answer that exceeds the remaining byte budget or lacks a
 matching guidance owner is omitted. Tool results and private model state are excluded. Four process-owned
-slots bound concurrent work. Saturation, shutdown and dispatch
-errors can lose an observation; later turns are eligible independently.
+slots bound concurrent work. The dispatch counter records `capacity_full` when
+all four slots are held before eligibility is checked. This replaces the former
+`dropped_full` label. Only turns evaluated for eligibility can count as
+`skipped_ineligible`. Saturation emits at most one warning per minute per
+dispatcher with the affected Session ID and no conversation content, even when
+metrics are disabled. Later turns are eligible independently.
 Observation performs no catalog discovery, claim, receipt or replay. The
 existing durable session-end governance lifecycle continues separately.
 

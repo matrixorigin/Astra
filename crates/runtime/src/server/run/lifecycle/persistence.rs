@@ -103,6 +103,7 @@ fn record_turn_observer_run_metrics(
 pub(crate) struct TurnObserverTasks {
     slots: Arc<tokio::sync::Semaphore>,
     tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
+    last_capacity_warning: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 impl Default for TurnObserverTasks {
@@ -110,11 +111,30 @@ impl Default for TurnObserverTasks {
         Self {
             slots: Arc::new(tokio::sync::Semaphore::new(4)),
             tasks: Default::default(),
+            last_capacity_warning: Default::default(),
         }
     }
 }
 
 impl TurnObserverTasks {
+    fn warn_at_capacity(&self, session_id: &str) {
+        // A burst must not queue terminal work behind the diagnostic.
+        let Ok(mut last) = self.last_capacity_warning.try_lock() else {
+            return;
+        };
+        let now = tokio::time::Instant::now();
+        if last.is_some_and(|previous| now.duration_since(previous) < Duration::from_secs(60)) {
+            return;
+        }
+        *last = Some(now);
+        drop(last);
+        tracing::warn!(
+            target: "astra_runtime::turn_observer",
+            session_id, outcome = "capacity_full",
+            "Observer capacity full before turn eligibility was checked"
+        );
+    }
+
     pub(crate) fn stop(&self) {
         self.slots.close();
         self.tasks
@@ -2340,7 +2360,10 @@ fn fire_server_loop_observer(
         Err(error) => {
             let outcome = match error {
                 tokio::sync::TryAcquireError::Closed => "stopped",
-                tokio::sync::TryAcquireError::NoPermits => "dropped_full",
+                tokio::sync::TryAcquireError::NoPermits => {
+                    owner.warn_at_capacity(session_id);
+                    "capacity_full"
+                }
             };
             record_turn_observer_dispatch_metrics(metrics_registry.as_ref(), "async", outcome);
             return;
@@ -3260,7 +3283,7 @@ mod tests {
         assert!(
             registry
                 .render_prometheus()
-                .contains("outcome=\"dropped_full\"} 28")
+                .contains("outcome=\"capacity_full\"} 28")
         );
         dispatcher.stop();
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -3275,6 +3298,57 @@ mod tests {
                 .render_prometheus()
                 .contains("outcome=\"cancelled\"} 4")
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn observer_capacity_rejection_is_unclassified_and_warns_without_metrics() {
+        let dispatcher = TurnObserverTasks::default();
+        let permits = dispatcher.slots.try_acquire_many(4).unwrap();
+        let worker = Arc::new(CaptureObserverWorker::new(false));
+        let state = observer_test_state();
+        let registry = Arc::new(astra_turn_core::pipeline_metrics::MetricsRegistry::new());
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let writer = log.reopen().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        let trace = tracing::Dispatch::new(subscriber);
+        let dispatch = |session, input, metrics| {
+            tracing::dispatcher::with_default(&trace, || {
+                fire_server_loop_observer(
+                    &dispatcher,
+                    worker.clone(),
+                    "fixture-user",
+                    session,
+                    input,
+                    &state,
+                    metrics,
+                );
+            });
+        };
+        dispatch("first-session", "private-fixture-input", None);
+        dispatch("ineligible-session", "", Some(registry.clone()));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        dispatch("next-session", "private-fixture-input", None);
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        assert_eq!(output.matches("Observer capacity full").count(), 2);
+        assert!(output.contains("first-session") && output.contains("next-session"));
+        assert!(
+            !output.contains("ineligible-session") && !output.contains("private-fixture-input")
+        );
+        let metrics = registry.render_prometheus();
+        assert!(metrics.contains(r#"outcome="capacity_full"} 1"#));
+        assert!(!metrics.contains("skipped_ineligible"));
+        drop(permits);
+        dispatch("ineligible-session", "", Some(registry.clone()));
+        assert!(
+            registry
+                .render_prometheus()
+                .contains(r#"outcome="skipped_ineligible"} 1"#)
+        );
+        assert_eq!(dispatcher.slots.available_permits(), 4);
     }
 
     #[tokio::test(start_paused = true)]

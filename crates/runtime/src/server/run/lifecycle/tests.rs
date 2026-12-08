@@ -36525,7 +36525,7 @@ async fn ephemeral_observer_burst_delivers_terminal_and_releases_run_resources()
     assert!(
         metrics
             .render_prometheus()
-            .contains("outcome=\"dropped_full\"} 4")
+            .contains("outcome=\"capacity_full\"} 4")
     );
     assert!(
         service

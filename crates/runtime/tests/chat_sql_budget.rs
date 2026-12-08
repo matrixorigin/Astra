@@ -107,7 +107,7 @@ async fn sql_budget_rejects_skipped_failed_or_dropped_observations() {
         ("astra_turn_observer_runs_total", "access_disabled"),
         ("astra_turn_observer_runs_total", "empty"),
         ("astra_turn_observer_runs_total", "error"),
-        ("astra_turn_observer_dispatches_total", "dropped_full"),
+        ("astra_turn_observer_dispatches_total", "capacity_full"),
         ("astra_turn_observer_dispatches_total", "skipped_ineligible"),
     ] {
         for successes in [0, 1] {
