@@ -162,10 +162,11 @@ async fn live_guidance_is_admitted_to_the_exact_run_without_interrupting_approva
                      Json(body): Json<Value>| async move {
                         assert_eq!(headers["authorization"], "Bearer stdio-e2e-token");
                         let mut received = received.lock().await;
-                        let duplicate = received.iter().any(|previous: &Value| {
-                            previous["intent_id"] == body["intent_id"]
-                                && previous["input"] == body["input"]
-                        });
+                        let duplicate = body["input"]["content"] == "Original after conflict."
+                            || received.iter().any(|previous: &Value| {
+                                previous["intent_id"] == body["intent_id"]
+                                    && previous["input"] == body["input"]
+                            });
                         received.push(body.clone());
                         if body["input"]["content"] == "Changed text." {
                             let attempts = received
@@ -287,6 +288,7 @@ async fn live_guidance_is_admitted_to_the_exact_run_without_interrupting_approva
     .await
     .unwrap();
     assert_eq!(rejected["error"]["data"]["code"], "guidance_unconfirmed");
+    assert_eq!(rejected["error"]["data"]["attemptNotAdmitted"], true);
     assert_eq!(
         received.lock().await.as_slice(),
         &[json!({
@@ -295,12 +297,15 @@ async fn live_guidance_is_admitted_to_the_exact_run_without_interrupting_approva
         })]
     );
 
+    // This identity was admitted by another client, so this process has no
+    // cached binding until the conflicting retry reaches the Server.
+    let conflict_intent = uuid::Uuid::new_v4().to_string();
     send(
         &mut stdin,
         9,
         "turn/guide",
         json!({
-            "threadId":thread, "turnId":turn, "intentId":intent,
+            "threadId":thread, "turnId":turn, "intentId":conflict_intent,
             "runId":"mock-run-tool", "text":"Changed text."
         }),
     )
@@ -331,7 +336,7 @@ async fn live_guidance_is_admitted_to_the_exact_run_without_interrupting_approva
             id,
             "turn/guide",
             json!({
-                "threadId":thread, "turnId":turn, "intentId":intent,
+                "threadId":thread, "turnId":turn, "intentId":conflict_intent,
                 "runId":"mock-run-tool", "text":"Changed text."
             }),
         )
@@ -354,8 +359,8 @@ async fn live_guidance_is_admitted_to_the_exact_run_without_interrupting_approva
         10,
         "turn/guide",
         json!({
-            "threadId":thread, "turnId":turn, "intentId":intent,
-            "runId":"mock-run-tool", "text":"Also explain the expected result."
+            "threadId":thread, "turnId":turn, "intentId":conflict_intent,
+            "runId":"mock-run-tool", "text":"Original after conflict."
         }),
     )
     .await;
@@ -441,10 +446,98 @@ async fn live_guidance_is_admitted_to_the_exact_run_without_interrupting_approva
     );
     assert_eq!(retry_without_run["error"]["data"]["intentId"], intent);
     assert_eq!(retry_without_run["error"]["data"]["commitUnknown"], true);
+    assert_eq!(
+        retry_without_run["error"]["data"]["attemptNotAdmitted"],
+        true
+    );
+    let fresh = uuid::Uuid::new_v4().to_string();
+    send(
+        &mut stdin,
+        14,
+        "turn/guide",
+        json!({
+            "threadId":thread, "turnId":turn, "intentId":fresh, "text":"A new instruction."
+        }),
+    )
+    .await;
+    let first = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if event["id"] == 14 {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(first["error"]["data"]["attemptNotAdmitted"], true);
+    assert_eq!(first["error"]["data"]["intentId"], fresh);
     assert_eq!(received.lock().await.len(), 6);
     drop(stdin);
     let _ = child.wait().await.unwrap();
     let _ = drain.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_does_not_wait_for_an_unbound_stream() {
+    let mock = MockLlmServer::start_with_routes(MockScenario::UnboundStream, common_routes())
+        .await
+        .unwrap();
+    let home = isolated_home();
+    let mut child = spawn_stdio(&mock, &home);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    send(&mut stdin, 1, "initialize", json!({})).await;
+    until(&mut lines, |event| event["id"] == 1).await;
+    send(&mut stdin, 2, "thread/start", json!({})).await;
+    let thread =
+        until(&mut lines, |event| event["id"] == 2).await["result"]["thread"]["id"].clone();
+    send(
+        &mut stdin,
+        3,
+        "turn/start",
+        json!({
+            "threadId":thread,"input":[{"type":"text","text":"Do the work."}]
+        }),
+    )
+    .await;
+    let turn = until(&mut lines, |event| event["id"] == 3).await["result"]["turn"]["id"].clone();
+    // The preview proves the SSE reader is active while no Run is bound.
+    until(&mut lines, |event| {
+        event["method"] == "item/agentMessage/delta"
+    })
+    .await;
+    send(
+        &mut stdin,
+        4,
+        "turn/interrupt",
+        json!({"threadId":thread,"turnId":turn}),
+    )
+    .await;
+    let mut ack = false;
+    let mut terminal = None;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        until(&mut lines, |event| {
+            ack |= event["id"] == 4;
+            if event["method"] == "turn/completed" {
+                terminal = Some(event.clone());
+            }
+            ack && terminal.is_some()
+        })
+        .await
+    })
+    .await
+    .expect("unbound cancellation must not wait for the TUI grace period");
+    let terminal = terminal.unwrap();
+    assert_eq!(terminal["params"]["error"]["code"], "turn_stop_unconfirmed");
+    assert!(
+        terminal["params"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("did not confirm")
+    );
+    child.kill().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2628,7 +2721,7 @@ async fn live_disposition_reconciles_unconfirmed_guidance() {
             let requests = requests.clone();
             async move {
                 let count = { let mut requests = requests.lock().await; requests.push(body.clone()); requests.len() };
-                if count == 1 {
+                if count == 1 || body["input"]["content"] == "first" {
                     StatusCode::REQUEST_TIMEOUT.into_response()
                 } else {
                     Json(json!({"run_id":"mock-run-agent-root","intent_id":body["intent_id"],"status":"accepted_remote","duplicate":false,"event_index":9})).into_response()
@@ -2691,6 +2784,19 @@ async fn live_disposition_reconciles_unconfirmed_guidance() {
     })
     .await;
     assert_eq!(applied["params"]["intentId"], intent);
+    // The original receipt may have been lost. A retry after the applied
+    // event must use that fact instead of creating a new uncertain binding.
+    send(
+        &mut stdin,
+        6,
+        "turn/guide",
+        json!({"threadId":thread,"turnId":turn,"intentId":intent,"text":"first"}),
+    )
+    .await;
+    let retry = until(&mut lines, |event| event["id"] == 6).await;
+    assert_eq!(retry["result"]["eventIndex"], 7);
+    assert!(retry["result"]["duplicate"].is_null());
+    assert_eq!(requests.lock().await.len(), 1);
     let next = uuid::Uuid::new_v4().to_string();
     send(
         &mut stdin,

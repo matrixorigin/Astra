@@ -1,11 +1,10 @@
 //! Read the Server's existing Run after the original stream loses custody.
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use astra_thin_client::{ThinClient, ThinClientError, sse::RunStreamFrame};
 use astra_turn_core::chat_turn_sse_dispatch::{
     DurableRunTerminalStatus, durable_run_terminal_from_event, parse_user_intent_disposition,
 };
-use astra_turn_core::turn_event_sink::IncrementalTurnState;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -44,7 +43,6 @@ impl Observation<'_> {
         owner: CliOwnerAuthSnapshot,
     ) -> Result<TurnOutcome, String> {
         let auth = AdmittedAuth::Owner(owner.clone());
-        let progress = Arc::new(IncrementalTurnState::default());
         if let Some(active) = self
             .state
             .lock()
@@ -54,7 +52,7 @@ impl Observation<'_> {
             .filter(|turn| turn.thread_id == self.thread_id && turn.turn_id == self.action_id)
         {
             active.guidance = Some(super::guidance::RunGuidance {
-                progress: progress.clone(),
+                run_id: None,
                 auth: auth.clone(),
             });
         }
@@ -238,7 +236,13 @@ impl Observation<'_> {
                         let newly_bound = bound_run.is_none();
                         if newly_bound {
                             bound_run = Some(run_id.to_owned());
-                            progress.set_run_id(run_id.to_owned());
+                            super::guidance::bind_run(
+                                self.state,
+                                self.thread_id,
+                                self.action_id,
+                                run_id,
+                            )
+                            .await;
                             super::write_admitted(writer, self.thread_id, self.action_id).await?;
                             super::write_run_bound(writer, self.thread_id, self.action_id, run_id)
                                 .await?;

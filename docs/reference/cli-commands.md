@@ -12,6 +12,9 @@ using `approvalId` and `decision` (`allow_once`, `always`, or `deny`).
 If the approval has already closed, `approval/respond` returns an error rather
 than confirming a decision that was not received.
 `turn/interrupt` closes pending approvals without authorizing execution.
+For a turn without a chat action identity, `turn_stop_unconfirmed` means the
+Server did not confirm cancellation. The run may still be active; check the
+session before retrying.
 The approval transport does not provide the `ask_user` question interface.
 Prompt execution without an approval transport or terminal prompt sink fails
 before a model request is admitted.
@@ -36,44 +39,39 @@ the corresponding unconfirmed request.
 so a recovered active turn can accept `turn/guide`. The observation stream also
 forwards `turn/userIntentApplied` and `turn/userIntentReturned` events.
 
-A `guidance_not_sent` error means this RPC did not admit the input.
-`guidance_unconfirmed` means an earlier attempt may have reached the Server;
-its error data includes the `intentId` and includes `runId` when known. Keep the
-identity and text for correlation and never automatically replay them as a new
-turn. Retry `turn/guide` with the same `threadId`, `turnId`, `intentId`, and
-`text`, plus the `runId` from the error or `turn/runBound` when available.
-When an attempt is rejected before admission, the message states that fact;
-the intent can still be unconfirmed if an earlier attempt may exist. A client
-that knows this was its first attempt can retry the same identity and text.
-The process retains up to 64 unconfirmed bindings, without retaining guidance
-text, until a receipt or disposition is successfully written to stdout. A
-successful write does not prove that the client consumed the message. The exact
-retry remains available after the turn settles while its unconfirmed binding
-is retained, including when writing the original receipt fails. If the binding
-was already released and a client retries with the original `runId` after the
-turn ended, the original outcome is reported as unconfirmed: that retry cannot
-prove the earlier request was not accepted. The client can inspect the existing
+A `guidance_unconfirmed` error means the intent may have reached the Server.
+Its data includes `intentId` and, when known, `runId`. If `attemptNotAdmitted` is
+true, this particular RPC was not admitted; an earlier attempt may still have
+been. A client that knows this was its first attempt can return or queue the
+input. Otherwise preserve the original identity and text and retry them exactly.
+When another unresolved intent prevents sending, `blockingIntentId` identifies
+the earlier input to reconcile first. `guidance_not_sent` identifies a rejected
+RPC; it does not by itself settle an earlier attempt. The Server's
+`guidance_intent_not_admitted` response confirms that no matching intent was
+accepted before the Run ended, so its text may be submitted as a new turn.
+`guidance_identity_conflict` rejects an input that does not match a locally
+confirmed intent; retain the original identity and text for correlation.
+
+The CLI keeps at most 64 local bindings without retaining guidance text. During
+the turn, a Server receipt or disposition can answer an exact retry without
+another POST. Successfully written facts are released at turn settlement;
+unwritten or unconfirmed facts remain available for exact retry. At capacity,
+confirmed facts and then older turns may be evicted; eviction does not establish
+an outcome. A successful stdout write does not prove client consumption. If the
+binding was released after the turn ended, the result remains unconfirmed. The
+client can inspect the existing
 `GET /chat/runs/{runId}/intents/{intentId}?expected_session_id={threadId}`
 status or the Run's disposition events before resending. The status is for the
 intent identity; the client must preserve and correlate the original text. If
 the Run identity was not received, preserve the unconfirmed message and observe
 the original action when possible; its outcome may remain unavailable.
-Once the capacity is reached, new guidance is rejected before sending;
-reconcile an earlier uncertain intent to free capacity. A rejected retry does
-not erase the earlier uncertainty unless the Server confirms that the Run
-finished before accepting it. In that case, submit the preserved text as a new
-turn. The FIFO admits at
-most 32 queued requests and includes queue time in the 12-second admission
-deadline; expired requests are not sent. An excess or expired request reports
-an unconfirmed intent because a previous attempt may already be queued or
-admitted. This does not mean the rejected attempt itself was sent. If the
-client knows this was its first attempt, it can retry after the queue clears. A
-`duplicate: true` receipt confirms the previously accepted intent and its
-original `eventIndex`.
-If a disposition proves acceptance before an RPC acknowledgement arrives,
-`duplicate` is null because the Server did not confirm whether that POST was a
-duplicate. A new intent still requires an active Run. Interactive clients can
-continue to use `turn/interrupt` for an explicit stop.
+
+The FIFO admits at most 32 queued requests and includes queue time in the
+12-second admission deadline. An excess or expired attempt is not sent, but an
+earlier attempt may still be queued or admitted. A receipt's `duplicate` is null
+when local Server evidence proves acceptance without a new acknowledgement.
+A new intent still requires an active Run. Use `turn/interrupt` for an explicit
+stop.
 
 Stdio JSON-RPC IDs are strings of at most 512 bytes, numbers, or null. Invalid
 or oversized IDs are rejected without echoing the supplied value.

@@ -157,8 +157,10 @@ struct AppServerFailure {
     commit_unknown: bool,
     projection_repair_required: bool,
     canonical_session_id: Option<String>,
-    guidance_run_id: Option<String>,
-    guidance_intent_id: Option<String>,
+    guidance_run_id: Option<Box<str>>,
+    guidance_intent_id: Option<Box<str>>,
+    guidance_blocking_intent_id: Option<Box<str>>,
+    guidance_attempt_not_admitted: bool,
 }
 
 impl AppServerFailure {
@@ -182,6 +184,8 @@ impl AppServerFailure {
             canonical_session_id: None,
             guidance_run_id: None,
             guidance_intent_id: None,
+            guidance_blocking_intent_id: None,
+            guidance_attempt_not_admitted: false,
         }
     }
 
@@ -198,6 +202,8 @@ impl AppServerFailure {
             canonical_session_id: None,
             guidance_run_id: None,
             guidance_intent_id: None,
+            guidance_blocking_intent_id: None,
+            guidance_attempt_not_admitted: false,
         }
     }
 
@@ -229,6 +235,8 @@ impl AppServerFailure {
             canonical_session_id: settlement.canonical_session_id,
             guidance_run_id: None,
             guidance_intent_id: None,
+            guidance_blocking_intent_id: None,
+            guidance_attempt_not_admitted: false,
         }
     }
 
@@ -243,6 +251,8 @@ impl AppServerFailure {
             canonical_session_id: None,
             guidance_run_id: None,
             guidance_intent_id: None,
+            guidance_blocking_intent_id: None,
+            guidance_attempt_not_admitted: false,
         }
     }
 
@@ -257,12 +267,14 @@ impl AppServerFailure {
             canonical_session_id: None,
             guidance_run_id: None,
             guidance_intent_id: None,
+            guidance_blocking_intent_id: None,
+            guidance_attempt_not_admitted: false,
         }
     }
 
     fn with_guidance_receipt(mut self, run_id: &str, intent_id: &str) -> Self {
-        self.guidance_run_id = Some(run_id.to_owned());
-        self.guidance_intent_id = Some(intent_id.to_owned());
+        self.guidance_run_id = Some(run_id.into());
+        self.guidance_intent_id = Some(intent_id.into());
         self
     }
 }
@@ -363,7 +375,7 @@ async fn run_app_server_lines(
             while let Some((id, params)) = guidance_rx.recv().await {
                 let result = guidance::submit(&api, &state, params)
                     .await
-                    .write(&state, &writer, id)
+                    .write(&writer, id)
                     .await;
                 if let Err(error) = result {
                     eprintln!("app-server guidance response unavailable: {error}");
@@ -783,6 +795,7 @@ async fn finish_turn_task(
         .is_some_and(|active| active.turn_id == turn_id)
     {
         guard.active_turn = None;
+        guidance::release_confirmed(&mut guard, thread_id, turn_id);
         if matches!(
             &result,
             Ok(TurnOutcome::Terminal {
@@ -1034,8 +1047,6 @@ async fn run_turn(
         }
         Err(failure) => return Err(failure),
     };
-    let incremental_state =
-        Arc::new(astra_turn_core::turn_event_sink::IncrementalTurnState::default());
     if let Some(active) = state
         .lock()
         .await
@@ -1044,7 +1055,7 @@ async fn run_turn(
         .filter(|turn| turn.turn_id == turn_id)
     {
         active.guidance = Some(guidance::RunGuidance {
-            progress: incremental_state.clone(),
+            run_id: None,
             auth: session_runtime::AdmittedAuth::new(&token, auth_owner.clone()),
         });
     }
@@ -1066,27 +1077,28 @@ async fn run_turn(
     let (stream_tx, mut stream_rx) = crate::cli::chat_stream::stream_event_channel();
     let event_writer = writer.clone();
     let event_state = state.clone();
-    let event_progress = incremental_state.clone();
     let event_thread_id = thread_id.clone();
     let event_turn_id = turn_id.clone();
     let event_task = tokio::spawn(async move {
+        let mut bound_run = None;
         while let Some(event) = stream_rx.recv().await {
             let result = if action_id.is_some() && matches!(event, StreamEvent::ChatActionAdmitted)
             {
                 write_admitted(&event_writer, &event_thread_id, &event_turn_id).await
             } else if let StreamEvent::RunBound(run_id) = &event {
+                guidance::bind_run(&event_state, &event_thread_id, &event_turn_id, run_id).await;
+                bound_run.get_or_insert_with(|| run_id.clone());
                 write_run_bound(&event_writer, &event_thread_id, &event_turn_id, run_id).await
             } else if matches!(
                 event,
                 StreamEvent::UserIntentApplied { .. } | StreamEvent::UserIntentReturned { .. }
             ) {
-                let run_id = event_progress.run_id.lock().ok().and_then(|id| id.clone());
                 guidance::forward_disposition(
                     &event_state,
                     &event_writer,
                     &event_thread_id,
                     &event_turn_id,
-                    run_id.as_deref(),
+                    bound_run.as_deref(),
                     event,
                 )
                 .await
@@ -1199,7 +1211,6 @@ async fn run_turn(
         deferred_tool_activations,
         append_system_prompt,
         cancel_token: Some(cancel.clone()),
-        incremental_state: Some(incremental_state),
         client_action_id: action_id,
         approval_request_tx: Some(approval_tx.clone()),
         ..Default::default()
@@ -1320,6 +1331,21 @@ async fn run_turn(
             .await);
         }
         Err(err) => {
+            let partial = &err.partial;
+            if cancel.is_cancelled()
+                && (partial.remote_cancel_required
+                    || (partial.run_id.is_none()
+                        && !partial.server_admission_not_dispatched
+                        && !partial.admission_rejected
+                        && partial.observed_run_terminal.is_none()))
+            {
+                return Err(AppServerFailure {
+                    code: "turn_stop_unconfirmed",
+                    ..AppServerFailure::turn_failed(
+                        "Stop was requested, but the Server did not confirm that the run stopped. Check the session before retrying.",
+                    )
+                });
+            }
             let error = crate::cli::turn::turn_failure_reporting::turn_failure_diagnostic(&err);
             return Err(AppServerFailure::turn_failed(error));
         }
@@ -2171,11 +2197,17 @@ fn response_failure_value(id: Value, failure: &AppServerFailure) -> Value {
     if let Some(session_id) = failure.canonical_session_id.as_ref() {
         value["error"]["data"]["sessionId"] = Value::String(session_id.clone());
     }
-    if let Some(run_id) = failure.guidance_run_id.as_ref() {
-        value["error"]["data"]["runId"] = Value::String(run_id.clone());
+    if let Some(run_id) = failure.guidance_run_id.as_deref() {
+        value["error"]["data"]["runId"] = Value::String(run_id.to_owned());
     }
-    if let Some(intent_id) = failure.guidance_intent_id.as_ref() {
-        value["error"]["data"]["intentId"] = Value::String(intent_id.clone());
+    if let Some(intent_id) = failure.guidance_intent_id.as_deref() {
+        value["error"]["data"]["intentId"] = Value::String(intent_id.to_owned());
+    }
+    if failure.guidance_attempt_not_admitted {
+        value["error"]["data"]["attemptNotAdmitted"] = Value::Bool(true);
+    }
+    if let Some(intent_id) = failure.guidance_blocking_intent_id.as_deref() {
+        value["error"]["data"]["blockingIntentId"] = Value::String(intent_id.to_owned());
     }
     value
 }
