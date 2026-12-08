@@ -372,12 +372,10 @@ async fn memory_proxy_call_for_user(
         forward_memoria_with_authority(state, &authority, method, endpoint, body)
             .await
             .map_err(|error| {
-                if write_only {
-                    let status =
-                        parse_memoria_forward_status(&error).unwrap_or(StatusCode::BAD_GATEWAY);
-                    tracing::warn!(target: "astra_runtime::auth", status = status.as_u16(),
-                        "write-only memory proxy request failed");
-                    return error_response(status, "Memory service rejected the write");
+                if requires_write
+                    && let Some(rejection) = memory_write_rejection(&error, write_only)
+                {
+                    return rejection;
                 }
                 tracing::warn!(
                     target: "astra_runtime::auth",
@@ -723,6 +721,27 @@ async fn forward_memoria_with_authority(
     serde_json::from_str(&text)
         .map(|body| (status, body))
         .map_err(|error| format!("Memoria parse error: {error}"))
+}
+
+/// Redact every write-only failure and every forbidden mutation. Use only
+/// known backend categories when communicating the reason to the caller.
+fn memory_write_rejection(
+    error: &str,
+    write_only: bool,
+) -> Option<(StatusCode, Json<ErrorResponse>)> {
+    let status = parse_memoria_forward_status(error).unwrap_or(StatusCode::BAD_GATEWAY);
+    if !write_only && status != StatusCode::FORBIDDEN {
+        return None;
+    }
+    let mut response = ErrorResponse::new("Memory service rejected the write");
+    if status == StatusCode::FORBIDDEN
+        && let Some((_, body)) = error.split_once(": ")
+        && let Some(code) = astra_tools::memoria::memory_forbidden_code(body)
+    {
+        response = response.with_error_code(code);
+    }
+    tracing::warn!(target: "astra_runtime::auth", status = status.as_u16(), "memory write proxy request failed");
+    Some((status, Json(response)))
 }
 
 fn map_memoria_forward_error(error: MemoriaForwardError) -> (StatusCode, Json<ErrorResponse>) {
@@ -1158,11 +1177,10 @@ async fn memoria_management_proxy_call(
     )
     .await
     .map_err(|error| {
-        if authority.write_only() {
-            return error_response(
-                parse_memoria_forward_status(&error).unwrap_or(StatusCode::BAD_GATEWAY),
-                "Memory service rejected the write",
-            );
+        if requires_write
+            && let Some(rejection) = memory_write_rejection(&error, authority.write_only())
+        {
+            return rejection;
         }
         tracing::warn!(
             target: "astra_runtime::auth",

@@ -679,6 +679,30 @@ pub fn memory_output_proves_service_reachable(output: &str) -> bool {
         .is_some()
 }
 
+/// Recognize the pinned Memoria sensitivity response and Astra's public denial
+/// codes. Never include free-form backend text in a mutation receipt.
+pub fn memory_forbidden_code(body: &str) -> Option<&'static str> {
+    let body = body.trim();
+    if body == "Blocked: blocked by sensitivity filter"
+        || (body.starts_with("Blocked: Memory blocked: contains sensitive content (")
+            && body.ends_with(')'))
+    {
+        return Some("memory_content_blocked");
+    }
+    if body == "API key missing required scope: memory:write" {
+        return Some("memory_write_scope_missing");
+    }
+    let response: Value = serde_json::from_str(body).ok()?;
+    match response.get("error_code")?.as_str()? {
+        "memory_content_blocked" => Some("memory_content_blocked"),
+        "memory_write_scope_missing" => Some("memory_write_scope_missing"),
+        "memory_access_disabled" => Some("memory_access_disabled"),
+        "memory_consent_denied" => Some("memory_consent_denied"),
+        "memory_self_hosted_access_disabled" => Some("memory_self_hosted_access_disabled"),
+        _ => None,
+    }
+}
+
 fn format_memory_http_error(
     op: &str,
     args: &Value,
@@ -726,11 +750,28 @@ fn format_memory_http_error(
                 "The service could not authenticate this memory write.",
                 "Check the current memory credential before retrying.",
             ),
-            403 => (
-                "memory_request_rejected",
-                "The service denied this memory write; the reason is unavailable.",
-                "Check memory write access and whether the submitted content is allowed before retrying.",
-            ),
+            403 => match memory_forbidden_code(body) {
+                Some("memory_content_blocked") => (
+                    "memory_content_blocked",
+                    "The memory service blocked sensitive content.",
+                    "Remove sensitive information from the submitted content before retrying.",
+                ),
+                Some("memory_write_scope_missing") => (
+                    "memory_write_scope_missing",
+                    "The Memoria credential lacks write scope.",
+                    "Use a credential with the memory:write scope before retrying.",
+                ),
+                Some(code) => (
+                    code,
+                    "The current memory access policy denies this write.",
+                    "Check the current memory write grant and access configuration before retrying.",
+                ),
+                None => (
+                    "memory_request_rejected",
+                    "The memory service denied this write without a recognized reason.",
+                    "The cause is unknown. Check write access and whether the submitted content is allowed before retrying.",
+                ),
+            },
             429 => (
                 "memory_request_rejected",
                 "The service rate-limited this memory write.",
@@ -3667,16 +3708,47 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_write_explains_the_request_without_exposing_stored_content() {
-        for (content, status, expected) in [
-            ("界".repeat(11_000), 422, "32 KiB"),
-            ("A short preference".to_owned(), 403, "write access"),
+        for (content, status, body, code, recovery) in [
+            (
+                "界".repeat(11_000),
+                422,
+                "private stored memory",
+                "memory_content_too_large",
+                "32 KiB",
+            ),
+            (
+                "A short preference".to_owned(),
+                403,
+                "API key missing required scope: memory:write",
+                "memory_write_scope_missing",
+                "memory:write",
+            ),
+            (
+                "A short preference".to_owned(),
+                403,
+                r#"{"error_code":"memory_consent_denied","detail":"private stored memory"}"#,
+                "memory_consent_denied",
+                "write grant",
+            ),
+            (
+                "A short preference".to_owned(),
+                403,
+                "Blocked: Memory blocked: contains sensitive content (private stored memory)",
+                "memory_content_blocked",
+                "Remove sensitive",
+            ),
+            (
+                "A short preference".to_owned(),
+                403,
+                "private stored memory",
+                "memory_request_rejected",
+                "unknown",
+            ),
         ] {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/memory/store"))
-                .respond_with(
-                    ResponseTemplate::new(status).set_body_string("private stored memory"),
-                )
+                .respond_with(ResponseTemplate::new(status).set_body_string(body))
                 .expect(1)
                 .mount(&server)
                 .await;
@@ -3690,11 +3762,13 @@ mod tests {
                 .await;
             let receipt: Value = serde_json::from_str(&output).unwrap();
             assert_eq!(receipt["error"]["http_status"], status);
+            assert_eq!(receipt["error"]["code"], code);
+            assert_eq!(receipt["error"]["backend_detail"], "");
             assert!(
                 receipt["error"]["recovery"]
                     .as_str()
                     .unwrap()
-                    .contains(expected)
+                    .contains(recovery)
             );
             assert!(!output.contains("private stored memory"));
             assert!(output.len() < 1024);

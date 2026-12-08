@@ -37,6 +37,10 @@ HTTP 202 and queued write receipts report pending work, even when they carry a
 memory ID. A completed store receipt confirms persistence. Proving later-session
 recall requires a separate read.
 
+For a forbidden write, the tool reports a recognized sensitivity-filter or
+access denial using a stable category. Unknown backend reasons remain unknown.
+Mutation tool receipts omit free-form backend text.
+
 ## Loading policy
 
 Memory loading is intent-driven:

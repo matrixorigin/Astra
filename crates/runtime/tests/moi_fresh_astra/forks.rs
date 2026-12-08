@@ -1970,13 +1970,17 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
             Json(json!({"memories":[{"content":"synthetic proxy result"}]}))
         }))
         .route("/v1/memories", route_post(|Json(body): Json<Value>| async move {
+            use axum::response::IntoResponse;
+            if body["content"] == "blocked fixture" {
+                return (StatusCode::FORBIDDEN, "Blocked: Memory blocked: contains sensitive content (private match)").into_response();
+            }
             if body["content"] == "pending store" {
-                return (StatusCode::ACCEPTED, Json(json!({"memory_id":"pending-store"})));
+                return (StatusCode::ACCEPTED, Json(json!({"memory_id":"pending-store"}))).into_response();
             }
             (StatusCode::CREATED, Json(json!({
                 "memory_id":"synthetic-proxy-memory",
                 "metadata":{"original":"private stored contents"}
-            })))
+            }))).into_response()
         }))
         .route("/v1/memories/purge", route_post(|| async {
             (StatusCode::ACCEPTED, Json(json!({"purged":1})))
@@ -2493,6 +2497,15 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     revoked.store(false, Ordering::SeqCst);
     for only_write in [true, false] {
         write_only.store(only_write, Ordering::SeqCst);
+        let blocked = json!({"content":"blocked fixture","session_id":edge_session_id,"memory_type":"semantic"}).to_string();
+        let (status, reason) = response(
+            &app,
+            call("/memory/store", &blocked, "moi-contract-workspace"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(reason["error_code"], "memory_content_blocked");
+        assert!(!reason.to_string().contains("private match"));
         let body =
             json!({"session_id":edge_session_id,"memory_ids":["m1"],"reason":"test"}).to_string();
         let (status, receipt) =
