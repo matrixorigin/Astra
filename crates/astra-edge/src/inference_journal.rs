@@ -389,15 +389,8 @@ impl InferenceJournal {
                 .ok_or(InferenceHostError::Capacity)?,
         )
         .ok_or(InferenceHostError::Capacity)?;
-        if let RunnerInferenceBindingChange::Publish { definition } = &mut change
-            && definition
-                .identity
-                .binding_id
-                .as_str()
-                .starts_with("native-")
-        {
-            // The journal-wide sequence never repeats, even after a disabled
-            // native binding's local watermark is collected.
+        if let RunnerInferenceBindingChange::Publish { definition } = &mut change {
+            // Never reuse an identity, even after a disabled binding is removed.
             definition.identity.binding_revision = next_revision;
         }
         let publication = RunnerInferenceBindingPublication {
@@ -999,5 +992,36 @@ mod publication_tests {
         reopened.publication_ack(&receipt).unwrap();
         assert!(!reopened.identity.published.contains_key("native-old"));
         assert!(reopened.identity.pending_publication.is_none());
+    }
+
+    #[test]
+    fn reattached_environment_binding_uses_a_fresh_journal_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let mut journal =
+            InferenceJournal::open(root.path().join("journal"), "owner".into()).unwrap();
+        let target = definition(&journal, "env-attachment");
+        for (desired, expected_revision) in [
+            (vec![target.clone()], 1),
+            (vec![], 2),
+            (vec![target.clone()], 3),
+        ] {
+            let operation = journal.next_publication(desired).unwrap().unwrap();
+            if matches!(
+                operation.change,
+                RunnerInferenceBindingChange::Publish { .. }
+            ) {
+                assert_eq!(
+                    operation.change.identity().binding_revision.get(),
+                    expected_revision
+                );
+            }
+            journal
+                .publication_ack(&RunnerInferenceBindingReceipt {
+                    operation_id: operation.operation_id.clone(),
+                    publication_revision: NonZeroU64::new(expected_revision).unwrap(),
+                    identity: operation.change.identity().clone(),
+                })
+                .unwrap();
+        }
     }
 }

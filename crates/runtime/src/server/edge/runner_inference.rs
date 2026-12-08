@@ -79,6 +79,29 @@ fn next_request_chunk(
         .map(|data| (end, data))
 }
 
+fn valid_response(response: &RunnerInferenceResponse, terminal: InferenceTerminalStatus) -> bool {
+    response.events.len() <= 131_072
+        && (terminal != InferenceTerminalStatus::Succeeded
+            || response.transport.status == RunnerInferenceTransportStatus::Complete)
+        && match &response.transport.http_error {
+            Some(evidence) => {
+                response.events.is_empty()
+                    && response.transport.delivery
+                        == RunnerInferenceDeliveryEvidence::ResponseHeaders
+                    && (100..1000).contains(&evidence.status)
+                    && !(200..300).contains(&evidence.status)
+                    && matches!(
+                        response.transport.status,
+                        RunnerInferenceTransportStatus::HttpError
+                            | RunnerInferenceTransportStatus::Cancelled
+                            | RunnerInferenceTransportStatus::Deadline
+                    )
+                    && terminal == InferenceTerminalStatus::Failed
+            }
+            None => response.transport.status != RunnerInferenceTransportStatus::HttpError,
+        }
+}
+
 impl ResponseAssembly {
     fn new(header: RunnerInferenceTerminalTransfer) -> Result<Self, RunnerInferenceRejection> {
         header
@@ -630,14 +653,10 @@ async fn handle_message(
                         == assembly.header.response_sha256.as_str();
                     let response =
                         serde_json::from_slice::<RunnerInferenceResponse>(&assembly.bytes);
-                    let valid_response = response.as_ref().is_ok_and(|response| {
-                        response.events.len() <= 131_072
-                            && (assembly.header.terminal.status
-                                != InferenceTerminalStatus::Succeeded
-                                || response.transport.status
-                                    == RunnerInferenceTransportStatus::Complete)
+                    let valid = response.as_ref().is_ok_and(|response| {
+                        valid_response(response, assembly.header.terminal.status)
                     });
-                    if !valid_hash || !valid_response {
+                    if !valid_hash || !valid {
                         return Some(EdgeServerMessage::InferenceRejected {
                             attempt_id: Some(attempt_id),
                             reason: RunnerInferenceRejection::InvalidEvidence,
@@ -915,6 +934,37 @@ mod tests {
             offset: offset as u32,
             data: RunnerInferenceChunkData::new(data.into()).unwrap(),
         }
+    }
+
+    #[test]
+    fn response_custody_rejects_inconsistent_http_evidence() {
+        let mut response = RunnerInferenceResponse {
+            events: vec![],
+            transport: RunnerInferenceTransportTerminal {
+                status: RunnerInferenceTransportStatus::HttpError,
+                delivery: RunnerInferenceDeliveryEvidence::ResponseHeaders,
+                http_error: Some(astra_core::error_kind::ProviderHttpEvidence::from_response(
+                    403, None, None,
+                )),
+                provider_bytes: 0,
+                events_delivered: 0,
+            },
+        };
+        assert!(valid_response(&response, InferenceTerminalStatus::Failed));
+        response.transport.status = RunnerInferenceTransportStatus::Cancelled;
+        assert!(valid_response(&response, InferenceTerminalStatus::Failed));
+        assert!(!valid_response(
+            &response,
+            InferenceTerminalStatus::Succeeded
+        ));
+        response.transport.delivery = RunnerInferenceDeliveryEvidence::NotDispatched;
+        assert!(!valid_response(&response, InferenceTerminalStatus::Failed));
+        response.transport.delivery = RunnerInferenceDeliveryEvidence::ResponseHeaders;
+        response.transport.http_error.as_mut().unwrap().status = 200;
+        assert!(!valid_response(&response, InferenceTerminalStatus::Failed));
+        response.transport.http_error = None;
+        response.transport.status = RunnerInferenceTransportStatus::HttpError;
+        assert!(!valid_response(&response, InferenceTerminalStatus::Failed));
     }
 
     #[test]

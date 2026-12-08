@@ -753,12 +753,38 @@ async fn device_rejection_custody_keeps_only_safe_http_evidence() {
         assert!(response.events.is_empty());
         assert_eq!(
             response.transport.status,
-            RunnerInferenceTransportStatus::HttpStatus(status)
+            RunnerInferenceTransportStatus::HttpError
         );
         let evidence = response.transport.http_error.unwrap();
+        assert_eq!(evidence.status, status);
         assert_eq!(evidence.code.as_deref(), code);
         assert_eq!(evidence.category.as_deref(), category);
         assert_eq!(evidence.request_id.as_deref(), Some(request_id));
+    }
+}
+
+#[test]
+fn cancellation_after_rejection_preserves_the_known_physical_outcome() {
+    for status in [
+        RunnerInferenceTransportStatus::Cancelled,
+        RunnerInferenceTransportStatus::Deadline,
+    ] {
+        let response = RunnerInferenceResponse {
+            events: vec![],
+            transport: RunnerInferenceTransportTerminal {
+                http_error: Some(astra_core::error_kind::ProviderHttpEvidence::from_response(
+                    403, None, None,
+                )),
+                status,
+                delivery: RunnerInferenceDeliveryEvidence::ResponseHeaders,
+                provider_bytes: 0,
+                events_delivered: 0,
+            },
+        };
+        assert_eq!(
+            physical_terminal(&response, ProviderProtocol::OpenAiCompatible).status,
+            InferenceTerminalStatus::Failed
+        );
     }
 }
 

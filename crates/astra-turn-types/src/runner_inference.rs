@@ -395,7 +395,7 @@ pub enum RunnerInferenceTransportStatus {
     Protocol,
     Limit,
     ConsumerClosed,
-    HttpStatus(u16),
+    HttpError,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,7 +434,7 @@ impl std::fmt::Debug for RunnerInferenceResponse {
     }
 }
 
-pub const RUNNER_INFERENCE_PROTOCOL_VERSION: u16 = 6;
+pub const RUNNER_INFERENCE_PROTOCOL_VERSION: u16 = 7;
 /// Capability advertised by an inference host that accepts live preview subscriptions.
 pub const RUNNER_PREVIEW_CAPABILITY: &str = "runner_inference_preview_v1";
 const MAX_INFERENCE_ID_BYTES: usize = 64;

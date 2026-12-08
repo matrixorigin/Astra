@@ -1501,10 +1501,12 @@ pub async fn pending_runner_owners(
     socket_pool_id: &str,
     after: Option<&(String, String)>,
 ) -> ServiceResult<Vec<(String, String)>> {
+    // MatrixOne 4.2.9 otherwise scans all Runner registrations on each tick,
+    // including registrations owned by unrelated Servers.
     let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
         "SELECT DISTINCT attempt.runner_id, attempt.user_id
          FROM inference_provider_attempts attempt
-         JOIN edge_agent_registry registry ON registry.user_id = attempt.user_id
+         JOIN edge_agent_registry registry FORCE INDEX (idx_inference_pool_runner) ON registry.user_id = attempt.user_id
            AND registry.edge_agent_id = attempt.runner_id
            AND registry.inference_journal_id = attempt.runner_journal_id
            AND registry.inference_edge_id = registry.edge_id

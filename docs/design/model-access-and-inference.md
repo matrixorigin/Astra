@@ -496,14 +496,15 @@ bindings before projecting new ones. The server bounds device inventory
 presentation separately across runners, prioritizing live bindings. A failed
 device inventory leaves the organization catalog available and emits a
 device-source diagnostic. Exact Offering admission uses its durable identity
-and does not depend on the bounded presentation inventory. A native model
-publication uses the journal-wide increasing revision so acknowledged disabled
-native binding records can be retired locally. Operations and their replay IDs
-are persisted before transmission, and the corresponding ACK state must fit
-within the same journal size limit. The Server retains receipts while their journal
-is enrolled so any acknowledged operation can be replayed exactly. Enrolling a
-replacement journal transactionally retires the old receipts, keeping only the
-first revision without its definition as a fence against re-enrollment.
+and does not depend on the bounded presentation inventory. Each model
+publication uses the journal-wide increasing revision, so an identity is never
+reused after its binding is removed. The Runner persists one pending operation
+before transmission and retries it until acknowledged. The Server retains one
+current row per binding, including the pending operation's receipt; superseded
+operations cannot change newer bindings. Every 128 publications, acknowledged
+disabled rows are removed in the existing publication transaction. Enrolling a
+replacement journal retains only its last old receipt without a definition as
+a fence against re-enrollment.
 
 This adds fresh-schema contract `2026-12-08-v137`. An older deployment database
 cannot be upgraded by replacing only its image. Deployment/schema migration

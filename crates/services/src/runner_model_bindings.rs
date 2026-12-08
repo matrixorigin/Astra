@@ -1,7 +1,7 @@
 //! Personal Model Access authority for Runner-local inference bindings.
 //!
-//! Presence is owned by `edge_agent_registry`. Publications are immutable
-//! operation receipts, not another connection inventory. A live authenticated
+//! Presence is owned by `edge_agent_registry`. Each binding retains its latest
+//! publication and retry receipt. A live authenticated
 //! registration serializes journal enrollment and publication. Once admitted,
 //! an inference attempt retains its own immutable authority across reconnects.
 
@@ -10,7 +10,6 @@ use astra_turn_types::runner_inference::{
     RUNNER_INFERENCE_PROTOCOL_VERSION, RunnerInferenceBindingChange,
     RunnerInferenceBindingDefinition, RunnerInferenceBindingIdentity,
     RunnerInferenceBindingPublication, RunnerInferenceBindingReceipt, RunnerInferenceId,
-    RunnerInferenceSource,
 };
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -121,6 +120,14 @@ fn storage(error: sqlx::Error) -> ServiceError {
     )
 }
 
+fn publication_storage(error: sqlx::Error) -> ServiceError {
+    if matches!(&error, sqlx::Error::Database(error) if error.is_unique_violation()) {
+        ServiceError::conflict("Runner publication operation content conflicts")
+    } else {
+        storage(error)
+    }
+}
+
 /// Resolve the socket that enrolled this exact journal and process. The
 /// registration owner writes the relay origin after capability sanitization.
 pub async fn runner_preview_socket(
@@ -206,15 +213,18 @@ pub async fn enroll_runner_inference(
         // A journal reset retires its inventory; it cannot reconstruct old
         // attempts or accept old publication operations into the new journal.
         if let Some(retired) = previous {
-            // Revision one is the permanent re-enrollment fence. No operation
-            // on this journal can be replayed after the registry switches.
+            // Retain the last receipt as the re-enrollment fence. A journal
+            // with no publications has no inventory to retire.
+            let last: i64 = row
+                .try_get("inference_publication_revision")
+                .map_err(storage)?;
             sqlx::query("DELETE FROM runner_model_binding_publications
-                WHERE user_id = ? AND runner_id = ? AND journal_id = ? AND publication_revision > 1")
-                .bind(&connection.user_id).bind(connection.runner_id.as_str()).bind(&retired)
+                WHERE user_id = ? AND runner_id = ? AND journal_id = ? AND publication_revision <> ?")
+                .bind(&connection.user_id).bind(connection.runner_id.as_str()).bind(&retired).bind(last)
                 .execute(&mut *tx).await.map_err(storage)?;
             sqlx::query("UPDATE runner_model_binding_publications SET definition_json = NULL, enabled = FALSE
-                WHERE user_id = ? AND runner_id = ? AND journal_id = ? AND publication_revision = 1")
-                .bind(&connection.user_id).bind(connection.runner_id.as_str()).bind(retired)
+                WHERE user_id = ? AND runner_id = ? AND journal_id = ? AND publication_revision = ?")
+                .bind(&connection.user_id).bind(connection.runner_id.as_str()).bind(retired).bind(last)
                 .execute(&mut *tx).await.map_err(storage)?;
         }
         0
@@ -257,9 +267,8 @@ fn revision_i64(value: u64) -> ServiceResult<i64> {
     i64::try_from(value).map_err(|_| ServiceError::invalid("Runner revision exceeds durable range"))
 }
 
-/// CAS one binding, retaining every operation receipt for journal-lifetime
-/// replay. An old operation can return its receipt but cannot roll back current
-/// inventory. Reusing an operation ID for different contents fails closed.
+/// CAS one binding. The Runner retains only one pending publication, so its
+/// receipt remains replayable until a later operation replaces that binding.
 pub async fn publish_runner_binding(
     pool: &SharedPool,
     connection: &AuthenticatedRunnerConnection,
@@ -292,17 +301,23 @@ pub async fn publish_runner_binding(
             "Runner inference executor is not enrolled",
         ));
     }
-    if let Some(previous) = sqlx::query(
-        "SELECT operation_hash, publication_revision FROM runner_model_binding_publications
-         WHERE user_id = ? AND runner_id = ? AND journal_id = ? AND operation_id = ?",
+    let previous = sqlx::query(
+        "SELECT operation_id, operation_hash, publication_revision, binding_revision, profile_revision, enabled
+         FROM runner_model_binding_publications
+         WHERE user_id = ? AND runner_id = ? AND journal_id = ? AND binding_id = ?",
     )
     .bind(&connection.user_id)
     .bind(identity.runner_id.as_str())
     .bind(identity.journal_id.as_str())
-    .bind(publication.operation_id.as_str())
+    .bind(identity.binding_id.as_str())
     .fetch_optional(&mut *tx)
     .await
-    .map_err(storage)?
+    .map_err(storage)?;
+    if let Some(previous) = previous.as_ref()
+        && previous
+            .try_get::<String, _>("operation_id")
+            .map_err(storage)?
+            == publication.operation_id.as_str()
     {
         if previous
             .try_get::<String, _>("operation_hash")
@@ -326,18 +341,6 @@ pub async fn publish_runner_binding(
             "Runner publication revision changed",
         ));
     }
-    let previous = sqlx::query(
-        "SELECT binding_revision, profile_revision, enabled FROM runner_model_binding_publications
-         WHERE user_id = ? AND runner_id = ? AND journal_id = ? AND binding_id = ?
-         ORDER BY publication_revision DESC LIMIT 1",
-    )
-    .bind(&connection.user_id)
-    .bind(identity.runner_id.as_str())
-    .bind(identity.journal_id.as_str())
-    .bind(identity.binding_id.as_str())
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(storage)?;
     let previous_revision = previous
         .as_ref()
         .map(|row| row.try_get::<i64, _>("binding_revision"))
@@ -349,17 +352,9 @@ pub async fn publish_runner_binding(
     let (enabled, definition) = match &publication.change {
         RunnerInferenceBindingChange::Publish { definition } => {
             definition.validate().map_err(ServiceError::invalid)?;
-            let previous = previous_revision.unwrap_or(0);
-            let legacy_next = previous
-                .checked_add(1)
-                .ok_or_else(|| ServiceError::conflict("Runner binding revision exhausted"))?;
-            let native_sequence = identity.binding_id.as_str().starts_with("native-")
-                && matches!(definition.source, RunnerInferenceSource::Chatgpt { .. })
-                && binding_revision == next
-                && binding_revision > previous;
-            if binding_revision != legacy_next && !native_sequence {
+            if binding_revision != next {
                 return Err(ServiceError::conflict(
-                    "Runner binding revision must advance exactly once",
+                    "Runner binding revision must match the publication revision",
                 ));
             }
             (
@@ -371,8 +366,9 @@ pub async fn publish_runner_binding(
             )
         }
         RunnerInferenceBindingChange::Disable { .. } => {
-            let previous =
-                previous.ok_or_else(|| ServiceError::not_found("Runner binding absent"))?;
+            let previous = previous
+                .as_ref()
+                .ok_or_else(|| ServiceError::not_found("Runner binding absent"))?;
             if previous_revision != Some(binding_revision)
                 || previous
                     .try_get::<i64, _>("profile_revision")
@@ -387,27 +383,54 @@ pub async fn publish_runner_binding(
             (false, None)
         }
     };
-    sqlx::query(
-        "INSERT INTO runner_model_binding_publications
-         (user_id, runner_id, journal_id, publication_revision, operation_id, operation_hash,
-          binding_id, offering_id, binding_revision, profile_revision, enabled, definition_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&connection.user_id)
-    .bind(identity.runner_id.as_str())
-    .bind(identity.journal_id.as_str())
-    .bind(next)
-    .bind(publication.operation_id.as_str())
-    .bind(operation_hash)
-    .bind(identity.binding_id.as_str())
-    .bind(runner_offering_id(&connection.user_id, identity))
-    .bind(binding_revision)
-    .bind(profile_revision)
-    .bind(enabled)
-    .bind(definition)
-    .execute(&mut *tx)
-    .await
-    .map_err(storage)?;
+    if previous.is_some() {
+        sqlx::query(
+            "UPDATE runner_model_binding_publications SET publication_revision = ?,
+            operation_id = ?, operation_hash = ?, binding_revision = ?, profile_revision = ?,
+            enabled = ?, definition_json = ?
+            WHERE user_id = ? AND runner_id = ? AND journal_id = ? AND binding_id = ?",
+        )
+        .bind(next)
+        .bind(publication.operation_id.as_str())
+        .bind(operation_hash)
+        .bind(binding_revision)
+        .bind(profile_revision)
+        .bind(enabled)
+        .bind(definition)
+        .bind(&connection.user_id)
+        .bind(identity.runner_id.as_str())
+        .bind(identity.journal_id.as_str())
+        .bind(identity.binding_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(publication_storage)?;
+    } else {
+        sqlx::query("INSERT INTO runner_model_binding_publications
+            (user_id, runner_id, journal_id, binding_id, offering_id, publication_revision,
+             operation_id, operation_hash, binding_revision, profile_revision, enabled, definition_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(&connection.user_id).bind(identity.runner_id.as_str()).bind(identity.journal_id.as_str())
+            .bind(identity.binding_id.as_str()).bind(runner_offering_id(&connection.user_id, identity))
+            .bind(next).bind(publication.operation_id.as_str()).bind(operation_hash)
+            .bind(binding_revision).bind(profile_revision).bind(enabled).bind(definition)
+            .execute(&mut *tx).await.map_err(publication_storage)?;
+    }
+    // Once the Runner has acknowledged a disable and moved on, its tombstone
+    // is no longer needed. Bound cleanup is amortized over configuration
+    // changes and never runs on the inference hot path.
+    if next % 128 == 0 {
+        sqlx::query(
+            "DELETE FROM runner_model_binding_publications WHERE user_id = ?
+            AND runner_id = ? AND journal_id = ? AND enabled = FALSE AND publication_revision < ?",
+        )
+        .bind(&connection.user_id)
+        .bind(identity.runner_id.as_str())
+        .bind(identity.journal_id.as_str())
+        .bind(next)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+    }
     sqlx::query(
         "UPDATE edge_agent_registry SET inference_publication_revision = ?
          WHERE user_id = ? AND edge_agent_id = ? AND edge_id = ?",
@@ -446,8 +469,7 @@ pub(crate) async fn lock_resolved_binding(
     .ok_or_else(|| ServiceError::not_found("Runner inference executor unavailable"))?;
     let row = sqlx::query(
         "SELECT enabled, definition_json, publication_revision FROM runner_model_binding_publications
-         WHERE user_id = ? AND runner_id = ? AND journal_id = ? AND binding_id = ?
-         ORDER BY publication_revision DESC LIMIT 1",
+         WHERE user_id = ? AND runner_id = ? AND journal_id = ? AND binding_id = ?",
     ).bind(user_id).bind(identity.runner_id.as_str()).bind(identity.journal_id.as_str())
         .bind(identity.binding_id.as_str()).fetch_optional(&mut **tx).await.map_err(storage)?
         .ok_or_else(|| ServiceError::not_found("Runner model binding absent"))?;
@@ -514,13 +536,8 @@ pub async fn list_runner_model_catalog_bindings(
            ON r.user_id = p.user_id AND r.edge_agent_id = p.runner_id
           AND r.inference_journal_id = p.journal_id
          WHERE p.user_id = ? AND p.enabled = TRUE
-           AND NOT EXISTS (SELECT 1 FROM runner_model_binding_publications newer
-             WHERE newer.user_id = ? AND newer.runner_id = p.runner_id
-               AND newer.journal_id = p.journal_id AND newer.binding_id = p.binding_id
-               AND newer.publication_revision > p.publication_revision)
          ORDER BY online DESC, p.runner_id, p.journal_id, p.binding_id LIMIT ?",
     )
-    .bind(user_id)
     .bind(user_id)
     .bind((CATALOG_LIMIT + 1) as u32)
     .fetch_all(pool.get())
@@ -565,15 +582,10 @@ pub async fn resolve_runner_offering(
            ON r.user_id = p.user_id AND r.edge_agent_id = p.runner_id
           AND r.inference_journal_id = p.journal_id
          WHERE p.user_id = ? AND p.offering_id = ? AND p.enabled = TRUE
-           AND NOT EXISTS (SELECT 1 FROM runner_model_binding_publications newer
-             WHERE newer.user_id = ? AND newer.runner_id = p.runner_id
-               AND newer.journal_id = p.journal_id AND newer.binding_id = p.binding_id
-               AND newer.publication_revision > p.publication_revision)
          LIMIT 1",
     )
     .bind(user_id)
     .bind(offering_id)
-    .bind(user_id)
     .fetch_optional(pool.get())
     .await
     .map_err(storage)?

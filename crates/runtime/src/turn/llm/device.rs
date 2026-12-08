@@ -773,8 +773,14 @@ pub(super) async fn collect_response(
         let kind = match response.transport.status {
             RunnerInferenceTransportStatus::Cancelled => astra_core::ErrorKind::Cancelled,
             RunnerInferenceTransportStatus::Deadline => astra_core::ErrorKind::ProviderDeadline,
-            RunnerInferenceTransportStatus::HttpStatus(status) => {
-                let evidence = response.transport.http_error.unwrap_or_default();
+            RunnerInferenceTransportStatus::HttpError => {
+                let evidence = response.transport.http_error.ok_or_else(|| {
+                    astra_core::ClassifiedError::new(
+                        astra_core::ErrorKind::ContractViolation,
+                        "Runner provider rejection is missing HTTP evidence",
+                    )
+                })?;
+                let status = evidence.status;
                 let structured = evidence.structured();
                 let mut error =
                     provider_access_error(status, Some(&structured)).unwrap_or_else(|| {
@@ -824,16 +830,18 @@ pub(super) async fn collect_response(
             }
             _ => astra_core::ErrorKind::StreamTransport,
         };
-        return Err(attach_llm_result_details(
-            astra_core::ClassifiedError::new(
-                kind,
-                format!(
-                    "Runner provider attempt ended with {:?}",
-                    response.transport.status
-                ),
+        let mut error = astra_core::ClassifiedError::new(
+            kind,
+            format!(
+                "Runner provider attempt ended with {:?}",
+                response.transport.status
             ),
-            &collected,
-        ));
+        );
+        if let Some(evidence) = response.transport.http_error {
+            error =
+                attach_provider_request_id(error, evidence.status, evidence.request_id.as_deref());
+        }
+        return Err(attach_llm_result_details(error, &collected));
     }
     reconcile_missing_output_cap_finish_reason(&mut collected, wire_output_limit);
     Ok(collected)
@@ -1410,10 +1418,11 @@ mod tests {
             ),
             (429, None, ErrorKind::RateLimit),
         ] {
-            let mut input = response(vec![], RunnerInferenceTransportStatus::HttpStatus(status));
-            input.transport.http_error =
-                serde_json::from_value(json!({"code":code, "request_id":"req_0123456789abcdef"}))
-                    .unwrap();
+            let mut input = response(vec![], RunnerInferenceTransportStatus::HttpError);
+            input.transport.http_error = serde_json::from_value(
+                json!({"status":status, "code":code, "request_id":"req_0123456789abcdef"}),
+            )
+            .unwrap();
             let error = collect_response(
                 input,
                 route(),
@@ -1431,6 +1440,59 @@ mod tests {
             assert_eq!(details["http_status"], status);
             assert_eq!(details["code"].as_str(), code);
         }
+    }
+    #[tokio::test]
+    async fn cancellation_retains_observed_provider_rejection_details() {
+        for (status, kind) in [
+            (
+                RunnerInferenceTransportStatus::Cancelled,
+                astra_core::ErrorKind::Cancelled,
+            ),
+            (
+                RunnerInferenceTransportStatus::Deadline,
+                astra_core::ErrorKind::ProviderDeadline,
+            ),
+        ] {
+            let mut input = response(vec![], status);
+            input.transport.http_error =
+                Some(astra_core::error_kind::ProviderHttpEvidence::from_response(
+                    403,
+                    None,
+                    Some("req_0123456789abcdef".into()),
+                ));
+            let error = collect_response(
+                input,
+                route(),
+                Instant::now(),
+                &HashSet::new(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.kind, kind);
+            let details: Value = serde_json::from_str(&error.details_json.unwrap()).unwrap();
+            assert_eq!(details["http_status"], 403);
+            assert_eq!(details["request_id"], "req_0123456789abcdef");
+        }
+    }
+
+    #[tokio::test]
+    async fn device_rejection_without_http_evidence_is_a_contract_error() {
+        let input = response(vec![], RunnerInferenceTransportStatus::HttpError);
+        let error = collect_response(
+            input,
+            route(),
+            Instant::now(),
+            &HashSet::new(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind, astra_core::ErrorKind::ContractViolation);
     }
     #[tokio::test]
     async fn provider_eof_without_response_completed_is_not_success() {

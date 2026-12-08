@@ -1091,7 +1091,7 @@ async fn reset_device_journal_retires_inventory_without_reenrolling_old_bindings
     .fetch_all(shared.get())
     .await
     .unwrap();
-    assert_eq!(retained, vec![(1, None)]);
+    assert_eq!(retained, vec![(2, None)]);
     assert!(
         publish_runner_binding(&shared, &connection, &publish)
             .await
@@ -1261,6 +1261,12 @@ async fn compacted_native_binding_republishes_and_replays_by_journal_revision() 
     let disabled_receipt = publish_runner_binding(&shared, &connection, &disable)
         .await
         .unwrap();
+    assert_eq!(
+        publish_runner_binding(&shared, &connection, &disable)
+            .await
+            .unwrap(),
+        disabled_receipt
+    );
     let offering = runner_offering_id(&user, &definition.identity);
     assert!(
         resolve_runner_offering(&shared, &user, &offering)
@@ -1291,12 +1297,14 @@ async fn compacted_native_binding_republishes_and_replays_by_journal_revision() 
         .await
         .unwrap();
     assert_eq!(receipt.publication_revision.get(), 4);
-    // A late retry returns the old receipt without disabling the replacement.
+    // Once a newer publication replaces the binding, a stale retry cannot
+    // overwrite it or be mistaken for the one outstanding operation.
     assert_eq!(
         publish_runner_binding(&shared, &connection, &disable)
             .await
-            .unwrap(),
-        disabled_receipt
+            .unwrap_err()
+            .kind,
+        ServiceErrorKind::Conflict
     );
     assert_eq!(
         publish_runner_binding(&shared, &connection, &operation)
@@ -1331,6 +1339,166 @@ async fn compacted_native_binding_republishes_and_replays_by_journal_revision() 
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn publication_churn_keeps_current_bindings_and_pending_receipts() {
+    let shared = common::setup_pool().await;
+    let user = format!("device-{}", Uuid::new_v4());
+    let (connection, binding) = runner_fixture(&shared, &user).await;
+    let original = binding.definition;
+    let disable = RunnerInferenceBindingPublication {
+        protocol_version: RUNNER_INFERENCE_PROTOCOL_VERSION,
+        operation_id: id(Uuid::new_v4().to_string()),
+        expected_publication_revision: 1,
+        change: RunnerInferenceBindingChange::Disable {
+            identity: original.identity.clone(),
+        },
+    };
+    let receipt = publish_runner_binding(&shared, &connection, &disable)
+        .await
+        .unwrap();
+    // An ACK lost before the next publication must be replayable after reconnect.
+    assert_eq!(
+        publish_runner_binding(&shared, &connection, &disable)
+            .await
+            .unwrap(),
+        receipt
+    );
+
+    let mut current = original.clone();
+    current.identity.binding_id = id("other-model");
+    let mut last = None;
+    for revision in 3..=128 {
+        current.identity.binding_revision = NonZeroU64::new(revision).unwrap();
+        let operation = RunnerInferenceBindingPublication {
+            protocol_version: RUNNER_INFERENCE_PROTOCOL_VERSION,
+            operation_id: id(Uuid::new_v4().to_string()),
+            expected_publication_revision: revision - 1,
+            change: RunnerInferenceBindingChange::Publish {
+                definition: current.clone(),
+            },
+        };
+        let receipt = publish_runner_binding(&shared, &connection, &operation)
+            .await
+            .unwrap();
+        last = Some((operation, receipt));
+    }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runner_model_binding_publications WHERE user_id = ? AND runner_id = ? AND journal_id = ?")
+        .bind(&user).bind(connection.runner_id.as_str()).bind(original.identity.journal_id.as_str())
+        .fetch_one(shared.get()).await.unwrap();
+    assert_eq!(
+        count, 1,
+        "superseded revisions and old disabled bindings must be collected"
+    );
+    let (operation, receipt) = last.unwrap();
+    assert_eq!(
+        publish_runner_binding(&shared, &connection, &operation)
+            .await
+            .unwrap(),
+        receipt
+    );
+    assert_eq!(
+        publish_runner_binding(&shared, &connection, &disable)
+            .await
+            .unwrap_err()
+            .kind,
+        ServiceErrorKind::Conflict
+    );
+    assert_eq!(
+        resolve_runner_offering(
+            &shared,
+            &user,
+            &runner_offering_id(&user, &current.identity)
+        )
+        .await
+        .unwrap()
+        .definition,
+        current
+    );
+
+    let mut restored = original.clone();
+    restored.identity.binding_revision = NonZeroU64::new(129).unwrap();
+    let republish = RunnerInferenceBindingPublication {
+        protocol_version: RUNNER_INFERENCE_PROTOCOL_VERSION,
+        operation_id: id(Uuid::new_v4().to_string()),
+        expected_publication_revision: 128,
+        change: RunnerInferenceBindingChange::Publish {
+            definition: restored.clone(),
+        },
+    };
+    publish_runner_binding(&shared, &connection, &republish)
+        .await
+        .unwrap();
+    assert_eq!(
+        resolve_runner_offering(
+            &shared,
+            &user,
+            &runner_offering_id(&user, &restored.identity)
+        )
+        .await
+        .unwrap()
+        .definition,
+        restored
+    );
+    assert!(
+        resolve_runner_model_binding(&shared, &user, &original.identity)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn concurrent_publications_replay_or_conflict_without_replacing_a_winner() {
+    let shared = common::setup_pool().await;
+    let user = format!("device-{}", Uuid::new_v4());
+    let (connection, binding) = runner_fixture(&shared, &user).await;
+    let mut definition = binding.definition;
+    let publication = |expected, definition| RunnerInferenceBindingPublication {
+        protocol_version: RUNNER_INFERENCE_PROTOCOL_VERSION,
+        operation_id: id(Uuid::new_v4().to_string()),
+        expected_publication_revision: expected,
+        change: RunnerInferenceBindingChange::Publish { definition },
+    };
+    definition.identity.binding_revision = NonZeroU64::new(2).unwrap();
+    let duplicate = publication(1, definition.clone());
+    let (a, b) = tokio::join!(
+        publish_runner_binding(&shared, &connection, &duplicate),
+        publish_runner_binding(&shared, &connection, &duplicate),
+    );
+    assert_eq!(a.unwrap(), b.unwrap());
+
+    let mut reused = duplicate.clone();
+    reused.expected_publication_revision = 2;
+    if let RunnerInferenceBindingChange::Publish { definition } = &mut reused.change {
+        definition.identity.binding_id = id("another-model");
+        definition.identity.binding_revision = NonZeroU64::new(3).unwrap();
+    }
+    assert_eq!(
+        publish_runner_binding(&shared, &connection, &reused)
+            .await
+            .unwrap_err()
+            .kind,
+        ServiceErrorKind::Conflict
+    );
+
+    definition.identity.binding_revision = NonZeroU64::new(3).unwrap();
+    let first = publication(2, definition.clone());
+    definition.display_name = RunnerInferenceModelName::new("other update").unwrap();
+    let second = publication(2, definition);
+    let (a, b) = tokio::join!(
+        publish_runner_binding(&shared, &connection, &first),
+        publish_runner_binding(&shared, &connection, &second),
+    );
+    let (winner, loser) = if a.is_ok() { (a, b) } else { (b, a) };
+    assert_eq!(winner.unwrap().publication_revision.get(), 3);
+    assert_eq!(loser.unwrap_err().kind, ServiceErrorKind::Conflict);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runner_model_binding_publications WHERE user_id = ? AND runner_id = ? AND journal_id = ?")
+        .bind(&user).bind(connection.runner_id.as_str()).bind(first.change.identity().journal_id.as_str())
+        .fetch_one(shared.get()).await.unwrap();
+    assert_eq!(count, 1);
 }
 
 #[tokio::test]
@@ -1706,6 +1874,7 @@ async fn large_inventory_keeps_exact_offerings_resolvable_across_runners() {
         for revision in 1..129 {
             let mut definition = binding.definition.clone();
             definition.identity.binding_id = id(format!("device-model-{revision:03}"));
+            definition.identity.binding_revision = NonZeroU64::new(revision + 1).unwrap();
             let publication = RunnerInferenceBindingPublication {
                 protocol_version: RUNNER_INFERENCE_PROTOCOL_VERSION,
                 operation_id: id(Uuid::new_v4().to_string()),

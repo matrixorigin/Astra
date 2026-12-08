@@ -690,9 +690,10 @@ pub struct StructuredLlmError {
 
 /// The only upstream fields that may leave a device on HTTP rejection. Raw
 /// provider text and unknown machine fields can contain customer credentials.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderHttpEvidence {
+    pub status: u16,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -755,9 +756,10 @@ fn deserialize_provider_request_id<'de, D: serde::Deserializer<'de>>(
 }
 
 impl ProviderHttpEvidence {
-    pub fn from_response(body: Option<&str>, header_id: Option<String>) -> Self {
+    pub fn from_response(status: u16, body: Option<&str>, header_id: Option<String>) -> Self {
         let error = body.and_then(StructuredLlmError::parse);
         Self {
+            status,
             code: error
                 .as_ref()
                 .and_then(|e| e.error_field("code"))

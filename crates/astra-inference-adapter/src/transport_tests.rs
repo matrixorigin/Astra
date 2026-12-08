@@ -59,6 +59,75 @@ fn request(transport: &ProviderTransport, endpoint: &str) -> PreparedHttpAttempt
 }
 
 #[tokio::test]
+async fn stalled_rejection_body_is_bounded_and_does_not_mask_cancellation() {
+    for outcome in [
+        ExecutionStatus::HttpError,
+        ExecutionStatus::Cancelled,
+        ExecutionStatus::Deadline,
+    ] {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let provider = Provider::start(Router::new().route("/", post({
+            let started = started.clone();
+            move || async move {
+                (StatusCode::FORBIDDEN, [("x-request-id", "req_0123456789abcdef")],
+                    Body::from_stream(async_stream::stream! {
+                        yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"{\"error\":"));
+                        started.notify_one();
+                        std::future::pending::<()>().await;
+                    }))
+            }
+        }))).await;
+        let transport = transport();
+        let attempt = request(&transport, &provider.endpoint);
+        let (events, _receiver) = mpsc::channel(1);
+        let cancellation = CancellationToken::new();
+        let task_cancellation = cancellation.clone();
+        let mut task = tokio::spawn(async move {
+            transport
+                .execute(
+                    attempt,
+                    ResponseMode::Sse,
+                    ExecutionLimits::default(),
+                    Instant::now() + Duration::from_secs(60),
+                    &task_cancellation,
+                    &events,
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), started.notified())
+            .await
+            .unwrap();
+        // Let the HTTP client consume the streamed header and prefix before
+        // testing cancellation/deadline while the body remains incomplete.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut task)
+                .await
+                .is_err()
+        );
+        if outcome == ExecutionStatus::Cancelled {
+            cancellation.cancel();
+        } else if outcome == ExecutionStatus::Deadline {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(61)).await;
+        }
+        let terminal = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .unwrap()
+            .unwrap();
+        if outcome == ExecutionStatus::Deadline {
+            tokio::time::resume();
+        }
+        assert_eq!(terminal.status, outcome);
+        assert_eq!(terminal.delivery, DeliveryEvidence::ResponseHeaders);
+        assert_eq!(terminal.provider_bytes, b"{\"error\":".len() as u64);
+        let evidence = terminal.http_error.unwrap();
+        assert_eq!(evidence.status, 403);
+        assert_eq!(evidence.request_id.as_deref(), Some("req_0123456789abcdef"));
+        assert!(evidence.code.is_none());
+    }
+}
+
+#[tokio::test]
 async fn rejected_or_redirected_requests_never_redispatch_or_forward_auth() {
     for status in [
         StatusCode::TEMPORARY_REDIRECT,
@@ -106,9 +175,10 @@ async fn rejected_or_redirected_requests_never_redispatch_or_forward_auth() {
                 &events,
             )
             .await;
+        assert_eq!(terminal.status, ExecutionStatus::HttpError);
         assert_eq!(
-            terminal.status,
-            ExecutionStatus::HttpStatus(status.as_u16())
+            terminal.http_error.as_ref().unwrap().status,
+            status.as_u16()
         );
         assert_eq!(terminal.delivery, DeliveryEvidence::ResponseHeaders);
         assert_eq!(hits.load(Ordering::SeqCst), 1);

@@ -4104,7 +4104,9 @@ async fn ensure_core_schema_while_leased(
     .execute(&pool)
     .await?;
 
-    core_schema_create!(pool, "runner_model_binding_publications",
+    core_schema_create!(
+        pool,
+        "runner_model_binding_publications",
         "CREATE TABLE IF NOT EXISTS runner_model_binding_publications (
             user_id VARCHAR(128) NOT NULL,
             runner_id VARCHAR(64) NOT NULL,
@@ -4118,13 +4120,13 @@ async fn ensure_core_schema_while_leased(
             profile_revision BIGINT NOT NULL,
             enabled BOOLEAN NOT NULL,
             definition_json TEXT NULL,
-            created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            PRIMARY KEY (user_id, runner_id, journal_id, publication_revision),
+            PRIMARY KEY (user_id, runner_id, journal_id, binding_id),
             UNIQUE KEY uq_runner_binding_operation (user_id, runner_id, journal_id, operation_id),
-            INDEX idx_runner_binding_offering (user_id, offering_id, publication_revision),
-            INDEX idx_runner_binding_latest (user_id, runner_id, journal_id, binding_id, publication_revision)
+            INDEX idx_runner_binding_offering (user_id, offering_id)
         )"
-    ).execute(&pool).await?;
+    )
+    .execute(&pool)
+    .await?;
 
     core_schema_create!(pool, "edge_pending_dispatch",
         "CREATE TABLE IF NOT EXISTS edge_pending_dispatch (

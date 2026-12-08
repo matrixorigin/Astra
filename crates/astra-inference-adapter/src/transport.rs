@@ -14,6 +14,10 @@ use tokio_util::sync::CancellationToken;
 use crate::sse::{ParsedSseEvent, SseDecodeError, decode_provider_sse};
 use crate::{ExactProviderRequest, ProviderProtocol};
 
+// Provider error bodies are diagnostic only. Headers already establish the
+// rejection, so a stalled body must not hold up the caller's whole deadline.
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Pooled connections are scoped to one immutable local transport configuration.
 /// The builder carries explicit proxy/CA policy from the hosting boundary. No
 /// environment is inspected here; Runner must pass a no-proxy or explicit-proxy
@@ -271,7 +275,7 @@ pub enum ExecutionStatus {
     Protocol,
     Limit,
     ConsumerClosed,
-    HttpStatus(u16),
+    HttpError,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -466,32 +470,36 @@ impl ProviderTransport {
             })?;
             terminal.delivery = DeliveryEvidence::ResponseHeaders;
             if !response.status().is_success() {
-                let status = ExecutionStatus::HttpStatus(response.status().as_u16());
-                terminal.status = status;
+                let http_status = response.status().as_u16();
                 let header_id =
                     astra_core::error_kind::provider_header_request_id(response.headers());
                 terminal.http_error =
                     Some(astra_core::error_kind::ProviderHttpEvidence::from_response(
+                        http_status,
                         None,
                         header_id.clone(),
                     ));
                 let body = response.bytes_stream().inspect_ok(|chunk| {
                     byte_count.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 });
-                if let Ok(body) = read_body_stream(
-                    body,
-                    limits.total_bytes.min(DEFAULT_ERROR_RESPONSE_LIMIT_BYTES),
-                    classify_body_transport,
+                if let Ok(Ok(body)) = tokio::time::timeout(
+                    ERROR_BODY_TIMEOUT,
+                    read_body_stream(
+                        body,
+                        limits.total_bytes.min(DEFAULT_ERROR_RESPONSE_LIMIT_BYTES),
+                        classify_body_transport,
+                    ),
                 )
                 .await
                 {
                     terminal.http_error =
                         Some(astra_core::error_kind::ProviderHttpEvidence::from_response(
+                            http_status,
                             std::str::from_utf8(&body.bytes).ok(),
                             header_id,
                         ));
                 }
-                return Err(status);
+                return Err(ExecutionStatus::HttpError);
             }
             let mut stream = response.bytes_stream();
             let count = byte_count.clone();
@@ -611,9 +619,7 @@ impl ProviderTransport {
         // dropped. Cancellation must retain bytes already observed, including
         // when that future was blocked publishing its next event.
         terminal.provider_bytes = byte_count.load(std::sync::atomic::Ordering::Relaxed);
-        if let Err(status) = result
-            && !matches!(terminal.status, ExecutionStatus::HttpStatus(_))
-        {
+        if let Err(status) = result {
             terminal.status = status;
         }
         terminal

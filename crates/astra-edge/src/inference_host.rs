@@ -289,8 +289,7 @@ pub fn local_binding_id(name: &str, client: Option<&str>) -> String {
     }
 }
 
-/// Stable native attachments retain revision watermarks across temporary
-/// unpublication; terminal environment attachments are deliberately disposable.
+/// Stable identity for a native attachment across temporary unpublication.
 pub fn native_binding_id(name: &str, context: &str) -> String {
     attachment_binding_id("native", "astra-native-attachment-v1", name, context)
 }
@@ -1926,7 +1925,7 @@ fn map_transport(terminal: ExecutionTerminal) -> RunnerInferenceTransportTermina
             ExecutionStatus::Protocol => RunnerInferenceTransportStatus::Protocol,
             ExecutionStatus::Limit => RunnerInferenceTransportStatus::Limit,
             ExecutionStatus::ConsumerClosed => RunnerInferenceTransportStatus::ConsumerClosed,
-            ExecutionStatus::HttpStatus(code) => RunnerInferenceTransportStatus::HttpStatus(code),
+            ExecutionStatus::HttpError => RunnerInferenceTransportStatus::HttpError,
         },
         delivery: match terminal.delivery {
             DeliveryEvidence::NotDispatched => RunnerInferenceDeliveryEvidence::NotDispatched,
@@ -1946,7 +1945,12 @@ fn physical_terminal(
 ) -> InferenceInvocationTerminal {
     let mut status = match (response.transport.status, response.transport.delivery) {
         (RunnerInferenceTransportStatus::Complete, _) => InferenceTerminalStatus::Succeeded,
-        (RunnerInferenceTransportStatus::HttpStatus(_), _) => InferenceTerminalStatus::Failed,
+        (RunnerInferenceTransportStatus::HttpError, _) => InferenceTerminalStatus::Failed,
+        (_, RunnerInferenceDeliveryEvidence::ResponseHeaders)
+            if response.transport.http_error.is_some() =>
+        {
+            InferenceTerminalStatus::Failed
+        }
         (
             RunnerInferenceTransportStatus::Cancelled,
             RunnerInferenceDeliveryEvidence::NotDispatched,
