@@ -466,10 +466,13 @@ fn recall_entries_mut(value: &mut Value) -> Option<&mut Vec<Value>> {
 
 fn confirmed_purge_count(output: &str) -> Option<u64> {
     let response = serde_json::from_str::<Value>(output).ok()?;
+    if response["status"] != "completed" {
+        return None;
+    }
     response
         .get("purged")
-        .or_else(|| response.get("deleted_count"))
-        .and_then(Value::as_u64)
+        .or_else(|| response.get("deleted_count"))?
+        .as_u64()
 }
 
 fn project_direct_memoria_scope(
@@ -501,11 +504,179 @@ fn memory_status_counts_toward_circuit(status: reqwest::StatusCode) -> bool {
         )
 }
 
-fn memory_operation_requires_write(operation: &str) -> bool {
+pub fn memory_operation_requires_write(operation: &str) -> bool {
     matches!(
         operation,
         "remember" | "forget" | "update" | "reflect" | "feedback"
     )
+}
+
+fn snapshot_transport_error(error: reqwest::Error) -> String {
+    let kind = if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else {
+        "transport"
+    };
+    format!("memoria snapshot request failed: {kind}")
+}
+
+const INVALID_MEMORY_WRITE_RECEIPT: &str = "memory backend returned a malformed write receipt";
+
+fn memory_receipt_status(
+    response: &Value,
+    http_status: reqwest::StatusCode,
+    tool_operation: Option<&str>,
+) -> Result<&'static str, &'static str> {
+    // Management operations have no tool action and may be skipped or degraded.
+    let management = tool_operation.is_none();
+    if !response.is_object() {
+        return Err(INVALID_MEMORY_WRITE_RECEIPT);
+    }
+    if response
+        .get("status")
+        .is_some_and(|status| !status.is_string())
+        || response
+            .get("success")
+            .is_some_and(|success| !success.is_boolean())
+    {
+        return Err(INVALID_MEMORY_WRITE_RECEIPT);
+    }
+    if response.get("error").is_some_and(|error| !error.is_null())
+        || response.get("success") == Some(&Value::Bool(false))
+        || matches!(
+            response.get("status").and_then(Value::as_str),
+            Some("error" | "failed")
+        )
+    {
+        return Err(if management {
+            "memory backend did not complete the operation"
+        } else {
+            "memory backend rejected the write"
+        });
+    }
+    if management {
+        match response.get("skipped") {
+            Some(Value::Bool(true)) => return Ok("skipped"),
+            Some(Value::Bool(false)) | None => {}
+            _ => return Err(INVALID_MEMORY_WRITE_RECEIPT),
+        }
+    }
+    let status = match response.get("status").and_then(Value::as_str) {
+        None | Some("ok" | "success" | "completed" | "created" | "updated" | "deleted") => {
+            "completed"
+        }
+        Some("not_found") if tool_operation == Some("forget") => "not_found",
+        Some("degraded") if management => "degraded",
+        Some("skipped") if management => "skipped",
+        Some("rejected") if management => {
+            return Err("memory backend rejected the operation");
+        }
+        Some("queued") => "queued",
+        Some("pending") => "pending",
+        Some("accepted") => "accepted",
+        Some("partial") => "partial",
+        Some(_) => return Err(INVALID_MEMORY_WRITE_RECEIPT),
+    };
+    Ok(
+        if http_status == reqwest::StatusCode::ACCEPTED
+            && !matches!(status, "queued" | "pending")
+            && (!management || matches!(status, "completed" | "accepted"))
+        {
+            "accepted"
+        } else {
+            status
+        },
+    )
+}
+
+/// Project a management mutation without exposing stored memory or diagnostics.
+pub fn memory_management_receipt(
+    http_status: reqwest::StatusCode,
+    response: &Value,
+) -> Result<Value, &'static str> {
+    Ok(json!({"status": memory_receipt_status(response, http_status, None)?}))
+}
+
+/// A mutation can return a deduplicated record or metadata inherited from an
+/// older record. Write authority permits its receipt, not that stored content.
+/// Project every ordinary write the same way, without an additional read grant.
+pub fn memory_write_receipt(
+    operation: &str,
+    args: &Value,
+    http_status: reqwest::StatusCode,
+    body: &str,
+) -> Option<Value> {
+    if !memory_operation_requires_write(operation)
+        || (operation == "reflect" && http_status != reqwest::StatusCode::ACCEPTED)
+    {
+        return None;
+    }
+    let invalid = || json!({"error":INVALID_MEMORY_WRITE_RECEIPT});
+    let Ok(response) = serde_json::from_str::<Value>(body) else {
+        return Some(invalid());
+    };
+    let status = match memory_receipt_status(&response, http_status, Some(operation)) {
+        Ok(status) => status,
+        Err(error) => return Some(json!({"error": error})),
+    };
+    let mut receipt = json!({"status":status});
+    if matches!(operation, "remember" | "update")
+        && (status == "completed" || response.get("memory_id").is_some())
+    {
+        let id = match astra_memoria::confirmed_memory_id(&response) {
+            Ok(id) => id,
+            Err(error) => return Some(json!({"error":error})),
+        };
+        receipt["memory_id"] = json!(id);
+    }
+    if operation == "forget" {
+        if !matches!(status, "queued" | "pending" | "accepted") {
+            let requested = exact_memory_ids_from_args(args).len() as u64;
+            if requested > 0 {
+                let Ok((_, outcome)) = astra_memoria::exact_purge_outcome(&response, requested)
+                else {
+                    return Some(invalid());
+                };
+                receipt["status"] = json!(outcome);
+            }
+            for key in [
+                "purged",
+                "deleted_count",
+                "requested_count",
+                "unresolved_count",
+            ] {
+                if let Some(count) = response.get(key) {
+                    let Some(count) = count.as_u64() else {
+                        return Some(invalid());
+                    };
+                    receipt[key] = json!(count);
+                }
+            }
+        }
+        if response
+            .get("warning")
+            .is_some_and(|warning| !warning.is_null())
+        {
+            receipt["warning"] = json!(
+                "The memory service reported a purge warning; verify the returned counts before assuming all requested memories were removed."
+            );
+        }
+    }
+    let receipt_keys: &[&str] = match operation {
+        "forget" => &["snapshot_name"],
+        "feedback" => &["feedback_id", "memory_id"],
+        _ => &[],
+    };
+    for &key in receipt_keys {
+        if let Some(id) = response.get(key).and_then(Value::as_str)
+            && astra_memoria::validate_memory_id(id).is_ok()
+        {
+            receipt[key] = json!(id);
+        }
+    }
+    Some(receipt)
 }
 
 /// Whether a prompt-facing memory response represents service availability,
@@ -553,6 +724,30 @@ pub fn memory_output_proves_service_reachable(output: &str) -> bool {
         .is_some()
 }
 
+/// Recognize the pinned Memoria sensitivity response and Astra's public denial
+/// codes. Never include free-form backend text in a mutation receipt.
+pub fn memory_forbidden_code(body: &str) -> Option<&'static str> {
+    let body = body.trim();
+    if body == "Blocked: blocked by sensitivity filter"
+        || (body.starts_with("Blocked: Memory blocked: contains sensitive content (")
+            && body.ends_with(')'))
+    {
+        return Some("memory_content_blocked");
+    }
+    if body == "API key missing required scope: memory:write" {
+        return Some("memory_write_scope_missing");
+    }
+    let response: Value = serde_json::from_str(body).ok()?;
+    match response.get("error_code")?.as_str()? {
+        "memory_content_blocked" => Some("memory_content_blocked"),
+        "memory_write_scope_missing" => Some("memory_write_scope_missing"),
+        "memory_access_disabled" => Some("memory_access_disabled"),
+        "memory_consent_denied" => Some("memory_consent_denied"),
+        "memory_self_hosted_access_disabled" => Some("memory_self_hosted_access_disabled"),
+        _ => None,
+    }
+}
+
 fn format_memory_http_error(
     op: &str,
     args: &Value,
@@ -560,11 +755,16 @@ fn format_memory_http_error(
     body: &str,
 ) -> String {
     const MAX_DETAIL_CHARS: usize = 512;
-    let detail = body
-        .trim()
-        .chars()
-        .take(MAX_DETAIL_CHARS)
-        .collect::<String>();
+    // Mutation errors can also contain stored content. Status and locally
+    // generated remediation suffice without exposing an upstream response body.
+    let detail = if memory_operation_requires_write(op) {
+        String::new()
+    } else {
+        body.trim()
+            .chars()
+            .take(MAX_DETAIL_CHARS)
+            .collect::<String>()
+    };
     let memory_id = args
         .get("memory_id")
         .and_then(Value::as_str)
@@ -575,6 +775,64 @@ fn format_memory_http_error(
             "The requested memory identity does not exist or is not visible to this caller.",
             "Use an exact memory_id returned by recall/evidence, or use query-based update when selecting by meaning. Do not invent an ID.",
         )
+    } else if matches!(op, "remember" | "update")
+        && matches!(status.as_u16(), 413 | 422)
+        && args
+            .get("content")
+            .or_else(|| args.get("new_content"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.len() > 32 * 1024)
+    {
+        (
+            "memory_content_too_large",
+            "Memory content exceeds the 32 KiB UTF-8 limit.",
+            "Shorten the submitted content to at most 32 KiB before retrying.",
+        )
+    } else if memory_operation_requires_write(op) && status.is_client_error() {
+        match status.as_u16() {
+            401 => (
+                "memory_request_rejected",
+                "The service could not authenticate this memory write.",
+                "Check the current memory credential before retrying.",
+            ),
+            403 => match memory_forbidden_code(body) {
+                Some("memory_content_blocked") => (
+                    "memory_content_blocked",
+                    "The memory service blocked sensitive content.",
+                    "Remove sensitive information from the submitted content before retrying.",
+                ),
+                Some("memory_write_scope_missing") => (
+                    "memory_write_scope_missing",
+                    "The Memoria credential lacks write scope.",
+                    "Use a credential with the memory:write scope before retrying.",
+                ),
+                Some(code) => (
+                    code,
+                    "The current memory access policy denies this write.",
+                    "Check the current memory write grant and access configuration before retrying.",
+                ),
+                None => (
+                    "memory_request_rejected",
+                    "The memory service denied this write without a recognized reason.",
+                    "The cause is unknown. Check write access and whether the submitted content is allowed before retrying.",
+                ),
+            },
+            429 => (
+                "memory_request_rejected",
+                "The service rate-limited this memory write.",
+                "Wait before retrying the request.",
+            ),
+            400 | 413 | 422 => (
+                "memory_request_rejected",
+                "The service rejected the write arguments.",
+                "Check the operation's required fields, identifiers and submitted values before retrying.",
+            ),
+            _ => (
+                "memory_request_rejected",
+                "The service rejected this memory write.",
+                "Check the operation and its arguments against the returned HTTP status before retrying.",
+            ),
+        }
     } else if status.is_client_error() {
         (
             "memory_request_rejected",
@@ -1107,10 +1365,15 @@ impl MemoriaToolGateway {
         }
 
         let tool_transport = if let Some(port) = self.memoria_port.as_ref() {
-            match port
-                .resolve_tool_transport(memory_operation_requires_write(op))
-                .await
-            {
+            let resolved = if op == "reflect" {
+                // Candidate mode returns existing memory content, so a write
+                // grant alone cannot authorize this compound operation.
+                port.resolve_read_write_transport().await
+            } else {
+                port.resolve_tool_transport(memory_operation_requires_write(op))
+                    .await
+            };
+            match resolved {
                 Ok(Some(transport)) => Some(transport),
                 Ok(None) => {
                     return json!({
@@ -1145,25 +1408,25 @@ impl MemoriaToolGateway {
         // `build_direct_request` for the `remember` branch. No
         // pre-normalization needed here.
 
-        let (endpoint, mut payload, auth_header, method) = if let Some(transport) = &tool_transport
-        {
-            let (endpoint, payload, method) =
-                Self::build_direct_request(&transport.base_url, op, args);
-            if endpoint.is_empty() {
-                return payload.to_string();
-            }
-            (endpoint, payload, transport.authorization_header(), method)
-        } else {
-            match Self::build_request_transport(
-                self.cloud_base.as_deref(),
-                self.cloud_token.as_deref(),
-                op,
-                args,
-            ) {
-                Ok(request) => request,
-                Err(response) => return response,
-            }
-        };
+        let (endpoint, mut payload, mut auth_header, method) =
+            if let Some(transport) = &tool_transport {
+                let (endpoint, payload, method) =
+                    Self::build_direct_request(&transport.base_url, op, args);
+                if endpoint.is_empty() {
+                    return payload.to_string();
+                }
+                (endpoint, payload, transport.authorization_header(), method)
+            } else {
+                match Self::build_request_transport(
+                    self.cloud_base.as_deref(),
+                    self.cloud_token.as_deref(),
+                    op,
+                    args,
+                ) {
+                    Ok(request) => request,
+                    Err(response) => return response,
+                }
+            };
 
         // `build_request_transport` preserves the old `if ep.is_empty()`
         // short-circuit before we reach this point, so rejected destructive
@@ -1193,6 +1456,29 @@ impl MemoriaToolGateway {
                     error = %e,
                     "pre-op auto-snapshot failed; continuing without safety net"
                 );
+            }
+
+            if let (Some(port), Some(snapshot_scope)) =
+                (self.memoria_port.as_ref(), tool_transport.as_ref())
+            {
+                // A safety snapshot is a separate remote write. Its latency
+                // must not extend the mutation's authority past a revocation
+                // or silently move the mutation to an unprotected scope.
+                let fresh = match port.resolve_tool_transport(true).await {
+                    Ok(Some(transport)) => transport,
+                    Ok(None) => {
+                        return json!({"error": "Memory write authority is unavailable"})
+                            .to_string();
+                    }
+                    Err(error) => return json!({"error": error}).to_string(),
+                };
+                if fresh.owner_user_id != snapshot_scope.owner_user_id
+                    || fresh.base_url != snapshot_scope.base_url
+                    || fresh.owner_scoped_master != snapshot_scope.owner_scoped_master
+                {
+                    return json!({"error":"memory_scope_violation: memory scope changed during safety snapshot"}).to_string();
+                }
+                auth_header = fresh.authorization_header();
             }
         }
 
@@ -1242,10 +1528,12 @@ impl MemoriaToolGateway {
                                     format_memory_http_error(op, args, status, &text)
                                 } else if text.trim().is_empty() {
                                     self.record_service_success();
-                                    Self::empty_success_response(op, args).to_string()
+                                    Self::empty_success_response(op, args, status).to_string()
                                 } else {
                                     self.record_service_success();
-                                    text
+                                    memory_write_receipt(op, args, status, &text)
+                                        .map(|receipt| receipt.to_string())
+                                        .unwrap_or(text)
                                 }
                             }
                             Err(e) => {
@@ -1339,20 +1627,6 @@ impl MemoriaToolGateway {
                 lifecycle.complete(returned_memory_ids);
             }
             return decorated;
-        }
-        if op == "remember" {
-            match serde_json::from_str::<Value>(&raw_text) {
-                Ok(response) if response.get("error").is_some_and(|error| !error.is_null()) => {}
-                Ok(response) => {
-                    if let Err(error) = astra_memoria::confirmed_memory_id(&response) {
-                        return json!({"error": error}).to_string();
-                    }
-                }
-                Err(_) => {
-                    return json!({"error": "memory backend returned a malformed write receipt"})
-                        .to_string();
-                }
-            }
         }
         if op == "expand" {
             return Self::decorate_expand_response(
@@ -1523,21 +1797,21 @@ impl MemoriaToolGateway {
                 .json(&json!({"name": name}))
                 .send()
                 .await
-                .map_err(|e| format!("memoria snapshot request failed: {e}"))?;
+                .map_err(snapshot_transport_error)?;
             if response.status().is_success() {
                 return Ok(());
             }
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(format!(
-                "memoria snapshot request failed: status={status}, body={body}"
-            ));
+            return Err(format!("memoria snapshot request failed: status={status}"));
         }
-        let Some(cloud_base) = self.cloud_base.as_deref() else {
-            return memoria_snapshot_create(name).await.map(|_| ());
-        };
-        let Some(token) = self.cloud_token.as_deref() else {
-            return memoria_snapshot_create(name).await.map(|_| ());
+        let Some((cloud_base, token)) = self.cloud_base.as_deref().zip(self.cloud_token.as_deref())
+        else {
+            // Legacy standalone transports have unstructured diagnostics.
+            // This best-effort pre-op caller logs only a local failure marker.
+            return memoria_snapshot_create(name)
+                .await
+                .map(|_| ())
+                .map_err(|_| "memoria snapshot request failed".to_string());
         };
         let client = astra_core::net::client_builder_for_target(cloud_base)
             .timeout(Duration::from_secs(5))
@@ -1549,31 +1823,30 @@ impl MemoriaToolGateway {
             .json(&json!({ "name": name }))
             .send()
             .await
-            .map_err(|e| format!("memoria snapshot request failed: {e}"))?;
+            .map_err(snapshot_transport_error)?;
         if resp.status().is_success() {
             Ok(())
         } else {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            Err(format!(
-                "memoria snapshot request failed: status={status}, body={body}"
-            ))
+            Err(format!("memoria snapshot request failed: status={status}"))
         }
     }
 
-    fn empty_success_response(op: &str, _args: &Value) -> Value {
+    fn empty_success_response(op: &str, args: &Value, status: reqwest::StatusCode) -> Value {
         match op {
             "recall" => json!([]),
-            "remember" => {
+            _ if status == reqwest::StatusCode::ACCEPTED && memory_operation_requires_write(op) => {
+                json!({"status":"accepted"})
+            }
+            "remember" | "update" => {
                 json!({"error": "memory backend did not return a valid memory_id receipt"})
+            }
+            "forget" if !exact_memory_ids_from_args(args).is_empty() => {
+                json!({"error":"memory backend did not return a confirmed purge count"})
             }
             "forget" => json!({
                 "status": "completed",
                 "message": "memory purge completed",
-            }),
-            "update" => json!({
-                "status": "completed",
-                "message": "memory updated",
             }),
             "feedback" => json!({
                 "status": "completed",
@@ -2114,6 +2387,7 @@ pub fn pre_op_snapshot_name(op: &str, ts_ms: u128) -> String {
 }
 
 pub async fn memoria_snapshot_create(name: &str) -> Result<String, String> {
+    astra_memoria::validate_snapshot_name(name).map_err(str::to_owned)?;
     memoria_cloud_request(
         HttpMethod::Post,
         "/v1/snapshots",
@@ -2205,6 +2479,12 @@ mod tests {
     struct ToolTransportPort {
         transport: astra_memoria::MemoriaToolTransport,
         admission: Arc<std::sync::Mutex<Vec<bool>>>,
+        denied: Option<bool>,
+        write_owner: Option<String>,
+        after_snapshot: Option<(
+            Arc<std::sync::atomic::AtomicBool>,
+            Result<astra_memoria::MemoriaToolTransport, String>,
+        )>,
     }
 
     #[test]
@@ -2230,7 +2510,20 @@ mod tests {
             write: bool,
         ) -> Result<Option<astra_memoria::MemoriaToolTransport>, String> {
             self.admission.lock().unwrap().push(write);
-            Ok(Some(self.transport.clone()))
+            if write
+                && let Some((snapshotted, refreshed)) = &self.after_snapshot
+                && snapshotted.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return refreshed.clone().map(Some);
+            }
+            if self.denied == Some(write) {
+                return Err("memory operation is disabled".into());
+            }
+            let mut transport = self.transport.clone();
+            if write && let Some(owner) = &self.write_owner {
+                transport.owner_user_id = owner.clone();
+            }
+            Ok(Some(transport))
         }
 
         async fn retrieve_ext(
@@ -2260,6 +2553,407 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn destructive_memory_tools_refresh_authority_after_the_safety_snapshot() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for operation in ["forget", "update"] {
+            for outcome in ["revoked", "changed scope", "rotated key"] {
+                let server = MockServer::start().await;
+                let snapshot_completed = Arc::new(AtomicBool::new(false));
+                let received_snapshot = snapshot_completed.clone();
+                Mock::given(method("POST"))
+                    .and(path("/v1/snapshots"))
+                    .and(header("authorization", "Memoria-Owner old-key"))
+                    .respond_with(move |_: &wiremock::Request| {
+                        received_snapshot.store(true, Ordering::SeqCst);
+                        ResponseTemplate::new(201)
+                    })
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                let initial = astra_memoria::MemoriaToolTransport {
+                    base_url: server.uri(),
+                    credential: "old-key".into(),
+                    owner_user_id: "test-owner".into(),
+                    owner_scoped_master: true,
+                };
+                let mut refreshed = initial.clone();
+                refreshed.credential = "new-key".into();
+                if outcome == "changed scope" {
+                    refreshed.owner_user_id = "other-owner".into();
+                }
+                let result = if outcome == "revoked" {
+                    Err("memory write access revoked".into())
+                } else {
+                    Ok(refreshed)
+                };
+                let admitted = outcome == "rotated key";
+                let (verb, route) = if operation == "forget" {
+                    ("POST", "/v1/memories/purge")
+                } else {
+                    ("PUT", "/v1/memories/test-memory/correct")
+                };
+                Mock::given(method(verb))
+                    .and(path(route))
+                    .and(header("authorization", "Memoria-Owner new-key"))
+                    .and(header("x-user-id", "test-owner"))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_json(json!({"memory_id":"test-memory","purged":1})),
+                    )
+                    .expect(u64::from(admitted))
+                    .mount(&server)
+                    .await;
+                let admission = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let gateway = MemoriaToolGateway::new(None, None).with_memoria_port(Arc::new(
+                    ToolTransportPort {
+                        transport: initial,
+                        admission: admission.clone(),
+                        denied: None,
+                        write_owner: None,
+                        after_snapshot: Some((snapshot_completed, result)),
+                    },
+                ));
+                let output = gateway.call(operation, &json!({
+                    "memory_id":"test-memory", "content":"updated text", "reason":"user correction"
+                })).await;
+                assert_eq!(
+                    memoria_output_is_error(&output),
+                    !admitted,
+                    "{operation} {outcome}: {output}"
+                );
+                assert_eq!(*admission.lock().unwrap(), vec![true, true]);
+                assert_eq!(
+                    server.received_requests().await.unwrap().len(),
+                    1 + usize::from(admitted)
+                );
+                server.verify().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn write_tools_expose_only_receipts_without_requiring_read_access() {
+        for denied in [Some(false), None] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/snapshots"))
+                .respond_with(ResponseTemplate::new(201))
+                .expect(2)
+                .mount(&server)
+                .await;
+            let cases = [
+                (
+                    "remember",
+                    "POST",
+                    "/v1/memories",
+                    json!({"content":"new fact"}),
+                    json!({"memory_id":"mem-after","content":"new fact","extra_metadata":{"structured_content":"PRIVATE-EXISTING-FACT"},"session_id":"PRIVATE-EXISTING-SESSION"}),
+                    json!({"status":"completed","memory_id":"mem-after"}),
+                ),
+                (
+                    "update",
+                    "PUT",
+                    "/v1/memories/mem-before/correct",
+                    json!({"memory_id":"mem-before","content":"corrected fact","reason":"user correction"}),
+                    json!({"memory_id":"mem-after","content":"corrected fact","extra_metadata":{"structured_content":"PRIVATE-EXISTING-FACT"},"session_id":"PRIVATE-EXISTING-SESSION"}),
+                    json!({"status":"completed","memory_id":"mem-after"}),
+                ),
+                (
+                    "forget",
+                    "POST",
+                    "/v1/memories/purge",
+                    json!({"memory_id":"mem-before","reason":"user request"}),
+                    json!({"purged":1,"requested_count":1,"unresolved_count":0,"snapshot_name":"pre_purge_fixture","content":"PRIVATE-EXISTING-FACT","warning":"PRIVATE-EXISTING-FACT"}),
+                    json!({"status":"completed","purged":1,"requested_count":1,"unresolved_count":0,"snapshot_name":"pre_purge_fixture","warning":"The memory service reported a purge warning; verify the returned counts before assuming all requested memories were removed."}),
+                ),
+                (
+                    "feedback",
+                    "POST",
+                    "/v1/memories/mem-before/feedback",
+                    json!({"memory_id":"mem-before","signal":"useful"}),
+                    json!({"feedback_id":"feedback-receipt","memory_id":"mem-before","signal":"useful","content":"PRIVATE-EXISTING-FACT"}),
+                    json!({"status":"completed","feedback_id":"feedback-receipt","memory_id":"mem-before"}),
+                ),
+            ];
+            let admission = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let gateway = MemoriaToolGateway::new(None, None).with_memoria_port(Arc::new(
+                ToolTransportPort {
+                    transport: astra_memoria::MemoriaToolTransport {
+                        base_url: server.uri(),
+                        credential: "fixture-key".into(),
+                        owner_user_id: "fixture-owner".into(),
+                        owner_scoped_master: true,
+                    },
+                    admission: admission.clone(),
+                    denied,
+                    write_owner: None,
+                    after_snapshot: None,
+                },
+            ));
+            for (op, verb, endpoint, args, backend, expected) in cases {
+                Mock::given(method(verb))
+                    .and(path(endpoint))
+                    .and(header("authorization", "Memoria-Owner fixture-key"))
+                    .and(header("x-user-id", "fixture-owner"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(backend))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                let output = gateway.call(op, &args).await;
+                assert!(!memoria_output_is_error(&output), "{op}: {output}");
+                assert!(
+                    !output.contains("PRIVATE-EXISTING"),
+                    "{op} leaked stored data"
+                );
+                assert_eq!(serde_json::from_str::<Value>(&output).unwrap(), expected);
+            }
+            assert_eq!(*admission.lock().unwrap(), vec![true; 6]);
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn write_receipt_errors_do_not_disclose_backend_content() {
+        for (status, body) in [
+            (200, r#"{"error":{"content":"PRIVATE-EXISTING-FACT"}}"#),
+            (200, "PRIVATE-EXISTING-FACT: invalid JSON"),
+            (400, r#"{"detail":"PRIVATE-EXISTING-FACT"}"#),
+            (401, "PRIVATE-EXISTING-FACT: invalid credential"),
+            (403, "Blocked: dsn_password PRIVATE-EXISTING-FACT"),
+            (403, "PRIVATE-EXISTING-FACT: write grant denied"),
+            (503, r#"{"detail":"PRIVATE-EXISTING-FACT"}"#),
+        ] {
+            let server = MockServer::start().await;
+            let (operation, verb, endpoint, args) = if body.starts_with("Blocked:") {
+                Mock::given(method("POST"))
+                    .and(path("/memory/snapshots"))
+                    .respond_with(ResponseTemplate::new(201))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                (
+                    "update",
+                    "PUT",
+                    "/memory/correct/test-record",
+                    json!({"memory_id":"test-record", "new_content":"mysql://tester:synthetic@host.local/db", "reason":"correction"}),
+                )
+            } else {
+                (
+                    "remember",
+                    "POST",
+                    "/memory/store",
+                    json!({"content":"new fact"}),
+                )
+            };
+            Mock::given(method(verb))
+                .and(path(endpoint))
+                .respond_with(ResponseTemplate::new(status).set_body_string(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("fixture-key".into()));
+            let output = gateway.call(operation, &args).await;
+            assert!(memoria_output_is_error(&output), "{status}: {output}");
+            assert!(
+                !output.contains("PRIVATE-EXISTING"),
+                "{status} leaked stored data"
+            );
+            assert_eq!(
+                memory_output_indicates_service_failure(&output),
+                status == 503
+            );
+            let receipt: Value = serde_json::from_str(&output).unwrap();
+            if status == 403 {
+                let recovery = receipt["error"]["recovery"].as_str().unwrap();
+                assert!(recovery.contains("access") && recovery.contains("content"));
+            }
+            if status == 401 {
+                assert!(
+                    receipt["error"]["recovery"]
+                        .as_str()
+                        .unwrap()
+                        .contains("credential")
+                );
+            }
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn snapshot_errors_omit_upstream_content_before_logging() {
+        for mode in ["proxy", "direct", "legacy"] {
+            let direct = mode == "direct";
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(if direct || mode == "legacy" {
+                    "/v1/snapshots"
+                } else {
+                    "/memory/snapshots"
+                }))
+                .respond_with(ResponseTemplate::new(503).set_body_string("PRIVATE-EXISTING-FACT"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let _env =
+                (mode == "legacy").then(|| MemoriaEnvGuard::set(&server.uri(), "fixture-key"));
+            let gateway = if mode == "legacy" {
+                MemoriaToolGateway::new(None, None)
+            } else {
+                MemoriaToolGateway::new(Some(server.uri()), Some("fixture-key".into()))
+            };
+            let transport = astra_memoria::MemoriaToolTransport {
+                base_url: server.uri(),
+                credential: "fixture-key".into(),
+                owner_user_id: "fixture-owner".into(),
+                owner_scoped_master: true,
+            };
+            let error = gateway
+                .proxy_snapshot_create("pre_update_fixture", direct.then_some(&transport))
+                .await
+                .unwrap_err();
+            assert!(mode == "legacy" || error.contains("503"));
+            assert!(!error.contains("PRIVATE-EXISTING"));
+            assert!(!error.contains(&server.uri()));
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn update_requires_a_confirmed_identity_to_report_completion() {
+        let missing = json!({"error":"memory backend did not return a valid memory_id receipt"});
+        for (status, body, expected) in [
+            (200, "{}", missing.clone()),
+            (
+                200,
+                r#"{"status":"completed","content":"private stored text"}"#,
+                missing.clone(),
+            ),
+            (204, "", missing),
+            (202, "", json!({"status":"accepted"})),
+            (
+                202,
+                r#"{"memory_id":"new-id"}"#,
+                json!({"status":"accepted","memory_id":"new-id"}),
+            ),
+            (200, r#"{"status":"queued"}"#, json!({"status":"queued"})),
+            (
+                200,
+                r#"{"memory_id":"new-id","content":"private stored text"}"#,
+                json!({"status":"completed","memory_id":"new-id"}),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/memory/snapshots"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"name":"fixture"})))
+                .mount(&server)
+                .await;
+            Mock::given(method("PUT"))
+                .and(path("/memory/correct/old-id"))
+                .respond_with(ResponseTemplate::new(status).set_body_string(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("test-token".into()));
+            let result = gateway
+                .call(
+                    "update",
+                    &json!({"memory_id":"old-id","content":"revised","reason":"correction"}),
+                )
+                .await;
+            assert_eq!(serde_json::from_str::<Value>(&result).unwrap(), expected);
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn write_receipts_preserve_incomplete_status_and_reject_false_success() {
+        for (backend, expected) in [
+            (
+                json!({"memory_id":"mem-pending","status":"queued","content":"PRIVATE-EXISTING-FACT"}),
+                json!({"memory_id":"mem-pending","status":"queued"}),
+            ),
+            (
+                json!({"memory_id":"mem-pending","success":false,"content":"PRIVATE-EXISTING-FACT"}),
+                json!({"error":"memory backend rejected the write"}),
+            ),
+            (
+                json!({"memory_id":"mem-pending","status":"PRIVATE-EXISTING-FACT"}),
+                json!({"error":"memory backend returned a malformed write receipt"}),
+            ),
+            (
+                json!({"memory_id":"mem-pending","status":{"state":"pending"}}),
+                json!({"error":"memory backend returned a malformed write receipt"}),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/memory/store"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(backend))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("fixture-key".into()));
+            let output = gateway
+                .call("remember", &json!({"content":"new fact"}))
+                .await;
+            assert_eq!(serde_json::from_str::<Value>(&output).unwrap(), expected);
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn reflection_requires_read_and_write_before_revealing_candidates() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/reflect"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "candidates":[{"memories":[{"content":"PRIVATE-EXISTING-FACT"}]}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        for (denied, write_owner) in [
+            (Some(false), None),
+            (Some(true), None),
+            (None, Some("changed-owner".to_string())),
+            (None, None),
+        ] {
+            let allowed = denied.is_none() && write_owner.is_none();
+            let admission = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let port = Arc::new(ToolTransportPort {
+                transport: astra_memoria::MemoriaToolTransport {
+                    base_url: server.uri(),
+                    credential: "fixture-key".into(),
+                    owner_user_id: "fixture-owner".into(),
+                    owner_scoped_master: true,
+                },
+                admission: admission.clone(),
+                denied,
+                write_owner,
+                after_snapshot: None,
+            });
+            let gateway = MemoriaToolGateway::new(None, None).with_memoria_port(port);
+            let output = gateway.call("reflect", &json!({"mode":"candidates"})).await;
+            assert_eq!(memoria_output_is_error(&output), !allowed);
+            assert_eq!(output.contains("PRIVATE-EXISTING-FACT"), allowed);
+            assert_eq!(
+                *admission.lock().unwrap(),
+                if denied == Some(false) {
+                    vec![false]
+                } else {
+                    vec![false, true]
+                }
+            );
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                usize::from(allowed)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn composition_owned_port_supplies_scoped_tool_transport() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -2279,6 +2973,9 @@ mod tests {
                 owner_scoped_master: false,
             },
             admission: Arc::clone(&admission),
+            denied: None,
+            write_owner: None,
+            after_snapshot: None,
         });
         let gateway = MemoriaToolGateway::new(None, None).with_memoria_port(port);
 
@@ -2320,6 +3017,9 @@ mod tests {
                 owner_scoped_master: true,
             },
             admission: Arc::new(std::sync::Mutex::new(Vec::new())),
+            denied: None,
+            write_owner: None,
+            after_snapshot: None,
         });
         let gateway = MemoriaToolGateway::new(None, None).with_memoria_port(port);
 
@@ -2756,7 +3456,11 @@ mod tests {
 
     #[test]
     fn empty_success_response_recall_returns_empty_array() {
-        let value = MemoriaToolGateway::empty_success_response("recall", &json!({"query": "q"}));
+        let value = MemoriaToolGateway::empty_success_response(
+            "recall",
+            &json!({"query": "q"}),
+            reqwest::StatusCode::OK,
+        );
         assert_eq!(value, json!([]));
     }
 
@@ -2765,6 +3469,7 @@ mod tests {
         let value = MemoriaToolGateway::empty_success_response(
             "remember",
             &json!({"content": "prefers smoke tests"}),
+            reqwest::StatusCode::OK,
         );
         assert!(value.get("error").is_some());
         assert!(value.get("status").is_none());
@@ -3008,6 +3713,18 @@ mod tests {
             "pre_forget_1700000000000"
         );
         assert_eq!(pre_op_snapshot_name("update", 42), "pre_update_42");
+        for op in ["forget", "update"] {
+            assert!(
+                astra_memoria::validate_snapshot_name(&pre_op_snapshot_name(op, 1_700_000_000_000))
+                    .is_ok()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_snapshot_create_rejects_names_memoria_would_rewrite() {
+        let error = memoria_snapshot_create(&"s".repeat(41)).await.unwrap_err();
+        assert!(error.contains("40 UTF-8 bytes"), "{error}");
     }
 
     #[tokio::test]
@@ -3045,6 +3762,139 @@ mod tests {
             requests.is_empty(),
             "validation failure must not send any HTTP request, got {requests:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn rejected_write_explains_the_request_without_exposing_stored_content() {
+        for (content, status, body, code, recovery) in [
+            (
+                "界".repeat(11_000),
+                422,
+                "private stored memory",
+                "memory_content_too_large",
+                "32 KiB",
+            ),
+            (
+                "A short preference".to_owned(),
+                403,
+                "API key missing required scope: memory:write",
+                "memory_write_scope_missing",
+                "memory:write",
+            ),
+            (
+                "A short preference".to_owned(),
+                403,
+                r#"{"error_code":"memory_consent_denied","detail":"private stored memory"}"#,
+                "memory_consent_denied",
+                "write grant",
+            ),
+            (
+                "A short preference".to_owned(),
+                403,
+                "Blocked: Memory blocked: contains sensitive content (private stored memory)",
+                "memory_content_blocked",
+                "Remove sensitive",
+            ),
+            (
+                "A short preference".to_owned(),
+                403,
+                "private stored memory",
+                "memory_request_rejected",
+                "unknown",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/memory/store"))
+                .respond_with(ResponseTemplate::new(status).set_body_string(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("test-token".into()));
+            let output = gateway
+                .call_with_timeout(
+                    "remember",
+                    &json!({"content":content,"memory_type":"semantic"}),
+                    Duration::from_secs(2),
+                )
+                .await;
+            let receipt: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(receipt["error"]["http_status"], status);
+            assert_eq!(receipt["error"]["code"], code);
+            assert_eq!(receipt["error"]["backend_detail"], "");
+            assert!(
+                receipt["error"]["recovery"]
+                    .as_str()
+                    .unwrap()
+                    .contains(recovery)
+            );
+            assert!(!output.contains("private stored memory"));
+            assert!(output.len() < 1024);
+            server.verify().await;
+        }
+    }
+
+    #[test]
+    fn accepted_writes_are_nonterminal_on_direct_and_proxy_receipts() {
+        for op in ["remember", "update", "forget", "feedback", "reflect"] {
+            let status = reqwest::StatusCode::ACCEPTED;
+            assert_eq!(
+                MemoriaToolGateway::empty_success_response(op, &Value::Null, status),
+                json!({"status":"accepted"})
+            );
+            for body in [
+                json!({}),
+                json!({"status":"completed"}),
+                json!({"status":"partial","purged":1}),
+            ] {
+                let receipt = memory_write_receipt(
+                    op,
+                    &json!({"memory_ids":["a"]}),
+                    status,
+                    &body.to_string(),
+                )
+                .unwrap();
+                assert_eq!(receipt["status"], "accepted", "{op}: {receipt}");
+                assert_eq!(confirmed_purge_count(&receipt.to_string()), None);
+            }
+        }
+    }
+
+    #[test]
+    fn management_receipts_preserve_safe_outcomes() {
+        for (status, body, expected) in [
+            (200, json!({"result":"private memory"}), "completed"),
+            (
+                200,
+                json!({"skipped":true,"cooldown_remaining_s":3600}),
+                "skipped",
+            ),
+            (
+                200,
+                json!({"status":"degraded","warnings":["private memory"]}),
+                "degraded",
+            ),
+            (200, json!({"status":"partial"}), "partial"),
+            (202, json!({}), "accepted"),
+            (202, json!({"status":"pending"}), "pending"),
+            (202, json!({"status":"degraded"}), "degraded"),
+            (202, json!({"status":"skipped"}), "skipped"),
+        ] {
+            assert_eq!(
+                memory_management_receipt(reqwest::StatusCode::from_u16(status).unwrap(), &body),
+                Ok(json!({"status":expected})),
+                "{body}"
+            );
+        }
+        for body in [
+            json!({"status":"failed","error":"private memory"}),
+            json!({"status":"rejected"}),
+            json!({"status":"unexpected"}),
+            json!({"skipped":"yes"}),
+        ] {
+            let error = memory_management_receipt(reqwest::StatusCode::OK, &body).unwrap_err();
+            assert!(!error.contains("private memory"));
+        }
     }
 
     #[tokio::test]
@@ -3145,6 +3995,38 @@ mod tests {
         let parsed: Value = serde_json::from_str(&output).expect("write response must be JSON");
         assert_eq!(parsed["memory_id"], "mem-new");
         server.verify().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn direct_remember_preserves_accepted_with_or_without_an_id() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for body in [
+            json!({}),
+            json!({"memory_id": "mem-new", "status": "completed"}),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/memories"))
+                .respond_with(ResponseTemplate::new(202).set_body_json(&body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let _env = MemoriaEnvGuard::set(&server.uri(), "direct-test-key");
+            let output = MemoriaToolGateway::new(None, None)
+                .call_with_timeout(
+                    "remember",
+                    &json!({"content": "A fresh fact", "memory_type": "semantic", "user_id": "user-direct"}),
+                    Duration::from_secs(1),
+                )
+                .await;
+            let receipt: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(receipt["status"], "accepted");
+            assert_eq!(receipt.get("memory_id"), body.get("memory_id"));
+            server.verify().await;
+        }
     }
 
     // ── P8: reason required on forget / update ────────────────────────
@@ -3275,6 +4157,45 @@ mod memoria_http_client_tests {
         assert_eq!(pl["topic"], "NEPTUNE");
         assert!(pl.get("session_id").is_none());
         assert!(pl.get("memory_ids").is_none());
+    }
+
+    #[test]
+    fn exact_forget_requires_consistent_terminal_evidence() {
+        let args = json!({"memory_ids":["first","second"]});
+        let project = |body: Value| {
+            memory_write_receipt("forget", &args, reqwest::StatusCode::OK, &body.to_string())
+                .unwrap()
+        };
+        for (count, status) in [(0, "not_found"), (1, "partial"), (2, "completed")] {
+            assert_eq!(
+                project(json!({"purged":count})),
+                json!({"status":status,"purged":count})
+            );
+        }
+        for body in [
+            json!({}),
+            json!({"purged":3}),
+            json!({"purged":1,"deleted_count":2}),
+            json!({"purged":2,"unresolved_count":1}),
+            json!({"status":"not_found","purged":2}),
+        ] {
+            assert!(project(body).get("error").is_some());
+        }
+        for status in ["accepted", "pending", "queued"] {
+            let receipt = project(json!({"status":status,"purged":2}));
+            assert_eq!(receipt["status"], status);
+            assert!(receipt.get("purged").is_none());
+            assert_eq!(confirmed_purge_count(&receipt.to_string()), None);
+        }
+        assert!(
+            MemoriaToolGateway::empty_success_response(
+                "forget",
+                &args,
+                reqwest::StatusCode::NO_CONTENT
+            )
+            .get("error")
+            .is_some()
+        );
     }
 
     #[test]

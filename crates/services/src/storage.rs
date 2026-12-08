@@ -989,6 +989,49 @@ where
         .map(|_| ())
 }
 
+/// Lock the lifecycle fence and the current Session row in their canonical order.
+async fn lock_session_write_row<T: TransactionConnection>(
+    tx: &mut T,
+    session_id: &str,
+    user_id: &str,
+    include_scope: bool,
+) -> Result<Option<sqlx::mysql::MySqlRow>, sqlx::Error> {
+    // The durable lifecycle fence is the first and shared lock for every
+    // session-child write. A completed or pending delete is an authoritative
+    // admission rejection, while storage and consistency failures retain
+    // their original error identity.
+    match lock_agent_session_write_fence(tx, session_id, user_id).await {
+        Ok(()) => {}
+        Err(sqlx::Error::Protocol(message))
+            if message == "session has a durable deletion fence" =>
+        {
+            return Err(sqlx::Error::RowNotFound);
+        }
+        Err(error) => return Err(error),
+    }
+    let mut query =
+        sqlx::QueryBuilder::<MySql>::new("SELECT user_id, session_id, status, last_event_id");
+    if include_scope {
+        query.push(", ");
+        crate::session_fork_coordinator::push_provider_session_scope(
+            &mut query, user_id, session_id,
+        );
+    }
+    query
+        .push(" FROM agent_sessions WHERE user_id = ")
+        .push_bind(user_id)
+        .push(" AND session_id = ")
+        .push_bind(session_id)
+        .push(" LIMIT 1 FOR UPDATE");
+    let row = query.build().fetch_optional(&mut **tx).await?;
+    if let Some(row) = &row
+        && row.try_get::<String, _>("status")? == "deleting"
+    {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    Ok(row)
+}
+
 /// Admit a session-child write and return the locked session status.
 ///
 /// The unit-returning wrapper above remains the default for callers that do
@@ -1003,35 +1046,11 @@ pub(crate) async fn admit_session_event_write_with_facts<T>(
 where
     T: TransactionConnection,
 {
-    // The durable lifecycle fence is the first and shared lock for every
-    // session-child write. A completed or pending delete is an authoritative
-    // admission rejection, while storage and consistency failures retain
-    // their original error identity.
-    match lock_agent_session_write_fence(tx, session_id, user_id).await {
-        Ok(()) => {}
-        Err(sqlx::Error::Protocol(message))
-            if message == "session has a durable deletion fence" =>
-        {
-            return Err(sqlx::Error::RowNotFound);
-        }
-        Err(error) => return Err(error),
-    }
-    let stored: Option<(String, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT user_id, session_id, status, last_event_id FROM agent_sessions
-         WHERE user_id = ? AND session_id = ? LIMIT 1 FOR UPDATE",
-    )
-    .bind(user_id)
-    .bind(session_id)
-    .fetch_optional(&mut **tx)
-    .await?;
-    if let Some((user_id, session_id, status, last_event_id)) = stored {
-        if status == "deleting" {
-            return Err(sqlx::Error::RowNotFound);
-        }
+    if let Some(row) = lock_session_write_row(tx, session_id, user_id, false).await? {
         return Ok(SessionWriteAdmissionFacts {
-            user_id,
-            session_id,
-            last_event_id,
+            user_id: row.try_get("user_id")?,
+            session_id: row.try_get("session_id")?,
+            last_event_id: row.try_get("last_event_id")?,
         });
     }
     if !allow_lazy_create {
@@ -1200,10 +1219,46 @@ impl SessionExecutionActivity {
     }
 }
 
-pub(crate) enum IndependentRunSessionAdmission {
-    Active(Option<bool>),
+pub(crate) enum RunSessionAdmission {
+    Active(
+        Option<bool>,
+        Option<crate::session_fork_coordinator::ProviderSessionScopeFacts>,
+    ),
     Busy,
     Inactive,
+}
+
+impl RunSessionAdmission {
+    fn from_locked_row(
+        row: &sqlx::mysql::MySqlRow,
+        user_id: &str,
+        session_id: &str,
+        include_scope: bool,
+        capture: Option<bool>,
+    ) -> Result<Self, sqlx::Error> {
+        let scope = include_scope
+            .then(|| {
+                crate::session_fork_coordinator::ProviderSessionScopeFacts::from_row(
+                    row, user_id, session_id,
+                )
+            })
+            .transpose()?;
+        Ok(Self::Active(capture, scope))
+    }
+}
+
+/// Child and retry Runs share the event-write fence, but also need the
+/// provider binding for admission. Neither path may lazily create a Session.
+pub(crate) async fn admit_dependent_run_creation<T: TransactionConnection>(
+    tx: &mut T,
+    session_id: &str,
+    user_id: &str,
+) -> Result<RunSessionAdmission, sqlx::Error> {
+    let include_scope = crate::session_fork_coordinator::legacy_moi_session_namespace(user_id);
+    let row = lock_session_write_row(tx, session_id, user_id, include_scope)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+    RunSessionAdmission::from_locked_row(&row, user_id, session_id, include_scope, None)
 }
 
 /// Check occupancy and capture options in the existing locked Session read.
@@ -1214,7 +1269,7 @@ pub(crate) async fn admit_independent_run_creation<T>(
     session_id: &str,
     user_id: &str,
     run_id: &str,
-) -> Result<IndependentRunSessionAdmission, sqlx::Error>
+) -> Result<RunSessionAdmission, sqlx::Error>
 where
     T: TransactionConnection,
 {
@@ -1234,6 +1289,13 @@ where
           WHEN 'true' THEN 1 WHEN 'false' THEN 0 ELSE -1 END \
          ELSE NULL END AS SIGNED) AS full_llm_capture_override, ",
     );
+    let include_scope = crate::session_fork_coordinator::legacy_moi_session_namespace(user_id);
+    if include_scope {
+        crate::session_fork_coordinator::push_provider_session_scope(
+            &mut query, user_id, session_id,
+        );
+        query.push(", ");
+    }
     push_session_active_runs(&mut query, user_id, session_id, Some(run_id));
     query
         .push(" FROM agent_sessions session WHERE session.user_id = ")
@@ -1250,12 +1312,12 @@ where
     match status.as_str() {
         "active" => {}
         "ended" | "closed" | astra_core::STATUS_CANCELLED | astra_core::STATUS_PAUSED => {
-            return Ok(IndependentRunSessionAdmission::Inactive);
+            return Ok(RunSessionAdmission::Inactive);
         }
         _ => return Err(sqlx::Error::RowNotFound),
     }
     if row.try_get::<i64, _>("execution_active")? != 0 {
-        return Ok(IndependentRunSessionAdmission::Busy);
+        return Ok(RunSessionAdmission::Busy);
     }
     let capture = match row.try_get::<Option<i64>, _>("full_llm_capture_override")? {
         None => None,
@@ -1267,7 +1329,7 @@ where
             ));
         }
     };
-    Ok(IndependentRunSessionAdmission::Active(capture))
+    RunSessionAdmission::from_locked_row(&row, user_id, session_id, include_scope, capture)
 }
 
 /// Read live Run owners under an existing Session fence. Old unknown tool
