@@ -329,17 +329,16 @@ fn canonical_root_turn_events(
                             .and_then(serde_json::Value::as_u64),
                     });
                 }
-                if let Some(content) = message
-                    .get("content")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|text| !text.is_empty())
+                if let Some(content) =
+                    astra_turn_core::prompt_facing::extract_text_content(&message)
+                        .filter(|text| !text.is_empty())
                 {
                     out.push(TurnEvent::Assistant {
                         ts: Some(crate::tui::style::assistant_timestamp(
                             item.model_item_id.as_deref(),
                             || event.ts,
                         )),
-                        markdown: content.to_string(),
+                        markdown: content,
                     });
                 }
             }
@@ -534,6 +533,27 @@ mod tests {
         assert!(!text.contains("child-only"), "{text}");
         assert!(!text.contains("retry must not win"), "{text}");
         session_journal::set_journal_content_redact_override(None);
+    }
+
+    #[test]
+    fn canonical_journal_restores_assistant_text_content_blocks() {
+        let message = serde_json::json!({
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "first line"},
+                {"type": "output_text", "text": "second line"}
+            ]
+        });
+        let event = JournalEvent::transcript_item("session", "run", "root", 1, &message)
+            .expect("valid transcript message");
+
+        let events = canonical_root_turn_events(vec![event], HashMap::new());
+
+        assert!(matches!(
+            events.as_slice(),
+            [TurnEvent::Assistant { markdown, .. }]
+                if markdown == "first line\nsecond line"
+        ));
     }
 
     #[tokio::test]
