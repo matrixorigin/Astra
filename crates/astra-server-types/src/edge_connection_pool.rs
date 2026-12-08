@@ -17,8 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::edge_ws_protocol::{
     EDGE_TOOL_RESULT_GRACE_SECS, EDGE_TOOL_TIMEOUT_SECS, EdgeServerMessage,
-    MAX_EDGE_TOOL_TIMEOUT_SECS, RuntimeProcessAuthorizationContext, ToolInvocationIdentity,
-    supports_w3c_trace_context,
+    MAX_EDGE_TOOL_TIMEOUT_SECS, ManagedEdgeRegistration, RuntimeProcessAuthorizationContext,
+    ToolInvocationIdentity, supports_w3c_trace_context,
 };
 
 /// Maximum number of inflight dispatched tool requests tracked for dedup.
@@ -175,8 +175,7 @@ pub struct DurablyAdmittedEdgeInvocation<'a> {
     pub edge_agent_id: &'a str,
     pub tool: &'a str,
     pub args: &'a serde_json::Value,
-    pub runtime_process_authorization:
-        Option<&'a astra_services::runs::RuntimeProcessAuthorizationContext>,
+    pub runtime_process_authorization: Option<&'a RuntimeProcessAuthorizationContext>,
     pub timeout_secs: Option<u64>,
     pub execution_deadline_unix_ms: Option<u64>,
     pub execution_timeout_ms: Option<u64>,
@@ -221,6 +220,7 @@ pub struct EdgeConnection {
     pub workspace_id: Option<String>,
     /// Authenticated registration issuer; a scope identifier is not globally unique.
     pub provider_id: Option<String>,
+    managed_registration: Option<ManagedEdgeRegistration>,
     /// Stable database registration identity for this materialization. This is
     /// the only durable identity suitable for physical workspace coordination;
     /// hostnames and executor ids are user-facing labels and may be reused.
@@ -669,6 +669,7 @@ impl EdgeConnectionPool {
             materialization_id,
             None,
             None,
+            None,
             sender,
         );
         match self.connections.entry(key) {
@@ -707,6 +708,7 @@ impl EdgeConnectionPool {
         materialization_id: Option<String>,
         registry_edge_id: Option<String>,
         provider_id: Option<String>,
+        managed_registration: Option<ManagedEdgeRegistration>,
         sender: EdgeWsSender,
     ) -> EdgeConnection {
         EdgeConnection {
@@ -721,6 +723,7 @@ impl EdgeConnectionPool {
             capabilities,
             workspace_id,
             provider_id,
+            managed_registration,
             registry_id,
             registry_edge_id,
             materialization_id,
@@ -850,6 +853,7 @@ impl EdgeConnectionPool {
             materialization_id,
             registry_edge_id,
             None,
+            None,
             sender,
         )
     }
@@ -869,6 +873,7 @@ impl EdgeConnectionPool {
         materialization_id: Option<String>,
         registry_edge_id: Option<String>,
         provider_id: Option<String>,
+        managed_registration: Option<ManagedEdgeRegistration>,
         sender: EdgeWsSender,
     ) -> u64 {
         let key = pool_key(user_id, edge_agent_id);
@@ -885,6 +890,7 @@ impl EdgeConnectionPool {
             materialization_id,
             registry_edge_id,
             provider_id,
+            managed_registration,
             sender,
         );
         let entry = self.connections.entry(key);
@@ -902,6 +908,42 @@ impl EdgeConnectionPool {
         entry.insert(connection);
         // `reservation` drops here, clearing the intent.
         generation
+    }
+
+    /// Read the registration from the exact socket chosen for dispatch.
+    pub fn managed_registration(
+        &self,
+        user_id: &str,
+        expected: &EdgeConnectionInfo,
+    ) -> Option<ManagedEdgeRegistration> {
+        let connection = self
+            .connections
+            .get(&pool_key(user_id, &expected.edge_agent_id))?;
+        let connection = connection.value();
+        if connection.generation != expected.generation
+            || connection.connection_id != expected.connection_id
+            || connection.sender.is_closed()
+        {
+            return None;
+        }
+        connection.managed_registration.clone()
+    }
+
+    /// Replace the registration token after the socket owner verifies renewal.
+    /// The connection generation and its active invocation waiters stay intact.
+    pub fn renew_managed_registration(
+        &self,
+        user_id: &str,
+        edge_agent_id: &str,
+        generation: u64,
+        registration: ManagedEdgeRegistration,
+    ) {
+        if let Some(mut connection) = self.connections.get_mut(&pool_key(user_id, edge_agent_id))
+            && connection.generation == generation
+            && connection.managed_registration.is_some()
+        {
+            connection.managed_registration = Some(registration);
+        }
     }
 
     /// Abort a reconnect: leave any still-active previous connection untouched.
@@ -1382,11 +1424,7 @@ impl EdgeConnectionPool {
             args: args.clone(),
             execution_ceiling: execution_ceiling.cloned().map(Box::new),
             approved_bash_write: approved_bash_write.cloned().map(Box::new),
-            runtime_process_authorization: runtime_process_authorization.map(|context| {
-                Box::new(RuntimeProcessAuthorizationContext {
-                    authorization: context.authorization.clone(),
-                })
-            }),
+            runtime_process_authorization: runtime_process_authorization.cloned().map(Box::new),
             runtime_process_authorization_required: runtime_process_authorization.is_some(),
             timeout_secs,
             execution_deadline_unix_ms,
@@ -2224,6 +2262,7 @@ mod tests {
                 Some(materialization.into()),
                 None,
                 Some(provider.into()),
+                None,
                 tx,
             );
             rx
@@ -2922,7 +2961,7 @@ mod tests {
             "old-edge",
             None,
             None,
-            Some(json!({"protocol_capabilities": {"runtime_process_authorization_v1": true}})),
+            Some(json!({"protocol_capabilities": {"runtime_process_authorization_v2": true}})),
             None,
             old_tx,
         );

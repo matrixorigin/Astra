@@ -2,11 +2,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use astra_server_types::edge_connection_pool::EdgeInvocationDeliveryError;
+use astra_server_types::edge_ws_protocol::{
+    ManagedEdgeRegistration, RuntimeProcessAuthorizationContext, RuntimeProductConnection,
+};
 use astra_services::multi_agent::EdgeDispatchIdentity;
 use astra_services::multi_agent::edge_dispatch::{
     EDGE_DISPATCH_CANCELLED_REASON, EDGE_EXACT_RESULT_READS, EdgeDispatchServerReceipt,
     EdgeDispatchServerReceiptKind, EdgeDispatchService,
 };
+use base64::Engine;
+use hmac::Mac;
 use serde_json::{Map, Value};
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
@@ -295,6 +300,9 @@ async fn try_edge_websocket(
         .as_ref()
         .map(|w| w.workspace_id.as_str());
     let selected_executor = plan.selected_executor_id();
+    let managed_workspace = plan
+        .runtime_process_authorization()
+        .map(|context| context.managed_workspace_id.as_str());
     let provider_scope = plan
         .approved_bash_write()
         .and_then(|scope| match &scope.authority {
@@ -325,6 +333,20 @@ async fn try_edge_websocket(
         }
         pinned = edge;
         (std::slice::from_ref(&pinned), owner.as_str())
+    } else if let Some(workspace_id) = managed_workspace {
+        let Some(agent_id) = selected_executor else {
+            return EdgeTransportAttempt::Unavailable("executor_binding_missing");
+        };
+        let provider = astra_turn_types::ProviderRunOwner {
+            provider_id: "moi".into(),
+            provider_scope_id: workspace_id.into(),
+        };
+        let Some((owner, edge)) = pool.find_provider_edge(agent_id, &provider) else {
+            return EdgeTransportAttempt::Unavailable("no_connected_edge");
+        };
+        pinned = edge;
+        cross_owner = owner;
+        (std::slice::from_ref(&pinned), cross_owner.as_str())
     } else if let Some(agent_id) = selected_executor {
         if let Some(edge) = pool.find_user_edge_by_agent_and_workspace(
             &request.user_id,
@@ -376,7 +398,24 @@ async fn try_edge_websocket(
             );
         }
     }
-    if plan.runtime_process_authorization().is_some()
+    if let Some(workspace_id) = managed_workspace
+        && (!astra_server_types::edge_ws_protocol::runtime_process_authorization_applies_to_tool(
+            &request.tool_name,
+        ) || plan.runtime_edge_dispatch_authorization().is_none()
+            || edge.provider_id.as_deref() != Some("moi")
+            || edge.workspace_id.as_deref() != Some(workspace_id))
+    {
+        return EdgeTransportAttempt::AdmissionRejected(
+            "managed Bash requires the authenticated MOI executor binding".into(),
+        );
+    }
+    // Shared executors retain ordinary Bash with live IAM reauthorization.
+    // Only the initiating user's registered executor can receive that user's key.
+    let product_workspace = plan
+        .runtime_process_authorization()
+        .filter(|authorization| authorization.executor_belongs_to_actor(edge_owner_user_id))
+        .map(|authorization| authorization.managed_workspace_id.as_str());
+    if product_workspace.is_some()
         && !astra_server_types::edge_ws_protocol::supports_runtime_process_authorization(
             edge.capabilities.as_ref(),
         )
@@ -456,32 +495,54 @@ async fn try_edge_websocket(
             .await
             .map(Some)
     };
-    match admission {
+    let process_context = match admission {
         Ok(Some(astra_services::multi_agent::EdgeDirectDispatchAdmission::Claimed)) => {
-            if let Some(authorization) = plan.runtime_edge_dispatch_authorization()
-                && let Err(error) = authorize_edge_dispatch(authorization, request).await
-            {
-                let terminalized = dispatch
-                    .fail_dispatch(
-                        &dispatch_identity,
-                        &edge.edge_agent_id,
-                        "provider authorization denied before delivery",
+            let registration = product_workspace
+                .map(|_| {
+                    pool.managed_registration(edge_owner_user_id, edge)
+                        .ok_or_else(|| {
+                            "the selected executor's active registration is unavailable".to_owned()
+                        })
+                })
+                .transpose();
+            let authorization = match (registration, plan.runtime_edge_dispatch_authorization()) {
+                (Ok(registration), Some(authorization)) => {
+                    authorize_edge_dispatch(
+                        authorization,
+                        request,
+                        registration.as_ref().zip(product_workspace),
                     )
-                    .await;
-                if !matches!(&terminalized, Ok(true)) {
-                    dispatch.record_unconfirmed_direct_settlement();
+                    .await
                 }
-                return match terminalized {
-                    Ok(true) => EdgeTransportAttempt::AdmissionRejected(error),
-                    Ok(false) => EdgeTransportAttempt::AdmissionOutcomeUnknown(
-                        "provider authorization was denied but the durable claim was no longer fail-able"
-                            .to_string(),
-                    ),
-                    Err(_) => EdgeTransportAttempt::AdmissionOutcomeUnknown(
-                        "provider authorization was denied but the durable claim could not be closed"
-                            .to_string(),
-                    ),
-                };
+                (Ok(_), None) => Ok(None),
+                (Err(error), _) => Err(error),
+            };
+            match authorization {
+                Ok(process_context) => process_context,
+                Err(error) => {
+                    let terminalized = dispatch
+                        .fail_dispatch(
+                            &dispatch_identity,
+                            &edge.edge_agent_id,
+                            "provider authorization denied before delivery",
+                        )
+                        .await;
+                    if !matches!(&terminalized, Ok(true)) {
+                        dispatch.record_unconfirmed_direct_settlement();
+                    }
+                    let outcome = match terminalized {
+                        Ok(true) => EdgeTransportAttempt::AdmissionRejected(error),
+                        Ok(false) => EdgeTransportAttempt::AdmissionOutcomeUnknown(
+                            "provider authorization was denied but the durable claim was no longer fail-able"
+                                .to_string(),
+                        ),
+                        Err(_) => EdgeTransportAttempt::AdmissionOutcomeUnknown(
+                            "provider authorization was denied but the durable claim could not be closed"
+                                .to_string(),
+                        ),
+                    };
+                    return outcome;
+                }
             }
         }
         Ok(Some(astra_services::multi_agent::EdgeDirectDispatchAdmission::Observing)) => {
@@ -531,7 +592,7 @@ async fn try_edge_websocket(
         Err(astra_services::multi_agent::EdgeDispatchAdmissionError::OutcomeUnknown(error)) => {
             return EdgeTransportAttempt::AdmissionOutcomeUnknown(error.to_string());
         }
-    }
+    };
     tracing::info!(
         target: "astra_runtime::edge_dispatch_diag",
         tool = %request.tool_name,
@@ -584,7 +645,7 @@ async fn try_edge_websocket(
                 edge_agent_id: &edge.edge_agent_id,
                 tool: &request.tool_name,
                 args: &request.args,
-                runtime_process_authorization: plan.runtime_process_authorization(),
+                runtime_process_authorization: process_context.as_ref(),
                 timeout_secs: plan.execution_timeout_secs(),
                 execution_deadline_unix_ms: plan.execution_deadline_unix_ms(),
                 execution_timeout_ms: plan.execution_timeout_ms(),
@@ -675,36 +736,111 @@ async fn try_edge_websocket(
 async fn authorize_edge_dispatch(
     authorization: &astra_services::runs::RuntimeEdgeDispatchAuthorizationContext,
     request: &ToolExecutionRequest,
-) -> Result<(), String> {
+    managed: Option<(&ManagedEdgeRegistration, &str)>,
+) -> Result<Option<RuntimeProcessAuthorizationContext>, String> {
     let client = astra_core::net::client_builder_for_target(&authorization.endpoint_url)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(5))
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(Duration::from_secs(if managed.is_some() { 20 } else { 10 }))
         .build()
         .map_err(|_| "runtime executor authorization client is unavailable".to_string())?;
-    let response = client
+    #[derive(serde::Serialize)]
+    struct DispatchRequest<'a> {
+        task_id: &'a str,
+        executor_id: &'a str,
+        run_id: &'a str,
+        turn_chain_id: &'a str,
+        tool_call_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        edge_registration: Option<&'a ManagedEdgeRegistration>,
+    }
+    let body = serde_json::to_vec(&DispatchRequest {
+        task_id: &authorization.task_id,
+        executor_id: &authorization.executor_id,
+        run_id: &request.run_id,
+        turn_chain_id: &request.turn_chain_id,
+        tool_call_id: &request.tool_call_id,
+        edge_registration: managed.map(|(registration, _)| registration),
+    })
+    .map_err(|_| "runtime executor authorization request could not be encoded".to_string())?;
+    let mut bearer = reqwest::header::HeaderValue::from_str(&authorization.authorization)
+        .map_err(|_| "runtime executor authorization grant is invalid".to_string())?;
+    bearer.set_sensitive(true);
+    let mut builder = client
         .post(&authorization.endpoint_url)
-        .header(reqwest::header::AUTHORIZATION, &authorization.authorization)
-        .json(&serde_json::json!({
-            "task_id": authorization.task_id,
-            "executor_id": authorization.executor_id,
-            "run_id": request.run_id,
-            "turn_chain_id": request.turn_chain_id,
-            "tool_call_id": request.tool_call_id,
-        }))
+        .header(reqwest::header::AUTHORIZATION, bearer)
+        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    if managed.is_some() {
+        let key = super::edge::edge_service_status_handler::backend_service_key()
+            .ok_or("managed Bash service authentication is unavailable")?;
+        let grant = authorization
+            .authorization
+            .strip_prefix("Bearer ")
+            .ok_or("managed Bash grant is invalid")?;
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes())
+            .map_err(|_| "managed Bash service authentication is unavailable".to_string())?;
+        mac.update(b"moi-managed-bash-dispatch-v1\n");
+        mac.update(grant.as_bytes());
+        mac.update(b"\n");
+        mac.update(&body);
+        let signature =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        let mut signature = reqwest::header::HeaderValue::from_str(&signature)
+            .map_err(|_| "managed Bash service authentication is unavailable".to_string())?;
+        signature.set_sensitive(true);
+        builder = builder.header("X-Astra-Managed-Bash-Signature", signature);
+    }
+    let response = builder
+        .body(body)
         .send()
         .await
         .map_err(|_| "runtime executor authorization service is unavailable".to_string())?;
-    if response.status().is_success() {
-        return Ok(());
+    match (response.status(), managed) {
+        (reqwest::StatusCode::OK, Some((_, managed_workspace))) => {
+            #[derive(serde::Deserialize)]
+            struct ProductCredential {
+                api_key: String,
+                endpoint: Option<String>,
+                workspace_id: Option<String>,
+            }
+            let credential = response
+                .json::<ProductCredential>()
+                .await
+                .map_err(|_| "managed Bash Product credential is unavailable".to_string())?;
+            if !RuntimeProcessAuthorizationContext::valid_product_api_key(&credential.api_key) {
+                return Err("managed Bash Product credential is invalid".to_string());
+            }
+            let product_connection = match (credential.endpoint, credential.workspace_id) {
+                (Some(endpoint), Some(workspace_id))
+                    if workspace_id == managed_workspace
+                        && reqwest::Url::parse(&endpoint).is_ok_and(|url| {
+                            matches!(url.scheme(), "http" | "https")
+                                && url.host_str().is_some()
+                                && url.username().is_empty()
+                                && url.password().is_none()
+                                && url.query().is_none()
+                                && url.fragment().is_none()
+                        }) =>
+                {
+                    Some(RuntimeProductConnection {
+                        endpoint,
+                        workspace_id,
+                    })
+                }
+                (None, None) if authorization.executor_id.starts_with("sbx-") => None,
+                _ => return Err("managed Bash Product connection is invalid".into()),
+            };
+            Ok(Some(RuntimeProcessAuthorizationContext {
+                product_api_key: credential.api_key,
+                product_connection,
+            }))
+        }
+        (status, None) if status.is_success() => Ok(None),
+        (reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN, _) => {
+            Err("current runtime executor authorization was denied".to_string())
+        }
+        _ => Err("runtime executor authorization service did not confirm dispatch".to_string()),
     }
-    if matches!(
-        response.status(),
-        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-    ) {
-        return Err("current runtime executor authorization was denied".to_string());
-    }
-    Err("runtime executor authorization service did not confirm dispatch".to_string())
 }
 
 async fn try_edge_dispatch(

@@ -859,7 +859,7 @@ fn edge_runtime_environment_advertisement(edge_agent_id: &str) -> Value {
     )
     .expect("serialize edge runtime environment advertisement");
     advertisement["protocol_capabilities"] = serde_json::json!({
-        "runtime_process_authorization_v1": true,
+        "runtime_process_authorization_v2": true,
     });
     advertisement
 }
@@ -1818,7 +1818,8 @@ fn durable_edge_payload_never_contains_runtime_process_authorization() {
     );
     request.runtime_process_authorization = Some(std::sync::Arc::new(
         astra_services::runs::RuntimeProcessAuthorizationContext {
-            authorization: "Bearer durable-secret-must-not-appear".to_string(),
+            managed_workspace_id: "managed-workspace".into(),
+            actor_edge_user_id: "runner-owner".into(),
         },
     ));
     request.runtime_process_authorization_required = true;
@@ -1827,11 +1828,7 @@ fn durable_edge_payload_never_contains_runtime_process_authorization() {
     let payload = plan.dispatch_payload().expect("dispatch payload");
     let parsed = payload.clone();
 
-    assert!(
-        !payload
-            .to_string()
-            .contains("durable-secret-must-not-appear")
-    );
+    assert!(!payload.to_string().contains("managed-workspace"));
     assert_eq!(parsed["runtime_process_authorization"], Value::Null);
     assert_eq!(parsed["runtime_process_authorization_required"], true);
     assert!(plan.runtime_process_authorization().is_some());
@@ -2995,7 +2992,221 @@ async fn current_provider_executor_authorization_allows_one_durable_socket_dispa
 }
 
 #[tokio::test]
-async fn approved_provider_runner_dispatch_reaches_real_bash_with_process_grant() {
+#[serial_test::serial(astra_backend_service_key)]
+async fn managed_runner_bash_dispatches_product_credentials_from_the_trusted_gateway() {
+    use astra_server_types::edge_ws_protocol::ManagedEdgeRegistration;
+    use axum::response::IntoResponse;
+    use base64::Engine;
+    use hmac::Mac;
+
+    struct RestoreKey(Option<std::ffi::OsString>);
+    impl Drop for RestoreKey {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(key) => std::env::set_var("ASTRA_BACKEND_SERVICE_KEY", key),
+                    None => std::env::remove_var("ASTRA_BACKEND_SERVICE_KEY"),
+                }
+            }
+        }
+    }
+    const KEY: &str = "astra-dispatch-fixture";
+    const GRANT: &str = "signed-task-fixture";
+    let _restore_key = RestoreKey(std::env::var_os("ASTRA_BACKEND_SERVICE_KEY"));
+    unsafe { std::env::set_var("ASTRA_BACKEND_SERVICE_KEY", KEY) };
+
+    let app = axum::Router::new().route(
+        "/api/v1/runtime-executors/authorize",
+        axum::routing::post(
+            |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
+                assert_eq!(headers["authorization"], format!("Bearer {GRANT}"));
+                let dispatch: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(dispatch["task_id"], "task-1");
+                assert_eq!(dispatch["executor_id"], "runner-selected");
+                if dispatch["tool_call_id"] == "call-shared" {
+                    assert!(headers.get("x-astra-managed-bash-signature").is_none());
+                    assert!(dispatch.get("edge_registration").is_none());
+                    return axum::http::StatusCode::NO_CONTENT.into_response();
+                }
+                let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(KEY.as_bytes()).unwrap();
+                mac.update(format!("moi-managed-bash-dispatch-v1\n{GRANT}\n").as_bytes());
+                mac.update(&body);
+                let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(mac.finalize().into_bytes());
+                assert_eq!(headers["x-astra-managed-bash-signature"], signature);
+                match dispatch["edge_registration"].as_str() {
+                    Some("revoked-registration") => {
+                        axum::http::StatusCode::UNAUTHORIZED.into_response()
+                    }
+                    Some("current-registration") => axum::Json(json!({
+                        "api_key": "fixture-product-key",
+                        "endpoint": "https://product.example/gateway/newmoi",
+                        "workspace_id": "workspace-a",
+                    }))
+                    .into_response(),
+                    _ => panic!("callback did not use the selected managed socket"),
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint_url = format!(
+        "http://{}/api/v1/runtime-executors/authorize",
+        listener.local_addr().unwrap(),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let pool = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
+    let (runner_tx, mut runner_rx) = tokio::sync::mpsc::channel(1);
+    let (other_tx, mut other_rx) = tokio::sync::mpsc::channel(1);
+    let register = |owner: &str, provider: &str, registration, tx| {
+        let capabilities = edge_runtime_environment_advertisement("runner-selected");
+        pool.commit_authenticated_reconnect(
+            pool.begin_reconnect(owner, "runner-selected"),
+            owner,
+            "runner-selected",
+            None,
+            Some("/workspace".into()),
+            Some(capabilities),
+            Some("workspace-a".into()),
+            None,
+            Some("checkout".into()),
+            None,
+            Some(provider.into()),
+            registration,
+            tx,
+        )
+    };
+    let generation = register(
+        "runner-owner",
+        "moi",
+        Some(ManagedEdgeRegistration::new("revoked-registration".into())),
+        runner_tx,
+    );
+    register("other-owner", "other-provider", None, other_tx);
+
+    let build_request = |tool_call_id: &str, actor_edge_user_id: &str| {
+        let mut request = request(
+            "bash",
+            WorkspaceBinding::edge_workspace(
+                "Sandbox",
+                "/workspace",
+                WorkspaceAuthority::ReadWrite,
+            ),
+            ExecutorBinding::edge_agent(
+                "runner-selected",
+                "Sandbox",
+                ToolTransportKind::EdgeWs,
+                ExecutorStatus::Online,
+            ),
+        );
+        request.tool_call_id = tool_call_id.into();
+        request.runtime_process_authorization = Some(Arc::new(
+            astra_services::runs::RuntimeProcessAuthorizationContext {
+                managed_workspace_id: "workspace-a".into(),
+                actor_edge_user_id: actor_edge_user_id.into(),
+            },
+        ));
+        request.runtime_process_authorization_required = true;
+        request.runtime_edge_dispatch_authorization = Some(Arc::new(
+            astra_services::runs::RuntimeEdgeDispatchAuthorizationContext {
+                endpoint_url: endpoint_url.clone(),
+                authorization: format!("Bearer {GRANT}"),
+                task_id: "task-1".into(),
+                executor_id: "runner-selected".into(),
+            },
+        ));
+        request.runtime_edge_dispatch_authorization_required = true;
+        request
+    };
+    let new_service = || {
+        ToolExecutionService::builder()
+            .edge_connection_pool(pool.clone())
+            .edge_dispatch_service(Arc::new(StaticEdgeDispatch::default()))
+            .build()
+    };
+    let denied = new_service()
+        .execute(
+            build_request("call-revoked", "runner-owner"),
+            &CountingLocalTransport::new(),
+        )
+        .await;
+    assert!(
+        denied.is_error && denied.output.contains("authorization was denied"),
+        "{denied:?}"
+    );
+    assert!(runner_rx.try_recv().is_err());
+    assert!(other_rx.try_recv().is_err());
+
+    pool.renew_managed_registration(
+        "runner-owner",
+        "runner-selected",
+        generation,
+        ManagedEdgeRegistration::new("current-registration".into()),
+    );
+    for (call_id, actor, expect_product) in [
+        ("call-current", "runner-owner", true),
+        ("call-shared", "another-runner-owner", false),
+    ] {
+        let service = new_service();
+        let request = build_request(call_id, actor);
+        let args = request.args.clone();
+        let invocation = tokio::spawn(async move {
+            service
+                .execute(request, &CountingLocalTransport::new())
+                .await
+        });
+        let message = tokio::time::timeout(Duration::from_secs(10), runner_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .into_attempted_message();
+        let wire = serde_json::to_value(&message).unwrap();
+        assert_eq!(wire["args"], args);
+        assert!(!wire.to_string().contains(GRANT));
+        assert!(!wire.to_string().contains("current-registration"));
+        assert!(!format!("{message:?}").contains("fixture-product-key"));
+        let astra_server_types::EdgeServerMessage::ToolRequest {
+            request_id,
+            delivery_generation,
+            runtime_process_authorization,
+            ..
+        } = message
+        else {
+            panic!("expected an authorized Bash invocation");
+        };
+        if expect_product {
+            let process = runtime_process_authorization.unwrap();
+            assert_eq!(process.product_api_key, "fixture-product-key");
+            let connection = process.product_connection.unwrap();
+            assert_eq!(
+                connection.endpoint,
+                "https://product.example/gateway/newmoi"
+            );
+            assert_eq!(connection.workspace_id, "workspace-a");
+        } else {
+            assert!(runtime_process_authorization.is_none());
+            assert!(!wire.to_string().contains("fixture-product-key"));
+        }
+        assert!(other_rx.try_recv().is_err());
+        assert!(pool.deliver_tool_result(
+            "runner-owner",
+            "runner-selected",
+            &request_id,
+            delivery_generation,
+            astra_server_types::edge_connection_pool::EdgeToolResult {
+                output: "completed".into(),
+                is_error: false,
+                duration_ms: Some(1),
+                tool_result_fields: None
+            }
+        ));
+        assert_eq!(invocation.await.unwrap().output, "completed");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn approved_provider_runner_dispatch_reaches_real_bash_without_moi_credentials() {
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path().canonicalize().unwrap();
     std::fs::create_dir(root.join(".claude")).unwrap();
@@ -3024,6 +3235,7 @@ async fn approved_provider_runner_dispatch_reaches_real_bash_with_process_grant(
         Some("checkout-a".into()),
         None,
         Some("provider-a".into()),
+        None,
         tx,
     );
     let service = ToolExecutionService::builder()
@@ -3087,12 +3299,6 @@ async fn approved_provider_runner_dispatch_reaches_real_bash_with_process_grant(
         updates_hash: None,
         approved_bash_write: Some(scope),
     });
-    request.runtime_process_authorization = Some(Arc::new(
-        astra_services::runs::RuntimeProcessAuthorizationContext {
-            authorization: "Bearer synthetic".into(),
-        },
-    ));
-    request.runtime_process_authorization_required = true;
     request.runtime_edge_dispatch_authorization = Some(Arc::new(
         astra_services::runs::RuntimeEdgeDispatchAuthorizationContext {
             endpoint_url,
@@ -3113,7 +3319,7 @@ async fn approved_provider_runner_dispatch_reaches_real_bash_with_process_grant(
         delivery_generation,
         args,
         approved_bash_write: Some(scope),
-        runtime_process_authorization: Some(process_auth),
+        runtime_process_authorization: None,
         ..
     } = message
     else {
@@ -3125,15 +3331,7 @@ async fn approved_provider_runner_dispatch_reaches_real_bash_with_process_grant(
             .with_bash_preflight(astra_turn_core::permission::path_sensitivity::bash_path_preflight)
             .with_protected_write_workspace(Arc::new(std::fs::File::open(&root).unwrap()));
     let result = runner
-        .execute_bash_with_environment(
-            &args,
-            &[(
-                "MOI_RUNTIME_AUTHORIZATION".into(),
-                process_auth.authorization,
-            )],
-            &CancellationToken::new(),
-            Some(&scope),
-        )
+        .execute_bash_with_environment(&args, &[], &CancellationToken::new(), Some(&scope))
         .await;
     assert!(!result.is_error, "{result:?}");
     assert_eq!(

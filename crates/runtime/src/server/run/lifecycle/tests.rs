@@ -20752,7 +20752,21 @@ fn authorized_edge_dispatch_request() -> astra_services::runs::ChatRequestData {
     request
 }
 
-fn edge_runtime_advertisement(edge_agent_id: &str, process_authorization_v1: bool) -> Value {
+fn managed_bash_dispatch_request() -> astra_services::runs::ChatRequestData {
+    let mut request = authorized_edge_dispatch_request();
+    request.execution_authentication = Some(
+        astra_services::auth::ExecutionAuthenticationProvenance::ProviderRequest {
+            user_id: "user-1".into(),
+            provider_id: "moi".into(),
+            external_subject: "user-1".into(),
+            provider_scope_id: "workspace-a".into(),
+            request_authorization_id: "moi-provider-v1:moi:request:nonce".into(),
+        },
+    );
+    request
+}
+
+fn edge_runtime_advertisement(edge_agent_id: &str, process_authorization_v2: bool) -> Value {
     let registry = astra_runtime_env::ToolRegistry::builtins();
     let binding = astra_runtime_env::RunBinding::resolve(
         astra_runtime_env::WorkspaceBinding::edge_workspace(
@@ -20768,118 +20782,154 @@ fn edge_runtime_advertisement(edge_agent_id: &str, process_authorization_v1: boo
         astra_runtime_env::RuntimeEnvironmentAdvertisement::new(binding),
     )
     .expect("serialize edge runtime advertisement");
-    if process_authorization_v1 {
-        advertisement["protocol_capabilities"] = json!({
-            "runtime_process_authorization_v1": true,
-        });
-    }
+    let process_protocol = if process_authorization_v2 {
+        "runtime_process_authorization_v2"
+    } else {
+        "runtime_process_authorization_v1"
+    };
+    advertisement["protocol_capabilities"][process_protocol] = json!(true);
     advertisement
 }
 
 #[tokio::test]
-async fn provider_edge_requires_process_authorization_support_before_host_start() {
+async fn managed_runner_bash_requires_trusted_gateway_and_process_capability() {
+    use astra_server_types::edge_ws_protocol::ManagedEdgeRegistration;
+
     let pool = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
-    let (old_tx, _old_rx) = tokio::sync::mpsc::channel(1);
-    let old_advertisement = edge_runtime_advertisement("runner-r1", false);
-    assert!(
-        old_advertisement["binding"]["tool_surface"]["tool_names"]
-            .as_array()
-            .is_some_and(|tools| tools.iter().any(|tool| tool == "bash")),
-        "the pre-v1 Edge must advertise Bash to exercise the mixed-version regression"
-    );
-    pool.register_with_capabilities(
-        "user-1",
-        "runner-r1",
-        Some("old-runner".to_string()),
-        Some("/workspace".to_string()),
-        Some(old_advertisement),
-        None,
-        old_tx,
-    );
-    let service = test_service().with_edge_connection_pool(pool.clone());
-    let mut request = authorized_edge_dispatch_request();
-    let descriptors = request
-        .capability_descriptors
-        .as_mut()
-        .expect("authorized edge descriptor");
+    let auth = astra_services::auth::DatabaseAuthService::new(
+        astra_core::MatrixOneSettings::mock(),
+        astra_core::JwtSettings {
+            secret_key: "jwt-fixture".into(),
+            algorithm: "HS256".into(),
+            access_token_expire_minutes: 60,
+            refresh_token_expire_days: 7,
+        },
+    )
+    .with_edge_token_auth(astra_core::EdgeTokenAuthConfig {
+        key: "registration-fixture".into(),
+        check_endpoint: "http://127.0.0.1/api/v1/astra/edge-tokens/check".into(),
+    });
+    let service = test_service()
+        .with_auth_service(Arc::new(auth))
+        .with_edge_connection_pool(pool.clone());
+    let mut request = managed_bash_dispatch_request();
+    let descriptors = request.capability_descriptors.as_mut().unwrap();
     descriptors.model_gateway = Some(test_runtime_descriptor(
         "moi-model-gateway",
         "model_gateway",
         "http://127.0.0.1/model-gateway",
     ));
-    request.context = Some(serde_json::Map::from_iter([(
-        "edge_tools".to_string(),
-        json!([{"function": {"name": "bash", "parameters": {}}}]),
-    )]));
-
+    descriptors.edge_agent.as_mut().unwrap().endpoint_url =
+        "http://external.example/api/v1/runtime-executors/authorize".into();
     let error = service
         .validate_request_constraints("user-1", &request)
         .await
-        .expect_err("a pre-v1 Edge must be rejected before its Bash surface reaches the host");
+        .unwrap_err();
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.1.0.error_code.as_deref(),
+        Some("runtime_executor_authorization_invalid")
+    );
+
+    request
+        .capability_descriptors
+        .as_mut()
+        .unwrap()
+        .edge_agent
+        .as_mut()
+        .unwrap()
+        .endpoint_url =
+        "http://127.0.0.1/api/v1/runtime-executors/authorize?moi_route_owner=core".into();
+    let register = |supports_product_credentials, tx| {
+        pool.commit_authenticated_reconnect(
+            pool.begin_reconnect("external_authorized:moi:user-1", "runner-r1"),
+            "external_authorized:moi:user-1",
+            "runner-r1",
+            None,
+            Some("/workspace".into()),
+            Some(edge_runtime_advertisement(
+                "runner-r1",
+                supports_product_credentials,
+            )),
+            Some("workspace-a".into()),
+            None,
+            Some("checkout".into()),
+            None,
+            Some("moi".into()),
+            Some(ManagedEdgeRegistration::new("registration-fixture".into())),
+            tx,
+        );
+    };
+    let (old_tx, _old_rx) = tokio::sync::mpsc::channel(1);
+    register(false, old_tx);
+    let error = service
+        .validate_request_constraints("user-1", &request)
+        .await
+        .expect_err("a legacy Runner cannot receive Product credentials");
     assert_eq!(error.0, StatusCode::PRECONDITION_FAILED);
     assert_eq!(
         error.1.0.error_code.as_deref(),
         Some("runtime_executor_upgrade_required")
     );
 
+    let mut shared = request.clone();
+    if let Some(astra_services::auth::ExecutionAuthenticationProvenance::ProviderRequest {
+        external_subject,
+        ..
+    }) = shared.execution_authentication.as_mut()
+    {
+        *external_subject = "another-user".into();
+    } else {
+        panic!("expected an authenticated MOI service request");
+    }
+    service
+        .validate_request_constraints("another-user", &shared)
+        .await
+        .expect("shared Runner Bash keeps its ordinary execution lane");
+
     let (current_tx, _current_rx) = tokio::sync::mpsc::channel(1);
-    pool.register_with_capabilities(
-        "user-1",
-        "runner-r1",
-        Some("current-runner".to_string()),
-        Some("/workspace".to_string()),
-        Some(edge_runtime_advertisement("runner-r1", true)),
-        None,
-        current_tx,
-    );
+    register(true, current_tx);
     service
         .validate_request_constraints("user-1", &request)
         .await
-        .expect("a v1-capable Edge keeps the existing Bash surface");
+        .expect("a compatible Runner can receive Product credentials");
 }
 
 #[test]
-fn provider_edge_bash_uses_runtime_auth_without_an_extra_capability() {
-    let mut request = authorized_edge_dispatch_request();
-    request.capability_descriptors = None;
+fn managed_bash_process_context_requires_the_authenticated_moi_service() {
+    let request = managed_bash_dispatch_request();
     let context = AgenticRunLifecycleService::runtime_process_authorization_context(&request)
         .expect("valid provider runtime context")
-        .expect("edge process authorization");
-    assert_eq!(context.authorization, "Bearer runtime-grant");
+        .expect("managed Bash process authorization");
+    assert_eq!(context.managed_workspace_id, "workspace-a");
 
-    let mut ordinary_edge_ws = request.clone();
-    ordinary_edge_ws
-        .executor_binding
-        .as_mut()
-        .expect("executor binding")
-        .transport = Some(astra_services::runs::ToolTransportKindRequest::EdgeWs);
+    for (mut request, executor) in [
+        (authorized_edge_dispatch_request(), "runner-r1"),
+        (request.clone(), "eph-reserved"),
+    ] {
+        request.executor_binding.as_mut().unwrap().executor_id = Some(executor.into());
+        assert!(
+            AgenticRunLifecycleService::runtime_process_authorization_context(&request)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    let mut ordinary = request.clone();
+    ordinary.executor_binding.as_mut().unwrap().transport =
+        Some(astra_services::runs::ToolTransportKindRequest::EdgeWs);
     assert!(
-        AgenticRunLifecycleService::runtime_process_authorization_context(&ordinary_edge_ws)
+        AgenticRunLifecycleService::runtime_process_authorization_context(&ordinary)
             .unwrap()
-            .is_some(),
-        "ordinary edge WebSocket execution uses the same runtime authorization"
-    );
-
-    let mut server_workspace = request.clone();
-    server_workspace.workspace_binding = Some(astra_services::runs::WorkspaceBindingRequest {
-        kind: astra_services::runs::WorkspaceBindingRequestKind::ServerSandbox,
-        display_name: Some("Server sandbox".to_string()),
-        root: None,
-        source: None,
-        authority: None,
-    });
-    assert!(
-        AgenticRunLifecycleService::runtime_process_authorization_context(&server_workspace)
-            .is_err()
+            .is_none()
     );
 
     let mut untrusted = request;
-    untrusted.provider_runtime_authorized = false;
+    untrusted.execution_authentication = None;
     assert!(
         AgenticRunLifecycleService::runtime_process_authorization_context(&untrusted)
             .unwrap()
-            .is_none(),
-        "an untrusted request has no provider runtime authorization to inject"
+            .is_none()
     );
 }
 

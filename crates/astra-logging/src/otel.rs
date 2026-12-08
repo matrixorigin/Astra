@@ -10,11 +10,11 @@ use opentelemetry_sdk::{
     trace::{SdkTracer, SdkTracerProvider},
 };
 use tracing_subscriber::{
-    EnvFilter, fmt::time::UtcTime, layer::Layer, prelude::*, registry::Registry,
+    EnvFilter, filter::filter_fn, fmt::time::UtcTime, layer::Layer, prelude::*, registry::Registry,
     util::SubscriberInitExt,
 };
 
-use crate::{InitError, LogFormat, LogInitConfig, resolve_format};
+use crate::{InitError, LogFormat, LogInitConfig, is_safe_wire_log, resolve_format};
 
 static TRACER_PROVIDER: OnceLock<Mutex<Option<SdkTracerProvider>>> = OnceLock::new();
 
@@ -91,6 +91,7 @@ where
     L: Layer<Registry> + Send + Sync + 'static,
 {
     let filter = make_filter(config);
+    let safe_wire_logs = filter_fn(is_safe_wire_log);
     // stderr keeps RUST_LOG. Export accepts only the spans this feature creates.
     // Existing llm_client logs include url and error and must not become OTel events.
     let otel_filter = EnvFilter::new("astra.run=info,astra.llm=info,astra.tool=info");
@@ -110,6 +111,7 @@ where
                     .json()
                     .with_filter(filter),
             )
+            .with(safe_wire_logs)
             .try_init()
             .map_err(|e| -> InitError { Box::new(e) }),
         LogFormat::Pretty => Registry::default()
@@ -125,6 +127,7 @@ where
                     .pretty()
                     .with_filter(filter),
             )
+            .with(safe_wire_logs)
             .try_init()
             .map_err(|e| -> InitError { Box::new(e) }),
         LogFormat::Compact => Registry::default()
@@ -140,6 +143,7 @@ where
                     .compact()
                     .with_filter(filter),
             )
+            .with(safe_wire_logs)
             .try_init()
             .map_err(|e| -> InitError { Box::new(e) }),
     }
