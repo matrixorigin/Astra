@@ -1950,8 +1950,14 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
         .route("/v1/memories/retrieve", route_post(|| async {
             Json(json!({"memories":[{"content":"synthetic proxy result"}]}))
         }))
-        .route("/v1/memories", route_post(|| async {
-            Json(json!({"memory_id":"synthetic-proxy-memory", "metadata":{"original":"private stored contents"}}))
+        .route("/v1/memories", route_post(|Json(body): Json<Value>| async move {
+            if body["content"] == "pending store" {
+                return (StatusCode::ACCEPTED, Json(json!({"memory_id":"pending-store"})));
+            }
+            (StatusCode::CREATED, Json(json!({
+                "memory_id":"synthetic-proxy-memory",
+                "metadata":{"original":"private stored contents"}
+            })))
         }))
         .route("/check", route_post(|| async {Json(json!({"code":0,"data":{"ok":true}}))}));
     let bridge = tokio::spawn(async move { axum::serve(listener, bridge).await.unwrap() });
@@ -2397,6 +2403,19 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     assert_eq!(snapshot_owners.try_recv().unwrap(), first_owner);
     write_only.store(false, Ordering::SeqCst);
     read_only.store(false, Ordering::SeqCst);
+    let pending_store =
+        json!({"content":"pending store","session_id":edge_session_id,"memory_type":"semantic"})
+            .to_string();
+    let (status, receipt) = response(
+        &app,
+        call("/memory/store", &pending_store, "moi-contract-workspace"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        receipt,
+        json!({"status":"accepted","memory_id":"pending-store"})
+    );
     for (new_content, expected) in [
         (
             "pending with ID",

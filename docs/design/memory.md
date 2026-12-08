@@ -33,8 +33,9 @@ explicit tool bans remain authoritative; they do not grant permission to persist
 If persistence was requested but cannot be performed under those constraints,
 the assistant must distinguish acknowledgment from an actual stored memory.
 A completed correction must return a valid identifier for the corrected memory.
-An accepted or queued correction remains pending. A write receipt proves storage,
-not a later-session recall that has not run.
+HTTP 202 and queued write receipts report pending work, even when they carry a
+memory ID. A completed store receipt confirms persistence. Proving later-session
+recall requires a separate read.
 
 ## Loading policy
 
@@ -381,9 +382,10 @@ The memory proxy retains its user-token authentication contract. Store and
 retrieve bind the supplied Session to the verified MOI token workspace.
 Workspace-wide proxy operations without a Session use the verified token's
 workspace and still check current IAM grants. This includes the Edge pre-mutation
-snapshot. A subsequent correction or purge checks authority again. An upstream
-HTTP 202 correction remains pending through the proxy, including an empty receipt. Reflection needs both grants,
-and write-only responses expose bounded receipts. The legacy Session update
+snapshot. A subsequent correction or purge checks authority again. The proxy
+preserves pending status for HTTP 202 responses to memory tool writes, including
+empty receipts. Reflection needs both grants, and write-only responses expose
+bounded receipts. The legacy Session update
 route also verifies the workspace before closing a memory-bound Session.
 For a fresh independent Run in an existing MOI Edge Session, chat preflight
 checks the scope from the owned Session read. Run insertion checks it again

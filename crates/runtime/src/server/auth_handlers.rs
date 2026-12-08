@@ -390,7 +390,7 @@ async fn memory_proxy_call_for_user(
                 );
                 map_memoria_forward_error(MemoriaForwardError::Backend(error))
             })?;
-    if write_only || (operation == MemoryAction::Update && status == StatusCode::ACCEPTED) {
+    if write_only || (requires_write && status == StatusCode::ACCEPTED) {
         let receipt = astra_tools::memoria::memory_write_receipt(
             operation.as_str(),
             receipt_args.as_ref().unwrap_or(&serde_json::Value::Null),

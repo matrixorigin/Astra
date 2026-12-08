@@ -531,7 +531,9 @@ pub fn memory_write_receipt(
     http_status: reqwest::StatusCode,
     body: &str,
 ) -> Option<Value> {
-    if !memory_operation_requires_write(operation) || operation == "reflect" {
+    if !memory_operation_requires_write(operation)
+        || (operation == "reflect" && http_status != reqwest::StatusCode::ACCEPTED)
+    {
         return None;
     }
     let invalid = || json!({"error":"memory backend returned a malformed write receipt"});
@@ -561,19 +563,22 @@ pub fn memory_write_receipt(
     }
     let status = match response.get("status").and_then(Value::as_str) {
         None | Some("ok" | "success" | "completed" | "created" | "updated" | "deleted") => {
-            if operation == "update" && http_status == reqwest::StatusCode::ACCEPTED {
-                "accepted"
-            } else {
-                "completed"
-            }
+            "completed"
         }
         Some("not_found") if operation == "forget" => "not_found",
         Some(status @ ("queued" | "pending" | "accepted" | "partial")) => status,
         Some(_) => return Some(invalid()),
     };
+    let status = if http_status == reqwest::StatusCode::ACCEPTED
+        && !matches!(status, "queued" | "pending")
+    {
+        "accepted"
+    } else {
+        status
+    };
     let mut receipt = json!({"status":status});
-    if operation == "remember"
-        || (operation == "update" && (status == "completed" || response.get("memory_id").is_some()))
+    if matches!(operation, "remember" | "update")
+        && (status == "completed" || response.get("memory_id").is_some())
     {
         let id = match astra_memoria::confirmed_memory_id(&response) {
             Ok(id) => id,
@@ -1739,7 +1744,9 @@ impl MemoriaToolGateway {
     fn empty_success_response(op: &str, args: &Value, status: reqwest::StatusCode) -> Value {
         match op {
             "recall" => json!([]),
-            "update" if status == reqwest::StatusCode::ACCEPTED => json!({"status":"accepted"}),
+            _ if status == reqwest::StatusCode::ACCEPTED && memory_operation_requires_write(op) => {
+                json!({"status":"accepted"})
+            }
             "remember" | "update" => {
                 json!({"error": "memory backend did not return a valid memory_id receipt"})
             }
@@ -3655,6 +3662,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn accepted_writes_are_nonterminal_on_direct_and_proxy_receipts() {
+        for op in ["remember", "update", "forget", "feedback", "reflect"] {
+            let status = reqwest::StatusCode::ACCEPTED;
+            assert_eq!(
+                MemoriaToolGateway::empty_success_response(op, &Value::Null, status),
+                json!({"status":"accepted"})
+            );
+            for body in [
+                json!({}),
+                json!({"status":"completed"}),
+                json!({"status":"partial","purged":1}),
+            ] {
+                let receipt = memory_write_receipt(
+                    op,
+                    &json!({"memory_ids":["a"]}),
+                    status,
+                    &body.to_string(),
+                )
+                .unwrap();
+                assert_eq!(receipt["status"], "accepted", "{op}: {receipt}");
+                assert_eq!(confirmed_purge_count(&receipt.to_string()), None);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn remember_requires_a_confirmed_http_write_receipt() {
         use wiremock::matchers::{method, path};
@@ -3753,6 +3786,38 @@ mod tests {
         let parsed: Value = serde_json::from_str(&output).expect("write response must be JSON");
         assert_eq!(parsed["memory_id"], "mem-new");
         server.verify().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn direct_remember_preserves_accepted_with_or_without_an_id() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for body in [
+            json!({}),
+            json!({"memory_id": "mem-new", "status": "completed"}),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/memories"))
+                .respond_with(ResponseTemplate::new(202).set_body_json(&body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let _env = MemoriaEnvGuard::set(&server.uri(), "direct-test-key");
+            let output = MemoriaToolGateway::new(None, None)
+                .call_with_timeout(
+                    "remember",
+                    &json!({"content": "A fresh fact", "memory_type": "semantic", "user_id": "user-direct"}),
+                    Duration::from_secs(1),
+                )
+                .await;
+            let receipt: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(receipt["status"], "accepted");
+            assert_eq!(receipt.get("memory_id"), body.get("memory_id"));
+            server.verify().await;
+        }
     }
 
     // ── P8: reason required on forget / update ────────────────────────
