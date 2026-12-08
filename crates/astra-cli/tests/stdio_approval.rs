@@ -784,6 +784,176 @@ async fn guidance_requests_preserve_stdio_order_when_first_post_is_delayed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settled_turn_guidance_does_not_block_a_new_run() {
+    use astra_server_types::CHAT_ACTION_HEADER;
+    use axum::{
+        Json,
+        body::Body,
+        extract::Path,
+        http::Response,
+        routing::{get, post},
+    };
+    use futures_util::StreamExt;
+    use std::{
+        convert::Infallible,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    use tokio::sync::Notify;
+
+    let old_posts = Arc::new(AtomicUsize::new(0));
+    let old_started = Arc::new(Notify::new());
+    let new_started = Arc::new(Notify::new());
+    let routes = common_routes()
+        .route("/chat/runs/mock-run-tool/intents", post({
+            let old_posts = old_posts.clone();
+            let old_started = old_started.clone();
+            move |Json(_): Json<Value>| {
+                let old_posts = old_posts.clone();
+                let old_started = old_started.clone();
+                async move {
+                    old_posts.fetch_add(1, Ordering::SeqCst);
+                    old_started.notify_one();
+                    std::future::pending::<Json<Value>>().await
+                }
+            }
+        }))
+        .route("/chat/runs/recovered-run/intents", post({
+            let new_started = new_started.clone();
+            move |Json(body): Json<Value>| {
+                let new_started = new_started.clone();
+                async move {
+                    new_started.notify_one();
+                    Json(json!({"run_id":"recovered-run", "intent_id":body["intent_id"],
+                        "status":"accepted_remote", "duplicate":false, "event_index":2}))
+                }
+            }
+        }))
+        .route("/chat/runs/{action}/stream", get(|Path(id): Path<String>| async move {
+            let data = format!("data: {}\n\n", json!({"type":"session_info", "run_id":"recovered-run", "session_id":"mock-session"}));
+            let stream = futures_util::stream::once(async move { Ok::<_, Infallible>(data) })
+                .chain(futures_util::stream::pending());
+            Response::builder().status(200).header("content-type", "text/event-stream")
+                .header(CHAT_ACTION_HEADER, id).body(Body::from_stream(stream)).unwrap()
+        }));
+    let mock = MockLlmServer::start_with_routes(MockScenario::ToolThenComplete, routes)
+        .await
+        .unwrap();
+    let home = isolated_home();
+    let mut child = spawn_stdio(&mock, &home);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let scope = initialize_chat_action_scope(&mut stdin, &mut lines).await;
+    send(&mut stdin, 1, "thread/start", json!({})).await;
+    let thread = until(&mut lines, |v| v["id"] == 1).await["result"]["thread"]["id"].clone();
+    send(
+        &mut stdin,
+        2,
+        "turn/start",
+        json!({"threadId":thread,
+        "input":[{"type":"text", "text":"Run the tool."}], "permissionMode":"prompt"}),
+    )
+    .await;
+    let turn = until(&mut lines, |v| v["id"] == 2).await["result"]["turn"]["id"].clone();
+    let approval = until(&mut lines, |v| v["method"] == "approval/requested").await;
+    let old = json!({"threadId":thread, "turnId":turn, "intentId":uuid::Uuid::new_v4().to_string(), "text":"old"});
+    send(&mut stdin, 3, "turn/guide", old.clone()).await;
+    tokio::time::timeout(Duration::from_secs(3), old_started.notified())
+        .await
+        .unwrap();
+    send(
+        &mut stdin,
+        4,
+        "approval/respond",
+        json!({"approvalId":approval["params"]["approval"]["id"], "decision":"allow_once"}),
+    )
+    .await;
+    let mut old_reply = None;
+    let mut completed = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while old_reply.is_none() || !completed {
+            let event: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if event["id"] == 3 {
+                old_reply = Some(event);
+            } else if event["method"] == "turn/completed" {
+                completed = true;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let old_reply = old_reply.unwrap();
+    assert_eq!(old_reply["error"]["data"]["code"], "guidance_unconfirmed");
+    assert_eq!(old_reply["error"]["data"]["commitUnknown"], true);
+    assert_eq!(old_reply["error"]["data"]["runId"], "mock-run-tool");
+    // Retrying while idle is still allowed, but may not hold the next Run.
+    send(&mut stdin, 5, "turn/guide", old.clone()).await;
+    tokio::time::timeout(Duration::from_secs(3), old_started.notified())
+        .await
+        .unwrap();
+    let action = uuid::Uuid::new_v4().to_string();
+    send(
+        &mut stdin,
+        6,
+        "turn/observe",
+        json!({"threadId":thread, "actionId":action, "actionScope":scope, "admitted":true}),
+    )
+    .await;
+    let mut retry = None;
+    let mut connected = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while retry.is_none() || !connected {
+            let event: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if event["id"] == 5 {
+                retry = Some(event);
+            } else if event["method"] == "turn/status" && event["params"]["status"] == "connected" {
+                connected = true;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        retry.unwrap()["error"]["data"]["code"],
+        "guidance_unconfirmed"
+    );
+    send(
+        &mut stdin,
+        7,
+        "turn/guide",
+        json!({"threadId":thread, "turnId":action,
+        "intentId":uuid::Uuid::new_v4().to_string(), "text":"new"}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(3), new_started.notified())
+        .await
+        .unwrap();
+    let reply = until(&mut lines, |v| v["id"] == 7).await;
+    assert_eq!(reply["result"]["status"], "accepted_remote");
+    // An old exact retry during another active turn is rejected locally.
+    send(&mut stdin, 8, "turn/guide", old).await;
+    let reply = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let event: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if event["id"] == 8 {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply["error"]["data"]["code"], "guidance_unconfirmed");
+    assert_eq!(reply["error"]["data"]["attemptNotAdmitted"], true);
+    assert_eq!(old_posts.load(Ordering::SeqCst), 2);
+    child.kill().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unconfirmed_guidance_exact_retry_survives_turn_settlement() {
     use axum::{
         Json,

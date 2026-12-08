@@ -121,8 +121,17 @@ struct AppState {
     thread_id: Option<String>,
     developer_instructions: Option<String>,
     active_turn: Option<ActiveTurn>,
+    // Wake the guidance worker when its current turn loses the active slot.
+    turn_changed: CancellationToken,
     pending_approvals: HashMap<String, PendingApproval>,
     guidance_bindings: HashMap<(String, String, String), Arc<guidance::RunGuidanceBinding>>,
+}
+
+impl AppState {
+    fn notify_turn_changed(&mut self) {
+        self.turn_changed.cancel();
+        self.turn_changed = CancellationToken::new();
+    }
 }
 
 struct ActiveTurn {
@@ -795,6 +804,7 @@ async fn finish_turn_task(
         .is_some_and(|active| active.turn_id == turn_id)
     {
         guard.active_turn = None;
+        guard.notify_turn_changed();
         guidance::release_confirmed(&mut guard, thread_id, turn_id);
         if matches!(
             &result,
@@ -1490,6 +1500,7 @@ fn activate_turn(
         cancel,
         guidance: None,
     });
+    state.notify_turn_changed();
     Ok(())
 }
 

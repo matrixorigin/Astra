@@ -355,6 +355,54 @@ pub(super) async fn submit(
         params.turn_id.clone(),
         params.intent_id.clone(),
     );
+    let input_hash = params.input_hash;
+    let requested_run_id = params.run_id.clone();
+    let (turn_changed, another_turn_active) = {
+        let state = state.lock().await;
+        (
+            state.turn_changed.clone(),
+            state.active_turn.as_ref().is_some_and(|turn| {
+                turn.thread_id != params.thread_id || turn.turn_id != params.turn_id
+            }),
+        )
+    };
+    if another_turn_active {
+        return submit_inner(api, state, params, false, &turn_changed).await;
+    }
+    tokio::select! {
+        biased;
+        result = submit_inner(api, state, params, true, &turn_changed) => result,
+        _ = turn_changed.cancelled() => {
+            // The request may already have reached the Server. Preserve its
+            // identity and any established receipt; never infer non-admission.
+            let binding = state.lock().await.guidance_bindings.get(&key).cloned()
+                .filter(|binding| binding.input_hash == input_hash
+                    && requested_run_id.as_deref().is_none_or(|run_id| run_id == binding.run_id)
+                    && !matches!(&binding.auth, AdmittedAuth::Owner(owner) if !owner.is_current()));
+            let run_id = binding.as_ref().map(|binding| binding.run_id.as_str())
+                .or(requested_run_id.as_deref());
+            let failure = unconfirmed_prior(
+                AppServerFailure::turn_failed("The active turn changed while guidance was being submitted."),
+                run_id,
+                &key.2,
+            );
+            Submission { key, binding, outcome: Err(failure) }
+        }
+    }
+}
+
+async fn submit_inner(
+    api: &ThinClient,
+    state: &Mutex<AppState>,
+    params: GuidanceRequest,
+    allow_remote: bool,
+    turn_changed: &tokio_util::sync::CancellationToken,
+) -> Submission {
+    let key = (
+        params.thread_id.clone(),
+        params.turn_id.clone(),
+        params.intent_id.clone(),
+    );
     let mut reply_binding = None;
     let outcome = async {
         let GuidanceRequest {
@@ -431,6 +479,13 @@ pub(super) async fn submit(
             }
             (auth, run_id)
         };
+        if !allow_remote {
+            return Err(unconfirmed_prior(
+                not_sent("Another turn is active. Retry the earlier guidance after it settles."),
+                Some(&run_id),
+                &intent_id,
+            ));
+        }
         let request = RunUserIntentRequest {
             intent_id: intent_id.clone(),
             delivery: UserIntentDelivery::GuideCurrentRun,
@@ -511,6 +566,13 @@ pub(super) async fn submit(
             });
             guard.guidance_bindings.insert(key.clone(), binding.clone());
             reply_binding = Some(binding);
+        }
+        if turn_changed.is_cancelled() {
+            return Err(unconfirmed_prior(
+                not_sent("The active turn changed before this guidance was sent."),
+                Some(&run_id),
+                &intent_id,
+            ));
         }
         let result = tokio::time::timeout_at(
             deadline,
