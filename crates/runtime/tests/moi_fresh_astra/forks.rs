@@ -1959,6 +1959,9 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
                 "metadata":{"original":"private stored contents"}
             })))
         }))
+        .route("/v1/memories/purge", route_post(|| async {
+            (StatusCode::ACCEPTED, Json(json!({"purged":1})))
+        }))
         .route("/check", route_post(|| async {Json(json!({"code":0,"data":{"ok":true}}))}));
     let bridge = tokio::spawn(async move { axum::serve(listener, bridge).await.unwrap() });
     let mut settings = AppSettings::from_explicit_env().unwrap();
@@ -2401,8 +2404,20 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(receipt, json!({"status":"created"}));
     assert_eq!(snapshot_owners.try_recv().unwrap(), first_owner);
-    write_only.store(false, Ordering::SeqCst);
     read_only.store(false, Ordering::SeqCst);
+    for only_write in [true, false] {
+        write_only.store(only_write, Ordering::SeqCst);
+        let body =
+            json!({"session_id":edge_session_id,"memory_ids":["m1"],"reason":"test"}).to_string();
+        let (status, receipt) =
+            response(&app, call("/memory/purge", &body, "moi-contract-workspace")).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(
+            receipt,
+            json!({"status":"accepted"}),
+            "write_only={only_write}"
+        );
+    }
     let pending_store =
         json!({"content":"pending store","session_id":edge_session_id,"memory_type":"semantic"})
             .to_string();

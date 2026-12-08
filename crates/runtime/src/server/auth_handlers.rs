@@ -870,6 +870,19 @@ fn normalize_exact_memory_purge_receipt(
     response: serde_json::Value,
     memory_ids: &[String],
 ) -> Result<serde_json::Value, &'static str> {
+    if matches!(
+        response.get("status").and_then(serde_json::Value::as_str),
+        Some("accepted" | "pending" | "queued")
+    ) {
+        return astra_tools::memoria::memory_write_receipt(
+            "forget",
+            &serde_json::Value::Null,
+            StatusCode::OK,
+            &response.to_string(),
+        )
+        .filter(|receipt| receipt.get("error").is_none())
+        .ok_or("memory backend returned an invalid pending purge receipt");
+    }
     let requested_count = memory_ids.len() as u64;
     let (deleted_count, status) = astra_memoria::exact_purge_outcome(&response, requested_count)?;
     let unresolved_count = requested_count - deleted_count;
@@ -1650,6 +1663,24 @@ mod tests {
 
         assert!(normalize_exact_memory_purge_receipt(json!({}), &ids).is_err());
         assert!(normalize_exact_memory_purge_receipt(json!({"purged": 2}), &ids).is_err());
+    }
+
+    #[test]
+    fn pending_exact_purge_does_not_claim_or_confirm_removal() {
+        let ids = vec!["m1".to_string(), "m2".to_string()];
+        for status in ["accepted", "queued", "pending"] {
+            let receipt =
+                normalize_exact_memory_purge_receipt(json!({"status":status,"purged":2}), &ids)
+                    .unwrap();
+            assert_eq!(receipt, json!({"status":status}));
+        }
+        assert!(
+            normalize_exact_memory_purge_receipt(
+                json!({"status":"pending","error":"not actually queued"}),
+                &ids
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]

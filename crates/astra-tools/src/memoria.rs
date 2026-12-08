@@ -596,18 +596,18 @@ pub fn memory_write_receipt(
                 };
                 receipt["status"] = json!(outcome);
             }
-        }
-        for key in [
-            "purged",
-            "deleted_count",
-            "requested_count",
-            "unresolved_count",
-        ] {
-            if let Some(count) = response.get(key) {
-                let Some(count) = count.as_u64() else {
-                    return Some(invalid());
-                };
-                receipt[key] = json!(count);
+            for key in [
+                "purged",
+                "deleted_count",
+                "requested_count",
+                "unresolved_count",
+            ] {
+                if let Some(count) = response.get(key) {
+                    let Some(count) = count.as_u64() else {
+                        return Some(invalid());
+                    };
+                    receipt[key] = json!(count);
+                }
             }
         }
         if response
@@ -3975,6 +3975,7 @@ mod memoria_http_client_tests {
         for status in ["accepted", "pending", "queued"] {
             let receipt = project(json!({"status":status,"purged":2}));
             assert_eq!(receipt["status"], status);
+            assert!(receipt.get("purged").is_none());
             assert_eq!(confirmed_purge_count(&receipt.to_string()), None);
         }
         assert!(
