@@ -522,6 +522,83 @@ fn snapshot_transport_error(error: reqwest::Error) -> String {
     format!("memoria snapshot request failed: {kind}")
 }
 
+const INVALID_MEMORY_WRITE_RECEIPT: &str = "memory backend returned a malformed write receipt";
+
+fn memory_receipt_status(
+    response: &Value,
+    http_status: reqwest::StatusCode,
+    tool_operation: Option<&str>,
+) -> Result<&'static str, &'static str> {
+    // Management operations have no tool action and may be skipped or degraded.
+    let management = tool_operation.is_none();
+    if !response.is_object() {
+        return Err(INVALID_MEMORY_WRITE_RECEIPT);
+    }
+    if response
+        .get("status")
+        .is_some_and(|status| !status.is_string())
+        || response
+            .get("success")
+            .is_some_and(|success| !success.is_boolean())
+    {
+        return Err(INVALID_MEMORY_WRITE_RECEIPT);
+    }
+    if response.get("error").is_some_and(|error| !error.is_null())
+        || response.get("success") == Some(&Value::Bool(false))
+        || matches!(
+            response.get("status").and_then(Value::as_str),
+            Some("error" | "failed")
+        )
+    {
+        return Err(if management {
+            "memory backend did not complete the operation"
+        } else {
+            "memory backend rejected the write"
+        });
+    }
+    if management {
+        match response.get("skipped") {
+            Some(Value::Bool(true)) => return Ok("skipped"),
+            Some(Value::Bool(false)) | None => {}
+            _ => return Err(INVALID_MEMORY_WRITE_RECEIPT),
+        }
+    }
+    let status = match response.get("status").and_then(Value::as_str) {
+        None | Some("ok" | "success" | "completed" | "created" | "updated" | "deleted") => {
+            "completed"
+        }
+        Some("not_found") if tool_operation == Some("forget") => "not_found",
+        Some("degraded") if management => "degraded",
+        Some("skipped") if management => "skipped",
+        Some("rejected") if management => {
+            return Err("memory backend rejected the operation");
+        }
+        Some("queued") => "queued",
+        Some("pending") => "pending",
+        Some("accepted") => "accepted",
+        Some("partial") => "partial",
+        Some(_) => return Err(INVALID_MEMORY_WRITE_RECEIPT),
+    };
+    Ok(
+        if http_status == reqwest::StatusCode::ACCEPTED
+            && !matches!(status, "queued" | "pending")
+            && (!management || matches!(status, "completed" | "accepted"))
+        {
+            "accepted"
+        } else {
+            status
+        },
+    )
+}
+
+/// Project a management mutation without exposing stored memory or diagnostics.
+pub fn memory_management_receipt(
+    http_status: reqwest::StatusCode,
+    response: &Value,
+) -> Result<Value, &'static str> {
+    Ok(json!({"status": memory_receipt_status(response, http_status, None)?}))
+}
+
 /// A mutation can return a deduplicated record or metadata inherited from an
 /// older record. Write authority permits its receipt, not that stored content.
 /// Project every ordinary write the same way, without an additional read grant.
@@ -536,45 +613,13 @@ pub fn memory_write_receipt(
     {
         return None;
     }
-    let invalid = || json!({"error":"memory backend returned a malformed write receipt"});
+    let invalid = || json!({"error":INVALID_MEMORY_WRITE_RECEIPT});
     let Ok(response) = serde_json::from_str::<Value>(body) else {
         return Some(invalid());
     };
-    if !response.is_object() {
-        return Some(invalid());
-    }
-    if response
-        .get("status")
-        .is_some_and(|status| !status.is_string())
-        || response
-            .get("success")
-            .is_some_and(|success| !success.is_boolean())
-    {
-        return Some(invalid());
-    }
-    if response.get("error").is_some_and(|error| !error.is_null())
-        || response.get("success") == Some(&Value::Bool(false))
-        || matches!(
-            response.get("status").and_then(Value::as_str),
-            Some("error" | "failed")
-        )
-    {
-        return Some(json!({"error":"memory backend rejected the write"}));
-    }
-    let status = match response.get("status").and_then(Value::as_str) {
-        None | Some("ok" | "success" | "completed" | "created" | "updated" | "deleted") => {
-            "completed"
-        }
-        Some("not_found") if operation == "forget" => "not_found",
-        Some(status @ ("queued" | "pending" | "accepted" | "partial")) => status,
-        Some(_) => return Some(invalid()),
-    };
-    let status = if http_status == reqwest::StatusCode::ACCEPTED
-        && !matches!(status, "queued" | "pending")
-    {
-        "accepted"
-    } else {
-        status
+    let status = match memory_receipt_status(&response, http_status, Some(operation)) {
+        Ok(status) => status,
+        Err(error) => return Some(json!({"error": error})),
     };
     let mut receipt = json!({"status":status});
     if matches!(operation, "remember" | "update")
@@ -3812,6 +3857,43 @@ mod tests {
                 assert_eq!(receipt["status"], "accepted", "{op}: {receipt}");
                 assert_eq!(confirmed_purge_count(&receipt.to_string()), None);
             }
+        }
+    }
+
+    #[test]
+    fn management_receipts_preserve_safe_outcomes() {
+        for (status, body, expected) in [
+            (200, json!({"result":"private memory"}), "completed"),
+            (
+                200,
+                json!({"skipped":true,"cooldown_remaining_s":3600}),
+                "skipped",
+            ),
+            (
+                200,
+                json!({"status":"degraded","warnings":["private memory"]}),
+                "degraded",
+            ),
+            (200, json!({"status":"partial"}), "partial"),
+            (202, json!({}), "accepted"),
+            (202, json!({"status":"pending"}), "pending"),
+            (202, json!({"status":"degraded"}), "degraded"),
+            (202, json!({"status":"skipped"}), "skipped"),
+        ] {
+            assert_eq!(
+                memory_management_receipt(reqwest::StatusCode::from_u16(status).unwrap(), &body),
+                Ok(json!({"status":expected})),
+                "{body}"
+            );
+        }
+        for body in [
+            json!({"status":"failed","error":"private memory"}),
+            json!({"status":"rejected"}),
+            json!({"status":"unexpected"}),
+            json!({"skipped":"yes"}),
+        ] {
+            let error = memory_management_receipt(reqwest::StatusCode::OK, &body).unwrap_err();
+            assert!(!error.contains("private memory"));
         }
     }
 

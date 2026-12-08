@@ -1955,6 +1955,16 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
             branches_owner.send(headers["x-user-id"].to_str().unwrap().to_owned()).unwrap();
             async { Json(json!({"branches":[{"name":"main"}]})) }
         }))
+        .route("/v1/governance", route_post(|| async {
+            Json(json!({"skipped":true,"cooldown_remaining_s":3600,"private":"PRIVATE-EXISTING-MEMORY"}))
+        }))
+        .route("/v1/consolidate", route_post(|Json(body): Json<Value>| async move {
+            match body["case"].as_str() {
+                Some("degraded") => (StatusCode::OK, Json(json!({"status":"degraded","warnings":["PRIVATE-EXISTING-MEMORY"]}))),
+                Some("pending") => (StatusCode::ACCEPTED, Json(json!({"status":"pending"}))),
+                _ => (StatusCode::OK, Json(json!({"status":"failed","error":"PRIVATE-EXISTING-MEMORY"}))),
+            }
+        }))
         .route("/v1/memories/correct", route_post(move |headers: HeaderMap, Json(body): Json<Value>| {
             correction_owner.send(headers["x-user-id"].to_str().unwrap().to_owned()).unwrap();
             async move {
@@ -2448,6 +2458,8 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
         "s".repeat(41),
         "中".repeat(14),
         "name-with-hyphen".to_string(),
+        "Release_abc".to_string(),
+        "快照A".to_string(),
         "mem_snap_internal".to_string(),
     ] {
         let payload = json!({"name":name}).to_string();
@@ -2529,6 +2541,39 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(receipt, json!({"status":"completed"}));
     assert_eq!(management_owners.try_recv().unwrap(), first_owner);
+    for (path, body, expected) in [
+        ("/memory/governance", "{}", json!({"status":"skipped"})),
+        (
+            "/memory/consolidate",
+            r#"{"case":"degraded"}"#,
+            json!({"status":"degraded"}),
+        ),
+        (
+            "/memory/consolidate",
+            r#"{"case":"pending"}"#,
+            json!({"status":"pending"}),
+        ),
+    ] {
+        let (status, receipt) = response(
+            &app,
+            edge_request("POST", path, body, "moi-contract-workspace"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt, expected);
+    }
+    let (status, error) = response(
+        &app,
+        edge_request(
+            "POST",
+            "/memory/consolidate",
+            "{}",
+            "moi-contract-workspace",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(!error.to_string().contains("PRIVATE-EXISTING-MEMORY"));
     revoked.store(true, Ordering::SeqCst);
     let (status, _) = response(&app, snapshot()).await;
     assert_eq!(status, StatusCode::FORBIDDEN);

@@ -408,13 +408,15 @@ pub fn validate_snapshot_name(name: &str) -> Result<(), &'static str> {
     if name.len() <= 40
         && chars.next().is_some_and(char::is_alphabetic)
         && chars.all(|c| c.is_alphanumeric() || c == '_')
+        // MatrixOne folds unquoted snapshot identifiers to lowercase.
+        && name.chars().flat_map(char::to_lowercase).eq(name.chars())
         && !name.starts_with("mem_snap_")
         && !name.starts_with("mem_milestone_")
     {
         Ok(())
     } else {
         Err(
-            "snapshot name must start with a letter, contain only letters, digits or underscores, and fit within 40 UTF-8 bytes; mem_snap_ and mem_milestone_ are reserved",
+            "snapshot name must start with a letter, contain only lowercase or uncased letters, digits or underscores, and fit within 40 UTF-8 bytes; mem_snap_ and mem_milestone_ are reserved",
         )
     }
 }
@@ -1103,6 +1105,7 @@ mod tests {
             "s".to_string(),
             "s".repeat(40),
             format!("{}x", "中".repeat(13)),
+            "café_2026".to_string(),
             "pre_update_1700000000000".to_string(),
         ] {
             assert!(validate_snapshot_name(&valid).is_ok(), "{valid:?}");
@@ -1113,6 +1116,9 @@ mod tests {
             "中".repeat(14),
             "9snapshot".to_string(),
             "snapshot-name".to_string(),
+            "Release_abc".to_string(),
+            "快照A".to_string(),
+            "École".to_string(),
             "mem_snap_internal".to_string(),
             "mem_milestone_internal".to_string(),
         ] {

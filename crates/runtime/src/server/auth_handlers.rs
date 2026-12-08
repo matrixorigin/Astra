@@ -1191,7 +1191,8 @@ async fn memoria_management_proxy_call(
         map_memoria_forward_error(MemoriaForwardError::Backend(error))
     })?;
     Ok(Json(if authority.write_only() {
-        serde_json::json!({"status": if status == StatusCode::ACCEPTED { "accepted" } else { "completed" }})
+        astra_tools::memoria::memory_management_receipt(status, &response)
+            .map_err(|error| error_response(StatusCode::BAD_GATEWAY, error))?
     } else {
         response
     }))
