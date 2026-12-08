@@ -240,6 +240,8 @@ impl Observation<'_> {
                             bound_run = Some(run_id.to_owned());
                             progress.set_run_id(run_id.to_owned());
                             super::write_admitted(writer, self.thread_id, self.action_id).await?;
+                            super::write_run_bound(writer, self.thread_id, self.action_id, run_id)
+                                .await?;
                         }
                         if !connected && !stopping {
                             self.status(writer, "connected", None).await?;

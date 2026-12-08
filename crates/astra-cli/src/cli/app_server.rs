@@ -1074,6 +1074,8 @@ async fn run_turn(
             let result = if action_id.is_some() && matches!(event, StreamEvent::ChatActionAdmitted)
             {
                 write_admitted(&event_writer, &event_thread_id, &event_turn_id).await
+            } else if let StreamEvent::RunBound(run_id) = &event {
+                write_run_bound(&event_writer, &event_thread_id, &event_turn_id, run_id).await
             } else if matches!(
                 event,
                 StreamEvent::UserIntentApplied { .. } | StreamEvent::UserIntentReturned { .. }
@@ -1897,6 +1899,20 @@ async fn write_admitted(writer: &JsonWriter, thread_id: &str, turn_id: &str) -> 
         writer,
         "turn/admitted",
         serde_json::json!({"threadId":thread_id, "turnId":turn_id}),
+    )
+    .await
+}
+
+async fn write_run_bound(
+    writer: &JsonWriter,
+    thread_id: &str,
+    turn_id: &str,
+    run_id: &str,
+) -> Result<(), String> {
+    write_notification(
+        writer,
+        "turn/runBound",
+        serde_json::json!({"threadId":thread_id, "turnId":turn_id, "runId":run_id}),
     )
     .await
 }
