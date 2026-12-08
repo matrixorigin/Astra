@@ -40,15 +40,17 @@ includes the original `runId` and `intentId`. Keep both IDs for correlation and
 never automatically replay that text as a new turn. Retry `turn/guide` with the
 same `threadId`, `turnId`, `intentId`, and `text`, plus the returned `runId`.
 The process retains up to 64 unconfirmed bindings, without retaining guidance
-text, until a receipt or disposition is delivered. The exact retry remains
-available after the turn settles while this process is running, including when
-writing the original receipt fails. Once that capacity is reached, new
-guidance is rejected before sending; reconcile an earlier uncertain intent to
-free capacity. A rejected retry does not erase the earlier uncertainty unless
-the Server confirms that the Run finished before accepting it. In that case,
-submit the preserved text as a new turn. The FIFO admits at most 32 queued
-requests; excess requests are rejected before sending. A `duplicate: true`
-receipt confirms the previously accepted intent and its original `eventIndex`.
+text, until a receipt or disposition is successfully written to stdout. A
+successful write does not prove that the client consumed the message. The exact
+retry remains available after the turn settles while this process is running,
+including when writing the original receipt fails. Once that capacity is
+reached, new guidance is rejected before sending; reconcile an earlier
+uncertain intent to free capacity. A rejected retry does not erase the earlier
+uncertainty unless the Server confirms that the Run finished before accepting
+it. In that case, submit the preserved text as a new turn. The FIFO admits at
+most 32 queued requests; excess requests are rejected before sending. A
+`duplicate: true` receipt confirms the previously accepted intent and its
+original `eventIndex`.
 If a disposition proves acceptance before an RPC acknowledgement arrives,
 `duplicate` is null because the Server did not confirm whether that POST was a
 duplicate. A new intent still requires an active Run. Interactive clients can

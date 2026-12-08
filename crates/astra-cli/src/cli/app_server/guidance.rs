@@ -156,8 +156,8 @@ impl Submission {
     }
 }
 
-/// Forward an authoritative disposition and release its binding only after the
-/// client has received it. The same lock orders it with an in-flight RPC reply.
+/// Forward an authoritative disposition and release its binding only after a
+/// successful stdout write. The same lock orders it with an in-flight RPC reply.
 pub(super) async fn forward_disposition(
     state: &Mutex<AppState>,
     writer: &JsonWriter,
