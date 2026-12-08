@@ -16,9 +16,31 @@ use tokio_util::io::InspectReader;
 type ReceiveObserver = Box<dyn FnMut(&[u8]) + Send + Sync>;
 type ObservedStream = InspectReader<TcpStream, ReceiveObserver>;
 
+use astra_server_types::edge_ws_protocol::ManagedEdgeRegistration;
+
 pub struct EdgeSocket {
     pub(super) websocket: WebSocketStream<MaybeTlsStream<ObservedStream>>,
     pub(super) received: Arc<ReceiveProgress>,
+    pub(super) managed_registration_updates: Option<ManagedRegistrationUpdates>,
+}
+
+pub(super) struct ManagedRegistrationUpdates {
+    pub(super) registration: ManagedEdgeRegistration,
+    pub(super) renewals: tokio::sync::watch::Receiver<Option<ManagedEdgeRegistration>>,
+}
+
+impl EdgeSocket {
+    pub fn with_managed_registration_renewals(
+        mut self,
+        registration: ManagedEdgeRegistration,
+        renewals: tokio::sync::watch::Receiver<Option<ManagedEdgeRegistration>>,
+    ) -> Self {
+        self.managed_registration_updates = Some(ManagedRegistrationUpdates {
+            registration,
+            renewals,
+        });
+        self
+    }
 }
 
 pub(super) struct ReceiveProgress {
@@ -80,6 +102,7 @@ pub async fn upgrade_edge_socket(
     Ok(EdgeSocket {
         websocket,
         received,
+        managed_registration_updates: None,
     })
 }
 
@@ -92,5 +115,6 @@ pub(super) async fn accept_edge_socket(stream: TcpStream) -> EdgeSocket {
     EdgeSocket {
         websocket,
         received,
+        managed_registration_updates: None,
     }
 }

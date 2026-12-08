@@ -416,7 +416,7 @@ fn edge_runtime_environment_capabilities(edge_id: &str, workspace: &Path) -> Val
         .expect("runtime environment advertisement serializes");
     advertisement["protocol_capabilities"] = serde_json::json!({});
     advertisement["protocol_capabilities"]
-        [astra_server_types::edge_ws_protocol::RUNTIME_PROCESS_AUTHORIZATION_V1_CAPABILITY] =
+        [astra_server_types::edge_ws_protocol::RUNTIME_PROCESS_AUTHORIZATION_V2_CAPABILITY] =
         Value::Bool(true);
     advertisement["protocol_capabilities"]
         [astra_server_types::edge_ws_protocol::PROTECTED_BASH_WRITE_V1_CAPABILITY] =
@@ -854,6 +854,9 @@ async fn run_edge_connection(
 
     // Snapshot the live token per connection attempt: the renewal task may
     // have replaced it since the previous (re)connect.
+    use astra_server_types::edge_ws_protocol::{ManagedEdgeRegistration, is_moi_managed_executor};
+    let registration_renewals =
+        is_moi_managed_executor(&config.edge_id).then(|| config.token_manager.subscribe_renewals());
     let token_snapshot = config.token_manager.snapshot().await;
     tracing::debug!(via_proxy = proxy.is_some(), "Opening Edge WebSocket");
     let establish = async {
@@ -916,6 +919,13 @@ async fn run_edge_connection(
     tracing::Span::current().record("connection_id", authenticated_edge_id.as_str());
     // Only the token snapshot proven by this connection may advance persistence.
     config.token_manager.mark_proven(&token_snapshot).await;
+    let socket = match registration_renewals {
+        Some(renewals) => socket.with_managed_registration_renewals(
+            ManagedEdgeRegistration::new(token_snapshot),
+            renewals,
+        ),
+        None => socket,
+    };
 
     let session_id = format!("edge-{}", &uuid::Uuid::new_v4().to_string()[..8]);
     let mut on_detach = |connected_for| {
@@ -957,6 +967,8 @@ struct DefaultInvocationExecutor {
     providers: Vec<capacity_provider::LocalCapacityProvider>,
     edge_id: String,
     materialization_id: String,
+    sandbox_product_connection:
+        Option<astra_server_types::edge_ws_protocol::RuntimeProductConnection>,
 }
 
 impl DefaultInvocationExecutor {
@@ -980,6 +992,8 @@ impl DefaultInvocationExecutor {
             providers,
             edge_id: edge_id.to_owned(),
             materialization_id: materialization_id.to_owned(),
+            sandbox_product_connection:
+                runtime_process_authorization::provisioned_sandbox_connection(edge_id),
         }
     }
 }
@@ -1041,6 +1055,7 @@ impl astra_edge::EdgeInvocationExecutor for DefaultInvocationExecutor {
                     &self.tools,
                     &invocation.args,
                     authorization,
+                    self.sandbox_product_connection.as_ref(),
                     &runtime_process_authorization::CommandTraceContext {
                         traceparent: invocation.traceparent.clone(),
                         tracestate: invocation.tracestate.clone(),
@@ -1708,10 +1723,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn standalone_runner_applies_bash_path_preflight_with_or_without_process_grant() {
+    async fn standalone_runner_applies_bash_path_preflight_with_or_without_product_credentials() {
         use astra_edge::EdgeInvocationExecutor;
         use astra_server_types::edge_ws_protocol::{
-            RuntimeProcessAuthorizationContext, ToolInvocationIdentity,
+            RuntimeProcessAuthorizationContext, RuntimeProductConnection, ToolInvocationIdentity,
         };
         use astra_services::SessionArtifactStore;
 
@@ -1899,7 +1914,11 @@ mod tests {
                             execution_ceiling: None,
                             runtime_process_authorization: authorized.then(|| {
                                 Box::new(RuntimeProcessAuthorizationContext {
-                                    authorization: "Bearer synthetic-grant".into(),
+                                    product_api_key: "fixture-product-key".into(),
+                                    product_connection: Some(RuntimeProductConnection {
+                                        endpoint: "https://product.example/gateway/newmoi".into(),
+                                        workspace_id: "workspace-a".into(),
+                                    }),
                                 })
                             }),
                             traceparent: None,
@@ -1912,7 +1931,7 @@ mod tests {
                 if let Err(expected) = expected {
                     assert!(result.is_error, "{command}: {result:?}");
                     assert!(result.output.contains(expected), "{command}: {result:?}");
-                    assert!(!result.output.contains("synthetic-grant"), "{result:?}");
+                    assert!(!result.output.contains("fixture-product-key"), "{result:?}");
                     let facts = result.metadata.unwrap();
                     assert_eq!(facts["error_kind"], "policy_denied");
                     assert_eq!(facts["disposition"], "rejected");
@@ -2342,7 +2361,7 @@ mod tests {
     async fn standalone_runner_checks_source_preimages_with_path_policy() {
         use astra_edge::EdgeInvocationExecutor;
         use astra_server_types::edge_ws_protocol::{
-            RuntimeProcessAuthorizationContext, ToolInvocationIdentity,
+            RuntimeProcessAuthorizationContext, RuntimeProductConnection, ToolInvocationIdentity,
         };
 
         // Give the capture store a private directory without changing the
@@ -2461,7 +2480,11 @@ mod tests {
                             execution_ceiling: None,
                             runtime_process_authorization: authorized.then(|| {
                                 Box::new(RuntimeProcessAuthorizationContext {
-                                    authorization: "Bearer synthetic-grant".into(),
+                                    product_api_key: "fixture-product-key".into(),
+                                    product_connection: Some(RuntimeProductConnection {
+                                        endpoint: "https://product.example/gateway/newmoi".into(),
+                                        workspace_id: "workspace-a".into(),
+                                    }),
                                 })
                             }),
                             traceparent: None,
@@ -2665,15 +2688,31 @@ mod tests {
                 )
                 .unwrap();
                 let request = EdgeServerMessage::ToolRequest {
-            approved_bash_write: None,
-                    request_id: identity.storage_key(), identity: Box::new(identity), delivery_generation: 1,
+                    approved_bash_write: None,
+                    request_id: identity.storage_key(),
+                    identity: Box::new(identity),
+                    delivery_generation: 1,
                     // Keep both admitted commands active until the malformed
                     // request forces the connection down.  A short sleep made
                     // this test depend on CI scheduling: one command could
                     // complete successfully before the failure was observed,
                     // making the recovery assertion nondeterministic.
-                    tool: "bash".into(), args: serde_json::json!({"command": format!("touch started-{i}; sleep 30; touch leaked-{i}")}),
-                    runtime_process_authorization: managed.then(|| Box::new(astra_server_types::edge_ws_protocol::RuntimeProcessAuthorizationContext { authorization: "Bearer test-grant".into() })), runtime_process_authorization_required: managed, timeout_secs: Some(30),
+                    tool: "bash".into(),
+                    args: serde_json::json!({"command": format!("touch started-{i}; sleep 30; touch leaked-{i}")}),
+                    runtime_process_authorization: managed.then(|| {
+                        use astra_server_types::edge_ws_protocol::{
+                            RuntimeProcessAuthorizationContext, RuntimeProductConnection,
+                        };
+                        Box::new(RuntimeProcessAuthorizationContext {
+                            product_api_key: "fixture-product-key".into(),
+                            product_connection: Some(RuntimeProductConnection {
+                                endpoint: "https://product.example/gateway/newmoi".into(),
+                                workspace_id: "workspace-a".into(),
+                            }),
+                        })
+                    }),
+                    runtime_process_authorization_required: managed,
+                    timeout_secs: Some(30),
                     execution_deadline_unix_ms: None,
                     execution_timeout_ms: None,
                     command_timeout_cap_ms: None,
@@ -3363,7 +3402,7 @@ mod tests {
         );
         assert_eq!(
             value["protocol_capabilities"]
-                [astra_server_types::edge_ws_protocol::RUNTIME_PROCESS_AUTHORIZATION_V1_CAPABILITY],
+                [astra_server_types::edge_ws_protocol::RUNTIME_PROCESS_AUTHORIZATION_V2_CAPABILITY],
             true
         );
         assert_eq!(

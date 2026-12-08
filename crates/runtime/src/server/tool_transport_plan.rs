@@ -419,9 +419,9 @@ impl EdgeBoundExecutionPlan {
                 "execution ceiling has not been bound to a registered materialization",
             ));
         }
-        // Durable dispatch rows are replayable database state. RuntimeGrant
-        // bearer credentials are request-scoped secrets and must only be
-        // attached by the live websocket delivery boundary.
+        // Durable dispatch rows contain only the authorization requirements.
+        // The server uses the task grant with MOI and sends a Product key to
+        // the live socket only after authorization.
         serde_json::to_value(self.dispatch_message())
     }
 
