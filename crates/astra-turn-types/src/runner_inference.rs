@@ -409,6 +409,8 @@ pub enum RunnerInferenceDeliveryEvidence {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunnerInferenceTransportTerminal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_error: Option<astra_core::error_kind::ProviderHttpEvidence>,
     pub status: RunnerInferenceTransportStatus,
     pub delivery: RunnerInferenceDeliveryEvidence,
     pub provider_bytes: u64,
@@ -432,7 +434,7 @@ impl std::fmt::Debug for RunnerInferenceResponse {
     }
 }
 
-pub const RUNNER_INFERENCE_PROTOCOL_VERSION: u16 = 5;
+pub const RUNNER_INFERENCE_PROTOCOL_VERSION: u16 = 6;
 /// Capability advertised by an inference host that accepts live preview subscriptions.
 pub const RUNNER_PREVIEW_CAPABILITY: &str = "runner_inference_preview_v1";
 const MAX_INFERENCE_ID_BYTES: usize = 64;
@@ -866,6 +868,7 @@ mod tests {
                 framing,
             ],
             transport: RunnerInferenceTransportTerminal {
+                http_error: None,
                 status: RunnerInferenceTransportStatus::Complete,
                 delivery: RunnerInferenceDeliveryEvidence::ResponseHeaders,
                 provider_bytes: 32,

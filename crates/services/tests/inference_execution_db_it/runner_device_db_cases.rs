@@ -380,6 +380,7 @@ async fn late_device_terminal_uses_completed_deletion_fence_and_preserves_other_
     let response = serde_json::to_vec(&RunnerInferenceResponse {
         events: vec![],
         transport: RunnerInferenceTransportTerminal {
+            http_error: None,
             status: RunnerInferenceTransportStatus::Complete,
             delivery: RunnerInferenceDeliveryEvidence::ResponseHeaders,
             provider_bytes: 0,
@@ -750,6 +751,7 @@ async fn device_admission_rechecks_original_login_before_pat_and_workspace_polic
             let response = serde_json::to_vec(&RunnerInferenceResponse {
                 events: vec![RunnerInferenceProviderEvent::Eof],
                 transport: RunnerInferenceTransportTerminal {
+                    http_error: None,
                     status: RunnerInferenceTransportStatus::Cancelled,
                     delivery: RunnerInferenceDeliveryEvidence::NotDispatched,
                     provider_bytes: 0,
@@ -896,6 +898,7 @@ async fn device_attempt_has_one_run_owner_and_replayable_custody() {
     let response = serde_json::to_vec(&RunnerInferenceResponse {
         events: vec![],
         transport: RunnerInferenceTransportTerminal {
+            http_error: None,
             status: RunnerInferenceTransportStatus::Complete,
             delivery: RunnerInferenceDeliveryEvidence::ResponseHeaders,
             provider_bytes: 0,
@@ -1044,6 +1047,23 @@ async fn reset_device_journal_retires_inventory_without_reenrolling_old_bindings
         .execute(shared.get())
         .await
         .unwrap();
+    let publish = RunnerInferenceBindingPublication {
+        protocol_version: RUNNER_INFERENCE_PROTOCOL_VERSION,
+        operation_id: id(Uuid::new_v4().to_string()),
+        expected_publication_revision: 1,
+        change: RunnerInferenceBindingChange::Disable {
+            identity: binding.definition.identity.clone(),
+        },
+    };
+    let receipt = publish_runner_binding(&shared, &connection, &publish)
+        .await
+        .unwrap();
+    assert_eq!(
+        publish_runner_binding(&shared, &connection, &publish)
+            .await
+            .unwrap(),
+        receipt
+    );
     enroll_runner_inference(
         &shared,
         &connection,
@@ -1060,6 +1080,22 @@ async fn reset_device_journal_retires_inventory_without_reenrolling_old_bindings
             .unwrap()
             .bindings
             .is_empty()
+    );
+    let retained: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT publication_revision, definition_json FROM runner_model_binding_publications
+         WHERE user_id = ? AND runner_id = ? AND journal_id = ? ORDER BY publication_revision",
+    )
+    .bind(&user)
+    .bind(connection.runner_id.as_str())
+    .bind(binding.definition.identity.journal_id.as_str())
+    .fetch_all(shared.get())
+    .await
+    .unwrap();
+    assert_eq!(retained, vec![(1, None)]);
+    assert!(
+        publish_runner_binding(&shared, &connection, &publish)
+            .await
+            .is_err()
     );
     assert_eq!(
         enroll_runner_inference(
@@ -1222,20 +1258,66 @@ async fn compacted_native_binding_republishes_and_replays_by_journal_revision() 
             identity: definition.identity.clone(),
         },
     };
-    publish_runner_binding(&shared, &connection, &disable)
+    let disabled_receipt = publish_runner_binding(&shared, &connection, &disable)
         .await
         .unwrap();
+    let offering = runner_offering_id(&user, &definition.identity);
+    assert!(
+        resolve_runner_offering(&shared, &user, &offering)
+            .await
+            .is_err()
+    );
+    assert!(
+        list_runner_model_catalog_bindings(&shared, &user)
+            .await
+            .unwrap()
+            .bindings
+            .iter()
+            .all(|item| item.definition.identity.binding_id != definition.identity.binding_id)
+    );
+    // A higher revision of the same Runner/journal/binding under another
+    // principal must never hide this user's next publication.
+    sqlx::query("INSERT INTO runner_model_binding_publications
+        (user_id, runner_id, journal_id, publication_revision, operation_id, operation_hash, binding_id,
+         offering_id, binding_revision, profile_revision, enabled)
+        SELECT ?, runner_id, journal_id, 10, operation_id, operation_hash, binding_id,
+               offering_id, binding_revision, profile_revision, FALSE
+        FROM runner_model_binding_publications WHERE user_id = ? AND journal_id = ? AND publication_revision = 3")
+        .bind(format!("other-{user}")).bind(&user).bind(definition.identity.journal_id.as_str())
+        .execute(shared.get()).await.unwrap();
     definition.identity.binding_revision = NonZeroU64::new(4).unwrap();
     let operation = publish(3, definition.clone());
     let receipt = publish_runner_binding(&shared, &connection, &operation)
         .await
         .unwrap();
     assert_eq!(receipt.publication_revision.get(), 4);
+    // A late retry returns the old receipt without disabling the replacement.
+    assert_eq!(
+        publish_runner_binding(&shared, &connection, &disable)
+            .await
+            .unwrap(),
+        disabled_receipt
+    );
     assert_eq!(
         publish_runner_binding(&shared, &connection, &operation)
             .await
             .unwrap(),
         receipt
+    );
+    assert_eq!(
+        resolve_runner_offering(&shared, &user, &offering)
+            .await
+            .unwrap()
+            .definition,
+        definition
+    );
+    assert!(
+        list_runner_model_catalog_bindings(&shared, &user)
+            .await
+            .unwrap()
+            .bindings
+            .iter()
+            .any(|item| item.definition == definition)
     );
     assert_eq!(
         resolve_runner_model_binding(&shared, &user, &definition.identity)

@@ -773,10 +773,44 @@ pub(super) async fn collect_response(
         let kind = match response.transport.status {
             RunnerInferenceTransportStatus::Cancelled => astra_core::ErrorKind::Cancelled,
             RunnerInferenceTransportStatus::Deadline => astra_core::ErrorKind::ProviderDeadline,
-            RunnerInferenceTransportStatus::HttpStatus(401 | 403) => astra_core::ErrorKind::Auth,
-            RunnerInferenceTransportStatus::HttpStatus(429) => astra_core::ErrorKind::RateLimit,
-            RunnerInferenceTransportStatus::HttpStatus(code) if (300..500).contains(&code) => {
-                astra_core::ErrorKind::InvalidRequest
+            RunnerInferenceTransportStatus::HttpStatus(status) => {
+                let evidence = response.transport.http_error.unwrap_or_default();
+                let structured = evidence.structured();
+                let mut error =
+                    provider_access_error(status, Some(&structured)).unwrap_or_else(|| {
+                        if status == 402 {
+                            payment_required_error(Some(&structured))
+                        } else {
+                            astra_core::ClassifiedError::new(
+                                provider_http_error_kind_with_projection(
+                                    status,
+                                    Some(&structured),
+                                    None,
+                                ),
+                                provider_http_rejection_message(
+                                    status,
+                                    Some(&structured),
+                                    format!("LLM request rejected: {status}"),
+                                ),
+                            )
+                        }
+                    });
+                let mut details = error
+                    .details_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .unwrap_or_else(|| json!({}));
+                if let Some(code) = evidence.code {
+                    details["code"] = Value::String(code);
+                }
+                if let Some(category) = evidence.category {
+                    details["type"] = Value::String(category);
+                }
+                error = error.with_details_json(details.to_string());
+                return Err(attach_llm_result_details(
+                    attach_provider_request_id(error, status, evidence.request_id.as_deref()),
+                    &collected,
+                ));
             }
             RunnerInferenceTransportStatus::CredentialUnavailable => astra_core::ErrorKind::Auth,
             RunnerInferenceTransportStatus::BindingUnavailable => {
@@ -784,9 +818,6 @@ pub(super) async fn collect_response(
             }
             RunnerInferenceTransportStatus::CapacityUnavailable => {
                 astra_core::ErrorKind::ResourceLimit
-            }
-            RunnerInferenceTransportStatus::HttpStatus(code) if code >= 500 => {
-                astra_core::ErrorKind::ServerError
             }
             RunnerInferenceTransportStatus::Protocol | RunnerInferenceTransportStatus::Limit => {
                 astra_core::ErrorKind::ContractViolation
@@ -955,6 +986,7 @@ mod tests {
         RunnerInferenceResponse {
             events,
             transport: RunnerInferenceTransportTerminal {
+                http_error: None,
                 status,
                 delivery: RunnerInferenceDeliveryEvidence::ResponseHeaders,
                 provider_bytes: 32,
@@ -1352,6 +1384,53 @@ mod tests {
         .await
         .unwrap_err();
         assert!(failure.details_json.unwrap().contains("tool_not_admitted"));
+    }
+    #[tokio::test]
+    async fn device_http_errors_use_the_provider_classification_and_safe_details() {
+        use astra_core::ErrorKind;
+        for (status, code, kind) in [
+            (401, None, ErrorKind::Auth),
+            (
+                403,
+                Some("subscription_sharing_user_not_eligible"),
+                ErrorKind::ProviderForbidden,
+            ),
+            (403, None, ErrorKind::ProviderForbidden),
+            (403, Some("permission_denied"), ErrorKind::ProviderForbidden),
+            (403, Some("invalid_api_key"), ErrorKind::Auth),
+            (
+                403,
+                Some("insufficient_quota"),
+                ErrorKind::ProviderQuotaExhausted,
+            ),
+            (
+                429,
+                Some("insufficient_quota"),
+                ErrorKind::ProviderQuotaExhausted,
+            ),
+            (429, None, ErrorKind::RateLimit),
+        ] {
+            let mut input = response(vec![], RunnerInferenceTransportStatus::HttpStatus(status));
+            input.transport.http_error =
+                serde_json::from_value(json!({"code":code, "request_id":"req_0123456789abcdef"}))
+                    .unwrap();
+            let error = collect_response(
+                input,
+                route(),
+                Instant::now(),
+                &HashSet::new(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("provider rejected the request");
+            assert_eq!(error.kind, kind);
+            let details: Value = serde_json::from_str(&error.details_json.unwrap()).unwrap();
+            assert_eq!(details["request_id"], "req_0123456789abcdef");
+            assert_eq!(details["http_status"], status);
+            assert_eq!(details["code"].as_str(), code);
+        }
     }
     #[tokio::test]
     async fn provider_eof_without_response_completed_is_not_success() {

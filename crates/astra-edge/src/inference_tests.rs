@@ -689,6 +689,80 @@ async fn oversized_final_responses_events_interrupt_preview_before_custody_trans
 }
 
 #[tokio::test]
+async fn device_rejection_custody_keeps_only_safe_http_evidence() {
+    use serde_json::json;
+    let body_id = "req_0123456789abcdef";
+    let header_id = "req_fedcba9876543210";
+    let oversized =
+        "x".repeat(astra_inference_adapter::transport::DEFAULT_ERROR_RESPONSE_LIMIT_BYTES);
+    let auth = json!({"error": {
+        "code": "invalid_api_key",
+        "request_id": body_id,
+        "message": "private-sentinel"
+    }});
+    let policy = json!({"error": {"code": "permission_denied", "type": "private-sentinel"}});
+    let quota = json!({"error": {"code": "private-sentinel", "type": "insufficient_quota"}});
+    let too_large = json!({"error": {"code": "invalid_api_key", "message": oversized}});
+    let cases = [
+        (
+            401,
+            auth.to_string(),
+            Some("invalid_api_key"),
+            None,
+            body_id,
+        ),
+        (
+            403,
+            policy.to_string(),
+            Some("permission_denied"),
+            None,
+            header_id,
+        ),
+        (
+            429,
+            quota.to_string(),
+            None,
+            Some("insufficient_quota"),
+            header_id,
+        ),
+        (403, "private-sentinel".into(), None, None, header_id),
+        (403, too_large.to_string(), None, None, header_id),
+    ];
+    for (status, body, code, category, request_id) in cases {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("x-request-id", header_id)
+                    .set_body_string(body),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let fixture = Fixture::new(&server.uri()).await;
+        let grant = fixture.grant("rejection", REQUEST).await;
+        fixture
+            .host
+            .dispatch(grant, REQUEST.into(), fixture.clock)
+            .await
+            .unwrap();
+        let retained = fixture.terminal().await;
+        assert!(!retained.response_json.contains("private-sentinel"));
+        let response: RunnerInferenceResponse =
+            serde_json::from_str(&retained.response_json).unwrap();
+        assert!(response.events.is_empty());
+        assert_eq!(
+            response.transport.status,
+            RunnerInferenceTransportStatus::HttpStatus(status)
+        );
+        let evidence = response.transport.http_error.unwrap();
+        assert_eq!(evidence.code.as_deref(), code);
+        assert_eq!(evidence.category.as_deref(), category);
+        assert_eq!(evidence.request_id.as_deref(), Some(request_id));
+    }
+}
+
+#[tokio::test]
 async fn runner_preview_is_attempt_keyed_and_does_not_replace_terminal_custody() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -794,6 +868,7 @@ fn proven_connect_failure_is_a_definitive_physical_failure() {
     let response = RunnerInferenceResponse {
         events: Vec::new(),
         transport: RunnerInferenceTransportTerminal {
+            http_error: None,
             status: RunnerInferenceTransportStatus::Transport,
             delivery: RunnerInferenceDeliveryEvidence::NotDispatched,
             provider_bytes: 0,
@@ -1714,6 +1789,7 @@ async fn runner_preview_assemblies_are_retired_when_provider_ends_without_done_m
                 "choices": [{"delta": {"content": "partial"}}]
             }))],
             transport: RunnerInferenceTransportTerminal {
+                http_error: None,
                 status: RunnerInferenceTransportStatus::Transport,
                 delivery: RunnerInferenceDeliveryEvidence::MayHaveDispatched,
                 provider_bytes: 1,
@@ -1885,6 +1961,7 @@ async fn utf8_response_credit_is_cumulative_and_reconnect_replays_identical_arti
             RunnerInferenceProviderEvent::Done,
         ],
         transport: RunnerInferenceTransportTerminal {
+            http_error: None,
             status: RunnerInferenceTransportStatus::Complete,
             delivery: RunnerInferenceDeliveryEvidence::ResponseHeaders,
             provider_bytes: 770_000,

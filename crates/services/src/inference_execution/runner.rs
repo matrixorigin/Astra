@@ -1508,8 +1508,7 @@ pub async fn pending_runner_owners(
            AND registry.edge_agent_id = attempt.runner_id
            AND registry.inference_journal_id = attempt.runner_journal_id
            AND registry.inference_edge_id = registry.edge_id
-         WHERE attempt.status = 'started' AND attempt.runner_terminal_hash IS NULL
-           AND attempt.runner_capacity_retired_at IS NULL AND registry.registration_state = 1
+         WHERE attempt.runner_recovery_pending = 1 AND registry.registration_state = 1
            AND registry.last_heartbeat_at > DATE_SUB(NOW(6), INTERVAL 60 SECOND)
            AND (attempt.runner_dispatch_claim_expires_at IS NULL OR attempt.runner_dispatch_claim_expires_at <= NOW(6))
            AND registry.inference_pool_id = ",

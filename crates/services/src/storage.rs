@@ -106,7 +106,7 @@ pub const AGENT_ID_LEN: usize = 255;
 pub const AGENT_EVENT_ID_LEN: usize = 128;
 static CORE_SCHEMA_INIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 const CORE_SCHEMA_CONTRACT_COMPONENT: &str = "astra-core";
-pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-07-v136";
+pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-08-v137";
 
 /// Serialize text for durable storage without buffering beyond its byte budget.
 pub(crate) fn encode_bounded_json<T: serde::Serialize>(
@@ -3894,6 +3894,10 @@ async fn ensure_core_schema_while_leased(
             runner_execution_observed_at DATETIME(6) NULL,
             runner_execution_edge_id VARCHAR(128) NULL,
             runner_no_start_evidence VARCHAR(32) NULL,
+            runner_recovery_pending TINYINT GENERATED ALWAYS AS (
+                IF(runner_id IS NOT NULL AND status = 'started' AND runner_terminal_hash IS NULL
+                   AND runner_capacity_retired_at IS NULL, 1, NULL)
+            ) STORED,
             PRIMARY KEY (user_id, attempt_id),
             CONSTRAINT chk_inference_provider_attempts_status
                 CHECK (status IN ('started', 'succeeded', 'failed', 'cancelled', 'delivery_unknown')),
@@ -3905,7 +3909,7 @@ async fn ensure_core_schema_while_leased(
             UNIQUE KEY uq_inference_provider_attempt (user_id, invocation_id, attempt_index),
             INDEX idx_inference_attempts_owner_session_started (user_id, session_id, started_at, attempt_id),
             INDEX idx_inference_runner_recovery (runner_id, status, runner_grant_expires_at, user_id, attempt_id),
-            INDEX idx_inference_runner_recovery_page (status, runner_id, user_id, attempt_id),
+            INDEX idx_inference_runner_recovery_page (runner_recovery_pending),
             INDEX idx_inference_attempts_owner_run_started (user_id, run_id, started_at, attempt_id)
         )",
     )

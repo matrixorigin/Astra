@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+astra-core.workspace = true
 async-stream.workspace = true
 bytes = "1"
 futures-util.workspace = true

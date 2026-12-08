@@ -205,6 +205,18 @@ pub async fn enroll_runner_inference(
         }
         // A journal reset retires its inventory; it cannot reconstruct old
         // attempts or accept old publication operations into the new journal.
+        if let Some(retired) = previous {
+            // Revision one is the permanent re-enrollment fence. No operation
+            // on this journal can be replayed after the registry switches.
+            sqlx::query("DELETE FROM runner_model_binding_publications
+                WHERE user_id = ? AND runner_id = ? AND journal_id = ? AND publication_revision > 1")
+                .bind(&connection.user_id).bind(connection.runner_id.as_str()).bind(&retired)
+                .execute(&mut *tx).await.map_err(storage)?;
+            sqlx::query("UPDATE runner_model_binding_publications SET definition_json = NULL, enabled = FALSE
+                WHERE user_id = ? AND runner_id = ? AND journal_id = ? AND publication_revision = 1")
+                .bind(&connection.user_id).bind(connection.runner_id.as_str()).bind(retired)
+                .execute(&mut *tx).await.map_err(storage)?;
+        }
         0
     };
     sqlx::query(
@@ -503,11 +515,12 @@ pub async fn list_runner_model_catalog_bindings(
           AND r.inference_journal_id = p.journal_id
          WHERE p.user_id = ? AND p.enabled = TRUE
            AND NOT EXISTS (SELECT 1 FROM runner_model_binding_publications newer
-             WHERE newer.user_id = p.user_id AND newer.runner_id = p.runner_id
+             WHERE newer.user_id = ? AND newer.runner_id = p.runner_id
                AND newer.journal_id = p.journal_id AND newer.binding_id = p.binding_id
                AND newer.publication_revision > p.publication_revision)
          ORDER BY online DESC, p.runner_id, p.journal_id, p.binding_id LIMIT ?",
     )
+    .bind(user_id)
     .bind(user_id)
     .bind((CATALOG_LIMIT + 1) as u32)
     .fetch_all(pool.get())
@@ -553,13 +566,14 @@ pub async fn resolve_runner_offering(
           AND r.inference_journal_id = p.journal_id
          WHERE p.user_id = ? AND p.offering_id = ? AND p.enabled = TRUE
            AND NOT EXISTS (SELECT 1 FROM runner_model_binding_publications newer
-             WHERE newer.user_id = p.user_id AND newer.runner_id = p.runner_id
+             WHERE newer.user_id = ? AND newer.runner_id = p.runner_id
                AND newer.journal_id = p.journal_id AND newer.binding_id = p.binding_id
                AND newer.publication_revision > p.publication_revision)
          LIMIT 1",
     )
     .bind(user_id)
     .bind(offering_id)
+    .bind(user_id)
     .fetch_optional(pool.get())
     .await
     .map_err(storage)?

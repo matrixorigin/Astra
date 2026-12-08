@@ -43,7 +43,7 @@ identity, payload digest and resulting branch revision for exact replay.
 
 ## Canonical storage for Work and server coordination
 
-The v136 fresh schema contains 72 table declarations, including 10 Work tables.
+The v137 fresh schema contains 72 table declarations, including 10 Work tables.
 Runner model publication receipts live in `runner_model_binding_publications`.
 The current inference socket's pool is recorded on its Edge registry entry.
 A device attempt records the socket that last confirmed execution so a

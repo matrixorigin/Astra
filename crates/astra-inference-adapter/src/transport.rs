@@ -4,7 +4,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use futures_util::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt, TryStreamExt};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -274,8 +274,9 @@ pub enum ExecutionStatus {
     HttpStatus(u16),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionTerminal {
+    pub http_error: Option<astra_core::error_kind::ProviderHttpEvidence>,
     pub status: ExecutionStatus,
     pub delivery: DeliveryEvidence,
     pub provider_bytes: u64,
@@ -426,6 +427,7 @@ impl ProviderTransport {
         events: &mpsc::Sender<ProviderEvent>,
     ) -> ExecutionTerminal {
         let mut terminal = ExecutionTerminal {
+            http_error: None,
             status: ExecutionStatus::Complete,
             delivery: DeliveryEvidence::NotDispatched,
             provider_bytes: 0,
@@ -464,7 +466,32 @@ impl ProviderTransport {
             })?;
             terminal.delivery = DeliveryEvidence::ResponseHeaders;
             if !response.status().is_success() {
-                return Err(ExecutionStatus::HttpStatus(response.status().as_u16()));
+                let status = ExecutionStatus::HttpStatus(response.status().as_u16());
+                terminal.status = status;
+                let header_id =
+                    astra_core::error_kind::provider_header_request_id(response.headers());
+                terminal.http_error =
+                    Some(astra_core::error_kind::ProviderHttpEvidence::from_response(
+                        None,
+                        header_id.clone(),
+                    ));
+                let body = response.bytes_stream().inspect_ok(|chunk| {
+                    byte_count.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                });
+                if let Ok(body) = read_body_stream(
+                    body,
+                    limits.total_bytes.min(DEFAULT_ERROR_RESPONSE_LIMIT_BYTES),
+                    classify_body_transport,
+                )
+                .await
+                {
+                    terminal.http_error =
+                        Some(astra_core::error_kind::ProviderHttpEvidence::from_response(
+                            std::str::from_utf8(&body.bytes).ok(),
+                            header_id,
+                        ));
+                }
+                return Err(status);
             }
             let mut stream = response.bytes_stream();
             let count = byte_count.clone();
@@ -584,7 +611,9 @@ impl ProviderTransport {
         // dropped. Cancellation must retain bytes already observed, including
         // when that future was blocked publishing its next event.
         terminal.provider_bytes = byte_count.load(std::sync::atomic::Ordering::Relaxed);
-        if let Err(status) = result {
+        if let Err(status) = result
+            && !matches!(terminal.status, ExecutionStatus::HttpStatus(_))
+        {
             terminal.status = status;
         }
         terminal

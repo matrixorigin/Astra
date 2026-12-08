@@ -369,6 +369,7 @@ dependencies = [
 name = "astra-inference-adapter"
 version = "0.2.17"
 dependencies = [
+ "astra-core",
  "async-stream",
  "axum",
  "bytes",

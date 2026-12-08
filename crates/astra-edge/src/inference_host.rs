@@ -404,6 +404,7 @@ impl InferenceHost {
                 let response = RunnerInferenceResponse {
                     events: Vec::new(),
                     transport: RunnerInferenceTransportTerminal {
+                        http_error: None,
                         status: RunnerInferenceTransportStatus::Transport,
                         delivery: RunnerInferenceDeliveryEvidence::MayHaveDispatched,
                         provider_bytes: 0,
@@ -1036,6 +1037,7 @@ impl InferenceHost {
         let response = RunnerInferenceResponse {
             events: vec![RunnerInferenceProviderEvent::Eof],
             transport: RunnerInferenceTransportTerminal {
+                http_error: None,
                 status,
                 delivery: RunnerInferenceDeliveryEvidence::NotDispatched,
                 provider_bytes: 0,
@@ -1915,6 +1917,7 @@ async fn execute_and_retain(
 
 fn map_transport(terminal: ExecutionTerminal) -> RunnerInferenceTransportTerminal {
     RunnerInferenceTransportTerminal {
+        http_error: terminal.http_error,
         status: match terminal.status {
             ExecutionStatus::Complete => RunnerInferenceTransportStatus::Complete,
             ExecutionStatus::Cancelled => RunnerInferenceTransportStatus::Cancelled,

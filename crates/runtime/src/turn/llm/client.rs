@@ -308,15 +308,7 @@ fn llm_provider_request_id(response: &reqwest::Response, provider: &str) -> Opti
         crate::turn::bedrock::transport::bedrock_response_id(response)
             .and_then(astra_core::validated_llm_provider_request_id)
     };
-    let generic = || {
-        ["x-request-id", "request-id"].into_iter().find_map(|name| {
-            response
-                .headers()
-                .get(name)
-                .and_then(|value| value.to_str().ok())
-                .and_then(astra_core::validated_llm_provider_request_id)
-        })
-    };
+    let generic = || astra_core::error_kind::provider_header_request_id(response.headers());
     if provider_uses_bedrock_converse(provider) {
         native().or_else(generic)
     } else {
@@ -532,12 +524,7 @@ fn payment_required_error(
 ) -> astra_core::ClassifiedError {
     let code = error
         .and_then(|error| error.error_field("code"))
-        .filter(|code| {
-            matches!(
-                *code,
-                "insufficient_credit" | "monthly_spend_limit_exceeded"
-            )
-        });
+        .and_then(astra_core::error_kind::provider_payment_code);
     let message = match code {
         Some(code) => format!("LLM payment required (402): {code}"),
         None => "LLM payment required (402)".to_owned(),

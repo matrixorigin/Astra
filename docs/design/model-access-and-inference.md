@@ -463,8 +463,12 @@ that omits an oversized event sends an empty progress batch for that attempt.
 A validated terminal transfer header also closes its preview stream before
 credit is issued, so a lost final batch can be detected while custody is pending.
 
-Runner protocol 5 carries the optional rolling stream timeout and the current
-host's execution evidence. An explicit Run or deployment deadline bounds the
+Runner protocol 6 carries the optional rolling stream timeout and the current
+host's execution evidence. On HTTP rejection, the Edge sends the status, validated
+provider request ID and recognized machine code/type. Free-text error bodies and
+arbitrary headers stay off the device wire. The Server applies its ordinary
+provider classification, including forbidden access and quota exhaustion.
+An explicit Run or deployment deadline bounds the
 whole attempt. Without a total cap,
 startup and queuing are bounded and meaningful provider progress renews the
 Edge's response timeout. The immutable start grant cannot be renewed.
@@ -476,7 +480,10 @@ the Server retires execution capacity and reports uncertain delivery.
 Successful local custody wakes the exact waiter immediately. While the same socket has fresh, committed execution evidence, fixed and
 rolling attempts wait for this notification. A disconnected socket, an ended
 task, or the approach of the evidence expiry or fixed caller deadline restores
-batched database recovery. Only rolling attempts extend their observation window.
+batched database recovery. Its pool query looks up an indexed, generated
+field on the attempt itself. Only started device attempts awaiting a terminal
+and still holding capacity have a non-null key; admission, retirement and
+terminal writes update the index as part of the existing transaction. Only rolling attempts extend their observation window.
 
 The Responses transport ends at a protocol terminal event. It retains that
 event without inventing HTTP EOF. The shared Responses accumulator validates
@@ -493,9 +500,12 @@ and does not depend on the bounded presentation inventory. A native model
 publication uses the journal-wide increasing revision so acknowledged disabled
 native binding records can be retired locally. Operations and their replay IDs
 are persisted before transmission, and the corresponding ACK state must fit
-within the same journal size limit.
+within the same journal size limit. The Server retains receipts while their journal
+is enrolled so any acknowledged operation can be replayed exactly. Enrolling a
+replacement journal transactionally retires the old receipts, keeping only the
+first revision without its definition as a fence against re-enrollment.
 
-This adds fresh-schema contract `2026-12-07-v136`. An older deployment database
+This adds fresh-schema contract `2026-12-08-v137`. An older deployment database
 cannot be upgraded by replacing only its image. Deployment/schema migration
 and real-account QA verification require separate preparation; this feature
 change performs neither automatically.
