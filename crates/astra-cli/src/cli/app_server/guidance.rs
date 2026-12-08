@@ -6,7 +6,13 @@ use astra_thin_client::{RunUserIntentRequest, ThinClient, ThinClientError};
 use astra_turn_types::{UserIntentDelivery, UserIntentStatus};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{sync::Mutex, time::Instant};
 
 const DEADLINE: Duration = Duration::from_secs(12);
@@ -357,6 +363,7 @@ pub(super) async fn submit(
     );
     let input_hash = params.input_hash;
     let requested_run_id = params.run_id.clone();
+    let sent = AtomicBool::new(false);
     let (turn_changed, another_turn_active) = {
         let state = state.lock().await;
         (
@@ -367,25 +374,26 @@ pub(super) async fn submit(
         )
     };
     if another_turn_active {
-        return submit_inner(api, state, params, false, &turn_changed).await;
+        return submit_inner(api, state, params, false, &turn_changed, &sent).await;
     }
     tokio::select! {
         biased;
-        result = submit_inner(api, state, params, true, &turn_changed) => result,
+        result = submit_inner(api, state, params, true, &turn_changed, &sent) => result,
         _ = turn_changed.cancelled() => {
-            // The request may already have reached the Server. Preserve its
-            // identity and any established receipt; never infer non-admission.
+            // The flag describes this attempt only; an earlier attempt may
+            // still have reached the Server. Preserve the original identity.
             let binding = state.lock().await.guidance_bindings.get(&key).cloned()
                 .filter(|binding| binding.input_hash == input_hash
                     && requested_run_id.as_deref().is_none_or(|run_id| run_id == binding.run_id)
                     && !matches!(&binding.auth, AdmittedAuth::Owner(owner) if !owner.is_current()));
             let run_id = binding.as_ref().map(|binding| binding.run_id.as_str())
                 .or(requested_run_id.as_deref());
-            let failure = unconfirmed_prior(
-                AppServerFailure::turn_failed("The active turn changed while guidance was being submitted."),
-                run_id,
-                &key.2,
-            );
+            let failure = if sent.load(Ordering::Relaxed) {
+                AppServerFailure::turn_failed("The active turn changed while guidance was being submitted.")
+            } else {
+                not_sent("The active turn changed before this guidance attempt was sent.")
+            };
+            let failure = unconfirmed_prior(failure, run_id, &key.2);
             Submission { key, binding, outcome: Err(failure) }
         }
     }
@@ -397,6 +405,7 @@ async fn submit_inner(
     params: GuidanceRequest,
     allow_remote: bool,
     turn_changed: &tokio_util::sync::CancellationToken,
+    sent: &AtomicBool,
 ) -> Submission {
     let key = (
         params.thread_id.clone(),
@@ -511,6 +520,19 @@ async fn submit_inner(
                 &intent_id,
             ));
         }
+        let ready_to_send = || {
+            let message = if turn_changed.is_cancelled() {
+                Some("The active turn changed before this guidance was sent.")
+            } else if Instant::now() >= deadline {
+                Some("Guidance expired before it could be sent.")
+            } else {
+                None
+            };
+            match message {
+                Some(message) => Err(unconfirmed_prior(not_sent(message), Some(&run_id), &intent_id)),
+                None => Ok(()),
+            }
+        };
         if !was_unconfirmed {
             // A first submission still requires a live active turn after token
             // refresh. Retained bindings skip this fence so an admitted intent can
@@ -525,20 +547,38 @@ async fn submit_inner(
                     &intent_id,
                 ));
             }
+            let prior = {
+                let guard = state.lock().await;
+                guard.guidance_bindings.iter()
+                    .filter(|((thread, turn, _), _)| thread == &thread_id && turn == &turn_id)
+                    .map(|((_, _, intent), binding)| (intent.clone(), binding.clone()))
+                    .collect::<Vec<_>>()
+            };
+            for (blocker, binding) in prior {
+                let accepted = tokio::time::timeout_at(deadline, binding.accepted.lock())
+                    .await
+                    .map_err(|_| unconfirmed_prior(
+                        not_sent("Guidance expired while waiting for an earlier receipt."),
+                        Some(&run_id),
+                        &intent_id,
+                    ))?;
+                if accepted.is_none() {
+                    let message = "Earlier guidance for this turn is unconfirmed. Retry that exact intent before sending new guidance.";
+                    let mut failure = unconfirmed_prior(not_sent(message), Some(&run_id), &intent_id);
+                    failure.guidance_blocking_intent_id = Some(blocker.into_boxed_str());
+                    return Err(failure);
+                }
+            }
             let mut guard = state.lock().await;
-            if let Some(blocker) = guard
-                .guidance_bindings
-                .iter()
-                .find_map(|((thread, turn, intent), binding)| {
-                    (thread == &thread_id && turn == &turn_id
-                        && !binding.accepted.try_lock().is_ok_and(|value| value.is_some()))
-                        .then(|| intent.clone())
-                })
-            {
-                let message = "Earlier guidance for this turn is unconfirmed. Retry that exact intent before sending new guidance.";
-                let mut failure = unconfirmed_prior(not_sent(message), Some(&run_id), &intent_id);
-                failure.guidance_blocking_intent_id = Some(blocker.into_boxed_str());
-                return Err(failure);
+            ready_to_send()?;
+            if !guard.active_turn.as_ref().is_some_and(|turn| {
+                turn.thread_id == thread_id && turn.turn_id == turn_id && !turn.cancel.is_cancelled()
+            }) {
+                return Err(unconfirmed_prior(
+                    not_sent("The requested turn is no longer active."),
+                    Some(&run_id),
+                    &intent_id,
+                ));
             }
             if guard.guidance_bindings.len() >= MAX_BINDINGS {
                 // Preserve uncertain facts for the active turn. Eviction of an
@@ -566,13 +606,10 @@ async fn submit_inner(
             });
             guard.guidance_bindings.insert(key.clone(), binding.clone());
             reply_binding = Some(binding);
-        }
-        if turn_changed.is_cancelled() {
-            return Err(unconfirmed_prior(
-                not_sent("The active turn changed before this guidance was sent."),
-                Some(&run_id),
-                &intent_id,
-            ));
+            sent.store(true, Ordering::Relaxed);
+        } else {
+            ready_to_send()?;
+            sent.store(true, Ordering::Relaxed);
         }
         let result = tokio::time::timeout_at(
             deadline,
@@ -707,6 +744,25 @@ mod tests {
         assert!(state.lock().await.guidance_bindings.is_empty());
     }
 
+    #[tokio::test]
+    async fn changing_turn_during_binding_reports_unsent_attempt() {
+        let api = ThinClient::new("http://127.0.0.1:1", None).unwrap();
+        let state = Mutex::new(AppState::default());
+        let mut turn = active("turn");
+        turn.guidance = None;
+        state.lock().await.active_turn = Some(turn);
+        let intent = uuid::Uuid::new_v4().to_string();
+        let future = submit(&api, &state, request("turn", &intent, "first"));
+        tokio::pin!(future);
+        assert!(futures_util::poll!(future.as_mut()).is_pending());
+        state.lock().await.notify_turn_changed();
+        let failure = future.await.outcome.unwrap_err();
+        assert_eq!(failure.code, "guidance_unconfirmed");
+        assert!(failure.commit_unknown);
+        assert!(failure.guidance_attempt_not_admitted);
+        assert!(state.lock().await.guidance_bindings.is_empty());
+    }
+
     async fn fixture(mode: Arc<AtomicUsize>, calls: Arc<AtomicUsize>) -> (MockServer, ThinClient) {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -732,6 +788,91 @@ mod tests {
             .await;
         let api = ThinClient::new(&server.uri(), None).unwrap();
         (server, api)
+    }
+
+    fn insert_known_receipt(state: &mut AppState) -> Arc<RunGuidanceBinding> {
+        let first = uuid::Uuid::new_v4().to_string();
+        let original = request("turn", &first, "first");
+        let binding = Arc::new(RunGuidanceBinding {
+            run_id: "run".into(),
+            auth: AdmittedAuth::Static(Arc::from("fixture-token")),
+            input_hash: original.input_hash,
+            content_hash: original.content_hash,
+            accepted: Mutex::new(Some(AcceptedGuidance {
+                event_index: 1,
+                written: false,
+            })),
+        });
+        state.active_turn = Some(active("turn"));
+        state
+            .guidance_bindings
+            .insert(("thread".into(), "turn".into(), first), binding.clone());
+        binding
+    }
+
+    #[tokio::test]
+    async fn known_receipt_being_written_does_not_block_later_guidance() {
+        let mode = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (_server, api) = fixture(mode, calls.clone()).await;
+        let state = Mutex::new(AppState::default());
+        let binding = insert_known_receipt(&mut *state.lock().await);
+        let held_receipt = binding.accepted.lock().await;
+        let later = uuid::Uuid::new_v4().to_string();
+        let future = submit(&api, &state, request("turn", &later, "later"));
+        tokio::pin!(future);
+        assert!(futures_util::poll!(future.as_mut()).is_pending());
+        drop(held_receipt);
+        let reply = future.await.outcome.unwrap();
+        assert_eq!(reply["intentId"], later);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stopping_while_waiting_for_receipt_does_not_send_later_guidance() {
+        let api = ThinClient::new("http://127.0.0.1:1", None).unwrap();
+        let state = Mutex::new(AppState::default());
+        let binding = insert_known_receipt(&mut *state.lock().await);
+        let held_receipt = binding.accepted.lock().await;
+        let later = uuid::Uuid::new_v4().to_string();
+        let future = submit(&api, &state, request("turn", &later, "later"));
+        tokio::pin!(future);
+        assert!(futures_util::poll!(future.as_mut()).is_pending());
+        state
+            .lock()
+            .await
+            .active_turn
+            .as_ref()
+            .unwrap()
+            .cancel
+            .cancel();
+        drop(held_receipt);
+        let failure = future.await.outcome.unwrap_err();
+        assert!(failure.guidance_attempt_not_admitted);
+        assert_eq!(state.lock().await.guidance_bindings.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_receipt_respects_guidance_deadline() {
+        for release_at_deadline in [false, true] {
+            let api = ThinClient::new("http://127.0.0.1:1", None).unwrap();
+            let state = Mutex::new(AppState::default());
+            let binding = insert_known_receipt(&mut *state.lock().await);
+            let mut held_receipt = Some(binding.accepted.lock().await);
+            let later = uuid::Uuid::new_v4().to_string();
+            let future = submit(&api, &state, request("turn", &later, "later"));
+            tokio::pin!(future);
+            assert!(futures_util::poll!(future.as_mut()).is_pending());
+            tokio::time::advance(DEADLINE).await;
+            if release_at_deadline {
+                drop(held_receipt.take());
+            }
+            let failure = future.await.outcome.unwrap_err();
+            assert!(failure.guidance_attempt_not_admitted);
+            assert!(failure.message.contains("expired"));
+            drop(held_receipt);
+            assert_eq!(state.lock().await.guidance_bindings.len(), 1);
+        }
     }
 
     #[tokio::test]

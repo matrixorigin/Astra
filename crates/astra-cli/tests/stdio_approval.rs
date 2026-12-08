@@ -2980,3 +2980,54 @@ async fn live_disposition_reconciles_unconfirmed_guidance() {
     assert_eq!(requests.lock().await.len(), 2);
     child.kill().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unbound_guidance_reports_attempt_not_sent_when_turn_stops() {
+    let mock = MockLlmServer::start_with_routes(MockScenario::UnboundStream, common_routes())
+        .await
+        .unwrap();
+    let home = isolated_home();
+    let mut child = spawn_stdio(&mock, &home);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    send(&mut stdin, 1, "initialize", json!({})).await;
+    until(&mut lines, |event| event["id"] == 1).await;
+    send(&mut stdin, 2, "thread/start", json!({})).await;
+    let thread =
+        until(&mut lines, |event| event["id"] == 2).await["result"]["thread"]["id"].clone();
+    send(
+        &mut stdin,
+        3,
+        "turn/start",
+        json!({"threadId":thread,"input":[{"type":"text","text":"Do the work."}]}),
+    )
+    .await;
+    let turn = until(&mut lines, |event| event["id"] == 3).await["result"]["turn"]["id"].clone();
+    until(&mut lines, |event| {
+        event["method"] == "item/agentMessage/delta"
+    })
+    .await;
+    send(&mut stdin, 4, "turn/guide", json!({"threadId":thread,"turnId":turn,"intentId":uuid::Uuid::new_v4().to_string(),"text":"Never sent."})).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send(
+        &mut stdin,
+        5,
+        "turn/interrupt",
+        json!({"threadId":thread,"turnId":turn}),
+    )
+    .await;
+    let reply = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let event: Value = serde_json::from_str(&line).unwrap();
+            if event["id"] == 4 {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply["error"]["data"]["code"], "guidance_unconfirmed");
+    assert_eq!(reply["error"]["data"]["attemptNotAdmitted"], true);
+    child.kill().await.unwrap();
+}
