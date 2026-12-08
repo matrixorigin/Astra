@@ -2429,6 +2429,45 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     assert_eq!(snapshot_owners.try_recv().unwrap(), first_owner);
     read_only.store(false, Ordering::SeqCst);
     write_only.store(false, Ordering::SeqCst);
+    for name in ["s".repeat(40), format!("{}x", "中".repeat(13))] {
+        let payload = json!({"name":name}).to_string();
+        let (status, result) = response(
+            &app,
+            edge_request(
+                "POST",
+                "/memory/snapshots",
+                &payload,
+                "moi-contract-workspace",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(snapshot_owners.try_recv().unwrap(), first_owner);
+    }
+    for name in [
+        "s".repeat(41),
+        "中".repeat(14),
+        "name-with-hyphen".to_string(),
+        "mem_snap_internal".to_string(),
+    ] {
+        let payload = json!({"name":name}).to_string();
+        let (status, error) = response(
+            &app,
+            edge_request(
+                "POST",
+                "/memory/snapshots",
+                &payload,
+                "moi-contract-workspace",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert!(error.to_string().contains("snapshot name"));
+        assert!(
+            snapshot_owners.try_recv().is_err(),
+            "invalid names must not reach Memoria"
+        );
+    }
     for (method, path) in [
         ("GET", "/memory/snapshots"),
         ("GET", "/memory/snapshots/pre_update/diff"),

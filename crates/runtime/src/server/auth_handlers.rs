@@ -1202,6 +1202,9 @@ pub(super) async fn memoria_proxy_snapshot_create_handler(
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
+    astra_memoria::validate_snapshot_name(name)
+        .map_err(|error| error_response(StatusCode::BAD_REQUEST, error))?;
     memoria_management_proxy_call(
         &state,
         &headers,

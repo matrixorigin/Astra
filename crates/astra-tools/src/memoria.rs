@@ -2342,6 +2342,7 @@ pub fn pre_op_snapshot_name(op: &str, ts_ms: u128) -> String {
 }
 
 pub async fn memoria_snapshot_create(name: &str) -> Result<String, String> {
+    astra_memoria::validate_snapshot_name(name).map_err(str::to_owned)?;
     memoria_cloud_request(
         HttpMethod::Post,
         "/v1/snapshots",
@@ -3667,6 +3668,18 @@ mod tests {
             "pre_forget_1700000000000"
         );
         assert_eq!(pre_op_snapshot_name("update", 42), "pre_update_42");
+        for op in ["forget", "update"] {
+            assert!(
+                astra_memoria::validate_snapshot_name(&pre_op_snapshot_name(op, 1_700_000_000_000))
+                    .is_ok()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_snapshot_create_rejects_names_memoria_would_rewrite() {
+        let error = memoria_snapshot_create(&"s".repeat(41)).await.unwrap_err();
+        assert!(error.contains("40 UTF-8 bytes"), "{error}");
     }
 
     #[tokio::test]

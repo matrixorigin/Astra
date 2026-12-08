@@ -400,6 +400,25 @@ pub fn validate_memory_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Ensure Memoria can create and later resolve the exact requested name.
+pub fn validate_snapshot_name(name: &str) -> Result<(), &'static str> {
+    // Memoria currently truncates or rewrites other names on creation:
+    // https://github.com/matrixorigin/memoria/issues/589
+    let mut chars = name.chars();
+    if name.len() <= 40
+        && chars.next().is_some_and(char::is_alphabetic)
+        && chars.all(|c| c.is_alphanumeric() || c == '_')
+        && !name.starts_with("mem_snap_")
+        && !name.starts_with("mem_milestone_")
+    {
+        Ok(())
+    } else {
+        Err(
+            "snapshot name must start with a letter, contain only letters, digits or underscores, and fit within 40 UTF-8 bytes; mem_snap_ and mem_milestone_ are reserved",
+        )
+    }
+}
+
 /// Provider-neutral Memoria operations used by runtime orchestration.
 /// Reads resolve fresh authority within the actual operation and report disabled
 /// separately from successful empty results. Defaults only delegate; callers do
@@ -1077,6 +1096,29 @@ pub fn memoria_runtime_state() -> &'static MemoriaRuntimeState {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn snapshot_names_must_survive_memoria_creation_unchanged() {
+        for valid in [
+            "s".to_string(),
+            "s".repeat(40),
+            format!("{}x", "中".repeat(13)),
+            "pre_update_1700000000000".to_string(),
+        ] {
+            assert!(validate_snapshot_name(&valid).is_ok(), "{valid:?}");
+        }
+        for invalid in [
+            "".to_string(),
+            "s".repeat(41),
+            "中".repeat(14),
+            "9snapshot".to_string(),
+            "snapshot-name".to_string(),
+            "mem_snap_internal".to_string(),
+            "mem_milestone_internal".to_string(),
+        ] {
+            assert!(validate_snapshot_name(&invalid).is_err(), "{invalid:?}");
+        }
+    }
 
     struct UnsupportedPersistence;
     #[async_trait::async_trait]

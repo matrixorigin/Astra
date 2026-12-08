@@ -83,6 +83,11 @@ The Server composes one per-user memory authority policy. Explicit `memory` tool
 Snapshot, branch and health management use the authenticated workspace scope
 and the current read or write grant. Write-only management responses contain
 only a non-sensitive receipt.
+Until [Memoria #589](https://github.com/matrixorigin/memoria/issues/589) is
+fixed, snapshot names must start with a letter, contain only letters, digits or
+underscores, fit in 40 UTF-8 bytes, and not use the reserved `mem_snap_` or
+`mem_milestone_` prefixes. Invalid names are rejected before creation so the
+requested name remains usable for recovery.
 
 Hosted or browser-login deployments use the application-scoped credential resolver owned by authentication. Each operation resolves the current owner binding and generation; no master-key fallback is inferred by a generic pool builder.
 
