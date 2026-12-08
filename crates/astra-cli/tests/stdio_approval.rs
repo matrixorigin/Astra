@@ -272,6 +272,34 @@ async fn live_guidance_is_admitted_to_the_exact_run_without_interrupting_approva
     let terminal = until(&mut lines, |event| event["method"] == "turn/completed").await;
     assert_eq!(terminal["params"]["turn"]["id"], *turn);
     assert_eq!(terminal["params"]["status"], "completed");
+
+    // The client may have discarded the first RPC receipt even though stdout
+    // delivered it. A later retry must not misclassify that original intent.
+    send(
+        &mut stdin,
+        7,
+        "turn/guide",
+        json!({
+            "threadId":thread, "turnId":turn, "intentId":intent,
+            "runId":"mock-run-tool", "text":"Also explain the expected result."
+        }),
+    )
+    .await;
+    let retry = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let event: Value = serde_json::from_str(&line).unwrap();
+            if event["id"] == 7 {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(retry["error"]["data"]["code"], "guidance_unconfirmed");
+    assert_eq!(retry["error"]["data"]["commitUnknown"], true);
+    assert_eq!(retry["error"]["data"]["runId"], "mock-run-tool");
+    assert_eq!(received.lock().await.len(), 1);
     drop(stdin);
     let _ = child.wait().await.unwrap();
     let _ = drain.await;
@@ -704,10 +732,59 @@ async fn a_full_guidance_queue_rejects_without_blocking_interrupt() {
             "text":"Continue."
         })
     };
-    send(&mut stdin, 4, "turn/guide", guidance()).await;
+    let first_guidance = guidance();
+    send(&mut stdin, 4, "turn/guide", first_guidance.clone()).await;
     tokio::time::timeout(Duration::from_secs(5), entered.notified())
         .await
         .unwrap();
+
+    let mut oversized_id = serde_json::to_vec(&json!({
+        "jsonrpc":"2.0", "id":"x".repeat(2 * 1024 * 1024),
+        "method":"turn/guide", "params":guidance(),
+    }))
+    .unwrap();
+    oversized_id.push(b'\n');
+    stdin.write_all(&oversized_id).await.unwrap();
+    stdin.flush().await.unwrap();
+    let rejected_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["id"].is_null() && frame["error"].is_object() {
+                assert!(line.len() < 1024, "must not echo the oversized id");
+                break frame;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        rejected_id["error"]["message"],
+        "invalid or oversized JSON-RPC id"
+    );
+    let limit_id = "x".repeat(512);
+    let mut valid_id = serde_json::to_vec(&json!({
+        "jsonrpc":"2.0", "id":limit_id, "method":"unknown"
+    }))
+    .unwrap();
+    valid_id.push(b'\n');
+    stdin.write_all(&valid_id).await.unwrap();
+    stdin.flush().await.unwrap();
+    let valid_id_reply = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["id"] == limit_id {
+                break frame;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        valid_id_reply["error"]["message"],
+        "unknown method `unknown`"
+    );
     for id in 10..42 {
         send(&mut stdin, id, "turn/guide", guidance()).await;
     }
@@ -725,6 +802,20 @@ async fn a_full_guidance_queue_rejects_without_blocking_interrupt() {
     .unwrap();
     assert_eq!(rejected["error"]["data"]["code"], "guidance_not_sent");
     assert_eq!(rejected["error"]["data"]["retryable"], true);
+    send(&mut stdin, 44, "turn/guide", first_guidance).await;
+    let retry = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["id"] == 44 {
+                break frame;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(retry["error"]["data"]["code"], "guidance_unconfirmed");
+    assert_eq!(retry["error"]["data"]["commitUnknown"], true);
     send(
         &mut stdin,
         43,

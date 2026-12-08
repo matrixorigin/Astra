@@ -50,6 +50,7 @@ pub(super) struct GuidanceRequest {
     input: Value,
     input_hash: [u8; 32],
     content_hash: [u8; 32],
+    deadline: Instant,
 }
 
 impl GuidanceRequest {
@@ -89,7 +90,26 @@ impl GuidanceRequest {
             input,
             input_hash: Sha256::digest(text.as_bytes()).into(),
             content_hash: Sha256::digest(text.trim().as_bytes()).into(),
+            deadline: Instant::now() + DEADLINE,
         })
+    }
+
+    pub(super) async fn queue_full(&self, state: &Mutex<AppState>) -> AppServerFailure {
+        let run_id = state
+            .lock()
+            .await
+            .guidance_bindings
+            .get(&(
+                self.thread_id.clone(),
+                self.turn_id.clone(),
+                self.intent_id.clone(),
+            ))
+            .map(|binding| binding.run_id.clone())
+            .or_else(|| self.run_id.clone());
+        let mut failure =
+            not_sent("Too many queued guidance requests. This request was not queued.");
+        failure.retryable = true;
+        with_prior_uncertainty(failure, run_id.as_deref(), &self.intent_id)
     }
 }
 
@@ -223,6 +243,21 @@ fn still_unconfirmed(run_id: &str, intent_id: &str, message: &str) -> AppServerF
     }
 }
 
+fn with_prior_uncertainty(
+    mut failure: AppServerFailure,
+    run_id: Option<&str>,
+    intent_id: &str,
+) -> AppServerFailure {
+    if let Some(run_id) = run_id {
+        failure.code = "guidance_unconfirmed";
+        failure.commit_unknown = true;
+        failure.retryable = false;
+        failure.message.push_str(" An earlier attempt may have been accepted; check its Run intent status before resending.");
+        failure = failure.with_guidance_receipt(run_id, intent_id);
+    }
+    failure
+}
+
 async fn current_run(
     state: &Mutex<AppState>,
     thread_id: &str,
@@ -282,10 +317,20 @@ pub(super) async fn submit(
             input,
             input_hash,
             content_hash,
+            deadline,
         } = params;
         let existing = state.lock().await.guidance_bindings.get(&key).cloned();
         let was_unconfirmed = existing.is_some();
-        let deadline = Instant::now() + DEADLINE;
+        let may_be_retry = was_unconfirmed || requested_run_id.is_some();
+        if Instant::now() >= deadline {
+            let run_id = existing
+                .as_ref()
+                .map(|binding| binding.run_id.as_str())
+                .or(requested_run_id.as_deref());
+            let mut failure = not_sent("Guidance expired in the queue before it could be sent.");
+            failure.retryable = true;
+            return Err(with_prior_uncertainty(failure, run_id, &intent_id));
+        }
         let (auth, run_id) = if let Some(binding) = existing {
             if requested_run_id
                 .as_deref()
@@ -307,18 +352,24 @@ pub(super) async fn submit(
             reply_binding = Some(binding.clone());
             (binding.auth.clone(), binding.run_id.clone())
         } else {
-            let (auth, run_id) = current_run(state, &thread_id, &turn_id, deadline).await?;
-            if requested_run_id
+            let (auth, run_id) = current_run(state, &thread_id, &turn_id, deadline)
+                .await
+                .map_err(|failure| {
+                    with_prior_uncertainty(failure, requested_run_id.as_deref(), &intent_id)
+                })?;
+            if let Some(requested) = requested_run_id
                 .as_deref()
-                .is_some_and(|requested| requested != run_id)
+                .filter(|requested| *requested != run_id)
             {
-                return Err(
-                    not_sent("The guidance runId does not match the active Run.")
-                        .with_guidance_receipt(&run_id, &intent_id),
-                );
+                return Err(with_prior_uncertainty(
+                    not_sent("The guidance runId does not match the active Run."),
+                    Some(requested),
+                    &intent_id,
+                ));
             }
             (auth, run_id)
         };
+        let retry_run_id = may_be_retry.then_some(run_id.as_str());
         let request = RunUserIntentRequest {
             intent_id: intent_id.clone(),
             delivery: UserIntentDelivery::GuideCurrentRun,
@@ -331,36 +382,34 @@ pub(super) async fn submit(
             .ok()
             .flatten()
             .ok_or_else(|| {
-                if was_unconfirmed {
-                    still_unconfirmed(
-                        &run_id,
-                        &intent_id,
-                        "Authentication is unavailable; the original guidance remains unconfirmed.",
-                    )
-                } else {
+                with_prior_uncertainty(
                     not_sent("Authentication was unavailable for the active turn.")
-                        .with_guidance_receipt(&run_id, &intent_id)
-                }
+                        .with_guidance_receipt(&run_id, &intent_id),
+                    retry_run_id,
+                    &intent_id,
+                )
             })?;
         if Instant::now() >= deadline {
-            return Err(if was_unconfirmed {
-                still_unconfirmed(
-                    &run_id,
-                    &intent_id,
-                    "Authentication timed out; the original guidance remains unconfirmed.",
-                )
-            } else {
+            return Err(with_prior_uncertainty(
                 not_sent("Authentication was unavailable before the deadline.")
-                    .with_guidance_receipt(&run_id, &intent_id)
-            });
+                    .with_guidance_receipt(&run_id, &intent_id),
+                retry_run_id,
+                &intent_id,
+            ));
         }
         if !was_unconfirmed {
             // A first submission still requires a live active turn after token
             // refresh. Retained bindings skip this fence so an admitted intent can
             // be reconciled after settlement through the Server's exact retry.
-            let (_, active_run_id) = current_run(state, &thread_id, &turn_id, deadline).await?;
+            let (_, active_run_id) = current_run(state, &thread_id, &turn_id, deadline)
+                .await
+                .map_err(|failure| with_prior_uncertainty(failure, retry_run_id, &intent_id))?;
             if active_run_id != run_id {
-                return Err(not_sent("The active Run changed before guidance was sent."));
+                return Err(with_prior_uncertainty(
+                    not_sent("The active Run changed before guidance was sent."),
+                    retry_run_id,
+                    &intent_id,
+                ));
             }
             let mut guard = state.lock().await;
             if guard
@@ -368,14 +417,12 @@ pub(super) async fn submit(
                 .keys()
                 .any(|(thread, turn, _)| thread == &thread_id && turn == &turn_id)
             {
-                return Err(not_sent(
-                    "Earlier guidance for this turn is unconfirmed. Retry that exact intent before sending new guidance.",
-                ));
+                let message = "Earlier guidance for this turn is unconfirmed. Retry that exact intent before sending new guidance.";
+                return Err(with_prior_uncertainty(not_sent(message), retry_run_id, &intent_id));
             }
             if guard.guidance_bindings.len() >= MAX_UNCONFIRMED {
-                return Err(not_sent(
-                    "Too many unconfirmed guidance requests. Retry an earlier intent before sending more.",
-                ));
+                let message = "Too many unconfirmed guidance requests. Retry an earlier intent before sending more.";
+                return Err(with_prior_uncertainty(not_sent(message), retry_run_id, &intent_id));
             }
             let binding = Arc::new(RunGuidanceBinding {
                 run_id: run_id.clone(),
@@ -426,18 +473,15 @@ pub(super) async fn submit(
             Ok(Err(ThinClientError::Api { status, .. }))
                 if status.is_client_error() && status.as_u16() != 408 =>
             {
-                if was_unconfirmed {
-                    return Err(still_unconfirmed(
-                        &run_id,
-                        &intent_id,
-                        "The retry was rejected; the original guidance remains unconfirmed.",
-                    ));
+                if !may_be_retry {
+                    state.lock().await.guidance_bindings.remove(&key);
                 }
-                state.lock().await.guidance_bindings.remove(&key);
-                Err(
+                Err(with_prior_uncertainty(
                     not_sent(format!("The Server rejected guidance (HTTP {status})."))
                         .with_guidance_receipt(&run_id, &intent_id),
-                )
+                    retry_run_id,
+                    &intent_id,
+                ))
             }
             _ => Err(unconfirmed(&run_id, &intent_id)),
         }
@@ -490,6 +534,27 @@ mod tests {
         let outcome = submission.outcome.clone();
         submission.write(state, writer, Value::Null).await.unwrap();
         outcome
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_guidance_deadline_starts_before_the_worker_runs() {
+        let api = ThinClient::new("http://127.0.0.1:1", None).unwrap();
+        let state = Mutex::new(AppState::default());
+        state.lock().await.active_turn = Some(active("turn"));
+        let intent = uuid::Uuid::new_v4().to_string();
+        let queued = request("turn", &intent, "first");
+        let mut retry = request("turn", &intent, "first");
+        retry.run_id = Some("run".into());
+
+        tokio::time::advance(DEADLINE).await;
+        let expired = submit(&api, &state, queued).await.outcome.unwrap_err();
+        assert_eq!(expired.code, "guidance_not_sent");
+        assert!(expired.retryable);
+        assert!(expired.message.contains("expired in the queue"));
+        let uncertain = submit(&api, &state, retry).await.outcome.unwrap_err();
+        assert_eq!(uncertain.code, "guidance_unconfirmed");
+        assert!(uncertain.commit_unknown);
+        assert!(state.lock().await.guidance_bindings.is_empty());
     }
 
     #[tokio::test]
@@ -556,6 +621,15 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(failure.code, "guidance_unconfirmed");
+        let mut expired_retry = request("turn", &first, "uncertain");
+        expired_retry.deadline = Instant::now() - Duration::from_secs(1);
+        let count = calls.load(Ordering::SeqCst);
+        let failure = call(&api, &state, &writer, expired_retry)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code, "guidance_unconfirmed");
+        assert_eq!(calls.load(Ordering::SeqCst), count);
+        assert_eq!(state.lock().await.guidance_bindings.len(), 1);
         let output = Arc::new(std::sync::Mutex::new(Vec::new()));
         let captured = output.clone();
         let event_writer = JsonWriter::start(move |line| {

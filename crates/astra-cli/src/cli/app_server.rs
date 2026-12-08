@@ -144,6 +144,7 @@ const SESSION_COMMIT_UNKNOWN_CODE: &str = "session_commit_unknown";
 const TURN_FAILED_CODE: &str = "turn_failed";
 const ACTION_CREDENTIALS_UNAVAILABLE: &str = "credentials_unavailable";
 const EDGE_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_RPC_ID_BYTES: usize = 512;
 // Leave headroom for gateway clients with a 30-second app-server RPC deadline.
 const SESSION_BIND_TIMEOUT: Duration = Duration::from_secs(25);
 
@@ -388,7 +389,16 @@ async fn run_app_server_lines(
                 continue;
             }
         };
-        let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+        let id = match parsed.get("id") {
+            None | Some(Value::Null) => Value::Null,
+            Some(Value::Number(id)) => Value::Number(id.clone()),
+            Some(Value::String(id)) if id.len() <= MAX_RPC_ID_BYTES => Value::String(id.clone()),
+            _ => {
+                write_response_error(&writer, Value::Null, "invalid or oversized JSON-RPC id")
+                    .await?;
+                continue;
+            }
+        };
         let Some(method) = parsed.get("method").and_then(Value::as_str) else {
             write_response_error(&writer, id, "missing method").await?;
             continue;
@@ -667,11 +677,8 @@ async fn run_app_server_lines(
                 };
                 match guidance_tx.try_send((id, request)) {
                     Ok(()) => {}
-                    Err(tokio::sync::mpsc::error::TrySendError::Full((id, _))) => {
-                        let mut failure = guidance::not_sent(
-                            "Too many queued guidance requests. Wait and try again.",
-                        );
-                        failure.retryable = true;
+                    Err(tokio::sync::mpsc::error::TrySendError::Full((id, request))) => {
+                        let failure = request.queue_full(&state).await;
                         write_response_failure(&writer, id, &failure).await?;
                     }
                     Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {

@@ -42,19 +42,31 @@ same `threadId`, `turnId`, `intentId`, and `text`, plus the returned `runId`.
 The process retains up to 64 unconfirmed bindings, without retaining guidance
 text, until a receipt or disposition is successfully written to stdout. A
 successful write does not prove that the client consumed the message. The exact
-retry remains available after the turn settles while this process is running,
-including when writing the original receipt fails. Once that capacity is
-reached, new guidance is rejected before sending; reconcile an earlier
-uncertain intent to free capacity. A rejected retry does not erase the earlier
-uncertainty unless the Server confirms that the Run finished before accepting
-it. In that case, submit the preserved text as a new turn. The FIFO admits at
-most 32 queued requests; excess requests are rejected before sending. A
+retry remains available after the turn settles while its unconfirmed binding
+is retained, including when writing the original receipt fails. If the binding
+was already released and a client retries with the original `runId` after the
+turn ended, the original outcome is reported as unconfirmed: that retry cannot
+prove the earlier request was not accepted. The client can inspect the existing
+`GET /chat/runs/{runId}/intents/{intentId}?expected_session_id={threadId}`
+status or the Run's disposition events before resending. The status is for the
+intent identity; the client must preserve and correlate the original text.
+Once the capacity is reached, new guidance is rejected before sending;
+reconcile an earlier uncertain intent to free capacity. A rejected retry does
+not erase the earlier uncertainty unless the Server confirms that the Run
+finished before accepting it. In that case, submit the preserved text as a new
+turn. The FIFO admits at
+most 32 queued requests and includes queue time in the 12-second admission
+deadline; expired requests are not sent. Excess requests are rejected before
+sending. A retry rejected by the queue does not settle an earlier attempt. A
 `duplicate: true` receipt confirms the previously accepted intent and its
 original `eventIndex`.
 If a disposition proves acceptance before an RPC acknowledgement arrives,
 `duplicate` is null because the Server did not confirm whether that POST was a
 duplicate. A new intent still requires an active Run. Interactive clients can
 continue to use `turn/interrupt` for an explicit stop.
+
+Stdio JSON-RPC IDs are strings of at most 512 bytes, numbers, or null. Invalid
+or oversized IDs are rejected without echoing the supplied value.
 
 ## Turn summary
 
