@@ -1622,12 +1622,12 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool,
     for (scenario, rounds, warm_context, held, with_action, attach_cursor, polls, statements) in
         &budgets
     {
-        // Ordinary turns retain the raw limit. Only the held controls
-        // separately account for the real polls bounded above.
-        let held_polls = if *held { *polls } else { 0 };
+        // Periodic control reads are already bounded by elapsed time above.
+        // Their presence must not depend on how quickly this fixture runs.
         assert!(
-            statements.len() - held_polls <= 20,
-            "{scenario} (warm={warm_context}, held={held}, polls={polls}) used {} SQL statements including controls, transactions and drained work:\n{}",
+            statements.len() - *polls <= 20,
+            "{scenario} (warm={warm_context}, held={held}, polls={polls}) used {} non-control SQL statements ({} total):\n{}",
+            statements.len() - *polls,
             statements.len(),
             statements.join("\n")
         );
