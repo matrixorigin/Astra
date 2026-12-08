@@ -595,6 +595,27 @@ async fn unconfirmed_guidance_exact_retry_survives_turn_settlement() {
     assert_eq!(failure["error"]["data"]["runId"], "mock-run-tool");
     assert_eq!(failure["error"]["data"]["intentId"], intent);
 
+    // A later instruction cannot be allowed to overtake the uncertain POST.
+    send(
+        &mut stdin,
+        7,
+        "turn/guide",
+        json!({
+            "threadId":thread, "turnId":turn, "intentId":uuid::Uuid::new_v4().to_string(),
+            "text":"A later instruction."
+        }),
+    )
+    .await;
+    let rejected = loop {
+        let line = lines.next_line().await.unwrap().unwrap();
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        if frame["id"] == 7 {
+            break frame;
+        }
+    };
+    assert_eq!(rejected["error"]["data"]["code"], "guidance_not_sent");
+    assert_eq!(calls.lock().await.len(), 1);
+
     send(
         &mut stdin,
         5,
@@ -621,6 +642,96 @@ async fn unconfirmed_guidance_exact_retry_survives_turn_settlement() {
 
     drop(stdin);
     let _ = child.wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_guidance_queue_rejects_without_blocking_interrupt() {
+    use axum::{Json, routing::post};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let routes = common_routes().route(
+        "/chat/runs/mock-run-tool/intents",
+        post({
+            let entered = entered.clone();
+            let release = release.clone();
+            move |Json(body): Json<Value>| {
+                let entered = entered.clone();
+                let release = release.clone();
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    Json(json!({
+                        "run_id":"mock-run-tool", "intent_id":body["intent_id"],
+                        "status":"accepted_remote", "duplicate":false, "event_index":1,
+                    }))
+                }
+            }
+        }),
+    );
+    let mock = MockLlmServer::start_with_routes(MockScenario::ToolThenComplete, routes)
+        .await
+        .unwrap();
+    let home = isolated_home();
+    let mut child = spawn_stdio(&mock, &home);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    send(&mut stdin, 1, "initialize", json!({})).await;
+    until(&mut lines, |event| event["id"] == 1).await;
+    send(&mut stdin, 2, "thread/start", json!({})).await;
+    let thread =
+        until(&mut lines, |event| event["id"] == 2).await["result"]["thread"]["id"].clone();
+    send(
+        &mut stdin,
+        3,
+        "turn/start",
+        json!({
+            "threadId":thread, "input":[{"type":"text","text":"Run the tool."}],
+            "permissionMode":"prompt"
+        }),
+    )
+    .await;
+    let turn = until(&mut lines, |event| event["id"] == 3).await["result"]["turn"]["id"].clone();
+    until(&mut lines, |event| event["method"] == "approval/requested").await;
+    let guidance = || {
+        json!({
+            "threadId":thread, "turnId":turn, "intentId":uuid::Uuid::new_v4().to_string(),
+            "text":"Continue."
+        })
+    };
+    send(&mut stdin, 4, "turn/guide", guidance()).await;
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    for id in 10..42 {
+        send(&mut stdin, id, "turn/guide", guidance()).await;
+    }
+    send(&mut stdin, 42, "turn/guide", guidance()).await;
+    let rejected = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["id"] == 42 {
+                break frame;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(rejected["error"]["data"]["code"], "guidance_not_sent");
+    assert_eq!(rejected["error"]["data"]["retryable"], true);
+    send(
+        &mut stdin,
+        43,
+        "turn/interrupt",
+        json!({"threadId":thread,"turnId":turn}),
+    )
+    .await;
+    let interrupt = until(&mut lines, |event| event["id"] == 43).await;
+    assert_eq!(interrupt["result"]["ok"], true);
+    child.kill().await.unwrap();
 }
 
 async fn initialize_chat_action_scope(
@@ -702,8 +813,11 @@ async fn ordinary_cli_and_legacy_stdio_clean_root_answers_for_display() {
             // The positional entrypoint reports a failed Run without rendering
             // its partial answer. The other entrypoints expose that answer.
             if completed || displays_partial {
+                // Interactive chat renders markdown headings; --print retains
+                // markdown. Both must preserve the same cleaned answer.
+                let rendered_answer = DISPLAY_ROOT_ANSWER.replace("## Answer", "Answer");
                 assert!(
-                    stdout.contains(DISPLAY_ROOT_ANSWER),
+                    stdout.contains(DISPLAY_ROOT_ANSWER) || stdout.contains(&rendered_answer),
                     "{args:?}: {stdout} {stderr}"
                 );
             }

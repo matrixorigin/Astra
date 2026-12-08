@@ -353,14 +353,14 @@ async fn run_app_server_lines(
 ) -> Result<(), String> {
     // A single FIFO worker preserves stdin order across authentication and the
     // Server POST without making the RPC reader wait for guidance admission.
-    let (guidance_tx, mut guidance_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (guidance_tx, mut guidance_rx) = tokio::sync::mpsc::channel(guidance::QUEUE_CAPACITY);
     let guidance_task = {
         let api = ctx.api.clone();
         let state = state.clone();
         let writer = writer.clone();
         tokio::spawn(async move {
             while let Some((id, params)) = guidance_rx.recv().await {
-                let result = match guidance::submit(&api, &state, &params).await {
+                let result = match guidance::submit(&api, &state, params).await {
                     Ok(value) => write_response(&writer, id, value).await,
                     Err(failure) => write_response_failure(&writer, id, &failure).await,
                 };
@@ -658,9 +658,26 @@ async fn run_app_server_lines(
                 });
             }
             "turn/guide" => {
-                guidance_tx
-                    .send((id, params))
-                    .map_err(|_| "guidance worker unavailable".to_string())?;
+                let request = match guidance::GuidanceRequest::parse(&params) {
+                    Ok(request) => request,
+                    Err(failure) => {
+                        write_response_failure(&writer, id, &failure).await?;
+                        continue;
+                    }
+                };
+                match guidance_tx.try_send((id, request)) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full((id, _))) => {
+                        let mut failure = guidance::not_sent(
+                            "Too many queued guidance requests. Wait and try again.",
+                        );
+                        failure.retryable = true;
+                        write_response_failure(&writer, id, &failure).await?;
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        return Err("guidance worker unavailable".to_string());
+                    }
+                }
             }
             "turn/interrupt" => {
                 let turn_id = {
