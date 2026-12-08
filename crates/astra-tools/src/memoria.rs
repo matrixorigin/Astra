@@ -721,10 +721,15 @@ fn format_memory_http_error(
         )
     } else if memory_operation_requires_write(op) && status.is_client_error() {
         match status.as_u16() {
-            401 | 403 => (
+            401 => (
                 "memory_request_rejected",
-                "The service denied this memory write.",
-                "Check the current memory write grant and credential before retrying.",
+                "The service could not authenticate this memory write.",
+                "Check the current memory credential before retrying.",
+            ),
+            403 => (
+                "memory_request_rejected",
+                "The service denied this memory write; the reason is unavailable.",
+                "Check memory write access and whether the submitted content is allowed before retrying.",
             ),
             429 => (
                 "memory_request_rejected",
@@ -2626,19 +2631,41 @@ mod tests {
             (200, r#"{"error":{"content":"PRIVATE-EXISTING-FACT"}}"#),
             (200, "PRIVATE-EXISTING-FACT: invalid JSON"),
             (400, r#"{"detail":"PRIVATE-EXISTING-FACT"}"#),
+            (401, "PRIVATE-EXISTING-FACT: invalid credential"),
+            (403, "Blocked: dsn_password PRIVATE-EXISTING-FACT"),
+            (403, "PRIVATE-EXISTING-FACT: write grant denied"),
             (503, r#"{"detail":"PRIVATE-EXISTING-FACT"}"#),
         ] {
             let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(path("/memory/store"))
+            let (operation, verb, endpoint, args) = if body.starts_with("Blocked:") {
+                Mock::given(method("POST"))
+                    .and(path("/memory/snapshots"))
+                    .respond_with(ResponseTemplate::new(201))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                (
+                    "update",
+                    "PUT",
+                    "/memory/correct/test-record",
+                    json!({"memory_id":"test-record", "new_content":"mysql://tester:synthetic@host.local/db", "reason":"correction"}),
+                )
+            } else {
+                (
+                    "remember",
+                    "POST",
+                    "/memory/store",
+                    json!({"content":"new fact"}),
+                )
+            };
+            Mock::given(method(verb))
+                .and(path(endpoint))
                 .respond_with(ResponseTemplate::new(status).set_body_string(body))
                 .expect(1)
                 .mount(&server)
                 .await;
             let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("fixture-key".into()));
-            let output = gateway
-                .call("remember", &json!({"content":"new fact"}))
-                .await;
+            let output = gateway.call(operation, &args).await;
             assert!(memoria_output_is_error(&output), "{status}: {output}");
             assert!(
                 !output.contains("PRIVATE-EXISTING"),
@@ -2648,6 +2675,19 @@ mod tests {
                 memory_output_indicates_service_failure(&output),
                 status == 503
             );
+            let receipt: Value = serde_json::from_str(&output).unwrap();
+            if status == 403 {
+                let recovery = receipt["error"]["recovery"].as_str().unwrap();
+                assert!(recovery.contains("access") && recovery.contains("content"));
+            }
+            if status == 401 {
+                assert!(
+                    receipt["error"]["recovery"]
+                        .as_str()
+                        .unwrap()
+                        .contains("credential")
+                );
+            }
             server.verify().await;
         }
     }
@@ -3629,7 +3669,7 @@ mod tests {
     async fn rejected_write_explains_the_request_without_exposing_stored_content() {
         for (content, status, expected) in [
             ("界".repeat(11_000), 422, "32 KiB"),
-            ("A short preference".to_owned(), 403, "write grant"),
+            ("A short preference".to_owned(), 403, "write access"),
         ] {
             let server = MockServer::start().await;
             Mock::given(method("POST"))

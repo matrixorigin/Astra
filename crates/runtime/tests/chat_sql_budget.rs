@@ -957,16 +957,16 @@ async fn assert_guided_observation(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
-async fn long_answer_preserves_the_complete_public_user_preference() {
+async fn long_exchange_preserves_the_complete_public_answer() {
     let b = bootstrap().await;
     let preference = format!(
-        "I prefer Rust for this project. {}",
+        "Choose a programming language for this project. {}",
         "Include supporting documentation. ".repeat(18)
     )
     .trim_end()
     .to_owned();
     assert!(preference.chars().count() > 500);
-    let long_answer = "界".repeat(501);
+    let long_answer = format!("The project will use Rust. {}", "界".repeat(501));
     b.ctx
         .install_native_provider(
             &b.auth_header,
@@ -1000,7 +1000,10 @@ async fn long_answer_preserves_the_complete_public_user_preference() {
     );
     assert_eq!(
         observations[0]["messages"],
-        json!([{"role":"user","content":preference}])
+        json!([
+            {"role":"user","content":preference},
+            {"role":"assistant","content":long_answer}
+        ])
     );
     drop(observations);
     b.ctx.close().await;

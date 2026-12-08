@@ -1901,6 +1901,10 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     let reflect_calls = reflection_calls.clone();
     let model_endpoint = fixture.moi.model_endpoint.clone().unwrap();
     let (snapshot_owner, mut snapshot_owners) = tokio::sync::mpsc::unbounded_channel();
+    let (management_owner, mut management_owners) = tokio::sync::mpsc::unbounded_channel();
+    let list_owner = management_owner.clone();
+    let diff_owner = management_owner.clone();
+    let branches_owner = management_owner.clone();
     let (correction_owner, mut correction_owners) = tokio::sync::mpsc::unbounded_channel();
     let bridge = Router::new()
         .route("/callback", route_post(move |headers: HeaderMap, Json(body): Json<Value>| {
@@ -1935,6 +1939,21 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
         .route("/v1/snapshots", route_post(move |headers: HeaderMap| {
             snapshot_owner.send(headers["x-user-id"].to_str().unwrap().to_owned()).unwrap();
             async { Json(json!({"registered":true,"memory_count":42})) }
+        }).get(move |headers: HeaderMap| {
+            list_owner.send(headers["x-user-id"].to_str().unwrap().to_owned()).unwrap();
+            async { Json(json!({"snapshots":[{"name":"pre_update"}]})) }
+        }))
+        .route("/v1/snapshots/{name}/diff", axum::routing::get(move |headers: HeaderMap| {
+            diff_owner.send(headers["x-user-id"].to_str().unwrap().to_owned()).unwrap();
+            async { Json(json!({"result":"snapshot diff"})) }
+        }))
+        .route("/v1/snapshots/{name}/rollback", route_post(move |headers: HeaderMap| {
+            management_owner.send(headers["x-user-id"].to_str().unwrap().to_owned()).unwrap();
+            async { Json(json!({"result":"PRIVATE-EXISTING-MEMORY"})) }
+        }))
+        .route("/v1/branches", axum::routing::get(move |headers: HeaderMap| {
+            branches_owner.send(headers["x-user-id"].to_str().unwrap().to_owned()).unwrap();
+            async { Json(json!({"branches":[{"name":"main"}]})) }
         }))
         .route("/v1/memories/correct", route_post(move |headers: HeaderMap, Json(body): Json<Value>| {
             correction_owner.send(headers["x-user-id"].to_str().unwrap().to_owned()).unwrap();
@@ -2402,9 +2421,76 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     };
     let (status, receipt) = response(&app, snapshot()).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(receipt, json!({"status":"created"}));
+    assert_eq!(receipt, json!({"status":"completed"}));
     assert_eq!(snapshot_owners.try_recv().unwrap(), first_owner);
     read_only.store(false, Ordering::SeqCst);
+    write_only.store(false, Ordering::SeqCst);
+    for (method, path) in [
+        ("GET", "/memory/snapshots"),
+        ("GET", "/memory/snapshots/pre_update/diff"),
+        ("POST", "/memory/snapshots/pre_update/rollback"),
+        ("GET", "/memory/branches"),
+    ] {
+        let (status, body) = response(
+            &app,
+            edge_request(method, path, "", "moi-contract-workspace"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{method} {path}: {body}");
+        assert_eq!(management_owners.try_recv().unwrap(), first_owner);
+    }
+    let (status, _) = response(
+        &app,
+        edge_request("GET", "/memory/snapshots", "", "other-workspace"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(management_owners.try_recv().unwrap(), other_owner);
+    read_only.store(true, Ordering::SeqCst);
+    let (status, _) = response(
+        &app,
+        edge_request("GET", "/memory/snapshots", "", "moi-contract-workspace"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(management_owners.try_recv().unwrap(), first_owner);
+    let (status, _) = response(
+        &app,
+        edge_request(
+            "POST",
+            "/memory/snapshots/pre_update/rollback",
+            "",
+            "moi-contract-workspace",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    read_only.store(false, Ordering::SeqCst);
+    write_only.store(true, Ordering::SeqCst);
+    let (status, _) = response(
+        &app,
+        edge_request("GET", "/memory/snapshots", "", "moi-contract-workspace"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, receipt) = response(
+        &app,
+        edge_request(
+            "POST",
+            "/memory/snapshots/pre_update/rollback",
+            "",
+            "moi-contract-workspace",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt, json!({"status":"completed"}));
+    assert_eq!(management_owners.try_recv().unwrap(), first_owner);
+    revoked.store(true, Ordering::SeqCst);
+    let (status, _) = response(&app, snapshot()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(management_owners.try_recv().is_err());
+    revoked.store(false, Ordering::SeqCst);
     for only_write in [true, false] {
         write_only.store(only_write, Ordering::SeqCst);
         let body =

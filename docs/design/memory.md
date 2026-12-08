@@ -76,6 +76,9 @@ Selection is bounded process-local state; after eviction, restart, or routing
 to another Server, the caller must issue a fresh recall before using it.
 
 The Server composes one per-user memory authority policy. Explicit `memory` tools, HTTP memory routes, compaction and session-end governance must use that same policy.
+Snapshot, branch and health management use the authenticated workspace scope
+and the current read or write grant. Write-only management responses contain
+only a non-sensitive receipt.
 
 Hosted or browser-login deployments use the application-scoped credential resolver owned by authentication. Each operation resolves the current owner binding and generation; no master-key fallback is inferred by a generic pool builder.
 
@@ -434,8 +437,8 @@ batches are located by their acknowledged identities. A bounded fingerprint
 of the public predecessors detects changes across history rewrites, while
 compaction of unrelated history preserves the observation. A subsequent tool call
 ends the previous guidance window. A current memory call or missing tool evidence skips
-observation. A final answer over 500 characters or without a matching guidance
-owner is omitted. Tool results and private model state are excluded. Four process-owned
+observation. A final answer that exceeds the remaining byte budget or lacks a
+matching guidance owner is omitted. Tool results and private model state are excluded. Four process-owned
 slots bound concurrent work. Saturation, shutdown and dispatch
 errors can lose an observation; later turns are eligible independently.
 Observation performs no catalog discovery, claim, receipt or replay. The

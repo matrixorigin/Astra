@@ -344,13 +344,10 @@ async fn memory_proxy_call_for_user(
     };
     let authority = resolve_memoria_user_authority(
         state,
-        user_id,
-        Some((
-            principal,
-            requested_scope
-                .as_ref()
-                .map(|scope| scope.session_id.as_str()),
-        )),
+        principal,
+        requested_scope
+            .as_ref()
+            .map(|scope| scope.session_id.as_str()),
         requires_read,
         requires_write,
     )
@@ -591,11 +588,12 @@ fn disabled_memoria_authority_error<T>(
 
 async fn resolve_memoria_user_authority(
     state: &AppState,
-    user_id: &str,
-    proxy: Option<(&astra_services::AuthPrincipal, Option<&str>)>,
+    principal: &astra_services::AuthPrincipal,
+    session_id: Option<&str>,
     requires_read: bool,
     requires_write: bool,
 ) -> Result<MemoriaUserAuthority, MemoriaForwardError> {
+    let user_id = &principal.user.user_id;
     if state.memoria_forwarder_is_override
         && !user_id.starts_with("external_authorized:moi:")
         && !user_id.starts_with("provider_authorized:moi:")
@@ -608,11 +606,10 @@ async fn resolve_memoria_user_authority(
         .auth_service
         .memoria_credentials()
         .ok_or(MemoriaForwardError::Unconfigured)?;
-    let resolution = match proxy {
-        Some((principal, session)) => resolver.resolve_runtime_for_proxy(principal, session).await,
-        None => resolver.resolve_runtime(user_id).await,
-    }
-    .map_err(MemoriaForwardError::Backend)?;
+    let resolution = resolver
+        .resolve_runtime_for_proxy(principal, session_id)
+        .await
+        .map_err(MemoriaForwardError::Backend)?;
     let disabled_error =
         disabled_memoria_authority_error(&resolution, resolver.provider.web_url.is_some());
     match crate::turn::cloud::memoria_compact::select_memoria_authority(
@@ -726,23 +723,6 @@ async fn forward_memoria_with_authority(
     serde_json::from_str(&text)
         .map(|body| (status, body))
         .map_err(|error| format!("Memoria parse error: {error}"))
-}
-
-async fn forward_memoria_for_user(
-    state: &AppState,
-    user_id: &str,
-    requires_write: bool,
-    method: reqwest::Method,
-    endpoint: &str,
-    body: serde_json::Value,
-) -> Result<serde_json::Value, MemoriaForwardError> {
-    let authority =
-        resolve_memoria_user_authority(state, user_id, None, !requires_write, requires_write)
-            .await?;
-    forward_memoria_with_authority(state, &authority, method, endpoint, body)
-        .await
-        .map(|(_, body)| body)
-        .map_err(MemoriaForwardError::Backend)
 }
 
 fn map_memoria_forward_error(error: MemoriaForwardError) -> (StatusCode, Json<ErrorResponse>) {
@@ -951,19 +931,6 @@ fn apply_memory_proxy_identity(
     }
 
     Ok(body)
-}
-
-fn apply_memoria_management_identity(
-    mut body: serde_json::Value,
-    user_id: &str,
-) -> serde_json::Value {
-    if let Some(obj) = body.as_object_mut() {
-        obj.insert(
-            "user_id".to_string(),
-            serde_json::Value::String(user_id.to_string()),
-        );
-    }
-    body
 }
 
 pub(super) async fn memory_proxy_store_handler(
@@ -1176,24 +1143,40 @@ async fn memoria_management_proxy_call(
     endpoint: &str,
     body: Option<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    let user = state.auth_service.current_user(headers).await?;
-    let body = apply_memoria_management_identity(
-        body.unwrap_or_else(|| serde_json::json!({})),
-        &user.user_id,
-    );
+    let principal = state.auth_service.current_principal(headers).await?;
     let requires_write = method != reqwest::Method::GET;
-    forward_memoria_for_user(state, &user.user_id, requires_write, method, endpoint, body)
-        .await
-        .map(Json)
-        .map_err(|error| {
-            tracing::warn!(
-                target: "astra_runtime::auth",
-                endpoint = endpoint,
-                error = %error,
-                "memoria management proxy forward failed"
+    let authority =
+        resolve_memoria_user_authority(state, &principal, None, !requires_write, requires_write)
+            .await
+            .map_err(map_memoria_forward_error)?;
+    let (status, response) = forward_memoria_with_authority(
+        state,
+        &authority,
+        method,
+        endpoint,
+        body.unwrap_or_else(|| serde_json::json!({})),
+    )
+    .await
+    .map_err(|error| {
+        if authority.write_only() {
+            return error_response(
+                parse_memoria_forward_status(&error).unwrap_or(StatusCode::BAD_GATEWAY),
+                "Memory service rejected the write",
             );
-            map_memoria_forward_error(error)
-        })
+        }
+        tracing::warn!(
+            target: "astra_runtime::auth",
+            endpoint = endpoint,
+            error = %error,
+            "memoria management proxy forward failed"
+        );
+        map_memoria_forward_error(MemoriaForwardError::Backend(error))
+    })?;
+    Ok(Json(if authority.write_only() {
+        serde_json::json!({"status": if status == StatusCode::ACCEPTED { "accepted" } else { "completed" }})
+    } else {
+        response
+    }))
 }
 
 pub(super) async fn memoria_proxy_snapshot_create_handler(
@@ -1201,39 +1184,14 @@ pub(super) async fn memoria_proxy_snapshot_create_handler(
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    let principal = state.auth_service.current_principal(&headers).await?;
-    let authority = resolve_memoria_user_authority(
+    memoria_management_proxy_call(
         &state,
-        &principal.user.user_id,
-        Some((&principal, None)),
-        false,
-        true,
-    )
-    .await
-    .map_err(map_memoria_forward_error)?;
-    let (_, response) = forward_memoria_with_authority(
-        &state,
-        &authority,
+        &headers,
         reqwest::Method::POST,
         "/v1/snapshots",
-        body,
+        Some(body),
     )
     .await
-    .map_err(|error| {
-        if authority.write_only() {
-            error_response(
-                parse_memoria_forward_status(&error).unwrap_or(StatusCode::BAD_GATEWAY),
-                "Memory service rejected the snapshot",
-            )
-        } else {
-            map_memoria_forward_error(MemoriaForwardError::Backend(error))
-        }
-    })?;
-    Ok(Json(if authority.write_only() {
-        serde_json::json!({"status":"created"})
-    } else {
-        response
-    }))
 }
 
 pub(super) async fn memoria_proxy_snapshots_list_handler(
@@ -1401,9 +1359,9 @@ pub(super) async fn memoria_proxy_consolidate_handler(
 mod tests {
     use super::{MemoriaForwardError, map_memoria_forward_error, require_memoria_consent};
     use super::{
-        apply_memoria_management_identity, apply_memory_proxy_identity, encode_memoria_memory_id,
-        exact_memory_ids_for_user_purge, is_strict_session_recall, memory_access_for_scopes,
-        memory_proxy_scope, normalize_exact_memory_purge_receipt, parse_memoria_forward_status,
+        apply_memory_proxy_identity, encode_memoria_memory_id, exact_memory_ids_for_user_purge,
+        is_strict_session_recall, memory_access_for_scopes, memory_proxy_scope,
+        normalize_exact_memory_purge_receipt, parse_memoria_forward_status,
     };
     use axum::http::StatusCode;
     use serde_json::json;
@@ -1734,15 +1692,6 @@ mod tests {
             MemoriaToolGateway::reset_session_process_state(&session);
         }
         server.abort();
-    }
-
-    #[test]
-    fn memoria_management_identity_injects_user_only() {
-        let out = apply_memoria_management_identity(json!({"name": "snap-1"}), "real-user");
-
-        assert_eq!(out["user_id"].as_str(), Some("real-user"));
-        assert!(out.get("session_id").is_none());
-        assert_eq!(out["name"].as_str(), Some("snap-1"));
     }
 
     #[test]

@@ -41,7 +41,7 @@ use crate::MatrixOneSettings;
 use crate::server::run::engine::{RunOwnerLeaseTerminalAuthority, RunOwnerLeaseTerminalOperation};
 use crate::turn::agentic_loop::host::AgenticLoopState;
 use crate::turn::agentic_loop::observer_guidance::{
-    OBSERVER_DIALOGUE_BYTES, OBSERVER_EXCHANGE_BYTES, OBSERVER_MESSAGE_CHARS, observer_dialogue,
+    OBSERVER_DIALOGUE_BYTES, OBSERVER_EXCHANGE_BYTES, observer_dialogue,
 };
 #[cfg(test)]
 use crate::{DatabaseEventService, EventCreateRequestData, EventService};
@@ -2464,9 +2464,6 @@ fn build_server_loop_observer_request(
 
     let applied = state.user_intents.applied_user_intents();
     let mut answer = state.final_text.as_str();
-    if answer.chars().nth(OBSERVER_MESSAGE_CHARS).is_some() {
-        answer = "";
-    }
     let mut first_tool = 0;
     if let Some(last) = applied.last() {
         let boundary = state.user_intents.observer_guidance.as_ref()?;
@@ -3573,6 +3570,22 @@ mod tests {
                     json!(request.messages),
                     json!([{"role":"user","content":input}])
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn observer_keeps_the_final_answer_only_when_the_exchange_fits() {
+        let mut state = observer_test_state();
+        let framing = "[user]: \n[assistant]: \n".len();
+        let limit = OBSERVER_EXCHANGE_BYTES - framing - "hello".len();
+        for (answer, expected_messages) in [("x".repeat(limit), 2), ("x".repeat(limit + 1), 1)] {
+            state.final_text = answer.clone();
+            let request = build_server_loop_observer_request("u", "s", "hello", &state).unwrap();
+            assert_eq!(request.messages.len(), expected_messages);
+            assert_eq!(request.messages[0]["content"], "hello");
+            if expected_messages == 2 {
+                assert_eq!(request.messages[1]["content"], answer);
             }
         }
     }
