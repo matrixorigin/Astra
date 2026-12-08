@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 
 use astra_thin_client::{ThinClient, ThinClientError, sse::RunStreamFrame};
 use astra_turn_core::chat_turn_sse_dispatch::{
-    DurableRunTerminalStatus, durable_run_terminal_from_event,
+    DurableRunTerminalStatus, durable_run_terminal_from_event, parse_user_intent_disposition,
 };
 use astra_turn_core::turn_event_sink::IncrementalTurnState;
 use futures_util::StreamExt;
@@ -323,7 +323,48 @@ impl Observation<'_> {
                         }
                     }
                     Some("user_intent_applied" | "user_intent_returned") if position.is_some() => {
-                        forward_guidance_disposition(writer, &event).await?;
+                        let parsed = if event["run_id"].as_str() != bound_run.as_deref() {
+                            Err(
+                                "The Server sent guidance without the original Run identity. The outcome is unconfirmed.",
+                            )
+                        } else {
+                            parse_user_intent_disposition(&event).map_err(|_| "The Server sent an invalid guidance outcome. The outcome is unconfirmed.")
+                        };
+                        match parsed {
+                            Err(message) => {
+                                self.problem(writer, &mut last_problem, message).await?
+                            }
+                            Ok((intent, status)) => {
+                                use crate::cli::chat_stream::StreamEvent;
+                                let disposition = match status {
+                                    astra_turn_types::UserIntentStatus::Returned => {
+                                        StreamEvent::UserIntentReturned {
+                                            intent_id: intent.intent_id,
+                                            delivery: intent.delivery,
+                                            status,
+                                            event_index: intent.event_index,
+                                            content: intent.content,
+                                        }
+                                    }
+                                    _ => StreamEvent::UserIntentApplied {
+                                        intent_id: intent.intent_id,
+                                        delivery: intent.delivery,
+                                        status,
+                                        event_index: intent.event_index,
+                                        content: intent.content,
+                                    },
+                                };
+                                super::guidance::forward_disposition(
+                                    self.state,
+                                    writer,
+                                    self.thread_id,
+                                    self.action_id,
+                                    bound_run.as_deref(),
+                                    disposition,
+                                )
+                                .await?;
+                            }
+                        }
                     }
                     Some("usage") if event["usage_scope"] == "run_total" => {
                         usage = event["input_tokens"]
@@ -424,34 +465,6 @@ impl Observation<'_> {
             refresh_thread: true,
         })
     }
-}
-
-async fn forward_guidance_disposition(writer: &JsonWriter, event: &Value) -> Result<(), String> {
-    let method = match event["type"].as_str() {
-        Some("user_intent_applied") => "turn/userIntentApplied",
-        Some("user_intent_returned") => "turn/userIntentReturned",
-        _ => return Ok(()),
-    };
-    let (Some(intent_id), Some(delivery), Some(status), Some(event_index)) = (
-        event["intent_id"].as_str(),
-        event["delivery"].as_str(),
-        event["status"].as_str(),
-        event["event_index"].as_i64(),
-    ) else {
-        return Ok(());
-    };
-    write_notification(
-        writer,
-        method,
-        json!({
-            "intentId": intent_id,
-            "delivery": delivery,
-            "status": status,
-            "eventIndex": event_index,
-            "content": event["content"],
-        }),
-    )
-    .await
 }
 
 fn preview_chunk(pending: &mut Option<String>, text: &str) -> String {

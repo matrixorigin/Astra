@@ -26,8 +26,9 @@ Guidance requests are submitted in stdin order, while interrupt and approval
 handling remain independent. If an earlier request is unconfirmed, new
 guidance for that turn is rejected until the earlier intent is reconciled;
 this prevents later instructions from overtaking it. A successful RPC means
-the Server durably accepted the intent. The existing `turn/userIntentApplied` and
-`turn/userIntentReturned` events report the eventual decision.
+the Server durably accepted the intent. The existing `turn/userIntentApplied`
+and `turn/userIntentReturned` events report the eventual decision and resolve
+the corresponding unconfirmed request.
 
 `turn/observe` restores that same Run and owner binding after process recovery,
 so a recovered active turn can accept `turn/guide`. The observation stream also
@@ -39,18 +40,19 @@ includes the original `runId` and `intentId`. Keep both IDs for correlation and
 never automatically replay that text as a new turn. Retry `turn/guide` with the
 same `threadId`, `turnId`, `intentId`, and `text`, plus the returned `runId`.
 The process retains up to 64 unconfirmed bindings, without retaining guidance
-text, until exact retry confirms acceptance. The exact retry remains available
-after the turn settles while this process is running. Once that capacity is
-reached, new guidance is rejected before sending; retry an earlier uncertain
-intent to free capacity. A confirmed intent or a definitely rejected first
-submission is released immediately; a rejected retry does not erase the
-earlier uncertainty unless the Server confirms that the Run finished before
-accepting it. In that case, submit the preserved text as a new turn. The FIFO
-admits at most 32 queued requests; excess requests are rejected before sending.
-A `duplicate: true` receipt confirms the previously accepted intent and its
-original `eventIndex`; a new intent still
-requires an active Run. Interactive clients can continue to use
-`turn/interrupt` for an explicit stop.
+text, until a receipt or disposition is delivered. The exact retry remains
+available after the turn settles while this process is running, including when
+writing the original receipt fails. Once that capacity is reached, new
+guidance is rejected before sending; reconcile an earlier uncertain intent to
+free capacity. A rejected retry does not erase the earlier uncertainty unless
+the Server confirms that the Run finished before accepting it. In that case,
+submit the preserved text as a new turn. The FIFO admits at most 32 queued
+requests; excess requests are rejected before sending. A `duplicate: true`
+receipt confirms the previously accepted intent and its original `eventIndex`.
+If a disposition proves acceptance before an RPC acknowledgement arrives,
+`duplicate` is null because the Server did not confirm whether that POST was a
+duplicate. A new intent still requires an active Run. Interactive clients can
+continue to use `turn/interrupt` for an explicit stop.
 
 ## Turn summary
 

@@ -122,7 +122,7 @@ struct AppState {
     developer_instructions: Option<String>,
     active_turn: Option<ActiveTurn>,
     pending_approvals: HashMap<String, PendingApproval>,
-    guidance_bindings: HashMap<(String, String, String), guidance::RunGuidanceBinding>,
+    guidance_bindings: HashMap<(String, String, String), Arc<guidance::RunGuidanceBinding>>,
 }
 
 struct ActiveTurn {
@@ -360,12 +360,12 @@ async fn run_app_server_lines(
         let writer = writer.clone();
         tokio::spawn(async move {
             while let Some((id, params)) = guidance_rx.recv().await {
-                let result = match guidance::submit(&api, &state, params).await {
-                    Ok(value) => write_response(&writer, id, value).await,
-                    Err(failure) => write_response_failure(&writer, id, &failure).await,
-                };
+                let result = guidance::submit(&api, &state, params)
+                    .await
+                    .write(&state, &writer, id)
+                    .await;
                 if let Err(error) = result {
-                    tracing::debug!(%error, "guidance response output unavailable");
+                    eprintln!("app-server guidance response unavailable: {error}");
                 }
             }
         })
@@ -1058,6 +1058,8 @@ async fn run_turn(
         .or(ctx.default_model.clone());
     let (stream_tx, mut stream_rx) = crate::cli::chat_stream::stream_event_channel();
     let event_writer = writer.clone();
+    let event_state = state.clone();
+    let event_progress = incremental_state.clone();
     let event_thread_id = thread_id.clone();
     let event_turn_id = turn_id.clone();
     let event_task = tokio::spawn(async move {
@@ -1065,6 +1067,20 @@ async fn run_turn(
             let result = if action_id.is_some() && matches!(event, StreamEvent::ChatActionAdmitted)
             {
                 write_admitted(&event_writer, &event_thread_id, &event_turn_id).await
+            } else if matches!(
+                event,
+                StreamEvent::UserIntentApplied { .. } | StreamEvent::UserIntentReturned { .. }
+            ) {
+                let run_id = event_progress.run_id.lock().ok().and_then(|id| id.clone());
+                guidance::forward_disposition(
+                    &event_state,
+                    &event_writer,
+                    &event_thread_id,
+                    &event_turn_id,
+                    run_id.as_deref(),
+                    event,
+                )
+                .await
             } else {
                 write_stream_notification(&event_writer, event).await
             };

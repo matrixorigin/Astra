@@ -383,6 +383,54 @@ pub struct StreamAppliedUserIntent {
     pub content: String,
 }
 
+/// Parse one user-intent disposition after the caller has checked the root Run.
+pub fn parse_user_intent_disposition(
+    event: &Value,
+) -> Result<(StreamAppliedUserIntent, astra_turn_types::UserIntentStatus), &'static str> {
+    use astra_turn_types::UserIntentStatus;
+
+    let expected = match event.get("type").and_then(Value::as_str) {
+        Some("user_intent_applied") => UserIntentStatus::Applied,
+        Some("user_intent_returned") => UserIntentStatus::Returned,
+        _ => return Err("invalid disposition type"),
+    };
+    let status: UserIntentStatus =
+        serde_json::from_value(event.get("status").cloned().ok_or("missing status")?)
+            .map_err(|_| "invalid status")?;
+    if status != expected {
+        return Err("status disagrees with disposition type");
+    }
+    let intent_id = event
+        .get("intent_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("missing intent_id")?
+        .to_string();
+    let delivery =
+        serde_json::from_value(event.get("delivery").cloned().ok_or("missing delivery")?)
+            .map_err(|_| "invalid delivery")?;
+    let event_index = event
+        .get("event_index")
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or("invalid event_index")?;
+    let content = event
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or("missing content")?
+        .to_string();
+    Ok((
+        StreamAppliedUserIntent {
+            intent_id,
+            delivery,
+            event_index,
+            content,
+        },
+        status,
+    ))
+}
+
 impl ChatTurnSseAccum {
     /// An owner-stamped terminal observed for this physical stream's root.
     /// This is an observation, not proof of complete client-side settlement.
@@ -1314,56 +1362,14 @@ fn apply_one_event(
             if event_run_id.is_none() || event_run_id != accum.root_identity.run_id() {
                 return;
             }
-            let returned =
-                event.get("type").and_then(Value::as_str) == Some("user_intent_returned");
-            let parsed = (|| {
-                let status: astra_turn_types::UserIntentStatus =
-                    serde_json::from_value(event.get("status").cloned().ok_or("missing status")?)
-                        .map_err(|_| "invalid status")?;
-                let expected = if returned {
-                    astra_turn_types::UserIntentStatus::Returned
-                } else {
-                    astra_turn_types::UserIntentStatus::Applied
-                };
-                if status != expected {
-                    return Err("status disagrees with disposition type");
-                }
-                let intent_id = event
-                    .get("intent_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .ok_or("missing intent_id")?
-                    .to_string();
-                let delivery = serde_json::from_value(
-                    event.get("delivery").cloned().ok_or("missing delivery")?,
-                )
-                .map_err(|_| "invalid delivery")?;
-                let event_index = event
-                    .get("event_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|value| usize::try_from(value).ok())
-                    .ok_or("invalid event_index")?;
-                let content = event
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .ok_or("missing content")?
-                    .to_string();
-                Ok::<_, &'static str>(StreamAppliedUserIntent {
-                    intent_id,
-                    delivery,
-                    event_index,
-                    content,
-                })
-            })();
-            match parsed {
-                Ok(intent) if returned => {
+            match parse_user_intent_disposition(event) {
+                Ok((intent, astra_turn_types::UserIntentStatus::Returned)) => {
                     effects.push(SseRenderEffect::GuidanceDisposition {
                         intent,
                         status: astra_turn_types::UserIntentStatus::Returned,
                     });
                 }
-                Ok(intent) => {
+                Ok((intent, _)) => {
                     if let Some(existing) = accum
                         .applied_user_intents
                         .iter()

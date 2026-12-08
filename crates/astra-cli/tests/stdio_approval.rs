@@ -308,6 +308,9 @@ async fn observed_turn_recovers_guidance_binding_and_dispositions() {
                     assert_eq!(id, expected_action);
                     let events = [
                         json!({"type":"session_info","run_id":"recovered-run","session_id":"mock-session"}),
+                        json!({"type":"user_intent_applied","index":0,"run_id":"another-run",
+                            "intent_id":"foreign-intent","delivery":"guide_current_run","status":"applied",
+                            "event_index":6,"content":"Must not be projected"}),
                         json!({"type":"user_intent_applied","index":0,"run_id":"recovered-run",
                             "intent_id":applied_intent,"delivery":"guide_current_run","status":"applied",
                             "event_index":7,"content":"Recovered applied guidance"}),
@@ -2172,4 +2175,289 @@ async fn piped_prompt_without_approval_transport_fails_before_server_admission()
         "no model admission for an unsupported prompt sink"
     );
     assert!(!home.path().join("mock-output-astra-cli.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guidance_disposition_reconciles_an_uncertain_receipt() {
+    use astra_server_types::CHAT_ACTION_HEADER;
+    use axum::{
+        Json,
+        body::Body,
+        extract::Path,
+        http::{Response, StatusCode},
+        response::IntoResponse,
+        routing::{get, post},
+    };
+    use futures_util::stream;
+    use std::{convert::Infallible, sync::Arc};
+    use tokio::sync::{Mutex, Notify};
+
+    // Cover both event-before-response and event-after-response orderings.
+    for before_response in [true, false] {
+        let action = uuid::Uuid::new_v4().to_string();
+        let intent = uuid::Uuid::new_v4().to_string();
+        let event_ready = Arc::new(Notify::new());
+        let response_ready = Arc::new(Notify::new());
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let stream_intent = intent.clone();
+        let stream_event_ready = event_ready.clone();
+        let routes = common_routes()
+            .route("/chat/runs/{action}/stream", get(move |Path(id): Path<String>| {
+                let intent = stream_intent.clone();
+                let event_ready = stream_event_ready.clone();
+                async move {
+                    let output = stream::unfold((0u8, event_ready, intent), move |(state, event_ready, intent)| async move {
+                        match state {
+                            0 => Some((Ok::<_, Infallible>(format!("data: {}\n\n", json!({"type":"session_info","run_id":"recovered-run","session_id":"mock-session"}))), (1, event_ready, intent))),
+                            1 => {
+                                event_ready.notified().await;
+                                let (kind, status) = if before_response { ("user_intent_applied", "applied") } else { ("user_intent_returned", "returned") };
+                                let event = json!({"type":kind,"index":0,"run_id":"recovered-run","intent_id":intent,"delivery":"guide_current_run","status":status,"event_index":7,"content":"first"});
+                                Some((Ok(format!("data: {event}\n\n")), (2, event_ready, intent)))
+                            }
+                            _ => std::future::pending().await,
+                        }
+                    });
+                    Response::builder().status(200).header("content-type", "text/event-stream")
+                        .header(CHAT_ACTION_HEADER, id).body(Body::from_stream(output)).unwrap()
+                }
+            }))
+            .route("/chat/runs/recovered-run/intents", post({
+                let event_ready = event_ready.clone();
+                let response_ready = response_ready.clone();
+                let requests = requests.clone();
+                move |Json(body): Json<Value>| {
+                    let event_ready = event_ready.clone();
+                    let response_ready = response_ready.clone();
+                    let requests = requests.clone();
+                    async move {
+                        let count = { let mut requests = requests.lock().await; requests.push(body.clone()); requests.len() };
+                        if count == 1 {
+                            if before_response {
+                                event_ready.notify_one();
+                                response_ready.notified().await;
+                            }
+                            StatusCode::REQUEST_TIMEOUT.into_response()
+                        } else {
+                            Json(json!({"run_id":"recovered-run","intent_id":body["intent_id"],"status":"accepted_remote","duplicate":false,"event_index":9})).into_response()
+                        }
+                    }
+                }
+            }));
+        let mock = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+            .await
+            .unwrap();
+        let home = isolated_home();
+        let mut child = spawn_stdio(&mock, &home);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let scope = initialize_chat_action_scope(&mut stdin, &mut lines).await;
+        send(&mut stdin, 2, "turn/observe", json!({"threadId":"mock-session","actionId":action,"actionScope":scope,"admitted":true})).await;
+        until(&mut lines, |event| event["id"] == 2).await;
+        until(&mut lines, |event| {
+            event["method"] == "turn/status" && event["params"]["status"] == "connected"
+        })
+        .await;
+        send(
+            &mut stdin,
+            3,
+            "turn/guide",
+            json!({"threadId":"mock-session","turnId":action,"intentId":intent,"text":"  first  "}),
+        )
+        .await;
+
+        if before_response {
+            let applied = until(&mut lines, |event| {
+                event["method"] == "turn/userIntentApplied"
+            })
+            .await;
+            assert_eq!(applied["params"]["intentId"], intent);
+            response_ready.notify_one();
+            let receipt = until(&mut lines, |event| event["id"] == 3).await;
+            assert_eq!(receipt["result"]["status"], "accepted_remote");
+            assert_eq!(receipt["result"]["eventIndex"], 7);
+            assert!(receipt["result"]["duplicate"].is_null());
+        } else {
+            let response = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    let event: Value = serde_json::from_str(&line).unwrap();
+                    if event["id"] == 3 {
+                        break event;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(response["error"]["data"]["code"], "guidance_unconfirmed");
+            event_ready.notify_one();
+            let returned = until(&mut lines, |event| {
+                event["method"] == "turn/userIntentReturned"
+            })
+            .await;
+            assert_eq!(returned["params"]["intentId"], intent);
+        }
+        let next_intent = uuid::Uuid::new_v4().to_string();
+        send(&mut stdin, 4, "turn/guide", json!({"threadId":"mock-session","turnId":action,"intentId":next_intent,"text":"second"})).await;
+        let receipt = until(&mut lines, |event| event["id"] == 4).await;
+        assert_eq!(receipt["result"]["intentId"], next_intent);
+        assert_eq!(requests.lock().await.len(), 2);
+        child.kill().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observer_reports_invalid_disposition_and_continues() {
+    use astra_server_types::CHAT_ACTION_HEADER;
+    use axum::{extract::Path, response::IntoResponse, routing::get};
+    let action = uuid::Uuid::new_v4().to_string();
+    let intent = uuid::Uuid::new_v4().to_string();
+    let stream_intent = intent.clone();
+    let routes = common_routes().route("/chat/runs/{action}/stream", get(move |Path(id): Path<String>| {
+        let intent = stream_intent.clone();
+        async move {
+            let events = [
+                json!({"type":"session_info","run_id":"recovered-run","session_id":"mock-session"}),
+                json!({"type":"user_intent_applied","index":0,"run_id":"recovered-run",
+                    "intent_id":intent,"delivery":"guide_current_run","status":"returned",
+                    "event_index":-5,"content":null}),
+                json!({"type":"user_intent_applied","index":1,
+                    "intent_id":intent,"delivery":"guide_current_run","status":"applied",
+                    "event_index":6,"content":"missing run"}),
+                json!({"type":"user_intent_applied","index":2,"run_id":"recovered-run",
+                    "intent_id":intent,"delivery":"guide_current_run","status":"applied",
+                    "event_index":7,"content":"first"}),
+            ];
+            let body: String = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+            ([(CHAT_ACTION_HEADER, id.as_str())], body).into_response()
+        }
+    }));
+    let mock = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+        .await
+        .unwrap();
+    let home = isolated_home();
+    let mut child = spawn_stdio(&mock, &home);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let scope = initialize_chat_action_scope(&mut stdin, &mut lines).await;
+    send(
+        &mut stdin,
+        2,
+        "turn/observe",
+        json!({"threadId":"mock-session","actionId":action,"actionScope":scope,"admitted":true}),
+    )
+    .await;
+    until(&mut lines, |event| event["id"] == 2).await;
+    let problem = until(&mut lines, |event| {
+        assert_ne!(
+            event["method"], "turn/userIntentApplied",
+            "malformed fact must not be forwarded"
+        );
+        event["method"] == "turn/status" && event["params"]["status"] == "unconfirmed"
+    })
+    .await;
+    assert!(
+        problem["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid guidance")
+    );
+    let applied = until(&mut lines, |event| {
+        event["method"] == "turn/userIntentApplied"
+    })
+    .await;
+    assert_eq!(applied["params"]["intentId"], intent);
+    assert_eq!(applied["params"]["status"], "applied");
+    assert_eq!(applied["params"]["eventIndex"], 7);
+    child.kill().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_disposition_reconciles_unconfirmed_guidance() {
+    use axum::{Json, http::StatusCode, response::IntoResponse, routing::post};
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let routes = common_routes().route("/chat/runs/mock-run-agent-root/intents", post({
+        let requests = requests.clone();
+        move |Json(body): Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                let count = { let mut requests = requests.lock().await; requests.push(body.clone()); requests.len() };
+                if count == 1 {
+                    StatusCode::REQUEST_TIMEOUT.into_response()
+                } else {
+                    Json(json!({"run_id":"mock-run-agent-root","intent_id":body["intent_id"],"status":"accepted_remote","duplicate":false,"event_index":9})).into_response()
+                }
+            }
+        }
+    }));
+    let mock = MockLlmServer::start_with_held_orchestration_and_routes(
+        MockScenario::AgentThenComplete,
+        false,
+        routes,
+    )
+    .await
+    .unwrap();
+    let home = isolated_home();
+    let mut child = spawn_stdio(&mock, &home);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    send(&mut stdin, 1, "initialize", json!({})).await;
+    until(&mut lines, |event| event["id"] == 1).await;
+    send(&mut stdin, 2, "thread/start", json!({})).await;
+    let thread =
+        until(&mut lines, |event| event["id"] == 2).await["result"]["thread"]["id"].clone();
+    send(
+        &mut stdin,
+        3,
+        "turn/start",
+        json!({"threadId":thread,"input":[{"type":"text","text":"Do the work."}]}),
+    )
+    .await;
+    let turn = until(&mut lines, |event| event["id"] == 3).await["result"]["turn"]["id"].clone();
+    until(&mut lines, |event| {
+        event["method"] == "turn/runtimeFeedback"
+    })
+    .await;
+    let intent = uuid::Uuid::new_v4().to_string();
+    send(
+        &mut stdin,
+        4,
+        "turn/guide",
+        json!({"threadId":thread,"turnId":turn,"intentId":intent,"text":"first"}),
+    )
+    .await;
+    let failure = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let event: Value = serde_json::from_str(&line).unwrap();
+            if event["id"] == 4 {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(failure["error"]["data"]["code"], "guidance_unconfirmed");
+    mock.send_held_stream_event(json!({"type":"user_intent_applied","run_id":"mock-run-agent-root",
+        "intent_id":intent,"delivery":"guide_current_run","status":"applied","event_index":7,"content":"first"}));
+    let applied = until(&mut lines, |event| {
+        event["method"] == "turn/userIntentApplied"
+    })
+    .await;
+    assert_eq!(applied["params"]["intentId"], intent);
+    let next = uuid::Uuid::new_v4().to_string();
+    send(
+        &mut stdin,
+        5,
+        "turn/guide",
+        json!({"threadId":thread,"turnId":turn,"intentId":next,"text":"second"}),
+    )
+    .await;
+    let receipt = until(&mut lines, |event| event["id"] == 5).await;
+    assert_eq!(receipt["result"]["intentId"], next);
+    assert_eq!(requests.lock().await.len(), 2);
+    child.kill().await.unwrap();
 }
