@@ -21,12 +21,18 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+pub(crate) fn backend_service_key() -> Option<String> {
+    std::env::var(SERVICE_KEY_ENV)
+        .ok()
+        .filter(|key| !key.is_empty())
+}
+
 pub(super) fn check_service_auth(
     headers: &HeaderMap,
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
-    let expected = match std::env::var(SERVICE_KEY_ENV) {
-        Ok(k) if !k.is_empty() => k,
-        _ => {
+    let expected = match backend_service_key() {
+        Some(key) => key,
+        None => {
             return Err(error_response(
                 StatusCode::FORBIDDEN,
                 "service endpoint not configured (ASTRA_BACKEND_SERVICE_KEY not set)",

@@ -2278,15 +2278,16 @@ async fn execute_cli_command_impl(
                     let username = prompt_or("Username", None)?;
                     let password = prompt_password_masked("Password", None)?;
                     do_login(api, profile.as_deref(), &username, &password).await?;
-                } else {
-                    crate::cli::auth_flow::browser_login(
-                        api,
-                        profile.as_deref(),
-                        method,
-                        crate::cli::auth_flow::terminal_login_observer(),
-                        true,
-                    )
-                    .await?;
+                } else if let Some(warning) = crate::cli::auth_flow::browser_login(
+                    api,
+                    profile.as_deref(),
+                    method,
+                    crate::cli::auth_flow::terminal_login_observer(),
+                    true,
+                )
+                .await?
+                {
+                    eprintln!("{warning}");
                 }
             }
             eprintln!(

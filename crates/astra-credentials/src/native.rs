@@ -838,6 +838,17 @@ pub struct TokenResponse {
     pub expires_in: i64,
     pub token_type: String,
     pub id_token: Option<String>,
+    pub scope: Option<String>,
+}
+
+impl TokenResponse {
+    pub fn grants_offline_access(&self) -> bool {
+        self.scope.as_deref().is_some_and(|scopes| {
+            scopes
+                .split_ascii_whitespace()
+                .any(|s| s == "offline_access")
+        })
+    }
 }
 
 pub async fn bounded_json<T: serde::de::DeserializeOwned>(

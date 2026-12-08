@@ -43,6 +43,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use astra_server_types::edge_ws_protocol::ManagedEdgeRegistration;
+
 use crate::token_renewal::{
     parse_moi_token_claims, read_valid_file_token, same_moi_identity, should_persist_proven,
     token_file_needs_permission_repair, write_token_atomic,
@@ -81,6 +83,7 @@ pub struct TokenManager {
     token_file: PathBuf,
     /// Wakes the persistence-retry consumer when the state becomes dirty.
     persist_notify: tokio::sync::Notify,
+    renewals: tokio::sync::watch::Sender<Option<ManagedEdgeRegistration>>,
 }
 
 impl std::fmt::Debug for TokenManager {
@@ -103,12 +106,19 @@ impl TokenManager {
             }),
             token_file,
             persist_notify: tokio::sync::Notify::new(),
+            renewals: tokio::sync::watch::channel(None).0,
         })
     }
 
     /// The token to use for a new connection attempt / renewal request.
     pub async fn snapshot(&self) -> String {
         self.state.lock().await.current.clone()
+    }
+
+    pub fn subscribe_renewals(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<ManagedEdgeRegistration>> {
+        self.renewals.subscribe()
     }
 
     /// A connection authenticated successfully with `proven`. Heal the token
@@ -186,6 +196,9 @@ impl TokenManager {
         // has not observed AuthOk yet.
         state.proven = Some(new_token.clone());
         state.current = new_token;
+        let _ = self
+            .renewals
+            .send(Some(ManagedEdgeRegistration::new(state.current.clone())));
         if let Err(error) = write_token_atomic(&self.token_file, &state.current) {
             tracing::warn!(
                 target: "astra.edge",

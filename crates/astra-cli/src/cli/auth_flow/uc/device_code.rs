@@ -1,10 +1,9 @@
+use super::TOKEN_UNCONFIRMED;
 use astra_credentials::native::{self, Environment, NativeStore, TokenResponse};
 use astra_services::auth::uc::UcDiscovery;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -12,7 +11,6 @@ use tokio::time::Instant;
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const EXPIRED: &str = "Device sign-in expired. Run `astra login --device-code` to start again.";
 const MAX_WAIT_SECS: u64 = 600;
-const TOKEN_UNCONFIRMED: &str = "The device sign-in outcome could not be confirmed. No local session was changed. Start a new sign-in request; the previous grant will not be retried.";
 const STOPPED: &str = "Device sign-in stopped. No local session was changed.";
 
 // Deliberately not Debug: the grant secret must never be rendered or logged.
@@ -94,11 +92,6 @@ async fn authorization_response(
     Ok(grant)
 }
 
-#[derive(Deserialize)]
-struct OAuthError {
-    error: String,
-}
-
 struct PollPolicy {
     interval: Duration,
     delay: Duration,
@@ -158,53 +151,33 @@ async fn exchange(
     };
     let status = response.status();
     if status.is_success() {
-        return native::bounded_json(response)
+        return super::read_login_tokens(response)
             .await
-            .map(PollResponse::Tokens)
-            .map_err(|_| TOKEN_UNCONFIRMED.into());
+            .map(PollResponse::Tokens);
     }
     // A proxy or issuer can fail after consuming the grant. A status alone
     // cannot prove that it is safe to send the same grant again.
-    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+    if !status.is_client_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return Err(TOKEN_UNCONFIRMED.into());
     }
-    let error: OAuthError = native::bounded_json(response)
+    let error: super::OAuthError = native::bounded_json(response)
         .await
         .map_err(|_| TOKEN_UNCONFIRMED.to_string())?;
     match error.error.as_str() {
         "authorization_pending" => Ok(PollResponse::Pending),
         "slow_down" => Ok(PollResponse::SlowDown),
-        "temporarily_unavailable" => Err(TOKEN_UNCONFIRMED.into()),
         "access_denied" => Err("Device sign-in was denied. No local session was changed.".into()),
         "expired_token" => Err(EXPIRED.into()),
-        _ => Err("UC rejected device sign-in. Start again; no local session was changed.".into()),
-    }
-}
-
-async fn settle_in_flight<F>(
-    mut request: Pin<&mut F>,
-    interrupt: &mut super::LoginInterrupt,
-    mut stopped: bool,
-) -> (bool, Result<PollResponse, String>)
-where
-    F: Future<Output = Result<PollResponse, String>>,
-{
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let result = if stopped {
-        tokio::time::timeout_at(deadline, &mut request).await
-    } else {
-        tokio::select! {
-            result = tokio::time::timeout_at(deadline, &mut request) => result,
-            _ = interrupt.recv() => {
-                stopped = true;
-                tokio::time::timeout_at(deadline, &mut request).await
-            }
+        "invalid_request"
+        | "invalid_client"
+        | "invalid_grant"
+        | "unauthorized_client"
+        | "unsupported_grant_type"
+        | "invalid_scope" => {
+            Err("UC rejected device sign-in. Start again; no local session was changed.".into())
         }
-    };
-    (
-        stopped,
-        result.unwrap_or_else(|_| Err(TOKEN_UNCONFIRMED.into())),
-    )
+        _ => Err(TOKEN_UNCONFIRMED.into()),
+    }
 }
 
 async fn poll(
@@ -247,18 +220,23 @@ async fn poll(
             biased;
             _ = interrupt.recv() => {
                 if !started.load(Ordering::SeqCst) { return Err(STOPPED.into()); }
-                settle_in_flight(request.as_mut(), interrupt, true).await
+                super::settle_in_flight(request.as_mut(), interrupt, true).await
             },
             _ = tokio::time::sleep_until(deadline) => {
                 if !started.load(Ordering::SeqCst) { return Err(grant.deadline_error()); }
-                settle_in_flight(request.as_mut(), interrupt, false).await
+                super::settle_in_flight(request.as_mut(), interrupt, false).await
             },
             result = &mut request => (false, result),
         };
         let response = response?;
         if stopped {
             if let PollResponse::Tokens(tokens) = response {
-                super::revoke_new_session(environment, &tokens.refresh_token).await;
+                return Err(super::unpublished_login_error(
+                    environment,
+                    &tokens.refresh_token,
+                    STOPPED.into(),
+                )
+                .await);
             }
             return Err(STOPPED.into());
         }
@@ -278,7 +256,13 @@ pub(crate) async fn login_device_code(
     let store = NativeStore::new()?;
     store.prepare_for_login()?;
     let mut interrupt = super::LoginInterrupt::new()?;
-    let (client, environment, endpoint) = tokio::select! {
+    let super::LoginDiscovery {
+        client,
+        environment,
+        device_endpoint: endpoint,
+        scope,
+        offline_access,
+    } = tokio::select! {
         result = super::discover_environment(api, &discovery) => result?,
         _ = interrupt.recv() => {
             return Err("Device sign-in stopped. No local session was changed.".into());
@@ -302,7 +286,7 @@ pub(crate) async fn login_device_code(
             .post(endpoint)
             .form(&[
                 ("client_id", "astra-cli"),
-                ("scope", discovery.scope.as_str()),
+                ("scope", scope.as_str()),
                 ("nonce", nonce.as_str()),
                 ("code_challenge", challenge.as_str()),
                 ("code_challenge_method", "S256"),
@@ -336,26 +320,24 @@ pub(crate) async fn login_device_code(
     eprintln!(
         "Authorization approved. Preparing sign-in. Credential lock waiting can be cancelled with Ctrl+C; once commit starts, please wait for it to settle."
     );
-    let preparation = tokio::time::timeout(
-        Duration::from_secs(60),
-        super::prepare(&client, &environment, &tokens, &nonce),
-    );
-    let prepared = tokio::select! {
-        biased;
-        _ = interrupt.recv() => Err("Device sign-in stopped before credential publication. No local session was changed.".into()),
-        result = preparation => result
-            .map_err(|_| "UC product sign-in timed out".to_string())
-            .and_then(|result| result),
-    };
-    let (session, bootstrap) = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            super::revoke_new_session(&environment, &tokens.refresh_token).await;
-            return Err(error);
-        }
-    };
-    let (session, bootstrap) =
-        super::publish_prepared_login(&store, session, bootstrap, &mut interrupt).await?;
+    let (session, bootstrap) = super::prepare_received_tokens(
+        &client,
+        &environment,
+        &tokens,
+        &nonce,
+        offline_access,
+        Instant::now() + Duration::from_secs(60),
+        &mut interrupt,
+    )
+    .await?;
+    let super::PublishedLogin {
+        session,
+        bootstrap,
+        warning,
+    } = super::publish_prepared_login(&store, session, bootstrap, &mut interrupt).await?;
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
     if let Err(error) =
         super::choose_workspace(&store, &session, bootstrap, None, &mut interrupt).await
     {

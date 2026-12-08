@@ -1128,19 +1128,17 @@ pub struct RuntimeCapabilitySkillCatalogSnapshotRequest {
     pub skills: Vec<serde_json::Value>,
 }
 
-/// Request-scoped provider authorization exposed to each bash subprocess on
-/// the provider-selected Edge executor. It is never persisted, logged, or
-/// merged into tool arguments.
-#[derive(Clone, PartialEq, Eq)]
+/// Live Bash dispatch requirements. The Product key exists only after this
+/// invocation passes the synchronous MOI callback.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeProcessAuthorizationContext {
-    pub authorization: String,
+    pub managed_workspace_id: String,
+    pub actor_edge_user_id: String,
 }
 
-impl std::fmt::Debug for RuntimeProcessAuthorizationContext {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RuntimeProcessAuthorizationContext")
-            .field("authorization_present", &!self.authorization.is_empty())
-            .finish()
+impl RuntimeProcessAuthorizationContext {
+    pub fn executor_belongs_to_actor(&self, edge_owner_user_id: &str) -> bool {
+        self.actor_edge_user_id == edge_owner_user_id
     }
 }
 

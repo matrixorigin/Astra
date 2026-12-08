@@ -1192,7 +1192,7 @@ pub struct RuntimeToolExecutor {
     auxiliary_event_writer: Option<Arc<dyn crate::TurnAuxiliaryEventWriter>>,
     /// Tool names explicitly admitted for edge dispatch (bypass capability check).
     edge_admitted_tools: HashSet<String>,
-    /// Provider authorization injected only into Edge bash subprocesses.
+    /// Live authorization requirements for MOI Bash.
     runtime_process_authorization:
         Option<Arc<astra_services::runs::RuntimeProcessAuthorizationContext>>,
     /// Provider-owned live authorization callback for the selected Edge.
@@ -3400,7 +3400,12 @@ impl RuntimeToolExecutor {
                     "the selected provider Runner cannot enforce protected-write approval".into(),
                 );
             }
-            if self.runtime_process_authorization.is_some()
+            if self
+                .runtime_process_authorization
+                .as_ref()
+                .is_some_and(|authorization| {
+                    authorization.executor_belongs_to_actor(&connection_user_id)
+                })
                 && !astra_server_types::edge_ws_protocol::supports_runtime_process_authorization(
                     registration.capabilities.as_ref(),
                 )
@@ -7917,7 +7922,8 @@ pub(crate) mod tests {
     fn process_authorization_is_attached_only_to_bash() {
         let (exec, _dir) = test_executor();
         let context = Arc::new(astra_services::runs::RuntimeProcessAuthorizationContext {
-            authorization: "Bearer request-scoped".to_string(),
+            managed_workspace_id: "workspace-a".into(),
+            actor_edge_user_id: "runner-owner".into(),
         });
         let exec = exec.with_runtime_process_authorization(Some(context));
 

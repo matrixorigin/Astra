@@ -95,6 +95,10 @@ const REAUTHENTICATION_PROOF_TTL_SECONDS: i64 = 300;
 const AUTH_PASSWORD_MAX_BYTES: usize = 72;
 const USER_TOKEN_PURPOSE_EDGE_REGISTRATION: &str = "edge_registration";
 
+fn moi_edge_user_id(subject: &str) -> String {
+    format!("external_authorized:moi:{subject}")
+}
+
 /// Claims carried by a `moi-user-token-v1` token minted by moi-core /
 /// moi-backend (`UserTokenSigner`). Field semantics mirror the Go struct.
 #[derive(Debug, Deserialize)]
@@ -611,6 +615,25 @@ pub trait AuthService: Send + Sync {
         Ok(EdgeTokenBinding::NotEdgeToken)
     }
 
+    /// Validate a replacement credential locally for the same authenticated
+    /// managed socket. MOI rechecks revocation and current registration before
+    /// releasing an invocation's Product credential.
+    fn matches_managed_registration_renewal(
+        &self,
+        _token: &str,
+        _subject: &str,
+        _workspace_id: &str,
+        _edge_agent_id: &str,
+    ) -> bool {
+        false
+    }
+
+    /// Provider callbacks carrying Edge registration credentials must use the
+    /// MOI control-plane gateway configured to verify those registrations.
+    fn is_trusted_moi_executor_dispatch_endpoint(&self, _endpoint: &str) -> bool {
+        false
+    }
+
     /// List catalog for an authorized-request principal (edge-JWT) using scope and subject
     /// directly, without a session handle.
     async fn external_catalog_by_scope(
@@ -732,6 +755,27 @@ pub enum ExecutionAuthenticationProvenance {
 }
 
 impl ExecutionAuthenticationProvenance {
+    /// The MOI service can supply its own signed run and capability descriptors.
+    /// MOI Edge registrations and locally verified runtime tokens cannot do so.
+    pub fn moi_service_workspace_and_edge_user(&self) -> Option<(&str, String)> {
+        match self {
+            Self::ProviderRequest {
+                provider_id,
+                external_subject,
+                provider_scope_id,
+                request_authorization_id,
+                ..
+            } if provider_id == "moi"
+                && request_authorization_id
+                    .strip_prefix(PROVIDER_REQUEST_TOKEN_PREFIX)
+                    .is_some_and(|suffix| suffix.starts_with(":moi:")) =>
+            {
+                Some((provider_scope_id, moi_edge_user_id(external_subject)))
+            }
+            _ => None,
+        }
+    }
+
     pub fn user_id(&self) -> &str {
         match self {
             Self::LocalSession { user_id, .. }
@@ -1459,7 +1503,7 @@ impl DatabaseAuthService {
         } else {
             format!("{MOI_USER_TOKEN_PREFIX}:jti:{}", claims.jti)
         };
-        let user_id = format!("external_authorized:moi:{}", claims.sub);
+        let user_id = moi_edge_user_id(&claims.sub);
         Ok(AuthPrincipal::from_provider_request(
             AuthUserRecord {
                 user_id,
@@ -2396,6 +2440,47 @@ impl AuthService for DatabaseAuthService {
         })
     }
 
+    fn matches_managed_registration_renewal(
+        &self,
+        token: &str,
+        subject: &str,
+        workspace_id: &str,
+        edge_agent_id: &str,
+    ) -> bool {
+        self.edge_token_auth.as_ref().is_some_and(|configuration| {
+            verify_user_token(&configuration.key, token).is_ok_and(|claims| {
+                claims.purpose == USER_TOKEN_PURPOSE_EDGE_REGISTRATION
+                    && claims.sub == subject
+                    && claims.workspace_id == workspace_id
+                    && claims.edge_agent_id == edge_agent_id
+            })
+        })
+    }
+
+    fn is_trusted_moi_executor_dispatch_endpoint(&self, endpoint: &str) -> bool {
+        const EDGE_TOKEN_CHECK_PATH: &str = "/api/v1/astra/edge-tokens/check";
+        const EXECUTOR_DISPATCH_PATH: &str = "/api/v1/runtime-executors/authorize";
+
+        let Some(configuration) = self.edge_token_auth.as_ref() else {
+            return false;
+        };
+        let (Ok(check), Ok(dispatch)) = (
+            reqwest::Url::parse(&configuration.check_endpoint),
+            reqwest::Url::parse(endpoint),
+        ) else {
+            return false;
+        };
+        let Some(prefix) = check.path().strip_suffix(EDGE_TOKEN_CHECK_PATH) else {
+            return false;
+        };
+        matches!(dispatch.scheme(), "http" | "https")
+            && dispatch.origin() == check.origin()
+            && dispatch.path().strip_suffix(EXECUTOR_DISPATCH_PATH) == Some(prefix)
+            && dispatch.username().is_empty()
+            && dispatch.password().is_none()
+            && dispatch.fragment().is_none()
+    }
+
     async fn external_catalog_by_scope(
         &self,
         principal: &AuthPrincipal,
@@ -2897,6 +2982,46 @@ mod tests {
         };
         assert_eq!(context.provider_scope_id, "workspace-1");
         assert_eq!(context.edge_agent_id.as_deref(), Some("edge-1"));
+    }
+
+    #[test]
+    fn managed_registration_renewal_matches_the_original_socket_scope() {
+        let service = edge_provider_service_with_revocation("http://127.0.0.1:1/check".into());
+        let token = edge_registration_token();
+        assert!(service.matches_managed_registration_renewal(
+            &token,
+            "moi-user-1",
+            "workspace-1",
+            "edge-1"
+        ));
+        assert!(!service.matches_managed_registration_renewal(
+            &token,
+            "moi-user-2",
+            "workspace-1",
+            "edge-1"
+        ));
+        assert!(!service.matches_managed_registration_renewal(
+            &token,
+            "moi-user-1",
+            "workspace-2",
+            "edge-1"
+        ));
+        assert!(!service.matches_managed_registration_renewal(
+            &token,
+            "moi-user-1",
+            "workspace-1",
+            "edge-2"
+        ));
+        let expired = mint_user_token(
+            TEST_EDGE_TOKEN_HMAC_KEY,
+            &edge_registration_claims(Utc::now().timestamp() - 7200),
+        );
+        assert!(!service.matches_managed_registration_renewal(
+            &expired,
+            "moi-user-1",
+            "workspace-1",
+            "edge-1"
+        ));
     }
 
     #[tokio::test]

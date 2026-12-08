@@ -82,9 +82,8 @@ pub enum CapacityRpcFailure {
 pub use astra_turn_types::ToolInvocationIdentity;
 use astra_turn_types::{ProviderStageInput, ProviderStageInputAck};
 
-/// Edge can inject request-scoped provider authorization into one bash
-/// subprocess without receiving file-transfer metadata or bytes.
-pub const RUNTIME_PROCESS_AUTHORIZATION_V1_CAPABILITY: &str = "runtime_process_authorization_v1";
+/// Edge can inject MOI Product credentials into one Bash subprocess.
+pub const RUNTIME_PROCESS_AUTHORIZATION_V2_CAPABILITY: &str = "runtime_process_authorization_v2";
 pub const PROTECTED_BASH_WRITE_V1_CAPABILITY: &str = "protected_bash_write_v1";
 
 pub fn supports_protected_bash_write(capabilities: Option<&Value>) -> bool {
@@ -101,7 +100,7 @@ pub const W3C_TRACE_CONTEXT_V1_CAPABILITY: &str = "w3c_trace_context_v1";
 /// admission, and dispatch so an incompatible Edge cannot be offered Bash and
 /// rejected only after the model selects it.
 pub fn supports_runtime_process_authorization(capabilities: Option<&Value>) -> bool {
-    protocol_capability(capabilities, RUNTIME_PROCESS_AUTHORIZATION_V1_CAPABILITY)
+    protocol_capability(capabilities, RUNTIME_PROCESS_AUTHORIZATION_V2_CAPABILITY)
 }
 
 /// Whether this connected edge can decode a W3C carrier on `ToolRequest`.
@@ -139,6 +138,10 @@ pub fn runtime_process_authorization_applies_to_tool(tool: &str) -> bool {
     tool == "bash"
 }
 
+pub fn is_moi_managed_executor(executor_id: &str) -> bool {
+    executor_id.starts_with("runner-") || executor_id.starts_with("sbx-")
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -146,14 +149,55 @@ fn is_false(value: &bool) -> bool {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeProcessAuthorizationContext {
-    pub authorization: String,
+    pub product_api_key: String,
+    /// External runners get the complete connection from MOI. Managed
+    /// sandboxes use the connection set by their provisioner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_connection: Option<RuntimeProductConnection>,
+}
+
+impl RuntimeProcessAuthorizationContext {
+    pub fn valid_product_api_key(api_key: &str) -> bool {
+        !api_key.is_empty()
+            && !api_key
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeProductConnection {
+    pub endpoint: String,
+    pub workspace_id: String,
 }
 
 impl std::fmt::Debug for RuntimeProcessAuthorizationContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RuntimeProcessAuthorizationContext")
-            .field("authorization_present", &!self.authorization.is_empty())
+            .field("product_api_key_present", &!self.product_api_key.is_empty())
             .finish()
+    }
+}
+
+/// The current registration credential for an authenticated MOI managed socket.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ManagedEdgeRegistration(String);
+
+impl ManagedEdgeRegistration {
+    pub fn new(token: String) -> Self {
+        Self(token)
+    }
+
+    pub fn token(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ManagedEdgeRegistration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ManagedEdgeRegistration([redacted])")
     }
 }
 
@@ -192,8 +236,7 @@ pub const EDGE_RECEIVE_IDLE_SECS: u64 = EDGE_HEARTBEAT_INTERVAL_SECS * 3;
 pub enum EdgeClientMessage {
     /// Declare the authenticated edge agent's identity and capabilities.
     ///
-    /// HTTP authentication is completed before the WebSocket upgrade; secrets
-    /// must never be repeated in an application frame.
+    /// The initial authentication credential is sent in the HTTP upgrade.
     #[serde(rename = "edge_auth")]
     Auth {
         edge_agent_id: String,
@@ -208,6 +251,12 @@ pub enum EdgeClientMessage {
         workspace_dir: Option<String>,
         #[serde(default)]
         capabilities: Option<Value>,
+    },
+
+    /// Replace the registration credential on this already authenticated socket.
+    #[serde(rename = "edge_managed_registration_renewed")]
+    ManagedRegistrationRenewed {
+        registration: ManagedEdgeRegistration,
     },
 
     /// Tool execution result from the edge.
@@ -375,7 +424,7 @@ pub enum EdgeServerMessage {
         /// Exact user-approved protected write for this Bash invocation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approved_bash_write: Option<Box<astra_turn_types::ApprovedBashWrite>>,
-        /// Opaque provider authorization injected only for this bash call.
+        /// Process context delivered only for this live Bash call.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         runtime_process_authorization: Option<Box<RuntimeProcessAuthorizationContext>>,
         /// Non-secret replay fence. A request that requires process
@@ -755,7 +804,11 @@ mod tests {
             tool: "bash".into(),
             args: json!({"command": "moi-cli file list"}),
             runtime_process_authorization: Some(Box::new(RuntimeProcessAuthorizationContext {
-                authorization: "Bearer runtime-grant".into(),
+                product_api_key: "fixture-product-key".into(),
+                product_connection: Some(RuntimeProductConnection {
+                    endpoint: "https://product.example/gateway/newmoi".into(),
+                    workspace_id: "workspace-a".into(),
+                }),
             })),
             runtime_process_authorization_required: true,
             timeout_secs: Some(120),
@@ -767,7 +820,7 @@ mod tests {
             tracestate: None,
         };
 
-        assert!(!format!("{msg:?}").contains("runtime-grant"));
+        assert!(!format!("{msg:?}").contains("fixture-product-key"));
         let encoded = serde_json::to_string(&msg).unwrap();
         let decoded: EdgeServerMessage = serde_json::from_str(&encoded).unwrap();
         match decoded {
@@ -775,25 +828,33 @@ mod tests {
                 runtime_process_authorization: Some(context),
                 runtime_process_authorization_required: true,
                 ..
-            } => assert_eq!(context.authorization, "Bearer runtime-grant"),
+            } => {
+                assert_eq!(context.product_api_key, "fixture-product-key");
+                let connection = context.product_connection.unwrap();
+                assert_eq!(
+                    connection.endpoint,
+                    "https://product.example/gateway/newmoi"
+                );
+                assert_eq!(connection.workspace_id, "workspace-a");
+            }
             other => panic!("expected tool request with process authorization, got {other:?}"),
         }
     }
 
     #[test]
-    fn process_authorization_support_requires_explicit_v1_advertisement() {
+    fn process_authorization_support_requires_explicit_v2_advertisement() {
         assert!(!supports_runtime_process_authorization(None));
         assert!(!supports_runtime_process_authorization(Some(&json!({
             "protocol_capabilities": {}
         }))));
         assert!(!supports_runtime_process_authorization(Some(&json!({
             "protocol_capabilities": {
-                "runtime_process_authorization_v1": false
+                "runtime_process_authorization_v2": false
             }
         }))));
         assert!(supports_runtime_process_authorization(Some(&json!({
             "protocol_capabilities": {
-                "runtime_process_authorization_v1": true
+                "runtime_process_authorization_v2": true
             }
         }))));
     }

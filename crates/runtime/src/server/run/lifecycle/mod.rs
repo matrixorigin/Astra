@@ -9120,13 +9120,27 @@ impl AgenticRunLifecycleService {
             .map_err(|detail| {
                 error_response_coded(StatusCode::BAD_REQUEST, detail, "edge_runtime_auth_invalid")
             })?;
-        Self::runtime_edge_dispatch_authorization_context(request).map_err(|detail| {
-            error_response_coded(
+        let edge_authorization = Self::runtime_edge_dispatch_authorization_context(request)
+            .map_err(|detail| {
+                error_response_coded(
+                    StatusCode::BAD_REQUEST,
+                    detail,
+                    "runtime_executor_authorization_invalid",
+                )
+            })?;
+        if runtime_process_authorization.is_some()
+            && edge_authorization.as_ref().is_none_or(|authorization| {
+                !self
+                    .auth_service
+                    .is_trusted_moi_executor_dispatch_endpoint(&authorization.endpoint_url)
+            })
+        {
+            return Err(error_response_coded(
                 StatusCode::BAD_REQUEST,
-                detail,
+                "managed Bash requires the configured MOI executor authorization endpoint",
                 "runtime_executor_authorization_invalid",
-            )
-        })?;
+            ));
+        }
         // Parse malformed controls at the request boundary. When a caller
         // explicitly supplied thinking, validate it against the already
         // admitted Offering before inference; an absent field preserves the
@@ -9198,8 +9212,13 @@ impl AgenticRunLifecycleService {
                 }
             }
         }
-        if runtime_process_authorization.is_some() {
-            self.validate_runtime_process_authorization_executor(request)
+        if let Some(authorization) = runtime_process_authorization.as_deref()
+            && request_constraints
+                .allowed_tools
+                .as_ref()
+                .is_none_or(|tools| tools.contains("bash"))
+        {
+            self.validate_runtime_process_authorization_executor(request, authorization)
                 .await?;
         }
         Ok(request_constraints)
@@ -9243,24 +9262,37 @@ impl AgenticRunLifecycleService {
                     .to_string(),
             );
         }
-        executor
+        let executor_id = executor
             .executor_id
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| "runtime process authorization requires executor_id".to_string())?;
-        // Ledger callbacks execute under the CLI's local permission owner.
-        // Only a remote WebSocket executor receives the process grant.
+        // Ledger callbacks execute with the CLI's local permission owner.
         if edge_ledger {
             return Ok(None);
         }
-        let auth = request
+        request
             .runtime_auth
             .as_ref()
             .ok_or_else(|| "runtime process authorization requires runtime_auth".to_string())?;
+        if !astra_server_types::edge_ws_protocol::is_moi_managed_executor(executor_id)
+            || executor.transport
+                != Some(astra_services::runs::ToolTransportKindRequest::EdgeWsAuthorized)
+        {
+            return Ok(None);
+        }
+        let Some((managed_workspace_id, actor_edge_user_id)) = request
+            .execution_authentication
+            .as_ref()
+            .and_then(|identity| identity.moi_service_workspace_and_edge_user())
+        else {
+            return Ok(None);
+        };
         Ok(Some(Arc::new(
             astra_services::runs::RuntimeProcessAuthorizationContext {
-                authorization: auth.authorization.clone(),
+                managed_workspace_id: managed_workspace_id.to_owned(),
+                actor_edge_user_id,
             },
         )))
     }
@@ -9272,6 +9304,7 @@ impl AgenticRunLifecycleService {
     async fn validate_runtime_process_authorization_executor(
         &self,
         request: &ChatRequestData,
+        authorization: &astra_services::runs::RuntimeProcessAuthorizationContext,
     ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
         let executor_id = request
             .executor_binding
@@ -9280,10 +9313,7 @@ impl AgenticRunLifecycleService {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .expect("process authorization validation requires a selected executor");
-        let workspace_id = request
-            .provider_run_owner
-            .as_ref()
-            .map(|owner| owner.provider_scope_id.as_str());
+        let workspace_id = Some(authorization.managed_workspace_id.as_str());
         let executor_unavailable = || {
             error_response_coded(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -9293,22 +9323,21 @@ impl AgenticRunLifecycleService {
         };
 
         let local_edge = self.edge_connection_pool.as_ref().and_then(|pool| {
-            request
-                .provider_run_owner
-                .as_ref()
-                .map_or_else(
-                    || pool.find_edge_by_agent_id(executor_id, workspace_id),
-                    |owner| pool.find_provider_edge(executor_id, owner),
-                )
-                .map(|(_, edge)| edge)
+            pool.find_provider_edge(
+                executor_id,
+                &astra_turn_types::ProviderRunOwner {
+                    provider_id: "moi".into(),
+                    provider_scope_id: authorization.managed_workspace_id.clone(),
+                },
+            )
         });
-        let capabilities = if let Some(edge) = local_edge {
-            edge.capabilities
+        let (edge_user_id, capabilities) = if let Some((owner, edge)) = local_edge {
+            (owner, edge.capabilities)
         } else {
             let Some(registry) = self.edge_registry_service.as_ref() else {
                 return Err(executor_unavailable());
             };
-            registry
+            let registration = registry
                 .find_by_agent_id_and_workspace(executor_id, workspace_id)
                 .await
                 .map_err(|error| {
@@ -9327,13 +9356,15 @@ impl AgenticRunLifecycleService {
                         "runtime_executor_capability_unavailable",
                     )
                 })?
-                .ok_or_else(executor_unavailable)?
-                .capabilities
+                .ok_or_else(executor_unavailable)?;
+            (registration.user_id, registration.capabilities)
         };
 
-        if !astra_server_types::edge_ws_protocol::supports_runtime_process_authorization(
-            capabilities.as_ref(),
-        ) {
+        if authorization.executor_belongs_to_actor(&edge_user_id)
+            && !astra_server_types::edge_ws_protocol::supports_runtime_process_authorization(
+                capabilities.as_ref(),
+            )
+        {
             return Err(error_response_coded(
                 StatusCode::PRECONDITION_FAILED,
                 format!(
