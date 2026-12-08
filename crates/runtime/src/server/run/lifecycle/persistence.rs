@@ -117,7 +117,12 @@ impl Default for TurnObserverTasks {
 }
 
 impl TurnObserverTasks {
-    fn warn_at_capacity(&self, session_id: &str) {
+    fn warn_at_capacity(&self, session_id: &str, run_id: &str) {
+        tracing::debug!(
+            target: "astra_runtime::turn_observer",
+            session_id, run_id, outcome = "capacity_full",
+            "Observer admission unavailable before eligibility was checked"
+        );
         // A burst must not queue terminal work behind the diagnostic.
         let Ok(mut last) = self.last_capacity_warning.try_lock() else {
             return;
@@ -130,7 +135,7 @@ impl TurnObserverTasks {
         drop(last);
         tracing::warn!(
             target: "astra_runtime::turn_observer",
-            session_id, outcome = "capacity_full",
+            session_id, run_id, outcome = "capacity_full",
             "Observer capacity full before turn eligibility was checked"
         );
     }
@@ -226,15 +231,7 @@ impl PostLoopPersistContext {
                 .as_ref()
                 .filter(|worker| worker.is_configured())
         {
-            fire_server_loop_observer(
-                &self.observer_tasks,
-                worker.clone(),
-                &self.user_id,
-                &self.session_id,
-                &self.user_message,
-                state,
-                self.metrics_registry.clone(),
-            );
+            fire_server_loop_observer(self, worker.clone(), state);
         }
         crate::skills::hooks::fire_session_end(
             &state.skills.session_event_hooks,
@@ -2345,14 +2342,12 @@ async fn append_session_transcript_items_in_tx(
 /// This sends the conversation messages to the Memoria `/v1/observe` endpoint
 /// for cross-session knowledge extraction.
 fn fire_server_loop_observer(
-    owner: &TurnObserverTasks,
+    context: &PostLoopPersistContext,
     observer_worker: Arc<dyn TurnObserverWorker>,
-    user_id: &str,
-    session_id: &str,
-    user_message: &str,
     state: &AgenticLoopState,
-    metrics_registry: Option<Arc<astra_turn_core::pipeline_metrics::MetricsRegistry>>,
 ) {
+    let owner = &context.observer_tasks;
+    let metrics_registry = &context.metrics_registry;
     // Reserve capacity before copying any transcript. No queue of blocked runs
     // or requests is retained outside the four process-owned slots.
     let permit = match owner.slots.clone().try_acquire_owned() {
@@ -2361,7 +2356,7 @@ fn fire_server_loop_observer(
             let outcome = match error {
                 tokio::sync::TryAcquireError::Closed => "stopped",
                 tokio::sync::TryAcquireError::NoPermits => {
-                    owner.warn_at_capacity(session_id);
+                    owner.warn_at_capacity(&context.session_id, &context.run_id);
                     "capacity_full"
                 }
             };
@@ -2369,9 +2364,12 @@ fn fire_server_loop_observer(
             return;
         }
     };
-    let Some(request) =
-        build_server_loop_observer_request(user_id, session_id, user_message, state)
-    else {
+    let Some(request) = build_server_loop_observer_request(
+        &context.user_id,
+        &context.session_id,
+        &context.user_message,
+        state,
+    ) else {
         record_turn_observer_dispatch_metrics(
             metrics_registry.as_ref(),
             "async",
@@ -2396,6 +2394,7 @@ fn fire_server_loop_observer(
     };
     record_turn_observer_dispatch_metrics(metrics_registry.as_ref(), "async", "scheduled");
     let reservation = reserve_server_observer_request(&request);
+    let metrics_registry = metrics_registry.clone();
     tasks.spawn(async move {
         let _reservation = reservation;
         let _permit = permit;
@@ -3302,30 +3301,31 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn observer_capacity_rejection_is_unclassified_and_warns_without_metrics() {
-        let dispatcher = TurnObserverTasks::default();
-        let permits = dispatcher.slots.try_acquire_many(4).unwrap();
+        let dispatcher = Arc::new(TurnObserverTasks::default());
+        let permits = dispatcher.slots.clone().try_acquire_many_owned(4).unwrap();
         let worker = Arc::new(CaptureObserverWorker::new(false));
-        let state = observer_test_state();
+        let mut state = observer_test_state();
+        state.current_run_id = Some("remote-run-must-not-be-logged".into());
         let registry = Arc::new(astra_turn_core::pipeline_metrics::MetricsRegistry::new());
         let log = tempfile::NamedTempFile::new().unwrap();
         let writer = log.reopen().unwrap();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
             .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
             .with_writer(move || writer.try_clone().unwrap())
             .finish();
         let trace = tracing::Dispatch::new(subscriber);
-        let dispatch = |session, input, metrics| {
+        let dispatch = |session, input: &str, metrics| {
+            let context = PostLoopPersistContext {
+                observer_tasks: dispatcher.clone(),
+                user_message: input.to_string(),
+                run_id: "fixture-run".into(),
+                metrics_registry: metrics,
+                ..test_post_loop_persist_context(session)
+            };
             tracing::dispatcher::with_default(&trace, || {
-                fire_server_loop_observer(
-                    &dispatcher,
-                    worker.clone(),
-                    "fixture-user",
-                    session,
-                    input,
-                    &state,
-                    metrics,
-                );
+                fire_server_loop_observer(&context, worker.clone(), &state);
             });
         };
         dispatch("first-session", "private-fixture-input", None);
@@ -3335,9 +3335,11 @@ mod tests {
         let output = std::fs::read_to_string(log.path()).unwrap();
         assert_eq!(output.matches("Observer capacity full").count(), 2);
         assert!(output.contains("first-session") && output.contains("next-session"));
-        assert!(
-            !output.contains("ineligible-session") && !output.contains("private-fixture-input")
-        );
+        assert_eq!(output.matches("Observer admission unavailable").count(), 3);
+        assert!(output.contains("ineligible-session"));
+        assert!(output.contains("fixture-run"));
+        assert!(!output.contains("remote-run-must-not-be-logged"));
+        assert!(!output.contains("private-fixture-input"));
         let metrics = registry.render_prometheus();
         assert!(metrics.contains(r#"outcome="capacity_full"} 1"#));
         assert!(!metrics.contains("skipped_ineligible"));
@@ -3349,6 +3351,42 @@ mod tests {
                 .contains(r#"outcome="skipped_ineligible"} 1"#)
         );
         assert_eq!(dispatcher.slots.available_permits(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn observer_capacity_warning_is_bounded_under_concurrency() {
+        #[derive(Clone, Default)]
+        struct Warnings(Arc<AtomicUsize>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().target() == "astra_runtime::turn_observer"
+                    && *event.metadata().level() == tracing::Level::WARN
+                {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let owner = TurnObserverTasks::default();
+        let warnings = Warnings::default();
+        let subscriber =
+            tracing::Dispatch::new(tracing_subscriber::registry().with(warnings.clone()));
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                let (owner, subscriber, runtime) = (&owner, &subscriber, &runtime);
+                scope.spawn(move || {
+                    let _entered = runtime.enter();
+                    tracing::dispatcher::with_default(subscriber, || {
+                        owner.warn_at_capacity("session", "run");
+                    });
+                });
+            }
+        });
+        assert_eq!(warnings.0.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test(start_paused = true)]

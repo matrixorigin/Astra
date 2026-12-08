@@ -450,11 +450,12 @@ ends the previous guidance window. A current memory call or missing tool evidenc
 observation. A final answer that exceeds the remaining byte budget or lacks a
 matching guidance owner is omitted. Tool results and private model state are excluded. Four process-owned
 slots bound concurrent work. The dispatch counter records `capacity_full` when
-all four slots are held before eligibility is checked. This replaces the former
-`dropped_full` label. Only turns evaluated for eligibility can count as
-`skipped_ineligible`. Saturation emits at most one warning per minute per
-dispatcher with the affected Session ID and no conversation content, even when
-metrics are disabled. Later turns are eligible independently.
+all four slots are held before eligibility is checked; it does not count only
+eligible turns. Saturation emits at most one warning per minute per dispatcher,
+with Session and Run IDs and no conversation content, even when
+metrics are disabled. The `astra_runtime::turn_observer` debug log records the
+Session for each such admission attempt when explicitly enabled. Later turns are
+eligible independently.
 Observation performs no catalog discovery, claim, receipt or replay. The
 existing durable session-end governance lifecycle continues separately.
 

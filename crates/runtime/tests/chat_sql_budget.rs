@@ -101,7 +101,7 @@ async fn sql_budget_rejects_extra_scheduled_but_pending_observer() {
 }
 
 #[tokio::test]
-async fn sql_budget_rejects_skipped_failed_or_dropped_observations() {
+async fn sql_budget_rejects_unconfirmed_observations() {
     for (metric, outcome) in [
         ("astra_turn_observer_runs_total", "not_configured"),
         ("astra_turn_observer_runs_total", "access_disabled"),
