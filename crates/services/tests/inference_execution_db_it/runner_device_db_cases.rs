@@ -9,6 +9,15 @@ fn id(value: impl Into<String>) -> RunnerInferenceId {
     RunnerInferenceId::new(value).unwrap()
 }
 
+async fn wait_for_readiness(
+    readiness: &mut astra_services::inference_execution::runner_wait::RunnerReadinessReservation,
+    predicate: impl Fn(astra_services::inference_execution::runner_wait::RunnerReadiness) -> bool,
+) {
+    while !predicate(readiness.current()) {
+        readiness.changed().await.unwrap();
+    }
+}
+
 async fn runner_fixture(
     shared: &astra_core::SharedPool,
     user: &str,
@@ -448,10 +457,17 @@ async fn healthy_device_skips_dispatch_recovery_only_on_its_observing_socket() {
     .await
     .unwrap();
     check(&connection, false).await;
+    append_run_control_event(shared.get(), &user, &session, &run, 1, "user_intent").await;
+    check(&connection, false).await;
     request_runner_cancellation(&shared, &user, &issued.attempt)
         .await
         .unwrap();
     check(&connection, true).await;
+    let claim = claim_runner_delivery_with_transport(&shared, &connection, &issued.attempt, true)
+        .await
+        .unwrap()
+        .expect("guidance must cancel the active device request");
+    assert!(matches!(claim.action, RunnerDeliveryAction::Cancel(_)));
 }
 
 #[tokio::test]
@@ -565,8 +581,9 @@ async fn late_device_terminal_uses_completed_deletion_fence_and_preserves_other_
             assert_eq!(receipt.terminal_sha256, digest);
         } else {
             let waiters = Arc::new(RunnerContinuationWaiters::default());
-            let mut readiness = waiters.subscribe(shared.clone(), identity).await.unwrap();
-            assert_eq!(*readiness.borrow(), RunnerReadiness::Waiting);
+            let mut readiness = waiters.reserve(&shared, &user).unwrap();
+            readiness.subscribe(identity, None).unwrap();
+            assert_eq!(readiness.current(), RunnerReadiness::Waiting);
             let observed_until = record_runner_start_evidence(
                 &shared,
                 &connection,
@@ -585,16 +602,14 @@ async fn late_device_terminal_uses_completed_deletion_fence_and_preserves_other_
                     Some((expires, tokio_util::sync::CancellationToken::new())),
                 );
             }
-            let executing =
-                readiness.wait_for(|state| matches!(state, RunnerReadiness::Executing(_)));
-            drop(
-                // A remote start can require the three-second batched recovery
-                // poll; leave room for database and CI scheduling latency.
-                tokio::time::timeout(std::time::Duration::from_secs(10), executing)
-                    .await
-                    .unwrap()
-                    .unwrap(),
-            );
+            let executing = wait_for_readiness(&mut readiness, |state| {
+                matches!(state, RunnerReadiness::Executing(_))
+            });
+            // A remote start can require the three-second batched recovery
+            // poll; leave room for database and CI scheduling latency.
+            tokio::time::timeout(std::time::Duration::from_secs(10), executing)
+                .await
+                .unwrap();
             if lost_terminal {
                 record_runner_start_evidence(
                     &shared,
@@ -608,13 +623,12 @@ async fn late_device_terminal_uses_completed_deletion_fence_and_preserves_other_
                     relay.cancel();
                     waiters.notify();
                 }
-                let ended = readiness.wait_for(|state| *state == RunnerReadiness::DeliveryUnknown);
-                drop(
-                    tokio::time::timeout(std::time::Duration::from_secs(5), ended)
-                        .await
-                        .unwrap()
-                        .unwrap(),
-                );
+                let ended = wait_for_readiness(&mut readiness, |state| {
+                    state == RunnerReadiness::DeliveryUnknown
+                });
+                tokio::time::timeout(std::time::Duration::from_secs(5), ended)
+                    .await
+                    .unwrap();
                 assert!(
                     claim_runner_delivery_with_transport(&shared, &connection, identity, true)
                         .await
@@ -642,7 +656,7 @@ async fn late_device_terminal_uses_completed_deletion_fence_and_preserves_other_
                     .is_none()
             );
             if remote {
-                assert!(matches!(*readiness.borrow(), RunnerReadiness::Executing(_)));
+                assert!(matches!(readiness.current(), RunnerReadiness::Executing(_)));
             }
             let ack = take_runner_terminal_custody(
                 &shared,
@@ -658,16 +672,14 @@ async fn late_device_terminal_uses_completed_deletion_fence_and_preserves_other_
             if remote {
                 relay.cancel();
                 waiters.notify();
-                let ready = readiness.wait_for(|state| *state == RunnerReadiness::Ready);
-                drop(
-                    tokio::time::timeout(std::time::Duration::from_secs(5), ready)
-                        .await
-                        .unwrap()
-                        .unwrap(),
-                );
+                let ready =
+                    wait_for_readiness(&mut readiness, |state| state == RunnerReadiness::Ready);
+                tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+                    .await
+                    .unwrap();
             } else {
                 waiters.terminal_committed(identity);
-                assert!(matches!(*readiness.borrow(), RunnerReadiness::Ready));
+                assert!(matches!(readiness.current(), RunnerReadiness::Ready));
             }
         }
     }

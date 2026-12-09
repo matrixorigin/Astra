@@ -120,6 +120,8 @@ impl Waiter {
 struct State {
     running: bool,
     waiters: HashMap<Key, Waiter>,
+    // Each observer owns one reservation; cancellation can retain that same
+    // slot after stopping observation.
     reservations: HashMap<String, usize>,
 }
 
@@ -153,10 +155,12 @@ impl std::fmt::Debug for RunnerContinuationWaiters {
 pub struct RunnerReadinessReservation {
     owner: Arc<RunnerContinuationWaiters>,
     user_id: String,
+    readiness: Option<watch::Receiver<RunnerReadiness>>,
 }
 
 impl Drop for RunnerReadinessReservation {
     fn drop(&mut self) {
+        self.stop_observing();
         let mut state = self
             .owner
             .state
@@ -173,13 +177,13 @@ impl Drop for RunnerReadinessReservation {
 
 impl RunnerReadinessReservation {
     pub fn subscribe(
-        self,
+        &mut self,
         identity: &RunnerInferenceAttemptIdentity,
         fixed_deadline: Option<tokio::time::Instant>,
-    ) -> ServiceResult<watch::Receiver<RunnerReadiness>> {
-        if identity.user_id != self.user_id {
+    ) -> ServiceResult<()> {
+        if identity.user_id != self.user_id || self.readiness.is_some() {
             return Err(ServiceError::invalid(
-                "Runner readiness reservation owner mismatch",
+                "Runner readiness reservation owner mismatch or already subscribed",
             ));
         }
         let pool = self
@@ -205,7 +209,8 @@ impl RunnerReadinessReservation {
                         .map_or(deadline, |existing| existing.min(deadline)),
                 );
             }
-            return Ok(waiter.readiness.subscribe());
+            self.readiness = Some(waiter.readiness.subscribe());
+            return Ok(());
         }
         let (sender, receiver) = watch::channel(RunnerReadiness::Waiting);
         state.waiters.insert(
@@ -226,8 +231,29 @@ impl RunnerReadinessReservation {
             });
         }
         self.owner.notify();
-        // The lock is dropped before self releases its reservation.
-        Ok(receiver)
+        self.readiness = Some(receiver);
+        Ok(())
+    }
+
+    pub fn current(&mut self) -> RunnerReadiness {
+        *self
+            .readiness
+            .as_mut()
+            .expect("Runner readiness not subscribed")
+            .borrow_and_update()
+    }
+
+    pub async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+        self.readiness
+            .as_mut()
+            .expect("Runner readiness not subscribed")
+            .changed()
+            .await
+    }
+
+    /// Release result observation while retaining the bounded admission slot.
+    pub fn stop_observing(&mut self) {
+        self.readiness = None;
     }
 }
 
@@ -303,15 +329,6 @@ impl RunnerContinuationWaiters {
         self.wakeup.notify_one();
     }
 
-    pub async fn subscribe(
-        self: &Arc<Self>,
-        pool: SharedPool,
-        identity: &RunnerInferenceAttemptIdentity,
-    ) -> ServiceResult<watch::Receiver<RunnerReadiness>> {
-        self.reserve(&pool, &identity.user_id)?
-            .subscribe(identity, None)
-    }
-
     pub fn reserve(
         self: &Arc<Self>,
         pool: &SharedPool,
@@ -334,10 +351,8 @@ impl RunnerContinuationWaiters {
         state
             .waiters
             .retain(|_, sender| sender.readiness.receiver_count() > 0);
-        if state.waiters.len() + state.reservations.values().sum::<usize>() >= MAX_WAITERS
-            || state.waiters.keys().filter(|k| k.0 == user_id).count()
-                + state.reservations.get(user_id).copied().unwrap_or_default()
-                >= MAX_WAITERS_PER_USER
+        if state.reservations.values().sum::<usize>() >= MAX_WAITERS
+            || state.reservations.get(user_id).copied().unwrap_or_default() >= MAX_WAITERS_PER_USER
         {
             return Err(ServiceError::new(
                 crate::ServiceErrorKind::ConflictTransient,
@@ -348,6 +363,7 @@ impl RunnerContinuationWaiters {
         Ok(RunnerReadinessReservation {
             owner: self.clone(),
             user_id: user_id.to_owned(),
+            readiness: None,
         })
     }
 
@@ -680,6 +696,14 @@ mod tests {
             .map(|_| owner.reserve_for("alice").unwrap())
             .collect::<Vec<_>>();
         assert!(owner.reserve_for("alice").is_err());
+        let (sender, receiver) = watch::channel(RunnerReadiness::Waiting);
+        alice.last_mut().unwrap().readiness = Some(receiver);
+        alice.last_mut().unwrap().stop_observing();
+        assert_eq!(sender.receiver_count(), 0);
+        assert!(
+            owner.reserve_for("alice").is_err(),
+            "the retained cancellation still owns its slot"
+        );
         let bob = owner.reserve_for("bob").unwrap();
         drop(alice.pop());
         let replacement = owner.reserve_for("alice").unwrap();
