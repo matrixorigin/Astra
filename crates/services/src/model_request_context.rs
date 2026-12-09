@@ -35,10 +35,23 @@ const _: () = assert!(
 struct ContextExpiryCandidate {
     user_id: String,
     attempt_id: String,
+    invocation_id: String,
     session_id: String,
+    run_id: Option<String>,
     runner_grant_json: Option<String>,
     runner_response_artifact_id: Option<String>,
 }
+
+const RETENTION_CANDIDATE_SELECT: &str = "
+ SELECT context.user_id, context.attempt_id, context.invocation_id,
+        context.session_id, context.run_id,
+        MAX(physical.runner_grant_json) AS runner_grant_json,
+        MAX(physical.runner_response_artifact_id) AS runner_response_artifact_id
+ FROM model_request_context_events context";
+
+const RETENTION_CANDIDATE_GROUP: &str = "
+ GROUP BY context.user_id, context.attempt_id, context.invocation_id,
+          context.session_id, context.run_id HAVING COUNT(*) = 2";
 
 // Physical completion is not logical settlement. These joins also reject
 // orphaned or contradictory diagnostic owners rather than erasing evidence.
@@ -73,15 +86,38 @@ fn push_retention_owner_joins(query: &mut QueryBuilder<MySql>, owners: &[&str]) 
 const RETENTION_SETTLED_PREDICATE: &str = "
  physical.status IN ('succeeded','failed','cancelled','delivery_unknown')
  AND physical.terminal_fingerprint IS NOT NULL
- AND (physical.runner_grant_json IS NULL OR (
-       physical.runner_terminal_conflict = FALSE
-       AND (physical.runner_terminal_hash IS NOT NULL OR physical.runner_no_start_evidence IS NOT NULL)
-       AND ((physical.runner_terminal_hash IS NULL) = (physical.runner_response_artifact_id IS NULL))))
  AND ((invocation.status IN ('succeeded','failed','cancelled','delivery_unknown')
        AND invocation.terminal_fingerprint IS NOT NULL
        AND debt.invocation_id IS NULL AND open_attempt.attempt_id IS NULL)
    OR (invocation.invocation_id IS NULL AND physical.runner_grant_json IS NOT NULL
        AND run_owner.status IN ('completed','delegated','failed','cancelled')))";
+
+// Uncertain custody must not occupy the limited compaction page.
+const RETENTION_CUSTODY_PREDICATE: &str = "
+ AND (physical.runner_grant_json IS NULL OR (
+     physical.runner_terminal_conflict = FALSE
+     AND ((physical.runner_terminal_hash IS NULL
+           AND physical.runner_no_start_evidence IS NOT NULL
+           AND physical.runner_response_artifact_id IS NULL)
+       OR (physical.runner_terminal_hash IS NOT NULL
+           AND physical.runner_response_artifact_id IS NOT NULL))))";
+
+// Used only when an entire page contains malformed custody identities. The
+// ordinary path validates the bounded page in Rust without scanning every
+// eligible grant in SQL. Both paths check the same exact reference identity.
+const RETENTION_GRANT_IDENTITY_PREDICATE: &str = "
+ AND (physical.runner_grant_json IS NULL OR IF(JSON_VALID(physical.runner_grant_json),
+         JSON_CONTAINS(physical.runner_grant_json, JSON_OBJECT('attempt', JSON_OBJECT(
+             'user_id', context.user_id, 'attempt_id', context.attempt_id,
+             'invocation_id', context.invocation_id,
+             'scope', JSON_OBJECT('session_id', context.session_id))))
+         AND IF(JSON_UNQUOTE(JSON_EXTRACT(physical.runner_grant_json, '$.attempt.scope.kind')) = 'run',
+             context.run_id IS NOT NULL AND JSON_TYPE(JSON_EXTRACT(physical.runner_grant_json, '$.attempt.scope.run_id')) = 'STRING'
+                 AND JSON_UNQUOTE(JSON_EXTRACT(physical.runner_grant_json, '$.attempt.scope.run_id')) = context.run_id,
+             JSON_UNQUOTE(JSON_EXTRACT(physical.runner_grant_json, '$.attempt.scope.kind')) = 'session' AND context.run_id IS NULL)
+         AND JSON_TYPE(JSON_EXTRACT(physical.runner_grant_json, '$.attempt.request.artifact_id')) = 'STRING'
+         AND JSON_UNQUOTE(JSON_EXTRACT(physical.runner_grant_json, '$.attempt.request.artifact_id')) REGEXP '^[A-Za-z0-9_-]{1,64}$',
+         FALSE))";
 
 /// Only a transient scan position; execution and deletion authority stay in SQL.
 #[derive(Debug, Default)]
@@ -101,12 +137,7 @@ fn validate_expired_attempt_keys_query(
     attempt_keys: &[(String, String)],
     cutoff: Option<chrono::NaiveDateTime>,
 ) -> QueryBuilder<MySql> {
-    let mut query = QueryBuilder::<MySql>::new(
-        "SELECT context.user_id, context.attempt_id, context.session_id,
-                MAX(physical.runner_grant_json) AS runner_grant_json,
-                MAX(physical.runner_response_artifact_id) AS runner_response_artifact_id
-         FROM model_request_context_events context",
-    );
+    let mut query = QueryBuilder::<MySql>::new(RETENTION_CANDIDATE_SELECT);
     let owners = attempt_keys
         .iter()
         .map(|(owner, _)| owner.as_str())
@@ -114,7 +145,9 @@ fn validate_expired_attempt_keys_query(
         .into_iter()
         .collect::<Vec<_>>();
     push_retention_owner_joins(&mut query, &owners);
-    query.push(format!(" WHERE {RETENTION_SETTLED_PREDICATE} AND ("));
+    query.push(format!(
+        " WHERE {RETENTION_SETTLED_PREDICATE} {RETENTION_CUSTODY_PREDICATE} AND ("
+    ));
     for (index, (user_id, attempt_id)) in attempt_keys.iter().enumerate() {
         if index > 0 {
             query.push(" OR ");
@@ -126,9 +159,7 @@ fn validate_expired_attempt_keys_query(
             .push_bind(attempt_id)
             .push(")");
     }
-    query.push(
-        ") GROUP BY context.user_id, context.attempt_id, context.session_id HAVING COUNT(*) = 2",
-    );
+    query.push(")").push(RETENTION_CANDIDATE_GROUP);
     if let Some(cutoff) = cutoff {
         query
             .push(" AND MAX(context.created_at) < ")
@@ -153,6 +184,36 @@ fn delete_attempt_keys_query(attempt_keys: &[(String, String)]) -> QueryBuilder<
     query
 }
 
+// Retention needs only the immutable identity of the exact custody edge. The
+// full grant remains on the physical attempt and is not a retention projection.
+fn custody_request_artifact(candidate: &ContextExpiryCandidate, encoded: &str) -> Option<String> {
+    let grant: serde_json::Value = serde_json::from_str(encoded).ok()?;
+    let attempt = grant.get("attempt")?;
+    let scope = attempt.get("scope")?;
+    if attempt.get("user_id")?.as_str()? != candidate.user_id
+        || attempt.get("attempt_id")?.as_str()? != candidate.attempt_id
+        || attempt.get("invocation_id")?.as_str()? != candidate.invocation_id
+        || scope.get("session_id")?.as_str()? != candidate.session_id
+    {
+        return None;
+    }
+    match (scope.get("kind")?.as_str()?, candidate.run_id.as_deref()) {
+        ("run", Some(run)) if scope.get("run_id")?.as_str()? == run => {}
+        ("session", None) => {}
+        _ => return None,
+    }
+    let request = attempt.get("request")?.get("artifact_id")?.as_str()?;
+    astra_turn_types::runner_inference::RunnerInferenceId::new(request).ok()?;
+    Some(request.to_owned())
+}
+
+fn has_custody_identity(candidate: &ContextExpiryCandidate) -> bool {
+    candidate
+        .runner_grant_json
+        .as_deref()
+        .is_none_or(|encoded| custody_request_artifact(candidate, encoded).is_some())
+}
+
 /// Both retention paths run this inside their existing transaction. Marking and
 /// pair deletion have one owner, and neither can erase an unsettled invocation.
 async fn prune_context_attempts(
@@ -175,21 +236,10 @@ async fn prune_context_attempts(
     let mut runner_artifacts = Vec::new();
     for candidate in &eligible {
         if let Some(encoded) = &candidate.runner_grant_json {
-            let Ok(grant) = serde_json::from_str::<
-                astra_turn_types::runner_inference::RunnerInferenceDispatchGrant,
-            >(encoded) else {
+            let Some(request) = custody_request_artifact(candidate, encoded) else {
                 continue;
             };
-            if grant.attempt.user_id != candidate.user_id
-                || grant.attempt.attempt_id.as_str() != candidate.attempt_id
-                || grant.attempt.scope.session_id() != Some(candidate.session_id.as_str())
-            {
-                continue;
-            }
-            runner_artifacts.push((
-                candidate,
-                grant.attempt.request.artifact_id.as_str().to_owned(),
-            ));
+            runner_artifacts.push((candidate, request));
             if let Some(response) = &candidate.runner_response_artifact_id {
                 runner_artifacts.push((candidate, response.clone()));
             }
@@ -303,52 +353,64 @@ pub(crate) async fn compact_model_request_context_scope(
     user_id: &str,
     session_id: &str,
 ) -> ServiceResult<u64> {
-    let mut query = QueryBuilder::<MySql>::new(
-        "SELECT context.attempt_id FROM model_request_context_events context",
-    );
-    push_retention_owner_joins(&mut query, &[user_id]);
-    query
-        .push(" WHERE context.user_id = ")
-        .push_bind(user_id)
-        .push(" AND context.session_id = ")
-        .push_bind(session_id)
-        .push(format!(
-            " AND {RETENTION_SETTLED_PREDICATE}
-          GROUP BY context.attempt_id HAVING COUNT(*) = 2
-          ORDER BY MIN(context.created_at), context.attempt_id LIMIT "
-        ))
-        .push_bind(MODEL_REQUEST_CONTEXT_COMPACTION_ATTEMPT_BATCH_LIMIT);
-    let attempt_ids = query
-        .build_query_scalar::<String>()
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(|error| {
-            ServiceError::with_source(
-                ServiceErrorKind::Persistence,
-                "load complete model request context attempts for compaction",
-                error,
-            )
-        })?;
-
-    if attempt_ids.is_empty() {
-        return Ok(0);
+    for require_identity in [false, true] {
+        let mut query = QueryBuilder::<MySql>::new(RETENTION_CANDIDATE_SELECT);
+        push_retention_owner_joins(&mut query, &[user_id]);
+        query
+            .push(" WHERE context.user_id = ")
+            .push_bind(user_id)
+            .push(" AND context.session_id = ")
+            .push_bind(session_id)
+            .push(format!(
+                " AND {RETENTION_SETTLED_PREDICATE} {RETENTION_CUSTODY_PREDICATE}"
+            ));
+        if require_identity {
+            query.push(RETENTION_GRANT_IDENTITY_PREDICATE);
+        }
+        query
+            .push(RETENTION_CANDIDATE_GROUP)
+            .push(" ORDER BY MIN(context.created_at), context.attempt_id LIMIT ")
+            .push_bind(MODEL_REQUEST_CONTEXT_COMPACTION_ATTEMPT_BATCH_LIMIT);
+        let candidates = query
+            .build_query_as::<ContextExpiryCandidate>()
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(|error| {
+                ServiceError::with_source(
+                    ServiceErrorKind::Persistence,
+                    "load complete model request context attempts for compaction",
+                    error,
+                )
+            })?;
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let full_page =
+            candidates.len() == MODEL_REQUEST_CONTEXT_COMPACTION_ATTEMPT_BATCH_LIMIT as usize;
+        let keys = candidates
+            .into_iter()
+            .filter(has_custody_identity)
+            .map(|candidate| (candidate.user_id, candidate.attempt_id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let deleted = prune_context_attempts(connection, &keys, None)
+            .await
+            .map_err(|error| {
+                ServiceError::with_source(
+                    ServiceErrorKind::Persistence,
+                    "delete complete model request context attempts for compaction",
+                    error,
+                )
+            })?;
+        if !keys.is_empty() || !full_page || require_identity {
+            return Ok(deleted);
+        }
+        // A full page of malformed identities must not hide healthy attempts.
+        // The exceptional second scan filters them before the limit without
+        // adding state or charging the normal compaction path for JSON checks.
     }
-
-    let keys = attempt_ids
-        .into_iter()
-        .map(|id| (user_id.to_owned(), id))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    prune_context_attempts(connection, &keys, None)
-        .await
-        .map_err(|error| {
-            ServiceError::with_source(
-                ServiceErrorKind::Persistence,
-                "delete complete model request context attempts for compaction",
-                error,
-            )
-        })
+    Ok(0)
 }
 
 /// Examine one indexed page of old diagnostics. Whole pairs are reclaimed only
@@ -394,7 +456,7 @@ pub async fn expire_model_request_context_events(
     // Filter without locks first: pinned executions may hold their attempt
     // locks for unrelated work. Revalidate again under the eligible locks.
     let eligible = eligible_context_attempts(&mut tx, &keys, Some(cutoff)).await?;
-    let eligible_keys: Vec<_> = eligible.into_iter().map(|candidate| (candidate.user_id, candidate.attempt_id)).collect();
+    let eligible_keys: Vec<_> = eligible.into_iter().filter(has_custody_identity).map(|candidate| (candidate.user_id, candidate.attempt_id)).collect();
     let deleted = prune_context_attempts(&mut tx, &eligible_keys, Some(cutoff)).await?;
     tx.commit().await?;
     connection.release();

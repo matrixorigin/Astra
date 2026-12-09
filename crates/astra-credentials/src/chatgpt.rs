@@ -39,8 +39,10 @@ pub enum Error {
     #[error("Device ChatGPT credentials or registration are invalid")]
     InvalidCredentials,
     #[error("Device ChatGPT refresh is already running")]
-    RefreshPending,
-    #[error("Device ChatGPT refresh outcome is unknown; authorize this connection again")]
+    RefreshPending { deadline: i64 },
+    #[error(
+        "Device ChatGPT refresh outcome is unknown; wait briefly or authorize this connection again"
+    )]
     RefreshUnknown,
     #[error("Device ChatGPT connection requires authorization")]
     Reauthorize,
@@ -150,7 +152,6 @@ pub enum CredentialState {
     RefreshUnknown {
         // Only an expired, still outstanding exchange may later supply its
         // known result. A settled transport failure cannot be reopened.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         operation: Option<Uuid>,
     },
     AuthorizationRequired,
@@ -285,21 +286,20 @@ impl Store {
         Ok(state)
     }
 
-    /// Every state transition is serialized by the same OS lock. Error paths
-    /// may still persist a terminal RefreshUnknown transition; never undo it.
+    /// Every committed state transition is serialized by the same OS lock.
     fn mutate<T>(&self, update: impl FnOnce(&mut State) -> Result<T, Error>) -> Result<T, Error> {
         ensure_private_directory(self.path.parent().ok_or(Error::Storage)?)
             .map_err(|_| Error::Storage)?;
         let lock = open_lock(&self.path.with_extension("lock")).map_err(|_| Error::Storage)?;
         lock_bounded(&lock, true).map_err(lock_error)?;
         let mut state = self.load()?;
-        let result = update(&mut state);
+        let result = update(&mut state)?;
         let bytes = serde_json::to_vec(&state).map_err(|_| Error::Storage)?;
         if bytes.len() > MAX_STATE_BYTES {
             return Err(Error::Capacity);
         }
         write_atomic_private(&self.path, &bytes).map_err(|_| Error::Storage)?;
-        result
+        Ok(result)
     }
 
     /// Persist the installation identity before opening the provider browser.
@@ -392,7 +392,9 @@ impl Store {
             .ok_or(Error::NotFound)?;
         match record.connection.credential_state {
             CredentialState::Ready => {}
-            CredentialState::Refreshing { .. } => return Err(Error::RefreshPending),
+            CredentialState::Refreshing { deadline, .. } => {
+                return Err(Error::RefreshPending { deadline });
+            }
             CredentialState::RefreshUnknown { .. } => return Err(Error::RefreshUnknown),
             _ => return Err(Error::Reauthorize),
         }
@@ -445,9 +447,11 @@ impl Store {
                     record.connection.credential_state = CredentialState::RefreshUnknown {
                         operation: Some(operation),
                     };
-                    return Err(Error::RefreshUnknown);
+                    return Ok(None);
                 }
-                CredentialState::Refreshing { .. } => return Err(Error::RefreshPending),
+                CredentialState::Refreshing { deadline, .. } => {
+                    return Err(Error::RefreshPending { deadline });
+                }
                 CredentialState::RefreshUnknown { .. } => return Err(Error::RefreshUnknown),
                 CredentialState::Ready => {}
                 _ => return Err(Error::Reauthorize),
@@ -467,13 +471,14 @@ impl Store {
                     .checked_add(REFRESH_LEASE_SECONDS)
                     .ok_or(Error::Changed)?,
             };
-            Ok(Refresh {
+            Ok(Some(Refresh {
                 connection,
                 tokens,
                 operation,
                 owner: self.owner.clone(),
-            })
-        })
+            }))
+        })?
+        .ok_or(Error::RefreshUnknown)
     }
 
     fn refresh_record<'a>(
@@ -761,10 +766,29 @@ mod tests {
         assert_eq!(
             outcomes
                 .iter()
-                .filter(|r| matches!(r, Err(Error::RefreshPending)))
+                .filter(|r| matches!(r, Err(Error::RefreshPending { .. })))
                 .count(),
             11
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_refresh_claims_do_not_rewrite_the_credential_file() {
+        use std::os::unix::fs::MetadataExt;
+
+        let fixture = Fixture::new();
+        fixture.store.begin_refresh(fixture.id, 1, 1, 100).unwrap();
+        let inode = std::fs::metadata(&fixture.store.path).unwrap().ino();
+        assert!(matches!(
+            fixture.store.begin_refresh(fixture.id, 1, 1, 101),
+            Err(Error::RefreshPending { deadline: 130 })
+        ));
+        assert!(matches!(
+            fixture.store.begin_refresh(fixture.id, 2, 1, 101),
+            Err(Error::Changed)
+        ));
+        assert_eq!(std::fs::metadata(&fixture.store.path).unwrap().ino(), inode);
     }
 
     #[test]
@@ -814,6 +838,10 @@ mod tests {
             .store
             .fail_refresh(&refresh, RefreshFailure::Uncertain)
             .unwrap();
+        assert!(matches!(
+            fixture.store.finish_refresh(&refresh, tokens("late")),
+            Err(Error::Changed)
+        ));
         let reopened = fixture.store.clone();
         assert!(matches!(
             reopened.begin_refresh(fixture.id, 1, 1, 1000),
@@ -854,6 +882,26 @@ mod tests {
                 .fail_refresh(&refresh, RefreshFailure::Rejected),
             Err(Error::Changed)
         ));
+
+        let fixture = Fixture::new();
+        let refresh = fixture.store.begin_refresh(fixture.id, 1, 1, 100).unwrap();
+        assert!(matches!(
+            fixture.store.begin_refresh(fixture.id, 1, 1, 131),
+            Err(Error::RefreshUnknown)
+        ));
+        fixture
+            .store
+            .fail_refresh(&refresh, RefreshFailure::NotSent)
+            .unwrap();
+        assert_eq!(
+            fixture
+                .store
+                .token_snapshot(fixture.id)
+                .unwrap()
+                .0
+                .token_version,
+            1
+        );
     }
 
     #[test]

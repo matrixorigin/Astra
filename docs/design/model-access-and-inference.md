@@ -391,12 +391,11 @@ IPC, Server WS/DB, history and diagnostics do not carry renewable credentials.
 
 Cross-process refresh uses one durable intent and revision/token-version CAS.
 A possibly consumed refresh token is never automatically replayed after an
-ambiguous outcome. The connection becomes refresh-unknown and requires a new
-authorization. The refresh task owns the claim before taking the credential lock. Closing
-its waiter leaves the provider exchange and local settlement with that task.
-Temporary store contention retries only the local write. After intent expiry
-only the same operation can settle a known outcome, and disconnect or a newer
-authorization still fences that write.
+ambiguous outcome. The refresh task owns the claim before taking the credential
+lock and continues if its waiter closes. Temporary store contention retries only
+the local write for a bounded period. After intent expiry only the same operation
+can settle a known outcome; otherwise refresh-unknown requires reauthorization.
+Disconnect or a newer authorization still fences that write.
 One-use code settlement similarly continues after the view stops waiting;
 publication revalidates the initiating native login. Definitively abandoned
 grants report cleanup confirmation. Ambiguous file publication is never treated
@@ -422,8 +421,11 @@ purposes fail on this source without fallback.
 Once the Run is settled and its complete request diagnostics are compacted or
 expired, their existing retention transaction releases the exact request and
 response custody references. The ordinary artifact retention deadline and any
-independent citations still apply. Incomplete or inconsistent evidence remains
-pinned for recovery.
+independent citations still apply. Retention requires an unambiguous terminal or
+no-start fact and the grant's exact owner, scope, attempt and request-artifact
+identity; the stored grant remains on the physical attempt. Other grant fields
+are not needed to release those references. Incomplete or inconsistent custody
+evidence remains pinned without blocking later reclaimable diagnostics.
 
 An authenticated terminal ACK follows Server's durable custody commit, so the
 Runner removes the acknowledged local record. It keeps a small in-memory receipt

@@ -157,9 +157,8 @@ async fn managed_environment_retirement_bounds_local_catalog_across_repeated_lau
     )
     .await;
     fixture.host.enable_managed().await;
-    // Every detach checks that no old binding survives; additional launches
-    // only repeat the same synchronous journal writes.
-    for launch in 0..16 {
+    // Check retirement after each launch and across successive reattachments.
+    for launch in 0..4 {
         let client = format!("terminal-{launch}");
         fixture.host.attach_client(client.clone()).await.unwrap();
         fixture

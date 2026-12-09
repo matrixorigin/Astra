@@ -243,8 +243,10 @@ mod tests {
         let current = signed_in(&native);
         let scope = crate::LocalModelScope::for_native_session(&current).unwrap();
         let connections = crate::chatgpt::Store::new(&scope);
+        let host_id = connections.host_id().unwrap();
         let mut first = None;
-        for _ in 0..20 {
+        // Exceed the 16 retained slots while checking every disconnect.
+        for _ in 0..17 {
             let id = uuid::Uuid::new_v4();
             connections
                 .authorize(
@@ -254,7 +256,7 @@ mod tests {
                     crate::chatgpt::Registration {
                         client_id: "synthetic-client".into(),
                         subject: "synthetic-subject".into(),
-                        host_id: connections.host_id().unwrap(),
+                        host_id: host_id.clone(),
                     },
                     crate::chatgpt::Tokens::new(
                         "synthetic-access".into(),
