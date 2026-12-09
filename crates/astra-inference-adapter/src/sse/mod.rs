@@ -1,30 +1,12 @@
 //! Incremental provider framing. EOF remains distinct from provider completion;
 //! semantic text/tool/usage accumulation is owned by the calling decoder.
 
-pub mod blocks;
-pub mod data_lines;
-
-use blocks::SseBlankLineUtf8Buf;
+use astra_core::sse_blocks::{
+    SseBlankLineUtf8Buf, SseFrameError, SseJsonEvent as ParsedSseEvent, validated_sse_event,
+};
 use bytes::Bytes;
-use data_lines::{LineAction, process_trimmed_line_strict};
 use futures_util::{Stream, StreamExt};
-use serde_json::Value;
 use std::fmt;
-
-#[derive(Clone, PartialEq)]
-pub enum ParsedSseEvent {
-    Data(Value),
-    Done,
-}
-
-impl fmt::Debug for ParsedSseEvent {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Data(_) => "Data(<provider payload>)",
-            Self::Done => "Done",
-        })
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SseDecodeError {
@@ -39,7 +21,7 @@ impl fmt::Display for SseDecodeError {
         match self {
             Self::Transport => f.write_str("provider SSE transport failed"),
             Self::InvalidUtf8 => f.write_str("invalid UTF-8 in model SSE response"),
-            Self::InvalidJson => f.write_str("invalid JSON in SSE data line"),
+            Self::InvalidJson => f.write_str("invalid JSON in SSE event"),
             Self::EventTooLarge { limit } => {
                 write!(f, "provider SSE event exceeds {limit} byte limit")
             }
@@ -48,6 +30,15 @@ impl fmt::Display for SseDecodeError {
 }
 
 impl std::error::Error for SseDecodeError {}
+
+fn decode_event(block: &str, done: &mut bool) -> Result<Option<ParsedSseEvent>, SseDecodeError> {
+    let event = validated_sse_event(block).map_err(|_| SseDecodeError::InvalidJson)?;
+    if event.is_some() && *done {
+        return Err(SseDecodeError::InvalidJson);
+    }
+    *done |= matches!(event, Some(ParsedSseEvent::Done));
+    Ok(event)
+}
 
 /// Deliver events before reporting any subsequent malformed data or transport
 /// failure, including errors in the same HTTP chunk. The retained event limit
@@ -58,7 +49,7 @@ pub fn decode_provider_sse<E: Send + 'static>(
     limit: usize,
 ) -> impl Stream<Item = Result<ParsedSseEvent, SseDecodeError>> + Send + 'static {
     async_stream::stream! {
-        let mut input = SseBlankLineUtf8Buf::new();
+        let mut frames = SseBlankLineUtf8Buf::new();
         let mut done = false;
         futures_util::pin_mut!(stream);
         while let Some(chunk) = stream.next().await {
@@ -68,43 +59,29 @@ pub fn decode_provider_sse<E: Send + 'static>(
             };
             let mut remaining = bytes.as_ref();
             while !remaining.is_empty() {
-                // At most four separator bytes can trail an event at the limit.
-                let available = limit.saturating_add(4).saturating_sub(input.buffered_bytes());
-                if available == 0 { yield Err(SseDecodeError::EventTooLarge { limit }); return; }
-                let take = available.min(remaining.len()).min(4096);
-                input.append_bytes(&remaining[..take]);
-                remaining = &remaining[take..];
-                loop {
-                    let block = match input.next_block() {
-                        Ok(Some(block)) => block,
-                        Ok(None) => break,
-                        Err(_) => { yield Err(SseDecodeError::InvalidUtf8); return; }
-                    };
-                    if block.len() > limit { yield Err(SseDecodeError::EventTooLarge { limit }); return; }
-                    for line in block.lines() {
-                        match process_trimmed_line_strict(line.trim()) {
-                            Ok(LineAction::Json(_)) | Ok(LineAction::Done) if done => { yield Err(SseDecodeError::InvalidJson); return; }
-                            Ok(LineAction::Json(value)) => yield Ok(ParsedSseEvent::Data(value)),
-                            Ok(LineAction::Done) => { done = true; yield Ok(ParsedSseEvent::Done); }
-                            Ok(LineAction::Skip) => {}
-                            Err(_) => { yield Err(SseDecodeError::InvalidJson); return; }
-                        }
-                    }
+                let block = match frames.next_frame(&mut remaining, Some(limit)) {
+                    Ok(Some(block)) => block,
+                    Ok(None) => break,
+                    Err(SseFrameError::TooLarge { .. }) => { yield Err(SseDecodeError::EventTooLarge { limit }); return; }
+                    Err(SseFrameError::InvalidUtf8(_)) => { yield Err(SseDecodeError::InvalidUtf8); return; }
+                };
+                match decode_event(&block, &mut done) {
+                    Ok(Some(event)) => yield Ok(event),
+                    Ok(None) => {}
+                    Err(error) => { yield Err(error); return; }
                 }
             }
         }
-        if input.buffered_bytes() > limit { yield Err(SseDecodeError::EventTooLarge { limit }); return; }
-        let tail = match input.into_inner() {
+        let tail = match frames.finish() {
             Ok(tail) => tail,
             Err(_) => { yield Err(SseDecodeError::InvalidUtf8); return; }
         };
-        for line in tail.lines() {
-            match process_trimmed_line_strict(line.trim()) {
-                Ok(LineAction::Json(_)) | Ok(LineAction::Done) if done => { yield Err(SseDecodeError::InvalidJson); return; }
-                Ok(LineAction::Json(value)) => yield Ok(ParsedSseEvent::Data(value)),
-                Ok(LineAction::Done) => { done = true; yield Ok(ParsedSseEvent::Done); }
-                Ok(LineAction::Skip) => {}
-                Err(_) => { yield Err(SseDecodeError::InvalidJson); return; }
+        if let Some(block) = tail {
+            if block.len() > limit { yield Err(SseDecodeError::EventTooLarge { limit }); return; }
+            match decode_event(&block, &mut done) {
+                Ok(Some(event)) => yield Ok(event),
+                Ok(None) => {}
+                Err(error) => yield Err(error),
             }
         }
     }
@@ -118,22 +95,29 @@ mod tests {
 
     #[tokio::test]
     async fn chunk_boundaries_preserve_utf8_events_and_done() {
-        let bytes = "data: {\"text\":\"你好\"}\r\n\r\ndata: [DONE]\n\n".as_bytes();
-        for split in 0..=bytes.len() {
-            let chunks = vec![
-                Ok::<_, ()>(Bytes::copy_from_slice(&bytes[..split])),
-                Ok(Bytes::copy_from_slice(&bytes[split..])),
-            ];
-            let events = decode_provider_sse(stream::iter(chunks), 128)
-                .collect::<Vec<_>>()
-                .await;
-            assert_eq!(
-                events,
-                vec![
-                    Ok(ParsedSseEvent::Data(json!({"text":"你好"}))),
-                    Ok(ParsedSseEvent::Done)
-                ]
-            );
+        for body in [
+            "data: {\"text\":\"你好\"}\r\n\r\ndata: [DONE]\n\n",
+            "\u{feff}data:{\"text\":\ndata:\"你好\"}\r\rdata:[DONE]\r\r",
+            "data: {\"text\":\"你好\"}\n\r\ndata: [DONE]\r\n\n",
+        ] {
+            let bytes = body.as_bytes();
+            for split in 0..=bytes.len() {
+                let chunks = vec![
+                    Ok::<_, ()>(Bytes::copy_from_slice(&bytes[..split])),
+                    Ok(Bytes::copy_from_slice(&bytes[split..])),
+                ];
+                let events = decode_provider_sse(stream::iter(chunks), 128)
+                    .collect::<Vec<_>>()
+                    .await;
+                assert_eq!(
+                    events,
+                    vec![
+                        Ok(ParsedSseEvent::Data(json!({"text":"你好"}))),
+                        Ok(ParsedSseEvent::Done)
+                    ],
+                    "split {split} in {body:?}",
+                );
+            }
         }
     }
 

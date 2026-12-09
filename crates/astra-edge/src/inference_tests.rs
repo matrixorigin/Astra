@@ -1154,7 +1154,7 @@ async fn runner_preview_is_attempt_keyed_and_does_not_replace_terminal_custody()
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
-            "data: {\"id\":\"preview-response\",\"choices\":[{\"delta\":{\"content\":\"live\"}}]}\n\ndata: [DONE]\n\n",
+            "\u{feff}data:{\"id\":\"preview-response\",\rdata:\"choices\":[{\"delta\":{\"content\":\"live\"}}]}\r\rdata:[DONE]\r\r",
         ))
         .expect(1)
         .mount(&server)

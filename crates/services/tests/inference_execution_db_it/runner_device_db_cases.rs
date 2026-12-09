@@ -588,7 +588,9 @@ async fn late_device_terminal_uses_completed_deletion_fence_and_preserves_other_
             let executing =
                 readiness.wait_for(|state| matches!(state, RunnerReadiness::Executing(_)));
             drop(
-                tokio::time::timeout(std::time::Duration::from_secs(5), executing)
+                // A remote start can require the three-second batched recovery
+                // poll; leave room for database and CI scheduling latency.
+                tokio::time::timeout(std::time::Duration::from_secs(10), executing)
                     .await
                     .unwrap()
                     .unwrap(),

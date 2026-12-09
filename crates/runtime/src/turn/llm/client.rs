@@ -42,12 +42,12 @@ const INCOMPLETE_TOOL_CONTINUATION_MESSAGE: &str =
 
 #[cfg(test)]
 use crate::prompts;
+use astra_core::sse_blocks::{SseJsonError, SseJsonEvent as ParsedSseEvent, validated_sse_event};
 use astra_turn_core::cache_placement::{CacheCapability, VolatilePlacement};
 use astra_turn_core::rate_limit_cooldown::{
     RateLimitAction, is_overload_status, is_rate_limit_status, parse_retry_after_ms,
 };
 use astra_turn_core::sse_blocks::{SseBlankLineUtf8Buf, SseFrameError};
-use astra_turn_core::sse_data_lines::validated_sse_event;
 use astra_turn_core::thinking_config::ThinkingConfig;
 use astra_turn_core::tool::schema::tool_schema_name;
 use astra_turn_core::tool_call_shape::tool_call_name;
@@ -9549,14 +9549,7 @@ pub(crate) fn parse_nonstream_response_for_provider(
     }
 }
 
-/// One semantically meaningful item from a provider SSE stream.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum ParsedSseEvent {
-    Data(Value),
-    Done,
-}
-
-fn note_invalid_sse(error: &astra_turn_core::sse::data_lines::SseJsonError, at_eof: bool) {
+fn note_invalid_sse(error: &SseJsonError, at_eof: bool) {
     use serde_json::error::Category;
     let reason = match (at_eof, error.source.classify()) {
         (false, Category::Eof) => "invalid_sse_frame_json_eof",
@@ -9601,33 +9594,25 @@ pub(crate) fn parse_openai_sse_json_stream(
                         return;
                     }
                 };
-                let d = match validated_sse_event(&block) {
-                    Ok(event) => event,
+                match validated_sse_event(&block) {
+                    Ok(Some(event)) => {
+                        let done = matches!(event, ParsedSseEvent::Done);
+                        yield Ok(event);
+                        if done { return; }
+                    }
+                    Ok(None) => {}
                     Err(error) => {
                         note_invalid_sse(&error, false);
                         yield Err(error.to_string());
                         return;
                     }
-                };
-                for v in d.events {
-                    yield Ok(ParsedSseEvent::Data(v));
-                }
-                if d.stream_finished {
-                    yield Ok(ParsedSseEvent::Done);
-                    return;
                 }
             }
         }
         match sse_in.finish() {
             Ok(Some(block)) => match validated_sse_event(&block) {
-                Ok(event) => {
-                    for value in event.events {
-                        yield Ok(ParsedSseEvent::Data(value));
-                    }
-                    if event.stream_finished {
-                        yield Ok(ParsedSseEvent::Done);
-                    }
-                }
+                Ok(Some(event)) => yield Ok(event),
+                Ok(None) => {},
                 Err(error) => {
                     note_invalid_sse(&error, true);
                     yield Err(error.to_string());

@@ -1365,20 +1365,19 @@ pub fn observe_sse_block(
     output: &mut ResponseAccumulator,
     block: &str,
 ) -> Result<(), ResponsesStreamError> {
-    let Some(data) = crate::sse_blocks::event_data(block) else {
-        return Ok(());
-    };
-    if data.trim().is_empty() {
-        return Ok(());
+    match crate::sse_blocks::validated_sse_event(block)
+        .map_err(|_| ResponsesStreamError::Codec("Invalid Responses SSE JSON"))?
+    {
+        Some(crate::sse_blocks::SseJsonEvent::Data(event)) => {
+            output.observe(&event)?;
+        }
+        Some(crate::sse_blocks::SseJsonEvent::Done) => {
+            return Err(ResponsesStreamError::Codec(
+                "Responses stream ended without response.completed",
+            ));
+        }
+        None => {}
     }
-    if data == "[DONE]" {
-        return Err(ResponsesStreamError::Codec(
-            "Responses stream ended without response.completed",
-        ));
-    }
-    let event = serde_json::from_str(&data)
-        .map_err(|_| ResponsesStreamError::Codec("Invalid Responses SSE JSON"))?;
-    output.observe(&event)?;
     Ok(())
 }
 

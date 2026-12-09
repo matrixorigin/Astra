@@ -53,11 +53,16 @@ impl Waiter {
         });
     }
 
-    fn observe_polled_execution(
-        &mut self,
-        at: tokio::time::Instant,
-        expires: tokio::time::Instant,
-    ) {
+    fn note_poll(&mut self, at: tokio::time::Instant) {
+        // Preserve a prompt first observation for short requests before
+        // switching to the existing lower-frequency recovery interval.
+        let next = if self.next_remote_poll.is_none()
+            && matches!(*self.readiness.borrow(), RunnerReadiness::Waiting)
+        {
+            Duration::from_millis(500)
+        } else {
+            REMOTE_EXECUTION_POLL
+        };
         if self
             .local_socket
             .as_ref()
@@ -72,13 +77,32 @@ impl Waiter {
         {
             self.relay = None;
         }
-        self.next_remote_poll = Some(at + REMOTE_EXECUTION_POLL);
+        self.next_remote_poll = Some(at + next);
+    }
+
+    fn observe_polled_execution(
+        &mut self,
+        at: tokio::time::Instant,
+        expires: tokio::time::Instant,
+    ) {
         self.observe_execution(expires);
+        self.note_poll(at);
     }
 
     fn poll_due(&self, now: tokio::time::Instant, relay_recovery: bool) -> bool {
         let RunnerReadiness::Executing(expires) = *self.readiness.borrow() else {
-            return true;
+            return self.next_remote_poll.is_none_or(|next| now >= next)
+                || self
+                    .fixed_deadline
+                    .is_some_and(|deadline| deadline <= now + Duration::from_secs(2))
+                || self
+                    .local_socket
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                || self
+                    .relay
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled);
         };
         let recover_by = self
             .fixed_deadline
@@ -354,6 +378,7 @@ impl RunnerContinuationWaiters {
             for batch in keys.chunks(READ_BATCH_SIZE) {
                 match tokio::time::timeout(Duration::from_secs(2), poll_batch(&pool, batch)).await {
                     Ok(Ok(ready)) => {
+                        let observed_at = tokio::time::Instant::now();
                         let mut state = self
                             .state
                             .lock()
@@ -366,10 +391,14 @@ impl RunnerContinuationWaiters {
                             match readiness {
                                 RunnerReadiness::Executing(now) => {
                                     if let Some(sender) = state.waiters.get_mut(key) {
-                                        sender.observe_polled_execution(poll_started, now);
+                                        sender.observe_polled_execution(observed_at, now);
                                     }
                                 }
-                                RunnerReadiness::Waiting => {}
+                                RunnerReadiness::Waiting => {
+                                    if let Some(sender) = state.waiters.get_mut(key) {
+                                        sender.note_poll(observed_at);
+                                    }
+                                }
                                 RunnerReadiness::Ready
                                 | RunnerReadiness::Unavailable
                                 | RunnerReadiness::DeliveryUnknown => {
@@ -586,6 +615,62 @@ mod tests {
             }
         }
         assert_eq!(fallback_batches, 24);
+    }
+
+    #[test]
+    fn waiting_attempts_are_batched_and_relay_loss_remains_prompt() {
+        let now = tokio::time::Instant::now();
+        let (readiness, _receiver) = watch::channel(RunnerReadiness::Waiting);
+        let mut state = State::default();
+        for id in 0..1000 {
+            state.waiters.insert(
+                (format!("user-{id}"), "attempt".into()),
+                Waiter {
+                    readiness: readiness.clone(),
+                    local_socket: None,
+                    relay: None,
+                    next_remote_poll: None,
+                    fixed_deadline: None,
+                },
+            );
+        }
+        let mut batches = 0;
+        for tick in 0..20 {
+            let at = now + Duration::from_millis(tick * 550);
+            let due = state.due_keys(at, false);
+            if tick == 1 {
+                assert_eq!(due.len(), 1000, "short requests get a prompt follow-up");
+            }
+            batches += due.chunks(READ_BATCH_SIZE).count();
+            for key in due {
+                state.waiters.get_mut(&key).unwrap().note_poll(at);
+            }
+        }
+        assert_eq!(batches, 40);
+
+        let relay = CancellationToken::new();
+        let waiter = state
+            .waiters
+            .get_mut(&("user-0".into(), "attempt".into()))
+            .unwrap();
+        waiter.relay = Some(relay.clone());
+        let at = now + Duration::from_secs(11);
+        assert!(!waiter.poll_due(at, false));
+        relay.cancel();
+        assert!(waiter.poll_due(at, false));
+        waiter.note_poll(at);
+        assert!(!waiter.poll_due(at + Duration::from_millis(550), false));
+        waiter.fixed_deadline = Some(at + Duration::from_secs(2));
+        assert!(
+            waiter.poll_due(at, false),
+            "recover before a fixed deadline"
+        );
+        waiter.fixed_deadline = None;
+        waiter.observe_execution(at + Duration::from_secs(60));
+        assert!(matches!(
+            *waiter.readiness.borrow(),
+            RunnerReadiness::Executing(_)
+        ));
     }
 
     #[test]

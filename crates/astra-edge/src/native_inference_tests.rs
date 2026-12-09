@@ -331,7 +331,10 @@ async fn native_responses_dispatch_reconciles_terminal_without_replaying_provide
         .and(header("authorization", "Bearer synthetic-provider-access"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_string(format!("event: response.completed\ndata: {completion}\n\n"))
+                .set_body_string(format!(
+                    "\u{feff}event: response.completed\rdata:{{\"type\":\"response.completed\",\rdata:\"response\":{}}}\r\r",
+                    completion["response"]
+                ))
                 .insert_header("content-type", "text/event-stream"),
         )
         .expect(1)
@@ -366,7 +369,10 @@ async fn native_responses_dispatch_reconciles_terminal_without_replaying_provide
         response.transport.status,
         RunnerInferenceTransportStatus::Complete
     );
-    assert!(!response.events.is_empty());
+    assert!(matches!(
+        response.events.first(),
+        Some(RunnerInferenceProviderEvent::Json(value)) if value == &completion
+    ));
     assert!(matches!(
         fixture
             .fixture

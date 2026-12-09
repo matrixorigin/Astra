@@ -5,6 +5,7 @@
 //! into complete event blocks via [`super::sse_blocks`] and records time-to-first-token.
 
 use astra_core::canonical_names::{normalize_name, normalize_name_list};
+use astra_core::sse_blocks::{SseJsonEvent, validated_sse_event};
 use astra_thin_client::ApprovalKind;
 use astra_turn_types::ExplainAnalyzeEventV1;
 use serde_json::Value;
@@ -2560,8 +2561,8 @@ fn dispatch_one_sse_event(
     accum: &mut ChatTurnSseAccum,
     edge_pending: &mut Vec<ChatTurnEdgePending>,
 ) -> Vec<SseRenderEffect> {
-    match crate::sse::data_lines::validated_sse_event(block) {
-        Ok(event) => dispatch_decoded_sse_event(&event, accum, edge_pending).0,
+    match validated_sse_event(block) {
+        Ok(event) => dispatch_decoded_sse_event(event.as_ref(), accum, edge_pending).0,
         Err(_) => {
             accum.thinking_active = false;
             if accum.error_message.is_none() {
@@ -2573,7 +2574,7 @@ fn dispatch_one_sse_event(
 }
 
 pub(crate) fn dispatch_decoded_sse_event(
-    parsed: &crate::sse::data_lines::SseJsonDrain,
+    parsed: Option<&SseJsonEvent>,
     accum: &mut ChatTurnSseAccum,
     edge_pending: &mut Vec<ChatTurnEdgePending>,
 ) -> (Vec<SseRenderEffect>, bool) {
@@ -2582,7 +2583,7 @@ pub(crate) fn dispatch_decoded_sse_event(
     }
     let mut effects = Vec::new();
     let mut pending_cleared = false;
-    for event in &parsed.events {
+    if let Some(SseJsonEvent::Data(event)) = parsed {
         apply_one_event(
             event,
             accum,
@@ -2594,7 +2595,7 @@ pub(crate) fn dispatch_decoded_sse_event(
             accum.turn_diagnostics = None;
         }
     }
-    if parsed.stream_finished {
+    if matches!(parsed, Some(SseJsonEvent::Done)) {
         if accum.thinking_active {
             accum.thinking_active = false;
             effects.push(SseRenderEffect::StopThinkingSpinner);

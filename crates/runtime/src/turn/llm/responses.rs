@@ -486,13 +486,13 @@ pub(super) async fn collect_stream(
                         "invalid_response_event",
                     )
                 })?;
-                if parsed.stream_finished {
+                if matches!(parsed, Some(ParsedSseEvent::Done)) {
                     return Err(error(
                         astra_core::ErrorKind::StreamTransport,
                         "response_completion_missing",
                     ));
                 }
-                for event in parsed.events {
+                if let Some(ParsedSseEvent::Data(event)) = parsed {
                     if event["type"] == "response.output_item.added"
                         && event["item"]["type"] == "function_call"
                     {

@@ -11,8 +11,9 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::sse::{ParsedSseEvent, SseDecodeError, decode_provider_sse};
+use crate::sse::{SseDecodeError, decode_provider_sse};
 use crate::{ExactProviderRequest, ProviderProtocol};
+use astra_core::sse_blocks::SseJsonEvent as ParsedSseEvent;
 
 // Provider error bodies are diagnostic only. Headers already establish the
 // rejection, so a stalled body must not hold up the caller's whole deadline.

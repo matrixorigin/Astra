@@ -70,21 +70,20 @@ impl SseParser {
     }
 
     fn decode_block(&mut self, block: &str) -> Result<Option<RunStreamFrame>, ThinClientError> {
-        let Some(data) = astra_core::sse_blocks::event_data(block) else {
-            return Ok(None);
-        };
-        if data.trim().is_empty() {
-            return Ok(None);
+        match astra_core::sse_blocks::validated_sse_event(block).map_err(|error| error.source)? {
+            Some(astra_core::sse_blocks::SseJsonEvent::Data(value)) => {
+                Ok(Some(RunStreamFrame::Event(value)))
+            }
+            Some(astra_core::sse_blocks::SseJsonEvent::Done) => {
+                self.finished = true;
+                let next_index = block
+                    .split(['\r', '\n'])
+                    .find_map(|line| line.strip_prefix("id:"))
+                    .and_then(|value| value.trim().parse().ok());
+                Ok(Some(RunStreamFrame::End { next_index }))
+            }
+            None => Ok(None),
         }
-        if data == "[DONE]" {
-            self.finished = true;
-            let next_index = block
-                .split(['\r', '\n'])
-                .find_map(|line| line.strip_prefix("id:"))
-                .and_then(|value| value.trim().parse().ok());
-            return Ok(Some(RunStreamFrame::End { next_index }));
-        }
-        Ok(Some(RunStreamFrame::Event(serde_json::from_str(&data)?)))
     }
 
     /// Collect a bounded body atomically. Streaming callers use `next_event`.
