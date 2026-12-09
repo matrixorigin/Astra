@@ -1,0 +1,114 @@
+name: Windows Native Probe
+
+permissions:
+  contents: read
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: windows-native-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-smoke:
+    name: Build and smoke Windows AMD64
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static -C link-arg=/STACK:8388608
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust target
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          rustup toolchain install 1.97.0 --profile minimal
+          rustup component add rustfmt --toolchain 1.97.0
+          rustup override set 1.97.0
+          rustup target add x86_64-pc-windows-msvc
+          rustc --version
+
+      - name: Set up MSVC development environment
+        uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
+
+      - name: Check Rust formatting
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build native Windows binaries
+        shell: pwsh
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --locked -p astra-cli -p astra-edge --bin astra --bin astra-edge --no-default-features --features astra-cli/release-vendored-openssl --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Compile native Windows tests
+        shell: pwsh
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --locked -p astra-core -p astra-cli -p astra-edge --tests --no-run --no-default-features --features astra-cli/release-vendored-openssl --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run native Windows workspace persistence tests
+        shell: pwsh
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --locked -p astra-services session_workspace --no-default-features --features openssl-vendored --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run native Windows credential tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --locked -p astra-credentials windows_ --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run native Windows UC login tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --locked -p astra-cli cli::auth_flow::uc::tests --no-default-features --features release-vendored-openssl --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run binary startup probes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & "target/x86_64-pc-windows-msvc/debug/astra.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "target/x86_64-pc-windows-msvc/debug/astra.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "target/x86_64-pc-windows-msvc/debug/astra-edge.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify portable Windows imports
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python3 scripts/ci/check_windows_binary_dependencies.py "target/x86_64-pc-windows-msvc/debug/astra.exe" "target/x86_64-pc-windows-msvc/debug/astra-edge.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows probe binaries
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: astra-windows-amd64-${{ github.sha }}
+          path: |
+            target/x86_64-pc-windows-msvc/debug/astra.exe
+            target/x86_64-pc-windows-msvc/debug/astra-edge.exe
+          if-no-files-found: error
+          retention-days: 14

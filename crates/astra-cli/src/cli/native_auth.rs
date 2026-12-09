@@ -508,14 +508,13 @@ mod tests {
         let lock_path = root
             .path()
             .join(format!("auth/refresh-{}.lock", session.environment.key()));
+        #[cfg(unix)]
         use std::os::unix::fs::OpenOptionsExt;
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(lock_path)
-            .unwrap();
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let lock = options.open(lock_path).unwrap();
         lock.lock_exclusive().unwrap();
         let mut state: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

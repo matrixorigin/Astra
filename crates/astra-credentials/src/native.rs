@@ -6,14 +6,19 @@ mod diagnostics;
 #[cfg(all(test, unix))]
 mod publication_tests;
 use diagnostics::{RotationDiagnostic, response_request_id, transport_cause};
+#[cfg(windows)]
+mod windows;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
 };
+
+#[cfg(unix)]
+use std::fs::OpenOptions;
 
 pub const VERSION: u32 = 1;
 
@@ -440,7 +445,11 @@ impl NativeStore {
             }
             Ok(())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            windows::validate_directory(&self.root)
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             Err("MOI native authentication currently supports macOS and Linux".into())
         }
@@ -461,6 +470,16 @@ impl NativeStore {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
                 Err(_) => return Err("cannot create MOI auth directory".into()),
             }
+        }
+        #[cfg(windows)]
+        {
+            windows::validate_directory_path(&self.root)?;
+            match fs::create_dir(&self.root) {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(_) => return Err("cannot create MOI auth directory".into()),
+            }
+            windows::prepare_directory(&self.root)?;
         }
         self.check_dir()
     }
@@ -537,7 +556,7 @@ impl NativeStore {
             if let Some(control) = control {
                 control.begin_commit()?;
             }
-            fs::rename(&tmp_path, self.root.join("auth.json"))
+            replace_file(&tmp_path, &self.root.join("auth.json"))
                 .map_err(|_| "cannot publish MOI credentials")?;
             // The commit is visible. Never return a pre-commit error here or
             // revoke the newly published session as if publication had failed.
@@ -559,8 +578,26 @@ impl NativeStore {
     }
 }
 
+#[cfg(not(windows))]
+fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::rename(source, destination)
+}
+
+#[cfg(windows)]
+fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    windows::replace_file(source, destination)
+}
+
+#[cfg(not(windows))]
 fn sync_auth_directory(root: &Path) -> std::io::Result<()> {
     File::open(root).and_then(|file| file.sync_all())
+}
+
+#[cfg(windows)]
+fn sync_auth_directory(_root: &Path) -> std::io::Result<()> {
+    // File contents are synced before replacement; Windows has no portable
+    // read-only directory fsync. MoveFileExW supplies the replacement barrier.
+    Ok(())
 }
 
 fn private_create(path: &Path) -> Result<File, String> {
@@ -575,7 +612,11 @@ fn private_create(path: &Path) -> Result<File, String> {
             .open(path)
             .map_err(|_| "cannot securely create MOI credential file".into())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows::create_private_file(path)
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         let _ = path;
         Err("MOI authentication requires macOS or Linux".into())
@@ -609,7 +650,11 @@ fn private_open(path: &Path, create: bool) -> Result<File, String> {
         }
         Ok(file)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows::open_private_file(path, create)
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         let _ = (path, create);
         Err("MOI native authentication requires macOS or Linux".into())
@@ -2398,5 +2443,67 @@ mod tests {
                 .to_string()
                 .contains("interrupted")
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn session(subject: &str) -> NativeSession {
+        let issuer = "https://uc.example.test/realms/moi";
+        NativeSession {
+            environment: Environment {
+                issuer: issuer.into(),
+                astra_url: "https://astra.example.test".into(),
+                moi_url: "https://moi.example.test/newmoi".into(),
+                authorization_endpoint: format!("{issuer}/protocol/openid-connect/auth"),
+                token_endpoint: format!("{issuer}/protocol/openid-connect/token"),
+                revocation_endpoint: format!("{issuer}/protocol/openid-connect/revoke"),
+                jwks_uri: format!("{issuer}/protocol/openid-connect/certs"),
+            },
+            generation: String::new(),
+            subject: subject.into(),
+            session_id: "session".into(),
+            astra_user_id: "astra-user".into(),
+            moi_principal_id: "moi-user".into(),
+            catalog_user_id: "catalog-user".into(),
+            access_token: "old-access".into(),
+            refresh_token: "refresh".into(),
+            expires_at: unix_now().unwrap() + 3600,
+            workspace_id: None,
+            role_id: None,
+            refresh_pending: false,
+        }
+    }
+
+    #[test]
+    fn windows_native_store_round_trip_uses_private_files() {
+        let root = tempfile::tempdir().unwrap();
+        let store = NativeStore::with_directory(root.path().join("auth"));
+        let original = session("windows-user");
+        store.prepare_for_login().unwrap();
+        let (_published, previous) = store.publish(original.clone()).unwrap();
+        assert!(previous.is_none());
+        assert!(store.configured().unwrap());
+        assert_eq!(store.current().unwrap().subject, original.subject);
+        assert_eq!(store.current().unwrap().access_token, original.access_token);
+
+        let mut updated = original;
+        updated.access_token = "updated-access".into();
+        let (_published, previous) = store.publish(updated).unwrap();
+        assert!(previous.is_some());
+        assert_eq!(store.current().unwrap().access_token, "updated-access");
+        let _ = store.logout().unwrap();
+        assert!(store.current().is_err());
+    }
+
+    #[test]
+    fn windows_auth_directory_rejects_unsafe_paths() {
+        for path in [r"C:\", r"relative-astra-auth", r"C:\unsafe\.."] {
+            let store = NativeStore::with_directory(PathBuf::from(path));
+            assert!(store.prepare_for_login().is_err(), "accepted {path}");
+        }
+        assert!(!PathBuf::from(r"relative-astra-auth").exists());
     }
 }

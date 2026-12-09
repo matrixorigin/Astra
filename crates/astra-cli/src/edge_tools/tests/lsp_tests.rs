@@ -887,6 +887,7 @@ fn setup_lsp_workspace(lib_rs: &str) -> (tempfile::TempDir, ToolExecutor, EnvGua
     (dir, exe, guard)
 }
 
+#[cfg(unix)]
 fn setup_lsp_workspace_with_file(
     lib_rs: &str,
 ) -> (

@@ -3024,6 +3024,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn parent_loss_after_tool_admission_replays_cancellation() {
         if std::env::var("ASTRA_EDGE_TEST_PARENT_LOSS").ok().as_deref() == Some("1") {
