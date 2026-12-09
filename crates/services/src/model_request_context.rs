@@ -38,9 +38,6 @@ struct ContextExpiryCandidate {
     session_id: String,
     runner_grant_json: Option<String>,
     runner_response_artifact_id: Option<String>,
-    runner_terminal_hash: Option<String>,
-    runner_no_start_evidence: Option<String>,
-    runner_terminal_conflict: i64,
 }
 
 // Physical completion is not logical settlement. These joins also reject
@@ -76,6 +73,10 @@ fn push_retention_owner_joins(query: &mut QueryBuilder<MySql>, owners: &[&str]) 
 const RETENTION_SETTLED_PREDICATE: &str = "
  physical.status IN ('succeeded','failed','cancelled','delivery_unknown')
  AND physical.terminal_fingerprint IS NOT NULL
+ AND (physical.runner_grant_json IS NULL OR (
+       physical.runner_terminal_conflict = FALSE
+       AND (physical.runner_terminal_hash IS NOT NULL OR physical.runner_no_start_evidence IS NOT NULL)
+       AND ((physical.runner_terminal_hash IS NULL) = (physical.runner_response_artifact_id IS NULL))))
  AND ((invocation.status IN ('succeeded','failed','cancelled','delivery_unknown')
        AND invocation.terminal_fingerprint IS NOT NULL
        AND debt.invocation_id IS NULL AND open_attempt.attempt_id IS NULL)
@@ -103,10 +104,7 @@ fn validate_expired_attempt_keys_query(
     let mut query = QueryBuilder::<MySql>::new(
         "SELECT context.user_id, context.attempt_id, context.session_id,
                 MAX(physical.runner_grant_json) AS runner_grant_json,
-                MAX(physical.runner_response_artifact_id) AS runner_response_artifact_id,
-                MAX(physical.runner_terminal_hash) AS runner_terminal_hash,
-                MAX(physical.runner_no_start_evidence) AS runner_no_start_evidence,
-                MAX(IF(physical.runner_terminal_conflict, 1, 0)) AS runner_terminal_conflict
+                MAX(physical.runner_response_artifact_id) AS runner_response_artifact_id
          FROM model_request_context_events context",
     );
     let owners = attempt_keys
@@ -177,14 +175,6 @@ async fn prune_context_attempts(
     let mut runner_artifacts = Vec::new();
     for candidate in &eligible {
         if let Some(encoded) = &candidate.runner_grant_json {
-            if candidate.runner_terminal_conflict != 0
-                || (candidate.runner_terminal_hash.is_none()
-                    && candidate.runner_no_start_evidence.is_none())
-                || (candidate.runner_terminal_hash.is_some()
-                    != candidate.runner_response_artifact_id.is_some())
-            {
-                continue;
-            }
             let Ok(grant) = serde_json::from_str::<
                 astra_turn_types::runner_inference::RunnerInferenceDispatchGrant,
             >(encoded) else {

@@ -204,12 +204,7 @@ async fn worker_ingress_signals_cancel_even_when_maintenance_waits_for_configura
         .await
         .unwrap()
         .unwrap();
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(fixture.directory.path().join("models.json.lock"))
-        .unwrap();
-    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let lock = fixture.lock_configuration().await;
     release.send(()).unwrap();
     // Wait for publication to contend with this lease before cancelling.
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -287,12 +282,7 @@ async fn worker_delivers_active_inference_while_publication_waits_for_configurat
         worker.messages.recv().await,
         Some(EdgeClientMessage::InferenceHello { .. })
     ));
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(fixture.directory.path().join("models.json.lock"))
-        .unwrap();
-    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let lock = fixture.lock_configuration().await;
     worker
         .commands
         .send(EdgeServerMessage::InferenceHelloAck {
@@ -410,9 +400,7 @@ fn reconnects_do_not_exhaust_blocking_pool_when_publication_is_stalled() {
                 DispatchOutcome::Started
             ));
             fixture.terminal().await;
-            let lock = std::fs::OpenOptions::new().read(true).write(true)
-                .open(fixture.directory.path().join("models.json.lock")).unwrap();
-            fs2::FileExt::lock_exclusive(&lock).unwrap();
+            let lock = fixture.lock_configuration().await;
             for generation in 1..=6 {
                 let mut worker = crate::inference_connection::InferenceConnectionWorker::spawn(fixture.host.clone());
                 assert!(matches!(worker.messages.recv().await, Some(EdgeClientMessage::InferenceHello { .. })));
@@ -447,12 +435,7 @@ fn held_configuration_lock_does_not_block_runtime_shutdown() {
             .unwrap();
         let (lock, directory, worker_available) = runtime.block_on(async {
             let fixture = Fixture::new("http://127.0.0.1:9").await;
-            let lock = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(fixture.directory.path().join("models.json.lock"))
-                .unwrap();
-            fs2::FileExt::lock_exclusive(&lock).unwrap();
+            let lock = fixture.lock_configuration().await;
             let host = fixture.host.clone();
             tokio::spawn(async move { host.next_publication().await });
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -489,12 +472,7 @@ fn held_configuration_lock_does_not_block_runtime_shutdown() {
 #[tokio::test]
 async fn held_configuration_lock_returns_transient_capacity_and_recovers() {
     let fixture = Fixture::new("http://127.0.0.1:9").await;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(fixture.directory.path().join("models.json.lock"))
-        .unwrap();
-    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let lock = fixture.lock_configuration().await;
     let result = tokio::time::timeout(Duration::from_secs(5), fixture.host.bindings())
         .await
         .expect("lock contention must not stall publication");
@@ -585,6 +563,23 @@ async fn sleeping_past_a_grant_never_starts_the_provider() {
     .expect("an expired continuous deadline must not wait on a paused Instant");
 }
 impl Fixture {
+    async fn lock_configuration(&self) -> std::fs::File {
+        let path = self.directory.path().join("models.json.lock");
+        // Model an external writer without parking the runtime thread that must
+        // first release an in-flight publication's shared lease.
+        tokio::task::spawn_blocking(move || {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            fs2::FileExt::lock_exclusive(&file).unwrap();
+            file
+        })
+        .await
+        .unwrap()
+    }
+
     async fn new(endpoint: &str) -> Self {
         Self::new_with_credential(endpoint, LocalCredentialRef::None).await
     }

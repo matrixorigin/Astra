@@ -392,7 +392,11 @@ IPC, Server WS/DB, history and diagnostics do not carry renewable credentials.
 Cross-process refresh uses one durable intent and revision/token-version CAS.
 A possibly consumed refresh token is never automatically replayed after an
 ambiguous outcome. The connection becomes refresh-unknown and requires a new
-authorization. Closing a waiter does not cancel the bounded refresh settlement.
+authorization. The refresh task owns the claim before taking the credential lock. Closing
+its waiter leaves the provider exchange and local settlement with that task.
+Temporary store contention retries only the local write. After intent expiry
+only the same operation can settle a known outcome, and disconnect or a newer
+authorization still fences that write.
 One-use code settlement similarly continues after the view stops waiting;
 publication revalidates the initiating native login. Definitively abandoned
 grants report cleanup confirmation. Ambiguous file publication is never treated

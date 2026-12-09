@@ -1039,6 +1039,16 @@ async fn large_unicode_wire_keeps_exact_identity_through_terminalization() {
 #[tokio::test]
 #[ignore = "requires live DB: run with ASTRA_TEST_DB_IT=1"]
 async fn request_context_overflow_prunes_oldest_pairs_only_after_the_limit() {
+    exercise_context_compaction(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires live DB: run with ASTRA_TEST_DB_IT=1"]
+async fn repeated_context_overflow_skips_retained_device_evidence() {
+    exercise_context_compaction(true).await;
+}
+
+async fn exercise_context_compaction(with_retained_page: bool) {
     let (shared, _) = common::setup_pool_and_settings().await;
     let pool = shared.get();
     let user = Uuid::new_v4().to_string();
@@ -1086,12 +1096,16 @@ async fn request_context_overflow_prunes_oldest_pairs_only_after_the_limit() {
     .unwrap();
     sqlx::query("UPDATE model_request_context_events SET created_at=DATE_SUB(NOW(6),INTERVAL 2 MINUTE) WHERE user_id=? AND attempt_id=?")
         .bind(&user).bind(pending_attempt.attempt_id()).execute(pool).await.unwrap();
-    // Two real pairs and 1,021 retention-consumer fixture pairs. The
+    // Two real pairs plus enough fixture pairs to cross the scope limit. The
     // fixture supplies canonical owners; it does not simulate producer behavior.
     // Foreign owner/session rows must neither trigger nor participate in pruning.
     let mut rows = Vec::new();
     for (owner, sid, pairs) in [
-        (&user, &session, 1021),
+        (
+            &user,
+            &session,
+            if with_retained_page { 1277 } else { 1021 },
+        ),
         (&foreign_user, &session, 1),
         (&user, &other_session, 1),
     ] {
@@ -1136,6 +1150,24 @@ async fn request_context_overflow_prunes_oldest_pairs_only_after_the_limit() {
         FROM model_request_context_events
         WHERE user_id=? AND session_id=? AND invocation_id=? AND event_stage='accepted' AND attempt_id<>?")
         .bind(&user).bind(&session).bind(fixture_plan.invocation_id()).bind(fixture_attempt.attempt_id()).execute(pool).await.unwrap();
+    if with_retained_page {
+        // The oldest page belongs to device executions with uncertain or conflicting
+        // evidence. They must survive without preventing the next page from expiring.
+        let conflict = format!("{session}-0255");
+        sqlx::query(
+            "UPDATE inference_provider_attempts SET status='delivery_unknown', runner_grant_json='{}',
+             runner_no_start_evidence=IF(attempt_id=?, 'rejected_without_fence', NULL),
+             runner_terminal_conflict=(attempt_id=?) WHERE user_id=? AND attempt_id BETWEEN ? AND ?",
+        )
+        .bind(&conflict)
+        .bind(&conflict)
+        .bind(&user)
+        .bind(format!("{session}-0000"))
+        .bind(&conflict)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
     for (round, expected) in [(0, 2048_i64), (1, 1538)] {
         let plan = plan_inference_invocation(run_input(
             &user,
@@ -1170,9 +1202,22 @@ async fn request_context_overflow_prunes_oldest_pairs_only_after_the_limit() {
             .bind(&user).bind(attempt.attempt_id()).fetch_one(pool).await.unwrap();
         assert_eq!(current, 2, "newest pair survives");
     }
-    let oldest: String = sqlx::query_scalar("SELECT MIN(attempt_id) FROM model_request_context_events WHERE user_id = ? AND session_id = ? AND invocation_id = ? AND attempt_id <> ?")
-        .bind(&user).bind(&session).bind(fixture_plan.invocation_id()).bind(fixture_attempt.attempt_id()).fetch_one(pool).await.unwrap();
-    assert_eq!(oldest, format!("{session}-0256"));
+    let remaining: Vec<String> = sqlx::query_scalar("SELECT DISTINCT attempt_id FROM model_request_context_events WHERE user_id=? AND session_id=? AND invocation_id=? AND attempt_id<>? ORDER BY attempt_id")
+        .bind(&user).bind(&session).bind(fixture_plan.invocation_id()).bind(fixture_attempt.attempt_id()).fetch_all(pool).await.unwrap();
+    // With the older retained page, both appends trigger compaction. Without
+    // it, the first append exactly fills the scope and only the second prunes.
+    let expected_ids: Vec<_> = if with_retained_page {
+        (0..256).chain(768..1277).collect()
+    } else {
+        (256..1021).collect()
+    };
+    assert_eq!(
+        remaining,
+        expected_ids
+            .into_iter()
+            .map(|i| format!("{session}-{i:04}"))
+            .collect::<Vec<_>>()
+    );
     let split: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM (SELECT attempt_id FROM model_request_context_events WHERE user_id = ? AND session_id = ? GROUP BY attempt_id HAVING COUNT(*) <> 2) AS incomplete")
         .bind(&user).bind(&session).fetch_one(pool).await.unwrap();
     assert_eq!(split, 0, "compaction never splits a complete pair");

@@ -576,6 +576,20 @@ impl Client {
     ) -> Result<(), Error> {
         // Discovery is bounded and prepared before the durable rotation intent.
         let metadata = self.metadata().await?;
+        let owner = Arc::clone(self);
+        tokio::spawn(async move { owner.refresh_owned(store, connection, metadata).await })
+            .await
+            .map_err(|_| Error::Unavailable)?
+    }
+
+    // The caller may detach at any await, including while begin_refresh waits
+    // for the store. One task owns the claim, exchange and fenced settlement.
+    async fn refresh_owned(
+        &self,
+        store: Store,
+        connection: Connection,
+        metadata: Metadata,
+    ) -> Result<(), Error> {
         let local = store.clone();
         let refresh = tokio::task::spawn_blocking(move || {
             local.begin_refresh(
@@ -592,52 +606,39 @@ impl Client {
             Err(chatgpt::Error::RefreshPending | chatgpt::Error::Changed) => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        let client = self.clone();
-        // The detached owner has an operation budget shorter than its 30s
-        // durable lease and persists the exact outcome before releasing it.
-        tokio::spawn(async move {
-            let result = tokio::time::timeout(
-                Duration::from_secs(20),
-                client.refresh_exchange(&refresh, &metadata),
-            )
-            .await;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            self.refresh_exchange(&refresh, &metadata),
+        )
+        .await
+        .unwrap_or(Err((RefreshFailure::Uncertain, Error::Unavailable)));
+
+        // Retry only the local commit. A new authorization or disconnect fences
+        // this operation; never issue a second exchange or revoke its successor.
+        let exchange_status = outcome.as_ref().map(|_| ()).map_err(|(_, error)| *error);
+        let settle = Arc::new(move || match &outcome {
+            Ok(tokens) => store.finish_refresh(&refresh, tokens.clone()).map(|_| ()),
+            Err((failure, _)) => store.fail_refresh(&refresh, *failure),
+        });
+        loop {
+            let settle = Arc::clone(&settle);
+            let result = tokio::task::spawn_blocking(move || settle())
+                .await
+                .map_err(|_| Error::Unavailable)?;
             match result {
-                Ok(Ok(tokens)) => {
-                    let replacement = tokens.clone();
-                    let owner = store.clone();
-                    let saved = tokio::task::spawn_blocking(move || {
-                        owner.finish_refresh(&refresh, replacement)
-                    })
-                    .await
-                    .map_err(|_| Error::Unavailable)?;
-                    match saved {
-                        Ok(_) => Ok(()),
-                        Err(chatgpt::Error::Changed) => {
-                            // A disconnect/reauthorization won. This old writer
-                            // cannot revoke a registration that a new owner may
-                            // now use. Drop the uncommitted grant locally; remote
-                            // cleanup is explicitly unconfirmed, never success.
-                            tracing::warn!(category = "authorization_changed", "Uncommitted ChatGPT refresh retired locally; provider cleanup unconfirmed");
-                            Err(chatgpt::Error::Changed.into())
-                        }
-                        Err(error) => Err(error.into()),
+                Ok(()) => return exchange_status,
+                Err(chatgpt::Error::Busy) => continue,
+                Err(err) => {
+                    if err == chatgpt::Error::Changed && exchange_status.is_ok() {
+                        tracing::warn!(
+                            category = "authorization_changed",
+                            "Uncommitted ChatGPT refresh retired locally; provider cleanup unconfirmed"
+                        );
                     }
-                }
-                failure => {
-                    let (state, error) = match failure {
-                        Ok(Err((failure, error))) => (failure, error),
-                        Err(_) => (RefreshFailure::Uncertain, Error::Unavailable),
-                        Ok(Ok(_)) => unreachable!(),
-                    };
-                    tokio::task::spawn_blocking(move || store.fail_refresh(&refresh, state))
-                        .await
-                        .map_err(|_| Error::Unavailable)??;
-                    Err(error)
+                    return Err(err.into());
                 }
             }
-        })
-        .await
-        .map_err(|_| Error::Unavailable)?
+        }
     }
 
     async fn refresh_exchange(
@@ -1025,8 +1026,104 @@ mod tests {
         );
         assert_eq!(
             store.list().unwrap()[0].credential_state,
-            CredentialState::RefreshUnknown
+            CredentialState::RefreshUnknown { operation: None }
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_during_locked_claim_still_has_a_refresh_owner() {
+        let (_directory, _guard, store, id) = store();
+        let server = MockServer::start().await;
+        let client = client(&server, Duration::from_secs(2)).await;
+        client.metadata().await.unwrap();
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let signal = reached.clone();
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(move |_: &wiremock::Request| {
+                signal.notify_one();
+                ResponseTemplate::new(200).set_body_json(rotated())
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let connection = store.list().unwrap().remove(0);
+        let lock = store.execution_lease(id, 1, 1).unwrap();
+        let mut waiter = Box::pin(client.refresh_or_observe(store.clone(), connection));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        drop(waiter);
+        drop(lock);
+        tokio::time::timeout(Duration::from_secs(5), reached.notified())
+            .await
+            .unwrap();
+        let (saved, _) = client.credentials(store, id).await.unwrap();
+        assert_eq!(saved.token_version, 2);
+    }
+
+    #[tokio::test]
+    async fn contended_settlement_keeps_the_exact_provider_outcome() {
+        for rejected in [false, true] {
+            let (_directory, _guard, store, id) = store();
+            let scope = astra_credentials::LocalModelScope::for_owner(
+                "https://astra.example.invalid",
+                "synthetic-owner",
+            )
+            .unwrap();
+            let file = std::fs::File::open(scope.root().join("chatgpt.lock")).unwrap();
+            let server = MockServer::start().await;
+            let client = client(&server, Duration::from_secs(2)).await;
+            let reached = Arc::new(tokio::sync::Notify::new());
+            let signal = reached.clone();
+            let held = file.try_clone().unwrap();
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .respond_with(move |_: &wiremock::Request| {
+                    fs2::FileExt::lock_shared(&held).unwrap();
+                    signal.notify_one();
+                    if rejected {
+                        ResponseTemplate::new(400).set_body_json(json!({"error":"invalid_grant"}))
+                    } else {
+                        ResponseTemplate::new(200).set_body_json(rotated())
+                    }
+                })
+                .expect(1)
+                .mount(&server)
+                .await;
+            let worker = {
+                let store = store.clone();
+                tokio::spawn(async move { client.credentials(store, id).await })
+            };
+            tokio::time::timeout(Duration::from_secs(5), reached.notified())
+                .await
+                .unwrap();
+            // Observe two full bounded write-lock attempts while the provider's
+            // response is available, then allow the refresh owner to commit.
+            let contender = store.clone();
+            tokio::task::spawn_blocking(move || {
+                for _ in 0..2 {
+                    assert_eq!(contender.host_id().unwrap_err(), chatgpt::Error::Busy);
+                }
+            })
+            .await
+            .unwrap();
+            fs2::FileExt::unlock(&file).unwrap();
+            let result = worker.await.unwrap();
+            if rejected {
+                assert_eq!(
+                    result.unwrap_err(),
+                    Error::Credentials(chatgpt::Error::Reauthorize)
+                );
+                assert_eq!(
+                    store.list().unwrap()[0].credential_state,
+                    CredentialState::AuthorizationRequired
+                );
+            } else {
+                let (saved, tokens) = result.unwrap();
+                assert_eq!(saved.token_version, 2);
+                assert_eq!(tokens.refresh_token(), "synthetic-new-refresh");
+            }
+        }
     }
 
     #[tokio::test]

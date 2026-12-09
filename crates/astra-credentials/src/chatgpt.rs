@@ -143,8 +143,16 @@ impl Registration {
 pub enum CredentialState {
     Ready,
     PlanDisabled,
-    Refreshing { operation: Uuid, deadline: i64 },
-    RefreshUnknown,
+    Refreshing {
+        operation: Uuid,
+        deadline: i64,
+    },
+    RefreshUnknown {
+        // Only an expired, still outstanding exchange may later supply its
+        // known result. A settled transport failure cannot be reopened.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation: Option<Uuid>,
+    },
     AuthorizationRequired,
     Disconnected,
 }
@@ -385,7 +393,7 @@ impl Store {
         match record.connection.credential_state {
             CredentialState::Ready => {}
             CredentialState::Refreshing { .. } => return Err(Error::RefreshPending),
-            CredentialState::RefreshUnknown => return Err(Error::RefreshUnknown),
+            CredentialState::RefreshUnknown { .. } => return Err(Error::RefreshUnknown),
             _ => return Err(Error::Reauthorize),
         }
         if !record.connection.enabled {
@@ -430,12 +438,17 @@ impl Store {
                 return Err(Error::Changed);
             }
             match record.connection.credential_state {
-                CredentialState::Refreshing { deadline, .. } if deadline <= now => {
-                    record.connection.credential_state = CredentialState::RefreshUnknown;
+                CredentialState::Refreshing {
+                    operation,
+                    deadline,
+                } if deadline <= now => {
+                    record.connection.credential_state = CredentialState::RefreshUnknown {
+                        operation: Some(operation),
+                    };
                     return Err(Error::RefreshUnknown);
                 }
                 CredentialState::Refreshing { .. } => return Err(Error::RefreshPending),
-                CredentialState::RefreshUnknown => return Err(Error::RefreshUnknown),
+                CredentialState::RefreshUnknown { .. } => return Err(Error::RefreshUnknown),
                 CredentialState::Ready => {}
                 _ => return Err(Error::Reauthorize),
             }
@@ -477,7 +490,7 @@ impl Store {
             .ok_or(Error::Changed)?;
         if record.connection.authorization_revision != refresh.connection.authorization_revision
             || record.connection.token_version != refresh.connection.token_version
-            || !matches!(record.connection.credential_state, CredentialState::Refreshing { operation, .. } if operation == refresh.operation)
+            || !matches!(record.connection.credential_state, CredentialState::Refreshing { operation, .. } | CredentialState::RefreshUnknown { operation: Some(operation) } if operation == refresh.operation)
         {
             return Err(Error::Changed);
         }
@@ -505,7 +518,7 @@ impl Store {
             let record = self.refresh_record(state, refresh)?;
             record.connection.credential_state = match failure {
                 RefreshFailure::NotSent => CredentialState::Ready,
-                RefreshFailure::Uncertain => CredentialState::RefreshUnknown,
+                RefreshFailure::Uncertain => CredentialState::RefreshUnknown { operation: None },
                 RefreshFailure::Rejected => {
                     record.tokens = None;
                     CredentialState::AuthorizationRequired
@@ -819,6 +832,28 @@ mod tests {
                 .tokens
                 .is_some()
         );
+    }
+
+    #[test]
+    fn observing_expiry_preserves_the_live_writers_settlement_fence() {
+        let fixture = Fixture::new();
+        let refresh = fixture.store.begin_refresh(fixture.id, 1, 1, 100).unwrap();
+        assert!(matches!(
+            fixture.store.begin_refresh(fixture.id, 1, 1, 131),
+            Err(Error::RefreshUnknown)
+        ));
+        fixture
+            .store
+            .finish_refresh(&refresh, tokens("known"))
+            .unwrap();
+        let (current, _) = fixture.store.token_snapshot(fixture.id).unwrap();
+        assert_eq!(current.token_version, 2);
+        assert!(matches!(
+            fixture
+                .store
+                .fail_refresh(&refresh, RefreshFailure::Rejected),
+            Err(Error::Changed)
+        ));
     }
 
     #[test]
