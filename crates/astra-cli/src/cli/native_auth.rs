@@ -102,6 +102,12 @@ impl Binding {
         self.check_identity(self.store.current_off_runtime().await?)
     }
 
+    pub(crate) async fn sign_in_status(&self) -> Result<native::SignInStatus, String> {
+        let (session, status) = self.store.status().await?;
+        self.check_identity(session)?;
+        Ok(status)
+    }
+
     pub(crate) async fn access_token(&self) -> Result<String, native::CredentialFailure> {
         self.access_token_with_rejected(None).await
     }
@@ -342,13 +348,25 @@ fn render_status(status: &serde_json::Value, json: bool) -> String {
                 }
                 _ => "Sign-in needs to be renewed. Run astra login.",
             };
-            format!(
+            let mut text = format!(
                 "{heading}\nAccount: {}\nAstra: {}\nMOI: {}\nWorkspace: {}",
                 status["subject"].as_str().unwrap_or(""),
                 status["astra_url"].as_str().unwrap_or(""),
                 status["moi_url"].as_str().unwrap_or(""),
                 status["workspace_id"].as_str().unwrap_or("not selected"),
-            )
+            );
+            if status["state"] == "signed_in"
+                && let Some(expiry) = status["expires_at"]
+                    .as_i64()
+                    .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+            {
+                let local = expiry.with_timezone(&chrono::Local);
+                text.push_str(&format!(
+                    "\nAccess token expires: {} (automatically refreshed when needed)",
+                    local.format("%Y-%m-%d %H:%M:%S %:z")
+                ));
+            }
+            text
         }
         Some("signed_out") => "Signed out of MOI. Run astra login to sign in.".into(),
         _ => "MOI sign-in is not configured. Run astra login to get started.".into(),
@@ -440,7 +458,7 @@ mod tests {
             let status = serde_json::json!({
                 "version": 1, "state": state, "subject": "account-a",
                 "astra_url": "https://astra.example.test", "moi_url": "https://moi.example.test",
-                "workspace_id": null
+                "workspace_id": null, "expires_at": 1_796_829_530_i64
             });
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(&render_status(&status, true)).unwrap(),
@@ -449,6 +467,14 @@ mod tests {
             let human = render_status(&status, false);
             assert!(human.contains(expected), "{human}");
             assert!(!human.starts_with('{'));
+            if state == "signed_in" {
+                let expiry = chrono::DateTime::from_timestamp(1_796_829_530, 0)
+                    .unwrap()
+                    .with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M:%S %:z");
+                assert!(human.contains(&format!("Access token expires: {expiry}")));
+                assert!(!human.contains("1796829530"));
+            }
             if matches!(
                 state,
                 "signed_in" | "refresh_in_progress" | "reauthentication_required"

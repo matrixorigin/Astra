@@ -148,6 +148,10 @@ distinguishes a refresh still owned by another process from a rotation that
 needs a new login; neither is shown as a logout merely because its unsettled
 access token is withheld.
 
+`astra auth status` shows the short-lived access token's expiry in local time
+with its UTC offset. Astra refreshes that token as needed. The `--json` output
+reports `expires_at` as Unix seconds for scripts.
+
 `astra auth status` never refreshes tokens. While a pending refresh still owns
 the lock, its JSON state is `refresh_in_progress`. If the lock can be acquired
 and the re-read session still has pending intent, it reports

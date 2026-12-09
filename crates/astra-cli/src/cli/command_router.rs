@@ -44,7 +44,7 @@ use crate::cli::slash::{slash_agent, slash_telemetry};
 use crate::cli::stream::streaming_types::StreamResult;
 use crate::cli::workspace_inspection::{handle_grep_command, handle_review_command};
 use crate::cli::{diff_presenter, journal_diff, journal_digest, journal_tree, theme};
-use astra_thin_client::paths;
+use astra_thin_client::{ThinClientError, paths};
 use clap::CommandFactory;
 use crossterm::{style::Stylize, terminal};
 use std::io::IsTerminal;
@@ -4852,23 +4852,22 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
     // 2. API server connectivity
     stdout_println!("{}", "API Server".bold().magenta());
     stdout_println!("  {} {}", "URL:".dim(), api.api_origin());
-    match api.get_health_text().await {
-        Ok(body) => stdout_println!(
-            "  {} {} {}",
-            "Status:".dim(),
-            theme::icon_ok(),
-            format!("Healthy ({})", body.trim()).green()
-        ),
-        Err(e) => {
-            stdout_println!(
-                "  {} {} {}",
-                "Status:".dim(),
-                "✗".red(),
-                "Unreachable".red()
-            );
-            issues.push(format!("API server unreachable: {e}"));
+    let health = match api.get_health_text().await {
+        Ok(body)
+            if crate::cli::surface::health_status_surface::api_health_body_is_healthy(&body) =>
+        {
+            Ok(format!("Healthy ({})", body.trim()))
         }
-    }
+        Ok(_) => Err("Server did not report a healthy status.".into()),
+        Err(ThinClientError::Api { status, .. }) => {
+            Err(format!("Health check returned HTTP {}.", status.as_u16()))
+        }
+        Err(error) if error.is_transport() => {
+            Err("Could not reach the API server. Check your connection and server URL.".into())
+        }
+        Err(_) => Err("Could not check API server health.".into()),
+    };
+    print_doctor_status(health, &mut issues);
     stdout_println!();
 
     // 3. Authentication
@@ -4876,55 +4875,7 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
     let creds = load_credentials();
     let name = profile_name(profile, &creds);
     stdout_println!("  {} {}", "Profile:".dim(), name);
-    match get_profile_and_token(profile) {
-        Ok((_, _, _, token)) => {
-            match api.get_auth_me_text(&token).await {
-                Ok(body) => {
-                    // Try to extract username from JSON response
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
-                        let user = val
-                            .get("username")
-                            .or_else(|| val.get("name"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("authenticated");
-                        stdout_println!(
-                            "  {} {} {}",
-                            "Status:".dim(),
-                            theme::icon_ok(),
-                            format!("Logged in as {user}").green()
-                        );
-                    } else {
-                        stdout_println!(
-                            "  {} {} {}",
-                            "Status:".dim(),
-                            theme::icon_ok(),
-                            "Authenticated".green()
-                        );
-                    }
-                }
-                Err(_) => {
-                    stdout_println!(
-                        "  {} {} {}",
-                        "Status:".dim(),
-                        theme::icon_warn(),
-                        "Token may be expired".yellow()
-                    );
-                    issues.push(
-                        "Auth token may be expired — try `astra refresh` or `astra login`".into(),
-                    );
-                }
-            }
-        }
-        Err(e) => {
-            stdout_println!(
-                "  {} {} {}",
-                "Status:".dim(),
-                "✗".red(),
-                "Not logged in".red()
-            );
-            issues.push(format!("Not authenticated: {e}"));
-        }
-    }
+    print_doctor_status(doctor_authentication(api, profile).await, &mut issues);
     stdout_println!();
 
     // 4. Cloud synchronization
@@ -5113,6 +5064,83 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
             stdout_println!("  {} {}", theme::icon_warn(), issue);
         }
     }
+}
+
+fn print_doctor_status(result: Result<String, String>, issues: &mut Vec<String>) {
+    match result {
+        Ok(status) => stdout_println!(
+            "  {} {} {}",
+            "Status:".dim(),
+            theme::icon_ok(),
+            status.green()
+        ),
+        Err(issue) => {
+            stdout_println!(
+                "  {} {} {}",
+                "Status:".dim(),
+                theme::icon_warn(),
+                issue.as_str().yellow()
+            );
+            issues.push(issue);
+        }
+    }
+}
+
+async fn doctor_authentication(
+    api: &astra_thin_client::ThinClient,
+    profile: Option<&str>,
+) -> Result<String, String> {
+    use astra_credentials::native::SignInStatus;
+
+    let token = match get_profile_and_token(profile) {
+        Ok((_, _, _, token)) => token,
+        Err(_) => {
+            let message = if let Some(binding) = crate::cli::native_auth::active() {
+                match binding.sign_in_status().await {
+                    Ok(SignInStatus::RefreshInProgress) => {
+                        "Sign-in refresh is in progress. Please wait."
+                    }
+                    Ok(SignInStatus::ReauthenticationRequired) => {
+                        "Sign-in needs to be renewed. Run `astra login`."
+                    }
+                    Ok(SignInStatus::SignedIn) | Err(_) => "Could not read the saved sign-in.",
+                }
+            } else {
+                "No usable saved sign-in. Run `astra login` to sign in."
+            };
+            return Err(message.into());
+        }
+    };
+
+    let body = api
+        .get_auth_me_text(&token)
+        .await
+        .map_err(|error| match error {
+            ThinClientError::Api {
+                status: reqwest::StatusCode::UNAUTHORIZED,
+                ..
+            } => {
+                "Server rejected your current sign-in (HTTP 401). Check `astra auth status`.".into()
+            }
+            ThinClientError::Api { status, .. } => {
+                format!("Could not verify sign-in (HTTP {}).", status.as_u16())
+            }
+            error if error.is_transport() => {
+                "Could not reach the API server to verify sign-in. Check your connection and retry."
+                    .into()
+            }
+            _ => "Could not verify sign-in.".into(),
+        })?;
+    let identity: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&body)
+        .map_err(|_| "The server returned an invalid sign-in response.")?;
+    let name = identity
+        .get("username")
+        .or_else(|| identity.get("name"))
+        .and_then(serde_json::Value::as_str);
+    Ok(match name {
+        Some(name) => format!("Logged in as {name}"),
+        None => "Authenticated".into(),
+    })
 }
 
 #[cfg(test)]
