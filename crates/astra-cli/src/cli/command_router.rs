@@ -1,6 +1,6 @@
 use crate::cli::arg_render::{
     apply_system_prompt, render_agent_args, render_bug_args, render_debug_args, render_diff_args,
-    render_grep_args, render_memory_args, render_permissions_args, render_review_args,
+    render_grep_args, render_permissions_args, render_review_args,
 };
 use crate::cli::auth_flow::{clear_profile_auth, do_login, do_memoria_login_with_key, do_register};
 use crate::cli::cli_config::cli_args::{
@@ -2317,15 +2317,23 @@ async fn execute_cli_command_impl(
         }
 
         Some(Command::Memory(args)) => {
-            execute_repl_bridge_command(
-                "/memory",
-                &render_memory_args(&args),
-                profile.as_deref(),
-                global_model.as_deref(),
-                api,
-                cli_context,
-            )
-            .await
+            use crate::cli::cli_config::cli_args::MemorySubcommand;
+            if let Some(MemorySubcommand::Search(search)) = &args.command {
+                return execute_repl_bridge_command(
+                    "/memory",
+                    &format!("search {}", search.query.join(" ")),
+                    profile.as_deref(),
+                    global_model.as_deref(),
+                    api,
+                    cli_context,
+                )
+                .await;
+            }
+            try_silent_auth(api, profile.as_deref()).await;
+            let token = fresh_access_token_or_error(api, profile.as_deref()).await?;
+            crate::cli::slash::slash_memory::execute_memory_command(api, &token, args.command)
+                .await?;
+            Ok(ExitCode::Success)
         }
 
         Some(Command::Review(args)) => {

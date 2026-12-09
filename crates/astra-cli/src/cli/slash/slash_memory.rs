@@ -119,6 +119,84 @@ fn confirmed_memory_purge_notice(body: &str, memory_id: &str) -> Result<String, 
     Err(format!("Memory was not confirmed deleted: {message}"))
 }
 
+/// Execute typed, one-shot commands without rebuilding shell-like arguments.
+pub(crate) async fn execute_memory_command(
+    api: &astra_thin_client::ThinClient,
+    token: &str,
+    command: Option<crate::cli::cli_config::cli_args::MemorySubcommand>,
+) -> Result<(), String> {
+    use crate::cli::cli_config::cli_args::{
+        DEFAULT_MEMORY_LIST_LIMIT, MemoryListArgs, MemorySubcommand,
+    };
+    match command.unwrap_or(MemorySubcommand::List(MemoryListArgs {
+        memory_type: None,
+        limit: DEFAULT_MEMORY_LIST_LIMIT,
+    })) {
+        MemorySubcommand::List(args) => {
+            #[derive(serde::Deserialize)]
+            struct MemoryPage {
+                items: Vec<serde_json::Value>,
+            }
+            let body = api
+                .get_memory_list_text(token, args.limit, args.memory_type.as_deref())
+                .await
+                .map_err(|e| format!("Memory list failed: {e}"))?;
+            let page: MemoryPage = serde_json::from_str(&body)
+                .map_err(|e| format!("Invalid memory list response: {e}"))?;
+            if page.items.is_empty() {
+                eprintln!("No memories found.");
+            }
+            for (index, item) in page.items.iter().enumerate() {
+                let id =
+                    memory_result_id(item).ok_or("Memory list returned a record without an ID")?;
+                eprintln!(
+                    "  {}. {}  {}",
+                    index + 1,
+                    format_memory_entry_line(item),
+                    id
+                );
+            }
+        }
+        MemorySubcommand::Show(args) => {
+            let path = astra_thin_client::paths::memory_expand(&args.memory_id)
+                .ok_or("Invalid memory ID")?;
+            let body = api
+                .get_authed_path_text(token, &path)
+                .await
+                .map_err(|e| format!("Memory show failed: {e}"))?;
+            let memory = parse_memory_detail(&body)?;
+            print_memory_detail_value(&memory);
+        }
+        MemorySubcommand::Forget(args) => {
+            let reason = args
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or("user requested astra memory forget");
+            let payload = serde_json::json!({"memory_ids": [&args.memory_id], "reason": reason});
+            let response = api
+                .post_memory_purge_json(token, &payload)
+                .await
+                .map_err(|e| format!("Purge failed: {e}"))?;
+            let status = response.status();
+            let body = response
+                .text()
+                .await
+                .map_err(|e| format!("Purge receipt read failed: {e}"))?;
+            if !status.is_success() {
+                return Err(format!(
+                    "Purge failed: {}",
+                    crate::cli::cli_config::cli_utils::read_api_error(status.as_u16(), &body)
+                ));
+            }
+            eprintln!("{}", confirmed_memory_purge_notice(&body, &args.memory_id)?);
+        }
+        MemorySubcommand::Search(_) => unreachable!("search uses the interactive search handler"),
+    }
+    Ok(())
+}
+
 pub(crate) async fn handle_memory_domain_command(
     cmd: &str,
     arg: &str,
@@ -1687,40 +1765,55 @@ fn render_memory_search_results(arr: &[serde_json::Value], query: &str) {
     }
 }
 
+fn parse_memory_detail(body: &str) -> Result<serde_json::Value, String> {
+    let memory: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Invalid memory details: {e}"))?;
+    if memory.is_null() {
+        return Err("Memory not found.".into());
+    }
+    if memory_result_id(&memory).is_none() {
+        return Err("Memory details are missing an ID.".into());
+    }
+    Ok(memory)
+}
+
 /// Pretty-print a single memory for `/memory show`.
 fn print_memory_detail(body: &str) {
-    if let Ok(m) = serde_json::from_str::<serde_json::Value>(body) {
-        let id = memory_result_id(&m).unwrap_or("?");
-        let mtype = m.get("memory_type").and_then(|v| v.as_str()).unwrap_or("?");
-        let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("?");
-        let created = m.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
-        let tags: Vec<&str> = m
-            .get("tags")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|t| t.as_str()).collect())
-            .unwrap_or_default();
-
-        eprintln!("\n  Memory  {}", id.magenta());
-        eprintln!("  {}", "─".repeat(50).dim());
-        eprintln!("  {:<12}  {mtype}", "type".dim());
-        if !created.is_empty() {
-            eprintln!("  {:<12}  {created}", "created".dim());
-        }
-        if !tags.is_empty() {
-            eprintln!("  {:<12}  {}", "tags".dim(), tags.join(", "));
-        }
-        eprintln!("  {}", "─".repeat(50).dim());
-        for line in content.lines().take(20) {
-            eprintln!("  {line}");
-        }
-        let line_count = content.lines().count();
-        if line_count > 20 {
-            eprintln!("  {} ({} more lines)", "…".dim(), line_count - 20);
-        }
-        eprintln!();
-    } else {
-        print_json_or_raw(body);
+    match parse_memory_detail(body) {
+        Ok(memory) => print_memory_detail_value(&memory),
+        Err(error) => eprintln!("{error}"),
     }
+}
+
+fn print_memory_detail_value(m: &serde_json::Value) {
+    let id = memory_result_id(m).unwrap_or("?");
+    let mtype = m.get("memory_type").and_then(|v| v.as_str()).unwrap_or("?");
+    let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("?");
+    let created = m.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
+    let tags: Vec<&str> = m
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|t| t.as_str()).collect())
+        .unwrap_or_default();
+
+    eprintln!("\n  Memory  {}", id.magenta());
+    eprintln!("  {}", "─".repeat(50).dim());
+    eprintln!("  {:<12}  {mtype}", "type".dim());
+    if !created.is_empty() {
+        eprintln!("  {:<12}  {created}", "created".dim());
+    }
+    if !tags.is_empty() {
+        eprintln!("  {:<12}  {}", "tags".dim(), tags.join(", "));
+    }
+    eprintln!("  {}", "─".repeat(50).dim());
+    for line in content.lines().take(20) {
+        eprintln!("  {line}");
+    }
+    let line_count = content.lines().count();
+    if line_count > 20 {
+        eprintln!("  {} ({} more lines)", "…".dim(), line_count - 20);
+    }
+    eprintln!();
 }
 
 /// Pretty-print a snapshots list.

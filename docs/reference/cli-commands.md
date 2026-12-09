@@ -28,6 +28,20 @@ reported as zero. The `≥` counts are reported lower bounds; no cache
 percentage is shown without a complete input total. Session totals remain
 separate in parentheses.
 
+## Memory commands
+
+`astra memory list` shows up to 20 recent records, newest first, with their
+full IDs. Use `--type` to select a memory type and `--limit` to request
+1–500 records. Listing uses the authenticated Astra Server's `/memory/list`
+endpoint. Upgrade the Server when installing the CLI version with this
+endpoint.
+
+`astra memory search <query>` finds relevant memories. Use
+`astra memory show <id>` to inspect a record and
+`astra memory forget <id> --reason <text>` to permanently delete that exact
+record. An absent record or an unconfirmed deletion returns a nonzero exit
+status.
+
 ## Session audit
 
 `astra audit show <session>`, `astra audit turns <session>`, and

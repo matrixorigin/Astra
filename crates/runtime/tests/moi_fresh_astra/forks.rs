@@ -1905,6 +1905,7 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     let list_owner = management_owner.clone();
     let diff_owner = management_owner.clone();
     let branches_owner = management_owner.clone();
+    let memory_list_owner = management_owner.clone();
     let (correction_owner, mut correction_owners) = tokio::sync::mpsc::unbounded_channel();
     let bridge = Router::new()
         .route("/callback", route_post(move |headers: HeaderMap, Json(body): Json<Value>| {
@@ -1991,6 +1992,13 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
                 "memory_id":"synthetic-proxy-memory",
                 "metadata":{"original":"private stored contents"}
             }))).into_response()
+        }).get(move |headers: HeaderMap, axum::extract::Query(query): axum::extract::Query<std::collections::BTreeMap<String, String>>| {
+            assert_eq!(query, std::collections::BTreeMap::from([
+                ("limit".to_owned(), "3".to_owned()),
+                ("memory_type".to_owned(), "semantic".to_owned()),
+            ]));
+            memory_list_owner.send(headers["x-user-id"].to_str().unwrap().to_owned()).unwrap();
+            async { Json(json!({"items":[{"memory_id":"listed-memory"}],"next_cursor":null})) }
         }))
         .route("/v1/memories/purge", route_post(|| async {
             (StatusCode::ACCEPTED, Json(json!({"purged":1})))
@@ -2387,6 +2395,15 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
         let (status, _) = response(&app, call(path, &memory_request, workspace)).await;
         assert_eq!(status, expected, "{path}");
     }
+    let memory_list_path = "/memory/list?limit=3&memory_type=semantic&user_id=ignored";
+    let (status, list) = response(
+        &app,
+        edge_request("GET", memory_list_path, "", "moi-contract-workspace"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["items"][0]["memory_id"], "listed-memory");
+    assert_eq!(management_owners.try_recv().unwrap(), first_owner);
     let (status, _) = response(
         &app,
         call("/memory/reflect", "{}", "moi-contract-workspace"),
@@ -2409,6 +2426,14 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
         "deletion requires write authority"
     );
     write_only.store(true, Ordering::SeqCst);
+    let (status, _) = response(
+        &app,
+        edge_request("GET", memory_list_path, "", "moi-contract-workspace"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(management_owners.try_recv().is_err());
+
     let (status, receipt) = response(
         &app,
         call("/memory/store", &memory_request, "moi-contract-workspace"),

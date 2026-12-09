@@ -984,6 +984,37 @@ pub(super) async fn memory_proxy_retrieve_handler(
     .await
 }
 
+#[derive(serde::Deserialize)]
+pub(super) struct MemoryListQuery {
+    limit: u32,
+    memory_type: Option<String>,
+}
+
+pub(super) async fn memory_proxy_list_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<MemoryListQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
+    if !(1..=500).contains(&query.limit) {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "memory list limit must be between 1 and 500",
+        ));
+    }
+    let mut request = serde_json::json!({"limit": query.limit});
+    if let Some(memory_type) = query.memory_type {
+        request["memory_type"] = Value::String(memory_type);
+    }
+    memoria_management_proxy_call(
+        &state,
+        &headers,
+        reqwest::Method::GET,
+        "/v1/memories",
+        Some(request),
+    )
+    .await
+}
+
 pub(super) async fn memory_proxy_search_handler(
     State(state): State<AppState>,
     headers: HeaderMap,

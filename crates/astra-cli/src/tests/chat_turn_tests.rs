@@ -127,3 +127,102 @@ async fn slash_memory_search_with_mock() {
     .await;
     assert!(result.is_ok());
 }
+
+#[tokio::test]
+async fn memory_command_forwards_list_options_and_reports_show_and_forget_failures() {
+    use crate::cli::cli_config::cli_args::Cli;
+    use crate::cli::slash::slash_memory::execute_memory_command;
+    use clap::Parser;
+    use serde_json::json;
+    use wiremock::matchers::{body_json, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+    let invoke = |args: &[&str]| {
+        let cli = Cli::try_parse_from(["astra", "memory"].into_iter().chain(args.iter().copied()))
+            .unwrap();
+        let Some(Command::Memory(args)) = cli.command else {
+            panic!("expected memory command");
+        };
+        execute_memory_command(&api, "fixture-token", args.command)
+    };
+    for (args, limit) in [
+        (&[][..], "20"),
+        (&["list", "--type", "semantic", "--limit", "3"][..], "3"),
+    ] {
+        let mut mock = Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .and(query_param("limit", limit));
+        if limit == "3" {
+            mock = mock.and(query_param("memory_type", "semantic"));
+        }
+        mock.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items":[{"memory_id":"known","memory_type":"semantic","content":"synthetic preference"}],
+            "next_cursor":null
+        }))).expect(1).mount(&server).await;
+        invoke(args).await.unwrap();
+    }
+
+    for (id, body) in [
+        (
+            "known",
+            json!({"memory_id":"known","content":"synthetic preference"}),
+        ),
+        ("missing", serde_json::Value::Null),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/memory/expand/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    invoke(&["show", "known"]).await.unwrap();
+    assert_eq!(
+        invoke(&["show", "missing"]).await.unwrap_err(),
+        "Memory not found."
+    );
+
+    for (id, response) in [
+        (
+            "known",
+            ResponseTemplate::new(200).set_body_json(
+                json!({"status":"completed","deleted_count":1,"unresolved_count":0}),
+            ),
+        ),
+        (
+            "missing",
+            ResponseTemplate::new(404).set_body_json(json!({"detail":"Memory not found"})),
+        ),
+        (
+            "pending",
+            ResponseTemplate::new(200).set_body_json(json!({"status":"accepted"})),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/memory/purge"))
+            .and(body_json(
+                json!({"memory_ids":[id],"reason":"synthetic test"}),
+            ))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    invoke(&["forget", "known", "--reason", "synthetic test"])
+        .await
+        .unwrap();
+    assert!(
+        invoke(&["forget", "missing", "--reason", "synthetic test"])
+            .await
+            .unwrap_err()
+            .contains("Memory not found")
+    );
+    assert!(
+        invoke(&["forget", "pending", "--reason", "synthetic test"])
+            .await
+            .unwrap_err()
+            .contains("not confirmed deleted")
+    );
+}

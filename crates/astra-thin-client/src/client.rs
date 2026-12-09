@@ -1210,6 +1210,29 @@ impl ThinClient {
             .await?)
     }
 
+    pub async fn get_memory_list_text(
+        &self,
+        token: &str,
+        limit: u32,
+        memory_type: Option<&str>,
+    ) -> Result<String, ThinClientError> {
+        let mut url = self.url(paths::MEMORY_LIST)?;
+        url.query_pairs_mut()
+            .append_pair("limit", &limit.to_string());
+        if let Some(memory_type) = memory_type {
+            url.query_pairs_mut()
+                .append_pair("memory_type", memory_type);
+        }
+        let response = self
+            .http
+            .get(url)
+            .headers(self.auth_headers_for(Some(token)).await?)
+            .timeout(authed_text_request_timeout())
+            .send()
+            .await?;
+        Self::text_or_api(response).await
+    }
+
     pub async fn post_memory_search_json(
         &self,
         token: &str,
