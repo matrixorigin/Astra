@@ -260,7 +260,28 @@ impl NativeStore {
     }
 
     pub fn current(&self) -> Result<NativeSession, String> {
-        let state = self.read()?;
+        Self::current_from_state(self.read()?)
+    }
+
+    /// A snapshot for retryable publication; execution still takes a lease.
+    pub fn try_current(&self) -> Result<Option<NativeSession>, String> {
+        let Some(_lock) = self.try_shared_lock()? else {
+            return Ok(None);
+        };
+        Self::current_from_state(self.read_locked()?).map(Some)
+    }
+
+    fn try_shared_lock(&self) -> Result<Option<File>, String> {
+        self.check_dir()?;
+        let lock = private_open(&self.root.join("auth.lock"), true)?;
+        match FileExt::try_lock_shared(&lock) {
+            Ok(()) => Ok(Some(lock)),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(_) => Err("cannot lock MOI credentials".into()),
+        }
+    }
+
+    fn current_from_state(state: State) -> Result<NativeSession, String> {
         let key = state.active.ok_or(MOI_NOT_CONFIGURED)?;
         state
             .sessions
@@ -275,7 +296,8 @@ impl NativeStore {
     ) -> Result<NativeSessionLease, String> {
         self.check_dir()?;
         let lock = private_open(&self.root.join("auth.lock"), true)?;
-        FileExt::lock_shared(&lock).map_err(|_| "cannot lock MOI credentials")?;
+        crate::local_models::lock_bounded(&lock, false)
+            .map_err(|_| "MOI credentials are busy or unavailable; try again")?;
         validate_device_session(&self.read_locked()?, expected)?;
         Ok(NativeSessionLease { _lock: lock })
     }
@@ -497,7 +519,8 @@ impl NativeStore {
     fn read(&self) -> Result<State, String> {
         self.check_dir()?;
         let lock = private_open(&self.root.join("auth.lock"), true)?;
-        FileExt::lock_shared(&lock).map_err(|_| "cannot lock MOI credentials")?;
+        crate::local_models::lock_bounded(&lock, false)
+            .map_err(|_| "MOI credentials are busy or unavailable; try again")?;
         self.read_locked()
     }
 

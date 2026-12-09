@@ -27,9 +27,24 @@ const MAX_CONNECTION_TRANSFERS: usize = RUNNER_INFERENCE_MAX_TRANSFERS;
 const MAX_CONNECTION_PROGRESS_ATTEMPTS: usize = 128;
 // Global request/response body reservation; queued chunks add at most the
 // bounded transport channel window. No unbounded per-connection body inventory.
-static REQUEST_KIB: Semaphore = Semaphore::const_new(32 * 1024);
-static RESPONSE_KIB: Semaphore = Semaphore::const_new(30 * 1024);
-static SMALL_RESPONSE_KIB: Semaphore = Semaphore::const_new(2 * 1024);
+static TRANSFER_KIB: Semaphore = Semaphore::const_new(65 * 1024);
+// Keep room for one maximum-size completed result. Starting a request must
+// not consume the space needed to release a different Runner's result.
+const SMALL_RESPONSE_RESERVE_KIB: u32 = 1024;
+const RESPONSE_RESERVE_KIB: u32 =
+    (RUNNER_INFERENCE_ARTIFACT_BYTES / 1024) as u32 + SMALL_RESPONSE_RESERVE_KIB;
+
+fn reserve_request(semaphore: &Semaphore, size: usize) -> Option<SemaphorePermit<'_>> {
+    if size > RUNNER_INFERENCE_ARTIFACT_BYTES {
+        return None;
+    }
+    let needed = size.div_ceil(1024) as u32;
+    let mut permit = semaphore
+        .try_acquire_many(needed + RESPONSE_RESERVE_KIB)
+        .ok()?;
+    // Dropping the extra permits keeps the reserve available to responses.
+    permit.split(needed as usize)
+}
 
 struct ResponseAssembly {
     header: RunnerInferenceTerminalTransfer,
@@ -107,8 +122,7 @@ fn valid_response(response: &RunnerInferenceResponse, terminal: InferenceTermina
 impl ResponseAssembly {
     fn reserve<'a>(
         header: &RunnerInferenceTerminalTransfer,
-        normal: &'a Semaphore,
-        small: &'a Semaphore,
+        semaphore: &'a Semaphore,
     ) -> Result<SemaphorePermit<'a>, RunnerInferenceRejection> {
         header
             .terminal
@@ -118,17 +132,22 @@ impl ResponseAssembly {
         if size > RUNNER_INFERENCE_ARTIFACT_BYTES {
             return Err(RunnerInferenceRejection::CapacityUnavailable);
         }
-        let kib = size.div_ceil(1024) as u32;
-        normal
-            .try_acquire_many(kib)
-            .or_else(|error| {
-                if size <= WINDOW_BYTES {
-                    small.try_acquire_many(kib)
-                } else {
-                    Err(error)
-                }
-            })
-            .map_err(|_| RunnerInferenceRejection::CapacityUnavailable)
+        let needed = size.div_ceil(1024) as u32;
+        let reserve = if needed > SMALL_RESPONSE_RESERVE_KIB {
+            SMALL_RESPONSE_RESERVE_KIB
+        } else {
+            0
+        };
+        let mut permit = semaphore
+            .try_acquire_many(needed + reserve)
+            .map_err(|_| RunnerInferenceRejection::CapacityUnavailable)?;
+        if reserve == 0 {
+            Ok(permit)
+        } else {
+            Ok(permit
+                .split(needed as usize)
+                .expect("reserved response permits"))
+        }
     }
 
     fn new(header: RunnerInferenceTerminalTransfer, reservation: SemaphorePermit<'static>) -> Self {
@@ -616,10 +635,10 @@ async fn handle_message(
             let reservation = if transfers.len() >= MAX_CONNECTION_TRANSFERS {
                 Err(RunnerInferenceRejection::CapacityUnavailable)
             } else {
-                ResponseAssembly::reserve(&transfer, &RESPONSE_KIB, &SMALL_RESPONSE_KIB)
+                ResponseAssembly::reserve(&transfer, &TRANSFER_KIB)
             };
-            let permit = match reservation {
-                Ok(permit) => permit,
+            let reservation = match reservation {
+                Ok(reservation) => reservation,
                 Err(reason) => {
                     return Some(EdgeServerMessage::InferenceRejected {
                         attempt_id: Some(id),
@@ -627,15 +646,19 @@ async fn handle_message(
                     });
                 }
             };
-            if let Err(error) =
-                validate_runner_terminal_attempt(db, connection, &transfer.attempt).await
-            {
+            // Capacity rejection must not open a transaction on every retry.
+            // The reservation is bounded and releases on every failure path;
+            // the response buffer is allocated only after durable validation.
+            let result = validate_runner_terminal_attempt(db, connection, &transfer.attempt)
+                .await
+                .map_err(|error| rejection(&error));
+            if let Err(reason) = result {
+                drop(reservation);
                 return Some(
-                    terminal_rejection(db, connection, generation, &transfer, rejection(&error))
-                        .await,
+                    terminal_rejection(db, connection, generation, &transfer, reason).await,
                 );
             }
-            let mut assembly = ResponseAssembly::new(*transfer, permit);
+            let mut assembly = ResponseAssembly::new(*transfer, reservation);
             pool.close_runner_inference_progress(&assembly.header.attempt);
             let credit = assembly.credit(generation);
             transfers.insert(id, assembly);
@@ -798,7 +821,7 @@ async fn schedule_deliveries(
     let Ok(grants) = list_runner_reconciliation(db, connection, 8).await else {
         return;
     };
-    for grant in grants {
+    for (grant, maintenance) in grants {
         // Reserve transport capacity before taking a durable start claim.
         // Cancellation and reconciliation do not need request buffer space.
         let size = grant.attempt.request.byte_len.get();
@@ -806,12 +829,13 @@ async fn schedule_deliveries(
             && requests.len() + admissions.len() < MAX_CONNECTION_TRANSFERS
             && !requests.contains_key(&grant.attempt.attempt_id)
         {
-            REQUEST_KIB
-                .try_acquire_many((size as usize).div_ceil(1024) as u32)
-                .ok()
+            reserve_request(&TRANSFER_KIB, size as usize)
         } else {
             None
         };
+        if reservation.is_none() && !maintenance {
+            continue;
+        }
         let Ok(Some(claim)) = claim_runner_delivery_with_transport(
             db,
             connection,
@@ -957,23 +981,6 @@ mod tests {
     }
 
     #[test]
-    fn saturated_large_transfers_leave_room_for_small_terminals() {
-        let normal = Semaphore::new(RUNNER_INFERENCE_ARTIFACT_BYTES.div_ceil(1024));
-        let small = Semaphore::new(2);
-        let large = header(RUNNER_INFERENCE_ARTIFACT_BYTES);
-        let tiny = header(64);
-        let held = ResponseAssembly::reserve(&large, &normal, &small).unwrap();
-        assert!(ResponseAssembly::reserve(&large, &normal, &small).is_err());
-        let a = ResponseAssembly::reserve(&tiny, &normal, &small).unwrap();
-        let _b = ResponseAssembly::reserve(&tiny, &normal, &small).unwrap();
-        assert!(ResponseAssembly::reserve(&tiny, &normal, &small).is_err());
-        drop(a);
-        assert!(ResponseAssembly::reserve(&tiny, &normal, &small).is_ok());
-        drop(held);
-        assert!(ResponseAssembly::reserve(&large, &normal, &small).is_ok());
-    }
-
-    #[test]
     fn response_custody_rejects_inconsistent_http_evidence() {
         let mut response = RunnerInferenceResponse {
             events: vec![],
@@ -1036,10 +1043,10 @@ mod tests {
 
     #[test]
     fn runner_response_assembly_rejects_gaps_conflicting_duplicates_and_uncredited_bytes() {
+        static TEST_TRANSFER_KIB: Semaphore = Semaphore::const_new(65 * 1024);
         let transfer = header(WINDOW_BYTES + 1);
-        let permit =
-            ResponseAssembly::reserve(&transfer, &RESPONSE_KIB, &SMALL_RESPONSE_KIB).unwrap();
-        let mut assembly = ResponseAssembly::new(transfer, permit);
+        let reservation = ResponseAssembly::reserve(&transfer, &TEST_TRANSFER_KIB).unwrap();
+        let mut assembly = ResponseAssembly::new(transfer, reservation);
         assert!(!assembly.append(&chunk(0, "a")).unwrap());
         assert!(
             !assembly.append(&chunk(0, "a")).unwrap(),
@@ -1076,11 +1083,34 @@ mod tests {
         assert!(
             ResponseAssembly::reserve(
                 &header(RUNNER_INFERENCE_ARTIFACT_BYTES + 1),
-                &RESPONSE_KIB,
-                &SMALL_RESPONSE_KIB
+                &TEST_TRANSFER_KIB
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn request_reservations_leave_room_for_completed_results() {
+        let semaphore = Semaphore::new(65 * 1024);
+        let requests: Vec<_> = (0..3)
+            .map(|_| reserve_request(&semaphore, RUNNER_INFERENCE_ARTIFACT_BYTES).unwrap())
+            .collect();
+        assert!(reserve_request(&semaphore, 1).is_none());
+        let result =
+            ResponseAssembly::reserve(&header(RUNNER_INFERENCE_ARTIFACT_BYTES), &semaphore)
+                .unwrap();
+        // A large terminal may fill the main budget but cannot starve a
+        // different Runner's small terminal.
+        let small = ResponseAssembly::reserve(&header(1), &semaphore).unwrap();
+        assert!(
+            ResponseAssembly::reserve(&header(RUNNER_INFERENCE_ARTIFACT_BYTES), &semaphore)
+                .is_err()
+        );
+        drop(small);
+        drop(result);
+        assert!(ResponseAssembly::reserve(&header(1), &semaphore).is_ok());
+        drop(requests);
+        assert_eq!(semaphore.available_permits(), 65 * 1024);
     }
 
     #[test]

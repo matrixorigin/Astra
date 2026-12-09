@@ -55,11 +55,32 @@ impl NativeDeviceAttachment {
     /// Re-read the authoritative owner on every publication and final fence.
     /// Values received over private IPC are references, not authentication.
     pub fn resolve(&self) -> Result<(NativeStore, NativeSession), String> {
+        let store = self.store()?;
+        let session = store.current()?;
+        self.validate(store, session)
+    }
+
+    /// Avoid blocking the publication worker behind a credential writer.
+    pub fn try_resolve(&self) -> Result<Option<(NativeStore, NativeSession)>, String> {
+        let store = self.store()?;
+        let Some(session) = store.try_current()? else {
+            return Ok(None);
+        };
+        self.validate(store, session).map(Some)
+    }
+
+    fn store(&self) -> Result<NativeStore, String> {
         if !self.directory.is_absolute() || self.directory.as_os_str().len() > 4096 {
             return Err("Invalid MOI credential owner reference".into());
         }
-        let store = NativeStore::with_directory(self.directory.clone());
-        let session = store.current()?;
+        Ok(NativeStore::with_directory(self.directory.clone()))
+    }
+
+    fn validate(
+        &self,
+        store: NativeStore,
+        session: NativeSession,
+    ) -> Result<(NativeStore, NativeSession), String> {
         if session.environment.key() != self.environment
             || session.generation != self.generation
             || session.session_id != self.session_id

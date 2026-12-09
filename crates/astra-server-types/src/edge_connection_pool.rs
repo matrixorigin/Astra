@@ -81,11 +81,11 @@ pub const EDGE_WS_CHANNEL_CAPACITY: usize = 256;
 /// Provisional Runner progress is process-local and disposable. Cross-pod
 /// recovery still uses the durable terminal; a future typed relay may bridge
 /// this exact facet without changing the custody contract. Each slot is one
-/// bounded 32KiB batch, so four slots per attempt and 128 stale/live attempt
-/// entries cap payload retention at roughly 16MiB before receiver cleanup.
+/// bounded 32KiB batch, so four slots per attempt and 1,024 stale/live attempt
+/// entries cap payload retention at roughly 128MiB before receiver cleanup.
 const RUNNER_PROGRESS_CHANNEL_CAPACITY: usize = 4;
 const MAX_RUNNER_PROGRESS_ATTEMPTS_PER_USER: usize = 16;
-const MAX_RUNNER_PROGRESS_ATTEMPTS: usize = 128;
+const MAX_RUNNER_PROGRESS_ATTEMPTS: usize = 1024;
 
 /// Sender half that pushes frames into an edge agent's WebSocket write loop.
 pub type EdgeWsSender = mpsc::Sender<EdgeOutbound>;

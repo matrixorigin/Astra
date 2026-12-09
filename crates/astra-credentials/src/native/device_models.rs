@@ -66,21 +66,21 @@ impl NativeStore {
     }
 
     /// Presentation/publication only: token rotation suspends execution, not
-    /// the user choice. A dispatch must still obtain device_connection_lease.
-    pub fn device_connection_selected(
+    /// the user choice. A dispatch must still obtain a device connection lease.
+    pub fn try_device_connection_selected(
         &self,
         expected: &NativeSession,
         id: uuid::Uuid,
         revision: u64,
-    ) -> Result<bool, String> {
-        self.check_dir()?;
-        let lock = private_open(&self.root.join("auth.lock"), true)?;
-        FileExt::lock_shared(&lock).map_err(|_| "cannot lock MOI credentials")?;
+    ) -> Result<Option<bool>, String> {
+        let Some(_lock) = self.try_shared_lock()? else {
+            return Ok(None);
+        };
         validate_device_identity(&self.read_locked()?, expected)?;
-        Ok(self.read_device_consent()?.is_some_and(|value| {
+        Ok(Some(self.read_device_consent()?.is_some_and(|value| {
             context(expected).is_ok_and(|key| key == value.context)
                 && value.connections.get(&id) == Some(&revision)
-        }))
+        })))
     }
 
     pub fn device_connection_enabled(
@@ -109,7 +109,8 @@ impl NativeStore {
         }
         self.check_dir()?;
         let lock = private_open(&self.root.join("auth.lock"), true)?;
-        FileExt::lock_exclusive(&lock).map_err(|_| "cannot lock MOI credentials")?;
+        crate::local_models::lock_bounded(&lock, true)
+            .map_err(|_| "MOI credentials are busy or unavailable; try again")?;
         validate_device_session(&self.read_locked()?, expected)?;
         let key = context(expected)?;
         let mut value = self
@@ -161,13 +162,16 @@ impl NativeStore {
         result
     }
 
-    pub fn device_connection_lease(
+    pub fn try_device_connection_lease(
         &self,
         expected: &NativeSession,
         id: uuid::Uuid,
         revision: u64,
-    ) -> Result<NativeSessionLease, String> {
-        let lease = self.device_model_lease(expected)?;
+    ) -> Result<Option<NativeSessionLease>, String> {
+        let Some(lock) = self.try_shared_lock()? else {
+            return Ok(None);
+        };
+        validate_device_session(&self.read_locked()?, expected)?;
         let consent = self
             .read_device_consent()?
             .ok_or("select this ChatGPT model again from /model")?;
@@ -175,7 +179,7 @@ impl NativeStore {
         {
             return Err("device ChatGPT is not enabled for this MOI login and workspace".into());
         }
-        Ok(lease)
+        Ok(Some(NativeSessionLease { _lock: lock }))
     }
 }
 
@@ -190,6 +194,46 @@ mod tests {
             .select_workspace(&current, Some("workspace-a"))
             .unwrap();
         store.current().unwrap()
+    }
+
+    #[test]
+    fn publication_reads_retry_after_the_auth_writer_releases_its_lock() {
+        let (directory, store) = store();
+        let current = signed_in(&store);
+        let id = uuid::Uuid::new_v4();
+        store.enable_device_connection(&current, id, 1).unwrap();
+        let attachment =
+            crate::native_device::NativeDeviceAttachment::new(&store, &current).unwrap();
+        let writer = private_open(&directory.path().join("auth.lock"), true).unwrap();
+        FileExt::lock_exclusive(&writer).unwrap();
+        assert!(store.try_current().unwrap().is_none());
+        assert!(attachment.try_resolve().unwrap().is_none());
+        assert_eq!(
+            store
+                .try_device_connection_selected(&current, id, 1)
+                .unwrap(),
+            None
+        );
+        assert!(
+            store
+                .try_device_connection_lease(&current, id, 1)
+                .unwrap()
+                .is_none()
+        );
+        drop(writer);
+        assert!(attachment.try_resolve().unwrap().is_some());
+        assert_eq!(
+            store
+                .try_device_connection_selected(&current, id, 1)
+                .unwrap(),
+            Some(true)
+        );
+        assert!(
+            store
+                .try_device_connection_lease(&current, id, 1)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -247,7 +291,10 @@ mod tests {
             fs::read(directory.path().join("auth.json")).unwrap(),
             original_auth
         );
-        let lease = store.device_connection_lease(&current, id, 1).unwrap();
+        let lease = store
+            .try_device_connection_lease(&current, id, 1)
+            .unwrap()
+            .unwrap();
         let writer = private_open(&directory.path().join("auth.lock"), true).unwrap();
         assert_eq!(
             FileExt::try_lock_exclusive(&writer).unwrap_err().kind(),
@@ -262,7 +309,7 @@ mod tests {
         assert!(store.enable_device_connection(&current, id, 1).is_err());
         store.enable_device_connection(&changed, id, 1).unwrap();
         store.logout().unwrap();
-        assert!(store.device_connection_lease(&changed, id, 1).is_err());
+        assert!(store.try_device_connection_lease(&changed, id, 1).is_err());
         let next = signed_in(&store);
         assert!(!store.device_connection_enabled(&next, id, 1).unwrap());
     }
@@ -277,10 +324,19 @@ mod tests {
         let b = store.current().unwrap();
         store.select_workspace(&b, Some("workspace-a")).unwrap();
         let returned = store.current().unwrap();
-        assert!(!store.device_connection_selected(&returned, id, 1).unwrap());
+        assert_eq!(
+            store
+                .try_device_connection_selected(&returned, id, 1)
+                .unwrap(),
+            Some(false)
+        );
         assert!(!store.device_connection_enabled(&returned, id, 1).unwrap());
         store.enable_device_connection(&returned, id, 1).unwrap();
-        assert!(store.device_connection_lease(&returned, id, 1).is_ok());
+        assert!(
+            store
+                .try_device_connection_lease(&returned, id, 1)
+                .is_ok_and(|lease| lease.is_some())
+        );
     }
 
     #[test]
@@ -293,14 +349,22 @@ mod tests {
         first.enable_device_connection(&a, id, 1).unwrap();
         second.enable_device_connection(&b, id, 1).unwrap();
         first.logout().unwrap();
-        assert!(second.device_connection_lease(&b, id, 1).is_ok());
+        assert!(
+            second
+                .try_device_connection_lease(&b, id, 1)
+                .is_ok_and(|lease| lease.is_some())
+        );
         second
             .update_with_control(&b, None, |current| {
                 current.access_token = "synthetic-rotated-platform-token".into();
                 Ok(())
             })
             .unwrap();
-        assert!(second.device_connection_lease(&b, id, 1).is_ok());
+        assert!(
+            second
+                .try_device_connection_lease(&b, id, 1)
+                .is_ok_and(|lease| lease.is_some())
+        );
     }
 
     #[test]
@@ -324,7 +388,12 @@ mod tests {
         assert!(attachment.matches_scope(&scope));
         let (_, pending) = attachment.resolve().unwrap();
         assert!(store.device_model_lease(&pending).is_err());
-        assert!(store.device_connection_selected(&pending, id, 1).unwrap());
+        assert_eq!(
+            store
+                .try_device_connection_selected(&pending, id, 1)
+                .unwrap(),
+            Some(true)
+        );
         assert!(store.device_connection_enabled(&pending, id, 1).is_err());
         assert_eq!(attachment.binding_key(), key);
         store
@@ -356,7 +425,7 @@ mod tests {
         store.enable_device_connection(&current, id, 1).unwrap();
         let path = directory.path().join("auth-device-models.json");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(store.device_connection_lease(&current, id, 1).is_err());
+        assert!(store.try_device_connection_lease(&current, id, 1).is_err());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(&path, b"invalid private record").unwrap();
         assert!(store.device_connection_enabled(&current, id, 1).is_err());

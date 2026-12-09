@@ -1,6 +1,6 @@
 //! Subscribe on the current socket owner before making the grant discoverable.
 //! The stream transports provisional batches only. It cannot dispatch or ACK.
-use astra_core::{ClassifiedError, ErrorKind, SharedPool};
+use astra_core::{ClassifiedError, ErrorKind};
 use astra_server_types::edge_connection_pool::EdgeConnectionPool;
 use astra_turn_types::runner_inference::{
     RUNNER_INFERENCE_PROGRESS_BATCH_BYTES, RunnerInferenceAttemptIdentity,
@@ -131,21 +131,13 @@ fn busy() -> ClassifiedError {
 }
 
 pub(crate) async fn subscribe(
-    db: &SharedPool,
     pool: &EdgeConnectionPool,
     grant: &RunnerInferenceDispatchGrant,
+    socket: &astra_services::runner_model_bindings::RunnerInferenceSocket,
 ) -> Result<StreamHandle, ClassifiedError> {
     let attempt = &grant.attempt;
-    let (connection_id, origin) = astra_services::runner_model_bindings::runner_preview_socket(
-        db,
-        attempt,
-        &grant.process_boot_nonce,
-    )
-    .await
-    .map_err(|_| unavailable())?
-    .ok_or_else(unavailable)?;
     let sub = Subscription {
-        connection_id,
+        connection_id: socket.connection_id.clone(),
         attempt: attempt.clone(),
         expires_at: chrono::Utc::now().timestamp() + 15,
     };
@@ -163,7 +155,7 @@ pub(crate) async fn subscribe(
         });
     }
     let origin = super::edge_capacity_handler::validate_relay_origin(
-        origin.as_deref().ok_or_else(unavailable)?,
+        socket.relay_origin.as_deref().ok_or_else(unavailable)?,
     )
     .map_err(|_| unavailable())?;
     remote_stream(origin, key().as_deref().ok_or_else(unavailable)?, sub).await
@@ -277,7 +269,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(
-            matches!(remote_stream(origin,key,sub()).await, Err(e) if e.kind == ErrorKind::ResourceLimit)
+            matches!(remote_stream(origin.clone(),key,sub()).await, Err(e) if e.kind == ErrorKind::ResourceLimit)
         );
         let event = RunnerInferenceProgressEvent {
             sequence: 0,
@@ -295,6 +287,16 @@ mod tests {
                 .unwrap(),
             Some(batch)
         );
+        // Transfer start closes the provisional stream before custody commits.
+        // The remote Run must recover from the ledger, not infer a result.
+        socket_pool.close_runner_inference_progress(&attempt);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), batches.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut batches = remote_stream(origin.clone(), key, sub()).await.unwrap();
         assert!(socket_pool.unregister_generation("user", "runner", gen_id));
         let (new_tx, _new_rx) = tokio::sync::mpsc::channel(1);
         let new_owner = run_pool.register("user", "runner", None, None, new_tx);

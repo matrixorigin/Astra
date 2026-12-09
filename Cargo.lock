@@ -293,7 +293,6 @@ dependencies = [
  "base64",
  "dirs",
  "fs2",
- "hmac 0.12.1",
  "jsonwebtoken",
  "libc",
  "rand 0.8.6",

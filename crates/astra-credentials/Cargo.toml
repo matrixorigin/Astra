@@ -9,7 +9,6 @@ publish = false
 base64.workspace = true
 url.workspace = true
 tempfile.workspace = true
-hmac.workspace = true
 jsonwebtoken.workspace = true
 dirs.workspace = true
 fs2.workspace = true

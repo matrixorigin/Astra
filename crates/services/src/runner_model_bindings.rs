@@ -43,6 +43,15 @@ pub fn is_runner_offering_id(value: &str) -> bool {
 }
 
 impl ResolvedRunnerModelBinding {
+    /// Socket ownership can move during a reconnect without changing the
+    /// model the caller selected or its execution authority.
+    pub fn same_model(&self, other: &Self) -> bool {
+        self.user_id == other.user_id
+            && self.definition == other.definition
+            && self.process_boot_nonce == other.process_boot_nonce
+            && self.publication_revision == other.publication_revision
+    }
+
     pub fn into_catalog_item(self) -> crate::models::ModelListItem {
         RunnerModelCatalogBinding {
             user_id: self.user_id,
@@ -110,6 +119,22 @@ pub struct ResolvedRunnerModelBinding {
     pub definition: RunnerInferenceBindingDefinition,
     pub process_boot_nonce: RunnerInferenceId,
     pub publication_revision: u64,
+    /// Disposable routing hint from the same authenticated registry read.
+    pub socket: RunnerInferenceSocket,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct RunnerInferenceSocket {
+    pub connection_id: String,
+    pub relay_origin: Option<String>,
+}
+
+impl std::fmt::Debug for RunnerInferenceSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunnerInferenceSocket")
+            .field("relay_configured", &self.relay_origin.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 fn storage(error: sqlx::Error) -> ServiceError {
@@ -126,26 +151,6 @@ fn publication_storage(error: sqlx::Error) -> ServiceError {
     } else {
         storage(error)
     }
-}
-
-/// Resolve the socket that enrolled this exact journal and process. The
-/// registration owner writes the relay origin after capability sanitization.
-pub async fn runner_preview_socket(
-    pool: &SharedPool,
-    attempt: &astra_turn_types::runner_inference::RunnerInferenceAttemptIdentity,
-    boot: &RunnerInferenceId,
-) -> ServiceResult<Option<(String, Option<String>)>> {
-    sqlx::query_as(
-        "SELECT edge_id, JSON_UNQUOTE(JSON_EXTRACT(capabilities_json, '$.capacity_relay_v1.origin'))
-         FROM edge_agent_registry WHERE user_id = ? AND edge_agent_id = ?
-         AND registration_state = 1 AND inference_edge_id = edge_id AND inference_journal_id = ?
-         AND inference_boot_nonce = ? AND last_heartbeat_at > DATE_SUB(NOW(6), INTERVAL 60 SECOND)",
-    )
-    .bind(&attempt.user_id)
-    .bind(attempt.binding.runner_id.as_str())
-    .bind(attempt.binding.journal_id.as_str())
-    .bind(boot.as_str())
-    .fetch_optional(pool.get()).await.map_err(storage)
 }
 
 pub(crate) async fn lock_connection(
@@ -188,22 +193,6 @@ pub async fn enroll_runner_inference(
     let mut tx = crate::cancellation_safe_db::CancellationSafeTransaction::begin(pool.get())
         .await
         .map_err(storage)?;
-    // Other control paths lock the attempt before the registry. Invalidate stale
-    // observations in that order; failure to authenticate this socket below
-    // rolls back the update. Reports on the current socket remain intact.
-    sqlx::query(
-        "UPDATE inference_provider_attempts SET runner_execution_observed_at = NULL
-        WHERE runner_id = ? AND user_id = ? AND runner_journal_id = ? AND status = 'started'
-        AND runner_terminal_hash IS NULL AND runner_capacity_retired_at IS NULL
-        AND runner_execution_observed_at IS NOT NULL AND NOT (runner_execution_edge_id <=> ?)",
-    )
-    .bind(connection.runner_id.as_str())
-    .bind(&connection.user_id)
-    .bind(journal_id.as_str())
-    .bind(&connection.edge_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(storage)?;
     let row = lock_connection(&mut tx, connection).await?;
     let previous: Option<String> = row.try_get("inference_journal_id").map_err(storage)?;
     let revision: i64 = if previous.as_deref() == Some(journal_id.as_str()) {
@@ -470,7 +459,9 @@ pub(crate) async fn lock_resolved_binding(
     identity: &RunnerInferenceBindingIdentity,
 ) -> ServiceResult<ResolvedRunnerModelBinding> {
     let registry = sqlx::query(
-        "SELECT inference_boot_nonce FROM edge_agent_registry
+        "SELECT inference_boot_nonce, edge_id,
+                JSON_UNQUOTE(JSON_EXTRACT(capabilities_json, '$.capacity_relay_v1.origin')) AS relay_origin
+         FROM edge_agent_registry
          WHERE user_id = ? AND edge_agent_id = ? AND inference_journal_id = ?
            AND registration_state = 1 AND inference_edge_id = edge_id
            AND last_heartbeat_at > DATE_SUB(NOW(6), INTERVAL 60 SECOND)
@@ -508,6 +499,10 @@ pub(crate) async fn lock_resolved_binding(
         user_id: user_id.to_owned(),
         definition,
         process_boot_nonce: RunnerInferenceId::new(boot).map_err(ServiceError::invalid)?,
+        socket: RunnerInferenceSocket {
+            connection_id: registry.try_get("edge_id").map_err(storage)?,
+            relay_origin: registry.try_get("relay_origin").map_err(storage)?,
+        },
         publication_revision: u64::try_from(
             row.try_get::<i64, _>("publication_revision")
                 .map_err(storage)?,

@@ -306,7 +306,11 @@ async fn healthy_device_skips_dispatch_recovery_only_on_its_observing_socket() {
         let grants = list_runner_reconciliation(&shared, socket, 8)
             .await
             .unwrap();
-        assert_eq!(grants.contains(&issued), pending, "socket selection");
+        assert_eq!(
+            grants.iter().any(|(grant, _)| grant == &issued),
+            pending,
+            "socket selection"
+        );
     };
     check(&connection, false).await;
     assert!(
@@ -391,7 +395,13 @@ async fn late_device_terminal_uses_completed_deletion_fence_and_preserves_other_
     let digest =
         astra_services::inference_execution::runner::runner_terminal_digest(&terminal, &response)
             .unwrap();
-    for (delete, lost_terminal) in [(true, false), (false, false), (false, true)] {
+    for (delete, lost_terminal, remote) in [
+        (true, false, false),
+        (false, false, false),
+        (false, true, false),
+        (false, false, true),
+        (false, true, true),
+    ] {
         let session = Uuid::new_v4().to_string();
         let run = Uuid::new_v4().to_string();
         native_run(&shared, &user, &session, &run, "synthetic-uc-session").await;
@@ -400,24 +410,22 @@ async fn late_device_terminal_uses_completed_deletion_fence_and_preserves_other_
             .await
             .unwrap();
         let identity = &grant.attempt;
-        assert_eq!(
-            runner_preview_socket(&shared, identity, &grant.process_boot_nonce)
-                .await
-                .unwrap(),
-            Some((
-                connection.edge_id.clone(),
-                if delete {
-                    None
-                } else {
-                    Some("http://preview.invalid".into())
-                }
-            ))
-        );
+        let resolved = resolve_runner_model_binding(&shared, &user, &identity.binding)
+            .await
+            .unwrap();
         assert!(
-            runner_preview_socket(&shared, identity, &id("different-boot"))
-                .await
-                .unwrap()
-                .is_none()
+            binding.same_model(&resolved),
+            "relay routing changes must not change the selected model"
+        );
+        assert_eq!(resolved.process_boot_nonce, grant.process_boot_nonce);
+        assert_eq!(resolved.socket.connection_id, connection.edge_id);
+        assert_eq!(
+            resolved.socket.relay_origin,
+            if delete {
+                None
+            } else {
+                Some("http://preview.invalid".into())
+            }
         );
         assert!(
             retired_runner_terminal(&shared, &connection, identity, &digest)
@@ -472,10 +480,6 @@ async fn late_device_terminal_uses_completed_deletion_fence_and_preserves_other_
         } else {
             let waiters = Arc::new(RunnerContinuationWaiters::default());
             let mut readiness = waiters.subscribe(shared.clone(), identity).await.unwrap();
-            // A second Server has its own coordinator and sees no socket-local
-            // execution or terminal notification. Its bounded DB read is authoritative.
-            let remote = Arc::new(RunnerContinuationWaiters::default());
-            let mut remote_readiness = remote.subscribe(shared.clone(), identity).await.unwrap();
             assert_eq!(*readiness.borrow(), RunnerReadiness::Waiting);
             let observed_until = record_runner_start_evidence(
                 &shared,
@@ -486,7 +490,10 @@ async fn late_device_terminal_uses_completed_deletion_fence_and_preserves_other_
             .await
             .unwrap();
             let expires = observed_until.expect("active observation was committed");
-            if !lost_terminal {
+            let relay = tokio_util::sync::CancellationToken::new();
+            if remote {
+                waiters.note_relay(identity, relay.clone());
+            } else if !lost_terminal {
                 waiters.note_local_execution(
                     identity,
                     Some((expires, tokio_util::sync::CancellationToken::new())),
@@ -500,16 +507,6 @@ async fn late_device_terminal_uses_completed_deletion_fence_and_preserves_other_
                     .unwrap()
                     .unwrap(),
             );
-            drop(
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    remote_readiness
-                        .wait_for(|state| matches!(state, RunnerReadiness::Executing(_))),
-                )
-                .await
-                .unwrap()
-                .unwrap(),
-            );
             if lost_terminal {
                 record_runner_start_evidence(
                     &shared,
@@ -519,6 +516,10 @@ async fn late_device_terminal_uses_completed_deletion_fence_and_preserves_other_
                 )
                 .await
                 .unwrap();
+                if remote {
+                    relay.cancel();
+                    waiters.notify();
+                }
                 let ended = readiness.wait_for(|state| *state == RunnerReadiness::DeliveryUnknown);
                 drop(
                     tokio::time::timeout(std::time::Duration::from_secs(5), ended)
@@ -552,6 +553,9 @@ async fn late_device_terminal_uses_completed_deletion_fence_and_preserves_other_
                     .unwrap()
                     .is_none()
             );
+            if remote {
+                assert!(matches!(*readiness.borrow(), RunnerReadiness::Executing(_)));
+            }
             let ack = take_runner_terminal_custody(
                 &shared,
                 &connection,
@@ -563,17 +567,20 @@ async fn late_device_terminal_uses_completed_deletion_fence_and_preserves_other_
             .await
             .unwrap();
             assert_eq!(ack.terminal_sha256, digest);
-            waiters.terminal_committed(identity);
-            drop(
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    remote_readiness.wait_for(|state| *state == RunnerReadiness::Ready),
-                )
-                .await
-                .unwrap()
-                .unwrap(),
-            );
-            assert!(matches!(*readiness.borrow(), RunnerReadiness::Ready));
+            if remote {
+                relay.cancel();
+                waiters.notify();
+                let ready = readiness.wait_for(|state| *state == RunnerReadiness::Ready);
+                drop(
+                    tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                );
+            } else {
+                waiters.terminal_committed(identity);
+                assert!(matches!(*readiness.borrow(), RunnerReadiness::Ready));
+            }
         }
     }
 }
@@ -955,21 +962,27 @@ async fn device_attempt_has_one_run_owner_and_replayable_custody() {
         .unwrap(),
         ack
     );
-    sqlx::query(
-        "UPDATE session_artifacts SET retention_until = DATE_SUB(NOW(6), INTERVAL 1 DAY)
-        WHERE user_id = ? AND session_id = ? AND source = 'runner_inference'",
-    )
-    .bind(&user)
-    .bind(&session)
-    .execute(shared.get())
-    .await
-    .unwrap();
     let recovered = load_run_owned_runner_response(&shared, &input, &grant.attempt)
         .await
         .unwrap();
     assert!(recovered.admission_rejection.is_none());
     assert_eq!(recovered.response.as_bytes(), response);
     assert_eq!(recovered.physical_terminal, terminal);
+    // An unrelated artifact can use the same external reference ID; expiring
+    // device custody must leave its owner and independent citations intact.
+    let unrelated = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO session_artifacts (user_id, session_id, artifact_id, artifact_kind, source, content_json) VALUES (?, ?, ?, 'test', 'other', '{}')")
+        .bind(&user).bind(&session).bind(&unrelated).execute(shared.get()).await.unwrap();
+    sqlx::query("INSERT INTO session_artifact_references (user_id, session_id, artifact_id, reference_kind, reference_id) VALUES (?, ?, ?, 'invocation_ledger', ?), (?, ?, ?, 'citation', ?)")
+        .bind(&user).bind(&session).bind(&unrelated).bind(grant.attempt.attempt_id.as_str())
+        .bind(&user).bind(&session).bind(grant.attempt.request.artifact_id.as_str()).bind("independent-citation")
+        .execute(shared.get()).await.unwrap();
+    let custody_refs = || {
+        sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM session_artifact_references WHERE user_id = ? AND session_id = ? AND reference_kind = 'invocation_ledger' AND reference_id = ?",
+    ).bind(&user).bind(&session).bind(grant.attempt.attempt_id.as_str())
+    };
+    assert_eq!(custody_refs().fetch_one(shared.get()).await.unwrap(), 3);
     // Retention must pin a completed physical response until its canonical
     // Run settles, even though there is no standalone inference_invocations row.
     sqlx::query("UPDATE model_request_context_events SET created_at=DATE_SUB(NOW(6), INTERVAL 31 DAY) WHERE user_id=?")
@@ -996,6 +1009,7 @@ async fn device_attempt_has_one_run_owner_and_replayable_custody() {
         2,
         "active Run evidence stays pinned"
     );
+    assert_eq!(custody_refs().fetch_one(shared.get()).await.unwrap(), 3);
     assert_eq!(
         load_run_owned_runner_response(&shared, &input, &grant.attempt)
             .await
@@ -1019,6 +1033,9 @@ async fn device_attempt_has_one_run_owner_and_replayable_custody() {
         .execute(shared.get())
         .await
         .unwrap();
+    // A conflicting terminal remains pinned even after the Run settles.
+    sqlx::query("UPDATE inference_provider_attempts SET runner_terminal_conflict=TRUE WHERE user_id=? AND attempt_id=?")
+        .bind(&user).bind(grant.attempt.attempt_id.as_str()).execute(shared.get()).await.unwrap();
     let mut cursor = Default::default();
     while astra_services::model_request_context::expire_model_request_context_events(
         &shared,
@@ -1029,32 +1046,70 @@ async fn device_attempt_has_one_run_owner_and_replayable_custody() {
     .unwrap()
     .more
     {}
-    let pinned: Vec<String> = sqlx::query_scalar("SELECT artifact_id FROM session_artifact_references
-        WHERE user_id = ? AND session_id = ? AND reference_kind = 'invocation_ledger' AND reference_id = ?")
-        .bind(&user).bind(&session).bind(grant.attempt.attempt_id.as_str()).fetch_all(shared.get()).await.unwrap();
-    assert!(
-        pinned.is_empty(),
-        "settled Runner payloads must be eligible for normal retention"
-    );
+    assert_eq!(context_rows().fetch_one(shared.get()).await.unwrap(), 2);
+    assert_eq!(custody_refs().fetch_one(shared.get()).await.unwrap(), 3);
+    sqlx::query("UPDATE inference_provider_attempts SET runner_terminal_conflict=FALSE WHERE user_id=? AND attempt_id=?")
+        .bind(&user).bind(grant.attempt.attempt_id.as_str()).execute(shared.get()).await.unwrap();
+    let terminal_hash: String = sqlx::query_scalar("SELECT runner_terminal_hash FROM inference_provider_attempts WHERE user_id=? AND attempt_id=?")
+        .bind(&user).bind(grant.attempt.attempt_id.as_str()).fetch_one(shared.get()).await.unwrap();
+    sqlx::query("UPDATE inference_provider_attempts SET runner_terminal_hash=NULL WHERE user_id=? AND attempt_id=?")
+        .bind(&user).bind(grant.attempt.attempt_id.as_str()).execute(shared.get()).await.unwrap();
+    let mut cursor = Default::default();
+    while astra_services::model_request_context::expire_model_request_context_events(
+        &shared,
+        1000,
+        &mut cursor,
+    )
+    .await
+    .unwrap()
+    .more
+    {}
+    assert_eq!(context_rows().fetch_one(shared.get()).await.unwrap(), 2);
+    assert_eq!(custody_refs().fetch_one(shared.get()).await.unwrap(), 3);
+    sqlx::query("UPDATE inference_provider_attempts SET runner_terminal_hash=? WHERE user_id=? AND attempt_id=?")
+        .bind(terminal_hash).bind(&user).bind(grant.attempt.attempt_id.as_str()).execute(shared.get()).await.unwrap();
+    let persisted_grant: String = sqlx::query_scalar("SELECT runner_grant_json FROM inference_provider_attempts WHERE user_id=? AND attempt_id=?")
+        .bind(&user).bind(grant.attempt.attempt_id.as_str()).fetch_one(shared.get()).await.unwrap();
+    sqlx::query("UPDATE inference_provider_attempts SET runner_grant_json='{}' WHERE user_id=? AND attempt_id=?")
+        .bind(&user).bind(grant.attempt.attempt_id.as_str()).execute(shared.get()).await.unwrap();
+    let mut cursor = Default::default();
+    while astra_services::model_request_context::expire_model_request_context_events(
+        &shared,
+        1000,
+        &mut cursor,
+    )
+    .await
+    .unwrap()
+    .more
+    {}
     assert_eq!(
-        take_runner_terminal_custody(
-            &shared,
-            &connection,
-            &grant.attempt,
-            &terminal,
-            &response,
-            &hash
-        )
-        .await
-        .unwrap(),
-        ack,
-        "a late ACK uses compact terminal evidence"
+        context_rows().fetch_one(shared.get()).await.unwrap(),
+        2,
+        "corrupt custody identity must not discard diagnostics or references"
     );
+    assert_eq!(custody_refs().fetch_one(shared.get()).await.unwrap(), 3);
+    sqlx::query("UPDATE inference_provider_attempts SET runner_grant_json=? WHERE user_id=? AND attempt_id=?")
+        .bind(persisted_grant).bind(&user).bind(grant.attempt.attempt_id.as_str()).execute(shared.get()).await.unwrap();
+    let mut cursor = Default::default();
+    while astra_services::model_request_context::expire_model_request_context_events(
+        &shared,
+        1000,
+        &mut cursor,
+    )
+    .await
+    .unwrap()
+    .more
+    {}
     assert_eq!(
         context_rows().fetch_one(shared.get()).await.unwrap(),
         0,
         "settled Run diagnostics can expire"
     );
+    assert_eq!(custody_refs().fetch_one(shared.get()).await.unwrap(), 1);
+    let citation: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_artifact_references WHERE user_id = ? AND session_id = ? AND artifact_id = ? AND reference_kind = 'citation'")
+        .bind(&user).bind(&session).bind(grant.attempt.request.artifact_id.as_str())
+        .fetch_one(shared.get()).await.unwrap();
+    assert_eq!(citation, 1, "independent artifact references remain pinned");
 }
 
 #[tokio::test]
@@ -1253,7 +1308,7 @@ async fn replacement_journal_isolates_old_attempts_and_completes_new_work() {
     let pending = list_runner_reconciliation(&shared, &connection, 128)
         .await
         .unwrap();
-    assert_eq!(pending, vec![grant.clone()]);
+    assert_eq!(pending, vec![(grant.clone(), false)]);
     let lease = claim_runner_delivery_with_transport(&shared, &connection, &grant.attempt, true)
         .await
         .unwrap()
@@ -1689,7 +1744,7 @@ async fn queued_device_attempts_keep_their_deadline_until_capacity_is_available(
             .await
             .unwrap()
             .iter()
-            .any(|candidate| candidate == &first),
+            .any(|(candidate, maintenance)| candidate == &first && *maintenance),
         "cancellation is schedulable even when all slots are occupied"
     );
     record_runner_start_evidence(
@@ -1846,7 +1901,7 @@ async fn recovery_batches_are_local_to_socket_owners_and_independent_of_admissio
     let candidates = list_runner_reconciliation(&shared, &socket, 8)
         .await
         .unwrap();
-    assert_eq!(candidates, vec![queued.clone()]);
+    assert_eq!(candidates, vec![(queued.clone(), false)]);
     let lease = claim_runner_delivery_with_transport(&shared, &socket, &queued.attempt, true)
         .await
         .unwrap()

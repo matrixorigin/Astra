@@ -20,12 +20,28 @@ pub(crate) const MAX_MODEL_REQUEST_CONTEXT_EVENTS_PER_SCOPE: u32 = 2048;
 /// Each attempt has exactly one accepted and one terminal record, so this
 /// bounds a compaction write without splitting a diagnostic pair.
 const MODEL_REQUEST_CONTEXT_COMPACTION_ATTEMPT_BATCH_LIMIT: u32 = 256;
+// A literal LIMIT preserves a selective index-maintenance runtime filter on
+// our MatrixOne 4.2.9 fixture; revisit when this issue is fixed:
+// https://github.com/matrixorigin/matrixone/issues/33323
+const ARTIFACT_REFERENCE_DELETE_BATCH_SIZE: usize = 512;
 
 const _: () = assert!(MODEL_REQUEST_CONTEXT_COMPACTION_ATTEMPT_BATCH_LIMIT > 0);
 const _: () = assert!(
     MODEL_REQUEST_CONTEXT_COMPACTION_ATTEMPT_BATCH_LIMIT * 2
         <= MAX_MODEL_REQUEST_CONTEXT_EVENTS_PER_SCOPE
 );
+
+#[derive(sqlx::FromRow)]
+struct ContextExpiryCandidate {
+    user_id: String,
+    attempt_id: String,
+    session_id: String,
+    runner_grant_json: Option<String>,
+    runner_response_artifact_id: Option<String>,
+    runner_terminal_hash: Option<String>,
+    runner_no_start_evidence: Option<String>,
+    runner_terminal_conflict: i64,
+}
 
 // Physical completion is not logical settlement. These joins also reject
 // orphaned or contradictory diagnostic owners rather than erasing evidence.
@@ -85,7 +101,13 @@ fn validate_expired_attempt_keys_query(
     cutoff: Option<chrono::NaiveDateTime>,
 ) -> QueryBuilder<MySql> {
     let mut query = QueryBuilder::<MySql>::new(
-        "SELECT context.user_id, context.attempt_id FROM model_request_context_events context",
+        "SELECT context.user_id, context.attempt_id, context.session_id,
+                MAX(physical.runner_grant_json) AS runner_grant_json,
+                MAX(physical.runner_response_artifact_id) AS runner_response_artifact_id,
+                MAX(physical.runner_terminal_hash) AS runner_terminal_hash,
+                MAX(physical.runner_no_start_evidence) AS runner_no_start_evidence,
+                MAX(IF(physical.runner_terminal_conflict, 1, 0)) AS runner_terminal_conflict
+         FROM model_request_context_events context",
     );
     let owners = attempt_keys
         .iter()
@@ -106,7 +128,9 @@ fn validate_expired_attempt_keys_query(
             .push_bind(attempt_id)
             .push(")");
     }
-    query.push(") GROUP BY context.user_id, context.attempt_id HAVING COUNT(*) = 2");
+    query.push(
+        ") GROUP BY context.user_id, context.attempt_id, context.session_id HAVING COUNT(*) = 2",
+    );
     if let Some(cutoff) = cutoff {
         query
             .push(" AND MAX(context.created_at) < ")
@@ -141,7 +165,7 @@ async fn prune_context_attempts(
     if keys.is_empty() {
         return Ok(0);
     }
-    let locked = lock_provider_attempts_for_context_expiry_query(keys)
+    lock_provider_attempts_for_context_expiry_query(keys)
         .build()
         .fetch_all(&mut *connection)
         .await?;
@@ -149,53 +173,72 @@ async fn prune_context_attempts(
     if eligible.is_empty() {
         return Ok(0);
     }
-    // Reuse the settlement decision under the same locks. Only these two
-    // payloads belong to device inference; all other references retain their
-    // original owners. The generic artifact sweeper still enforces retention.
-    let eligible_keys: BTreeSet<_> = eligible
-        .iter()
-        .map(|(u, a)| (u.as_str(), a.as_str()))
-        .collect();
-    let mut release = QueryBuilder::<MySql>::new(
-        "DELETE FROM session_artifact_references WHERE reference_kind = 'invocation_ledger' AND (",
-    );
-    let mut has_payloads = false;
-    for row in &locked {
-        let Some(response) = row.try_get::<Option<String>, _>("settled_runner_response")? else {
-            continue;
-        };
-        let user: String = row.try_get("user_id")?;
-        let attempt: String = row.try_get("attempt_id")?;
-        if !eligible_keys.contains(&(user.as_str(), attempt.as_str())) {
-            continue;
+    let mut attempt_keys = Vec::with_capacity(eligible.len());
+    let mut runner_artifacts = Vec::new();
+    for candidate in &eligible {
+        if let Some(encoded) = &candidate.runner_grant_json {
+            if candidate.runner_terminal_conflict != 0
+                || (candidate.runner_terminal_hash.is_none()
+                    && candidate.runner_no_start_evidence.is_none())
+                || (candidate.runner_terminal_hash.is_some()
+                    != candidate.runner_response_artifact_id.is_some())
+            {
+                continue;
+            }
+            let Ok(grant) = serde_json::from_str::<
+                astra_turn_types::runner_inference::RunnerInferenceDispatchGrant,
+            >(encoded) else {
+                continue;
+            };
+            if grant.attempt.user_id != candidate.user_id
+                || grant.attempt.attempt_id.as_str() != candidate.attempt_id
+                || grant.attempt.scope.session_id() != Some(candidate.session_id.as_str())
+            {
+                continue;
+            }
+            runner_artifacts.push((
+                candidate,
+                grant.attempt.request.artifact_id.as_str().to_owned(),
+            ));
+            if let Some(response) = &candidate.runner_response_artifact_id {
+                runner_artifacts.push((candidate, response.clone()));
+            }
         }
-        let session: String = row.try_get("session_id")?;
-        let request = crate::inference_execution::runner::request_artifact_id(&attempt);
-        if has_payloads {
-            release.push(" OR ");
+        attempt_keys.push((candidate.user_id.clone(), candidate.attempt_id.clone()));
+    }
+    if attempt_keys.is_empty() {
+        return Ok(0);
+    }
+    for batch in runner_artifacts.chunks(ARTIFACT_REFERENCE_DELETE_BATCH_SIZE) {
+        let mut release = QueryBuilder::<MySql>::new(
+            "DELETE FROM session_artifact_references WHERE reference_kind = 'invocation_ledger' AND (",
+        );
+        for (index, (candidate, artifact)) in batch.iter().enumerate() {
+            if index > 0 {
+                release.push(" OR ");
+            }
+            release
+                .push("(user_id = ")
+                .push_bind(&candidate.user_id)
+                .push(" AND session_id = ")
+                .push_bind(&candidate.session_id)
+                .push(" AND reference_id = ")
+                .push_bind(&candidate.attempt_id)
+                .push(" AND artifact_id = ")
+                .push_bind(artifact)
+                .push(")");
         }
+        // Exact custody IDs preserve references owned by other consumers.
         release
-            .push("(user_id = ")
-            .push_bind(user)
-            .push(" AND session_id = ")
-            .push_bind(session)
-            .push(" AND reference_id = ")
-            .push_bind(attempt)
-            .push(" AND artifact_id IN (")
-            .push_bind(request)
-            .push(", ")
-            .push_bind(response)
-            .push("))");
-        has_payloads = true;
+            .push(") LIMIT ")
+            .push(ARTIFACT_REFERENCE_DELETE_BATCH_SIZE);
+        release.build().execute(&mut *connection).await?;
     }
-    if has_payloads {
-        release.push(")").build().execute(&mut *connection).await?;
-    }
-    mark_provider_attempt_context_expired_query(&eligible)
+    mark_provider_attempt_context_expired_query(&attempt_keys)
         .build()
         .execute(&mut *connection)
         .await?;
-    Ok(delete_attempt_keys_query(&eligible)
+    Ok(delete_attempt_keys_query(&attempt_keys)
         .build()
         .execute(&mut *connection)
         .await?
@@ -206,7 +249,7 @@ async fn eligible_context_attempts(
     connection: &mut sqlx::MySqlConnection,
     keys: &[(String, String)],
     cutoff: Option<chrono::NaiveDateTime>,
-) -> Result<Vec<(String, String)>, sqlx::Error> {
+) -> Result<Vec<ContextExpiryCandidate>, sqlx::Error> {
     if keys.is_empty() {
         return Ok(Vec::new());
     }
@@ -220,10 +263,7 @@ fn lock_provider_attempts_for_context_expiry_query(
     attempt_keys: &[(String, String)],
 ) -> QueryBuilder<MySql> {
     let mut query = QueryBuilder::<MySql>::new(
-        "SELECT user_id, attempt_id, session_id,
-        IF(runner_id IS NOT NULL AND runner_terminal_hash IS NOT NULL AND runner_terminal_conflict = FALSE
-           AND status IN ('succeeded','failed','cancelled'), runner_response_artifact_id, NULL) AS settled_runner_response
-        FROM inference_provider_attempts WHERE ",
+        "SELECT user_id, attempt_id FROM inference_provider_attempts WHERE ",
     );
     for (index, (user_id, attempt_id)) in attempt_keys.iter().enumerate() {
         if index > 0 {
@@ -364,7 +404,8 @@ pub async fn expire_model_request_context_events(
     // Filter without locks first: pinned executions may hold their attempt
     // locks for unrelated work. Revalidate again under the eligible locks.
     let eligible = eligible_context_attempts(&mut tx, &keys, Some(cutoff)).await?;
-    let deleted = prune_context_attempts(&mut tx, &eligible, Some(cutoff)).await?;
+    let eligible_keys: Vec<_> = eligible.into_iter().map(|candidate| (candidate.user_id, candidate.attempt_id)).collect();
+    let deleted = prune_context_attempts(&mut tx, &eligible_keys, Some(cutoff)).await?;
     tx.commit().await?;
     connection.release();
     Ok::<_, sqlx::Error>((cutoff, after, ModelRequestContextExpiryPage {

@@ -451,24 +451,24 @@ impl InferenceHost {
     }
 
     async fn config_lease(&self) -> Result<LocalModelConfigLease, InferenceHostError> {
-        // Never park a blocking worker on another process's advisory file lock.
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let path = self.models_path.clone();
                 let lease = tokio::task::spawn_blocking(move || {
-                    LocalModelConfigStore::with_path(path).try_lease()
+                    LocalModelConfigStore::with_path(path)
+                        .try_lease()
+                        .map_err(|_| InferenceHostError::BindingUnavailable)
                 })
                 .await
-                .map_err(|_| InferenceHostError::JournalIo)?
-                .map_err(|_| InferenceHostError::BindingUnavailable)?;
+                .map_err(|_| InferenceHostError::JournalIo)??;
                 if let Some(lease) = lease {
                     return Ok(lease);
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })
         .await
-        .map_err(|_| InferenceHostError::BindingUnavailable)?
+        .map_err(|_| InferenceHostError::Capacity)?
     }
 
     pub async fn bindings(
@@ -534,8 +534,10 @@ impl InferenceHost {
                 let key = attachment.binding_key();
                 // An expired/revoked terminal never suppresses another valid
                 // terminal of this account; it simply has no publication.
-                let Ok((scope, session, native)) = self.chatgpt_scope(attachment).await else {
-                    continue;
+                let (scope, session, native) = match self.chatgpt_scope(attachment).await {
+                    Ok(scope) => scope,
+                    Err(InferenceHostError::Capacity) => return Err(InferenceHostError::Capacity),
+                    Err(_) => continue,
                 };
                 let store = astra_credentials::chatgpt::Store::new(&scope);
                 let connections = tokio::task::spawn_blocking(move || store.list())
@@ -551,11 +553,15 @@ impl InferenceHost {
                     } else {
                         let store = native.clone();
                         let expected = session.clone();
-                        let allowed = tokio::task::spawn_blocking(move || {
-                            store.device_connection_selected(&expected, id, revision)
+                        let selection = tokio::task::spawn_blocking(move || {
+                            store.try_device_connection_selected(&expected, id, revision)
                         })
-                        .await
-                        .is_ok_and(|result| result == Ok(true));
+                        .await;
+                        let allowed = match selection {
+                            Ok(Ok(Some(allowed))) => allowed,
+                            Ok(Ok(None)) => return Err(InferenceHostError::Capacity),
+                            _ => false,
+                        };
                         selected.insert((id, revision), allowed);
                         allowed
                     };
@@ -647,8 +653,9 @@ impl InferenceHost {
         let user_id = self.owner.user_id.clone();
         tokio::task::spawn_blocking(move || {
             let (store, session) = attachment
-                .resolve()
-                .map_err(|_| InferenceHostError::CredentialUnavailable)?;
+                .try_resolve()
+                .map_err(|_| InferenceHostError::CredentialUnavailable)?
+                .ok_or(InferenceHostError::Capacity)?;
             let scope = astra_credentials::LocalModelScope::for_native_identity(&session)
                 .map_err(|_| InferenceHostError::CredentialUnavailable)?;
             if scope.models().path() != models_path || scope.account_id() != user_id {
@@ -1103,7 +1110,17 @@ impl InferenceHost {
                 )
                 .await;
         }
-        let preparation = async {
+        let preparation = tokio::select! {
+            biased;
+            _ = attempt_lock.cancellation.cancelled() => {
+                return self.retain_no_start(
+                    &grant,
+                    RunnerInferenceStartEvidence::CancelledWithoutFence,
+                    RunnerInferenceTransportStatus::Cancelled,
+                    clock.earliest_server_time(),
+                ).await;
+            }
+            result = async {
             let deadline = clock.deadline(&grant)?;
             let (reservation, cancellation) =
                 self.reserve(&grant, attempt_lock.cancellation.clone())?;
@@ -1268,20 +1285,22 @@ impl InferenceHost {
                         else {
                             continue;
                         };
-                        if let Ok((scope, session, native)) = self.chatgpt_scope(attachment).await
-                            && &native_context(&session)? == expected_context
-                        {
+                        let (scope, session, native) = match self.chatgpt_scope(attachment).await {
+                            Ok(scope) => scope,
+                            Err(InferenceHostError::Capacity) => return Err(InferenceHostError::Capacity),
+                            Err(_) => continue,
+                        };
+                        if &native_context(&session)? == expected_context {
                             let check_store = native.clone();
                             let check_session = session.clone();
                             let id = model.connection_ref;
                             let revision = model.authorization_revision;
-                            if !tokio::task::spawn_blocking(move || {
-                                check_store.device_connection_enabled(&check_session, id, revision)
-                            })
-                            .await
-                            .is_ok_and(|result| result == Ok(true))
-                            {
-                                continue;
+                            match tokio::task::spawn_blocking(move || {
+                                check_store.try_device_connection_lease(&check_session, id, revision)
+                            }).await {
+                                Ok(Ok(Some(_))) => {}
+                                Ok(Ok(None)) => return Err(InferenceHostError::Capacity),
+                                _ => continue,
                             }
                             selected = Some((model, scope, session, native));
                             break;
@@ -1301,7 +1320,12 @@ impl InferenceHost {
                         .ok_or(InferenceHostError::CredentialUnavailable)?
                         .credentials(store.clone(), model.connection_ref)
                         .await
-                        .map_err(|_| InferenceHostError::CredentialUnavailable)?;
+                        .map_err(|error| match error {
+                            crate::chatgpt::Error::Credentials(
+                                astra_credentials::chatgpt::Error::Busy,
+                            ) => InferenceHostError::Capacity,
+                            _ => InferenceHostError::CredentialUnavailable,
+                        })?;
                     if connection.authorization_revision != authorization_revision.get() {
                         return Err(InferenceHostError::BindingUnavailable);
                     }
@@ -1328,11 +1352,12 @@ impl InferenceHost {
                     let id = model.connection_ref;
                     let native_revision = authorization_revision.get();
                     let lease = tokio::task::spawn_blocking(move || {
-                        native.device_connection_lease(&session, id, native_revision)
+                        native.try_device_connection_lease(&session, id, native_revision)
                     })
                     .await
                     .map_err(|_| InferenceHostError::CredentialUnavailable)?
-                    .map_err(|_| InferenceHostError::CredentialUnavailable)?;
+                    .map_err(|_| InferenceHostError::CredentialUnavailable)?
+                    .ok_or(InferenceHostError::Capacity)?;
                     let id = model.connection_ref;
                     let authorization_revision = connection.authorization_revision;
                     let token_version = connection.token_version;
@@ -1341,7 +1366,10 @@ impl InferenceHost {
                     })
                     .await
                     .map_err(|_| InferenceHostError::CredentialUnavailable)?
-                    .map_err(|_| InferenceHostError::CredentialUnavailable)?;
+                    .map_err(|error| match error {
+                        astra_credentials::chatgpt::Error::Busy => InferenceHostError::Capacity,
+                        _ => InferenceHostError::CredentialUnavailable,
+                    })?;
                     (prepared, Some(lease), Some(credential_lease))
                 }
             };
@@ -1364,8 +1392,8 @@ impl InferenceHost {
                 credential_lease,
                 protocol,
             ))
-        }
-        .await;
+            } => result,
+        };
         let (
             request,
             mode,

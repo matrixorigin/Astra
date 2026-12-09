@@ -43,7 +43,7 @@ identity, payload digest and resulting branch revision for exact replay.
 
 ## Canonical storage for Work and server coordination
 
-The v138 fresh schema contains 72 table declarations, including 10 Work tables.
+The v139 fresh schema contains 72 table declarations, including 10 Work tables.
 Each Runner model binding retains its current definition and latest publication
 receipt in `runner_model_binding_publications`. The Runner serializes its
 publications and retries the one pending operation after a lost acknowledgement;

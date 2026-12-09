@@ -415,6 +415,11 @@ Server continuation reuse that exact attempt. Lost connections and restart
 never resend a possibly executed provider request. Unknown usage remains
 unknown. Required primary/subagent/compaction purposes are allowed; other
 purposes fail on this source without fallback.
+Once the Run is settled and its complete request diagnostics are compacted or
+expired, their existing retention transaction releases the exact request and
+response custody references. The ordinary artifact retention deadline and any
+independent citations still apply. Incomplete or inconsistent evidence remains
+pinned for recovery.
 
 An authenticated terminal ACK follows Server's durable custody commit, so the
 Runner removes the acknowledged local record. It keeps a small in-memory receipt
@@ -440,7 +445,8 @@ issued grant cannot extend that window.
 Same-pod work wakes the owning socket immediately. During hello the Server records its own socket-pool
 identifier on the current registry entry. Each Server with enrolled sockets
 checks for outstanding work on its pool every two seconds. Idle sockets consume
-no page slots. Each page reads the database clock, then uses that cutoff for indexed discovery. Pending
+no page slots; the discovery query examines the local pool's registry entries.
+Pending
 owners are read in pages of 256 without sleeping between pages. A new socket
 enrollment transfers recovery to its current Server. An authenticated
 `ExecutionActive` report suppresses dispatch recovery on that socket for 60
@@ -448,6 +454,12 @@ seconds while the attempt still occupies capacity. Cancellation, a replacement
 socket or an expired observation makes the attempt eligible again. Full Runners and busy Sessions
 remain eligible for cancellation and reconciliation. Fresh requests wait for
 capacity before entering the claim transaction.
+The process-wide 65 MiB transfer budget keeps a maximum-size terminal and a
+small-response reserve available before admitting request buffers. A terminal
+that cannot reserve space is rejected before database validation; its Runner
+retains custody and can replay it after capacity is released.
+Local configuration and credential lock contention is bounded and reported as
+temporary unavailability; it does not revoke an otherwise valid publication.
 
 Grant clocks use suspend-inclusive monotonic time on Linux/macOS, including
 the negotiation round trip. Sleep cannot renew the start window. While provider
@@ -457,8 +469,8 @@ still owns delivery uncertainty and observed partial usage. Wall-clock changes
 do not extend grants, and a failed clock read authorizes neither start nor
 retirement evidence.
 
-Before dispatching a streamed Responses call, the Run reserves a bounded
-preview subscription on the enrolled socket owner. Separate Servers use the
+Before dispatch, streamed Responses calls requesting live preview try to reserve
+a bounded progress subscription on the enrolled socket owner. Separate Servers use the
 operator-configured per-instance `ASTRA_EDGE_CAPACITY_RELAY_ORIGIN` and
 `ASTRA_BACKEND_SERVICE_KEY`. The short-lived subscription proof covers the
 exact attempt and socket incarnation. Each physical call opens at most one
@@ -486,22 +498,18 @@ host that owns the fenced provider task. The report expires in at most 60
 seconds. Socket heartbeats and terminal persistence do not renew it. If the
 same host reports that the fenced task has ended without a retained terminal,
 the Server retires execution capacity and reports uncertain delivery.
-Successful local custody wakes the exact waiter immediately. While the same socket has fresh, committed execution evidence, fixed and
-rolling attempts wait for this notification. A disconnected socket, an ended
-task, or the approach of the evidence expiry or fixed caller deadline restores
-batched database recovery. A waiter on a different Server polls for terminal
-custody every three seconds while execution evidence is fresh, and resumes
-the faster fallback near expiry. Pool recovery uses an indexed observation
-timestamp on the attempt itself. Only started device attempts awaiting a terminal
-and still holding capacity have a non-null key; admission, retirement and
-terminal writes update the index as part of the existing transaction. A new
-socket invalidates the old socket's observations on enrollment. Only rolling attempts extend their observation window.
-
-Request assembly reserves up to 32 MiB per Server. Terminal responses have
-30 MiB plus a separate 2 MiB reserve for results within one credit window.
-Expired request and response artifacts remain pinned until both the attempt
-and its owning Run settle. Regular retention can then reclaim the bytes.
-The attempt retains the digest used to acknowledge late terminal replays.
+Successful local custody wakes the exact waiter immediately. While an
+authenticated remote progress stream is alive, it is also a liveness hint;
+its closure triggers a batched durable read and never proves a result itself.
+A recovery pass is scheduled roughly every ten seconds for a silently failed
+relay; completion still depends on storage availability. A disconnected
+socket, an ended task, or the approach of the evidence expiry or fixed caller
+deadline also restores batched database recovery. When a remote relay is
+unavailable, a healthy observed execution falls back to a three-second batched
+poll. Its pool query uses an
+indexed generated Runner identity on the attempt: settled attempts have no
+key, so recovery selects the owning pool without scanning completed history.
+Only rolling attempts extend their observation window.
 
 The Responses transport ends at a protocol terminal event. It retains that
 event without inventing HTTP EOF. The shared Responses accumulator validates
@@ -524,7 +532,7 @@ disabled rows are removed in the existing publication transaction. Enrolling a
 replacement journal retains only its last old receipt without a definition as
 a fence against re-enrollment.
 
-This adds fresh-schema contract `2026-12-09-v138`. An older deployment database
+This adds fresh-schema contract `2026-12-09-v139`. An older deployment database
 cannot be upgraded by replacing only its image. Deployment/schema migration
 and real-account QA verification require separate preparation; this feature
 change performs neither automatically.

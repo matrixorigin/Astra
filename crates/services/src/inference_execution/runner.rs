@@ -93,7 +93,7 @@ pub fn require_runner_purpose(purpose: InferencePurpose) -> ServiceResult<()> {
     Ok(())
 }
 
-/// Authorize a terminal-transfer header before allocating a body or issuing credit.
+/// Authorize a terminal-transfer header before reserving any body capacity.
 /// Reconnect generation is checked by registry ownership, not stored as attempt
 /// authority; historical matching attempts remain eligible for custody replay.
 pub async fn validate_runner_terminal_attempt(
@@ -662,10 +662,6 @@ fn digest(bytes: &[u8]) -> RunnerInferenceDigest {
         .expect("SHA-256 is lowercase hexadecimal")
 }
 
-pub(crate) fn request_artifact_id(attempt_id: &str) -> String {
-    hash_identity("rreq", &[attempt_id])
-}
-
 fn artifact_reference(id: String, bytes: &[u8]) -> ServiceResult<RunnerInferenceArtifactReference> {
     if bytes.is_empty() || bytes.len() > MAX_CUSTODY_BYTES {
         return Err(ServiceError::invalid(
@@ -745,7 +741,7 @@ pub fn plan_runner_provider_attempt_dispatch(
         input.request_context,
     );
     let request_ref = artifact_reference(
-        request_artifact_id(attempt.attempt_id()),
+        hash_identity("rreq", &[attempt.attempt_id()]),
         request.as_bytes(),
     )?;
     let grant = RunnerInferenceDispatchGrant {
@@ -1314,13 +1310,6 @@ async fn claim_delivery(
         .map_err(persistence)?
         == 0;
     let now_ms: i64 = row.try_get("now_ms").map_err(persistence)?;
-    // Older unissued queue rows used the whole deadline as their start time.
-    // Never send that representation. A previously issued long grant can
-    // only be reconciled; its journal identity cannot be rewritten.
-    if first_claim && !cancelled && row.try_get::<i64, _>("start_known").map_err(persistence)? == 0
-    {
-        grant.start_before_unix_ms = 0;
-    }
     let can_start = (grant.start_before_unix_ms == 0
         || grant.grant_id.as_str().starts_with("start-"))
         && row.try_get::<i64, _>("start_valid").map_err(persistence)? == 1
@@ -1505,29 +1494,26 @@ pub async fn pending_runner_owners(
     socket_pool_id: &str,
     after: Option<&(String, String)>,
 ) -> ServiceResult<Vec<(String, String)>> {
-    // MatrixOne 4.2.9 uses the range index with bound endpoints, but scans
-    // history when NOW() is inside the range expression. Use database time
-    // so a Server clock skew cannot delay recovery.
-    let cutoff: String =
-        sqlx::query_scalar("SELECT CAST(DATE_SUB(NOW(6), INTERVAL 60 SECOND) AS CHAR)")
-            .fetch_one(pool.get())
-            .await
-            .map_err(persistence)?;
+    // The generated owner is NULL for settled attempts. Driving both existing
+    // indexes from the pool join keeps recovery independent of other pools and
+    // of the accumulated history of each Runner on MatrixOne 4.2.9.
     let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
         "SELECT DISTINCT attempt.runner_id, attempt.user_id
          FROM inference_provider_attempts attempt FORCE INDEX (idx_inference_runner_recovery_page)
          JOIN edge_agent_registry registry FORCE INDEX (idx_inference_pool_runner) ON registry.user_id = attempt.user_id
-           AND registry.edge_agent_id = attempt.runner_id
+           AND registry.edge_agent_id = attempt.runner_recovery_owner
            AND registry.inference_journal_id = attempt.runner_journal_id
            AND registry.inference_edge_id = registry.edge_id
-         WHERE attempt.runner_recovery_observed_at BETWEEN '1970-01-01' AND ",
-    );
-    query.push_bind(cutoff).push(
-        " AND registry.registration_state = 1
+         WHERE attempt.runner_recovery_owner IS NOT NULL AND registry.registration_state = 1
            AND registry.last_heartbeat_at > DATE_SUB(NOW(6), INTERVAL 60 SECOND)
            AND (attempt.runner_dispatch_claim_expires_at IS NULL OR attempt.runner_dispatch_claim_expires_at <= NOW(6))
            AND registry.inference_pool_id = ",
-    ).push_bind(socket_pool_id);
+    );
+    query
+        .push_bind(socket_pool_id)
+        .push(" AND (")
+        .push(needs_runner_recovery_sql!())
+        .push(")");
     if let Some((runner, user)) = after {
         query
             .push(" AND (attempt.runner_id > ")
@@ -1551,11 +1537,13 @@ pub async fn pending_runner_owners(
 /// to pass the current connection and durable capacity checks when claimed.
 /// Aggregate occupied slots per session before ranking eligible attempts. Keep
 /// the grant body out of the ranking and load it by the selected attempt key.
+/// The flag marks cancellation/reconciliation candidates that must be checked
+/// even when there is no request-transfer capacity; it grants no authority.
 pub async fn list_runner_reconciliation(
     pool: &SharedPool,
     connection: &AuthenticatedRunnerConnection,
     limit: u32,
-) -> ServiceResult<Vec<RunnerInferenceDispatchGrant>> {
+) -> ServiceResult<Vec<(RunnerInferenceDispatchGrant, bool)>> {
     let statement = concat!(
         "WITH inventory AS (
             SELECT attempt.user_id, attempt.runner_grant_expires_at, attempt.attempt_id,
@@ -1584,7 +1572,7 @@ pub async fn list_runner_reconciliation(
               AND (maintenance = 1 OR ((SELECT SUM(used) FROM session_capacity) < ?
                 AND session_id IN (SELECT session_id FROM session_capacity WHERE used < ?)))
         )
-        SELECT attempt.runner_grant_json FROM eligible JOIN inference_provider_attempts attempt
+        SELECT attempt.runner_grant_json, eligible.maintenance FROM eligible JOIN inference_provider_attempts attempt
           ON attempt.user_id = eligible.user_id AND attempt.attempt_id = eligible.attempt_id
         WHERE eligible.maintenance = 1 OR eligible.session_position = 1
         ORDER BY eligible.maintenance DESC, eligible.runner_grant_expires_at, eligible.attempt_id LIMIT ?",
@@ -1599,7 +1587,14 @@ pub async fn list_runner_reconciliation(
         .fetch_all(pool.get())
         .await
         .map_err(persistence)?;
-    rows.iter().map(decode_grant).collect()
+    rows.iter()
+        .map(|row| {
+            Ok((
+                decode_grant(row)?,
+                row.try_get::<i64, _>("maintenance").map_err(persistence)? != 0,
+            ))
+        })
+        .collect()
 }
 
 fn public_terminal(

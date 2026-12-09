@@ -10,8 +10,6 @@ use thiserror::Error;
 /// The first published local-model schema. There is no pre-existing on-disk
 /// format to migrate in this feature, so new installations start at version 1.
 pub const LOCAL_MODELS_FILE_VERSION: u32 = 1;
-const PROBE_FINGERPRINT_KEY_ID: &str = "probe_fingerprint_key_v1";
-const PROBE_FINGERPRINT_PREFIX: &str = "hmac-sha256-v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,46 +65,12 @@ pub struct LocalModelDefinition {
     /// Revision of this model's provider configuration. Unlike the enclosing
     /// file CAS revision, this only changes when this model changes, so an
     /// unrelated model update does not invalidate its Runner binding.
-    #[serde(default = "default_binding_revision")]
     pub binding_revision: u64,
     /// User-declared provider capacity. These values are part of the binding
     /// revision and are never guessed from a mutable model name.
     pub context_window: u32,
     pub max_output_tokens: u32,
     pub credential: LocalCredentialRef,
-    /// Last explicit provider probe for this exact binding and credential
-    /// material. Probe evidence is metadata, not binding material: recording
-    /// it must not authorize a new provider configuration or invalidate an
-    /// active Runner attachment.
-    #[serde(default)]
-    pub probe: LocalModelProbeState,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-pub enum LocalModelProbeState {
-    #[default]
-    NotRun,
-    Passed {
-        checked_at_unix_ms: u64,
-        /// Keyed, secret-safe identity of the credential material used by the
-        /// probe. The raw credential is never persisted. `None` is retained
-        /// for compatibility with pre-fingerprint probe records and is not
-        /// trusted for environment-backed credentials.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        credential_fingerprint: Option<String>,
-    },
-    Failed {
-        checked_at_unix_ms: u64,
-        /// Stable, secret-safe classification such as `http_401` or
-        /// `transport`. Raw provider messages and endpoint details never go
-        /// into the local configuration file.
-        code: String,
-        /// Keyed, secret-safe identity of the credential material used by the
-        /// probe, when credential resolution succeeded.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        credential_fingerprint: Option<String>,
-    },
 }
 
 impl std::fmt::Debug for LocalModelDefinition {
@@ -143,28 +107,8 @@ impl LocalModelDefinition {
             });
         }
         self.credential.validate()?;
-        if let LocalModelProbeState::Failed { code, .. } = &self.probe {
-            validate_component("probe failure code", code)?;
-        }
         Ok(())
     }
-
-    /// Compare only the material that determines the provider binding. Probe
-    /// evidence is deliberately excluded so recording a check does not bump
-    /// the binding revision or invalidate a concurrent execution lease.
-    fn binding_material_eq(&self, other: &Self) -> bool {
-        self.protocol == other.protocol
-            && self.base_url == other.base_url
-            && self.model == other.model
-            && self.binding_revision == other.binding_revision
-            && self.context_window == other.context_window
-            && self.max_output_tokens == other.max_output_tokens
-            && self.credential == other.credential
-    }
-}
-
-fn default_binding_revision() -> u64 {
-    1
 }
 
 /// An official ChatGPT model references a renewable connection. It has no
@@ -315,64 +259,6 @@ impl ResolvedLocalCredential {
     pub fn expose_to_local_transport(&self) -> &str {
         &self.0
     }
-
-    /// Return a stable, keyed identity for this credential material.
-    ///
-    /// Probe evidence stores this HMAC instead of the raw provider key so
-    /// another terminal can tell whether its environment-backed attachment
-    /// is the material that was actually checked. The key is kept in the
-    /// owner-private secret store and never written to `models.json`.
-    pub fn fingerprint_with_key(&self, key: &ResolvedLocalCredential) -> String {
-        keyed_fingerprint(key.0.as_bytes(), self.0.as_bytes())
-    }
-
-    /// Return the non-secret generation identifier embedded in a keyed probe
-    /// fingerprint. A new identifier means the owner-local key was replaced,
-    /// so evidence produced with the previous key is no longer verifiable.
-    pub fn fingerprint_key_generation(fingerprint: &str) -> Option<&str> {
-        let rest = fingerprint.strip_prefix(PROBE_FINGERPRINT_PREFIX)?;
-        let (generation, digest) = rest.strip_prefix(':')?.split_once(':')?;
-        (generation.len() == 64
-            && digest.len() == 64
-            && generation.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then_some(generation)
-    }
-
-    /// Return the stable identity used for a keyless (`None`) credential.
-    /// Keyless probes are not terminal-local, but using an explicit marker
-    /// lets new records be distinguished from legacy records that have no
-    /// fingerprint at all.
-    pub fn no_credential_fingerprint() -> String {
-        fingerprint_value("<none>")
-    }
-}
-
-fn fingerprint_value(value: &str) -> String {
-    use sha2::{Digest, Sha256};
-
-    let mut hasher = Sha256::new();
-    hasher.update(b"astra-local-model-credential-v1\0");
-    hasher.update(value.as_bytes());
-    format!("sha256:{:x}", hasher.finalize())
-}
-
-fn keyed_fingerprint(key: &[u8], value: &[u8]) -> String {
-    use hmac::{Hmac, Mac};
-    use sha2::{Digest, Sha256};
-
-    let mut mac = Hmac::<Sha256>::new_from_slice(key)
-        .expect("HMAC-SHA256 accepts every owner-local key length");
-    mac.update(b"astra-local-model-credential-v2\0");
-    mac.update(value);
-    let digest = mac.finalize().into_bytes();
-    let mut generation = Sha256::new();
-    generation.update(b"astra-local-model-probe-key-generation-v1\0");
-    generation.update(key);
-    format!(
-        "{PROBE_FINGERPRINT_PREFIX}:{:x}:{digest:x}",
-        generation.finalize()
-    )
 }
 
 impl std::fmt::Debug for ResolvedLocalCredential {
@@ -477,32 +363,31 @@ impl LocalModelConfigStore {
         Ok(self.lease()?.into_config())
     }
 
-    /// Load a validated snapshot and retain the shared revision lock until
-    /// the returned lease is dropped.
-    pub fn lease(&self) -> Result<LocalModelConfigLease, LocalModelConfigError> {
-        let lock = self.open_revision_lock()?;
-        lock.lock_shared().map_err(|source| self.io(source))?;
-        self.read_lease(lock)
-    }
-
-    /// Return immediately when a concurrent configuration writer holds the lock.
+    /// A contended lock returns immediately so async callers can retry without
+    /// leaving an uncancellable blocking worker behind.
     pub fn try_lease(&self) -> Result<Option<LocalModelConfigLease>, LocalModelConfigError> {
-        let lock = self.open_revision_lock()?;
+        if let Some(parent) = self.path.parent() {
+            ensure_private_directory(parent)?;
+        }
+        let lock = open_lock(&self.lock_path())?;
         match FileExt::try_lock_shared(&lock) {
-            Ok(()) => self.read_lease(lock).map(Some),
+            Ok(()) => Ok(Some(LocalModelConfigLease {
+                config: self.load_unlocked()?,
+                _lock: lock,
+            })),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(self.io(error)),
         }
     }
 
-    fn open_revision_lock(&self) -> Result<File, LocalModelConfigError> {
+    /// Load a validated snapshot and retain the shared revision lock until
+    /// the returned lease is dropped.
+    pub fn lease(&self) -> Result<LocalModelConfigLease, LocalModelConfigError> {
         if let Some(parent) = self.path.parent() {
             ensure_private_directory(parent)?;
         }
-        open_lock(&self.lock_path())
-    }
-
-    fn read_lease(&self, lock: File) -> Result<LocalModelConfigLease, LocalModelConfigError> {
+        let lock = open_lock(&self.lock_path())?;
+        lock.lock_shared().map_err(|source| self.io(source))?;
         let config = self.load_unlocked()?;
         Ok(LocalModelConfigLease {
             config,
@@ -562,7 +447,7 @@ impl LocalModelConfigStore {
             let binding_changed = current
                 .models
                 .get(name)
-                .is_none_or(|previous| !previous.binding_material_eq(definition));
+                .is_none_or(|previous| previous != &*definition);
             if binding_changed {
                 definition.binding_revision = definition.binding_revision.max(candidate.revision);
             }
@@ -658,59 +543,6 @@ impl LocalSecretStore {
         }
         ensure_private_directory(&self.root)?;
         write_new_private(&self.path(secret_id), value.as_bytes())
-    }
-
-    /// Load the owner-local key used to bind probe evidence to credential
-    /// material, creating it once during an explicit provider check. Status
-    /// reads must use [`Self::resolve_probe_fingerprint_key`] so they never
-    /// mutate local state just by displaying a model.
-    pub fn ensure_probe_fingerprint_key(
-        &self,
-    ) -> Result<Option<ResolvedLocalCredential>, LocalModelConfigError> {
-        let reference = LocalCredentialRef::ProtectedFile {
-            secret_id: PROBE_FINGERPRINT_KEY_ID.to_string(),
-        };
-        match self.resolve(&reference) {
-            Ok(Some(key)) => Ok(Some(key)),
-            Ok(None) => Err(LocalModelConfigError::CredentialUnavailable(
-                "probe fingerprint key reference resolved without key material".to_string(),
-            )),
-            Err(LocalModelConfigError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                let generated = uuid::Uuid::new_v4().simple().to_string();
-                match self.put(PROBE_FINGERPRINT_KEY_ID, &generated) {
-                    Ok(()) => self.resolve(&reference),
-                    Err(LocalModelConfigError::Io { source, .. })
-                        if source.kind() == std::io::ErrorKind::AlreadyExists =>
-                    {
-                        self.resolve(&reference)
-                    }
-                    Err(error) => Err(error),
-                }
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Read the owner-local probe key without creating it. A missing key means
-    /// previously persisted environment-backed evidence cannot be trusted and
-    /// must be shown as stale until the next explicit check recreates it.
-    pub fn resolve_probe_fingerprint_key(
-        &self,
-    ) -> Result<Option<ResolvedLocalCredential>, LocalModelConfigError> {
-        let reference = LocalCredentialRef::ProtectedFile {
-            secret_id: PROBE_FINGERPRINT_KEY_ID.to_string(),
-        };
-        match self.resolve(&reference) {
-            Ok(value) => Ok(value),
-            Err(LocalModelConfigError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
     }
 
     pub fn resolve(
@@ -978,6 +810,28 @@ fn validate_base_url(value: &str) -> Result<(), LocalModelConfigError> {
     Ok(())
 }
 
+/// Bound waits in blocking workers so a stalled external writer cannot prevent
+/// the async runtime from shutting down. Callers may retry a busy operation.
+pub(super) fn lock_bounded(file: &File, exclusive: bool) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let result = if exclusive {
+            FileExt::try_lock_exclusive(file)
+        } else {
+            FileExt::try_lock_shared(file)
+        };
+        match result {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(error);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(super) fn open_lock(path: &Path) -> Result<File, LocalModelConfigError> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
@@ -1144,7 +998,6 @@ mod tests {
             context_window: 128_000,
             max_output_tokens: 8_192,
             credential,
-            probe: LocalModelProbeState::default(),
         }
     }
 
@@ -1176,16 +1029,6 @@ mod tests {
     }
 
     #[test]
-    fn pre_probe_configurations_default_to_not_run_evidence() {
-        let legacy = r#"{"version":1,"revision":1,"models":{"work":{"protocol":"openai_compatible","base_url":"https://provider.example/v1","model":"coding-model","binding_revision":1,"context_window":128000,"max_output_tokens":8192,"credential":{"kind":"none"}}}}"#;
-        let config: LocalModelConfig = serde_json::from_str(legacy).expect("legacy config");
-        assert!(matches!(
-            config.models["work"].probe,
-            LocalModelProbeState::NotRun
-        ));
-    }
-
-    #[test]
     fn environment_credentials_are_attachment_scoped_and_secret_safe() {
         let reference = LocalCredentialRef::Environment {
             name: "WORK_LLM_API_KEY".to_string(),
@@ -1208,88 +1051,6 @@ mod tests {
             assert!(!debug.contains("terminal-secret"));
             assert!(debug.contains("present: true"));
         }
-    }
-
-    #[test]
-    fn credential_fingerprint_is_stable_and_does_not_reveal_material() {
-        let key = ResolvedLocalCredential::from_environment(
-            &LocalCredentialRef::Environment {
-                name: "ASTRA_PROBE_KEY".to_string(),
-            },
-            |_| Some("owner-local-hmac-key".to_string()),
-        )
-        .unwrap()
-        .unwrap();
-        let first = ResolvedLocalCredential::from_environment(
-            &LocalCredentialRef::Environment {
-                name: "WORK_LLM_API_KEY".to_string(),
-            },
-            |_| Some("first-terminal-secret".to_string()),
-        )
-        .unwrap()
-        .unwrap();
-        let same = ResolvedLocalCredential::from_environment(
-            &LocalCredentialRef::Environment {
-                name: "WORK_LLM_API_KEY".to_string(),
-            },
-            |_| Some("first-terminal-secret".to_string()),
-        )
-        .unwrap()
-        .unwrap();
-        let rotated = ResolvedLocalCredential::from_environment(
-            &LocalCredentialRef::Environment {
-                name: "WORK_LLM_API_KEY".to_string(),
-            },
-            |_| Some("rotated-terminal-secret".to_string()),
-        )
-        .unwrap()
-        .unwrap();
-
-        let first_fingerprint = first.fingerprint_with_key(&key);
-        assert_eq!(first_fingerprint, same.fingerprint_with_key(&key));
-        assert_ne!(first_fingerprint, rotated.fingerprint_with_key(&key));
-        assert!(!first_fingerprint.contains("first-terminal-secret"));
-        assert_ne!(
-            first_fingerprint,
-            ResolvedLocalCredential::no_credential_fingerprint()
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn probe_fingerprint_key_is_created_once_in_private_storage() {
-        let root = tempfile::tempdir().unwrap();
-        let store = LocalSecretStore::with_root(root.path().join("model-secrets"));
-        let first = store
-            .ensure_probe_fingerprint_key()
-            .unwrap()
-            .expect("supported platforms create a probe key");
-        let second = store
-            .resolve_probe_fingerprint_key()
-            .unwrap()
-            .expect("the key remains available");
-        assert_eq!(
-            first.expose_to_local_transport(),
-            second.expose_to_local_transport()
-        );
-        assert_eq!(first.expose_to_local_transport().len(), 32);
-        assert!(
-            root.path()
-                .join("model-secrets")
-                .join(PROBE_FINGERPRINT_KEY_ID)
-                .is_file()
-        );
-    }
-
-    #[test]
-    #[cfg(not(unix))]
-    fn probe_fingerprint_key_fails_closed_without_protected_storage() {
-        let root = tempfile::tempdir().unwrap();
-        let store = LocalSecretStore::with_root(root.path().join("model-secrets"));
-        assert!(matches!(
-            store.ensure_probe_fingerprint_key(),
-            Err(LocalModelConfigError::CredentialUnavailable(_))
-        ));
     }
 
     #[test]
@@ -1340,33 +1101,6 @@ mod tests {
         let recreated = store.replace(empty.revision, recreated).unwrap();
         assert!(recreated.models["work"].binding_revision > first.models["work"].binding_revision);
         assert!(recreated.revision >= recreated.models["work"].binding_revision);
-    }
-
-    #[test]
-    fn probe_evidence_does_not_change_provider_binding_revision() {
-        let root = tempfile::tempdir().unwrap();
-        let store = LocalModelConfigStore::with_path(root.path().join("models.json"));
-        let mut config = LocalModelConfig::default();
-        config
-            .models
-            .insert("work".into(), model(LocalCredentialRef::None));
-        let first = store.replace(0, config).unwrap();
-        let binding_revision = first.models["work"].binding_revision;
-        let mut with_probe = first.clone();
-        with_probe.models.get_mut("work").unwrap().probe = LocalModelProbeState::Passed {
-            checked_at_unix_ms: 1,
-            credential_fingerprint: Some(ResolvedLocalCredential::no_credential_fingerprint()),
-        };
-        let recorded = store.replace(first.revision, with_probe).unwrap();
-        assert_eq!(recorded.models["work"].binding_revision, binding_revision);
-        assert!(recorded.revision > first.revision);
-        assert!(matches!(
-            recorded.models["work"].probe,
-            LocalModelProbeState::Passed {
-                checked_at_unix_ms: 1,
-                credential_fingerprint: Some(_),
-            }
-        ));
     }
 
     #[test]

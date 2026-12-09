@@ -1,6 +1,6 @@
 use super::*;
 use crate::inference_connection::{InferenceConnection, MAX_PENDING_PROGRESS_FOR_TEST};
-use astra_credentials::{LocalInferenceProtocol, LocalModelDefinition, LocalModelProbeState};
+use astra_credentials::{LocalInferenceProtocol, LocalModelDefinition};
 use astra_server_types::edge_ws_protocol::{EdgeClientMessage, EdgeServerMessage};
 use std::sync::atomic::{AtomicBool, Ordering};
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -41,37 +41,26 @@ async fn concurrent_preparation_does_not_block_cancel_and_aborted_capacity_is_re
     let host = fixture.host.clone();
     let cancelled = first.clone();
     let cancel_task = tokio::spawn(async move { host.cancel(&cancelled).await });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if fixture
-                .host
-                .active
-                .lock()
-                .unwrap()
-                .get(first.attempt.attempt_id.as_str())
-                .unwrap()
-                .cancellation
-                .is_cancelled()
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), first_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        DispatchOutcome::NotStarted(RunnerInferenceStartEvidence::CancelledWithoutFence)
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), cancel_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        DispatchOutcome::NotStarted(RunnerInferenceStartEvidence::CancelledWithoutFence)
+    ));
+    assert_eq!(fixture.host.active_count().await, 1);
     second_task.abort();
     assert!(second_task.await.unwrap_err().is_cancelled());
-    assert_eq!(fixture.host.active_count().await, 1);
     drop(attachment);
-    assert!(matches!(
-        first_task.await.unwrap().unwrap(),
-        DispatchOutcome::NotStarted(RunnerInferenceStartEvidence::CancelledWithoutFence)
-    ));
-    assert!(matches!(
-        cancel_task.await.unwrap().unwrap(),
-        DispatchOutcome::NotStarted(RunnerInferenceStartEvidence::CancelledWithoutFence)
-    ));
     assert_eq!(fixture.host.active_count().await, 0);
     assert!(matches!(
         fixture
@@ -192,24 +181,11 @@ async fn worker_cancel_and_preview_progress_while_dispatch_preparation_is_paused
         })
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !fixture
-            .host
-            .active
-            .lock()
-            .unwrap()
-            .get(grant.attempt.attempt_id.as_str())
-            .unwrap()
-            .cancellation
-            .is_cancelled()
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    release.send(()).unwrap();
     let _terminal = fixture.terminal().await;
+    assert!(
+        release.send(()).is_err(),
+        "cancelled preparation was dropped"
+    );
     assert!(matches!(
         fixture.host.reconcile(&grant).await.unwrap(),
         DispatchOutcome::NotStarted(RunnerInferenceStartEvidence::CancelledWithoutFence)
@@ -235,9 +211,14 @@ async fn worker_ingress_signals_cancel_even_when_maintenance_waits_for_configura
         .unwrap();
     fs2::FileExt::lock_exclusive(&lock).unwrap();
     release.send(()).unwrap();
-    // The periodic publication/configuration poll now also waits for this
-    // lease. Cancellation ingress must remain independent of that actor.
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // Wait for publication to contend with this lease before cancelling.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.host.publication_gate.available_permits() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     worker
         .commands
         .send(EdgeServerMessage::InferenceCancel {
@@ -246,28 +227,15 @@ async fn worker_ingress_signals_cancel_even_when_maintenance_waits_for_configura
         })
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while !fixture
-            .host
-            .active
-            .lock()
-            .unwrap()
-            .get(grant.attempt.attempt_id.as_str())
-            .unwrap()
-            .cancellation
-            .is_cancelled()
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    drop(lock);
-    let _terminal = fixture.terminal().await;
+    // No-start evidence must be durable even while the writer remains locked.
+    let _terminal = tokio::time::timeout(Duration::from_secs(5), fixture.terminal())
+        .await
+        .unwrap();
     assert!(matches!(
         fixture.host.reconcile(&grant).await.unwrap(),
         DispatchOutcome::NotStarted(RunnerInferenceStartEvidence::CancelledWithoutFence)
     ));
+    drop(lock);
 }
 
 #[tokio::test]
@@ -468,40 +436,71 @@ fn reconnects_do_not_exhaust_blocking_pool_when_publication_is_stalled() {
 }
 
 #[test]
-fn external_config_writer_cannot_keep_a_stopped_runtime_alive() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let fixture = rt.block_on(Fixture::new("http://127.0.0.1:9"));
+fn held_configuration_lock_does_not_block_runtime_shutdown() {
+    let (lock_tx, lock_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (lock, directory, worker_available) = runtime.block_on(async {
+            let fixture = Fixture::new("http://127.0.0.1:9").await;
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(fixture.directory.path().join("models.json.lock"))
+                .unwrap();
+            fs2::FileExt::lock_exclusive(&lock).unwrap();
+            let host = fixture.host.clone();
+            tokio::spawn(async move { host.next_publication().await });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture.host.publication_gate.available_permits() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            // Queued after the publication read on the only blocking worker.
+            let worker_available =
+                tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| ()))
+                    .await
+                    .is_ok();
+            (lock, fixture.directory, worker_available)
+        });
+        lock_tx.send(lock).unwrap();
+        drop(runtime);
+        let _ = done_tx.send(worker_available);
+        drop(directory);
+    });
+    let lock = lock_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let finished = done_rx.recv_timeout(Duration::from_secs(5));
+    // Also releases a blocked legacy worker before joining on failure.
+    drop(lock);
+    thread.join().unwrap();
+    assert_eq!(
+        finished,
+        Ok(true),
+        "held local locks must not strand blocking workers"
+    );
+}
+
+#[tokio::test]
+async fn held_configuration_lock_returns_transient_capacity_and_recovers() {
+    let fixture = Fixture::new("http://127.0.0.1:9").await;
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(fixture.directory.path().join("models.json.lock"))
         .unwrap();
     fs2::FileExt::lock_exclusive(&lock).unwrap();
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let thread = std::thread::spawn(move || {
-        rt.block_on(async {
-            // Wait for a real attempted publication to return while the writer
-            // still owns the lock. Another publication is pending at shutdown.
-            assert!(matches!(
-                fixture.host.next_publication().await,
-                Err(InferenceHostError::BindingUnavailable)
-            ));
-            let host = fixture.host.clone();
-            tokio::spawn(async move { host.next_publication().await });
-            while fixture.host.publication_gate.available_permits() != 0 {
-                tokio::task::yield_now().await;
-            }
-        });
-        drop(rt);
-        done_tx.send(()).ok();
-    });
-    let result = done_rx.recv_timeout(Duration::from_secs(10));
+    let result = tokio::time::timeout(Duration::from_secs(5), fixture.host.bindings())
+        .await
+        .expect("lock contention must not stall publication");
+    assert!(matches!(result, Err(InferenceHostError::Capacity)));
     drop(lock);
-    thread.join().unwrap();
-    result.expect("runtime must stop before the external writer unlocks");
+    assert!(fixture.host.bindings().await.is_ok());
 }
 
 #[tokio::test]
@@ -604,7 +603,6 @@ impl Fixture {
                 context_window: 1024,
                 max_output_tokens: 64,
                 credential,
-                probe: LocalModelProbeState::default(),
             },
         );
         LocalModelConfigStore::with_path(models_path.clone())

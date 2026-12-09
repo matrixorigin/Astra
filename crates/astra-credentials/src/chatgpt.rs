@@ -3,12 +3,13 @@
 //! refresh across processes, while platform suspension preserves token custody.
 use std::{collections::BTreeMap, path::PathBuf};
 
+#[cfg(test)]
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::local_models::{
-    ensure_private_directory, open_lock, read_private_file, write_atomic_private,
+    ensure_private_directory, lock_bounded, open_lock, read_private_file, write_atomic_private,
 };
 
 pub mod protocol;
@@ -27,6 +28,8 @@ const REFRESH_LEASE_SECONDS: i64 = 30;
 pub enum Error {
     #[error("Device ChatGPT storage is unavailable")]
     Storage,
+    #[error("Device ChatGPT storage is busy; try again")]
+    Busy,
     #[error("Device ChatGPT storage has an invalid owner or format")]
     InvalidStorage,
     #[error("Device ChatGPT connection does not exist")]
@@ -45,6 +48,14 @@ pub enum Error {
     Inactive,
     #[error("Too many stored device ChatGPT registrations; reauthorize an existing connection")]
     Capacity,
+}
+
+fn lock_error(error: std::io::Error) -> Error {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        Error::Busy
+    } else {
+        Error::Storage
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -272,7 +283,7 @@ impl Store {
         ensure_private_directory(self.path.parent().ok_or(Error::Storage)?)
             .map_err(|_| Error::Storage)?;
         let lock = open_lock(&self.path.with_extension("lock")).map_err(|_| Error::Storage)?;
-        lock.lock_exclusive().map_err(|_| Error::Storage)?;
+        lock_bounded(&lock, true).map_err(lock_error)?;
         let mut state = self.load()?;
         let result = update(&mut state);
         let bytes = serde_json::to_vec(&state).map_err(|_| Error::Storage)?;
@@ -390,7 +401,7 @@ impl Store {
         token_version: u64,
     ) -> Result<ExecutionLease, Error> {
         let lock = open_lock(&self.path.with_extension("lock")).map_err(|_| Error::Storage)?;
-        FileExt::lock_shared(&lock).map_err(|_| Error::Storage)?;
+        lock_bounded(&lock, false).map_err(lock_error)?;
         let record = self
             .load()?
             .connections
@@ -687,6 +698,34 @@ mod tests {
         assert!(fixture.store.execution_lease(fixture.id, 1, 2).is_ok());
         fixture.store.disconnect(fixture.id).unwrap();
         assert!(fixture.store.execution_lease(fixture.id, 1, 2).is_err());
+    }
+
+    #[test]
+    fn credential_lock_contention_is_bounded_and_reports_busy() {
+        let fixture = Fixture::new();
+        let writer = open_lock(&fixture.store.path.with_extension("lock")).unwrap();
+        FileExt::lock_exclusive(&writer).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store = fixture.store.clone();
+        let id = fixture.id;
+        let lease_tx = tx.clone();
+        let lease = std::thread::spawn(move || {
+            lease_tx
+                .send(matches!(store.execution_lease(id, 1, 1), Err(Error::Busy)))
+                .unwrap();
+        });
+        let store = fixture.store.clone();
+        let mutation = std::thread::spawn(move || {
+            tx.send(matches!(store.host_id(), Err(Error::Busy)))
+                .unwrap();
+        });
+        let first = rx.recv_timeout(std::time::Duration::from_secs(10));
+        let second = rx.recv_timeout(std::time::Duration::from_secs(10));
+        drop(writer);
+        lease.join().unwrap();
+        mutation.join().unwrap();
+        assert_eq!((first, second), (Ok(true), Ok(true)));
+        assert!(fixture.store.execution_lease(fixture.id, 1, 1).is_ok());
     }
 
     #[test]

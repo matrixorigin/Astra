@@ -77,12 +77,16 @@ impl RunDeviceInference {
         )
         .await?
         .map_err(astra_services::models::device_admission_error)?;
-        if fresh.device_binding.as_ref() != Some(binding) {
+        let Some(fresh_binding) = fresh
+            .device_binding
+            .as_ref()
+            .filter(|fresh| fresh.same_model(binding))
+        else {
             return Err(responses::error(
                 astra_core::ErrorKind::InvalidRequest,
                 "device_binding_changed",
             ));
-        }
+        };
         if let Some(error) = self.authority.local_fence_error("device inference") {
             return Err(error);
         }
@@ -99,7 +103,16 @@ impl RunDeviceInference {
             .saturating_add(admission_started.elapsed());
         let phase = std::sync::atomic::AtomicU8::new(0);
         let result = self
-            .execute_attempt(prepared, cancel, callback, observer, budget, index, &phase)
+            .execute_attempt(
+                prepared,
+                cancel,
+                callback,
+                observer,
+                budget,
+                index,
+                &phase,
+                &fresh_binding.socket,
+            )
             .await;
         let mut terminal = match &result {
             Ok(result) => provider_attempt_terminal_from_result(result),
@@ -122,6 +135,7 @@ impl RunDeviceInference {
         budget: Option<Duration>,
         index: u32,
         phase: &std::sync::atomic::AtomicU8,
+        socket: &astra_services::runner_model_bindings::RunnerInferenceSocket,
     ) -> Result<LlmCallResult, astra_core::ClassifiedError> {
         use astra_services::inference_execution::runner as custody;
         use astra_services::inference_execution::runner_wait::RunnerReadiness;
@@ -200,9 +214,11 @@ impl RunDeviceInference {
         let mut preview = (callback.is_some()
             && prepared.route.inference_protocol == Some(LlmProviderProtocol::OpenAiResponses))
         .then(DevicePreview::default);
+        // Reuse a requested preview as a liveness hint; calls without preview
+        // must not pay for another relay handshake before provider dispatch.
         let mut progress = if preview.is_some() {
             try_device_preview(
-                crate::server::runner_preview::subscribe(&self.pool, &self.edges, plan.grant()),
+                crate::server::runner_preview::subscribe(&self.edges, plan.grant(), socket),
                 cancel,
                 remaining.saturating_sub(started.elapsed()),
             )
@@ -262,6 +278,14 @@ impl RunDeviceInference {
         let mut readiness = reservation
             .subscribe(&grant.attempt, (!rolling).then_some(initial_deadline))
             .map_err(service_error)?;
+        let relay_lifetime = progress
+            .as_ref()
+            .map(|_| tokio_util::sync::CancellationToken::new());
+        if let Some(lifetime) = &relay_lifetime {
+            self.edges
+                .runner_continuation_waiters
+                .note_relay(&grant.attempt, lifetime.clone());
+        }
         self.edges
             .notify_runner_inference(&self.user_id, grant.attempt.binding.runner_id.as_str());
         // A grant can cross the socket before its acknowledgement. Never retry
@@ -304,13 +328,19 @@ impl RunDeviceInference {
                                 && batch.validate_wire_bounds().is_ok() => {
                                 if let (Some(preview), Some(callback)) = (preview.as_mut(), callback.as_deref_mut()) {
                                     preview.observe(&batch.events, callback);
-                                    if preview.stopped { progress = None; }
+                                    if preview.stopped {
+                                        progress = None;
+                                        if let Some(lifetime) = &relay_lifetime { lifetime.cancel(); }
+                                        self.edges.runner_continuation_waiters.notify();
+                                    }
                                 }
                             }
                             _ => {
                                 // A gap/closed ring stops provisional display;
                                 // the terminal replays the undisplayed suffix.
                                 progress = None;
+                                if let Some(lifetime) = &relay_lifetime { lifetime.cancel(); }
+                                self.edges.runner_continuation_waiters.notify();
                                 if let (Some(preview), Some(callback)) = (preview.as_mut(), callback.as_deref_mut()) {
                                     preview.interrupt(callback);
                                 }
@@ -1541,6 +1571,10 @@ mod tests {
             user_id: "owner".into(),
             publication_revision: 1,
             process_boot_nonce: id("boot"),
+            socket: astra_services::runner_model_bindings::RunnerInferenceSocket {
+                connection_id: "synthetic-socket".into(),
+                relay_origin: None,
+            },
             definition: RunnerInferenceBindingDefinition {
                 identity: RunnerInferenceBindingIdentity {
                     runner_id: id("runner"),

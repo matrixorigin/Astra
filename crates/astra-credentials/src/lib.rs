@@ -18,7 +18,7 @@ pub use local_model_scope::LocalModelScope;
 pub use local_models::{
     LOCAL_MODELS_FILE_VERSION, LocalChatgptModel, LocalCredentialRef, LocalInferenceProtocol,
     LocalModelConfig, LocalModelConfigError, LocalModelConfigLease, LocalModelConfigStore,
-    LocalModelDefinition, LocalModelProbeState, LocalSecretStore, ResolvedLocalCredential,
+    LocalModelDefinition, LocalSecretStore, ResolvedLocalCredential,
 };
 
 #[derive(Debug, Error)]
