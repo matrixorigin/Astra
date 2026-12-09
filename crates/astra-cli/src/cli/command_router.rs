@@ -40,7 +40,6 @@ use crate::cli::skill_catalog::{
 };
 use crate::cli::slash::slash_bug::handle_bug_command;
 use crate::cli::slash::slash_debug::handle_debug_command;
-use crate::cli::slash::slash_memory::handle_memory_domain_command;
 use crate::cli::slash::{slash_agent, slash_telemetry};
 use crate::cli::stream::streaming_types::StreamResult;
 use crate::cli::workspace_inspection::{handle_grep_command, handle_review_command};
@@ -389,7 +388,7 @@ async fn fresh_access_token_or_error(
 }
 
 fn repl_bridge_command_requires_access_token(slash_cmd: &str) -> bool {
-    matches!(slash_cmd, "/memory" | "/plan" | "/review" | "/grep")
+    matches!(slash_cmd, "/plan" | "/review" | "/grep")
 }
 
 async fn repl_bridge_access_token(
@@ -1153,9 +1152,6 @@ async fn execute_repl_bridge_command_impl(
 
     match slash_cmd {
         "/telemetry" => slash_telemetry::handle_telemetry_command(arg, &state),
-        "/memory" => {
-            handle_memory_domain_command("/memory", arg, api, &mut state, token.as_deref()).await?
-        }
         "/plan" => {
             crate::cli::slash::slash_plan::handle_plan_command(
                 arg,
@@ -1427,7 +1423,7 @@ mod token_refresh_error_tests {
 
     #[test]
     fn repl_bridge_auth_policy_matches_command_capabilities() {
-        for command in ["/memory", "/plan", "/review", "/grep"] {
+        for command in ["/plan", "/review", "/grep"] {
             assert!(
                 repl_bridge_command_requires_access_token(command),
                 "{command} needs cloud auth or delegation wiring and must fail fast"
@@ -1449,7 +1445,7 @@ mod token_refresh_error_tests {
         let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
         let missing_profile = Some("__missing_repl_bridge_auth_test_profile__");
 
-        let err = repl_bridge_access_token("/memory", &api, missing_profile)
+        let err = repl_bridge_access_token("/review", &api, missing_profile)
             .await
             .unwrap_err();
         assert!(
@@ -2317,18 +2313,6 @@ async fn execute_cli_command_impl(
         }
 
         Some(Command::Memory(args)) => {
-            use crate::cli::cli_config::cli_args::MemorySubcommand;
-            if let Some(MemorySubcommand::Search(search)) = &args.command {
-                return execute_repl_bridge_command(
-                    "/memory",
-                    &format!("search {}", search.query.join(" ")),
-                    profile.as_deref(),
-                    global_model.as_deref(),
-                    api,
-                    cli_context,
-                )
-                .await;
-            }
             try_silent_auth(api, profile.as_deref()).await;
             let token = fresh_access_token_or_error(api, profile.as_deref()).await?;
             crate::cli::slash::slash_memory::execute_memory_command(api, &token, args.command)

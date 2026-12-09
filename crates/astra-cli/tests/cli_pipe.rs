@@ -4,21 +4,34 @@ mod device_login;
 
 #[tokio::test]
 async fn memory_commands_report_full_details_and_search_failure_to_the_caller() {
-    use wiremock::matchers::{header, method, path};
+    use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     let server = MockServer::start().await;
     let home = tempfile::tempdir().unwrap();
-    let run = |args: &[&str]| {
+    let run = |args: &[&str], token: Option<&str>| {
         let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
+        let label = args.join(" ");
         cmd.env_clear()
             .current_dir(home.path())
             .env("HOME", home.path())
             .env("ASTRA_API_URL", server.uri())
-            .env("ASTRA_ACCESS_TOKEN", "memory-command-test")
-            .env("ASTRA_DISABLE_AUTO_UPGRADE", "1")
-            .args(["memory"])
+            .env("TOKIO_WORKER_THREADS", "2")
+            .kill_on_drop(true)
+            .args([
+                "--settings",
+                r#"{"memory":{"retrieval_top_k":7}}"#,
+                "memory",
+            ])
             .args(args);
-        async move { cmd.output().await.unwrap() }
+        if let Some(token) = token {
+            cmd.env("ASTRA_ACCESS_TOKEN", token);
+        }
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+                .await
+                .unwrap_or_else(|_| panic!("memory {label} timed out"))
+                .unwrap()
+        }
     };
     let content = format!("{}last line", "first lines\n".repeat(20));
     Mock::given(method("GET"))
@@ -28,23 +41,64 @@ async fn memory_commands_report_full_details_and_search_failure_to_the_caller() 
             ResponseTemplate::new(200)
                 .set_body_json(serde_json::json!({"memory_id":"fixture","content":content})),
         )
-        .expect(1)
         .mount(&server)
         .await;
-    let show = run(&["show", "fixture"]).await;
+    let show = run(&["show", "fixture"], Some("memory-command-test")).await;
     assert!(show.status.success());
     assert!(String::from_utf8_lossy(&show.stderr).contains("last line"));
 
     Mock::given(method("POST"))
         .and(path("/memory/search"))
         .and(header("authorization", "Bearer memory-command-test"))
-        .respond_with(ResponseTemplate::new(503))
-        .expect(1)
+        .and(body_json(
+            serde_json::json!({"query":"two words","top_k":7}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"id":"full-memory-id","content":"a visible memory"}
+        ])))
         .mount(&server)
         .await;
-    let search = run(&["search", "fixture"]).await;
+    let search = run(&["search", "two", "words"], Some("memory-command-test")).await;
+    assert!(search.status.success());
+    assert!(String::from_utf8_lossy(&search.stderr).contains("full-memory-id"));
+
+    Mock::given(method("POST"))
+        .and(path("/memory/search"))
+        .and(header("authorization", "Bearer memory-command-test"))
+        .and(body_json(serde_json::json!({"query":"fixture","top_k":7})))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let search = run(&["search", "fixture"], Some("memory-command-test")).await;
     assert!(!search.status.success());
     assert!(String::from_utf8_lossy(&search.stderr).contains("Memory search failed"));
+    let unauthenticated = run(&["search", "fixture"], None).await;
+    assert!(!unauthenticated.status.success());
+    assert!(
+        String::from_utf8_lossy(&unauthenticated.stderr)
+            .contains("Unable to obtain a valid access token")
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.url.path() != "/skills"),
+        "one-shot memory commands must not load the skill catalog"
+    );
+    let searches: Vec<serde_json::Value> = requests
+        .iter()
+        .filter(|request| {
+            request.method.as_str() == "POST" && request.url.path() == "/memory/search"
+        })
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    assert_eq!(
+        searches,
+        [
+            serde_json::json!({"query":"two words","top_k":7}),
+            serde_json::json!({"query":"fixture","top_k":7}),
+        ]
+    );
 }
 
 #[tokio::test]

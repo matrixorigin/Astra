@@ -189,7 +189,12 @@ pub(crate) async fn execute_memory_command(
             }
             eprintln!("{}", confirmed_memory_purge_notice(&body, &args.memory_id)?);
         }
-        MemorySubcommand::Search(_) => unreachable!("search uses the interactive search handler"),
+        MemorySubcommand::Search(args) => {
+            let top_k = astra_config::runtime_config::RuntimeConfig::load()
+                .memory
+                .retrieval_top_k;
+            search_memories(api, token, &args.query.join(" "), top_k).await?;
+        }
     }
     Ok(())
 }
