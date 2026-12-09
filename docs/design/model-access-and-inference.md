@@ -422,9 +422,9 @@ Once the Run is settled and its complete request diagnostics are compacted or
 expired, their existing retention transaction releases the exact request and
 response custody references. The ordinary artifact retention deadline and any
 independent citations still apply. Retention requires an unambiguous terminal or
-no-start fact and the grant's exact owner, scope, attempt and request-artifact
-identity; the stored grant remains on the physical attempt. Other grant fields
-are not needed to release those references. Incomplete or inconsistent custody
+no-start fact, a decodable grant matching the persisted attempt and scope, and
+the same artifact identities derived by the request and terminal writers. The
+stored grant remains on the physical attempt. Incomplete or inconsistent custody
 evidence remains pinned without blocking later reclaimable diagnostics.
 
 An authenticated terminal ACK follows Server's durable custody commit, so the

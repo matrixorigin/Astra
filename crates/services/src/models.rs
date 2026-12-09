@@ -4393,6 +4393,47 @@ impl DatabaseModelService {
         .map_err(internal_error)
     }
 
+    async fn uc_user_model_catalog(
+        &self,
+        user_id: &str,
+        subject: &str,
+    ) -> Result<UserModelCatalog, (StatusCode, Json<ErrorResponse>)> {
+        let mut catalog = self.genesis_catalog(subject).await?;
+        let device = self.device_catalog(user_id, subject).await;
+        let device_inventory_unavailable = device.is_none();
+        catalog.items.extend(device.into_iter().flatten());
+        Ok(UserModelCatalog {
+            items: catalog.items,
+            default_offering_id: catalog.default_offering_id,
+            allows_deployment: false,
+            device_inventory_unavailable,
+        })
+    }
+
+    async fn admit_uc_offerings(
+        &self,
+        user_id: &str,
+        subject: &str,
+        offering_ids: &[String],
+        catalog: Option<&genesis::GenesisCatalog>,
+    ) -> Result<Vec<AdmittedModelExecution>, (StatusCode, Json<ErrorResponse>)> {
+        let mut admitted = Vec::with_capacity(offering_ids.len());
+        let mut fetched = None;
+        for id in offering_ids {
+            let execution = if id.starts_with("runner-") {
+                self.admit_device(user_id, id).await?
+            } else {
+                let authorized = match catalog.or(fetched.as_ref()) {
+                    Some(existing) => existing,
+                    None => fetched.insert(self.genesis_catalog(subject).await?),
+                };
+                self.admit_genesis_from_catalog(authorized, id)?
+            };
+            admitted.push(execution);
+        }
+        Ok(admitted)
+    }
+
     async fn admit_row_model_offerings(
         &self,
         user_id: &str,
@@ -4573,18 +4614,7 @@ impl ModelService for DatabaseModelService {
         user_id: String,
     ) -> Result<UserModelCatalog, (StatusCode, Json<ErrorResponse>)> {
         if let Some(subject) = self.uc_subject(&user_id).await? {
-            let mut catalog = self.genesis_catalog(&subject).await?;
-            let device = self.device_catalog(&user_id, &subject).await;
-            let device_inventory_unavailable = device.is_none();
-            if let Some(items) = device {
-                catalog.items.extend(items);
-            }
-            return Ok(UserModelCatalog {
-                items: catalog.items,
-                default_offering_id: catalog.default_offering_id,
-                allows_deployment: false,
-                device_inventory_unavailable,
-            });
+            return self.uc_user_model_catalog(&user_id, &subject).await;
         }
 
         // `list_models` historically performed this lookup internally, and
@@ -5332,19 +5362,19 @@ impl ModelService for DatabaseModelService {
         if offering_ids.is_empty() {
             return Ok(Vec::new());
         }
+        if offering_ids.iter().any(|id| !id.starts_with("runner-"))
+            && let Some(subject) = self.uc_subject(&user_id).await?
+        {
+            return self
+                .admit_uc_offerings(&user_id, &subject, &offering_ids, None)
+                .await;
+        }
         if offering_ids.iter().any(|id| id.starts_with("runner-")) {
             let mut admitted = Vec::with_capacity(offering_ids.len());
             for offering in offering_ids {
                 admitted.push(self.admit_model_offering(user_id.clone(), offering).await?);
             }
             return Ok(admitted);
-        }
-        if let Some(subject) = self.uc_subject(&user_id).await? {
-            let catalog = self.genesis_catalog(&subject).await?;
-            return offering_ids
-                .iter()
-                .map(|offering_id| self.admit_genesis_from_catalog(&catalog, offering_id))
-                .collect();
         }
         self.admit_row_model_offerings(&user_id, &offering_ids)
             .await
@@ -5387,16 +5417,26 @@ impl ModelService for DatabaseModelService {
             validate_model_selector_admissions(&selectors, &offering_ids, None, &admitted)?;
             return Ok(admitted);
         }
-        if self.uc_subject(&user_id).await?.is_some() {
-            let catalog = self.user_model_catalog(user_id.clone()).await?;
-            let offering_ids = resolve_model_selector_offerings(&selectors, &catalog.items)?;
+        if let Some(subject) = self.uc_subject(&user_id).await? {
+            let catalog = self.genesis_catalog(&subject).await?;
+            let device = self
+                .device_catalog(&user_id, &subject)
+                .await
+                .unwrap_or_default();
+            let mut visible = std::borrow::Cow::Borrowed(&catalog.items);
+            if !device.is_empty() {
+                visible.to_mut().extend(device);
+            }
+            let offering_ids = resolve_model_selector_offerings(&selectors, &visible)?;
+            validate_model_admission_batch(&offering_ids)
+                .map_err(model_offering_resolution_error_response)?;
             let admitted = self
-                .admit_model_offerings(user_id.clone(), offering_ids.clone())
+                .admit_uc_offerings(&user_id, &subject, &offering_ids, Some(&catalog))
                 .await?;
             validate_model_selector_admissions(
                 &selectors,
                 &offering_ids,
-                Some(&catalog.items),
+                Some(&visible),
                 &admitted,
             )?;
             return Ok(admitted);
@@ -5571,8 +5611,8 @@ impl ModelService for DatabaseModelService {
         user_id: String,
         is_admin: bool,
     ) -> Result<Vec<ModelListItem>, (StatusCode, Json<ErrorResponse>)> {
-        if self.uc_subject(&user_id).await?.is_some() {
-            return Ok(self.user_model_catalog(user_id).await?.items);
+        if let Some(subject) = self.uc_subject(&user_id).await? {
+            return Ok(self.uc_user_model_catalog(&user_id, &subject).await?.items);
         }
         let deployment_allowed = is_admin || self.allows_deployment_models(user_id.clone()).await?;
         self.list_models_with_deployment_access(user_id, is_admin, deployment_allowed)

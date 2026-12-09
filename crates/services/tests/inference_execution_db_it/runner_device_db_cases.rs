@@ -266,6 +266,30 @@ async fn test_model_service(
 
 #[tokio::test]
 #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn configured_organization_model_uses_one_authorized_catalog_snapshot() {
+    let (shared, settings) = common::setup_pool_and_settings().await;
+    let user = Uuid::new_v4().to_string();
+    let (models, authority, _server) = test_model_service(&shared, settings, &user).await;
+    let admitted = models
+        .admit_model_selectors(
+            user,
+            vec![astra_turn_types::ModelSelector::ConfiguredName {
+                model_name: "fixture-org".into(),
+                source: None,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(admitted[0].model_name, "fixture-org");
+    assert_eq!(
+        authority.pat_calls.load(Ordering::SeqCst),
+        1,
+        "one Genesis authorization supplies both name resolution and execution material"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
 async fn healthy_device_skips_dispatch_recovery_only_on_its_observing_socket() {
     let (shared, settings) = common::setup_pool_and_settings().await;
     let user = Uuid::new_v4().to_string();
@@ -1070,26 +1094,57 @@ async fn device_attempt_has_one_run_owner_and_replayable_custody() {
         .bind(terminal_hash).bind(&user).bind(grant.attempt.attempt_id.as_str()).execute(shared.get()).await.unwrap();
     let persisted_grant: String = sqlx::query_scalar("SELECT runner_grant_json FROM inference_provider_attempts WHERE user_id=? AND attempt_id=?")
         .bind(&user).bind(grant.attempt.attempt_id.as_str()).fetch_one(shared.get()).await.unwrap();
-    sqlx::query("UPDATE inference_provider_attempts SET runner_grant_json='{}' WHERE user_id=? AND attempt_id=?")
-        .bind(&user).bind(grant.attempt.attempt_id.as_str()).execute(shared.get()).await.unwrap();
-    let mut cursor = Default::default();
-    while astra_services::model_request_context::expire_model_request_context_events(
-        &shared,
-        1000,
-        &mut cursor,
-    )
-    .await
-    .unwrap()
-    .more
-    {}
-    assert_eq!(
-        context_rows().fetch_one(shared.get()).await.unwrap(),
-        2,
-        "corrupt custody identity must not discard diagnostics or references"
-    );
-    assert_eq!(custody_refs().fetch_one(shared.get()).await.unwrap(), 3);
-    sqlx::query("UPDATE inference_provider_attempts SET runner_grant_json=? WHERE user_id=? AND attempt_id=?")
-        .bind(persisted_grant).bind(&user).bind(grant.attempt.attempt_id.as_str()).execute(shared.get()).await.unwrap();
+    let response_id: String = sqlx::query_scalar("SELECT runner_response_artifact_id FROM inference_provider_attempts WHERE user_id=? AND attempt_id=?")
+        .bind(&user).bind(grant.attempt.attempt_id.as_str()).fetch_one(shared.get()).await.unwrap();
+    let reference_ids =
+        || {
+            sqlx::query_scalar::<_, String>(
+        "SELECT artifact_id FROM session_artifact_references WHERE user_id=? AND session_id=?
+         AND reference_kind='invocation_ledger' AND reference_id=? ORDER BY artifact_id"
+    ).bind(&user).bind(&session).bind(grant.attempt.attempt_id.as_str())
+        };
+    let mut expected_ids = vec![
+        unrelated.clone(),
+        response_id.clone(),
+        grant.attempt.request.artifact_id.as_str().to_owned(),
+    ];
+    expected_ids.sort();
+    let mut wrong_request: serde_json::Value = serde_json::from_str(&persisted_grant).unwrap();
+    wrong_request["attempt"]["request"]["artifact_id"] = serde_json::json!(unrelated);
+    let mut incomplete = wrong_request.clone();
+    incomplete["attempt"]["request"]
+        .as_object_mut()
+        .unwrap()
+        .remove("sha256");
+    let mut wrong_digest: serde_json::Value = serde_json::from_str(&persisted_grant).unwrap();
+    wrong_digest["attempt"]["request"]["sha256"] = serde_json::json!("0".repeat(64));
+    for (stored, response) in [
+        (incomplete.to_string(), &response_id),
+        (wrong_request.to_string(), &response_id),
+        (wrong_digest.to_string(), &response_id),
+        (persisted_grant.clone(), &unrelated),
+    ] {
+        sqlx::query("UPDATE inference_provider_attempts SET runner_grant_json=?, runner_response_artifact_id=? WHERE user_id=? AND attempt_id=?")
+            .bind(stored).bind(response).bind(&user).bind(grant.attempt.attempt_id.as_str())
+            .execute(shared.get()).await.unwrap();
+        let mut cursor = Default::default();
+        while astra_services::model_request_context::expire_model_request_context_events(
+            &shared,
+            1000,
+            &mut cursor,
+        )
+        .await
+        .unwrap()
+        .more
+        {}
+        assert_eq!(
+            reference_ids().fetch_all(shared.get()).await.unwrap(),
+            expected_ids
+        );
+        assert_eq!(context_rows().fetch_one(shared.get()).await.unwrap(), 2);
+    }
+    sqlx::query("UPDATE inference_provider_attempts SET runner_grant_json=?, runner_response_artifact_id=? WHERE user_id=? AND attempt_id=?")
+        .bind(persisted_grant).bind(response_id).bind(&user).bind(grant.attempt.attempt_id.as_str()).execute(shared.get()).await.unwrap();
     let mut cursor = Default::default();
     while astra_services::model_request_context::expire_model_request_context_events(
         &shared,
@@ -1105,11 +1160,80 @@ async fn device_attempt_has_one_run_owner_and_replayable_custody() {
         0,
         "settled Run diagnostics can expire"
     );
-    assert_eq!(custody_refs().fetch_one(shared.get()).await.unwrap(), 1);
+    assert_eq!(
+        reference_ids().fetch_all(shared.get()).await.unwrap(),
+        [unrelated]
+    );
     let citation: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_artifact_references WHERE user_id = ? AND session_id = ? AND artifact_id = ? AND reference_kind = 'citation'")
         .bind(&user).bind(&session).bind(grant.attempt.request.artifact_id.as_str())
         .fetch_one(shared.get()).await.unwrap();
     assert_eq!(citation, 1, "independent artifact references remain pinned");
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn settled_no_start_releases_only_the_original_request_reference() {
+    let (shared, _) = common::setup_pool_and_settings().await;
+    let user = Uuid::new_v4().to_string();
+    let session = Uuid::new_v4().to_string();
+    let run = Uuid::new_v4().to_string();
+    let (connection, binding) = runner_fixture(&shared, &user).await;
+    native_run(&shared, &user, &session, &run, "synthetic-uc-session").await;
+    let (_, plan) = dispatch_plan(&user, &session, &run, &binding);
+    let grant = admit_runner_provider_attempt_dispatch(&shared, &plan)
+        .await
+        .unwrap();
+    record_runner_start_evidence(
+        &shared,
+        &connection,
+        &grant,
+        RunnerInferenceStartEvidence::RejectedWithoutFence,
+    )
+    .await
+    .unwrap();
+    let attempt = grant.attempt.attempt_id.as_str();
+    // Supply settled diagnostics at the retention boundary without fabricating a provider response.
+    let pool = shared.get();
+    sqlx::query("UPDATE inference_provider_attempts SET status='cancelled', terminal_fingerprint=REPEAT('a',64) WHERE user_id=? AND attempt_id=?")
+        .bind(&user).bind(attempt).execute(pool).await.unwrap();
+    sqlx::query("UPDATE agent_runs SET status='completed' WHERE user_id=? AND run_id=?")
+        .bind(&user)
+        .bind(&run)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO model_request_context_events (event_id,user_id,attempt_id,invocation_id,session_id,run_id,event_stage,terminal_status,event_json)
+        SELECT ?,user_id,attempt_id,invocation_id,session_id,run_id,'terminal','cancelled','{}' FROM model_request_context_events
+        WHERE user_id=? AND attempt_id=? AND event_stage='accepted'")
+        .bind(Uuid::new_v4().to_string()).bind(&user).bind(attempt).execute(pool).await.unwrap();
+    sqlx::query("UPDATE model_request_context_events SET created_at=DATE_SUB(NOW(6),INTERVAL 31 DAY) WHERE user_id=?").bind(&user).execute(pool).await.unwrap();
+    let refs = || {
+        sqlx::query_scalar::<_, String>("SELECT artifact_id FROM session_artifact_references WHERE user_id=? AND reference_id=? AND reference_kind='invocation_ledger'").bind(&user).bind(attempt)
+    };
+    assert_eq!(
+        refs().fetch_all(pool).await.unwrap(),
+        [grant.attempt.request.artifact_id.as_str()]
+    );
+    let mut cursor = Default::default();
+    while astra_services::model_request_context::expire_model_request_context_events(
+        &shared,
+        1000,
+        &mut cursor,
+    )
+    .await
+    .unwrap()
+    .more
+    {}
+    assert!(refs().fetch_all(pool).await.unwrap().is_empty());
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM model_request_context_events WHERE user_id=? AND attempt_id=?",
+    )
+    .bind(&user)
+    .bind(attempt)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining, 0);
 }
 
 #[tokio::test]

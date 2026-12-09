@@ -1150,61 +1150,28 @@ async fn exercise_context_compaction(with_retained_page: bool) {
         FROM model_request_context_events
         WHERE user_id=? AND session_id=? AND invocation_id=? AND event_stage='accepted' AND attempt_id<>?")
         .bind(&user).bind(&session).bind(fixture_plan.invocation_id()).bind(fixture_attempt.attempt_id()).execute(pool).await.unwrap();
-    let eligible_device = format!("{session}-0384");
-    let no_start_device = format!("{session}-0385");
     if with_retained_page {
-        // Retained unknown, conflicting and malformed device custody must not
-        // occupy the entire compaction page ahead of unrelated settled pairs.
+        // A JSON array containing the owner is not the scalar owner. Put a
+        // complete page of these before healthy rows, mixed with other types.
         sqlx::query("UPDATE inference_provider_attempts SET
-            runner_grant_json = IF(attempt_id >= ?,
-                CAST(JSON_OBJECT('attempt', JSON_OBJECT('user_id', user_id, 'attempt_id', attempt_id, 'invocation_id', invocation_id,
-                    'scope', JSON_OBJECT('kind', 'run', 'session_id', session_id, 'run_id', run_id),
-                    'request', JSON_OBJECT('artifact_id', 'synthetic-request'))) AS CHAR),
-                IF(attempt_id < ?, '{}', '{')),
-            runner_terminal_conflict = IF(attempt_id >= ? AND attempt_id < ?, TRUE, FALSE),
-            runner_terminal_hash = IF(attempt_id >= ? AND attempt_id < ?, NULL, REPEAT('a',64)),
-            runner_response_artifact_id = IF(attempt_id >= ? AND attempt_id < ?, NULL, 'synthetic-response')
-            WHERE user_id=? AND session_id=? AND invocation_id=? AND attempt_id >= ? AND attempt_id < ?")
-            .bind(format!("{session}-0256")).bind(format!("{session}-0128"))
-            .bind(format!("{session}-0320")).bind(format!("{session}-0384"))
-            .bind(format!("{session}-0256")).bind(format!("{session}-0320"))
-            .bind(format!("{session}-0256")).bind(format!("{session}-0320"))
-            .bind(&user).bind(&session).bind(fixture_plan.invocation_id()).bind(format!("{session}-0000"))
-            .bind(format!("{session}-0384"))
-            .execute(pool).await.unwrap();
-        sqlx::query(
-            "UPDATE inference_provider_attempts SET
-            runner_grant_json = CAST(JSON_OBJECT('attempt', JSON_OBJECT('user_id', user_id,
-                'attempt_id', attempt_id, 'invocation_id', invocation_id,
+            runner_grant_json = CAST(JSON_OBJECT('attempt', JSON_OBJECT(
+                'user_id', JSON_ARRAY(user_id, 'other'), 'attempt_id', attempt_id,
+                'invocation_id', invocation_id,
                 'scope', JSON_OBJECT('kind', 'run', 'session_id', session_id, 'run_id', run_id),
-                'request', JSON_OBJECT('artifact_id', IF(attempt_id=?, 'synthetic-no-start', 'synthetic-request')))) AS CHAR),
-            runner_terminal_hash = IF(attempt_id=?, NULL, REPEAT('a',64)),
-            runner_no_start_evidence = IF(attempt_id=?, 'rejected_without_fence', NULL),
-            runner_response_artifact_id = IF(attempt_id=?, NULL, 'synthetic-response')
-            WHERE user_id=? AND attempt_id IN (?, ?)",
-        )
-        .bind(&no_start_device)
-        .bind(&no_start_device)
-        .bind(&no_start_device)
-        .bind(&no_start_device)
-        .bind(&user)
-        .bind(&eligible_device)
-        .bind(&no_start_device)
-        .execute(pool)
-        .await
-        .unwrap();
-        for artifact in ["synthetic-request", "synthetic-response", "independent"] {
-            sqlx::query("INSERT INTO session_artifacts (user_id, session_id, artifact_id, artifact_kind, source, content_json) VALUES (?, ?, ?, 'test', 'other', '{}')")
-                .bind(&user).bind(&session).bind(artifact).execute(pool).await.unwrap();
-            sqlx::query("INSERT INTO session_artifact_references (user_id, session_id, artifact_id, reference_kind, reference_id) VALUES (?, ?, ?, 'invocation_ledger', ?)")
-                .bind(&user).bind(&session).bind(artifact).bind(&eligible_device).execute(pool).await.unwrap();
-        }
-        sqlx::query("INSERT INTO session_artifact_references (user_id, session_id, artifact_id, reference_kind, reference_id) VALUES (?, ?, 'synthetic-request', 'citation', 'independent-citation')")
-            .bind(&user).bind(&session).execute(pool).await.unwrap();
-        sqlx::query("INSERT INTO session_artifacts (user_id, session_id, artifact_id, artifact_kind, source, content_json) VALUES (?, ?, 'synthetic-no-start', 'test', 'other', '{}')")
-            .bind(&user).bind(&session).execute(pool).await.unwrap();
-        sqlx::query("INSERT INTO session_artifact_references (user_id, session_id, artifact_id, reference_kind, reference_id) VALUES (?, ?, 'synthetic-no-start', 'invocation_ledger', ?)")
-            .bind(&user).bind(&session).bind(&no_start_device).execute(pool).await.unwrap();
+                'request', JSON_OBJECT('artifact_id', 'synthetic-request'))) AS CHAR),
+            runner_terminal_hash = REPEAT('a',64), runner_response_artifact_id = 'synthetic-response'
+            WHERE user_id=? AND session_id=? AND invocation_id=? AND attempt_id >= ? AND attempt_id < ?")
+            .bind(&user).bind(&session).bind(fixture_plan.invocation_id())
+            .bind(format!("{session}-0000")).bind(format!("{session}-0256"))
+            .execute(pool).await.unwrap();
+        sqlx::query("UPDATE inference_provider_attempts SET
+            runner_grant_json = IF(attempt_id < ?, '{', '{}'),
+            runner_terminal_conflict = IF(attempt_id < ?, TRUE, FALSE)
+            WHERE user_id=? AND session_id=? AND invocation_id=? AND attempt_id >= ? AND attempt_id < ?")
+            .bind(format!("{session}-0320")).bind(format!("{session}-0320"))
+            .bind(&user).bind(&session).bind(fixture_plan.invocation_id())
+            .bind(format!("{session}-0256")).bind(format!("{session}-0384"))
+            .execute(pool).await.unwrap();
     }
     for (round, expected) in [(0, 2048_i64), (1, 1538)] {
         let plan = plan_inference_invocation(run_input(
@@ -1256,17 +1223,6 @@ async fn exercise_context_compaction(with_retained_page: bool) {
             .map(|i| format!("{session}-{i:04}"))
             .collect::<Vec<_>>()
     );
-    if with_retained_page {
-        let remaining_refs: Vec<String> = sqlx::query_scalar("SELECT artifact_id FROM session_artifact_references WHERE user_id=? AND session_id=? AND reference_kind='invocation_ledger' AND reference_id=?")
-            .bind(&user).bind(&session).bind(&eligible_device).fetch_all(pool).await.unwrap();
-        assert_eq!(remaining_refs, ["independent"]);
-        let no_start_refs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_artifact_references WHERE user_id=? AND session_id=? AND reference_kind='invocation_ledger' AND reference_id=?")
-            .bind(&user).bind(&session).bind(&no_start_device).fetch_one(pool).await.unwrap();
-        assert_eq!(no_start_refs, 0, "no-start releases the request reference");
-        let citation: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_artifact_references WHERE user_id=? AND session_id=? AND artifact_id='synthetic-request' AND reference_kind='citation'")
-            .bind(&user).bind(&session).fetch_one(pool).await.unwrap();
-        assert_eq!(citation, 1, "independent citations remain pinned");
-    }
     let split: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM (SELECT attempt_id FROM model_request_context_events WHERE user_id = ? AND session_id = ? GROUP BY attempt_id HAVING COUNT(*) <> 2) AS incomplete")
         .bind(&user).bind(&session).fetch_one(pool).await.unwrap();
     assert_eq!(split, 0, "compaction never splits a complete pair");

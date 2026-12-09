@@ -662,6 +662,17 @@ fn digest(bytes: &[u8]) -> RunnerInferenceDigest {
         .expect("SHA-256 is lowercase hexadecimal")
 }
 
+pub(crate) fn runner_request_artifact_id(attempt_id: &str) -> String {
+    hash_identity("rreq", &[attempt_id])
+}
+
+pub(crate) fn runner_response_artifact_id(
+    attempt_id: &str,
+    terminal: &RunnerInferenceDigest,
+) -> String {
+    hash_identity("rresp", &[attempt_id, terminal.as_str()])
+}
+
 fn artifact_reference(id: String, bytes: &[u8]) -> ServiceResult<RunnerInferenceArtifactReference> {
     if bytes.is_empty() || bytes.len() > MAX_CUSTODY_BYTES {
         return Err(ServiceError::invalid(
@@ -741,7 +752,7 @@ pub fn plan_runner_provider_attempt_dispatch(
         input.request_context,
     );
     let request_ref = artifact_reference(
-        hash_identity("rreq", &[attempt.attempt_id()]),
+        runner_request_artifact_id(attempt.attempt_id()),
         request.as_bytes(),
     )?;
     let grant = RunnerInferenceDispatchGrant {
@@ -1071,10 +1082,7 @@ pub async fn take_runner_terminal_custody(
         });
     }
     let reference = artifact_reference(
-        hash_identity(
-            "rresp",
-            &[identity.attempt_id.as_str(), terminal_hash.as_str()],
-        ),
+        runner_response_artifact_id(identity.attempt_id.as_str(), terminal_hash),
         response.as_bytes(),
     )?;
     let record = artifact_record(identity, &reference, "runner_inference_response", response)?;
