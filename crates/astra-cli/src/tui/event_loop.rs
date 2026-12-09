@@ -1318,6 +1318,10 @@ enum MemoryReadEffect {
         session_id: String,
         result: Box<Result<MemorySessionSurface, String>>,
     },
+    List {
+        args: crate::cli::cli_config::cli_args::MemoryListArgs,
+        result: Result<astra_thin_client::MemoryListPage, String>,
+    },
     Search {
         query: String,
         stats_view: bool,
@@ -2232,6 +2236,21 @@ fn dispatch_slash_background_read(
                         result: Box::new(result),
                     })
                 }
+                slash_dispatch::MemoryReadRequest::List { api, profile, args } => {
+                    let token = crate::cli::session::session_runtime::fresh_access_token(
+                        &api,
+                        profile.as_deref(),
+                    )
+                    .await;
+                    let result = match token {
+                        Some(token) => crate::cli::slash::slash_memory::load_memory_list(
+                            &api, &token, &args,
+                        )
+                        .await,
+                        None => Err("Not logged in. Use /login.".to_string()),
+                    };
+                    SlashBackgroundReadEffect::Memory(MemoryReadEffect::List { args, result })
+                }
                 slash_dispatch::MemoryReadRequest::Search {
                     api,
                     profile,
@@ -2346,6 +2365,18 @@ fn apply_memory_read_effect(
                 ));
             }
         },
+        MemoryReadEffect::List { args, result } => match result {
+            Ok(page) => show_memory_browser(
+                page.items,
+                None,
+                Some((args, page.next_cursor)),
+                bottom_pane,
+                chat_widget,
+            ),
+            Err(error) => {
+                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error))
+            }
+        },
         MemoryReadEffect::Search {
             query,
             stats_view,
@@ -2372,85 +2403,117 @@ fn apply_memory_read_effect(
                 ));
             }
             Ok(memories) => {
-                let mut hidden_session_entries = 0usize;
-                let entries: Vec<_> = memories
-                    .iter()
-                    .filter_map(|memory| {
-                        let content = memory
-                            .get("content")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("?");
-                        if crate::cli::slash::slash_memory::is_session_proto(content) {
-                            hidden_session_entries += 1;
-                            return None;
-                        }
-                        let id = memory
-                            .get("memory_id")
-                            .or_else(|| memory.get("id"))
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("");
-                        let short_id = &id[..id.len().min(8)];
-                        (!id.is_empty()).then(|| {
-                            (
-                                crate::tui::bottom_pane::list_selection_view::SelectionItem {
-                                    name: crate::cli::slash::slash_memory::format_memory_entry_line(
-                                        memory,
-                                    ),
-                                    description: Some(format!("id:{short_id}")),
-                                    is_current: false,
-                                },
-                                crate::tui::bottom_pane::view::ViewResult::Memory(
-                                    crate::tui::bottom_pane::view::MemorySelection {
-                                        memory_id: id.to_string(),
-                                        content: content.to_string(),
-                                    },
-                                ),
-                            )
-                        })
-                    })
-                    .collect();
-                let (items, results): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
-                if items.is_empty() {
-                    let mut message = "No non-session memories found.".to_string();
-                    if hidden_session_entries > 0 {
-                        message.push_str(" Use /memory session to view session state.");
-                    }
-                    chat_widget
-                        .commit_concurrent_system(history_cell::system::SystemCell::info(message));
-                    return;
-                }
-                let header = format!(
-                    "Memory — {} result{} for: {}{}",
-                    items.len(),
-                    if items.len() == 1 { "" } else { "s" },
-                    query,
-                    if hidden_session_entries > 0 {
-                        format!(
-                            " ({hidden_session_entries} session entr{} hidden)",
-                            if hidden_session_entries == 1 {
-                                "y"
-                            } else {
-                                "ies"
-                            }
-                        )
-                    } else {
-                        String::new()
-                    }
-                );
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
-                    "Opened memory browser",
-                ));
-                bottom_pane.push_view(Box::new(
-                    crate::tui::bottom_pane::list_selection_view::ListSelectionView::new(
-                        items,
-                        Some(header),
-                    )
-                    .with_results(results)
-                    .with_footer_hint("↑↓ select · Enter open · Esc close · Type to filter"),
-                ));
+                show_memory_browser(memories, Some(&query), None, bottom_pane, chat_widget)
             }
         },
     }
+}
+
+fn show_memory_browser(
+    memories: Vec<serde_json::Value>,
+    query: Option<&str>,
+    page: Option<(
+        crate::cli::cli_config::cli_args::MemoryListArgs,
+        Option<String>,
+    )>,
+    bottom_pane: &mut BottomPane,
+    chat_widget: &mut chat_widget::ChatWidget,
+) {
+    use crate::tui::bottom_pane::list_selection_view::{ListSelectionView, SelectionItem};
+    use crate::tui::bottom_pane::view::{MemorySelection, ViewResult};
+
+    let mut hidden = 0usize;
+    let mut items = Vec::new();
+    let mut results = Vec::new();
+    let reopen = page
+        .as_ref()
+        .map(|(args, _)| memory_list_command(args, args.cursor.as_deref()))
+        .unwrap_or_else(|| "/memory".into());
+    for memory in &memories {
+        let content = memory
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("?");
+        if crate::cli::slash::slash_memory::is_session_proto(content) {
+            hidden += 1;
+            continue;
+        }
+        let Some(id) = crate::cli::slash::slash_memory::memory_result_id(memory) else {
+            chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(
+                "Memory service returned a record without an ID",
+            ));
+            return;
+        };
+        items.push(SelectionItem {
+            name: crate::cli::slash::slash_memory::format_memory_entry_line(memory),
+            description: Some(format!("id:{}", id.chars().take(8).collect::<String>())),
+            is_current: false,
+        });
+        results.push(ViewResult::Memory(MemorySelection {
+            memory_id: id.to_string(),
+            content: content.to_string(),
+            reopen: reopen.clone(),
+        }));
+    }
+    let visible = items.len();
+    if let Some((args, Some(cursor))) = page {
+        items.push(SelectionItem {
+            name: "Next page".to_string(),
+            description: Some("Prepare the next page command; press Enter to load".to_string()),
+            is_current: false,
+        });
+        results.push(ViewResult::InsertCommand(memory_list_command(
+            &args,
+            Some(&cursor),
+        )));
+    }
+    if items.is_empty() {
+        let message = if hidden > 0 {
+            "No non-session memories found. Use /memory session to view session state."
+        } else {
+            "No memories found."
+        };
+        chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(message));
+        return;
+    }
+    let mut header = format!(
+        "Memory — {visible} result{}",
+        if visible == 1 { "" } else { "s" }
+    );
+    if let Some(query) = query {
+        header.push_str(&format!(" for: {query}"));
+    }
+    if hidden > 0 {
+        header.push_str(&format!(
+            " ({hidden} session entr{} hidden)",
+            if hidden == 1 { "y" } else { "ies" }
+        ));
+    }
+    chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
+        "Opened memory browser",
+    ));
+    bottom_pane.push_view(Box::new(
+        ListSelectionView::new(items, Some(header))
+            .with_results(results)
+            .with_footer_hint(
+                "↑↓ select · Enter open or prepare next · Esc close · Type to filter",
+            ),
+    ));
+}
+
+fn memory_list_command(
+    args: &crate::cli::cli_config::cli_args::MemoryListArgs,
+    cursor: Option<&str>,
+) -> String {
+    let mut command = "/memory list".to_string();
+    if let Some(memory_type) = &args.memory_type {
+        command.push_str(&format!(" --type {}", shell_words::quote(memory_type)));
+    }
+    command.push_str(&format!(" --limit {}", args.limit));
+    if let Some(cursor) = cursor {
+        command.push_str(&format!(" --cursor {}", shell_words::quote(cursor)));
+    }
+    command
 }
 
 fn apply_slash_background_read_effect(
@@ -31082,6 +31145,77 @@ mod tests {
                 ..
             }) if text == "Opened memory browser"
         ));
+    }
+
+    #[test]
+    fn memory_list_can_continue_when_the_page_only_contains_session_records() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut bottom_pane = BottomPane::new();
+        let mut widget = chat_widget::ChatWidget::new("session-memory");
+        let args = crate::cli::cli_config::cli_args::MemoryListArgs {
+            memory_type: Some("working".into()),
+            limit: 2,
+            cursor: None,
+        };
+        apply_memory_read_effect(
+            MemoryReadEffect::List {
+                args: args.clone(),
+                result: Ok(astra_thin_client::MemoryListPage {
+                    items: vec![
+                        serde_json::json!({"memory_id":"session", "content":"[@session/active] hidden"}),
+                    ],
+                    next_cursor: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                }),
+            },
+            &mut bottom_pane,
+            &mut widget,
+        );
+        let rendered = render_bottom_pane_text(&bottom_pane, 100, 12);
+        assert!(rendered.contains("Next page"), "{rendered}");
+        assert!(rendered.contains("1 session entry hidden"), "{rendered}");
+        let BottomPaneAction::ViewCompleted {
+            result: Some(result),
+            ..
+        } = bottom_pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("next page must produce a command")
+        };
+        let crate::tui::bottom_pane::view::ViewResult::InsertCommand(command) = result else {
+            panic!("next page must prepare a list command")
+        };
+        assert_eq!(
+            command,
+            "/memory list --type working --limit 2 --cursor aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+
+        apply_memory_read_effect(
+            MemoryReadEffect::List {
+                args: crate::cli::cli_config::cli_args::MemoryListArgs {
+                    cursor: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                    ..args
+                },
+                result: Ok(astra_thin_client::MemoryListPage {
+                    items: vec![
+                        serde_json::json!({"memory_id":"older", "memory_type":"working", "content":"older user memory"}),
+                    ],
+                    next_cursor: None,
+                }),
+            },
+            &mut bottom_pane,
+            &mut widget,
+        );
+        let rendered = render_bottom_pane_text(&bottom_pane, 100, 12);
+        assert!(rendered.contains("older user memory"), "{rendered}");
+        assert!(!rendered.contains("Next page"), "{rendered}");
+        let BottomPaneAction::ViewCompleted {
+            result: Some(crate::tui::bottom_pane::view::ViewResult::Memory(memory)),
+            ..
+        } = bottom_pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("memory must open its details")
+        };
+        assert_eq!(memory.reopen, command);
     }
 
     #[test]

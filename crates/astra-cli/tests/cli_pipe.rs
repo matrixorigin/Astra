@@ -167,7 +167,37 @@ async fn memory_list_can_continue_past_hidden_session_records() {
             assert!(!text.contains("More memories"), "{text}");
         }
     }
-    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    for (limit, status, expected) in [("500", 200, "smaller --limit"), ("499", 401, "401")] {
+        Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .and(query_param("limit", limit))
+            .respond_with(ResponseTemplate::new(status).set_body_string(
+                "x".repeat(astra_server_types::MEMORY_LIST_MAX_RESPONSE_BYTES + 1),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
+        cmd.env_clear()
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("ASTRA_API_URL", server.uri())
+            .env("ASTRA_ACCESS_TOKEN", "fixture-token")
+            .env("TOKIO_WORKER_THREADS", "2")
+            .args(["memory", "list", "--limit", limit])
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+            .await
+            .expect("oversized memory response timed out")
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(expected), "{error}");
+        if status != 200 {
+            assert!(!error.contains("smaller --limit"), "{error}");
+        }
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
 }
 
 #[tokio::test]

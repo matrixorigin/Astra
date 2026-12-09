@@ -568,7 +568,7 @@ pub(crate) enum MemorySubcommand {
     Forget(MemoryForgetArgs),
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MemoryListArgs {
     /// Filter to a single memory_type (profile / semantic / procedural /
     /// episodic / working). When omitted, all types are listed.
@@ -580,6 +580,16 @@ pub(crate) struct MemoryListArgs {
     /// Continue from the cursor returned by a previous list request.
     #[arg(long)]
     pub cursor: Option<String>,
+}
+
+impl Default for MemoryListArgs {
+    fn default() -> Self {
+        Self {
+            memory_type: None,
+            limit: DEFAULT_MEMORY_LIST_LIMIT,
+            cursor: None,
+        }
+    }
 }
 
 #[derive(Args, Debug)]

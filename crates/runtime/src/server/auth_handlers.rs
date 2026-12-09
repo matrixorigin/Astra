@@ -707,10 +707,7 @@ async fn forward_memoria_with_authority(
     .await
     .map_err(|error| format!("Memoria request failed: {error}"))?;
     let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|error| format!("Memoria response read error: {error}"))?;
+    let text = crate::app_state::read_memoria_response(response, &method, endpoint, &body).await?;
     if !status.is_success() {
         let bounded: String = text.chars().take(4096).collect();
         return Err(format!("Memoria error {status}: {bounded}"));

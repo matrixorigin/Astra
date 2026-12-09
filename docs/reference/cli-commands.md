@@ -33,10 +33,14 @@ separate in parentheses.
 `astra memory list` shows up to 20 recent records, newest first, with their
 full IDs. Use `--type` to select a memory type and `--limit` to request
 1–500 records. When a next cursor is shown, pass it with `--cursor` and the same
-filters to view the next page. List and search hide internal session snapshots and report how many
-were hidden in the returned results. Listing uses the authenticated Astra Server's `/memory/list`
-endpoint. Upgrade the Server when installing the CLI version with this
-endpoint.
+filters to view the next page. The TUI `/memory list` uses the same options and
+results; select **Next page**, then submit the prepared command. List and search
+hide internal session snapshots and report how many were hidden.
+
+Each list response is limited to 4 MiB. If a page is too large, retry with a
+smaller `--limit`; if `--limit 1` still fails, one record exceeds the limit.
+Listing uses the authenticated Astra Server's `/memory/list` endpoint. Upgrade
+the Server when installing the CLI version with this endpoint.
 
 `astra memory search <query>` finds relevant memories and prints full IDs. A successful
 search may have zero matches. A failed search exits with a nonzero status. Use

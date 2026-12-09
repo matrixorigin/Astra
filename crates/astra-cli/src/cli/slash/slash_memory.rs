@@ -5,7 +5,6 @@ use astra_services::session_artifact_store::SessionArtifactStore;
 use crossterm::style::Stylize;
 
 pub(crate) const MEMORY_BROWSE_QUERY: &str = "memory knowledge fact preference plan task note";
-pub(crate) const MEMORY_BROWSE_TOP_K: usize = 50;
 pub(crate) const MEMORY_STATS_TOP_K: usize = 200;
 const SESSION_MEMORY_STATUS_TAIL_LIMIT: usize = 128;
 
@@ -88,31 +87,10 @@ pub(crate) async fn execute_memory_command(
     token: &str,
     command: Option<crate::cli::cli_config::cli_args::MemorySubcommand>,
 ) -> Result<(), String> {
-    use crate::cli::cli_config::cli_args::{
-        DEFAULT_MEMORY_LIST_LIMIT, MemoryListArgs, MemorySubcommand,
-    };
-    match command.unwrap_or(MemorySubcommand::List(MemoryListArgs {
-        memory_type: None,
-        limit: DEFAULT_MEMORY_LIST_LIMIT,
-        cursor: None,
-    })) {
+    use crate::cli::cli_config::cli_args::{MemoryListArgs, MemorySubcommand};
+    match command.unwrap_or(MemorySubcommand::List(MemoryListArgs::default())) {
         MemorySubcommand::List(args) => {
-            #[derive(serde::Deserialize)]
-            struct MemoryPage {
-                items: Vec<serde_json::Value>,
-                next_cursor: Option<String>,
-            }
-            let body = api
-                .get_memory_list_text(
-                    token,
-                    args.limit,
-                    args.memory_type.as_deref(),
-                    args.cursor.as_deref(),
-                )
-                .await
-                .map_err(|e| format!("Memory list failed: {}", map_thin_err(e)))?;
-            let page: MemoryPage = serde_json::from_str(&body)
-                .map_err(|e| format!("Invalid memory list response: {e}"))?;
+            let page = load_memory_list(api, token, &args).await?;
             eprintln!(
                 "{}",
                 format_visible_memories(&page.items, "No memories found.")?
@@ -172,6 +150,26 @@ pub(crate) async fn execute_memory_command(
         }
     }
     Ok(())
+}
+
+pub(crate) async fn load_memory_list(
+    api: &astra_thin_client::ThinClient,
+    token: &str,
+    args: &crate::cli::cli_config::cli_args::MemoryListArgs,
+) -> Result<astra_thin_client::MemoryListPage, String> {
+    api.get_memory_list(
+        token,
+        args.limit,
+        args.memory_type.as_deref(),
+        args.cursor.as_deref(),
+    )
+    .await
+    .map_err(|error| match error {
+        astra_thin_client::ThinClientError::ResponseTooLarge { .. } => {
+            astra_server_types::MEMORY_LIST_TOO_LARGE.to_string()
+        }
+        error => format!("Memory list failed: {}", map_thin_err(error)),
+    })
 }
 
 pub(crate) fn format_session_memory_response(

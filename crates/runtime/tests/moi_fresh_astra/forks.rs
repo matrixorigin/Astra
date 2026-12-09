@@ -1993,9 +1993,10 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
                 "metadata":{"original":"private stored contents"}
             }))).into_response()
         }).get(move |headers: HeaderMap, axum::extract::Query(query): axum::extract::Query<std::collections::BTreeMap<String, String>>| {
+            let oversized = query.get("memory_type").is_some_and(|value| value == "oversized");
             let mut expected = std::collections::BTreeMap::from([
                 ("limit".to_owned(), "3".to_owned()),
-                ("memory_type".to_owned(), "semantic".to_owned()),
+                ("memory_type".to_owned(), if oversized { "oversized" } else { "semantic" }.to_owned()),
             ]);
             let next_cursor = if query.contains_key("cursor") {
                 expected.insert("cursor".to_owned(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned());
@@ -2005,7 +2006,13 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
             };
             assert_eq!(query, expected);
             memory_list_owner.send(headers["x-user-id"].to_str().unwrap().to_owned()).unwrap();
-            async move { Json(json!({"items":[{"memory_id":"listed-memory"}],"next_cursor":next_cursor})) }
+            async move {
+                if oversized {
+                    Json(json!({"items":[{"memory_id":"large", "extra_metadata": "x".repeat(astra_server_types::MEMORY_LIST_MAX_RESPONSE_BYTES)}],"next_cursor":null}))
+                } else {
+                    Json(json!({"items":[{"memory_id":"listed-memory"}],"next_cursor":next_cursor}))
+                }
+            }
         }))
         .route("/v1/memories/purge", route_post(|| async {
             (StatusCode::ACCEPTED, Json(json!({"purged":1})))
@@ -2436,6 +2443,24 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(management_owners.try_recv().is_err());
+    let (status, large) = response(
+        &app,
+        edge_request(
+            "GET",
+            "/memory/list?limit=3&memory_type=oversized",
+            "",
+            "moi-contract-workspace",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{large}");
+    assert!(
+        large["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("smaller --limit")
+    );
+    assert_eq!(management_owners.try_recv().unwrap(), first_owner);
     let (status, _) = response(
         &app,
         call("/memory/reflect", "{}", "moi-contract-workspace"),
