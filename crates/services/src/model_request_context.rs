@@ -141,13 +141,55 @@ async fn prune_context_attempts(
     if keys.is_empty() {
         return Ok(0);
     }
-    lock_provider_attempts_for_context_expiry_query(keys)
+    let locked = lock_provider_attempts_for_context_expiry_query(keys)
         .build()
         .fetch_all(&mut *connection)
         .await?;
     let eligible = eligible_context_attempts(connection, keys, cutoff).await?;
     if eligible.is_empty() {
         return Ok(0);
+    }
+    // Reuse the settlement decision under the same locks. Only these two
+    // payloads belong to device inference; all other references retain their
+    // original owners. The generic artifact sweeper still enforces retention.
+    let eligible_keys: BTreeSet<_> = eligible
+        .iter()
+        .map(|(u, a)| (u.as_str(), a.as_str()))
+        .collect();
+    let mut release = QueryBuilder::<MySql>::new(
+        "DELETE FROM session_artifact_references WHERE reference_kind = 'invocation_ledger' AND (",
+    );
+    let mut has_payloads = false;
+    for row in &locked {
+        let Some(response) = row.try_get::<Option<String>, _>("settled_runner_response")? else {
+            continue;
+        };
+        let user: String = row.try_get("user_id")?;
+        let attempt: String = row.try_get("attempt_id")?;
+        if !eligible_keys.contains(&(user.as_str(), attempt.as_str())) {
+            continue;
+        }
+        let session: String = row.try_get("session_id")?;
+        let request = crate::inference_execution::runner::request_artifact_id(&attempt);
+        if has_payloads {
+            release.push(" OR ");
+        }
+        release
+            .push("(user_id = ")
+            .push_bind(user)
+            .push(" AND session_id = ")
+            .push_bind(session)
+            .push(" AND reference_id = ")
+            .push_bind(attempt)
+            .push(" AND artifact_id IN (")
+            .push_bind(request)
+            .push(", ")
+            .push_bind(response)
+            .push("))");
+        has_payloads = true;
+    }
+    if has_payloads {
+        release.push(")").build().execute(&mut *connection).await?;
     }
     mark_provider_attempt_context_expired_query(&eligible)
         .build()
@@ -178,7 +220,10 @@ fn lock_provider_attempts_for_context_expiry_query(
     attempt_keys: &[(String, String)],
 ) -> QueryBuilder<MySql> {
     let mut query = QueryBuilder::<MySql>::new(
-        "SELECT user_id, attempt_id FROM inference_provider_attempts WHERE ",
+        "SELECT user_id, attempt_id, session_id,
+        IF(runner_id IS NOT NULL AND runner_terminal_hash IS NOT NULL AND runner_terminal_conflict = FALSE
+           AND status IN ('succeeded','failed','cancelled'), runner_response_artifact_id, NULL) AS settled_runner_response
+        FROM inference_provider_attempts WHERE ",
     );
     for (index, (user_id, attempt_id)) in attempt_keys.iter().enumerate() {
         if index > 0 {

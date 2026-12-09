@@ -27,7 +27,9 @@ const MAX_CONNECTION_TRANSFERS: usize = RUNNER_INFERENCE_MAX_TRANSFERS;
 const MAX_CONNECTION_PROGRESS_ATTEMPTS: usize = 128;
 // Global request/response body reservation; queued chunks add at most the
 // bounded transport channel window. No unbounded per-connection body inventory.
-static TRANSFER_KIB: Semaphore = Semaphore::const_new(64 * 1024);
+static REQUEST_KIB: Semaphore = Semaphore::const_new(32 * 1024);
+static RESPONSE_KIB: Semaphore = Semaphore::const_new(30 * 1024);
+static SMALL_RESPONSE_KIB: Semaphore = Semaphore::const_new(2 * 1024);
 
 struct ResponseAssembly {
     header: RunnerInferenceTerminalTransfer,
@@ -103,7 +105,11 @@ fn valid_response(response: &RunnerInferenceResponse, terminal: InferenceTermina
 }
 
 impl ResponseAssembly {
-    fn new(header: RunnerInferenceTerminalTransfer) -> Result<Self, RunnerInferenceRejection> {
+    fn reserve<'a>(
+        header: &RunnerInferenceTerminalTransfer,
+        normal: &'a Semaphore,
+        small: &'a Semaphore,
+    ) -> Result<SemaphorePermit<'a>, RunnerInferenceRejection> {
         header
             .terminal
             .validate_wire_bounds()
@@ -112,16 +118,28 @@ impl ResponseAssembly {
         if size > RUNNER_INFERENCE_ARTIFACT_BYTES {
             return Err(RunnerInferenceRejection::CapacityUnavailable);
         }
-        let reservation = TRANSFER_KIB
-            .try_acquire_many(size.div_ceil(1024) as u32)
-            .map_err(|_| RunnerInferenceRejection::CapacityUnavailable)?;
-        Ok(Self {
+        let kib = size.div_ceil(1024) as u32;
+        normal
+            .try_acquire_many(kib)
+            .or_else(|error| {
+                if size <= WINDOW_BYTES {
+                    small.try_acquire_many(kib)
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(|_| RunnerInferenceRejection::CapacityUnavailable)
+    }
+
+    fn new(header: RunnerInferenceTerminalTransfer, reservation: SemaphorePermit<'static>) -> Self {
+        let size = header.response_bytes.get() as usize;
+        Self {
             header,
             bytes: Vec::with_capacity(size),
             credited_through: size.min(WINDOW_BYTES),
             updated: tokio::time::Instant::now(),
             _reservation: reservation,
-        })
+        }
     }
 
     fn append(
@@ -595,31 +613,33 @@ async fn handle_message(
                     }
                 });
             }
-            let result = if transfers.len() >= MAX_CONNECTION_TRANSFERS {
+            let reservation = if transfers.len() >= MAX_CONNECTION_TRANSFERS {
                 Err(RunnerInferenceRejection::CapacityUnavailable)
             } else {
-                validate_runner_terminal_attempt(db, connection, &transfer.attempt)
-                    .await
-                    .map_err(|error| rejection(&error))
+                ResponseAssembly::reserve(&transfer, &RESPONSE_KIB, &SMALL_RESPONSE_KIB)
             };
-            if let Err(reason) = result {
+            let permit = match reservation {
+                Ok(permit) => permit,
+                Err(reason) => {
+                    return Some(EdgeServerMessage::InferenceRejected {
+                        attempt_id: Some(id),
+                        reason,
+                    });
+                }
+            };
+            if let Err(error) =
+                validate_runner_terminal_attempt(db, connection, &transfer.attempt).await
+            {
                 return Some(
-                    terminal_rejection(db, connection, generation, &transfer, reason).await,
+                    terminal_rejection(db, connection, generation, &transfer, rejection(&error))
+                        .await,
                 );
             }
-            let result = ResponseAssembly::new(*transfer);
-            Some(match result {
-                Ok(mut assembly) => {
-                    pool.close_runner_inference_progress(&assembly.header.attempt);
-                    let credit = assembly.credit(generation);
-                    transfers.insert(id, assembly);
-                    credit
-                }
-                Err(reason) => EdgeServerMessage::InferenceRejected {
-                    attempt_id: Some(id),
-                    reason,
-                },
-            })
+            let mut assembly = ResponseAssembly::new(*transfer, permit);
+            pool.close_runner_inference_progress(&assembly.header.attempt);
+            let credit = assembly.credit(generation);
+            transfers.insert(id, assembly);
+            Some(credit)
         }
         EdgeClientMessage::InferenceResponseChunk {
             attempt_id, chunk, ..
@@ -786,7 +806,7 @@ async fn schedule_deliveries(
             && requests.len() + admissions.len() < MAX_CONNECTION_TRANSFERS
             && !requests.contains_key(&grant.attempt.attempt_id)
         {
-            TRANSFER_KIB
+            REQUEST_KIB
                 .try_acquire_many((size as usize).div_ceil(1024) as u32)
                 .ok()
         } else {
@@ -937,6 +957,23 @@ mod tests {
     }
 
     #[test]
+    fn saturated_large_transfers_leave_room_for_small_terminals() {
+        let normal = Semaphore::new(RUNNER_INFERENCE_ARTIFACT_BYTES.div_ceil(1024));
+        let small = Semaphore::new(2);
+        let large = header(RUNNER_INFERENCE_ARTIFACT_BYTES);
+        let tiny = header(64);
+        let held = ResponseAssembly::reserve(&large, &normal, &small).unwrap();
+        assert!(ResponseAssembly::reserve(&large, &normal, &small).is_err());
+        let a = ResponseAssembly::reserve(&tiny, &normal, &small).unwrap();
+        let _b = ResponseAssembly::reserve(&tiny, &normal, &small).unwrap();
+        assert!(ResponseAssembly::reserve(&tiny, &normal, &small).is_err());
+        drop(a);
+        assert!(ResponseAssembly::reserve(&tiny, &normal, &small).is_ok());
+        drop(held);
+        assert!(ResponseAssembly::reserve(&large, &normal, &small).is_ok());
+    }
+
+    #[test]
     fn response_custody_rejects_inconsistent_http_evidence() {
         let mut response = RunnerInferenceResponse {
             events: vec![],
@@ -999,7 +1036,10 @@ mod tests {
 
     #[test]
     fn runner_response_assembly_rejects_gaps_conflicting_duplicates_and_uncredited_bytes() {
-        let mut assembly = ResponseAssembly::new(header(WINDOW_BYTES + 1)).unwrap();
+        let transfer = header(WINDOW_BYTES + 1);
+        let permit =
+            ResponseAssembly::reserve(&transfer, &RESPONSE_KIB, &SMALL_RESPONSE_KIB).unwrap();
+        let mut assembly = ResponseAssembly::new(transfer, permit);
         assert!(!assembly.append(&chunk(0, "a")).unwrap());
         assert!(
             !assembly.append(&chunk(0, "a")).unwrap(),
@@ -1033,7 +1073,14 @@ mod tests {
         );
         assert!(assembly.append(&chunk(WINDOW_BYTES, "z")).unwrap());
         assert_eq!(assembly.bytes.len(), WINDOW_BYTES + 1);
-        assert!(ResponseAssembly::new(header(RUNNER_INFERENCE_ARTIFACT_BYTES + 1)).is_err());
+        assert!(
+            ResponseAssembly::reserve(
+                &header(RUNNER_INFERENCE_ARTIFACT_BYTES + 1),
+                &RESPONSE_KIB,
+                &SMALL_RESPONSE_KIB
+            )
+            .is_err()
+        );
     }
 
     #[test]

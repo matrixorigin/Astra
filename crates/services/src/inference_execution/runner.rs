@@ -93,7 +93,7 @@ pub fn require_runner_purpose(purpose: InferencePurpose) -> ServiceResult<()> {
     Ok(())
 }
 
-/// Authorize a terminal-transfer header before reserving any body capacity.
+/// Authorize a terminal-transfer header before allocating a body or issuing credit.
 /// Reconnect generation is checked by registry ownership, not stored as attempt
 /// authority; historical matching attempts remain eligible for custody replay.
 pub async fn validate_runner_terminal_attempt(
@@ -662,6 +662,10 @@ fn digest(bytes: &[u8]) -> RunnerInferenceDigest {
         .expect("SHA-256 is lowercase hexadecimal")
 }
 
+pub(crate) fn request_artifact_id(attempt_id: &str) -> String {
+    hash_identity("rreq", &[attempt_id])
+}
+
 fn artifact_reference(id: String, bytes: &[u8]) -> ServiceResult<RunnerInferenceArtifactReference> {
     if bytes.is_empty() || bytes.len() > MAX_CUSTODY_BYTES {
         return Err(ServiceError::invalid(
@@ -741,7 +745,7 @@ pub fn plan_runner_provider_attempt_dispatch(
         input.request_context,
     );
     let request_ref = artifact_reference(
-        hash_identity("rreq", &[attempt.attempt_id()]),
+        request_artifact_id(attempt.attempt_id()),
         request.as_bytes(),
     )?;
     let grant = RunnerInferenceDispatchGrant {
@@ -1501,25 +1505,29 @@ pub async fn pending_runner_owners(
     socket_pool_id: &str,
     after: Option<&(String, String)>,
 ) -> ServiceResult<Vec<(String, String)>> {
-    // MatrixOne 4.2.9 otherwise scans all Runner registrations on each tick,
-    // including registrations owned by unrelated Servers.
+    // MatrixOne 4.2.9 uses the range index with bound endpoints, but scans
+    // history when NOW() is inside the range expression. Use database time
+    // so a Server clock skew cannot delay recovery.
+    let cutoff: String =
+        sqlx::query_scalar("SELECT CAST(DATE_SUB(NOW(6), INTERVAL 60 SECOND) AS CHAR)")
+            .fetch_one(pool.get())
+            .await
+            .map_err(persistence)?;
     let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
         "SELECT DISTINCT attempt.runner_id, attempt.user_id
-         FROM inference_provider_attempts attempt
+         FROM inference_provider_attempts attempt FORCE INDEX (idx_inference_runner_recovery_page)
          JOIN edge_agent_registry registry FORCE INDEX (idx_inference_pool_runner) ON registry.user_id = attempt.user_id
            AND registry.edge_agent_id = attempt.runner_id
            AND registry.inference_journal_id = attempt.runner_journal_id
            AND registry.inference_edge_id = registry.edge_id
-         WHERE attempt.runner_recovery_pending = 1 AND registry.registration_state = 1
+         WHERE attempt.runner_recovery_observed_at BETWEEN '1970-01-01' AND ",
+    );
+    query.push_bind(cutoff).push(
+        " AND registry.registration_state = 1
            AND registry.last_heartbeat_at > DATE_SUB(NOW(6), INTERVAL 60 SECOND)
            AND (attempt.runner_dispatch_claim_expires_at IS NULL OR attempt.runner_dispatch_claim_expires_at <= NOW(6))
            AND registry.inference_pool_id = ",
-    );
-    query
-        .push_bind(socket_pool_id)
-        .push(" AND (")
-        .push(needs_runner_recovery_sql!())
-        .push(")");
+    ).push_bind(socket_pool_id);
     if let Some((runner, user)) = after {
         query
             .push(" AND (attempt.runner_id > ")

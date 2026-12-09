@@ -188,6 +188,22 @@ pub async fn enroll_runner_inference(
     let mut tx = crate::cancellation_safe_db::CancellationSafeTransaction::begin(pool.get())
         .await
         .map_err(storage)?;
+    // Other control paths lock the attempt before the registry. Invalidate stale
+    // observations in that order; failure to authenticate this socket below
+    // rolls back the update. Reports on the current socket remain intact.
+    sqlx::query(
+        "UPDATE inference_provider_attempts SET runner_execution_observed_at = NULL
+        WHERE runner_id = ? AND user_id = ? AND runner_journal_id = ? AND status = 'started'
+        AND runner_terminal_hash IS NULL AND runner_capacity_retired_at IS NULL
+        AND runner_execution_observed_at IS NOT NULL AND NOT (runner_execution_edge_id <=> ?)",
+    )
+    .bind(connection.runner_id.as_str())
+    .bind(&connection.user_id)
+    .bind(journal_id.as_str())
+    .bind(&connection.edge_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(storage)?;
     let row = lock_connection(&mut tx, connection).await?;
     let previous: Option<String> = row.try_get("inference_journal_id").map_err(storage)?;
     let revision: i64 = if previous.as_deref() == Some(journal_id.as_str()) {

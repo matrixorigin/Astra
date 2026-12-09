@@ -472,6 +472,10 @@ async fn late_device_terminal_uses_completed_deletion_fence_and_preserves_other_
         } else {
             let waiters = Arc::new(RunnerContinuationWaiters::default());
             let mut readiness = waiters.subscribe(shared.clone(), identity).await.unwrap();
+            // A second Server has its own coordinator and sees no socket-local
+            // execution or terminal notification. Its bounded DB read is authoritative.
+            let remote = Arc::new(RunnerContinuationWaiters::default());
+            let mut remote_readiness = remote.subscribe(shared.clone(), identity).await.unwrap();
             assert_eq!(*readiness.borrow(), RunnerReadiness::Waiting);
             let observed_until = record_runner_start_evidence(
                 &shared,
@@ -495,6 +499,16 @@ async fn late_device_terminal_uses_completed_deletion_fence_and_preserves_other_
                     .await
                     .unwrap()
                     .unwrap(),
+            );
+            drop(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    remote_readiness
+                        .wait_for(|state| matches!(state, RunnerReadiness::Executing(_))),
+                )
+                .await
+                .unwrap()
+                .unwrap(),
             );
             if lost_terminal {
                 record_runner_start_evidence(
@@ -550,6 +564,15 @@ async fn late_device_terminal_uses_completed_deletion_fence_and_preserves_other_
             .unwrap();
             assert_eq!(ack.terminal_sha256, digest);
             waiters.terminal_committed(identity);
+            drop(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    remote_readiness.wait_for(|state| *state == RunnerReadiness::Ready),
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+            );
             assert!(matches!(*readiness.borrow(), RunnerReadiness::Ready));
         }
     }
@@ -932,6 +955,15 @@ async fn device_attempt_has_one_run_owner_and_replayable_custody() {
         .unwrap(),
         ack
     );
+    sqlx::query(
+        "UPDATE session_artifacts SET retention_until = DATE_SUB(NOW(6), INTERVAL 1 DAY)
+        WHERE user_id = ? AND session_id = ? AND source = 'runner_inference'",
+    )
+    .bind(&user)
+    .bind(&session)
+    .execute(shared.get())
+    .await
+    .unwrap();
     let recovered = load_run_owned_runner_response(&shared, &input, &grant.attempt)
         .await
         .unwrap();
@@ -964,6 +996,14 @@ async fn device_attempt_has_one_run_owner_and_replayable_custody() {
         2,
         "active Run evidence stays pinned"
     );
+    assert_eq!(
+        load_run_owned_runner_response(&shared, &input, &grant.attempt)
+            .await
+            .unwrap()
+            .response
+            .as_bytes(),
+        response
+    );
     // A new control owner cannot continue the old Run, even with exact custody.
     sqlx::query("UPDATE agent_runs SET owner_pod_id = 'synthetic-new-owner' WHERE user_id = ? AND run_id = ?").bind(&user).bind(&run).execute(shared.get()).await.unwrap();
     assert_eq!(
@@ -989,6 +1029,27 @@ async fn device_attempt_has_one_run_owner_and_replayable_custody() {
     .unwrap()
     .more
     {}
+    let pinned: Vec<String> = sqlx::query_scalar("SELECT artifact_id FROM session_artifact_references
+        WHERE user_id = ? AND session_id = ? AND reference_kind = 'invocation_ledger' AND reference_id = ?")
+        .bind(&user).bind(&session).bind(grant.attempt.attempt_id.as_str()).fetch_all(shared.get()).await.unwrap();
+    assert!(
+        pinned.is_empty(),
+        "settled Runner payloads must be eligible for normal retention"
+    );
+    assert_eq!(
+        take_runner_terminal_custody(
+            &shared,
+            &connection,
+            &grant.attempt,
+            &terminal,
+            &response,
+            &hash
+        )
+        .await
+        .unwrap(),
+        ack,
+        "a late ACK uses compact terminal evidence"
+    );
     assert_eq!(
         context_rows().fetch_one(shared.get()).await.unwrap(),
         0,

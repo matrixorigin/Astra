@@ -440,7 +440,7 @@ issued grant cannot extend that window.
 Same-pod work wakes the owning socket immediately. During hello the Server records its own socket-pool
 identifier on the current registry entry. Each Server with enrolled sockets
 checks for outstanding work on its pool every two seconds. Idle sockets consume
-no page slots: one discovery query covers an idle fleet of any size. Pending
+no page slots. Each page reads the database clock, then uses that cutoff for indexed discovery. Pending
 owners are read in pages of 256 without sleeping between pages. A new socket
 enrollment transfers recovery to its current Server. An authenticated
 `ExecutionActive` report suppresses dispatch recovery on that socket for 60
@@ -489,10 +489,19 @@ the Server retires execution capacity and reports uncertain delivery.
 Successful local custody wakes the exact waiter immediately. While the same socket has fresh, committed execution evidence, fixed and
 rolling attempts wait for this notification. A disconnected socket, an ended
 task, or the approach of the evidence expiry or fixed caller deadline restores
-batched database recovery. Its pool query looks up an indexed, generated
-field on the attempt itself. Only started device attempts awaiting a terminal
+batched database recovery. A waiter on a different Server polls for terminal
+custody every three seconds while execution evidence is fresh, and resumes
+the faster fallback near expiry. Pool recovery uses an indexed observation
+timestamp on the attempt itself. Only started device attempts awaiting a terminal
 and still holding capacity have a non-null key; admission, retirement and
-terminal writes update the index as part of the existing transaction. Only rolling attempts extend their observation window.
+terminal writes update the index as part of the existing transaction. A new
+socket invalidates the old socket's observations on enrollment. Only rolling attempts extend their observation window.
+
+Request assembly reserves up to 32 MiB per Server. Terminal responses have
+30 MiB plus a separate 2 MiB reserve for results within one credit window.
+Expired request and response artifacts remain pinned until both the attempt
+and its owning Run settle. Regular retention can then reclaim the bytes.
+The attempt retains the digest used to acknowledge late terminal replays.
 
 The Responses transport ends at a protocol terminal event. It retains that
 event without inventing HTTP EOF. The shared Responses accumulator validates
@@ -515,7 +524,7 @@ disabled rows are removed in the existing publication transaction. Enrolling a
 replacement journal retains only its last old receipt without a definition as
 a fence against re-enrollment.
 
-This adds fresh-schema contract `2026-12-08-v137`. An older deployment database
+This adds fresh-schema contract `2026-12-09-v138`. An older deployment database
 cannot be upgraded by replacing only its image. Deployment/schema migration
 and real-account QA verification require separate preparation; this feature
 change performs neither automatically.

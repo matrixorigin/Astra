@@ -467,6 +467,43 @@ fn reconnects_do_not_exhaust_blocking_pool_when_publication_is_stalled() {
         });
 }
 
+#[test]
+fn external_config_writer_cannot_keep_a_stopped_runtime_alive() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let fixture = rt.block_on(Fixture::new("http://127.0.0.1:9"));
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fixture.directory.path().join("models.json.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        rt.block_on(async {
+            // Wait for a real attempted publication to return while the writer
+            // still owns the lock. Another publication is pending at shutdown.
+            assert!(matches!(
+                fixture.host.next_publication().await,
+                Err(InferenceHostError::BindingUnavailable)
+            ));
+            let host = fixture.host.clone();
+            tokio::spawn(async move { host.next_publication().await });
+            while fixture.host.publication_gate.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        });
+        drop(rt);
+        done_tx.send(()).ok();
+    });
+    let result = done_rx.recv_timeout(Duration::from_secs(10));
+    drop(lock);
+    thread.join().unwrap();
+    result.expect("runtime must stop before the external writer unlocks");
+}
+
 #[tokio::test]
 async fn dropping_worker_during_blocking_fence_still_produces_terminal_custody() {
     let fixture = Fixture::new("http://127.0.0.1:9").await;
@@ -530,7 +567,7 @@ async fn sleeping_past_a_grant_never_starts_the_provider() {
     let grant = fixture.grant("slept-through-grant", REQUEST).await;
     // Advance only the suspend-inclusive observation. The ordinary Instant
     // has barely advanced, as on macOS when a laptop sleeps and resumes.
-    fixture.clock.continuous_observed -= Duration::from_secs(180);
+    fixture.clock.simulated_suspend = Duration::from_secs(180);
     assert!(matches!(
         fixture
             .host

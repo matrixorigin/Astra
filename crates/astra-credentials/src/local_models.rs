@@ -480,11 +480,29 @@ impl LocalModelConfigStore {
     /// Load a validated snapshot and retain the shared revision lock until
     /// the returned lease is dropped.
     pub fn lease(&self) -> Result<LocalModelConfigLease, LocalModelConfigError> {
+        let lock = self.open_revision_lock()?;
+        lock.lock_shared().map_err(|source| self.io(source))?;
+        self.read_lease(lock)
+    }
+
+    /// Return immediately when a concurrent configuration writer holds the lock.
+    pub fn try_lease(&self) -> Result<Option<LocalModelConfigLease>, LocalModelConfigError> {
+        let lock = self.open_revision_lock()?;
+        match FileExt::try_lock_shared(&lock) {
+            Ok(()) => self.read_lease(lock).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(self.io(error)),
+        }
+    }
+
+    fn open_revision_lock(&self) -> Result<File, LocalModelConfigError> {
         if let Some(parent) = self.path.parent() {
             ensure_private_directory(parent)?;
         }
-        let lock = open_lock(&self.lock_path())?;
-        lock.lock_shared().map_err(|source| self.io(source))?;
+        open_lock(&self.lock_path())
+    }
+
+    fn read_lease(&self, lock: File) -> Result<LocalModelConfigLease, LocalModelConfigError> {
         let config = self.load_unlocked()?;
         Ok(LocalModelConfigLease {
             config,

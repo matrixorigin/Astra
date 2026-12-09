@@ -17,6 +17,7 @@ type Key = (String, String);
 const MAX_WAITERS: usize = 1024;
 const MAX_WAITERS_PER_USER: usize = 128;
 const READ_BATCH_SIZE: usize = 128;
+const REMOTE_EXECUTION_POLL: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunnerReadiness {
@@ -33,6 +34,7 @@ struct Waiter {
     // Only this pod's socket handler can set this hint. It schedules recovery
     // reads; it cannot extend a deadline or prove that a result exists.
     local_socket: Option<CancellationToken>,
+    next_remote_poll: Option<tokio::time::Instant>,
     fixed_deadline: Option<tokio::time::Instant>,
 }
 
@@ -47,6 +49,22 @@ impl Waiter {
         });
     }
 
+    fn observe_polled_execution(
+        &mut self,
+        at: tokio::time::Instant,
+        expires: tokio::time::Instant,
+    ) {
+        if self
+            .local_socket
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            self.local_socket = None;
+        }
+        self.next_remote_poll = Some(at + REMOTE_EXECUTION_POLL);
+        self.observe_execution(expires);
+    }
+
     fn poll_due(&self, now: tokio::time::Instant) -> bool {
         let RunnerReadiness::Executing(expires) = *self.readiness.borrow() else {
             return true;
@@ -54,10 +72,10 @@ impl Waiter {
         let recover_by = self
             .fixed_deadline
             .map_or(expires, |deadline| deadline.min(expires));
-        self.local_socket
-            .as_ref()
-            .is_none_or(CancellationToken::is_cancelled)
-            || recover_by <= now + Duration::from_secs(2)
+        (match &self.local_socket {
+            Some(socket) => socket.is_cancelled(),
+            None => self.next_remote_poll.is_none_or(|next| now >= next),
+        }) || recover_by <= now + Duration::from_secs(2)
     }
 }
 
@@ -158,6 +176,7 @@ impl RunnerReadinessReservation {
             Waiter {
                 readiness: sender,
                 local_socket: None,
+                next_remote_poll: None,
                 fixed_deadline,
             },
         );
@@ -216,6 +235,7 @@ impl RunnerContinuationWaiters {
                 waiter.observe_execution(expires);
             } else {
                 waiter.local_socket = None;
+                waiter.next_remote_poll = None;
                 self.notify();
             }
         }
@@ -305,8 +325,8 @@ impl RunnerContinuationWaiters {
                                 .unwrap_or(RunnerReadiness::Unavailable);
                             match readiness {
                                 RunnerReadiness::Executing(now) => {
-                                    if let Some(sender) = state.waiters.get(key) {
-                                        sender.observe_execution(now);
+                                    if let Some(sender) = state.waiters.get_mut(key) {
+                                        sender.observe_polled_execution(poll_started, now);
                                     }
                                 }
                                 RunnerReadiness::Waiting => {}
@@ -409,6 +429,7 @@ mod tests {
         let mut waiter = Waiter {
             readiness,
             local_socket: Some(socket.clone()),
+            next_remote_poll: None,
             fixed_deadline: None,
         };
         assert!(waiter.poll_due(now));
@@ -428,6 +449,9 @@ mod tests {
         assert!(waiter.poll_due(now));
         waiter.local_socket = None;
         assert!(waiter.poll_due(now));
+        waiter.observe_polled_execution(now, expires);
+        assert!(!waiter.poll_due(now + Duration::from_millis(550)));
+        assert!(waiter.poll_due(now + Duration::from_secs(3)));
     }
 
     #[test]
@@ -447,6 +471,7 @@ mod tests {
                 Waiter {
                     readiness: readiness.clone(),
                     local_socket: Some(socket.clone()),
+                    next_remote_poll: None,
                     fixed_deadline: (id % 2 == 0).then_some(fixed),
                 },
             );
@@ -462,6 +487,30 @@ mod tests {
         assert_eq!(batches(expires - Duration::from_secs(2)), 8);
         socket.cancel();
         assert_eq!(batches(now), 8);
+        // A remote Server has no socket wakeup. A durable observation backs
+        // off healthy streams, including ones that just moved to a new Server.
+        for waiter in state.waiters.values_mut() {
+            waiter.observe_polled_execution(now, expires);
+            assert!(waiter.local_socket.is_none());
+        }
+        assert!(state.due_keys(now + Duration::from_millis(550)).is_empty());
+        let mut batches_read = 0;
+        for tick in 1..=19 {
+            let at = now + Duration::from_millis(tick * 550);
+            let due = state.due_keys(at);
+            batches_read += due.chunks(READ_BATCH_SIZE).count();
+            for key in due {
+                state
+                    .waiters
+                    .get_mut(&key)
+                    .unwrap()
+                    .observe_polled_execution(at, expires);
+            }
+        }
+        assert_eq!(
+            batches_read, 24,
+            "three fallback polls of eight SQL batches"
+        );
     }
 
     #[test]
@@ -497,6 +546,7 @@ mod tests {
             Waiter {
                 readiness: sender,
                 local_socket: None,
+                next_remote_poll: None,
                 fixed_deadline: None,
             },
         );

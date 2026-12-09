@@ -86,6 +86,8 @@ pub struct GrantClock {
     server_unix_ms: u64,
     observed: Instant,
     continuous_observed: Duration,
+    #[cfg(test)]
+    simulated_suspend: Duration,
     uncertainty: Duration,
 }
 
@@ -164,6 +166,8 @@ impl GrantClock {
             server_unix_ms,
             observed: received.instant,
             continuous_observed,
+            #[cfg(test)]
+            simulated_suspend: Duration::ZERO,
             uncertainty,
         })
     }
@@ -171,11 +175,10 @@ impl GrantClock {
     fn elapsed(&self) -> Option<Duration> {
         // The earlier Instant also retains the receive-to-observation interval
         // and supports deterministic Tokio virtual-time contract tests.
-        Some(
-            continuous_time()?
-                .checked_sub(self.continuous_observed)?
-                .max(self.observed.elapsed()),
-        )
+        let continuous = continuous_time()?.checked_sub(self.continuous_observed)?;
+        #[cfg(test)]
+        let continuous = continuous.checked_add(self.simulated_suspend)?;
+        Some(continuous.max(self.observed.elapsed()))
     }
 
     pub(crate) fn latest_server_time(&self) -> u64 {
@@ -444,25 +447,28 @@ impl InferenceHost {
     }
 
     async fn config(&self) -> Result<LocalModelConfig, InferenceHostError> {
-        let path = self.models_path.clone();
-        tokio::task::spawn_blocking(move || {
-            LocalModelConfigStore::with_path(path)
-                .load()
-                .map_err(|_| InferenceHostError::BindingUnavailable)
-        })
-        .await
-        .map_err(|_| InferenceHostError::JournalIo)?
+        Ok(self.config_lease().await?.into_config())
     }
 
     async fn config_lease(&self) -> Result<LocalModelConfigLease, InferenceHostError> {
-        let path = self.models_path.clone();
-        tokio::task::spawn_blocking(move || {
-            LocalModelConfigStore::with_path(path)
-                .lease()
-                .map_err(|_| InferenceHostError::BindingUnavailable)
+        // Never park a blocking worker on another process's advisory file lock.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let path = self.models_path.clone();
+                let lease = tokio::task::spawn_blocking(move || {
+                    LocalModelConfigStore::with_path(path).try_lease()
+                })
+                .await
+                .map_err(|_| InferenceHostError::JournalIo)?
+                .map_err(|_| InferenceHostError::BindingUnavailable)?;
+                if let Some(lease) = lease {
+                    return Ok(lease);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         })
         .await
-        .map_err(|_| InferenceHostError::JournalIo)?
+        .map_err(|_| InferenceHostError::BindingUnavailable)?
     }
 
     pub async fn bindings(
