@@ -1039,16 +1039,23 @@ async fn large_unicode_wire_keeps_exact_identity_through_terminalization() {
 #[tokio::test]
 #[ignore = "requires live DB: run with ASTRA_TEST_DB_IT=1"]
 async fn request_context_overflow_prunes_oldest_pairs_only_after_the_limit() {
-    exercise_context_compaction(false).await;
+    exercise_context_compaction(0).await;
 }
 
 #[tokio::test]
 #[ignore = "requires live DB: run with ASTRA_TEST_DB_IT=1"]
 async fn repeated_context_overflow_skips_retained_device_evidence() {
-    exercise_context_compaction(true).await;
+    exercise_context_compaction(512).await;
 }
 
-async fn exercise_context_compaction(with_retained_page: bool) {
+#[tokio::test]
+#[ignore = "requires live DB: run with ASTRA_TEST_DB_IT=1"]
+async fn context_compaction_fills_a_batch_after_a_partly_invalid_page() {
+    exercise_context_compaction(255).await;
+}
+
+async fn exercise_context_compaction(malformed_count: usize) {
+    let with_retained_page = malformed_count != 0;
     let (shared, _) = common::setup_pool_and_settings().await;
     let pool = shared.get();
     let user = Uuid::new_v4().to_string();
@@ -1151,26 +1158,27 @@ async fn exercise_context_compaction(with_retained_page: bool) {
         WHERE user_id=? AND session_id=? AND invocation_id=? AND event_stage='accepted' AND attempt_id<>?")
         .bind(&user).bind(&session).bind(fixture_plan.invocation_id()).bind(fixture_attempt.attempt_id()).execute(pool).await.unwrap();
     if with_retained_page {
-        // A JSON array containing the owner is not the scalar owner. Put a
-        // complete page of these before healthy rows, mixed with other types.
+        // A JSON array containing the owner is not the scalar owner. Retain
+        // these rows ahead of healthy rows, mixed with other invalid evidence.
         sqlx::query("UPDATE inference_provider_attempts SET
             runner_grant_json = CAST(JSON_OBJECT('attempt', JSON_OBJECT(
                 'user_id', JSON_ARRAY(user_id, 'other'), 'attempt_id', attempt_id,
                 'invocation_id', invocation_id,
                 'scope', JSON_OBJECT('kind', 'run', 'session_id', session_id, 'run_id', run_id),
                 'request', JSON_OBJECT('artifact_id', 'synthetic-request'))) AS CHAR),
-            runner_terminal_hash = REPEAT('a',64), runner_response_artifact_id = 'synthetic-response'
+            runner_terminal_hash = REPEAT('a',64), runner_response_artifact_id = 'synthetic-response',
+            runner_response_hash = REPEAT('a',64), runner_response_bytes = 2
             WHERE user_id=? AND session_id=? AND invocation_id=? AND attempt_id >= ? AND attempt_id < ?")
             .bind(&user).bind(&session).bind(fixture_plan.invocation_id())
-            .bind(format!("{session}-0000")).bind(format!("{session}-0256"))
+            .bind(format!("{session}-0000")).bind(format!("{session}-{malformed_count:04}"))
             .execute(pool).await.unwrap();
         sqlx::query("UPDATE inference_provider_attempts SET
             runner_grant_json = IF(attempt_id < ?, '{', '{}'),
             runner_terminal_conflict = IF(attempt_id < ?, TRUE, FALSE)
             WHERE user_id=? AND session_id=? AND invocation_id=? AND attempt_id >= ? AND attempt_id < ?")
-            .bind(format!("{session}-0320")).bind(format!("{session}-0320"))
+            .bind(format!("{session}-{:04}", malformed_count + 64)).bind(format!("{session}-{:04}", malformed_count + 64))
             .bind(&user).bind(&session).bind(fixture_plan.invocation_id())
-            .bind(format!("{session}-0256")).bind(format!("{session}-0384"))
+            .bind(format!("{session}-{malformed_count:04}")).bind(format!("{session}-{:04}", malformed_count + 128))
             .execute(pool).await.unwrap();
     }
     for (round, expected) in [(0, 2048_i64), (1, 1538)] {
@@ -1212,7 +1220,9 @@ async fn exercise_context_compaction(with_retained_page: bool) {
     // With the older retained page, both appends trigger compaction. Without
     // it, the first append exactly fills the scope and only the second prunes.
     let expected_ids: Vec<_> = if with_retained_page {
-        (0..384).chain(896..1277).collect()
+        (0..malformed_count + 128)
+            .chain(malformed_count + 640..1277)
+            .collect()
     } else {
         (256..1021).collect()
     };

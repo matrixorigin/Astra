@@ -116,6 +116,8 @@ const RETENTION_CUSTODY_PREDICATE: &str = "
            AND physical.status <> 'succeeded' AND physical.runner_response_hash IS NULL AND physical.runner_response_bytes IS NULL
            AND physical.runner_response_artifact_id IS NULL)
        OR (physical.runner_terminal_hash IS NOT NULL
+           AND physical.runner_no_start_evidence IS NULL
+           AND physical.runner_response_hash IS NOT NULL AND physical.runner_response_bytes > 0
            AND physical.runner_response_artifact_id IS NOT NULL))))";
 
 /// Only a transient scan position; execution and deletion authority stay in SQL.
@@ -363,6 +365,11 @@ pub(crate) async fn compact_model_request_context_scope(
     let mut keys = BTreeSet::new();
     let limit = MODEL_REQUEST_CONTEXT_COMPACTION_ATTEMPT_BATCH_LIMIT as usize;
     loop {
+        let page_limit = if after.is_some() {
+            MODEL_REQUEST_CONTEXT_COMPACTION_ATTEMPT_BATCH_LIMIT * 2
+        } else {
+            MODEL_REQUEST_CONTEXT_COMPACTION_ATTEMPT_BATCH_LIMIT
+        };
         let mut query = QueryBuilder::<MySql>::new(RETENTION_CANDIDATE_SELECT);
         push_retention_owner_joins(&mut query, &[user_id]);
         query
@@ -386,7 +393,7 @@ pub(crate) async fn compact_model_request_context_scope(
         }
         query
             .push(" ORDER BY MIN(context.created_at), context.attempt_id LIMIT ")
-            .push_bind(MODEL_REQUEST_CONTEXT_COMPACTION_ATTEMPT_BATCH_LIMIT);
+            .push_bind(page_limit);
         let candidates = query
             .build_query_as::<ContextExpiryCandidate>()
             .fetch_all(&mut *connection)
@@ -398,7 +405,7 @@ pub(crate) async fn compact_model_request_context_scope(
                     error,
                 )
             })?;
-        let full_page = candidates.len() == limit;
+        let full_page = candidates.len() == page_limit as usize;
         after = candidates
             .last()
             .map(|c| (c.oldest_event_at, c.attempt_id.clone()));

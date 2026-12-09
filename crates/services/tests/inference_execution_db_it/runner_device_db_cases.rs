@@ -1111,17 +1111,28 @@ async fn device_attempt_has_one_run_owner_and_replayable_custody() {
     expected_ids.sort();
     let mut wrong_request: serde_json::Value = serde_json::from_str(&persisted_grant).unwrap();
     wrong_request["attempt"]["request"]["artifact_id"] = serde_json::json!(unrelated);
-    let mut incomplete = wrong_request.clone();
+    let mut incomplete: serde_json::Value = serde_json::from_str(&persisted_grant).unwrap();
     incomplete["attempt"]["request"]
         .as_object_mut()
         .unwrap()
         .remove("sha256");
+    let mut incomplete_wrong_request = incomplete.clone();
+    incomplete_wrong_request["attempt"]["request"]["artifact_id"] = serde_json::json!(unrelated);
     let mut wrong_digest: serde_json::Value = serde_json::from_str(&persisted_grant).unwrap();
     wrong_digest["attempt"]["request"]["sha256"] = serde_json::json!("0".repeat(64));
+    let mut wrong_binding: serde_json::Value = serde_json::from_str(&persisted_grant).unwrap();
+    wrong_binding["attempt"]["binding"]["runner_id"] = serde_json::json!("other-runner");
+    let mut wrong_owner: serde_json::Value = serde_json::from_str(&persisted_grant).unwrap();
+    wrong_owner["attempt"]["user_id"] = serde_json::json!([user, "other"]);
     for (stored, response) in [
+        ("{".to_string(), &response_id),
+        ("{}".to_string(), &response_id),
         (incomplete.to_string(), &response_id),
+        (incomplete_wrong_request.to_string(), &response_id),
         (wrong_request.to_string(), &response_id),
         (wrong_digest.to_string(), &response_id),
+        (wrong_binding.to_string(), &response_id),
+        (wrong_owner.to_string(), &response_id),
         (persisted_grant.clone(), &unrelated),
     ] {
         sqlx::query("UPDATE inference_provider_attempts SET runner_grant_json=?, runner_response_artifact_id=? WHERE user_id=? AND attempt_id=?")
@@ -1145,6 +1156,42 @@ async fn device_attempt_has_one_run_owner_and_replayable_custody() {
     }
     sqlx::query("UPDATE inference_provider_attempts SET runner_grant_json=?, runner_response_artifact_id=? WHERE user_id=? AND attempt_id=?")
         .bind(persisted_grant).bind(response_id).bind(&user).bind(grant.attempt.attempt_id.as_str()).execute(shared.get()).await.unwrap();
+    let (response_hash, response_bytes): (String, i64) = sqlx::query_as(
+        "SELECT runner_response_hash, runner_response_bytes FROM inference_provider_attempts WHERE user_id=? AND attempt_id=?",
+    ).bind(&user).bind(grant.attempt.attempt_id.as_str()).fetch_one(shared.get()).await.unwrap();
+    for (no_start, hash, bytes) in [
+        (
+            Some("rejected_without_fence"),
+            Some(response_hash.as_str()),
+            Some(response_bytes),
+        ),
+        (None, None, Some(response_bytes)),
+        (None, Some(response_hash.as_str()), Some(0)),
+    ] {
+        sqlx::query("UPDATE inference_provider_attempts SET runner_no_start_evidence=?, runner_response_hash=?, runner_response_bytes=? WHERE user_id=? AND attempt_id=?")
+            .bind(no_start).bind(hash).bind(bytes).bind(&user).bind(grant.attempt.attempt_id.as_str()).execute(shared.get()).await.unwrap();
+        let mut cursor = Default::default();
+        while astra_services::model_request_context::expire_model_request_context_events(
+            &shared,
+            1000,
+            &mut cursor,
+        )
+        .await
+        .unwrap()
+        .more
+        {}
+        assert_eq!(
+            context_rows().fetch_one(shared.get()).await.unwrap(),
+            2,
+            "contradictory terminal evidence must remain available"
+        );
+        assert_eq!(
+            reference_ids().fetch_all(shared.get()).await.unwrap(),
+            expected_ids
+        );
+    }
+    sqlx::query("UPDATE inference_provider_attempts SET runner_no_start_evidence=NULL, runner_response_hash=?, runner_response_bytes=? WHERE user_id=? AND attempt_id=?")
+        .bind(&response_hash).bind(response_bytes).bind(&user).bind(grant.attempt.attempt_id.as_str()).execute(shared.get()).await.unwrap();
     let mut cursor = Default::default();
     while astra_services::model_request_context::expire_model_request_context_events(
         &shared,
