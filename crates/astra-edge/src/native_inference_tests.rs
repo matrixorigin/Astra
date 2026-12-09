@@ -17,16 +17,12 @@ struct NativeFixture {
 }
 
 impl NativeFixture {
-    async fn new(platform: &MockServer, provider: &MockServer) -> Self {
-        Self::with_provider_origin(platform, &provider.uri()).await
-    }
-
-    async fn with_provider_origin(platform: &MockServer, provider: &str) -> Self {
+    async fn new(platform: &str, provider: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let guard =
             astra_credentials::set_test_credentials_dir(directory.path().join("credentials"));
         let native = NativeStore::with_directory(directory.path().join("native"));
-        let origin = platform.uri();
+        let origin = platform.to_owned();
         let session = native
             .publish(NativeSession {
                 environment: Environment {
@@ -149,7 +145,7 @@ const RESPONSES_REQUEST: &str = r#"{"model":"fixture","input":[{"role":"user","c
 async fn native_device_publication_requires_explicit_current_session_consent() {
     let platform = MockServer::start().await;
     let provider = MockServer::start().await;
-    let fixture = NativeFixture::new(&platform, &provider).await;
+    let fixture = NativeFixture::new(&platform.uri(), &provider.uri()).await;
     assert!(fixture.fixture.host.bindings().await.unwrap().is_empty());
     fixture.enable();
     let before = fixture.fixture.host.bindings().await.unwrap();
@@ -177,7 +173,7 @@ async fn native_device_publication_requires_explicit_current_session_consent() {
 async fn shared_native_host_reconnect_uses_an_independent_still_authorized_terminal() {
     let platform = MockServer::start().await;
     let provider = MockServer::start().await;
-    let fixture = NativeFixture::new(&platform, &provider).await;
+    let fixture = NativeFixture::new(&platform.uri(), &provider.uri()).await;
     fixture.enable();
     let second =
         NativeStore::with_directory(fixture.fixture.directory.path().join("second-native"));
@@ -244,7 +240,7 @@ async fn native_attachment_overflow_preserves_existing_dispatch() {
         .expect(1)
         .mount(&provider)
         .await;
-    let fixture = NativeFixture::new(&platform, &provider).await;
+    let fixture = NativeFixture::new(&platform.uri(), &provider.uri()).await;
     fixture.enable();
     let host = &fixture.fixture.host;
     let models = fixture.scope.models();
@@ -341,7 +337,7 @@ async fn native_responses_dispatch_reconciles_terminal_without_replaying_provide
         .expect(1)
         .mount(&provider)
         .await;
-    let fixture = NativeFixture::new(&platform, &provider).await;
+    let fixture = NativeFixture::new(&platform.uri(), &provider.uri()).await;
     fixture.enable();
     let grant = fixture
         .fixture
@@ -439,7 +435,7 @@ async fn native_responses_custody_uses_protocol_terminal_and_preserves_truncatio
                 std::future::pending::<()>().await;
             }
         });
-        let fixture = NativeFixture::with_provider_origin(&platform, &origin).await;
+        let fixture = NativeFixture::new(&platform.uri(), &origin).await;
         fixture.enable();
         let grant = fixture
             .fixture
@@ -512,7 +508,7 @@ async fn remotely_revoked_platform_session_never_starts_openai_request() {
         .expect(1)
         .mount(&platform)
         .await;
-    let fixture = NativeFixture::new(&platform, &provider).await;
+    let fixture = NativeFixture::new(&platform.uri(), &provider.uri()).await;
     fixture.enable();
     let grant = fixture
         .fixture
@@ -538,8 +534,9 @@ async fn remotely_revoked_platform_session_never_starts_openai_request() {
 
 #[tokio::test]
 async fn logout_and_terminal_detach_do_not_wait_for_platform_io_or_dispatch_after_it() {
-    // This deliberately slow network case must not hold the process-wide
-    // credential override while unrelated tests queue for its short guard.
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    // Isolate the credential override from unrelated parallel tests.
     const CHILD: &str = "ASTRA_TEST_NATIVE_NETWORK_FENCE";
     if std::env::var(CHILD).as_deref() != Ok("1") {
         let status = tokio::process::Command::new(std::env::current_exe().unwrap())
@@ -549,22 +546,38 @@ async fn logout_and_terminal_detach_do_not_wait_for_platform_io_or_dispatch_afte
         return;
     }
     for logout in [false, true] {
-        let platform = MockServer::start().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
         let provider = MockServer::start().await;
-        let reached = Arc::new(tokio::sync::Notify::new());
-        let signal = reached.clone();
-        Mock::given(method("GET"))
-            .and(path("/auth/me"))
-            .respond_with(move |_: &wiremock::Request| {
-                signal.notify_one();
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"user_id":"fixture-user"}))
-                    .set_delay(Duration::from_secs(2))
-            })
-            .expect(1)
-            .mount(&platform)
-            .await;
-        let fixture = NativeFixture::new(&platform, &provider).await;
+        let (reached, request_started) = tokio::sync::oneshot::channel();
+        let (release, continue_response) = tokio::sync::oneshot::channel();
+        let platform = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut request = String::new();
+            socket.read_line(&mut request).await.unwrap();
+            assert!(request.starts_with("GET /auth/me "));
+            loop {
+                request.clear();
+                assert_ne!(socket.read_line(&mut request).await.unwrap(), 0);
+                if request == "\r\n" {
+                    break;
+                }
+            }
+            reached.send(()).unwrap();
+            continue_response.await.unwrap();
+            let body = r#"{"user_id":"fixture-user"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        });
+        let fixture = NativeFixture::new(&origin, &provider.uri()).await;
         fixture.enable();
         let grant = fixture
             .fixture
@@ -576,13 +589,14 @@ async fn logout_and_terminal_detach_do_not_wait_for_platform_io_or_dispatch_afte
             tokio::spawn(
                 async move { host.dispatch(grant, RESPONSES_REQUEST.into(), clock).await },
             );
-        tokio::time::timeout(Duration::from_secs(2), reached.notified())
+        tokio::time::timeout(Duration::from_secs(5), request_started)
             .await
+            .unwrap()
             .unwrap();
         if logout {
             let native = fixture.native.clone();
             tokio::time::timeout(
-                Duration::from_millis(500),
+                Duration::from_secs(5),
                 tokio::task::spawn_blocking(move || native.logout()),
             )
             .await
@@ -591,16 +605,18 @@ async fn logout_and_terminal_detach_do_not_wait_for_platform_io_or_dispatch_afte
             .unwrap();
         } else {
             tokio::time::timeout(
-                Duration::from_millis(500),
+                Duration::from_secs(5),
                 fixture.fixture.host.detach_client("terminal-a"),
             )
             .await
             .expect("terminal detach must not wait for network I/O");
         }
+        release.send(()).unwrap();
         assert!(matches!(
             dispatch.await.unwrap().unwrap(),
             DispatchOutcome::NotStarted(_)
         ));
+        platform.await.unwrap();
         assert!(provider.received_requests().await.unwrap().is_empty());
     }
 }
@@ -609,7 +625,7 @@ async fn logout_and_terminal_detach_do_not_wait_for_platform_io_or_dispatch_afte
 async fn native_republication_uses_journal_sequence_after_workspace_roundtrip() {
     let platform = MockServer::start().await;
     let provider = MockServer::start().await;
-    let fixture = NativeFixture::new(&platform, &provider).await;
+    let fixture = NativeFixture::new(&platform.uri(), &provider.uri()).await;
     fixture.enable();
     let host = &fixture.fixture.host;
     let first = host.next_publication().await.unwrap().unwrap();

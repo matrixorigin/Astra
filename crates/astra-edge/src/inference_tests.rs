@@ -271,6 +271,157 @@ async fn worker_ingress_signals_cancel_even_when_maintenance_waits_for_configura
 }
 
 #[tokio::test]
+async fn worker_delivers_active_inference_while_publication_waits_for_configuration() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap())).await;
+    let grant = fixture.grant("publication-lock", REQUEST).await;
+    let (connected, ready) = tokio::sync::oneshot::channel();
+    let (send_delta, delta) = tokio::sync::oneshot::channel();
+    let (send_done, done) = tokio::sync::oneshot::channel();
+    let provider = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 4096];
+        assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        connected.send(()).unwrap();
+        delta.await.unwrap();
+        socket
+            .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"live\"}}]}\n\n")
+            .await
+            .unwrap();
+        done.await.unwrap();
+        socket.write_all(b"data: [DONE]\n\n").await.unwrap();
+        socket.shutdown().await.unwrap();
+    });
+    assert!(matches!(
+        fixture
+            .host
+            .dispatch(grant.clone(), REQUEST.into(), fixture.clock)
+            .await
+            .unwrap(),
+        DispatchOutcome::Started
+    ));
+    tokio::time::timeout(Duration::from_secs(5), ready)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut worker =
+        crate::inference_connection::InferenceConnectionWorker::spawn(fixture.host.clone());
+    assert!(matches!(
+        worker.messages.recv().await,
+        Some(EdgeClientMessage::InferenceHello { .. })
+    ));
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fixture.directory.path().join("models.json.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    worker
+        .commands
+        .send(EdgeServerMessage::InferenceHelloAck {
+            negotiation: RunnerInferenceNegotiation::accepted(
+                RUNNER_INFERENCE_PROTOCOL_VERSION,
+                7,
+                1_000_000,
+            ),
+        })
+        .await
+        .unwrap();
+    // Leave the configuration read blocked across a maintenance tick.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1200), worker.messages.recv())
+            .await
+            .is_err()
+    );
+    worker
+        .commands
+        .send(EdgeServerMessage::InferenceReconcile {
+            grant: Box::new(grant.clone()),
+            delivery_generation: 7,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), worker.messages.recv())
+            .await
+            .unwrap(),
+        Some(EdgeClientMessage::InferenceStartEvidence {
+            evidence: RunnerInferenceStartEvidence::ExecutionActive,
+            ..
+        })
+    ));
+    send_delta.send(()).unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), worker.messages.recv())
+            .await
+            .unwrap(),
+        Some(EdgeClientMessage::InferenceProgress { .. })
+    ));
+    send_done.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(worker.messages.recv().await.expect("worker stopped"),
+                EdgeClientMessage::InferenceTerminal { transfer, .. } if transfer.attempt == grant.attempt)
+            {
+                break;
+            }
+        }
+    }).await.unwrap();
+    let payload = fixture.terminal().await;
+    let response: RunnerInferenceResponse = serde_json::from_str(&payload.response_json).unwrap();
+    assert_eq!(
+        response.transport.status,
+        RunnerInferenceTransportStatus::Complete
+    );
+    drop(worker);
+    let mut worker =
+        crate::inference_connection::InferenceConnectionWorker::spawn(fixture.host.clone());
+    assert!(matches!(
+        worker.messages.recv().await,
+        Some(EdgeClientMessage::InferenceHello { .. })
+    ));
+    worker
+        .commands
+        .send(EdgeServerMessage::InferenceHelloAck {
+            negotiation: RunnerInferenceNegotiation::accepted(
+                RUNNER_INFERENCE_PROTOCOL_VERSION,
+                8,
+                1_000_000,
+            ),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), worker.messages.recv()).await.unwrap(),
+        Some(EdgeClientMessage::InferenceTerminal { transfer, delivery_generation: 8 })
+            if transfer.attempt == grant.attempt
+    ));
+    drop(lock);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                worker.messages.recv().await.expect("worker stopped"),
+                EdgeClientMessage::InferenceBindingPublish { .. }
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    provider.await.unwrap();
+}
+
+#[tokio::test]
 async fn dropping_worker_during_blocking_fence_still_produces_terminal_custody() {
     let fixture = Fixture::new("http://127.0.0.1:9").await;
     let grant = fixture.grant("fence-disconnect", REQUEST).await;
@@ -1128,7 +1279,7 @@ async fn transient_publication_rejection_replays_exact_operation_after_delay() {
     let fixture = Fixture::new("http://127.0.0.1:9").await;
     let mut connection = InferenceConnection::new(fixture.host.clone());
     connection.hello();
-    let sent = connection
+    connection
         .handle(EdgeServerMessage::InferenceHelloAck {
             negotiation: RunnerInferenceNegotiation::accepted(
                 RUNNER_INFERENCE_PROTOCOL_VERSION,
@@ -1138,6 +1289,7 @@ async fn transient_publication_rejection_replays_exact_operation_after_delay() {
         })
         .await
         .unwrap();
+    let sent = connection.publication_ready(fixture.host.next_publication().await);
     let publication = sent
         .into_iter()
         .find_map(|message| match message {
@@ -1156,7 +1308,8 @@ async fn transient_publication_rejection_replays_exact_operation_after_delay() {
         .unwrap();
     assert!(connection.poll().await.unwrap().is_empty());
     tokio::time::advance(Duration::from_secs(5)).await;
-    let resent = connection.poll().await.unwrap();
+    assert!(connection.poll().await.unwrap().is_empty());
+    let resent = connection.publication_ready(fixture.host.next_publication().await);
     assert!(
         matches!(resent.as_slice(), [EdgeClientMessage::InferenceBindingPublish { publication: replay }] if **replay == *publication)
     );
@@ -1171,6 +1324,82 @@ async fn transient_publication_rejection_replays_exact_operation_after_delay() {
         .unwrap();
     tokio::time::advance(Duration::from_secs(30)).await;
     assert!(connection.poll().await.unwrap().is_empty());
+    assert!(
+        connection
+            .publication_ready(fixture.host.next_publication().await)
+            .is_empty()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_publication_ack_does_not_bypass_current_retry_delay() {
+    let fixture = Fixture::new("http://127.0.0.1:9").await;
+    let store = LocalModelConfigStore::with_path(fixture.directory.path().join("models.json"));
+    let mut config = store.load().unwrap();
+    config
+        .models
+        .insert("second".into(), config.models["local"].clone());
+    store.replace(config.revision, config).unwrap();
+
+    let mut connection = InferenceConnection::new(fixture.host.clone());
+    connection.hello();
+    connection
+        .handle(EdgeServerMessage::InferenceHelloAck {
+            negotiation: RunnerInferenceNegotiation::accepted(
+                RUNNER_INFERENCE_PROTOCOL_VERSION,
+                7,
+                1_000_000,
+            ),
+        })
+        .await
+        .unwrap();
+    let first = fixture.host.next_publication().await.unwrap().unwrap();
+    assert_eq!(
+        connection.publication_ready(Ok(Some(first.clone()))).len(),
+        1
+    );
+    let receipt = RunnerInferenceBindingReceipt {
+        operation_id: first.operation_id,
+        publication_revision: NonZeroU64::new(1).unwrap(),
+        identity: first.change.identity().clone(),
+    };
+    connection
+        .handle(EdgeServerMessage::InferenceBindingAck {
+            receipt: receipt.clone(),
+        })
+        .await
+        .unwrap();
+    let second = fixture.host.next_publication().await.unwrap().unwrap();
+    assert_eq!(
+        connection.publication_ready(Ok(Some(second.clone()))).len(),
+        1
+    );
+    connection
+        .handle(EdgeServerMessage::InferenceBindingRejected {
+            rejection: RunnerInferenceBindingRejection {
+                operation_id: second.operation_id.clone(),
+                reason: RunnerInferenceRejection::StorageUnavailable,
+            },
+        })
+        .await
+        .unwrap();
+    connection
+        .handle(EdgeServerMessage::InferenceBindingAck { receipt })
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(4)).await;
+    connection.poll().await.unwrap();
+    assert!(
+        connection
+            .publication_ready(fixture.host.next_publication().await)
+            .is_empty()
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    connection.poll().await.unwrap();
+    assert!(
+        matches!(connection.publication_ready(fixture.host.next_publication().await).as_slice(),
+        [EdgeClientMessage::InferenceBindingPublish { publication }] if **publication == second)
+    );
 }
 
 #[tokio::test]
@@ -1769,6 +1998,73 @@ async fn runner_preview_connection_sends_first_event_and_drops_duplicate_sequenc
                 && progress.events[0].sequence == 1
                 && matches!(progress.events[0].event, RunnerInferenceProviderEvent::Done)
     ));
+}
+
+#[tokio::test]
+async fn worker_flushes_buffered_preview_and_resumes_after_idle() {
+    let fixture = Fixture::new("http://127.0.0.1:9").await;
+    let grant = fixture.grant("preview-flush", REQUEST).await;
+    fixture
+        .host
+        .set_attempt_active_for_test(&grant.attempt, true)
+        .await;
+    let mut worker =
+        crate::inference_connection::InferenceConnectionWorker::spawn(fixture.host.clone());
+    assert!(matches!(
+        worker.messages.recv().await,
+        Some(EdgeClientMessage::InferenceHello { .. })
+    ));
+    worker
+        .commands
+        .send(EdgeServerMessage::InferenceHelloAck {
+            negotiation: RunnerInferenceNegotiation::accepted(
+                RUNNER_INFERENCE_PROTOCOL_VERSION,
+                7,
+                1_000_000,
+            ),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), worker.messages.recv())
+            .await
+            .unwrap(),
+        Some(EdgeClientMessage::InferenceBindingPublish { .. })
+    ));
+    tokio::time::pause();
+    let send = |sequence| {
+        fixture
+            .host
+            .preview_tx
+            .send(InferencePreview {
+                attempt: grant.attempt.clone(),
+                sequence,
+                event: Some(RunnerInferenceProviderEvent::Json(serde_json::json!({
+                    "choices": [{"delta": {"content": "token"}}]
+                }))),
+            })
+            .unwrap()
+    };
+    send(0);
+    assert!(matches!(worker.messages.recv().await,
+        Some(EdgeClientMessage::InferenceProgress { progress, .. }) if progress.events[0].sequence == 0));
+    send(1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(49), worker.messages.recv())
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_millis(2), worker.messages.recv()).await.unwrap(),
+        Some(EdgeClientMessage::InferenceProgress { progress, .. }) if progress.events[0].sequence == 1
+    ));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    send(2);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_millis(2), worker.messages.recv()).await.unwrap(),
+        Some(EdgeClientMessage::InferenceProgress { progress, .. }) if progress.events[0].sequence == 2
+    ));
+    tokio::time::resume();
 }
 
 #[tokio::test]

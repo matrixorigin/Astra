@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use astra_server_types::edge_ws_protocol::{EdgeClientMessage, EdgeServerMessage};
 use astra_turn_types::runner_inference::*;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt, future::BoxFuture};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
@@ -312,6 +312,30 @@ impl InferenceConnection {
         messages
     }
 
+    fn progress_deadline(&self) -> Option<Instant> {
+        self.pending_progress
+            .values()
+            .filter(|pending| !pending.events.is_empty())
+            .map(|pending| pending.created + Duration::from_millis(50))
+            .min()
+    }
+
+    pub(crate) fn publication_ready(
+        &mut self,
+        publication: Result<Option<RunnerInferenceBindingPublication>, InferenceHostError>,
+    ) -> Vec<EdgeClientMessage> {
+        if let Ok(Some(publication)) = publication
+            && self.generation.is_some()
+            && self.publication_sent.is_none()
+        {
+            self.publication_sent = Some(publication.operation_id.clone());
+            return vec![EdgeClientMessage::InferenceBindingPublish {
+                publication: Box::new(publication),
+            }];
+        }
+        Vec::new()
+    }
+
     pub async fn handle(
         &mut self,
         message: EdgeServerMessage,
@@ -361,9 +385,12 @@ impl InferenceConnection {
                 self.poll().await
             }
             EdgeServerMessage::InferenceBindingAck { receipt } => {
+                let current = self.publication_sent.as_ref() == Some(&receipt.operation_id);
                 self.host.publication_ack(receipt).await?;
-                self.publication_sent = None;
-                self.publication_retry_at = None;
+                if current {
+                    self.publication_sent = None;
+                    self.publication_retry_at = None;
+                }
                 self.poll().await
             }
             EdgeServerMessage::InferenceBindingRejected { rejection } => {
@@ -683,16 +710,6 @@ impl InferenceConnection {
             let (grant, result) = action.map_err(|_| InferenceHostError::JournalIo)?;
             messages.extend(self.outcome(grant, result?).await?);
         }
-        // Configuration repair must not prevent custody delivery for an
-        // already-fenced attempt. Publication remains pending until repaired.
-        if let Ok(Some(publication)) = self.host.next_publication().await
-            && self.publication_sent.as_ref() != Some(&publication.operation_id)
-        {
-            self.publication_sent = Some(publication.operation_id.clone());
-            messages.push(EdgeClientMessage::InferenceBindingPublish {
-                publication: Box::new(publication),
-            });
-        }
         let pending = self.host.pending(MAX_PENDING_PROGRESS).await?;
         for (grant, _) in &pending {
             // A terminal outcome (including provider transport failure) owns
@@ -881,12 +898,23 @@ impl InferenceConnectionWorker {
             }
             let mut poll = tokio::time::interval(std::time::Duration::from_secs(1));
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut progress_flush = tokio::time::interval(Duration::from_millis(10));
-            progress_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Local configuration reads must not hold the connection's control
+            // and retained-result delivery while publication is in progress.
+            let mut publication = None::<BoxFuture<'static, _>>;
             loop {
+                let progress_deadline = connection.progress_deadline();
                 let result = tokio::select! {
                     message = input.recv() => match message {
-                        Some((message, _signal)) => connection.handle(message).await,
+                        Some((message, _signal)) => {
+                            let refresh = matches!(message,
+                                EdgeServerMessage::InferenceHelloAck { .. }
+                                | EdgeServerMessage::InferenceBindingAck { .. });
+                            let result = connection.handle(message).await;
+                            if refresh {
+                                poll.reset_immediately();
+                            }
+                            result
+                        },
                         None => break,
                     },
                     preview = preview_rx.recv(), if preview_open => match preview {
@@ -898,8 +926,27 @@ impl InferenceConnectionWorker {
                         }
                     },
                     _ = host.terminal_ready() => connection.poll().await,
-                    _ = poll.tick() => connection.poll().await,
-                    _ = progress_flush.tick() => Ok(connection.flush_progress()),
+                    _ = poll.tick() => {
+                        let result = connection.poll().await;
+                        if result.is_ok() && connection.generation.is_some()
+                            && connection.publication_sent.is_none() && publication.is_none()
+                        {
+                            let host = host.clone();
+                            publication = Some(async move { host.next_publication().await }.boxed());
+                        }
+                        result
+                    },
+                    ready = async {
+                        match publication.as_mut() {
+                            Some(future) => future.await,
+                            None => std::future::pending().await,
+                        }
+                    }, if publication.is_some() => {
+                        publication = None;
+                        Ok(connection.publication_ready(ready))
+                    },
+                    _ = tokio::time::sleep_until(progress_deadline.unwrap_or_else(Instant::now)),
+                        if progress_deadline.is_some() => Ok(connection.flush_progress()),
                     action = connection.actions.join_next(), if !connection.actions.is_empty() => {
                         match action {
                             Some(Ok((grant, result))) => match result {
