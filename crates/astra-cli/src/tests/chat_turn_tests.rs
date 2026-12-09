@@ -103,11 +103,7 @@ async fn slash_memory_search_with_mock() {
     let app = Router::new().route(
         "/memory/search",
         post(|| async {
-            axum::Json(serde_json::json!({
-                "results": [
-                    {"content": "user prefers Rust", "memory_type": "profile", "score": 0.9}
-                ]
-            }))
+            axum::Json(serde_json::json!([{"memory_id":"fixture", "content": "user prefers Rust", "memory_type": "profile", "score": 0.9}]))
         }),
     );
     let base = spawn_mock(app).await;
@@ -170,6 +166,8 @@ async fn memory_command_forwards_list_options_and_reports_show_and_forget_failur
             json!({"memory_id":"known","content":"synthetic preference"}),
         ),
         ("missing", serde_json::Value::Null),
+        ("mismatch", json!({"memory_id":"another","content":"other"})),
+        ("malformed", json!({"memory_id":"malformed"})),
     ] {
         Mock::given(method("GET"))
             .and(path(format!("/memory/expand/{id}")))
@@ -184,7 +182,26 @@ async fn memory_command_forwards_list_options_and_reports_show_and_forget_failur
         "Memory not found."
     );
 
+    assert!(
+        invoke(&["show", "mismatch"])
+            .await
+            .unwrap_err()
+            .contains("requested ID")
+    );
+    assert!(
+        invoke(&["show", "malformed"])
+            .await
+            .unwrap_err()
+            .contains("content")
+    );
+
     for (id, response) in [
+        (
+            "accepted",
+            ResponseTemplate::new(202).set_body_json(
+                json!({"status":"completed","deleted_count":1,"unresolved_count":0}),
+            ),
+        ),
         (
             "known",
             ResponseTemplate::new(200).set_body_json(
@@ -210,6 +227,11 @@ async fn memory_command_forwards_list_options_and_reports_show_and_forget_failur
             .mount(&server)
             .await;
     }
+    assert!(
+        invoke(&["forget", "accepted", "--reason", "synthetic test"])
+            .await
+            .is_err()
+    );
     invoke(&["forget", "known", "--reason", "synthetic test"])
         .await
         .unwrap();
@@ -224,5 +246,65 @@ async fn memory_command_forwards_list_options_and_reports_show_and_forget_failur
             .await
             .unwrap_err()
             .contains("not confirmed deleted")
+    );
+}
+
+#[tokio::test]
+async fn memory_search_distinguishes_no_matches_from_failed_requests() {
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+    let mut state = SessionState::default();
+    for (query, response, expected_error) in [
+        (
+            "two words",
+            ResponseTemplate::new(200).set_body_json(json!([])),
+            None,
+        ),
+        (
+            "rejected",
+            ResponseTemplate::new(403),
+            Some("Memory search failed"),
+        ),
+        (
+            "invalid",
+            ResponseTemplate::new(200).set_body_json(json!({})),
+            Some("Invalid memory search response"),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/memory/search"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({"query":query}),
+            ))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = handle_memory_domain_command(
+            "/memory",
+            &format!("search {query}"),
+            &api,
+            &mut state,
+            Some("fixture-token"),
+        )
+        .await;
+        match expected_error {
+            Some(message) => assert!(result.unwrap_err().contains(message)),
+            None => result.unwrap(),
+        }
+    }
+    assert!(
+        handle_memory_domain_command(
+            "/memory",
+            "search ",
+            &api,
+            &mut state,
+            Some("fixture-token")
+        )
+        .await
+        .is_err()
     );
 }

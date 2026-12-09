@@ -32,11 +32,13 @@ separate in parentheses.
 
 `astra memory list` shows up to 20 recent records, newest first, with their
 full IDs. Use `--type` to select a memory type and `--limit` to request
-1–500 records. Listing uses the authenticated Astra Server's `/memory/list`
+1–500 records. List and search hide internal session snapshots and report how many
+were hidden in the returned results. Listing uses the authenticated Astra Server's `/memory/list`
 endpoint. Upgrade the Server when installing the CLI version with this
 endpoint.
 
-`astra memory search <query>` finds relevant memories. Use
+`astra memory search <query>` finds relevant memories and prints full IDs. A successful
+search may have zero matches. A failed search exits with a nonzero status. Use
 `astra memory show <id>` to inspect a record and
 `astra memory forget <id> --reason <text>` to permanently delete that exact
 record. An absent record or an unconfirmed deletion returns a nonzero exit

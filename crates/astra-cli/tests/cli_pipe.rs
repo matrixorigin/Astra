@@ -3,6 +3,51 @@
 mod device_login;
 
 #[tokio::test]
+async fn memory_commands_report_full_details_and_search_failure_to_the_caller() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
+        cmd.env_clear()
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("ASTRA_API_URL", server.uri())
+            .env("ASTRA_ACCESS_TOKEN", "memory-command-test")
+            .env("ASTRA_DISABLE_AUTO_UPGRADE", "1")
+            .args(["memory"])
+            .args(args);
+        async move { cmd.output().await.unwrap() }
+    };
+    let content = format!("{}last line", "first lines\n".repeat(20));
+    Mock::given(method("GET"))
+        .and(path("/memory/expand/fixture"))
+        .and(header("authorization", "Bearer memory-command-test"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"memory_id":"fixture","content":content})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let show = run(&["show", "fixture"]).await;
+    assert!(show.status.success());
+    assert!(String::from_utf8_lossy(&show.stderr).contains("last line"));
+
+    Mock::given(method("POST"))
+        .and(path("/memory/search"))
+        .and(header("authorization", "Bearer memory-command-test"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let search = run(&["search", "fixture"]).await;
+    assert!(!search.status.success());
+    assert!(String::from_utf8_lossy(&search.stderr).contains("Memory search failed"));
+}
+
+#[tokio::test]
 async fn session_status_uses_the_chat_bearer_and_reports_the_observed_state() {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};

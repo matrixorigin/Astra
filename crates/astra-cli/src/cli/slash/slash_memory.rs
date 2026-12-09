@@ -1,6 +1,6 @@
 use crate::cli::surface::health_status_surface::health_status_icon;
 use crate::cli::{
-    cli_config::cli_utils::{prefix_chars, print_json_or_raw},
+    cli_config::cli_utils::{map_thin_err, prefix_chars, print_json_or_raw},
     session::session_runtime,
     session::session_state::SessionState,
     theme,
@@ -140,22 +140,13 @@ pub(crate) async fn execute_memory_command(
             let body = api
                 .get_memory_list_text(token, args.limit, args.memory_type.as_deref())
                 .await
-                .map_err(|e| format!("Memory list failed: {e}"))?;
+                .map_err(|e| format!("Memory list failed: {}", map_thin_err(e)))?;
             let page: MemoryPage = serde_json::from_str(&body)
                 .map_err(|e| format!("Invalid memory list response: {e}"))?;
-            if page.items.is_empty() {
-                eprintln!("No memories found.");
-            }
-            for (index, item) in page.items.iter().enumerate() {
-                let id =
-                    memory_result_id(item).ok_or("Memory list returned a record without an ID")?;
-                eprintln!(
-                    "  {}. {}  {}",
-                    index + 1,
-                    format_memory_entry_line(item),
-                    id
-                );
-            }
+            eprintln!(
+                "{}",
+                format_visible_memories(&page.items, "No memories found.")?
+            );
         }
         MemorySubcommand::Show(args) => {
             let path = astra_thin_client::paths::memory_expand(&args.memory_id)
@@ -163,8 +154,11 @@ pub(crate) async fn execute_memory_command(
             let body = api
                 .get_authed_path_text(token, &path)
                 .await
-                .map_err(|e| format!("Memory show failed: {e}"))?;
+                .map_err(|e| format!("Memory show failed: {}", map_thin_err(e)))?;
             let memory = parse_memory_detail(&body)?;
+            if memory_result_id(&memory) != Some(args.memory_id.as_str()) {
+                return Err("Memory details do not match the requested ID.".into());
+            }
             print_memory_detail_value(&memory);
         }
         MemorySubcommand::Forget(args) => {
@@ -178,7 +172,7 @@ pub(crate) async fn execute_memory_command(
             let response = api
                 .post_memory_purge_json(token, &payload)
                 .await
-                .map_err(|e| format!("Purge failed: {e}"))?;
+                .map_err(|e| format!("Purge failed: {}", map_thin_err(e)))?;
             let status = response.status();
             let body = response
                 .text()
@@ -189,6 +183,9 @@ pub(crate) async fn execute_memory_command(
                     "Purge failed: {}",
                     crate::cli::cli_config::cli_utils::read_api_error(status.as_u16(), &body)
                 ));
+            }
+            if status == reqwest::StatusCode::ACCEPTED {
+                return Err("Memory was not confirmed deleted: purge request accepted.".into());
             }
             eprintln!("{}", confirmed_memory_purge_notice(&body, &args.memory_id)?);
         }
@@ -243,39 +240,14 @@ pub(crate) async fn handle_memory_domain_command(
                         }
                     }
                 }
-                "search" if !sub_arg.is_empty() => {
-                    let top_k = state.runtime_config.memory.retrieval_top_k;
-                    let payload = serde_json::json!({
-                        "query": sub_arg,
-                        "top_k": top_k,
-                    });
-                    match api.post_memory_search_json(tok, &payload).await {
-                        Ok(r) if r.status().is_success() => {
-                            let body = r.text().await.unwrap_or_default();
-                            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&body) {
-                                if arr.is_empty() {
-                                    eprintln!("  {}", "No memories found.".dim());
-                                } else {
-                                    render_memory_search_results(&arr, sub_arg);
-                                }
-                            } else {
-                                print_json_or_raw(&body);
-                            }
-                        }
-                        Ok(r) => {
-                            let status = r.status();
-                            let body = r.text().await.unwrap_or_default();
-                            eprintln!(
-                                "  ✗ Memory search failed: {}",
-                                crate::cli::cli_config::cli_utils::read_api_error(
-                                    status.as_u16(),
-                                    &body
-                                )
-                                .red()
-                            );
-                        }
-                        Err(e) => eprintln!("{}", format!("  ✗ Memory unreachable: {e}").red()),
-                    }
+                "search" => {
+                    search_memories(
+                        api,
+                        tok,
+                        sub_arg,
+                        state.runtime_config.memory.retrieval_top_k,
+                    )
+                    .await?;
                 }
                 _ if sub_arg.is_empty() && (subcmd == "list" || subcmd == "ls") => {
                     let payload = serde_json::json!({
@@ -1731,38 +1703,57 @@ fn render_memory_list(arr: &[serde_json::Value]) {
     eprintln!("  {} memories", total_visible.to_string().magenta());
 }
 
-/// Render `/memory search` results: numbered list with session protos filtered out.
-fn render_memory_search_results(arr: &[serde_json::Value], query: &str) {
-    let mut session_count = 0usize;
-    let mut visible: Vec<&serde_json::Value> = Vec::new();
-    for m in arr {
-        let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
-        if is_session_proto(content) {
-            session_count += 1;
-        } else {
-            visible.push(m);
+async fn search_memories(
+    api: &astra_thin_client::ThinClient,
+    token: &str,
+    query: &str,
+    top_k: u32,
+) -> Result<(), String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("Memory search requires a non-empty query.".into());
+    }
+    let body = api
+        .post_bearer_path_json_text(
+            token,
+            astra_thin_client::paths::MEMORY_SEARCH,
+            &serde_json::json!({"query":query,"top_k":top_k}),
+        )
+        .await
+        .map_err(|e| format!("Memory search failed: {}", map_thin_err(e)))?;
+    let items: Vec<serde_json::Value> =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid memory search response: {e}"))?;
+    eprintln!(
+        "{}",
+        format_visible_memories(&items, &format!("No results for {query:?}"))?
+    );
+    Ok(())
+}
+
+fn format_visible_memories(
+    items: &[serde_json::Value],
+    empty_message: &str,
+) -> Result<String, String> {
+    let mut lines = Vec::new();
+    for item in items {
+        if is_session_proto(item.get("content").and_then(|v| v.as_str()).unwrap_or("")) {
+            continue;
         }
+        let id = memory_result_id(item).ok_or("Memory service returned a record without an ID")?;
+        lines.push(format!(
+            "  {}. {}  {id}",
+            lines.len() + 1,
+            format_memory_entry_line(item)
+        ));
     }
-    if visible.is_empty() {
-        eprintln!("  {}", format!("No results for {query:?}").dim());
-    } else {
-        for (i, m) in visible.iter().enumerate() {
-            let id = memory_result_id(m).unwrap_or("");
-            let short_id = prefix_chars(id, 8);
-            eprintln!(
-                "  {}. {}  {}",
-                (i + 1).to_string().magenta(),
-                format_memory_entry_line(m),
-                short_id.dim()
-            );
-        }
+    let hidden = items.len() - lines.len();
+    if items.is_empty() {
+        lines.push(format!("  {empty_message}"));
     }
-    if session_count > 0 {
-        eprintln!(
-            "  {}",
-            format!("({session_count} session entries hidden)").dim()
-        );
+    if hidden > 0 {
+        lines.push(format!("  ({hidden} session entries hidden)"));
     }
+    Ok(lines.join("\n"))
 }
 
 fn parse_memory_detail(body: &str) -> Result<serde_json::Value, String> {
@@ -1773,6 +1764,12 @@ fn parse_memory_detail(body: &str) -> Result<serde_json::Value, String> {
     }
     if memory_result_id(&memory).is_none() {
         return Err("Memory details are missing an ID.".into());
+    }
+    if !memory
+        .get("content")
+        .is_some_and(|content| content.is_string())
+    {
+        return Err("Memory details are missing content.".into());
     }
     Ok(memory)
 }
@@ -1806,12 +1803,8 @@ fn print_memory_detail_value(m: &serde_json::Value) {
         eprintln!("  {:<12}  {}", "tags".dim(), tags.join(", "));
     }
     eprintln!("  {}", "─".repeat(50).dim());
-    for line in content.lines().take(20) {
+    for line in content.lines() {
         eprintln!("  {line}");
-    }
-    let line_count = content.lines().count();
-    if line_count > 20 {
-        eprintln!("  {} ({} more lines)", "…".dim(), line_count - 20);
     }
     eprintln!();
 }
@@ -2128,6 +2121,26 @@ mod tests {
         session_memory_headline_from_body, store_current_session_memory,
     };
     use astra_services::SessionArtifactStore;
+
+    #[test]
+    fn visible_memory_output_hides_session_records_and_preserves_full_ids() {
+        use serde_json::json;
+        let items = [
+            json!({"content":"[@session/memory] internal snapshot"}),
+            json!({"content":"[@session/active] internal state"}),
+            json!({"memory_id":"0123456789abcdef","memory_type":"semantic","content":"visible"}),
+        ];
+        assert_eq!(
+            super::format_visible_memories(&items, "Empty").unwrap(),
+            "  1. [semantic] visible  0123456789abcdef\n  (2 session entries hidden)"
+        );
+        assert_eq!(
+            super::format_visible_memories(&items[..2], "Empty").unwrap(),
+            "  (2 session entries hidden)"
+        );
+        assert!(super::format_visible_memories(&[json!({"content":"no id"})], "Empty").is_err());
+    }
+
     #[test]
     fn memory_health_lines_uses_shared_health_icon_semantics() {
         let lines = memory_health_lines(r#"{"status":"healthy","total_memories":3}"#);
