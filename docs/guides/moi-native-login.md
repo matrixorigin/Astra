@@ -160,6 +160,12 @@ erase pending intent: the issuer may already have consumed the old token.
 Account identity and local resume metadata remain readable while pending;
 ordinary token snapshots do not expose that session's access token.
 
+When the access token needs renewal, `astra doctor` uses the normal refresh
+path before checking sign-in. If renewal is already in progress, wait and
+retry the diagnostic. If the sign-in service cannot be reached before a
+refresh starts, the saved session is preserved. Sign in again when the
+diagnostic says the session needs renewal.
+
 Refresh attempts record bounded diagnostics by default in
 `~/.moi/auth-refresh.jsonl` (or the selected `MOI_AUTH_DIR`). The file is private
 (0600), limited to 64 KiB, and restarts from empty when the next record would

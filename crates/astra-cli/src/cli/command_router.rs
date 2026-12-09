@@ -4853,12 +4853,7 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
     stdout_println!("{}", "API Server".bold().magenta());
     stdout_println!("  {} {}", "URL:".dim(), api.api_origin());
     let health = match api.get_health_text().await {
-        Ok(body)
-            if crate::cli::surface::health_status_surface::api_health_body_is_healthy(&body) =>
-        {
-            Ok(format!("Healthy ({})", body.trim()))
-        }
-        Ok(_) => Err("Server did not report a healthy status.".into()),
+        Ok(body) => crate::cli::surface::health_status_surface::doctor_health_status(&body),
         Err(ThinClientError::Api { status, .. }) => {
             Err(format!("Health check returned HTTP {}.", status.as_u16()))
         }
@@ -4875,7 +4870,11 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
     let creds = load_credentials();
     let name = profile_name(profile, &creds);
     stdout_println!("  {} {}", "Profile:".dim(), name);
-    print_doctor_status(doctor_authentication(api, profile).await, &mut issues);
+    let login_profile = profile.or_else(|| {
+        (creds.current_profile.is_some() || creds.profiles.contains_key(&name))
+            .then_some(name.as_str())
+    });
+    print_doctor_status(doctor_authentication(api, login_profile).await, &mut issues);
     stdout_println!();
 
     // 4. Cloud synchronization
@@ -5086,42 +5085,80 @@ fn print_doctor_status(result: Result<String, String>, issues: &mut Vec<String>)
     }
 }
 
+fn doctor_native_auth_issue(issue: astra_credentials::native::AccessMiss) -> String {
+    use astra_credentials::native::AccessMiss;
+    match issue {
+        AccessMiss::NotLoggedIn => "No usable saved sign-in. Run `astra login` to sign in.",
+        AccessMiss::NetworkUnavailable => {
+            "Could not reach the sign-in service. Retry `astra doctor` when the connection is available."
+        }
+        AccessMiss::ReauthenticationRequired => "Sign-in needs to be renewed. Run `astra login`.",
+        AccessMiss::RefreshInProgress => {
+            "Sign-in refresh is in progress. Wait a moment, then retry `astra doctor`."
+        }
+        AccessMiss::AccountChanged => "Sign-in changed. Run `astra doctor` again.",
+        AccessMiss::Unavailable => "Could not use the saved sign-in. Retry `astra doctor`.",
+    }
+    .into()
+}
+
+fn doctor_login_command(profile: Option<&str>) -> String {
+    match profile {
+        Some(profile) => format!("`astra --profile={} login`", shell_words::quote(profile)),
+        None => "`astra login`".into(),
+    }
+}
+
 async fn doctor_authentication(
     api: &astra_thin_client::ThinClient,
-    profile: Option<&str>,
+    login_profile: Option<&str>,
 ) -> Result<String, String> {
-    use astra_credentials::native::SignInStatus;
+    use astra_credentials::native::{AccessMiss, SignInStatus};
 
-    let token = match get_profile_and_token(profile) {
-        Ok((_, _, _, token)) => token,
-        Err(_) => {
-            let message = if let Some(binding) = crate::cli::native_auth::active() {
-                match binding.sign_in_status().await {
-                    Ok(SignInStatus::RefreshInProgress) => {
-                        "Sign-in refresh is in progress. Please wait."
-                    }
-                    Ok(SignInStatus::ReauthenticationRequired) => {
-                        "Sign-in needs to be renewed. Run `astra login`."
-                    }
-                    Ok(SignInStatus::SignedIn) | Err(_) => "Could not read the saved sign-in.",
-                }
-            } else {
-                "No usable saved sign-in. Run `astra login` to sign in."
-            };
-            return Err(message.into());
+    let (token, rejected_hint) = if let Some(binding) = crate::cli::native_auth::active() {
+        // Inspect an existing rotation without waiting for its writer. If a
+        // refresh is needed, carry the credential owner's typed result.
+        match binding.sign_in_status().await {
+            Ok(SignInStatus::RefreshInProgress) => {
+                return Err(doctor_native_auth_issue(AccessMiss::RefreshInProgress));
+            }
+            Ok(SignInStatus::ReauthenticationRequired) => {
+                return Err(doctor_native_auth_issue(
+                    AccessMiss::ReauthenticationRequired,
+                ));
+            }
+            _ => {}
         }
+        let token = binding
+            .access_token()
+            .await
+            .map_err(|error| doctor_native_auth_issue(error.access_miss()))?;
+        (token, "Check `astra auth status`.".into())
+    } else {
+        let (_, name, _, token) = get_profile_and_token(login_profile).map_err(|_| {
+            format!(
+                "No usable saved sign-in. Run {} to sign in.",
+                doctor_login_command(login_profile)
+            )
+        })?;
+        let login = doctor_login_command(Some(&name));
+        (
+            token,
+            format!("Run {login} using the same server URL to renew this profile's sign-in."),
+        )
     };
 
+    // This diagnostic has already acquired the bearer for its selected owner.
     let body = api
+        .clone()
+        .without_bearer_provider()
         .get_auth_me_text(&token)
         .await
         .map_err(|error| match error {
             ThinClientError::Api {
                 status: reqwest::StatusCode::UNAUTHORIZED,
                 ..
-            } => {
-                "Server rejected your current sign-in (HTTP 401). Check `astra auth status`.".into()
-            }
+            } => format!("Server rejected your current sign-in (HTTP 401). {rejected_hint}"),
             ThinClientError::Api { status, .. } => {
                 format!("Could not verify sign-in (HTTP {}).", status.as_u16())
             }
