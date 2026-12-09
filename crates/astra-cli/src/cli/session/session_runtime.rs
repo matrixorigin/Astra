@@ -1503,26 +1503,11 @@ pub(crate) async fn session_execution_status(
         } else {
             Some(id)
         };
-        let mut cli = String::from("astra");
-        if let Some(profile) = profile {
-            cli.push_str(&format!(" --profile={}", shell_words::quote(profile)));
-        }
-        // A copied recovery command must target the server that answered this read.
-        let url = api.base_url();
-        let endpoint = url.as_str().trim_end_matches('/');
+        let (cli, needs_endpoint) =
+            crate::cli::cli_config::cli_utils::recovery_cli(api, profile);
         let mut detail = map_thin_err(error);
-        if crate::cli::native_auth::active().is_none()
-            && crate::cli::config_manager::resolve_api_url(None).ok().as_deref() != Some(endpoint)
-        {
-            if url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none()
-            {
-                cli.push_str(&format!(" --api-url={}", shell_words::quote(endpoint)));
-            } else {
-                detail.push_str("\nUse the same --api-url option for the following commands.");
-            }
+        if needs_endpoint {
+            detail.push_str("\nSet ASTRA_API_URL to the current server URL before running the following commands; sensitive URL details are omitted.");
         }
         match crate::cli::stream::streaming_types::session_cancel_and_resume_commands(&cli, owner_session) {
             Some((cancel, resume)) => format!(

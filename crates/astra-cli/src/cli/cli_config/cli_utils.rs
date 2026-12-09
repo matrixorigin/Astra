@@ -434,6 +434,48 @@ pub(crate) fn installed_cli_owner_metadata() -> (Option<String>, Option<String>)
         .unwrap_or((None, None))
 }
 
+fn safe_recovery_endpoint(url: &url::Url) -> Option<&str> {
+    (url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then_some(url.as_str().trim_end_matches('/'))
+}
+
+/// Display the selected server without exposing URL credentials or parameters.
+pub(crate) fn display_api_url(url: &url::Url) -> String {
+    if let Some(endpoint) = safe_recovery_endpoint(url) {
+        return endpoint.to_owned();
+    }
+    let mut redacted = url.clone();
+    if redacted.set_password(None).is_err() || redacted.set_username("").is_err() {
+        return "[sensitive URL details omitted]".into();
+    }
+    redacted.set_query(None);
+    redacted.set_fragment(None);
+    format!(
+        "{} (sensitive URL details omitted)",
+        redacted.as_str().trim_end_matches('/')
+    )
+}
+
+/// Build a copyable command for the same server and profile. The caller must
+/// explain how to supply the server when its URL cannot safely be printed.
+pub(crate) fn recovery_cli(
+    api: &astra_thin_client::ThinClient,
+    profile: Option<&str>,
+) -> (String, bool) {
+    let mut cli = String::from("astra");
+    let endpoint = safe_recovery_endpoint(api.base_url());
+    if let Some(endpoint) = endpoint {
+        cli.push_str(&format!(" --api-url={}", shell_words::quote(endpoint)));
+    }
+    if let Some(profile) = profile {
+        cli.push_str(&format!(" --profile={}", shell_words::quote(profile)));
+    }
+    (cli, endpoint.is_none())
+}
+
 /// Atomically describe which owner a background cloud operation belongs to.
 ///
 /// The credential file is checked against the captured account id before its
@@ -1267,6 +1309,40 @@ mod tests {
     use std::sync::{Mutex, OnceLock};
     use wiremock::matchers::{header_exists, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn recovery_commands_and_server_display_do_not_disclose_url_components() {
+        for (url, secret) in [
+            ("https://synthetic-user@example.test/api", "synthetic-user"),
+            (
+                "https://user:synthetic-pass@example.test/api",
+                "synthetic-pass",
+            ),
+            (
+                "https://example.test/api?token=synthetic-query",
+                "synthetic-query",
+            ),
+            (
+                "https://example.test/api#synthetic-fragment",
+                "synthetic-fragment",
+            ),
+        ] {
+            let api = astra_thin_client::ThinClient::new(url, None).unwrap();
+            let display = super::display_api_url(api.base_url());
+            let (command, needs_endpoint) = super::recovery_cli(&api, Some("qa space"));
+            assert!(!display.contains(secret), "{display}");
+            assert!(!command.contains(secret), "{command}");
+            assert_eq!(command, "astra --profile='qa space'");
+            assert!(needs_endpoint);
+        }
+        let api = astra_thin_client::ThinClient::new("https://example.test/api", None).unwrap();
+        let (command, needs_endpoint) = super::recovery_cli(&api, Some("qa space"));
+        assert_eq!(
+            command,
+            "astra --api-url=https://example.test/api --profile='qa space'"
+        );
+        assert!(!needs_endpoint);
+    }
 
     struct EnvGuard {
         key: &'static str,

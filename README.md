@@ -309,9 +309,9 @@ clients can prompt. A separate `astra-edge` WebSocket runner is not required:
 ordinary CLI tools use the CLI's own authenticated callback transport. `--explain verbose` prints the runtime-recorded Explain
 Analyze execution tree for the turn, with known unmeasured boundaries shown.
 
-If a command returns `401`, the access token has expired: run
-`astra refresh`. `astra doctor` checks the install, Server, and login in
-one go. Sessions and journals live under `~/.astra`.
+If a command returns `401`, run `astra doctor` to check the Server and the
+selected sign-in and see the appropriate recovery guidance. Sessions and
+journals live under `~/.astra`.
 
 ### Use Astra Desktop on macOS
 

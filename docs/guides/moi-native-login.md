@@ -170,6 +170,11 @@ When an environment bearer or explicit legacy profile is selected,
 requests, and its recovery guidance applies to the selected source.
 For legacy profiles, a rejected access token may still be renewable; the
 suggested refresh or login command keeps the selected endpoint and profile.
+If refresh is rejected, check the sign-in again before logging in, in case
+another process has already renewed it. The displayed Server URL and suggested
+commands omit URL credentials, query parameters, and fragments; if they are
+needed to reach the current Server, set `ASTRA_API_URL` to the full URL before
+running the suggested command.
 Replace an unusable `ASTRA_ACCESS_TOKEN` to keep using it, or unset it before
 native login.
 The server-reported user ID must match a saved native or legacy account; an

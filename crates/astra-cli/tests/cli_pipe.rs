@@ -256,11 +256,12 @@ async fn mock_doctor_health(server: &wiremock::MockServer, calls: u64) {
 }
 
 #[cfg(unix)]
-async fn run_doctor_action(
+async fn run_recovery_action(
     root: &std::path::Path,
     output: &str,
     action: &str,
     extra: &[&str],
+    environment: &[(&str, &str)],
 ) -> std::process::Output {
     let command = output
         .split('`')
@@ -270,7 +271,11 @@ async fn run_doctor_action(
     assert_eq!(args.remove(0), "astra");
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        isolated_cli(root).args(args).args(extra).output(),
+        isolated_cli(root)
+            .envs(environment.iter().copied())
+            .args(args)
+            .args(extra)
+            .output(),
     )
     .await
     .expect("suggested action timed out")
@@ -419,7 +424,10 @@ async fn doctor_distinguishes_service_failures_from_rejected_credentials() {
     drop(lock);
     let text = doctor_output(root.path(), &[], None).await;
     assert!(
-        text.contains("Sign-in needs to be renewed. Run `astra login`."),
+        text.contains(&format!(
+            "Sign-in needs to be renewed. Run `astra --api-url={} login`.",
+            server.uri()
+        )),
         "{text}"
     );
 }
@@ -451,12 +459,18 @@ async fn doctor_distinguishes_native_refresh_rejection_from_issuer_connection_fa
     for (origin, hint, expected) in [
         (
             issuer.uri(),
-            "Sign-in needs to be renewed. Run `astra login`.",
+            format!(
+                "Sign-in needs to be renewed. Run `astra --api-url={} login`.",
+                server.uri()
+            ),
             SignInStatus::ReauthenticationRequired,
         ),
         (
             "http://127.0.0.1:0".to_string(),
-            "Could not reach the sign-in service. Retry `astra doctor`",
+            format!(
+                "Could not reach the sign-in service. Retry `astra --api-url={} doctor`",
+                server.uri()
+            ),
             SignInStatus::SignedIn,
         ),
     ] {
@@ -468,7 +482,7 @@ async fn doctor_distinguishes_native_refresh_rejection_from_issuer_connection_fa
             unix_now().unwrap() - 1,
         );
         let text = doctor_output(root.path(), &[], None).await;
-        assert!(text.contains(hint), "{text}");
+        assert!(text.contains(&hint), "{text}");
         let (_, status) = NativeStore::with_directory(root.path().join(".moi"))
             .status()
             .await
@@ -720,7 +734,7 @@ async fn doctor_guidance_recovers_legacy_credentials_on_the_selected_server() {
         text.contains("Server rejected your current sign-in"),
         "{text}"
     );
-    let refresh = run_doctor_action(root.path(), &text, "refresh", &[]).await;
+    let refresh = run_recovery_action(root.path(), &text, "refresh", &[], &[]).await;
     assert!(
         refresh.status.success(),
         "{}",
@@ -734,7 +748,7 @@ async fn doctor_guidance_recovers_legacy_credentials_on_the_selected_server() {
         .unwrap();
     let text = doctor_output(root.path(), &args, None).await;
     assert!(text.contains("No usable saved sign-in"), "{text}");
-    let refresh = run_doctor_action(root.path(), &text, "refresh", &[]).await;
+    let refresh = run_recovery_action(root.path(), &text, "refresh", &[], &[]).await;
     assert!(
         refresh.status.success(),
         "{}",
@@ -747,7 +761,7 @@ async fn doctor_guidance_recovers_legacy_credentials_on_the_selected_server() {
         None,
     )
     .await;
-    let login = run_doctor_action(
+    let login = run_recovery_action(
         root.path(),
         &text,
         "login",
@@ -757,6 +771,7 @@ async fn doctor_guidance_recovers_legacy_credentials_on_the_selected_server() {
             "--password",
             "synthetic-password",
         ],
+        &[],
     )
     .await;
     assert!(!login.status.success());
@@ -768,6 +783,309 @@ async fn doctor_guidance_recovers_legacy_credentials_on_the_selected_server() {
             .unwrap()
             .is_empty()
     );
+
+    // A rejected refresh must not leave the user in a doctor/refresh loop.
+    server.reset().await;
+    store
+        .mutate(|file| {
+            let profile = file.profiles.get_mut("qa space").unwrap();
+            profile.access_token = Some("expired-access".into());
+            profile.refresh_token = Some("revoked-refresh".into());
+        })
+        .unwrap();
+    mock_doctor_health(&server, 2).await;
+    Mock::given(method("GET"))
+        .and(path("/auth/me"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/auth/refresh"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/auth/login"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let text = doctor_output(root.path(), &args, None).await;
+    assert!(text.contains("If refresh is rejected"), "{text}");
+    let refresh = run_recovery_action(root.path(), &text, "refresh", &[], &[]).await;
+    assert!(!refresh.status.success());
+    let text = doctor_output(root.path(), &args, None).await;
+    assert!(text.contains("If refresh is rejected"), "{text}");
+    let login = run_recovery_action(
+        root.path(),
+        &text,
+        "login",
+        &[
+            "--username",
+            "synthetic-user",
+            "--password",
+            "synthetic-password",
+        ],
+        &[],
+    )
+    .await;
+    assert!(!login.status.success());
+    server.verify().await;
+    assert!(
+        configured_server
+            .received_requests()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // An unavailable API does not establish that credentials were rejected.
+    server.reset().await;
+    mock_doctor_health(&server, 1).await;
+    Mock::given(method("GET"))
+        .and(path("/auth/me"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let text = doctor_output(root.path(), &args, None).await;
+    assert!(
+        text.contains("Could not verify sign-in (HTTP 503)"),
+        "{text}"
+    );
+    assert!(!text.contains("If refresh is rejected"), "{text}");
+    server.verify().await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn doctor_does_not_treat_session_metadata_as_a_legacy_login() {
+    use astra_credentials::{CredentialStore, Profile};
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let url = server.uri();
+    CredentialStore::with_path(root.path().join(".astra/credentials.json"))
+        .mutate(|file| {
+            file.profiles.insert(
+                "default".into(),
+                Profile {
+                    last_session_id: Some("session-1".into()),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+    mock_doctor_health(&server, 1).await;
+    Mock::given(method("GET"))
+        .and(path("/auth/methods"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "password": true, "memoria": null,
+            "uc": {"issuer": format!("{url}/realms/moi"), "client_id": "astra-cli",
+                "moi_api_url": url, "scope": "openid profile email astra:user aistudio:user", "resource": "astra-api"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/realms/moi/.well-known/openid-configuration"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let text = doctor_output(root.path(), &["--api-url", &url], None).await;
+    assert!(
+        text.contains(&format!("`astra --api-url={url} login`")),
+        "{text}"
+    );
+    assert!(!text.contains("--profile=default"), "{text}");
+    let login = run_recovery_action(root.path(), &text, "login", &[], &[]).await;
+    assert!(!login.status.success());
+    server.verify().await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn doctor_native_recovery_keeps_the_selected_server_when_environment_differs() {
+    use astra_credentials::native::unix_now;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let other = MockServer::start().await;
+    let url = server.uri();
+    let other_url = other.uri();
+    publish_doctor_session(
+        root.path(),
+        &url,
+        &format!("{url}/realms/moi"),
+        unix_now().unwrap() - 1,
+    );
+    mock_doctor_health(&server, 1).await;
+    Mock::given(method("POST"))
+        .and(path("/realms/moi/protocol/openid-connect/token"))
+        .respond_with(ResponseTemplate::new(400))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/auth/methods"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"password": true, "uc": {}})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let output = isolated_cli(root.path())
+        .env("ASTRA_API_URL", &other_url)
+        .args(["--api-url", &url, "doctor"])
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains(&format!("`astra --api-url={url} login`")),
+        "{text}"
+    );
+    let login = run_recovery_action(
+        root.path(),
+        &text,
+        "login",
+        &[],
+        &[("ASTRA_API_URL", &other_url)],
+    )
+    .await;
+    assert!(!login.status.success());
+    server.verify().await;
+    assert!(other.received_requests().await.unwrap().is_empty());
+
+    // Session recovery must retain the same native endpoint as well.
+    server.reset().await;
+    publish_doctor_session(
+        root.path(),
+        &url,
+        &format!("{url}/realms/moi"),
+        unix_now().unwrap() + 3600,
+    );
+    for (verb, status, body) in [
+        (
+            "GET",
+            409,
+            serde_json::json!({"error_code":"cancellation_recovery_required", "detail":"Recovery needed", "metadata":{"session_id":"s1"}}),
+        ),
+        (
+            "POST",
+            200,
+            serde_json::json!({"session_id":"s1", "status":"cancelled", "execution_settled":true, "runs":[]}),
+        ),
+    ] {
+        Mock::given(method(verb))
+            .and(path("/sessions/s1/cancel"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let status = isolated_cli(root.path())
+        .env("ASTRA_API_URL", &other_url)
+        .args(["--api-url", &url, "session", "status", "s1"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!status.status.success());
+    let detail = String::from_utf8(status.stderr).unwrap();
+    let cancel = run_recovery_action(
+        root.path(),
+        &detail,
+        "session cancel s1",
+        &[],
+        &[("ASTRA_API_URL", &other_url)],
+    )
+    .await;
+    assert!(
+        cancel.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cancel.stderr)
+    );
+    server.verify().await;
+    assert!(other.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn doctor_does_not_disclose_sensitive_server_url_in_output_or_recovery() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let other = MockServer::start().await;
+    let sensitive = format!(
+        "{}?token=synthetic-query#synthetic-fragment",
+        server
+            .uri()
+            .replacen("http://", "http://synthetic-user:synthetic-password@", 1)
+    );
+    mock_doctor_health(&server, 1).await;
+    Mock::given(method("POST"))
+        .and(path("/auth/login"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let output = isolated_cli(root.path())
+        .env("ASTRA_API_URL", other.uri())
+        .args(["--api-url", &sensitive, "--profile", "qa", "doctor"])
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    for secret in [
+        "synthetic-user",
+        "synthetic-password",
+        "synthetic-query",
+        "synthetic-fragment",
+    ] {
+        assert!(
+            !text.contains(secret) && !stderr.contains(secret),
+            "secret leaked"
+        );
+    }
+    assert!(text.contains("sensitive URL details omitted"), "{text}");
+    assert!(
+        text.contains("ASTRA_API_URL set to the current server URL"),
+        "{text}"
+    );
+    assert!(text.contains("`astra --profile=qa login`"), "{text}");
+    let login = run_recovery_action(
+        root.path(),
+        &text,
+        "login",
+        &["--username", "login-user", "--password", "login-password"],
+        &[("ASTRA_API_URL", &sensitive)],
+    )
+    .await;
+    assert!(!login.status.success());
+    server.verify().await;
+    assert!(other.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]

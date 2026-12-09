@@ -4851,7 +4851,11 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
 
     // 2. API server connectivity
     stdout_println!("{}", "API Server".bold().magenta());
-    stdout_println!("  {} {}", "URL:".dim(), api.api_origin());
+    stdout_println!(
+        "  {} {}",
+        "URL:".dim(),
+        cli_utils::display_api_url(api.base_url())
+    );
     let health = match api.get_health_text().await {
         Ok(body) => crate::cli::surface::health_status_surface::doctor_health_status(&body),
         Err(ThinClientError::Api { status, .. }) => {
@@ -4874,15 +4878,19 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
         None
     };
     let creds = load_credentials();
-    let name = profile_name(profile, &creds);
+    let (owner_name, owner_account) = cli_utils::installed_cli_owner_metadata();
+    let name = owner_name.unwrap_or_else(|| profile_name(profile, &creds));
     if environment_token.is_some() {
         stdout_println!("  {} ASTRA_ACCESS_TOKEN", "Source:".dim());
     } else {
         stdout_println!("  {} {}", "Profile:".dim(), name);
     }
     let login_profile = profile.or_else(|| {
-        (creds.current_profile.is_some() || creds.profiles.contains_key(&name))
-            .then_some(name.as_str())
+        (native.is_none()
+            && owner_account
+                .as_deref()
+                .is_some_and(|account| !account.trim().is_empty()))
+        .then_some(name.as_str())
     });
     print_doctor_status(
         doctor_authentication(
@@ -5105,21 +5113,37 @@ fn print_doctor_status(result: Result<String, String>, issues: &mut Vec<String>)
     }
 }
 
-fn doctor_native_auth_issue(issue: astra_credentials::native::AccessMiss) -> String {
+fn doctor_native_auth_issue(
+    api: &astra_thin_client::ThinClient,
+    issue: astra_credentials::native::AccessMiss,
+) -> String {
     use astra_credentials::native::AccessMiss;
     match issue {
-        AccessMiss::NotLoggedIn => "No usable saved sign-in. Run `astra login` to sign in.",
-        AccessMiss::NetworkUnavailable => {
-            "Could not reach the sign-in service. Retry `astra doctor` when the connection is available."
-        }
-        AccessMiss::ReauthenticationRequired => "Sign-in needs to be renewed. Run `astra login`.",
-        AccessMiss::RefreshInProgress => {
-            "Sign-in refresh is in progress. Wait a moment, then retry `astra doctor`."
-        }
-        AccessMiss::AccountChanged => "Sign-in changed. Run `astra doctor` again.",
-        AccessMiss::Unavailable => "Could not use the saved sign-in. Retry `astra doctor`.",
+        AccessMiss::NotLoggedIn => format!(
+            "No usable saved sign-in. Run {} to sign in.",
+            doctor_auth_command(api, None, "login")
+        ),
+        AccessMiss::NetworkUnavailable => format!(
+            "Could not reach the sign-in service. Retry {} when the connection is available.",
+            doctor_auth_command(api, None, "doctor")
+        ),
+        AccessMiss::ReauthenticationRequired => format!(
+            "Sign-in needs to be renewed. Run {}.",
+            doctor_auth_command(api, None, "login")
+        ),
+        AccessMiss::RefreshInProgress => format!(
+            "Sign-in refresh is in progress. Wait a moment, then retry {}.",
+            doctor_auth_command(api, None, "doctor")
+        ),
+        AccessMiss::AccountChanged => format!(
+            "Sign-in changed. Run {} again.",
+            doctor_auth_command(api, None, "doctor")
+        ),
+        AccessMiss::Unavailable => format!(
+            "Could not use the saved sign-in. Retry {}.",
+            doctor_auth_command(api, None, "doctor")
+        ),
     }
-    .into()
 }
 
 fn doctor_auth_command(
@@ -5127,14 +5151,15 @@ fn doctor_auth_command(
     profile: Option<&str>,
     action: &str,
 ) -> String {
-    let url = api.api_origin();
-    let profile = profile
-        .map(|profile| format!(" --profile={}", shell_words::quote(profile)))
-        .unwrap_or_default();
-    format!(
-        "`astra --api-url={}{profile} {action}`",
-        shell_words::quote(&url)
-    )
+    let (cli, needs_endpoint) = cli_utils::recovery_cli(api, profile);
+    let command = format!("`{cli} {action}`");
+    if needs_endpoint {
+        format!(
+            "{command} with ASTRA_API_URL set to the current server URL (sensitive URL details omitted)"
+        )
+    } else {
+        command
+    }
 }
 
 fn doctor_legacy_recovery(
@@ -5154,8 +5179,10 @@ fn doctor_legacy_recovery(
     });
     if can_refresh {
         format!(
-            "Try {} to renew this profile's sign-in.",
-            doctor_auth_command(api, profile, "refresh")
+            "Try {} to renew this profile's sign-in. If refresh is rejected, wait for any concurrent sign-in to finish and retry {}; if sign-in is still unusable, run {}.",
+            doctor_auth_command(api, profile, "refresh"),
+            doctor_auth_command(api, profile, "doctor"),
+            doctor_auth_command(api, profile, "login")
         )
     } else {
         let login = doctor_auth_command(api, profile, "login");
@@ -5186,21 +5213,28 @@ async fn doctor_authentication(
         // refresh is needed, carry the credential owner's typed result.
         match binding.sign_in_status().await {
             Ok(SignInStatus::RefreshInProgress) => {
-                return Err(doctor_native_auth_issue(AccessMiss::RefreshInProgress));
+                return Err(doctor_native_auth_issue(api, AccessMiss::RefreshInProgress));
             }
             Ok(SignInStatus::ReauthenticationRequired) => {
                 return Err(doctor_native_auth_issue(
+                    api,
                     AccessMiss::ReauthenticationRequired,
                 ));
             }
             Ok(SignInStatus::SignedIn) => {}
-            Err(error) => return Err(doctor_native_auth_issue(error)),
+            Err(error) => return Err(doctor_native_auth_issue(api, error)),
         }
         let token = binding
             .access_token()
             .await
-            .map_err(|error| doctor_native_auth_issue(error.access_miss()))?;
-        (token, "Check the server or renew sign-in if needed; `astra auth status` only shows local state.".into())
+            .map_err(|error| doctor_native_auth_issue(api, error.access_miss()))?;
+        (
+            token,
+            format!(
+                "Check the server or renew sign-in if needed; {} only shows local state.",
+                doctor_auth_command(api, None, "auth status")
+            ),
+        )
     } else if let Some(token) = environment_token {
         (token, "Check or replace ASTRA_ACCESS_TOKEN.".into())
     } else {
@@ -5215,7 +5249,12 @@ async fn doctor_authentication(
     };
 
     let expected_user_id = if uses_saved_credentials {
-        Some(cli_utils::cli_account_id().ok_or("Sign-in changed. Run `astra doctor` again.")?)
+        Some(cli_utils::cli_account_id().ok_or_else(|| {
+            format!(
+                "Sign-in changed. Run {} again.",
+                doctor_auth_command(api, login_profile, "doctor")
+            )
+        })?)
     } else {
         None
     };
