@@ -42,6 +42,10 @@ pub(super) fn add_routes(router: Router<AppState>) -> Router<AppState> {
             post(auth_handlers::memory_proxy_retrieve_handler),
         )
         .route(
+            "/memory/list",
+            get(auth_handlers::memory_proxy_list_handler),
+        )
+        .route(
             "/memory/search",
             post(auth_handlers::memory_proxy_search_handler),
         )

@@ -117,6 +117,7 @@ pub(crate) enum ProjectInstructionsAction {
 pub(crate) struct MemorySelection {
     pub memory_id: String,
     pub content: String,
+    pub reopen: String,
 }
 
 /// Stable identity of a full conversation tab. Root and delegated runs share

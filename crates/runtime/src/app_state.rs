@@ -790,7 +790,55 @@ impl Default for ServiceInfo {
     }
 }
 
-/// Real implementation: calls Memoria over HTTP using the server's MEMORIA_MASTER_KEY.
+/// Bound the user-facing browse path without changing strict-session recall.
+pub(crate) async fn read_memoria_response(
+    mut response: reqwest::Response,
+    method: &reqwest::Method,
+    endpoint: &str,
+    request_body: &serde_json::Value,
+) -> Result<String, String> {
+    if *method != reqwest::Method::GET
+        || endpoint != "/v1/memories"
+        || request_body.get("session_id").is_some()
+    {
+        return response
+            .text()
+            .await
+            .map_err(|error| format!("Memoria response read error: {error}"));
+    }
+
+    if !response.status().is_success() {
+        return Ok(ReqwestMemoriaForwarder::bounded_error_body(response, 4096).await);
+    }
+    let limit = astra_server_types::MEMORY_LIST_MAX_RESPONSE_BYTES;
+    let too_large = || {
+        format!(
+            "Memoria error 502 Bad Gateway: {}",
+            astra_server_types::MEMORY_LIST_TOO_LARGE
+        )
+    };
+    if response
+        .content_length()
+        .is_some_and(|size| size > limit as u64)
+    {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("Memoria response read error: {error}"))?
+    {
+        let remaining = limit.saturating_sub(body.len());
+        if chunk.len() > remaining {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|error| format!("Memoria response is not UTF-8: {error}"))
+}
+
+/// Calls Memoria over HTTP using the server's MEMORIA_MASTER_KEY.
 pub struct ReqwestMemoriaForwarder {
     pub base_url: String,
     pub master_key: String,
@@ -912,7 +960,7 @@ impl MemoriaForwarder for ReqwestMemoriaForwarder {
         body: serde_json::Value,
     ) -> Result<(reqwest::StatusCode, serde_json::Value), String> {
         let resp = self
-            .request_builder(method, endpoint, &body)?
+            .request_builder(method.clone(), endpoint, &body)?
             .send()
             .await
             .map_err(|e| format!("Memoria request failed: {e}"))?;
@@ -921,10 +969,7 @@ impl MemoriaForwarder for ReqwestMemoriaForwarder {
             let text = Self::bounded_error_body(resp, 4096).await;
             return Err(Self::owner_scoped_error(status, &text));
         }
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| format!("Memoria response read error: {e}"))?;
+        let text = read_memoria_response(resp, &method, endpoint, &body).await?;
         if text.trim().is_empty() {
             return Ok((status, serde_json::json!({})));
         }
@@ -1062,6 +1107,74 @@ mod tests {
         async fn database_healthy(&self) -> bool {
             true
         }
+    }
+
+    #[tokio::test]
+    async fn memoria_forwarder_bounds_browsing_without_limiting_session_recall() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let chunk = vec![b'x'; 64 * 1024];
+            for _ in 0..=astra_server_types::MEMORY_LIST_MAX_RESPONSE_BYTES / chunk.len() {
+                if socket.write_all(b"10000\r\n").await.is_err()
+                    || socket.write_all(&chunk).await.is_err()
+                    || socket.write_all(b"\r\n").await.is_err()
+                {
+                    break;
+                }
+            }
+            drop(socket);
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut request).await;
+            let body = format!(
+                "{{\"content\":\"{}\"}}",
+                "x".repeat(astra_server_types::MEMORY_LIST_MAX_RESPONSE_BYTES + 1)
+            );
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+        });
+        let forwarder = ReqwestMemoriaForwarder::new_with_timeouts(
+            format!("http://{addr}"),
+            "test-key".into(),
+            Duration::from_secs(1),
+            Duration::from_secs(10),
+        );
+        let error = forwarder
+            .forward_with_status(
+                reqwest::Method::GET,
+                "/v1/memories",
+                serde_json::json!({"user_id":"fixture","limit":1}),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("smaller --limit"), "{error}");
+        let (_, scoped) = forwarder
+            .forward_with_status(
+                reqwest::Method::GET,
+                "/v1/memories",
+                serde_json::json!({"user_id":"fixture","session_id":"session","limit":1}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            scoped["content"].as_str().unwrap().len(),
+            astra_server_types::MEMORY_LIST_MAX_RESPONSE_BYTES + 1
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]

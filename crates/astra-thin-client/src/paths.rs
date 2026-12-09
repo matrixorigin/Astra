@@ -398,6 +398,12 @@ pub fn skill(id: &str) -> String {
 pub const SKILLS_STATUS: &str = "/skills/status";
 
 /// Memory proxy routes (server uses POST for search).
+pub const MEMORY_LIST: &str = "/memory/list";
+
+pub fn memory_expand(id: &str) -> Option<String> {
+    is_safe_path_segment(id).then(|| format!("/memory/expand/{id}"))
+}
+
 pub const MEMORY_STORE: &str = "/memory/store";
 pub const MEMORY_SEARCH: &str = "/memory/search";
 pub const MEMORY_RETRIEVE: &str = "/memory/retrieve";

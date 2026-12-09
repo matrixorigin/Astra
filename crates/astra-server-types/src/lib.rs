@@ -50,6 +50,9 @@ pub use session_run_tree::{
 
 pub const WORK_API_MAJOR_HEADER: &str = "x-astra-work-api-major";
 pub const WORK_API_MAJOR: &str = "1";
+/// Maximum encoded size of one memory-list page at the Server and client boundaries.
+pub const MEMORY_LIST_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub const MEMORY_LIST_TOO_LARGE: &str = "Memory list response exceeds 4 MiB; retry with a smaller --limit. If --limit 1 still fails, one record is too large.";
 /// Major version of the interactive run/tool contract shared by CLI, Web,
 /// and Server. Version 3 carries the server-authored Edge command-timeout
 /// cap. A missing or different value is a deployment mismatch, not a

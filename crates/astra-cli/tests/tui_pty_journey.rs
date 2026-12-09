@@ -2461,6 +2461,73 @@ async fn ctrl_c_projects_stopping_until_a_slow_turn_settles() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_list_restores_page_after_details_in_a_real_pty() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path, query_param, query_param_is_missing},
+    };
+
+    const CURSOR: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let _journey = pty_journey_lock().lock().await;
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let server = MockServer::start().await;
+    for (cursor, items, next, calls) in [
+        (
+            None,
+            serde_json::json!([{"memory_id":"session", "content":"[@session/active] hidden"}]),
+            Some(CURSOR),
+            1,
+        ),
+        (
+            Some(CURSOR),
+            serde_json::json!([{"memory_id":"older", "memory_type":"working", "content":"older user memory"}]),
+            None,
+            2,
+        ),
+    ] {
+        let mut mock = Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .and(query_param("limit", "2"))
+            .and(query_param("memory_type", "working"));
+        mock = match cursor {
+            Some(cursor) => mock.and(query_param("cursor", cursor)),
+            None => mock.and(query_param_is_missing("cursor")),
+        };
+        mock.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items":items,"next_cursor":next
+        })))
+        .expect(calls)
+        .mount(&server)
+        .await;
+    }
+    let mut astra = PtyAstra::spawn(home.path(), &server.uri());
+    astra.wait_for("Message Astra", Duration::from_secs(15));
+    astra.paste_and_submit("/memory list --type working --limit 2");
+    astra.wait_for("Next page", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\r");
+    astra.wait_for("--cursor", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\r");
+    astra.wait_for("older user memory", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\r");
+    astra.wait_for("Memory detail", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b");
+    astra.wait_for_screen("second memory page", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.contains("older user memory") && !screen.contains("Memory detail")
+    });
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.url.path() != "/memory/search")
+    );
+    astra.write(b"\x1b");
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ctrl_o_round_trip_preserves_composer_draft_in_a_real_pty() {
     let _journey = pty_journey_lock().lock().await;
     let home = tempfile::tempdir().expect("temporary isolated Astra home");

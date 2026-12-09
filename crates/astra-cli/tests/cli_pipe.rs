@@ -3,6 +3,204 @@
 mod device_login;
 
 #[tokio::test]
+async fn memory_commands_report_full_details_and_search_failure_to_the_caller() {
+    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str], token: Option<&str>| {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
+        let label = args.join(" ");
+        cmd.env_clear()
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("ASTRA_API_URL", server.uri())
+            .env("TOKIO_WORKER_THREADS", "2")
+            .kill_on_drop(true)
+            .args([
+                "--settings",
+                r#"{"memory":{"retrieval_top_k":7}}"#,
+                "memory",
+            ])
+            .args(args);
+        if let Some(token) = token {
+            cmd.env("ASTRA_ACCESS_TOKEN", token);
+        }
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+                .await
+                .unwrap_or_else(|_| panic!("memory {label} timed out"))
+                .unwrap()
+        }
+    };
+    let content = format!("{}last line", "first lines\n".repeat(20));
+    Mock::given(method("GET"))
+        .and(path("/memory/expand/fixture"))
+        .and(header("authorization", "Bearer memory-command-test"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"memory_id":"fixture","content":content})),
+        )
+        .mount(&server)
+        .await;
+    let show = run(&["show", "fixture"], Some("memory-command-test")).await;
+    assert!(show.status.success());
+    assert!(String::from_utf8_lossy(&show.stderr).contains("last line"));
+
+    Mock::given(method("POST"))
+        .and(path("/memory/search"))
+        .and(header("authorization", "Bearer memory-command-test"))
+        .and(body_json(
+            serde_json::json!({"query":"two words","top_k":7}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"id":"full-memory-id","content":"a visible memory"}
+        ])))
+        .mount(&server)
+        .await;
+    let search = run(&["search", "two", "words"], Some("memory-command-test")).await;
+    assert!(search.status.success());
+    assert!(String::from_utf8_lossy(&search.stderr).contains("full-memory-id"));
+
+    Mock::given(method("POST"))
+        .and(path("/memory/search"))
+        .and(header("authorization", "Bearer memory-command-test"))
+        .and(body_json(serde_json::json!({"query":"fixture","top_k":7})))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let search = run(&["search", "fixture"], Some("memory-command-test")).await;
+    assert!(!search.status.success());
+    assert!(String::from_utf8_lossy(&search.stderr).contains("Memory search failed"));
+    let unauthenticated = run(&["search", "fixture"], None).await;
+    assert!(!unauthenticated.status.success());
+    assert!(
+        String::from_utf8_lossy(&unauthenticated.stderr)
+            .contains("Unable to obtain a valid access token")
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.url.path() != "/skills"),
+        "one-shot memory commands must not load the skill catalog"
+    );
+    let searches: Vec<serde_json::Value> = requests
+        .iter()
+        .filter(|request| {
+            request.method.as_str() == "POST" && request.url.path() == "/memory/search"
+        })
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    assert_eq!(
+        searches,
+        [
+            serde_json::json!({"query":"two words","top_k":7}),
+            serde_json::json!({"query":"fixture","top_k":7}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn memory_list_can_continue_past_hidden_session_records() {
+    use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const CURSOR: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let server = MockServer::start().await;
+    let home = tempfile::tempdir().unwrap();
+    for (cursor, items, next_cursor) in [
+        (
+            None,
+            serde_json::json!([
+                {"memory_id":"session-1","content":"[@session/active] internal"},
+                {"memory_id":"session-2","content":"[@session/active] internal"}
+            ]),
+            Some(CURSOR),
+        ),
+        (
+            Some(CURSOR),
+            serde_json::json!([{"memory_id":"older-memory","memory_type":"working","content":"older user memory"}]),
+            None,
+        ),
+    ] {
+        let mut mock = Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .and(query_param("limit", "2"))
+            .and(query_param("memory_type", "working"));
+        mock = match cursor {
+            Some(cursor) => mock.and(query_param("cursor", cursor)),
+            None => mock.and(query_param_is_missing("cursor")),
+        };
+        mock.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items":items,"next_cursor":next_cursor
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    }
+
+    for cursor in [None, Some(CURSOR)] {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
+        cmd.env_clear()
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("ASTRA_API_URL", server.uri())
+            .env("ASTRA_ACCESS_TOKEN", "fixture-token")
+            .env("TOKIO_WORKER_THREADS", "2")
+            .kill_on_drop(true)
+            .args(["memory", "list", "--type", "working", "--limit", "2"]);
+        if let Some(cursor) = cursor {
+            cmd.args(["--cursor", cursor]);
+        }
+        let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+            .await
+            .expect("memory list timed out")
+            .unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8_lossy(&output.stderr);
+        if cursor.is_none() {
+            assert!(text.contains("2 session entries hidden"), "{text}");
+            assert!(text.contains(CURSOR), "{text}");
+        } else {
+            assert!(text.contains("older user memory"), "{text}");
+            assert!(!text.contains("More memories"), "{text}");
+        }
+    }
+    for (limit, status, expected) in [("500", 200, "smaller --limit"), ("499", 401, "401")] {
+        Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .and(query_param("limit", limit))
+            .respond_with(ResponseTemplate::new(status).set_body_string(
+                "x".repeat(astra_server_types::MEMORY_LIST_MAX_RESPONSE_BYTES + 1),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
+        cmd.env_clear()
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("ASTRA_API_URL", server.uri())
+            .env("ASTRA_ACCESS_TOKEN", "fixture-token")
+            .env("TOKIO_WORKER_THREADS", "2")
+            .args(["memory", "list", "--limit", limit])
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+            .await
+            .expect("oversized memory response timed out")
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(expected), "{error}");
+        if status != 200 {
+            assert!(!error.contains("smaller --limit"), "{error}");
+        }
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+}
+
+#[tokio::test]
 async fn session_status_uses_the_chat_bearer_and_reports_the_observed_state() {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
