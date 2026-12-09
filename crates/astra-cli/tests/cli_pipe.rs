@@ -201,7 +201,11 @@ async fn memory_list_can_continue_past_hidden_session_records() {
 }
 
 #[cfg(unix)]
-async fn doctor_output(root: &std::path::Path, args: &[&str]) -> String {
+async fn doctor_output(
+    root: &std::path::Path,
+    args: &[&str],
+    environment_token: Option<&str>,
+) -> String {
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
     cmd.env_clear()
         .current_dir(root)
@@ -214,6 +218,9 @@ async fn doctor_output(root: &std::path::Path, args: &[&str]) -> String {
         .kill_on_drop(true)
         .args(args)
         .arg("doctor");
+    if let Some(token) = environment_token {
+        cmd.env("ASTRA_ACCESS_TOKEN", token);
+    }
     let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
         .await
         .expect("doctor timed out")
@@ -266,7 +273,9 @@ fn publish_doctor_session(
 #[tokio::test]
 #[cfg(unix)]
 async fn doctor_distinguishes_service_failures_from_rejected_credentials() {
+    use fs2::FileExt;
     use serde_json::json;
+    use std::os::unix::fs::OpenOptionsExt;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{method, path},
@@ -332,29 +341,46 @@ async fn doctor_distinguishes_service_failures_from_rejected_credentials() {
             .expect(1)
             .mount(&server)
             .await;
-        let text = doctor_output(root.path(), &[]).await;
+        let text = doctor_output(root.path(), &[], None).await;
         assert!(text.contains(health_hint), "{text}");
         assert!(text.contains(auth_hint), "{text}");
         assert!(!text.contains("unexpected-private-content"), "{text}");
         assert!(!text.contains("Run `astra login`"), "{text}");
+        server.verify().await;
     }
 
-    // An interrupted token rotation does require a new sign-in.
+    // An active rotation and an interrupted rotation need different guidance.
     let auth_path = root.path().join(".moi/auth.json");
     let mut state: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&auth_path).unwrap()).unwrap();
     state["sessions"][session.environment.key()]["refresh_pending"] = true.into();
     std::fs::write(&auth_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(
+            root.path()
+                .join(format!(".moi/refresh-{}.lock", session.environment.key())),
+        )
+        .unwrap();
+    lock.lock_exclusive().unwrap();
     server.reset().await;
     Mock::given(method("GET"))
         .and(path("/health"))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(serde_json::json!({"status": "healthy"})),
         )
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
-    let text = doctor_output(root.path(), &[]).await;
+    let text = doctor_output(root.path(), &[], None).await;
+    assert!(text.contains("Sign-in refresh is in progress"), "{text}");
+    assert!(!text.contains("Run `astra login`"), "{text}");
+    drop(lock);
+    let text = doctor_output(root.path(), &[], None).await;
     assert!(
         text.contains("Sign-in needs to be renewed. Run `astra login`."),
         "{text}"
@@ -390,9 +416,7 @@ async fn doctor_distinguishes_native_refresh_rejection_from_issuer_connection_fa
         .expect(1)
         .mount(&issuer)
         .await;
-    // A bound socket that is not listening refuses connects without a free-port race.
-    let refused = tokio::net::TcpSocket::new_v4().unwrap();
-    refused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    // Port zero cannot name a listening service and fails without a timeout.
     for (origin, hint, expected) in [
         (
             issuer.uri(),
@@ -400,7 +424,7 @@ async fn doctor_distinguishes_native_refresh_rejection_from_issuer_connection_fa
             SignInStatus::ReauthenticationRequired,
         ),
         (
-            format!("http://{}", refused.local_addr().unwrap()),
+            "http://127.0.0.1:0".to_string(),
             "Could not reach the sign-in service. Retry `astra doctor`",
             SignInStatus::SignedIn,
         ),
@@ -412,13 +436,164 @@ async fn doctor_distinguishes_native_refresh_rejection_from_issuer_connection_fa
             &format!("{origin}/realms/moi"),
             unix_now().unwrap() - 1,
         );
-        let text = doctor_output(root.path(), &[]).await;
+        let text = doctor_output(root.path(), &[], None).await;
         assert!(text.contains(hint), "{text}");
         let (_, status) = NativeStore::with_directory(root.path().join(".moi"))
             .status()
             .await
             .unwrap();
         assert_eq!(status, expected);
+    }
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn doctor_checks_the_refreshed_native_credential_once() {
+    use astra_credentials::native::{NativeStore, unix_now};
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use rsa::{pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let issuer = format!("{}/realms/moi", server.uri());
+    publish_doctor_session(root.path(), &server.uri(), &issuer, unix_now().unwrap() - 1);
+
+    let key = &*device_login::KEY;
+    let der = key.to_pkcs1_der().unwrap();
+    let mut jwt_header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    jwt_header.kid = Some("synthetic".into());
+    let now = unix_now().unwrap();
+    let access = jsonwebtoken::encode(
+        &jwt_header,
+        &serde_json::json!({"iss":issuer,"sub":"user","sid":"session","azp":"astra-cli",
+            "aud":["astra-api","aistudio-api"],"iat":now,"exp":now+900}),
+        &jsonwebtoken::EncodingKey::from_rsa_der(der.as_bytes()),
+    )
+    .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"status":"healthy"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/realms/moi/protocol/openid-connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token":access, "refresh_token":"synthetic-rotated",
+            "expires_in":900, "token_type":"Bearer"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/realms/moi/protocol/openid-connect/certs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"keys":[{
+            "kty":"RSA", "alg":"RS256", "use":"sig", "kid":"synthetic",
+            "n":URL_SAFE_NO_PAD.encode(key.n().to_bytes_be()), "e":URL_SAFE_NO_PAD.encode(key.e().to_bytes_be())
+        }]})))
+        .expect(1).mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/auth/me"))
+        .and(header("authorization", format!("Bearer {access}")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"username":"user"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let text = doctor_output(root.path(), &[], None).await;
+    assert!(text.contains("Logged in as user"), "{text}");
+    assert!(!text.contains(&access), "{text}");
+    assert_eq!(
+        NativeStore::with_directory(root.path().join(".moi"))
+            .current()
+            .unwrap()
+            .refresh_token,
+        "synthetic-rotated"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn doctor_uses_the_selected_environment_credential() {
+    use astra_credentials::{CredentialStore, Profile, native::unix_now};
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let url = server.uri();
+    for (index, status, profile) in [
+        (0, 200, None),
+        (1, 200, Some("personal")),
+        (2, 401, Some("missing")),
+    ] {
+        if index == 1 {
+            CredentialStore::with_path(root.path().join(".astra/credentials.json"))
+                .mutate(|file| {
+                    file.profiles.insert(
+                        "personal".into(),
+                        Profile {
+                            account_id: Some("legacy-account".into()),
+                            access_token: Some("legacy-token".into()),
+                            ..Default::default()
+                        },
+                    );
+                })
+                .unwrap();
+            publish_doctor_session(
+                root.path(),
+                &url,
+                "https://uc.example.test/realms/moi",
+                unix_now().unwrap() + 3600,
+            );
+        }
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"status":"healthy"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/auth/me"))
+            .and(header("authorization", "Bearer environment-token"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_json(serde_json::json!({"username":"env-user"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut args = vec!["--api-url", url.as_str()];
+        if let Some(profile) = profile {
+            args.extend(["--profile", profile]);
+        }
+        let text = doctor_output(root.path(), &args, Some("environment-token")).await;
+        assert!(text.contains("ASTRA_ACCESS_TOKEN"), "{text}");
+        assert!(!text.contains("environment-token"), "{text}");
+        if status == 200 {
+            assert!(text.contains("Logged in as env-user"), "{text}");
+        } else {
+            assert!(
+                text.contains("Check or replace ASTRA_ACCESS_TOKEN"),
+                "{text}"
+            );
+            assert!(!text.contains("astra auth status"), "{text}");
+        }
+        server.verify().await;
     }
 }
 
@@ -464,7 +639,7 @@ async fn doctor_keeps_legacy_profile_login_guidance_when_native_sign_in_exists()
             file.profiles.get_mut("qa space").unwrap().access_token = None;
         })
         .unwrap();
-    let text = doctor_output(root.path(), &["--api-url", &server.uri()]).await;
+    let text = doctor_output(root.path(), &["--api-url", &server.uri()], None).await;
     assert!(text.contains("No usable saved sign-in"), "{text}");
     assert!(text.contains("astra --profile='qa space' login"), "{text}");
     store
@@ -484,7 +659,7 @@ async fn doctor_keeps_legacy_profile_login_guidance_when_native_sign_in_exists()
                 unix_now().unwrap() + 3600,
             );
         }
-        let text = doctor_output(root.path(), &args).await;
+        let text = doctor_output(root.path(), &args, None).await;
         assert!(
             text.contains("Server rejected your current sign-in (HTTP 401)"),
             "{text}"
@@ -498,7 +673,7 @@ async fn doctor_keeps_legacy_profile_login_guidance_when_native_sign_in_exists()
             file.profiles.get_mut("qa space").unwrap().access_token = None;
         })
         .unwrap();
-    let text = doctor_output(root.path(), &args).await;
+    let text = doctor_output(root.path(), &args, None).await;
     assert!(text.contains("No usable saved sign-in"), "{text}");
     assert!(text.contains("astra --profile='qa space' login"), "{text}");
     assert!(!text.contains("Run `astra login`"), "{text}");

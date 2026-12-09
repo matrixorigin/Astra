@@ -4867,14 +4867,27 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
 
     // 3. Authentication
     stdout_println!("{}", "Authentication".bold().magenta());
+    let native = crate::cli::native_auth::active();
+    let environment_token = if native.is_none() {
+        session_runtime::active_env_access_token(chrono::Utc::now().timestamp())
+    } else {
+        None
+    };
     let creds = load_credentials();
     let name = profile_name(profile, &creds);
-    stdout_println!("  {} {}", "Profile:".dim(), name);
+    if environment_token.is_some() {
+        stdout_println!("  {} ASTRA_ACCESS_TOKEN", "Source:".dim());
+    } else {
+        stdout_println!("  {} {}", "Profile:".dim(), name);
+    }
     let login_profile = profile.or_else(|| {
         (creds.current_profile.is_some() || creds.profiles.contains_key(&name))
             .then_some(name.as_str())
     });
-    print_doctor_status(doctor_authentication(api, login_profile).await, &mut issues);
+    print_doctor_status(
+        doctor_authentication(api, login_profile, native.as_deref(), environment_token).await,
+        &mut issues,
+    );
     stdout_println!();
 
     // 4. Cloud synchronization
@@ -5112,10 +5125,12 @@ fn doctor_login_command(profile: Option<&str>) -> String {
 async fn doctor_authentication(
     api: &astra_thin_client::ThinClient,
     login_profile: Option<&str>,
+    native: Option<&crate::cli::native_auth::Binding>,
+    environment_token: Option<String>,
 ) -> Result<String, String> {
     use astra_credentials::native::{AccessMiss, SignInStatus};
 
-    let (token, rejected_hint) = if let Some(binding) = crate::cli::native_auth::active() {
+    let (token, rejected_hint) = if let Some(binding) = native {
         // Inspect an existing rotation without waiting for its writer. If a
         // refresh is needed, carry the credential owner's typed result.
         match binding.sign_in_status().await {
@@ -5127,13 +5142,16 @@ async fn doctor_authentication(
                     AccessMiss::ReauthenticationRequired,
                 ));
             }
-            _ => {}
+            Ok(SignInStatus::SignedIn) => {}
+            Err(error) => return Err(doctor_native_auth_issue(error)),
         }
         let token = binding
             .access_token()
             .await
             .map_err(|error| doctor_native_auth_issue(error.access_miss()))?;
-        (token, "Check `astra auth status`.".into())
+        (token, "Check the server or renew sign-in if needed; `astra auth status` only shows local state.".into())
+    } else if let Some(token) = environment_token {
+        (token, "Check or replace ASTRA_ACCESS_TOKEN.".into())
     } else {
         let (_, name, _, token) = get_profile_and_token(login_profile).map_err(|_| {
             format!(

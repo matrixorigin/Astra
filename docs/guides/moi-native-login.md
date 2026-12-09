@@ -165,6 +165,9 @@ path before checking sign-in. If renewal is already in progress, wait and
 retry the diagnostic. If the sign-in service cannot be reached before a
 refresh starts, the saved session is preserved. Sign in again when the
 diagnostic says the session needs renewal.
+When an environment bearer or explicit legacy profile is selected,
+`astra doctor` uses the same source precedence as CLI chat and session
+requests, and its recovery guidance applies to the selected source.
 
 Refresh attempts record bounded diagnostics by default in
 `~/.moi/auth-refresh.jsonl` (or the selected `MOI_AUTH_DIR`). The file is private

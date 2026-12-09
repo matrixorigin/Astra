@@ -102,9 +102,14 @@ impl Binding {
         self.check_identity(self.store.current_off_runtime().await?)
     }
 
-    pub(crate) async fn sign_in_status(&self) -> Result<native::SignInStatus, String> {
-        let (session, status) = self.store.status().await?;
-        self.check_identity(session)?;
+    pub(crate) async fn sign_in_status(&self) -> Result<native::SignInStatus, native::AccessMiss> {
+        let (session, status) = self
+            .store
+            .status()
+            .await
+            .map_err(|_| native::AccessMiss::Unavailable)?;
+        self.check_identity(session)
+            .map_err(|_| native::AccessMiss::AccountChanged)?;
         Ok(status)
     }
 
@@ -505,6 +510,14 @@ mod tests {
         assert!(old.snapshot().is_err());
         assert!(old.account_id().is_err());
         assert!(old.access_token().await.is_err());
+        assert_eq!(
+            old.sign_in_status().await,
+            Err(native::AccessMiss::AccountChanged)
+        );
+        assert_eq!(
+            new.sign_in_status().await,
+            Ok(native::SignInStatus::SignedIn)
+        );
         assert_eq!(new.access_token().await.unwrap(), "test-access-b");
         assert_ne!(old.profile_name(), new.profile_name());
     }
