@@ -10,12 +10,13 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
 type Key = (String, String);
 const MAX_WAITERS: usize = 1024;
 const MAX_WAITERS_PER_USER: usize = 128;
+const MAX_CANCELLATIONS_PER_USER: usize = 4;
 const READ_BATCH_SIZE: usize = 128;
 const REMOTE_EXECUTION_POLL: Duration = Duration::from_secs(3);
 const RELAY_RECOVERY_INTERVAL: Duration = Duration::from_secs(10);
@@ -122,7 +123,13 @@ struct State {
     waiters: HashMap<Key, Waiter>,
     // Each observer owns one reservation; cancellation can retain that same
     // slot after stopping observation.
-    reservations: HashMap<String, usize>,
+    reservations: HashMap<String, UserReservations>,
+}
+
+#[derive(Default, Debug)]
+struct UserReservations {
+    count: usize,
+    cancellation_capacity: Option<Arc<Semaphore>>,
 }
 
 impl State {
@@ -166,9 +173,9 @@ impl Drop for RunnerReadinessReservation {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(count) = state.reservations.get_mut(&self.user_id) {
-            *count -= 1;
-            if *count == 0 {
+        if let Some(user) = state.reservations.get_mut(&self.user_id) {
+            user.count -= 1;
+            if user.count == 0 {
                 state.reservations.remove(&self.user_id);
             }
         }
@@ -176,6 +183,23 @@ impl Drop for RunnerReadinessReservation {
 }
 
 impl RunnerReadinessReservation {
+    /// Share exceptional cancellation capacity among this user's live slots.
+    /// Create it only when a cancellation actually needs database recovery.
+    pub fn cancellation_capacity(&self) -> Arc<Semaphore> {
+        let mut state = self
+            .owner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .reservations
+            .get_mut(&self.user_id)
+            .expect("live Runner reservation has an owner")
+            .cancellation_capacity
+            .get_or_insert_with(|| Arc::new(Semaphore::new(MAX_CANCELLATIONS_PER_USER)))
+            .clone()
+    }
+
     pub fn subscribe(
         &mut self,
         identity: &RunnerInferenceAttemptIdentity,
@@ -351,15 +375,24 @@ impl RunnerContinuationWaiters {
         state
             .waiters
             .retain(|_, sender| sender.readiness.receiver_count() > 0);
-        if state.reservations.values().sum::<usize>() >= MAX_WAITERS
-            || state.reservations.get(user_id).copied().unwrap_or_default() >= MAX_WAITERS_PER_USER
+        if state
+            .reservations
+            .values()
+            .map(|user| user.count)
+            .sum::<usize>()
+            >= MAX_WAITERS
+            || state.reservations.get(user_id).map_or(0, |user| user.count) >= MAX_WAITERS_PER_USER
         {
             return Err(ServiceError::new(
                 crate::ServiceErrorKind::ConflictTransient,
                 "Runner readiness waiter capacity exhausted",
             ));
         }
-        *state.reservations.entry(user_id.to_owned()).or_default() += 1;
+        state
+            .reservations
+            .entry(user_id.to_owned())
+            .or_default()
+            .count += 1;
         Ok(RunnerReadinessReservation {
             owner: self.clone(),
             user_id: user_id.to_owned(),
@@ -695,6 +728,12 @@ mod tests {
         let mut alice = (0..MAX_WAITERS_PER_USER)
             .map(|_| owner.reserve_for("alice").unwrap())
             .collect::<Vec<_>>();
+        let alice_capacity = alice[0].cancellation_capacity();
+        assert_eq!(alice_capacity.available_permits(), 4);
+        assert!(Arc::ptr_eq(
+            &alice_capacity,
+            &alice[1].cancellation_capacity()
+        ));
         assert!(owner.reserve_for("alice").is_err());
         let (sender, receiver) = watch::channel(RunnerReadiness::Waiting);
         alice.last_mut().unwrap().readiness = Some(receiver);
@@ -705,11 +744,13 @@ mod tests {
             "the retained cancellation still owns its slot"
         );
         let bob = owner.reserve_for("bob").unwrap();
+        assert!(!Arc::ptr_eq(&alice_capacity, &bob.cancellation_capacity()));
         drop(alice.pop());
         let replacement = owner.reserve_for("alice").unwrap();
         drop((alice, replacement, bob));
         assert!(owner.state.lock().unwrap().reservations.is_empty());
-        assert!(owner.reserve_for("alice").is_ok());
+        let next = owner.reserve_for("alice").unwrap();
+        assert!(!Arc::ptr_eq(&alice_capacity, &next.cancellation_capacity()));
     }
 
     #[test]

@@ -724,6 +724,7 @@ static DEVICE_CANCELLATION_CAPACITY: tokio::sync::Semaphore = tokio::sync::Semap
 async fn retry_device_cancellation<F, Fut>(
     capacity: &tokio::sync::Semaphore,
     device_capacity: &tokio::sync::Semaphore,
+    user_capacity: &tokio::sync::Semaphore,
     stagger: Duration,
     mut request: F,
 ) -> bool
@@ -734,9 +735,12 @@ where
     // The existing device reservation bounds this wait even when other
     // cancellation owners have occupied the shared database budget.
     let acquire = || async {
+        // Queue a user's own work before the shared permits, so a stalled
+        // session cannot place its whole cancellation backlog ahead of other users.
+        let user = user_capacity.acquire().await.ok()?;
         let device = device_capacity.acquire().await.ok()?;
         let shared = capacity.acquire().await.ok()?;
-        Some((device, shared))
+        Some((user, device, shared))
     };
     let Some(first) = acquire().await else {
         return false;
@@ -793,6 +797,7 @@ impl Drop for DeviceCancellation {
                 return;
             };
             reservation.stop_observing();
+            let user_capacity = reservation.cancellation_capacity();
             runtime.spawn(async move {
                 // Keep the existing slot until cancellation settles, without
                 // retaining a readiness subscription or adding SQL polling.
@@ -808,6 +813,7 @@ impl Drop for DeviceCancellation {
                 if retry_device_cancellation(
                     capacity,
                     &DEVICE_CANCELLATION_CAPACITY,
+                    &user_capacity,
                     stagger,
                     || {
                         astra_services::inference_execution::runner::request_runner_cancellation(
@@ -1078,13 +1084,19 @@ mod tests {
 
         let capacity = tokio::sync::Semaphore::new(1);
         let device_capacity = tokio::sync::Semaphore::new(1);
+        let user_capacity = tokio::sync::Semaphore::new(1);
         let calls = AtomicUsize::new(0);
         let held = capacity.acquire().await.unwrap();
-        let pending =
-            retry_device_cancellation(&capacity, &device_capacity, Duration::ZERO, || async {
+        let pending = retry_device_cancellation(
+            &capacity,
+            &device_capacity,
+            &user_capacity,
+            Duration::ZERO,
+            || async {
                 calls.fetch_add(1, Ordering::Relaxed);
                 Ok(())
-            });
+            },
+        );
         tokio::pin!(pending);
         tokio::select! {
             _ = &mut pending => panic!("capacity wait must not discard cancellation"),
@@ -1096,8 +1108,12 @@ mod tests {
         assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
 
         let started = tokio::time::Instant::now();
-        let result =
-            retry_device_cancellation(&capacity, &device_capacity, Duration::ZERO, || async {
+        let result = retry_device_cancellation(
+            &capacity,
+            &device_capacity,
+            &user_capacity,
+            Duration::ZERO,
+            || async {
                 assert_eq!(capacity.available_permits(), 0);
                 match calls.fetch_add(1, Ordering::Relaxed) {
                     0 => Err(astra_services::ServiceError::not_found("not committed yet")),
@@ -1107,7 +1123,8 @@ mod tests {
                     )),
                     _ => Ok(()),
                 }
-            });
+            },
+        );
         tokio::pin!(result);
         tokio::select! {
             _ = &mut result => panic!("the first failure must be retried"),
@@ -1119,24 +1136,35 @@ mod tests {
             "backoff must not hold capacity"
         );
         assert_eq!(device_capacity.available_permits(), 1);
+        assert_eq!(user_capacity.available_permits(), 1);
         assert!(result.await);
         assert_eq!(calls.load(Ordering::Relaxed), 3);
         assert_eq!(started.elapsed(), Duration::from_millis(1500));
 
         let calls = AtomicUsize::new(0);
         assert!(
-            !retry_device_cancellation(&capacity, &device_capacity, Duration::ZERO, || async {
-                calls.fetch_add(1, Ordering::Relaxed);
-                Err(astra_services::ServiceError::conflict("invalid identity"))
-            })
+            !retry_device_cancellation(
+                &capacity,
+                &device_capacity,
+                &user_capacity,
+                Duration::ZERO,
+                || async {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Err(astra_services::ServiceError::conflict("invalid identity"))
+                }
+            )
             .await
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
 
         assert!(
-            !retry_device_cancellation(&capacity, &device_capacity, Duration::ZERO, || {
-                std::future::pending()
-            })
+            !retry_device_cancellation(
+                &capacity,
+                &device_capacity,
+                &user_capacity,
+                Duration::ZERO,
+                || { std::future::pending() }
+            )
             .await
         );
         assert_eq!(
@@ -1145,6 +1173,7 @@ mod tests {
             "timeout must release capacity"
         );
         assert_eq!(device_capacity.available_permits(), 1);
+        assert_eq!(user_capacity.available_permits(), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1174,9 +1203,11 @@ mod tests {
                 saturated.clone(),
             );
             tasks.spawn(async move {
+                let user_capacity = tokio::sync::Semaphore::new(4);
                 retry_device_cancellation(
                     &capacity,
                     &device_capacity,
+                    &user_capacity,
                     Duration::from_millis(session as u64 % 251),
                     || async {
                         calls.fetch_add(1, Ordering::SeqCst);
@@ -1208,13 +1239,118 @@ mod tests {
         assert_eq!(active.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
-    #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
-    async fn dropped_device_cancellation_retains_its_slot_until_database_capacity_returns() {
+    #[tokio::test(start_paused = true)]
+    async fn stalled_user_does_not_queue_other_users_behind_its_cancellations() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let global = Arc::new(tokio::sync::Semaphore::new(32));
+        let device = Arc::new(tokio::sync::Semaphore::new(16));
+        let slow_user = Arc::new(tokio::sync::Semaphore::new(4));
+        let queued = Arc::new(AtomicUsize::new(0));
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..128 {
+            let (global, device, slow_user, queued, ready) = (
+                global.clone(),
+                device.clone(),
+                slow_user.clone(),
+                queued.clone(),
+                ready.clone(),
+            );
+            tasks.spawn(async move {
+                if queued.fetch_add(1, Ordering::SeqCst) + 1 == 128 {
+                    ready.notify_one();
+                }
+                retry_device_cancellation(&global, &device, &slow_user, Duration::ZERO, || {
+                    std::future::pending()
+                })
+                .await
+            });
+        }
+        ready.notified().await;
+        assert_eq!(slow_user.available_permits(), 0);
+        assert_eq!(device.available_permits(), 12);
+
+        let healthy_user = tokio::sync::Semaphore::new(4);
+        let started = tokio::time::Instant::now();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(1),
+                retry_device_cancellation(
+                    &global,
+                    &device,
+                    &healthy_user,
+                    Duration::ZERO,
+                    || async { Ok(()) },
+                ),
+            )
+            .await
+            .expect("another user's healthy cancellation must not wait for the stalled wave")
+        );
+        assert_eq!(started.elapsed(), Duration::ZERO);
+
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        assert_eq!(global.available_permits(), 32);
+        assert_eq!(device.available_permits(), 16);
+        assert_eq!(slow_user.available_permits(), 4);
+    }
+
+    async fn insert_device_cancellation_fixture(
+        pool: &astra_core::SharedPool,
+        user: &str,
+        session: &str,
+        attempt: &str,
+    ) -> astra_turn_types::runner_inference::RunnerInferenceDispatchGrant {
         use astra_turn_types::runner_inference::{
             RunnerInferenceAttemptIdentity, RunnerInferenceDispatchGrant,
         };
 
+        let identity: RunnerInferenceAttemptIdentity = serde_json::from_value(json!({
+            "user_id":user,"scope":{"kind":"run","session_id":session,"run_id":"run","turn":0,"round":0,"operation_id":"main","logical_attempt":0},
+            "invocation_id":attempt,"attempt_id":attempt,
+            "binding":{"runner_id":"runner","journal_id":"journal","binding_id":"model","binding_revision":1,"profile_revision":1},
+            "request":{"artifact_id":"request","sha256":"a".repeat(64),"byte_len":1}
+        })).unwrap();
+        let grant: RunnerInferenceDispatchGrant = serde_json::from_value(json!({
+            "attempt":identity,"grant_id":"grant","process_boot_nonce":"boot",
+            "start_before_unix_ms":1,"deadline_unix_ms":4_000_000_000_000u64
+        }))
+        .unwrap();
+        sqlx::query("INSERT INTO agent_sessions (session_id,user_id,status,event_count,project_retention_policy,created_at,updated_at,last_active_at) VALUES (?,?,'active',0,'session',NOW(6),NOW(6),NOW(6))")
+            .bind(session).bind(user).execute(pool.get()).await.unwrap();
+        sqlx::query("INSERT INTO agent_session_lifecycle_fences (session_id,user_id) VALUES (?,?)")
+            .bind(session)
+            .bind(user)
+            .execute(pool.get())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO inference_provider_attempts (attempt_id,invocation_id,user_id,session_id,run_id,attempt_index,provider,admission_token,provider_protocol,provider_wire_hash,provider_wire_bytes,status,usage_status,runner_id,runner_journal_id,runner_grant_json,runner_execution_observed_at) VALUES (?,?,?,?,'run',0,'chatgpt',?,'openai_compatible',?,1,'started','unavailable','runner','journal',?,NOW(6))")
+            .bind(attempt).bind(attempt).bind(user).bind(session).bind("a".repeat(32)).bind("b".repeat(64))
+            .bind(serde_json::to_string(&grant).unwrap()).execute(pool.get()).await.unwrap();
+        grant
+    }
+
+    async fn remove_device_cancellation_fixtures(pool: &astra_core::SharedPool, user: &str) {
+        for query in [
+            "DELETE FROM inference_provider_attempts WHERE user_id=?",
+            "DELETE FROM agent_session_lifecycle_fences WHERE user_id=?",
+            "DELETE FROM agent_sessions WHERE user_id=?",
+        ] {
+            sqlx::query(query)
+                .bind(user)
+                .execute(pool.get())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+    async fn dropped_device_cancellation_retains_its_slot_until_database_capacity_returns() {
         assert_eq!(std::env::var("ASTRA_TEST_DB_IT").as_deref(), Ok("1"));
         let settings = astra_core::MatrixOneSettings::from_env();
         let catalog =
@@ -1226,28 +1362,7 @@ mod tests {
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let user = format!("device-cancel-{suffix}");
         let session = format!("session-{suffix}");
-        let identity: RunnerInferenceAttemptIdentity = serde_json::from_value(json!({
-            "user_id":user,"scope":{"kind":"run","session_id":session,"run_id":"run","turn":0,"round":0,"operation_id":"main","logical_attempt":0},
-            "invocation_id":"inv","attempt_id":"attempt",
-            "binding":{"runner_id":"runner","journal_id":"journal","binding_id":"model","binding_revision":1,"profile_revision":1},
-            "request":{"artifact_id":"request","sha256":"a".repeat(64),"byte_len":1}
-        })).unwrap();
-        let grant: RunnerInferenceDispatchGrant = serde_json::from_value(json!({
-            "attempt":identity,"grant_id":"grant","process_boot_nonce":"boot",
-            "start_before_unix_ms":1,"deadline_unix_ms":4_000_000_000_000u64
-        }))
-        .unwrap();
-        sqlx::query("INSERT INTO agent_sessions (session_id,user_id,status,event_count,project_retention_policy,created_at,updated_at,last_active_at) VALUES (?,?,'active',0,'session',NOW(6),NOW(6),NOW(6))")
-            .bind(&session).bind(&user).execute(pool.get()).await.unwrap();
-        sqlx::query("INSERT INTO agent_session_lifecycle_fences (session_id,user_id) VALUES (?,?)")
-            .bind(&session)
-            .bind(&user)
-            .execute(pool.get())
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO inference_provider_attempts (attempt_id,invocation_id,user_id,session_id,run_id,attempt_index,provider,admission_token,provider_protocol,provider_wire_hash,provider_wire_bytes,status,usage_status,runner_id,runner_journal_id,runner_grant_json,runner_execution_observed_at) VALUES ('attempt','inv',?,?,'run',0,'chatgpt',?,'openai_compatible',?,1,'started','unavailable','runner','journal',?,NOW(6))")
-            .bind(&user).bind(&session).bind("a".repeat(32)).bind("b".repeat(64))
-            .bind(serde_json::to_string(&grant).unwrap()).execute(pool.get()).await.unwrap();
+        let grant = insert_device_cancellation_fixture(&pool, &user, &session, "attempt").await;
 
         let edges = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
         let (socket, _receiver) = tokio::sync::mpsc::channel(1);
@@ -1312,17 +1427,123 @@ mod tests {
         .await
         .expect("settled cancellation must release its slot");
         drop(others);
-        for query in [
-            "DELETE FROM inference_provider_attempts WHERE user_id=?",
-            "DELETE FROM agent_session_lifecycle_fences WHERE user_id=?",
-            "DELETE FROM agent_sessions WHERE user_id=?",
-        ] {
-            sqlx::query(query)
-                .bind(&user)
-                .execute(pool.get())
-                .await
-                .unwrap();
+        remove_device_cancellation_fixtures(&pool, &user).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+    async fn blocked_user_cancellations_do_not_block_another_users_runner() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        assert_eq!(std::env::var("ASTRA_TEST_DB_IT").as_deref(), Ok("1"));
+        let settings = astra_core::MatrixOneSettings::from_env();
+        let catalog =
+            std::env::var("ASTRA_DATABASE_BOOTSTRAP_CATALOG").unwrap_or_else(|_| "mysql".into());
+        astra_services::ensure_core_schema(&settings, &catalog)
+            .await
+            .unwrap();
+        let pool = astra_core::SharedPool::new(&settings).await.unwrap();
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let slow_user = format!("slow-{suffix}");
+        let healthy_user = format!("healthy-{suffix}");
+        let mut slow = Vec::new();
+        for index in 0..16 {
+            let session = format!("slow-{index}-{suffix}");
+            let attempt = format!("attempt-{index}");
+            let grant =
+                insert_device_cancellation_fixture(&pool, &slow_user, &session, &attempt).await;
+            slow.push((session, grant));
         }
+        let healthy_session = format!("healthy-{suffix}");
+        let healthy =
+            insert_device_cancellation_fixture(&pool, &healthy_user, &healthy_session, "healthy")
+                .await;
+        let mut blocked = pool.get().begin().await.unwrap();
+        for (session, _) in &slow {
+            astra_services::storage::lock_agent_session_write_fence(
+                &mut blocked,
+                session,
+                &slow_user,
+            )
+            .await
+            .unwrap();
+        }
+
+        let edges = astra_server_types::edge_connection_pool::EdgeConnectionPool::new();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut capacity = None;
+        for (_, grant) in slow {
+            let reservation = edges
+                .runner_continuation_waiters
+                .reserve(&pool, &slow_user)
+                .unwrap();
+            let user_capacity = reservation.cancellation_capacity();
+            capacity = Some(user_capacity.clone());
+            let (pool, queued, ready) = (pool.clone(), queued.clone(), ready.clone());
+            tasks.spawn(async move {
+                let _reservation = reservation;
+                if queued.fetch_add(1, Ordering::SeqCst) + 1 == 16 {
+                    ready.notify_one();
+                }
+                retry_device_cancellation(
+                    crate::turn::run_control::cancellation_retry_global_capacity(),
+                    &DEVICE_CANCELLATION_CAPACITY,
+                    &user_capacity,
+                    Duration::ZERO,
+                    || {
+                        astra_services::inference_execution::runner::request_runner_cancellation(
+                            &pool,
+                            &grant.attempt.user_id,
+                            &grant.attempt,
+                        )
+                    },
+                )
+                .await
+            });
+        }
+        ready.notified().await;
+        assert_eq!(capacity.unwrap().available_permits(), 0);
+
+        let (socket, _receiver) = tokio::sync::mpsc::channel(1);
+        let generation = edges.register(&healthy_user, "runner", None, None, socket);
+        let wake = edges
+            .runner_inference_wakeup(&healthy_user, "runner", generation)
+            .unwrap();
+        let reservation = edges
+            .runner_continuation_waiters
+            .reserve(&pool, &healthy_user)
+            .unwrap();
+        drop(DeviceCancellation {
+            pool: pool.clone(),
+            edges: edges.clone(),
+            identity: healthy.attempt,
+            reservation: Some(reservation),
+            armed: true,
+        });
+        tokio::time::timeout(Duration::from_secs(8), wake.notified())
+            .await
+            .expect("healthy Runner must be woken while the other user's rows remain locked");
+        let cancelled: i64 = sqlx::query_scalar("SELECT IF(runner_cancel_requested_at IS NULL,0,1) FROM inference_provider_attempts WHERE user_id=? AND attempt_id='healthy'")
+            .bind(&healthy_user).fetch_one(pool.get()).await.unwrap();
+        assert_eq!(cancelled, 1);
+        let still_blocked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inference_provider_attempts WHERE user_id=? AND runner_cancel_requested_at IS NULL")
+            .bind(&slow_user).fetch_one(pool.get()).await.unwrap();
+        assert_eq!(still_blocked, 16);
+        blocked.rollback().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(result) = tasks.join_next().await {
+                assert!(result.unwrap());
+            }
+        })
+        .await
+        .expect("blocked cancellations must complete after their row locks are released");
+        remove_device_cancellation_fixtures(&pool, &slow_user).await;
+        remove_device_cancellation_fixtures(&pool, &healthy_user).await;
     }
 
     #[tokio::test(start_paused = true)]

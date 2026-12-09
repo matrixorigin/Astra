@@ -462,6 +462,9 @@ seconds while the attempt still occupies capacity. Cancellation, a replacement
 socket or an expired observation makes the attempt eligible again. Full Runners and busy Sessions
 remain eligible for cancellation and reconciliation. Fresh requests wait for
 capacity before entering the claim transaction.
+Abandoned device attempts retain their existing bounded reservation while
+cancellation recovery waits for database capacity. Per-user and process-wide
+limits isolate slow cancellation writes; ordinary inference adds no queries.
 The process-wide 65 MiB transfer budget keeps a maximum-size terminal and a
 small-response reserve available before admitting request buffers. A terminal
 that cannot reserve space is rejected before database validation; its Runner
