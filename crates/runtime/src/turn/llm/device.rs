@@ -450,8 +450,16 @@ struct DevicePreview {
     bytes: usize,
     digest: sha2::Sha256,
     accumulator: astra_core::model_wire::responses::ResponseAccumulator,
-    updates: std::collections::VecDeque<LlmStreamUpdate>,
+    update_digest: sha2::Sha256,
+    update_count: usize,
     stopped: bool,
+}
+
+fn hash_preview_delta(digest: &mut sha2::Sha256, text: &str, reasoning: bool) {
+    use sha2::Digest;
+    digest.update([u8::from(reasoning)]);
+    digest.update((text.len() as u64).to_le_bytes());
+    digest.update(text.as_bytes());
 }
 
 impl DevicePreview {
@@ -510,13 +518,13 @@ impl DevicePreview {
             }
             match self.accumulator.observe(value) {
                 Ok(Some((delta, reasoning))) => {
-                    let update = if reasoning {
+                    hash_preview_delta(&mut self.update_digest, &delta, reasoning);
+                    self.update_count += 1;
+                    callback(if reasoning {
                         LlmStreamUpdate::Reasoning(delta)
                     } else {
                         LlmStreamUpdate::Text(delta)
-                    };
-                    callback(update.clone());
-                    self.updates.push_back(update);
+                    });
                 }
                 Ok(None) => {}
                 Err(_) => {
@@ -558,6 +566,8 @@ async fn collect_custody_response(
     preview: Option<DevicePreview>,
     usage_observer: Option<(&dyn ProviderAttemptObserver, u32)>,
 ) -> Result<LlmCallResult, astra_core::ClassifiedError> {
+    use sha2::Digest;
+
     let Some(preview) = preview else {
         return collect_response(
             response,
@@ -576,12 +586,33 @@ async fn collect_custody_response(
             "device_preview_custody_mismatch",
         ));
     }
-    let mut pending = preview.updates;
+    let DevicePreview {
+        update_digest,
+        update_count,
+        accumulator,
+        ..
+    } = preview;
+    // The canonical collector reconstructs the output; the preview's copy is
+    // no longer needed once the durable prefix has been checked.
+    drop(accumulator);
+    let expected_digest = update_digest.finalize();
+    let mut actual_digest = sha2::Sha256::new();
+    let mut remaining = update_count;
     let mut mismatch = false;
     let mut callback = callback;
     let mut reconcile = |update| {
-        if let Some(expected) = pending.pop_front() {
-            mismatch |= expected != update;
+        if remaining > 0 {
+            match &update {
+                LlmStreamUpdate::Text(text) => hash_preview_delta(&mut actual_digest, text, false),
+                LlmStreamUpdate::Reasoning(text) => {
+                    hash_preview_delta(&mut actual_digest, text, true);
+                }
+                _ => mismatch = true,
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                mismatch |= actual_digest.clone().finalize() != expected_digest;
+            }
         } else if !mismatch && let Some(callback) = callback.as_mut() {
             callback(update);
         }
@@ -596,7 +627,7 @@ async fn collect_custody_response(
         usage_observer,
     )
     .await;
-    if result.is_ok() && (mismatch || !pending.is_empty()) {
+    if result.is_ok() && (mismatch || remaining != 0) {
         return Err(responses::error(
             astra_core::ErrorKind::ContractViolation,
             "device_preview_decode_mismatch",
@@ -668,9 +699,18 @@ pub(super) async fn collect_response(
     };
 
     let model_name = route.model_name;
+    let has_responses_terminal = route.inference_protocol
+        == Some(LlmProviderProtocol::OpenAiResponses)
+        && matches!(
+            response.events.last(),
+            Some(RunnerInferenceProviderEvent::Json(event))
+                if astra_core::model_wire::responses::is_terminal_event(event)
+        );
     let mut saw_eof = false;
     let mut chunks = Vec::with_capacity(response.events.len());
-    for event in &response.events {
+    // Release each custodied JSON event as it is encoded for the shared codec,
+    // rather than retaining both full representations during the replay.
+    for event in response.events {
         if saw_eof {
             return Err(astra_core::ClassifiedError::new(
                 astra_core::ErrorKind::ContractViolation,
@@ -680,7 +720,7 @@ pub(super) async fn collect_response(
         match event {
             RunnerInferenceProviderEvent::Json(value) => {
                 let mut chunk = Vec::from("data: ".as_bytes());
-                serde_json::to_writer(&mut chunk, value).map_err(|_| {
+                serde_json::to_writer(&mut chunk, &value).map_err(|_| {
                     astra_core::ClassifiedError::new(
                         astra_core::ErrorKind::ContractViolation,
                         "Runner response event serialization failed",
@@ -695,13 +735,6 @@ pub(super) async fn collect_response(
             RunnerInferenceProviderEvent::Eof => saw_eof = true,
         }
     }
-    let has_responses_terminal = route.inference_protocol
-        == Some(LlmProviderProtocol::OpenAiResponses)
-        && matches!(
-            response.events.last(),
-            Some(RunnerInferenceProviderEvent::Json(event))
-                if astra_core::model_wire::responses::is_terminal_event(event)
-        );
     if response.transport.status == RunnerInferenceTransportStatus::Complete
         && !saw_eof
         && !has_responses_terminal
@@ -1156,6 +1189,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn large_preview_replays_only_the_remaining_output() {
+        let chunk = "x".repeat(4096);
+        let mut preview = DevicePreview::default();
+        let mut events = Vec::new();
+        let mut delivered_bytes = 0;
+        let mut delivered_chunks = 0;
+        for sequence in 0..256 {
+            let event = text_delta(&chunk);
+            preview.observe(
+                &[RunnerInferenceProgressEvent {
+                    sequence,
+                    event: event.clone(),
+                }],
+                &mut |update| {
+                    if let LlmStreamUpdate::Text(text) = update {
+                        delivered_bytes += text.len();
+                        delivered_chunks += 1;
+                    }
+                },
+            );
+            events.push(event);
+        }
+        let expected = format!("{}end", chunk.repeat(256));
+        events.extend([
+            text_delta("end"),
+            terminal(json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":expected}]}])),
+            RunnerInferenceProviderEvent::Eof,
+        ]);
+        let output = collect_custody_response(
+            response(events, RunnerInferenceTransportStatus::Complete),
+            route(),
+            Instant::now(),
+            &HashSet::new(),
+            None,
+            Some(&mut |update| {
+                if let LlmStreamUpdate::Text(text) = update {
+                    delivered_bytes += text.len();
+                    delivered_chunks += 1;
+                }
+            }),
+            Some(preview),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.full_text, expected);
+        assert_eq!(delivered_bytes, expected.len());
+        assert_eq!(delivered_chunks, 257);
+    }
+
+    #[tokio::test]
+    async fn preview_decode_mismatch_never_emits_the_custody_suffix() {
+        use sha2::Digest;
+
+        let first = text_delta("a");
+        let mut preview = DevicePreview::default();
+        let mut updates = Vec::new();
+        preview.observe(
+            &[RunnerInferenceProgressEvent {
+                sequence: 0,
+                event: first.clone(),
+            }],
+            &mut |update| updates.push(update),
+        );
+        // Fault injection: durable events agree but the presented decoding differs.
+        preview.update_digest.update(b"different decoding");
+        let input = response(
+            vec![
+                first,
+                text_delta("b"),
+                terminal(
+                    json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ab"}]}]),
+                ),
+            ],
+            RunnerInferenceTransportStatus::Complete,
+        );
+        let error = collect_custody_response(
+            input,
+            route(),
+            Instant::now(),
+            &HashSet::new(),
+            None,
+            Some(&mut |update| updates.push(update)),
+            Some(preview),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .details_json
+                .unwrap()
+                .contains("device_preview_decode_mismatch")
+        );
+        assert_eq!(updates, [LlmStreamUpdate::Text("a".into())]);
+    }
+
+    #[tokio::test]
     async fn preview_gap_stops_live_display_and_custody_supplies_the_missing_suffix() {
         let mut preview = DevicePreview::default();
         let first = text_delta("a");
@@ -1304,6 +1435,43 @@ mod tests {
             failures.push((error.kind, error.details_json));
         }
         assert_eq!(failures[0], failures[1]);
+    }
+
+    #[tokio::test]
+    async fn custody_tool_rejection_takes_precedence_over_unreplayed_preview() {
+        let mut events = vec![
+            text_delta("first"),
+            RunnerInferenceProviderEvent::Json(json!({
+                "type":"response.output_item.added",
+                "item":{"id":"item","type":"function_call","name":"not_admitted"},
+            })),
+            text_delta("later"),
+        ];
+        let mut preview = DevicePreview::default();
+        let progress: Vec<_> = events
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(sequence, event)| RunnerInferenceProgressEvent {
+                sequence: sequence as u64,
+                event,
+            })
+            .collect();
+        preview.observe(&progress, &mut |_| {});
+        events.push(RunnerInferenceProviderEvent::Eof);
+        let error = collect_custody_response(
+            response(events, RunnerInferenceTransportStatus::Complete),
+            route(),
+            Instant::now(),
+            &HashSet::new(),
+            None,
+            None,
+            Some(preview),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.details_json.unwrap().contains("tool_not_admitted"));
     }
 
     #[tokio::test]

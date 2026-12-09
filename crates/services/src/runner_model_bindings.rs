@@ -16,6 +16,8 @@ use sqlx::Row;
 
 use crate::service_error::{ServiceError, ServiceErrorKind, ServiceResult};
 
+pub(crate) const RUNNER_MODEL_ACCESS_LABEL: &str = "Personal Runner";
+
 /// Stable personal Offering target. Publication/profile revisions refresh the
 /// execution material without changing a user's exact model selection. A lost
 /// journal is a new target and cannot inherit old selection authority.
@@ -81,7 +83,7 @@ impl RunnerModelCatalogBinding {
             // Server cannot prove that an arbitrary Web/CLI consumer is
             // colocated with this Runner. Local surfaces may render “This
             // device” only after their private host handshake.
-            access_label: "Personal Runner".into(),
+            access_label: RUNNER_MODEL_ACCESS_LABEL.into(),
             execution_placement: crate::models::ModelExecutionPlacement::Edge,
             name: self.definition.display_name.as_str().into(),
             provider: self.definition.provider().into(),

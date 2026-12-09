@@ -1044,7 +1044,7 @@ pub fn server_model_access_declarations_for_models(
         result.push(DeclaredModelAccess {
             id: "personal-runner-inventory".into(),
             kind: ModelAccessKind::ThisDevice,
-            label: "Personal Runner".into(),
+            label: crate::runner_model_bindings::RUNNER_MODEL_ACCESS_LABEL.into(),
             execution_placement: ModelExecutionPlacement::Edge,
             availability: ModelAccessAvailability::Unavailable {
                 reason: ModelAccessReason::ConnectionUnavailable,

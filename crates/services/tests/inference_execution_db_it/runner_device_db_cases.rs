@@ -290,6 +290,68 @@ async fn configured_organization_model_uses_one_authorized_catalog_snapshot() {
 
 #[tokio::test]
 #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn device_model_name_and_mixed_offerings_share_the_catalog_identity() {
+    use astra_turn_types::ModelSelector;
+
+    let (shared, settings) = common::setup_pool_and_settings().await;
+    let user = Uuid::new_v4().to_string();
+    let (_connection, binding) = runner_fixture(&shared, &user).await;
+    let (models, _authority, _server) = test_model_service(&shared, settings, &user).await;
+    let offering = runner_offering_id(&user, &binding.definition.identity);
+    let catalog = models.user_model_catalog(user.clone()).await.unwrap();
+    let displayed = catalog
+        .items
+        .iter()
+        .find(|item| item.offering_id == offering)
+        .unwrap();
+    let direct = models
+        .admit_model_offering(user.clone(), offering.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        direct.source_identity.unwrap().access_label,
+        displayed.access_label
+    );
+
+    let selector = |source: &str| ModelSelector::ConfiguredName {
+        model_name: "Synthetic device".into(),
+        source: Some(source.into()),
+    };
+    for source in ["Personal Runner", "chatgpt"] {
+        let named = models
+            .admit_model_selectors(user.clone(), vec![selector(source)])
+            .await
+            .unwrap();
+        assert_eq!(named[0].offering_id, offering);
+    }
+    assert!(
+        models
+            .admit_model_selectors(user.clone(), vec![selector("unrelated")])
+            .await
+            .is_err()
+    );
+
+    let mixed = models
+        .admit_model_selectors(
+            user,
+            vec![
+                ModelSelector::OfferingId {
+                    offering_id: offering.clone(),
+                },
+                ModelSelector::ConfiguredName {
+                    model_name: "fixture-org".into(),
+                    source: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(mixed[0].offering_id, offering);
+    assert_eq!(mixed[1].model_name, "fixture-org");
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
 async fn healthy_device_skips_dispatch_recovery_only_on_its_observing_socket() {
     let (shared, settings) = common::setup_pool_and_settings().await;
     let user = Uuid::new_v4().to_string();

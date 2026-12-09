@@ -355,7 +355,7 @@ fn admitted(
         price_snapshot: None,
         source_identity: Some(ResolvedModelSourceIdentity {
             provider: "chatgpt".into(),
-            access_label: "My ChatGPT · this device".into(),
+            access_label: runner_model_bindings::RUNNER_MODEL_ACCESS_LABEL.into(),
         }),
         access_kind: ModelAccessKind::ThisDevice,
         execution_placement: ModelExecutionPlacement::Edge,
