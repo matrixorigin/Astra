@@ -296,9 +296,9 @@ impl RunDeviceInference {
                 match *readiness.borrow_and_update() {
                     RunnerReadiness::Ready => break,
                     RunnerReadiness::Unavailable => {
-                        return Err(responses::error(
-                            astra_core::ErrorKind::StreamTransport,
-                            "device_response_unavailable",
+                        return Err(response_recovery_error(
+                            astra_core::ErrorKind::ContractViolation,
+                            "terminal_unavailable",
                         ));
                     }
                     RunnerReadiness::DeliveryUnknown => {
@@ -319,9 +319,10 @@ impl RunDeviceInference {
                 tokio::select! {
                     biased;
                     _ = tokio::time::sleep_until(until) => return Err(responses::error(astra_core::ErrorKind::ProviderDeadline, "device_deadline")),
-                    changed = readiness.changed() => changed.map_err(|_| {
-                        responses::error(astra_core::ErrorKind::StreamTransport, "device_response_unavailable")
-                    })?,
+                    changed = readiness.changed() => changed.map_err(|_| response_recovery_error(
+                        astra_core::ErrorKind::Unknown,
+                        "observation_closed",
+                    ))?,
                     batch = receive_preview(&mut progress) => {
                         match batch {
                             Some(batch) if batch.attempt == grant.attempt
@@ -354,10 +355,8 @@ impl RunDeviceInference {
                 custody::load_run_owned_runner_response(&self.pool, &input, &grant.attempt),
             )
             .await
-            .map_err(|_| {
-                responses::error(astra_core::ErrorKind::ProviderDeadline, "device_deadline")
-            })?
-            .map_err(service_error)
+            .map_err(|_| response_recovery_error(astra_core::ErrorKind::DatabaseError, "timeout"))?
+            .map_err(response_recovery_service_error)
         };
         let evidence = tokio::select! {
             biased;
@@ -646,6 +645,37 @@ fn service_error(error: astra_services::ServiceError) -> astra_core::ClassifiedE
     };
     astra_core::ClassifiedError::new(kind,"Device model execution could not be admitted; inspect /model and the device connection")
         .with_details_json(json!({"source":"device_inference","code":"device_inference_control_unavailable","reason":error.kind.as_str(),"retry_safety":"none"}).to_string())
+}
+
+fn response_recovery_service_error(
+    error: astra_services::ServiceError,
+) -> astra_core::ClassifiedError {
+    use astra_services::ServiceErrorKind;
+    let kind = match error.kind {
+        ServiceErrorKind::Persistence => astra_core::ErrorKind::DatabaseError,
+        ServiceErrorKind::NotFound
+        | ServiceErrorKind::Invalid
+        | ServiceErrorKind::Conflict
+        | ServiceErrorKind::Verification => astra_core::ErrorKind::ContractViolation,
+        _ => astra_core::ErrorKind::Unknown,
+    };
+    response_recovery_error(kind, error.kind.as_str())
+}
+
+fn response_recovery_error(
+    kind: astra_core::ErrorKind,
+    reason: &str,
+) -> astra_core::ClassifiedError {
+    astra_core::ClassifiedError::new(
+        kind,
+        "Astra could not recover the device model result. The provider request may have run; inspect the session before retrying.",
+    )
+    .with_details_json(json!({
+        "source": "device_inference",
+        "code": "device_response_recovery_failed",
+        "reason": reason,
+        "retry_safety": "none",
+    }).to_string())
 }
 
 struct DeviceCancellation {
@@ -1025,6 +1055,39 @@ mod tests {
                     .unwrap()
                     .contains("device_model_source_denied")
             );
+        }
+    }
+
+    #[test]
+    fn custody_read_failure_reports_uncertain_delivery_without_suggesting_model_selection() {
+        use astra_services::{ServiceError, ServiceErrorKind};
+        for (reason, kind) in [
+            (
+                ServiceErrorKind::NotFound,
+                astra_core::ErrorKind::ContractViolation,
+            ),
+            (
+                ServiceErrorKind::Conflict,
+                astra_core::ErrorKind::ContractViolation,
+            ),
+            (
+                ServiceErrorKind::Persistence,
+                astra_core::ErrorKind::DatabaseError,
+            ),
+            (ServiceErrorKind::Network, astra_core::ErrorKind::Unknown),
+            (ServiceErrorKind::Internal, astra_core::ErrorKind::Unknown),
+        ] {
+            let failure =
+                response_recovery_service_error(ServiceError::new(reason, "private details"));
+            assert_eq!(failure.kind, kind);
+            assert!(!failure.kind.is_retryable());
+            assert!(failure.message.contains("may have run"));
+            assert!(!failure.message.contains("/model"));
+            assert!(!failure.message.contains("private details"));
+            let details: Value =
+                serde_json::from_str(failure.details_json.as_ref().unwrap()).unwrap();
+            assert_eq!(details["reason"], reason.as_str());
+            assert_eq!(details["retry_safety"], "none");
         }
     }
 

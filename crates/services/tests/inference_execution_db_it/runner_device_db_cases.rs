@@ -939,6 +939,43 @@ async fn device_attempt_has_one_run_owner_and_replayable_custody() {
     let run = Uuid::new_v4().to_string();
     let (connection, binding) = runner_fixture(&shared, &user).await;
     native_run(&shared, &user, &session, &run, "synthetic-uc-session").await;
+    let (_, expired) =
+        dispatch_plan_with_deadline(&user, &session, &run, &binding, "device-expired", -30_000);
+    let error = admit_runner_provider_attempt_dispatch(&shared, &expired)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ServiceErrorKind::Conflict);
+    assert!(error.message.contains("deadline expired"));
+    for (table, query) in [
+        (
+            "inference_provider_attempts",
+            "SELECT COUNT(*) FROM inference_provider_attempts WHERE user_id = ? AND attempt_id = ?",
+        ),
+        (
+            "model_request_context_events",
+            "SELECT COUNT(*) FROM model_request_context_events WHERE user_id = ? AND attempt_id = ?",
+        ),
+    ] {
+        let count: i64 = sqlx::query_scalar(query)
+            .bind(&user)
+            .bind(expired.grant().attempt.attempt_id.as_str())
+            .fetch_one(shared.get())
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "expired admission wrote to {table}");
+    }
+    let artifacts: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM session_artifacts WHERE user_id = ? AND artifact_id = ?",
+    )
+    .bind(&user)
+    .bind(expired.grant().attempt.request.artifact_id.as_str())
+    .fetch_one(shared.get())
+    .await
+    .unwrap();
+    assert_eq!(
+        artifacts, 0,
+        "expired admission retained a request artifact"
+    );
     let (input, plan) =
         dispatch_plan_with_deadline(&user, &session, &run, &binding, "device-primary", 12_000);
     let grant = admit_runner_provider_attempt_dispatch(&shared, &plan)
@@ -1056,6 +1093,36 @@ async fn device_attempt_has_one_run_owner_and_replayable_custody() {
     assert!(recovered.admission_rejection.is_none());
     assert_eq!(recovered.response.as_bytes(), response);
     assert_eq!(recovered.physical_terminal, terminal);
+    // A missing response after terminal custody must be an observation
+    // failure, never another provider attempt. Restore the exact reference and
+    // confirm that the stored result is still recoverable.
+    let response_id = recovered.receipt.response.artifact_id.as_str();
+    sqlx::query("UPDATE inference_provider_attempts SET runner_response_artifact_id = 'missing-response' WHERE user_id = ? AND attempt_id = ?")
+        .bind(&user).bind(grant.attempt.attempt_id.as_str()).execute(shared.get()).await.unwrap();
+    assert_eq!(
+        load_run_owned_runner_response(&shared, &input, &grant.attempt)
+            .await
+            .unwrap_err()
+            .kind,
+        ServiceErrorKind::NotFound
+    );
+    sqlx::query("UPDATE inference_provider_attempts SET runner_response_artifact_id = ? WHERE user_id = ? AND attempt_id = ?")
+        .bind(response_id).bind(&user).bind(grant.attempt.attempt_id.as_str()).execute(shared.get()).await.unwrap();
+    assert_eq!(
+        load_run_owned_runner_response(&shared, &input, &grant.attempt)
+            .await
+            .unwrap()
+            .response
+            .as_bytes(),
+        response
+    );
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM inference_provider_attempts WHERE user_id = ?")
+            .bind(&user)
+            .fetch_one(shared.get())
+            .await
+            .unwrap();
+    assert_eq!(attempts, 1);
     // An unrelated artifact can use the same external reference ID; expiring
     // device custody must leave its owner and independent citations intact.
     let unrelated = Uuid::new_v4().to_string();

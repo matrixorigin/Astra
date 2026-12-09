@@ -441,7 +441,9 @@ A replacement journal never receives old-journal dispatch, reconciliation or
 cancellation. Old attempt evidence remains unresolved; journal loss does not
 prove no execution, completion or zero usage. A same-journal restart retains
 its existing reconciliation contract. Queue residence consumes the caller's
-absolute deadline. The delivery claim reserves capacity only when both the
+absolute deadline. Database time is checked as the physical attempt is inserted,
+without a separate clock query; a new expired attempt leaves no request custody.
+The delivery claim reserves capacity only when both the
 Runner and its Session have room and the socket can buffer the request.
 The reservation carries no start authority. Before the first wire dispatch,
 the socket owner checks the original UC session and MOI source policy again.
@@ -489,6 +491,9 @@ Only events that fit in the retained prefix are eligible for preview. An Edge
 that omits an oversized event sends an empty progress batch for that attempt.
 A validated terminal transfer header also closes its preview stream before
 credit is issued, so a lost final batch can be detected while custody is pending.
+If terminal custody is observed but its exact result cannot be verified or read,
+the error reports result-recovery failure and that the provider may have run;
+it does not present the failure as a model-admission rejection.
 
 Runner protocol 6 carries the optional rolling stream timeout and the current
 host's execution evidence. On HTTP rejection, the Edge sends the status, validated

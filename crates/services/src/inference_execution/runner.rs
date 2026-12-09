@@ -873,24 +873,13 @@ pub async fn admit_runner_provider_attempt_dispatch(
             "Runner process boot changed before attempt admission",
         ));
     }
-    let database_now_ms: i64 = sqlx::query(
-        "SELECT CAST(ROUND(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(6)) * 1000) AS SIGNED) AS now_ms",
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(persistence)?
-    .try_get("now_ms")
-    .map_err(persistence)?;
     let deadline_ms = i64::try_from(plan.grant.deadline_unix_ms)
         .map_err(|_| ServiceError::invalid("Runner deadline out of range"))?;
-    if deadline_ms <= database_now_ms {
-        return Err(ServiceError::conflict("Runner inference deadline expired"));
-    }
     // Waiting for a Runner or Session slot consumes only the caller's
     // existing overall deadline. Claims and the device fence independently
     // prevent replay from becoming a second provider execution.
     let grant = plan.grant.clone();
-    insert_run_owned_runner_attempt(&mut tx, &plan.attempt).await?;
+    insert_run_owned_runner_attempt(&mut tx, &plan.attempt, deadline_ms).await?;
     persist_referenced_json_artifact_tx(
         &mut tx,
         &artifact_record(
@@ -933,6 +922,7 @@ pub async fn admit_runner_provider_attempt_dispatch(
 async fn insert_run_owned_runner_attempt(
     tx: &mut impl crate::cancellation_safe_db::TransactionConnection,
     attempt: &InferenceProviderAttemptPlan,
+    deadline_ms: i64,
 ) -> ServiceResult<()> {
     let scope = &attempt.invocation_input.scope;
     let run_id = scope
@@ -941,12 +931,13 @@ async fn insert_run_owned_runner_attempt(
     let session_id = scope
         .session_id()
         .ok_or_else(|| ServiceError::invalid("Runner attempt requires its canonical Session"))?;
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO inference_provider_attempts
         (attempt_id, invocation_id, user_id, session_id, run_id, attempt_index,
          provider, admission_token, provider_protocol, provider_wire_hash, provider_wire_bytes,
          status, usage_status, started_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'started', 'unavailable', NOW(6))",
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'started', 'unavailable', NOW(6)
+        WHERE ? > CAST(ROUND(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(6)) * 1000) AS SIGNED)",
     )
     .bind(&attempt.attempt_id)
     .bind(&attempt.invocation_id)
@@ -962,9 +953,13 @@ async fn insert_run_owned_runner_attempt(
         attempt.wire.provider_wire_bytes,
         "provider_wire_bytes",
     )?)
+    .bind(deadline_ms)
     .execute(&mut **tx)
     .await
     .map_err(persistence)?;
+    if inserted.rows_affected() == 0 {
+        return Err(ServiceError::conflict("Runner inference deadline expired"));
+    }
     insert_model_request_context_event(tx, attempt, ModelRequestEventStage::Accepted, None).await
 }
 
