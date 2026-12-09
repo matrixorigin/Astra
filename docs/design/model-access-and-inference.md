@@ -416,6 +416,15 @@ never resend a possibly executed provider request. Unknown usage remains
 unknown. Required primary/subagent/compaction purposes are allowed; other
 purposes fail on this source without fallback.
 
+An authenticated terminal ACK follows Server's durable custody commit, so the
+Runner removes the acknowledged local record. It keeps a small in-memory receipt
+only while that process could still start the immutable grant. Once the lower
+bound of Server time passes its start window, an older missing grant stays
+unknown even if a later clock observation moves backward. A replacement process
+has a new boot identity and never executes the old grant. Unacknowledged
+fences and terminal payloads remain durable; a rejected start retains explicit
+no-start evidence when local capacity is available.
+
 Server scheduling and queue capacity are isolated by the enrolled journal.
 A replacement journal never receives old-journal dispatch, reconciliation or
 cancellation. Old attempt evidence remains unresolved; journal loss does not

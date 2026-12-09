@@ -6,12 +6,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use astra_turn_types::runner_inference::{
-    InferenceInvocationTerminal, RUNNER_INFERENCE_ARTIFACT_BYTES, RunnerInferenceAttemptIdentity,
-    RunnerInferenceDigest, RunnerInferenceDispatchGrant, RunnerInferenceId,
-    RunnerInferenceRejection, RunnerInferenceStartEvidence, RunnerInferenceTerminalAck,
-    RunnerInferenceTerminalRetirement, runner_terminal_digest,
+    InferenceInvocationTerminal, RUNNER_INFERENCE_ARTIFACT_BYTES, RUNNER_INFERENCE_MAX_TRANSFERS,
+    RunnerInferenceAttemptIdentity, RunnerInferenceDigest, RunnerInferenceDispatchGrant,
+    RunnerInferenceId, RunnerInferenceRejection, RunnerInferenceStartEvidence,
+    RunnerInferenceTerminalAck, RunnerInferenceTerminalRetirement, runner_terminal_digest,
 };
 use astra_turn_types::runner_inference::{
     RUNNER_INFERENCE_PROTOCOL_VERSION, RunnerInferenceBindingChange,
@@ -24,7 +25,6 @@ const MAX_IDENTITY_BYTES: usize = 1024 * 1024;
 const MAX_RECORDS: usize = 4096;
 const MAX_RECORD_BYTES: usize = RUNNER_INFERENCE_ARTIFACT_BYTES * 2 + 64 * 1024;
 const MAX_RESERVED_BYTES: usize = 256 * 1024 * 1024;
-const ACK_TOMBSTONE_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InferenceHostError {
@@ -44,6 +44,8 @@ pub enum InferenceHostError {
     Capacity,
     #[error("inference identity conflicts with durable evidence")]
     IdentityConflict,
+    #[error("an earlier outcome may have been acknowledged; execution remains unknown")]
+    HistoryUnavailable,
     #[error("inference terminal exceeds the admitted custody limit")]
     TooLarge,
     #[error("inference binding is unavailable or changed")]
@@ -68,7 +70,7 @@ pub enum InferenceHostError {
 #[serde(deny_unknown_fields)]
 pub struct RetainedTerminal {
     pub terminal: InferenceInvocationTerminal,
-    pub response_json: String,
+    pub response_json: Arc<str>,
     pub terminal_sha256: RunnerInferenceDigest,
 }
 
@@ -96,7 +98,7 @@ impl RetainedTerminal {
             .map_err(|_| InferenceHostError::Corrupt)?;
         Ok(Self {
             terminal,
-            response_json,
+            response_json: response_json.into(),
             terminal_sha256,
         })
     }
@@ -135,11 +137,9 @@ pub(crate) enum RecordState {
     },
     Retired {
         terminal_sha256: RunnerInferenceDigest,
-        retired_unix_ms: u64,
     },
     Acknowledged {
         terminal_sha256: RunnerInferenceDigest,
-        acknowledged_unix_ms: u64,
     },
 }
 
@@ -198,6 +198,9 @@ pub(crate) struct InferenceJournal {
     root: PathBuf,
     identity: JournalIdentity,
     records: BTreeMap<String, JournalRecord>,
+    // Per-process lower bound: an absent older grant may have had an ACKed
+    // outcome, so it cannot authorize execution or claim no-start evidence.
+    forgotten_start_before: u64,
     healthy: bool,
     _lock: File,
     #[cfg(test)]
@@ -273,6 +276,10 @@ impl InferenceJournal {
             if record.version != 1
                 || record.grant.attempt.binding.journal_id != identity.journal_id
                 || filename != format!("attempt-{}.json", record.grant.attempt.attempt_id.as_str())
+                || matches!(
+                    record.state,
+                    RecordState::Acknowledged { .. } | RecordState::Retired { .. }
+                )
             {
                 return Err(InferenceHostError::Corrupt);
             }
@@ -300,6 +307,7 @@ impl InferenceJournal {
             root,
             identity,
             records,
+            forgotten_start_before: 0,
             healthy: true,
             _lock: lock,
             #[cfg(test)]
@@ -458,18 +466,20 @@ impl InferenceJournal {
     pub fn fence(
         &mut self,
         grant: &RunnerInferenceDispatchGrant,
+        safe_now: u64,
     ) -> Result<bool, InferenceHostError> {
         if !self.healthy {
             return Err(InferenceHostError::JournalIo);
         }
+        self.prune_acknowledged(safe_now, &grant.process_boot_nonce);
         if self.record(grant)?.is_some() {
             return Ok(false);
         }
-        self.prune_expired_tombstones()?;
+        self.check_forgotten(grant)?;
         if grant.attempt.binding.journal_id != self.identity.journal_id {
             return Err(InferenceHostError::OwnerMismatch);
         }
-        if self.records.len() >= MAX_RECORDS
+        if self.records.len() >= MAX_RECORDS - RUNNER_INFERENCE_MAX_TRANSFERS
             || self.reserved_bytes().saturating_add(MAX_RECORD_BYTES) > MAX_RESERVED_BYTES
         {
             return Err(InferenceHostError::Capacity);
@@ -508,16 +518,24 @@ impl InferenceJournal {
         grant: &RunnerInferenceDispatchGrant,
         evidence: RunnerInferenceStartEvidence,
         payload: RetainedTerminal,
+        safe_now: u64,
     ) -> Result<(), InferenceHostError> {
         payload.validate()?;
-        self.prune_expired_tombstones()?;
+        self.prune_acknowledged(safe_now, &grant.process_boot_nonce);
         match self.record(grant)?.map(|record| &record.state) {
             None => {
+                self.check_forgotten(grant)?;
                 if grant.attempt.binding.journal_id != self.identity.journal_id {
                     return Err(InferenceHostError::OwnerMismatch);
                 }
                 if self.records.len() >= MAX_RECORDS
-                    || self.reserved_bytes().saturating_add(MAX_RECORD_BYTES) > MAX_RESERVED_BYTES
+                    || self.reserved_bytes().saturating_add(
+                        payload
+                            .response_json
+                            .len()
+                            .saturating_mul(2)
+                            .saturating_add(64 * 1024),
+                    ) > MAX_RESERVED_BYTES
                 {
                     return Err(InferenceHostError::Capacity);
                 }
@@ -541,6 +559,9 @@ impl InferenceJournal {
         &mut self,
         ack: &RunnerInferenceTerminalAck,
     ) -> Result<(), InferenceHostError> {
+        if !self.records.contains_key(ack.attempt.attempt_id.as_str()) {
+            return Ok(());
+        }
         let record = self.terminal_record(&ack.attempt, &ack.terminal_sha256)?;
         if matches!(
             record.state,
@@ -548,12 +569,11 @@ impl InferenceJournal {
         ) {
             return Ok(());
         }
-        self.commit(JournalRecord {
+        self.settle(JournalRecord {
             version: 1,
             grant: record.grant.clone(),
             state: RecordState::Acknowledged {
                 terminal_sha256: ack.terminal_sha256.clone(),
-                acknowledged_unix_ms: unix_time_ms(),
             },
         })
     }
@@ -592,16 +612,21 @@ impl InferenceJournal {
         &mut self,
         receipt: &RunnerInferenceTerminalRetirement,
     ) -> Result<(), InferenceHostError> {
+        if !self
+            .records
+            .contains_key(receipt.attempt.attempt_id.as_str())
+        {
+            return Ok(());
+        }
         let record = self.terminal_record(&receipt.attempt, &receipt.terminal_sha256)?;
         if matches!(record.state, RecordState::Retired { .. }) {
             return Ok(());
         }
-        self.commit(JournalRecord {
+        self.settle(JournalRecord {
             version: 1,
             grant: record.grant.clone(),
             state: RecordState::Retired {
                 terminal_sha256: receipt.terminal_sha256.clone(),
-                retired_unix_ms: unix_time_ms(),
             },
         })
     }
@@ -669,6 +694,29 @@ impl InferenceJournal {
         self.fail_next_commit = true;
     }
 
+    #[cfg(test)]
+    pub(crate) fn fill_unexpired_acknowledgements(
+        &mut self,
+        template: &RunnerInferenceDispatchGrant,
+        count: usize,
+    ) {
+        for index in 0..count {
+            let mut grant = template.clone();
+            grant.attempt.attempt_id = RunnerInferenceId::new(format!("settled-{index}")).unwrap();
+            grant.grant_id = RunnerInferenceId::new(format!("settled-grant-{index}")).unwrap();
+            self.records.insert(
+                grant.attempt.attempt_id.as_str().to_owned(),
+                JournalRecord {
+                    version: 1,
+                    grant,
+                    state: RecordState::Acknowledged {
+                        terminal_sha256: RunnerInferenceDigest::new("b".repeat(64)).unwrap(),
+                    },
+                },
+            );
+        }
+    }
+
     fn reserved_bytes(&self) -> usize {
         self.records
             .values()
@@ -681,7 +729,7 @@ impl InferenceJournal {
                     .len()
                     .saturating_mul(2)
                     .saturating_add(64 * 1024),
-                _ => 64 * 1024,
+                RecordState::Acknowledged { .. } | RecordState::Retired { .. } => 0,
             })
             .sum()
     }
@@ -712,73 +760,66 @@ impl InferenceJournal {
         Ok(())
     }
 
-    fn prune_expired_tombstones(&mut self) -> Result<(), InferenceHostError> {
-        let now = unix_time_ms();
-        let expired = self
-            .records
-            .iter()
-            .filter_map(|(attempt_id, record)| match record.state {
-                RecordState::Acknowledged {
-                    acknowledged_unix_ms,
-                    ..
-                }
-                | RecordState::Retired {
-                    retired_unix_ms: acknowledged_unix_ms,
-                    ..
-                } if tombstone_expired(
-                    now,
-                    acknowledged_unix_ms,
-                    record.grant.deadline_unix_ms,
-                ) =>
-                {
-                    Some(attempt_id.clone())
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        if expired.is_empty() {
-            return Ok(());
+    fn settle(&mut self, record: JournalRecord) -> Result<(), InferenceHostError> {
+        if !self.healthy {
+            return Err(InferenceHostError::JournalIo);
         }
-        for attempt_id in &expired {
-            if let Err(error) =
-                fs::remove_file(self.root.join(format!("attempt-{attempt_id}.json")))
+        let id = record.grant.attempt.attempt_id.as_str();
+        let persisted = self.records.get(id).is_some_and(|previous| {
+            !matches!(
+                previous.state,
+                RecordState::Acknowledged { .. } | RecordState::Retired { .. }
+            )
+        });
+        if persisted {
+            #[cfg(test)]
+            if std::mem::take(&mut self.fail_next_commit) {
+                self.healthy = false;
+                return Err(InferenceHostError::JournalIo);
+            }
+            if fs::remove_file(self.root.join(format!("attempt-{id}.json")))
+                .and_then(|()| File::open(&self.root)?.sync_all())
+                .is_err()
             {
                 self.healthy = false;
-                tracing::warn!(
-                    attempt_id,
-                    error = %error,
-                    "failed to prune expired Runner inference tombstone"
-                );
                 return Err(InferenceHostError::JournalIo);
             }
         }
-        File::open(&self.root)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|_| {
-                self.healthy = false;
-                InferenceHostError::JournalIo
-            })?;
-        for attempt_id in expired {
-            self.records.remove(&attempt_id);
+        self.records.insert(id.to_owned(), record);
+        Ok(())
+    }
+
+    fn prune_acknowledged(&mut self, safe_now: u64, boot: &RunnerInferenceId) {
+        let mut forgotten = self.forgotten_start_before;
+        self.records.retain(|_, record| {
+            if !matches!(
+                record.state,
+                RecordState::Acknowledged { .. } | RecordState::Retired { .. }
+            ) {
+                return true;
+            }
+            if record.grant.process_boot_nonce == *boot {
+                if record.grant.start_before_unix_ms > safe_now {
+                    return true;
+                }
+                forgotten = forgotten.max(record.grant.start_before_unix_ms);
+            }
+            false
+        });
+        self.forgotten_start_before = forgotten;
+    }
+
+    fn check_forgotten(
+        &self,
+        grant: &RunnerInferenceDispatchGrant,
+    ) -> Result<(), InferenceHostError> {
+        if grant.start_before_unix_ms != 0
+            && grant.start_before_unix_ms <= self.forgotten_start_before
+        {
+            return Err(InferenceHostError::HistoryUnavailable);
         }
         Ok(())
     }
-}
-
-fn unix_time_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX)
-}
-
-fn tombstone_expired(now: u64, acknowledged_at: u64, grant_deadline: u64) -> bool {
-    acknowledged_at
-        .max(grant_deadline)
-        .checked_add(ACK_TOMBSTONE_RETENTION_MS)
-        .is_some_and(|expires_at| now >= expires_at)
 }
 
 pub(crate) fn ensure_private_directory(path: &Path) -> Result<(), InferenceHostError> {
@@ -873,23 +914,6 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), InferenceHos
         .map_err(|_| InferenceHostError::JournalIo)
 }
 
-#[cfg(test)]
-mod retention_tests {
-    use super::*;
-
-    #[test]
-    fn tombstones_outlive_both_ack_and_grant_replay_horizons() {
-        let day = ACK_TOMBSTONE_RETENTION_MS;
-        assert!(!tombstone_expired(day - 1, 0, 0));
-        assert!(tombstone_expired(day, 0, 0));
-        assert!(!tombstone_expired(day + 99, 100, 0));
-        assert!(tombstone_expired(day + 100, 100, 0));
-        assert!(!tombstone_expired(day + 199, 100, 200));
-        assert!(tombstone_expired(day + 200, 100, 200));
-        assert!(!tombstone_expired(u64::MAX, u64::MAX, 0));
-    }
-}
-
 #[cfg(all(test, unix))]
 mod publication_tests {
     use super::*;
@@ -915,6 +939,86 @@ mod publication_tests {
             context_window: NonZeroU32::new(1024).unwrap(),
             max_output_tokens: NonZeroU32::new(64).unwrap(),
         }
+    }
+
+    fn grant(
+        journal: &InferenceJournal,
+        index: usize,
+        start_before_unix_ms: u64,
+    ) -> RunnerInferenceDispatchGrant {
+        RunnerInferenceDispatchGrant {
+            attempt: RunnerInferenceAttemptIdentity {
+                user_id: "user".into(),
+                scope: astra_turn_types::InferenceInvocationScope::Session {
+                    session_id: "session".into(),
+                    turn: 0,
+                    round: 0,
+                    operation_id: "operation".into(),
+                    logical_attempt: 0,
+                },
+                invocation_id: RunnerInferenceId::new("invocation").unwrap(),
+                attempt_id: RunnerInferenceId::new(format!("attempt-{index}")).unwrap(),
+                binding: definition(journal, "binding").identity,
+                request: astra_turn_types::runner_inference::RunnerInferenceArtifactReference {
+                    artifact_id: RunnerInferenceId::new("request").unwrap(),
+                    sha256: RunnerInferenceDigest::new("a".repeat(64)).unwrap(),
+                    byte_len: NonZeroU64::MIN,
+                },
+            },
+            grant_id: RunnerInferenceId::new(format!("grant-{index}")).unwrap(),
+            process_boot_nonce: RunnerInferenceId::new("boot").unwrap(),
+            run_authority: None,
+            start_before_unix_ms,
+            deadline_unix_ms: start_before_unix_ms + 300_000,
+            stream_idle_ms: None,
+        }
+    }
+
+    #[test]
+    fn acknowledged_history_is_bounded_and_old_grants_remain_uncertain() {
+        let root = tempfile::tempdir().unwrap();
+        let mut journal =
+            InferenceJournal::open(root.path().join("journal"), "owner".into()).unwrap();
+        let boot = RunnerInferenceId::new("boot").unwrap();
+        let first = grant(&journal, 0, 100);
+        for batch in 0..50 {
+            for offset in 0..100 {
+                let index = batch * 100 + offset;
+                let grant = grant(&journal, index, 100 + batch as u64);
+                journal.records.insert(
+                    grant.attempt.attempt_id.as_str().to_owned(),
+                    JournalRecord {
+                        version: 1,
+                        grant,
+                        state: if index % 2 == 0 {
+                            RecordState::Acknowledged {
+                                terminal_sha256: RunnerInferenceDigest::new("b".repeat(64))
+                                    .unwrap(),
+                            }
+                        } else {
+                            RecordState::Retired {
+                                terminal_sha256: RunnerInferenceDigest::new("b".repeat(64))
+                                    .unwrap(),
+                            }
+                        },
+                    },
+                );
+            }
+            journal.prune_acknowledged(100 + batch as u64, &boot);
+            assert!(journal.records.is_empty());
+        }
+        // Neither a replay nor a backward clock observation can turn the
+        // absent receipt into proof that the old attempt never started.
+        assert_eq!(
+            journal.fence(&first, 150).unwrap_err(),
+            InferenceHostError::HistoryUnavailable
+        );
+        assert_eq!(
+            journal.fence(&first, 0).unwrap_err(),
+            InferenceHostError::HistoryUnavailable
+        );
+        let fresh = grant(&journal, 5000, 200);
+        assert!(journal.fence(&fresh, 150).unwrap());
     }
 
     #[test]

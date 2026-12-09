@@ -20,7 +20,7 @@ use astra_inference_adapter::{ExactProviderRequest, ProviderProtocol, RequestIde
 use astra_turn_types::runner_inference::*;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore, broadcast, mpsc};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -330,6 +330,7 @@ pub struct InferenceHost {
     state: Arc<RwLock<HostState>>,
     active: std::sync::Mutex<HashMap<String, ActiveAttempt>>,
     attempt_locks: std::sync::Mutex<HashMap<String, Weak<AttemptControl>>>,
+    publication_gate: Arc<Semaphore>,
     terminal_ready: Notify,
     preview_tx: broadcast::Sender<InferencePreview>,
 }
@@ -393,6 +394,7 @@ impl InferenceHost {
             state: Arc::new(RwLock::new(HostState::default())),
             active: std::sync::Mutex::new(HashMap::new()),
             attempt_locks: std::sync::Mutex::new(HashMap::new()),
+            publication_gate: Arc::new(Semaphore::new(1)),
             terminal_ready: Notify::new(),
             preview_tx,
         });
@@ -1018,7 +1020,8 @@ impl InferenceHost {
         grant: &RunnerInferenceDispatchGrant,
         evidence: RunnerInferenceStartEvidence,
         status: RunnerInferenceTransportStatus,
-    ) -> Result<(), InferenceHostError> {
+        safe_now: u64,
+    ) -> Result<DispatchOutcome, InferenceHostError> {
         let valid = matches!(
             (evidence, status),
             (
@@ -1053,12 +1056,19 @@ impl InferenceHost {
             serde_json::to_string(&response).map_err(|_| InferenceHostError::Corrupt)?,
         )?;
         let stored = grant.clone();
-        self.with_journal(move |journal| {
-            journal.complete_without_start(&stored, evidence, payload)
-        })
-        .await?;
-        self.terminal_ready.notify_one();
-        Ok(())
+        match self
+            .with_journal(move |journal| {
+                journal.complete_without_start(&stored, evidence, payload, safe_now)
+            })
+            .await
+        {
+            Ok(()) => {
+                self.terminal_ready.notify_one();
+                Ok(DispatchOutcome::NotStarted(evidence))
+            }
+            Err(InferenceHostError::HistoryUnavailable) => Ok(DispatchOutcome::Unknown),
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn dispatch(
@@ -1078,15 +1088,14 @@ impl InferenceHost {
             return Err(InferenceHostError::WrongIncarnation);
         }
         if grant.start_before_unix_ms <= clock.latest_server_time() {
-            self.retain_no_start(
-                &grant,
-                RunnerInferenceStartEvidence::ExpiredWithoutFence,
-                RunnerInferenceTransportStatus::Deadline,
-            )
-            .await?;
-            return Ok(DispatchOutcome::NotStarted(
-                RunnerInferenceStartEvidence::ExpiredWithoutFence,
-            ));
+            return self
+                .retain_no_start(
+                    &grant,
+                    RunnerInferenceStartEvidence::ExpiredWithoutFence,
+                    RunnerInferenceTransportStatus::Deadline,
+                    clock.earliest_server_time(),
+                )
+                .await;
         }
         let preparation = async {
             let deadline = clock.deadline(&grant)?;
@@ -1385,38 +1394,35 @@ impl InferenceHost {
                     | InferenceHostError::AlreadyRunning => return Err(error),
                     _ => RunnerInferenceTransportStatus::Protocol,
                 };
-                self.retain_no_start(
-                    &grant,
-                    RunnerInferenceStartEvidence::RejectedWithoutFence,
-                    status,
-                )
-                .await?;
-                return Ok(DispatchOutcome::NotStarted(
-                    RunnerInferenceStartEvidence::RejectedWithoutFence,
-                ));
+                return self
+                    .retain_no_start(
+                        &grant,
+                        RunnerInferenceStartEvidence::RejectedWithoutFence,
+                        status,
+                        clock.earliest_server_time(),
+                    )
+                    .await;
             }
         };
         if cancellation.is_cancelled() {
-            self.retain_no_start(
-                &grant,
-                RunnerInferenceStartEvidence::CancelledWithoutFence,
-                RunnerInferenceTransportStatus::Cancelled,
-            )
-            .await?;
-            return Ok(DispatchOutcome::NotStarted(
-                RunnerInferenceStartEvidence::CancelledWithoutFence,
-            ));
+            return self
+                .retain_no_start(
+                    &grant,
+                    RunnerInferenceStartEvidence::CancelledWithoutFence,
+                    RunnerInferenceTransportStatus::Cancelled,
+                    clock.earliest_server_time(),
+                )
+                .await;
         }
         if grant.start_before_unix_ms <= clock.latest_server_time() {
-            self.retain_no_start(
-                &grant,
-                RunnerInferenceStartEvidence::ExpiredWithoutFence,
-                RunnerInferenceTransportStatus::Deadline,
-            )
-            .await?;
-            return Ok(DispatchOutcome::NotStarted(
-                RunnerInferenceStartEvidence::ExpiredWithoutFence,
-            ));
+            return self
+                .retain_no_start(
+                    &grant,
+                    RunnerInferenceStartEvidence::ExpiredWithoutFence,
+                    RunnerInferenceTransportStatus::Deadline,
+                    clock.earliest_server_time(),
+                )
+                .await;
         }
         // The attempt lock orders cancel/no-start evidence against this fence;
         // the read lease excludes attachment changes without blocking other
@@ -1430,18 +1436,32 @@ impl InferenceHost {
             let stored = grant.clone();
             #[cfg(test)]
             let pause = host.fence_pause.lock().unwrap().take();
-            if !host
+            let safe_now = clock.earliest_server_time();
+            match host
                 .with_journal(move |journal| {
                     #[cfg(test)]
                     if let Some((entered, release)) = pause {
                         let _ = entered.send(());
                         release.recv().map_err(|_| InferenceHostError::JournalIo)?;
                     }
-                    journal.fence(&stored)
+                    journal.fence(&stored, safe_now)
                 })
-                .await?
+                .await
             {
-                return Err(InferenceHostError::IdentityConflict);
+                Ok(true) => {}
+                Ok(false) => return Err(InferenceHostError::IdentityConflict),
+                Err(InferenceHostError::Capacity) => {
+                    return host
+                        .retain_no_start(
+                            &grant,
+                            RunnerInferenceStartEvidence::RejectedWithoutFence,
+                            RunnerInferenceTransportStatus::CapacityUnavailable,
+                            safe_now,
+                        )
+                        .await;
+                }
+                Err(InferenceHostError::HistoryUnavailable) => return Ok(DispatchOutcome::Unknown),
+                Err(error) => return Err(error),
             }
             // The durable fence now owns the exact revision/material snapshot.
             // A concurrent CLI mutation may proceed only after this point.
@@ -1520,11 +1540,9 @@ impl InferenceHost {
             grant,
             RunnerInferenceStartEvidence::CancelledWithoutFence,
             RunnerInferenceTransportStatus::Cancelled,
+            0,
         )
-        .await?;
-        Ok(DispatchOutcome::NotStarted(
-            RunnerInferenceStartEvidence::CancelledWithoutFence,
-        ))
+        .await
     }
 
     /// This only signals an exact locally known attempt. The returned guard
@@ -1609,11 +1627,25 @@ impl InferenceHost {
     }
 
     pub async fn next_publication(
-        &self,
+        self: &Arc<Self>,
     ) -> Result<Option<RunnerInferenceBindingPublication>, InferenceHostError> {
-        let desired = self.bindings().await?;
-        self.with_journal(move |journal| journal.next_publication(desired))
+        let permit = self
+            .publication_gate
+            .clone()
+            .acquire_owned()
             .await
+            .map_err(|_| InferenceHostError::JournalIo)?;
+        let host = self.clone();
+        // A blocking local-store read can outlive the socket. Keep the permit
+        // with that operation so reconnects cannot start unbounded readers.
+        tokio::spawn(async move {
+            let _permit = permit;
+            let desired = host.bindings().await?;
+            host.with_journal(move |journal| journal.next_publication(desired))
+                .await
+        })
+        .await
+        .map_err(|_| InferenceHostError::JournalIo)?
     }
 
     pub async fn retire_terminal(

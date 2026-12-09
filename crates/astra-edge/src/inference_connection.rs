@@ -415,9 +415,10 @@ impl InferenceConnection {
                 if !matches!(result, DispatchOutcome::Unknown) {
                     return self.outcome(*grant, result).await;
                 }
-                if grant.process_boot_nonce != *self.host.process_boot_nonce()
-                    || grant.attempt.request.byte_len.get() > RUNNER_INFERENCE_ARTIFACT_BYTES as u64
-                {
+                if grant.process_boot_nonce != *self.host.process_boot_nonce() {
+                    return self.outcome(*grant, DispatchOutcome::Unknown).await;
+                }
+                if grant.attempt.request.byte_len.get() > RUNNER_INFERENCE_ARTIFACT_BYTES as u64 {
                     return Err(InferenceHostError::InvalidRequest);
                 }
                 if let Some(previous) = self.incoming.get(grant.attempt.attempt_id.as_str()) {

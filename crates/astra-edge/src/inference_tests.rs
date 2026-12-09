@@ -421,6 +421,52 @@ async fn worker_delivers_active_inference_while_publication_waits_for_configurat
     provider.await.unwrap();
 }
 
+#[test]
+fn reconnects_do_not_exhaust_blocking_pool_when_publication_is_stalled() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(2)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("data: [DONE]\n\n"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let fixture = Fixture::new(&server.uri()).await;
+            let grant = fixture.grant("reconnect-blocking-pool", REQUEST).await;
+            assert!(matches!(
+                fixture.host.dispatch(grant, REQUEST.into(), fixture.clock).await.unwrap(),
+                DispatchOutcome::Started
+            ));
+            fixture.terminal().await;
+            let lock = std::fs::OpenOptions::new().read(true).write(true)
+                .open(fixture.directory.path().join("models.json.lock")).unwrap();
+            fs2::FileExt::lock_exclusive(&lock).unwrap();
+            for generation in 1..=6 {
+                let mut worker = crate::inference_connection::InferenceConnectionWorker::spawn(fixture.host.clone());
+                assert!(matches!(worker.messages.recv().await, Some(EdgeClientMessage::InferenceHello { .. })));
+                worker.commands.send(EdgeServerMessage::InferenceHelloAck {
+                    negotiation: RunnerInferenceNegotiation::accepted(RUNNER_INFERENCE_PROTOCOL_VERSION, generation, 1_000_000),
+                }).await.unwrap();
+                assert!(matches!(tokio::time::timeout(Duration::from_secs(5), worker.messages.recv()).await.unwrap(),
+                    Some(EdgeClientMessage::InferenceTerminal { delivery_generation, .. }) if delivery_generation == generation));
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while fixture.host.publication_gate.available_permits() != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }).await.unwrap();
+                assert!(tokio::time::timeout(Duration::from_millis(50), worker.messages.recv()).await.is_err());
+                drop(worker);
+            }
+            assert_eq!(tokio::time::timeout(Duration::from_secs(5), fixture.host.pending(1)).await.unwrap().unwrap().len(), 1);
+            drop(lock);
+            assert!(tokio::time::timeout(Duration::from_secs(5), fixture.host.next_publication()).await.unwrap().unwrap().is_some());
+        });
+}
+
 #[tokio::test]
 async fn dropping_worker_during_blocking_fence_still_produces_terminal_custody() {
     let fixture = Fixture::new("http://127.0.0.1:9").await;
@@ -639,7 +685,7 @@ async fn missing_local_credential_is_typed_no_start_and_never_provider_io() {
 }
 
 #[tokio::test]
-async fn durable_fence_precedes_exact_single_http_call_and_ack_erases_only_payload() {
+async fn durable_fence_precedes_exact_single_http_call_and_ack_removes_local_record() {
     let server = MockServer::start().await;
     let fixture = Fixture::new(&server.uri()).await;
     let fence_path = fixture.directory.path().join("journal/attempt-exact.json");
@@ -703,11 +749,13 @@ async fn durable_fence_precedes_exact_single_http_call_and_ack_erases_only_paylo
     fixture.host.acknowledge(ack.clone()).await.unwrap();
     fixture.host.acknowledge(ack).await.unwrap();
     assert!(fixture.host.pending(1).await.unwrap().is_empty());
-    let retained =
-        std::fs::read_to_string(fixture.directory.path().join("journal/attempt-exact.json"))
-            .unwrap();
-    assert!(!retained.contains("response-canary"));
-    assert!(!retained.contains("prompt-canary"));
+    assert!(
+        !fixture
+            .directory
+            .path()
+            .join("journal/attempt-exact.json")
+            .exists()
+    );
     assert!(matches!(
         fixture
             .host
@@ -716,6 +764,138 @@ async fn durable_fence_precedes_exact_single_http_call_and_ack_erases_only_paylo
             .unwrap(),
         DispatchOutcome::Acknowledged
     ));
+    // After the start window closes, the compacted receipt must still prevent
+    // both a replay and a false no-start claim if the clock later goes back.
+    let mut newer = fixture.grant("newer", REQUEST).await;
+    newer.start_before_unix_ms = grant.start_before_unix_ms + 1_000;
+    let safe_now = grant.start_before_unix_ms;
+    fixture
+        .host
+        .with_journal(move |journal| {
+            assert!(journal.fence(&newer, safe_now)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        fixture
+            .host
+            .dispatch(grant.clone(), REQUEST.into(), fixture.clock)
+            .await
+            .unwrap(),
+        DispatchOutcome::Unknown
+    ));
+    let expired_clock = GrantClock::observed(
+        grant.start_before_unix_ms + 1,
+        GrantClockObservation::now(),
+        GrantClockObservation::now(),
+    )
+    .unwrap();
+    assert!(matches!(
+        fixture
+            .host
+            .dispatch(grant.clone(), REQUEST.into(), expired_clock)
+            .await
+            .unwrap(),
+        DispatchOutcome::Unknown
+    ));
+    assert!(matches!(
+        fixture.host.cancel(&grant).await.unwrap(),
+        DispatchOutcome::Unknown
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.host.active_count().await != 0 || Arc::strong_count(&fixture.host) != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(fixture.host);
+    let reopened = InferenceHost::open(
+        fixture.directory.path().join("journal"),
+        owner(),
+        fixture.directory.path().join("models.json"),
+        fixture.directory.path().join("secrets"),
+        transport(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        reopened.reconcile(&grant).await.unwrap(),
+        DispatchOutcome::Unknown
+    ));
+    let (mut connection, _) = negotiated_connection(reopened).await;
+    assert!(
+        connection
+            .handle(EdgeServerMessage::InferenceDispatch {
+                grant: Box::new(grant),
+                delivery_generation: 7,
+            })
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn exhausted_journal_reports_durable_no_start_without_calling_provider() {
+    for count_limit in [true, false] {
+        let server = MockServer::start().await;
+        let fixture = Fixture::new(&server.uri()).await;
+        let grant = fixture.grant("capacity", REQUEST).await;
+        let template = grant.clone();
+        fixture
+            .host
+            .with_journal(move |journal| {
+                if count_limit {
+                    journal.fill_unexpired_acknowledgements(
+                        &template,
+                        4096 - RUNNER_INFERENCE_MAX_TRANSFERS,
+                    );
+                } else {
+                    // Seven retained fences leave insufficient budget for
+                    // another maximum-sized result, but room for rejection.
+                    for index in 0..7 {
+                        let mut retained = template.clone();
+                        retained.attempt.attempt_id = id(&format!("fenced-{index}"));
+                        retained.grant_id = id(&format!("fenced-grant-{index}"));
+                        assert!(journal.fence(&retained, 0)?);
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut worker = worker_dispatch(&fixture, &grant).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match worker.messages.recv().await {
+                    Some(EdgeClientMessage::InferenceStartEvidence {
+                        evidence: RunnerInferenceStartEvidence::RejectedWithoutFence,
+                        ..
+                    }) => break,
+                    Some(_) => {}
+                    None => panic!("connection stopped without no-start evidence"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(matches!(
+            fixture.host.reconcile(&grant).await.unwrap(),
+            DispatchOutcome::NotStarted(RunnerInferenceStartEvidence::RejectedWithoutFence)
+        ));
+        let (_, payload) = fixture.host.pending(1).await.unwrap().pop().unwrap();
+        let response: RunnerInferenceResponse =
+            serde_json::from_str(&payload.response_json).unwrap();
+        assert_eq!(
+            response.transport.status,
+            RunnerInferenceTransportStatus::CapacityUnavailable
+        );
+    }
 }
 
 #[tokio::test]
@@ -1135,7 +1315,7 @@ async fn restart_converts_orphan_fence_to_unknown_without_resend() {
     fixture
         .host
         .with_journal(move |journal| {
-            assert!(journal.fence(&stored)?);
+            assert!(journal.fence(&stored, 0)?);
             Ok(())
         })
         .await
@@ -1631,14 +1811,19 @@ async fn retired_or_quarantined_terminal_does_not_block_another_session_after_re
             .await
             .unwrap();
         assert!(fixture.host.pending(8).await.unwrap().is_empty());
-        let record = std::fs::read_to_string(
-            fixture
-                .directory
-                .path()
-                .join("journal/attempt-a-old-terminal.json"),
-        )
-        .unwrap();
-        assert_eq!(record.contains("retained-canary"), !deleted);
+        let record_path = fixture
+            .directory
+            .path()
+            .join("journal/attempt-a-old-terminal.json");
+        if deleted {
+            assert!(!record_path.exists());
+        } else {
+            assert!(
+                std::fs::read_to_string(record_path)
+                    .unwrap()
+                    .contains("retained-canary")
+            );
+        }
         drop(connection);
         tokio::time::timeout(Duration::from_secs(5), async {
             while fixture.host.active_count().await != 0 || Arc::strong_count(&fixture.host) != 1 {
@@ -1661,7 +1846,7 @@ async fn retired_or_quarantined_terminal_does_not_block_another_session_after_re
         assert!(reopened.pending(8).await.unwrap().is_empty());
         let outcome = reopened.reconcile(&first).await.unwrap();
         assert!(if deleted {
-            matches!(outcome, DispatchOutcome::Retired)
+            matches!(outcome, DispatchOutcome::Unknown)
         } else {
             matches!(outcome, DispatchOutcome::Quarantined)
         });
@@ -2127,7 +2312,7 @@ async fn runner_preview_assemblies_are_retired_when_provider_ends_without_done_m
         fixture
             .host
             .with_journal(move |journal| {
-                assert!(journal.fence(&stored)?);
+                assert!(journal.fence(&stored, 0)?);
                 journal.complete(&stored, payload)
             })
             .await
@@ -2300,11 +2485,13 @@ async fn utf8_response_credit_is_cumulative_and_reconnect_replays_identical_arti
     fixture
         .host
         .with_journal(move |journal| {
-            journal.fence(&stored)?;
+            journal.fence(&stored, 0)?;
             journal.complete(&stored, payload)
         })
         .await
         .unwrap();
+    let pending = fixture.host.pending(1).await.unwrap();
+    assert!(Arc::ptr_eq(&expected, &pending[0].1.response_json));
     for generation in [1, 2] {
         let mut connection = InferenceConnection::new(fixture.host.clone());
         connection.hello();
@@ -2357,7 +2544,7 @@ async fn utf8_response_credit_is_cumulative_and_reconnect_replays_identical_arti
                 reconstructed.push_str(std::str::from_utf8(chunk.data.as_bytes()).unwrap());
             }
         }
-        assert_eq!(reconstructed, expected);
+        assert_eq!(reconstructed, expected.as_ref());
     }
     assert_eq!(
         fixture.host.pending(1).await.unwrap().len(),
