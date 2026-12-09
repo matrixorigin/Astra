@@ -43,23 +43,27 @@ impl Observation<'_> {
         owner: CliOwnerAuthSnapshot,
     ) -> Result<TurnOutcome, String> {
         let auth = AdmittedAuth::Owner(owner.clone());
-        if let Some(active) = self
-            .state
-            .lock()
-            .await
-            .active_turn
-            .as_mut()
-            .filter(|turn| turn.thread_id == self.thread_id && turn.turn_id == self.action_id)
-        {
-            active.guidance = Some(super::guidance::RunGuidance {
-                run_id: None,
-                auth: auth.clone(),
-            });
-        }
+        let mut bound_run = {
+            let mut state = self.state.lock().await;
+            state
+                .active_turn
+                .as_mut()
+                .filter(|turn| turn.thread_id == self.thread_id && turn.turn_id == self.action_id)
+                .and_then(|active| {
+                    active
+                        .guidance
+                        .get_or_insert_with(|| super::guidance::RunGuidance {
+                            run_id: None,
+                            auth: auth.clone(),
+                        })
+                        .run_id
+                        .clone()
+                })
+        };
         let api = api.clone().without_bearer_provider();
         let mut rejected = None;
         let mut cursor = 0;
-        let mut bound_run = None::<String>;
+        let mut announced_run = false;
         let mut answer = None;
         let mut usage = None;
         let mut paused = None;
@@ -243,9 +247,12 @@ impl Observation<'_> {
                                 run_id,
                             )
                             .await;
+                        }
+                        if !announced_run {
                             super::write_admitted(writer, self.thread_id, self.action_id).await?;
                             super::write_run_bound(writer, self.thread_id, self.action_id, run_id)
                                 .await?;
+                            announced_run = true;
                         }
                         if !connected && !stopping {
                             self.status(writer, "connected", None).await?;

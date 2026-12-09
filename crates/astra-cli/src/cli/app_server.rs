@@ -143,7 +143,20 @@ struct ActiveTurn {
 
 struct PendingApproval {
     turn_id: String,
-    response_tx: oneshot::Sender<ApprovalResponse>,
+    response_tx: oneshot::Sender<PendingApprovalResponse>,
+    delivered: oneshot::Receiver<bool>,
+}
+
+#[derive(Debug)]
+enum PendingApprovalResponse {
+    User(ApprovalResponse),
+    Deny,
+}
+
+struct ApprovalDelivery {
+    target: oneshot::Sender<ApprovalResponse>,
+    response: oneshot::Receiver<PendingApprovalResponse>,
+    delivered: oneshot::Sender<bool>,
 }
 
 const TURN_CONFLICT_CODE: &str = "turn_conflict";
@@ -173,6 +186,13 @@ struct AppServerFailure {
 }
 
 impl AppServerFailure {
+    fn approval_closed(message: &str) -> Self {
+        Self {
+            code: "approval_closed",
+            ..Self::turn_failed(message)
+        }
+    }
+
     fn action_credentials_unavailable() -> Self {
         Self {
             code: ACTION_CREDENTIALS_UNAVAILABLE,
@@ -751,11 +771,26 @@ async fn run_app_server_lines(
                 };
                 let pending = state.lock().await.pending_approvals.remove(&approval_id);
                 let Some(pending) = pending else {
-                    write_response_error(&writer, id, "unknown approvalId").await?;
+                    write_response_failure(
+                        &writer,
+                        id,
+                        &AppServerFailure::approval_closed("unknown approvalId"),
+                    )
+                    .await?;
                     continue;
                 };
-                if pending.response_tx.send(response).is_err() {
-                    write_response_error(&writer, id, "approval is no longer pending").await?;
+                if pending
+                    .response_tx
+                    .send(PendingApprovalResponse::User(response))
+                    .is_err()
+                    || !pending.delivered.await.unwrap_or(false)
+                {
+                    write_response_failure(
+                        &writer,
+                        id,
+                        &AppServerFailure::approval_closed("approval is no longer pending"),
+                    )
+                    .await?;
                     continue;
                 }
                 write_response(&writer, id, serde_json::json!({"ok": true})).await?;
@@ -1139,16 +1174,16 @@ async fn run_turn(
                 response_tx,
                 metadata: _,
             } = approval;
-            if !register_pending_approval(
+            let Some(delivery) = register_pending_approval(
                 &approval_state,
                 &approval_id,
                 &approval_turn_id,
                 response_tx,
             )
             .await
-            {
+            else {
                 continue;
-            }
+            };
             let params = approval_notification_params(ApprovalNotification {
                 approval_id: &approval_id,
                 thread_id: &approval_thread_id,
@@ -1159,10 +1194,21 @@ async fn run_turn(
                 reason: &reason,
                 args: &args,
             });
-            if write_notification(&approval_writer, "approval/requested", params)
+            let (notification_done, notified) = oneshot::channel();
+            tokio::spawn(deliver_approval(
+                delivery,
+                notified,
+                approval_state.clone(),
+                approval_writer.clone(),
+                approval_thread_id.clone(),
+                approval_turn_id.clone(),
+                approval_id.clone(),
+            ));
+            let notified = write_notification(&approval_writer, "approval/requested", params)
                 .await
-                .is_err()
-            {
+                .is_ok();
+            let _ = notification_done.send(());
+            if !notified {
                 deny_pending_approval(&approval_state, &approval_id).await;
             }
         }
@@ -1834,30 +1880,94 @@ async fn register_pending_approval(
     state: &Arc<Mutex<AppState>>,
     approval_id: &str,
     turn_id: &str,
-    response_tx: oneshot::Sender<ApprovalResponse>,
-) -> bool {
+    target: oneshot::Sender<ApprovalResponse>,
+) -> Option<ApprovalDelivery> {
     let mut guard = state.lock().await;
     let active_matches = guard
         .active_turn
         .as_ref()
         .is_some_and(|active| active.turn_id == turn_id);
     if !active_matches {
-        let _ = response_tx.send(ApprovalResponse::Deny);
-        return false;
+        let _ = target.send(ApprovalResponse::Deny);
+        return None;
     }
+    let (response_tx, response) = oneshot::channel();
+    let (delivered, receipt) = oneshot::channel();
     guard.pending_approvals.insert(
         approval_id.to_string(),
         PendingApproval {
             turn_id: turn_id.to_string(),
             response_tx,
+            delivered: receipt,
         },
     );
-    true
+    Some(ApprovalDelivery {
+        target,
+        response,
+        delivered,
+    })
+}
+
+async fn deliver_approval(
+    delivery: ApprovalDelivery,
+    notified: oneshot::Receiver<()>,
+    state: Arc<Mutex<AppState>>,
+    writer: JsonWriter,
+    thread_id: String,
+    turn_id: String,
+    approval_id: String,
+) {
+    let ApprovalDelivery {
+        mut target,
+        response,
+        delivered,
+    } = delivery;
+    let response = tokio::select! {
+        biased;
+        _ = target.closed() => None,
+        response = response => match response {
+            Ok(response) => Some(response),
+            Err(_) => return,
+        },
+    };
+    if let Some(response) = response {
+        let (response, notify_closed) = match response {
+            PendingApprovalResponse::User(response) => (response, false),
+            PendingApprovalResponse::Deny => (ApprovalResponse::Deny, true),
+        };
+        let accepted = target.send(response).is_ok();
+        let _ = delivered.send(accepted);
+        if accepted && !notify_closed {
+            return;
+        }
+    } else {
+        let _ = delivered.send(false);
+    }
+    state.lock().await.pending_approvals.remove(&approval_id);
+    // The write may have reached the pipe even if its acknowledgement timed out.
+    // Keep closure behind that attempt; an unmatched closure is harmless.
+    let _ = notified.await;
+    let _ = write_notification(
+        &writer,
+        "approval/closed",
+        serde_json::json!({
+            "threadId": thread_id,
+            "turnId": turn_id,
+            "approvalId": approval_id,
+        }),
+    )
+    .await;
 }
 
 async fn deny_pending_approval(state: &Arc<Mutex<AppState>>, approval_id: &str) {
-    if let Some(pending) = state.lock().await.pending_approvals.remove(approval_id) {
-        let _ = pending.response_tx.send(ApprovalResponse::Deny);
+    let pending = state.lock().await.pending_approvals.remove(approval_id);
+    if let Some(pending) = pending
+        && pending
+            .response_tx
+            .send(PendingApprovalResponse::Deny)
+            .is_ok()
+    {
+        let _ = pending.delivered.await;
     }
 }
 
@@ -1875,7 +1985,13 @@ async fn deny_pending_approvals_for_turn(state: &Arc<Mutex<AppState>>, turn_id: 
             .collect::<Vec<_>>()
     };
     for pending in pending {
-        let _ = pending.response_tx.send(ApprovalResponse::Deny);
+        if pending
+            .response_tx
+            .send(PendingApprovalResponse::Deny)
+            .is_ok()
+        {
+            let _ = pending.delivered.await;
+        }
     }
 }
 
@@ -2281,7 +2397,8 @@ mod tests {
         AppServerFailure, AppState, JsonWriter, SESSION_COMMIT_UNKNOWN_CODE,
         SESSION_PERSISTENCE_FAILED_CODE, SESSION_PROJECTION_FAILED_CODE, ServerContext,
         TURN_CONFLICT_CODE, TurnRequest, approval_response_from_params, begin_turn,
-        execute_turn_task, explain_mode_from_params, extract_turn_message, interrupt_matching_turn,
+        deliver_approval, deny_pending_approvals_for_turn, execute_turn_task,
+        explain_mode_from_params, extract_turn_message, interrupt_matching_turn,
         join_or_abort_app_server_task, next_thread_id_after_turn, permission_mode_from_params,
         persist_app_server_turn, publish_committed_session_authority, register_edge_before_chat,
         register_pending_approval, requested_thread_id, response_failure_value,
@@ -2306,21 +2423,20 @@ mod tests {
 
     #[tokio::test]
     async fn app_server_rejects_a_closed_approval_without_false_success() {
-        let state = Arc::new(Mutex::new(AppState::default()));
-        let (closed_tx, closed_rx) = oneshot::channel();
-        drop(closed_rx);
-        let (live_tx, live_rx) = oneshot::channel();
+        let state = Arc::new(Mutex::new(AppState {
+            thread_id: Some("thread".into()),
+            ..Default::default()
+        }));
         {
-            let mut state = state.lock().await;
-            for (id, response_tx) in [("closed", closed_tx), ("live", live_tx)] {
-                state.pending_approvals.insert(
-                    id.into(),
-                    super::PendingApproval {
-                        turn_id: "turn".into(),
-                        response_tx,
-                    },
-                );
-            }
+            let mut guard = state.lock().await;
+            begin_turn(
+                &mut guard,
+                None,
+                "turn",
+                Arc::new(CancellationToken::new()),
+                None,
+            )
+            .unwrap();
         }
         let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
         let output = captured.clone();
@@ -2328,6 +2444,25 @@ mod tests {
             output.lock().unwrap().push(line.to_string());
             Ok(())
         });
+        let (closed_tx, closed_rx) = oneshot::channel();
+        drop(closed_rx);
+        let (live_tx, live_rx) = oneshot::channel();
+        for (id, target) in [("closed", closed_tx), ("live", live_tx)] {
+            let delivery = register_pending_approval(&state, id, "turn", target)
+                .await
+                .unwrap();
+            let (notification_done, notified) = oneshot::channel();
+            notification_done.send(()).unwrap();
+            tokio::spawn(deliver_approval(
+                delivery,
+                notified,
+                state.clone(),
+                writer.clone(),
+                "thread".into(),
+                "turn".into(),
+                id.into(),
+            ));
+        }
         let ctx = ServerContext {
             api: astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap(),
             auth_profile: None,
@@ -2354,13 +2489,70 @@ mod tests {
             .iter()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(
-            responses[0]["error"]["message"],
-            "approval is no longer pending"
+        assert!(responses.iter().any(|response| response["id"] == 0
+            && response["error"]["data"]["code"] == "approval_closed"));
+        assert!(
+            responses
+                .iter()
+                .any(|response| response["id"] == 1 && response["result"]["ok"] == true)
         );
-        assert_eq!(responses[1]["result"]["ok"], true);
         assert_eq!(live_rx.await.unwrap(), ApprovalResponse::AllowOnce);
         assert!(state.lock().await.pending_approvals.is_empty());
+    }
+
+    #[tokio::test]
+    async fn automatic_denial_closes_the_prompt_without_authorizing_it() {
+        let state = Arc::new(Mutex::new(AppState {
+            thread_id: Some("thread".into()),
+            ..Default::default()
+        }));
+        {
+            let mut guard = state.lock().await;
+            begin_turn(
+                &mut guard,
+                Some("thread".into()),
+                "turn",
+                Arc::new(CancellationToken::new()),
+                None,
+            )
+            .unwrap();
+        }
+        let (target, response) = oneshot::channel();
+        let delivery = register_pending_approval(&state, "approval", "turn", target)
+            .await
+            .unwrap();
+        let (notification_done, notified) = oneshot::channel();
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let writer = JsonWriter::start(move |line| {
+            let _ = events.send(line.to_owned());
+            Ok(())
+        });
+        tokio::spawn(deliver_approval(
+            delivery,
+            notified,
+            state.clone(),
+            writer,
+            "thread".into(),
+            "turn".into(),
+            "approval".into(),
+        ));
+        deny_pending_approvals_for_turn(&state, "turn").await;
+        assert_eq!(response.await.unwrap(), ApprovalResponse::Deny);
+        assert!(matches!(
+            received.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        // A timed-out or canceled write may still have reached the client.
+        drop(notification_done);
+        let event: serde_json::Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(event["method"], "approval/closed");
+        assert_eq!(event["params"]["approvalId"], "approval");
     }
 
     #[tokio::test]
@@ -3544,9 +3736,21 @@ mod tests {
         }
 
         let (approval_tx, approval_rx) = oneshot::channel();
-        assert!(
-            register_pending_approval(&state, "approval-first", "turn-first", approval_tx,).await
-        );
+        let delivery =
+            register_pending_approval(&state, "approval-first", "turn-first", approval_tx)
+                .await
+                .unwrap();
+        let (notification_done, notified) = oneshot::channel();
+        notification_done.send(()).unwrap();
+        tokio::spawn(deliver_approval(
+            delivery,
+            notified,
+            state.clone(),
+            JsonWriter::start(|_| Ok(())),
+            "thread-1".into(),
+            "turn-first".into(),
+            "approval-first".into(),
+        ));
 
         let second_cancel = Arc::new(CancellationToken::new());
         let failure = {
@@ -3586,8 +3790,11 @@ mod tests {
         };
         pending
             .response_tx
-            .send(ApprovalResponse::AllowOnce)
+            .send(super::PendingApprovalResponse::User(
+                ApprovalResponse::AllowOnce,
+            ))
             .expect("first approval receiver remains alive");
+        assert!(pending.delivered.await.unwrap());
 
         assert!(
             first_cancel.is_cancelled(),

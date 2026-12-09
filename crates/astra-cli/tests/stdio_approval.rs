@@ -1737,6 +1737,112 @@ async fn interrupted_stdio_action_uses_its_original_run_after_transport_and_proc
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observation_keeps_the_live_run_binding_for_guidance() {
+    use astra_server_types::CHAT_ACTION_HEADER;
+    use axum::{
+        Json,
+        body::Body,
+        extract::Path,
+        http::{Response, StatusCode},
+        response::IntoResponse,
+        routing::{get, post},
+    };
+    use futures_util::StreamExt;
+    use std::{
+        convert::Infallible,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    use tokio::sync::Notify;
+
+    for mismatched_run in [false, true] {
+        let observed = Arc::new(Notify::new());
+        let posts = Arc::new(AtomicUsize::new(0));
+        let routes = common_routes()
+            .route("/chat/runs/{action}/stream", get({
+                let observed = observed.clone();
+                move |Path(action): Path<String>| {
+                    let observed = observed.clone();
+                    async move {
+                        observed.notify_one();
+                        if !mismatched_run {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        let event = format!("data: {}\n\n", json!({
+                            "type":"session_info", "run_id":"different-run", "session_id":"mock-session"
+                        }));
+                        let stream = futures_util::stream::once(async move { Ok::<_, Infallible>(event) })
+                            .chain(futures_util::stream::pending());
+                        Response::builder().status(200).header("content-type", "text/event-stream")
+                            .header(CHAT_ACTION_HEADER, action).body(Body::from_stream(stream)).unwrap()
+                    }
+                }
+            }))
+            .route("/chat/runs/mock-run-1/intents", post({
+                let posts = posts.clone();
+                move |Json(body): Json<Value>| {
+                    let posts = posts.clone();
+                    async move {
+                        posts.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"run_id":"mock-run-1", "intent_id":body["intent_id"],
+                            "status":"accepted_remote", "duplicate":false, "event_index":1}))
+                    }
+                }
+            }));
+        let mock = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+            .await
+            .unwrap();
+        let home = isolated_home();
+        let mut child = spawn_stdio(&mock, &home);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let scope = initialize_chat_action_scope(&mut stdin, &mut lines).await;
+        send(&mut stdin, 1, "thread/start", json!({})).await;
+        let thread = until(&mut lines, |e| e["id"] == 1).await["result"]["thread"]["id"].clone();
+        let action = uuid::Uuid::new_v4().to_string();
+        send(
+            &mut stdin,
+            2,
+            "turn/start",
+            json!({"threadId":thread, "actionId":action,
+            "actionScope":scope, "input":[{"type":"text","text":"Do the work."}]}),
+        )
+        .await;
+        until(&mut lines, |e| e["id"] == 2).await;
+        let bound = until(&mut lines, |e| e["method"] == "turn/runBound").await;
+        assert_eq!(bound["params"]["runId"], "mock-run-1");
+        tokio::time::timeout(Duration::from_secs(5), observed.notified())
+            .await
+            .unwrap();
+        if mismatched_run {
+            until(&mut lines, |event| {
+                assert!(
+                    event["method"] != "turn/runBound"
+                        || event["params"]["runId"] != "different-run"
+                );
+                event["method"] == "turn/status" && event["params"]["status"] == "unconfirmed"
+            })
+            .await;
+        }
+        let intent = uuid::Uuid::new_v4().to_string();
+        send(
+            &mut stdin,
+            3,
+            "turn/guide",
+            json!({"threadId":thread, "turnId":action,
+            "intentId":intent, "text":"Narrow the scope."}),
+        )
+        .await;
+        let receipt = until(&mut lines, |e| e["id"] == 3).await;
+        assert_eq!(receipt["result"]["runId"], "mock-run-1");
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        child.kill().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observation_reports_repeated_access_failure_and_preserves_literal_tool_markup() {
     use astra_server_types::CHAT_ACTION_HEADER;
     use axum::{extract::Path, http::StatusCode, response::IntoResponse, routing::get};
@@ -2978,6 +3084,89 @@ async fn live_disposition_reconciles_unconfirmed_guidance() {
     let receipt = until(&mut lines, |event| event["id"] == 5).await;
     assert_eq!(receipt["result"]["intentId"], next);
     assert_eq!(requests.lock().await.len(), 2);
+    child.kill().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guidance_closes_only_the_superseded_approval() {
+    use axum::{Json, routing::post};
+
+    let routes = common_routes()
+        .route("/approval/respond", post(|| async { Json(json!({})) }))
+        .route(
+            "/chat/runs/mock-run-agent-root/intents",
+            post(|Json(body): Json<Value>| async move {
+                Json(
+                    json!({"run_id":"mock-run-agent-root", "intent_id":body["intent_id"],
+                "status":"accepted_remote", "duplicate":false, "event_index":7}),
+                )
+            }),
+        );
+    let mock = MockLlmServer::start_with_held_orchestration_and_routes(
+        MockScenario::AgentThenComplete,
+        false,
+        routes,
+    )
+    .await
+    .unwrap();
+    let home = isolated_home();
+    let mut child = spawn_stdio(&mock, &home);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    send(&mut stdin, 1, "initialize", json!({})).await;
+    until(&mut lines, |event| event["id"] == 1).await;
+    send(&mut stdin, 2, "thread/start", json!({})).await;
+    let thread =
+        until(&mut lines, |event| event["id"] == 2).await["result"]["thread"]["id"].clone();
+    send(
+        &mut stdin,
+        3,
+        "turn/start",
+        json!({"threadId":thread, "permissionMode":"prompt",
+        "input":[{"type":"text","text":"Do the work."}]}),
+    )
+    .await;
+    let turn = until(&mut lines, |event| event["id"] == 3).await["result"]["turn"]["id"].clone();
+    until(&mut lines, |event| event["method"] == "turn/runBound").await;
+
+    let approval = |request_id| {
+        json!({"type":"approval_required", "session_id":"mock-session",
+        "run_id":"mock-run-agent-root", "request_id":request_id, "tool":"write_file", "detail":"src/file.rs"})
+    };
+    mock.send_held_stream_event(approval("old"));
+    let old = until(&mut lines, |event| event["method"] == "approval/requested").await;
+    let old_id = old["params"]["approval"]["id"].clone();
+    send(
+        &mut stdin,
+        4,
+        "turn/guide",
+        json!({"threadId":thread, "turnId":turn,
+        "intentId":uuid::Uuid::new_v4().to_string(), "text":"Do not write the file."}),
+    )
+    .await;
+    until(&mut lines, |event| event["id"] == 4).await;
+    mock.send_held_stream_event(
+        json!({"type":"approval_resolved", "run_id":"mock-run-agent-root",
+        "request_id":"old", "decision":"deny", "disposition":"superseded"}),
+    );
+    let closed = until(&mut lines, |event| event["method"] == "approval/closed").await;
+    assert_eq!(closed["params"]["approvalId"], old_id);
+    assert_eq!(closed["params"]["threadId"], thread);
+    assert_eq!(closed["params"]["turnId"], turn);
+
+    mock.send_held_stream_event(approval("new"));
+    let next = until(&mut lines, |event| event["method"] == "approval/requested").await;
+    let next_id = &next["params"]["approval"]["id"];
+    assert_ne!(next_id, &old_id);
+    send(
+        &mut stdin,
+        5,
+        "approval/respond",
+        json!({"approvalId":next_id, "decision":"allow_once"}),
+    )
+    .await;
+    let reply = until(&mut lines, |event| event["id"] == 5).await;
+    assert_eq!(reply["result"]["ok"], true);
     child.kill().await.unwrap();
 }
 

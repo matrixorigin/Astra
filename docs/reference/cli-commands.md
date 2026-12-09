@@ -9,8 +9,10 @@ Current Rust CLI reference for the single `astra` CLI, including `astra admin`.
 uses the same permission manager as the terminal. When a tool needs approval,
 `approval/requested` carries its approval ID; answer with `approval/respond`
 using `approvalId` and `decision` (`allow_once`, `always`, or `deny`).
-If the approval has already closed, `approval/respond` returns an error rather
-than confirming a decision that was not received.
+If the approval has already closed, `approval/respond` returns an error with
+`data.code: "approval_closed"` rather than confirming a decision that was not received.
+When an unanswered approval closes, `approval/closed` identifies it with
+`threadId`, `turnId`, and `approvalId`; clients should remove that prompt.
 `turn/interrupt` closes pending approvals without authorizing execution.
 For a turn without a chat action identity, `turn_stop_unconfirmed` means the
 Server did not confirm cancellation. The run may still be active; check the
@@ -24,7 +26,8 @@ before a model request is admitted.
 When `initialize` reports `capabilities.activeRunGuidance: true`, send
 `turn/guide` with `threadId`, `turnId`, a client-generated UUID `intentId`,
 and the user's `text`. The CLI uses the same Server Run and login that were
-bound to that turn. It does not start another turn or interrupt tool approval.
+bound to that turn. It does not start another turn. New guidance may supersede
+an earlier approval when that action no longer reflects the user's direction.
 The existing Server Run binding is exposed as `turn/runBound` with `threadId`,
 `turnId`, and `runId`, including when an active action is observed again.
 Guidance requests are submitted in stdin order, while interrupt and approval
