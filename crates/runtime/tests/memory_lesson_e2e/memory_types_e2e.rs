@@ -4,10 +4,8 @@
 // 1. Business type → encode → Memoria payload structure
 // 2. Memoria response → decode → category identification
 // 3. Extraction response → parse → encode → batch payload
-// 4. Memory taxonomy prompt generation has independent encoding contracts
-// 5. Quality gate filters extraction output correctly
 
-use astra_prompts::memory_types::{self, MemoryCategory, MemoryPromptMode};
+use astra_prompts::memory_types::{self, MemoryCategory};
 
 // ── 1. Encode → Memoria payload roundtrip ─────────────────────────────────
 
@@ -170,75 +168,6 @@ fn extraction_to_batch_payload_full_pipeline() {
 
     assert_eq!(batch[3]["memory_type"], "procedural");
     assert_eq!(batch[3]["trust_tier"], "T2");
-}
-
-// ── 4. System prompt type taxonomy contract ──────────────────────────────
-
-// The memory taxonomy / memory-rules block used to be inlined into the
-// system prompt by `tool_conditional_section`; commit a1187f76 emptied
-// that emitter (tool descriptions already carry per-tool guidance) so
-// these tests now pin `memory_types::build_memory_prompt` directly,
-// which remains the single source of truth for the block and is still
-// reachable by any caller that wants to inject the taxonomy explicitly.
-
-#[test]
-fn full_mode_prompt_exercises_all_business_types() {
-    let prompt = memory_types::build_memory_prompt(MemoryPromptMode::Full);
-
-    // All 4 user-facing types present in taxonomy
-    assert!(prompt.contains("<name>user</name>"));
-    assert!(prompt.contains("<name>feedback</name>"));
-    assert!(prompt.contains("<name>project</name>"));
-    assert!(prompt.contains("<name>reference</name>"));
-
-    // Concrete examples (not vague instructions)
-    assert!(prompt.contains("data scientist"));
-    assert!(prompt.contains("don't mock the database"));
-    assert!(prompt.contains("merge freeze"));
-    assert!(prompt.contains("Linear project"));
-
-    // Anti-requirements: NO hardcoded trigger keywords
-    assert!(!prompt.contains("### Triggers:"));
-    assert!(!prompt.contains("关注|跟踪|留意"));
-
-    // What NOT to save
-    assert!(prompt.contains("derivable from the codebase"));
-    assert!(prompt.contains("git log"));
-
-    // Deduplication + staleness
-    assert!(prompt.contains("memory(action=update"));
-    assert!(prompt.contains("outdated"));
-}
-
-#[test]
-fn minimal_mode_prompt_omits_taxonomy() {
-    let prompt = memory_types::build_memory_prompt(MemoryPromptMode::Minimal);
-
-    assert!(prompt.contains("Memory Rules"));
-    assert!(!prompt.contains("<types>"));
-    assert!(!prompt.contains("What NOT to save"));
-}
-
-#[test]
-fn none_mode_prompt_is_empty() {
-    let prompt = memory_types::build_memory_prompt(MemoryPromptMode::None);
-    assert!(prompt.is_empty());
-}
-
-// ── 5. Quality gate integration ──────────────────────────────────────────
-
-// ── 6. Prompt builder vs memory_types consistency ────────────────────────
-
-#[test]
-fn prompt_builder_modes_match_memory_types_module() {
-    let none = memory_types::build_memory_prompt(MemoryPromptMode::None);
-    let minimal = memory_types::build_memory_prompt(MemoryPromptMode::Minimal);
-    let full = memory_types::build_memory_prompt(MemoryPromptMode::Full);
-
-    assert!(none.is_empty());
-    assert!(minimal.len() < full.len());
-    assert!(full.contains("<types>"));
-    assert!(!minimal.contains("<types>"));
 }
 
 // ── 7. V2 readiness ─────────────────────────────────────────────────────

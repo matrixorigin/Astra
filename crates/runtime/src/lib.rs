@@ -205,14 +205,9 @@ pub use orchestration::AgentHistoryRecord;
 
 // ── Re-exports: turn engine ──────────────────────────────────────────────────
 
-pub use astra_turn_core::contracts::{
-    TurnAuxiliaryEventRecord, TurnAuxiliaryEventWriter, TurnObserverOutcome, TurnObserverRequest,
-    TurnObserverWorker,
-};
+pub use astra_turn_core::contracts::{TurnAuxiliaryEventRecord, TurnAuxiliaryEventWriter};
 
-pub use turn::services::{
-    DatabaseTraceEventWriter, DatabaseTurnAuxiliaryEventWriter, DatabaseTurnObserverWorker,
-};
+pub use turn::services::{DatabaseTraceEventWriter, DatabaseTurnAuxiliaryEventWriter};
 
 pub use astra_turn_core::{
     action_compensation::{
@@ -237,7 +232,6 @@ pub use astra_turn_core::{
         RecoveredEventRow, append_recovered_events, find_tool_call_safe_split,
         merge_tool_results_into_history,
     },
-    observer::{build_observer_messages, should_run_observer},
     response_guard::{is_prompt_leaked, is_repetition_loop},
     stall::{
         DivergenceStatus, SERVER_STALL_WINDOW, canonical_tool_args, detect_divergence,

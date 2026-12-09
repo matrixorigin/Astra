@@ -2525,7 +2525,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "memory",
-                "description": "Memory evidence. Recall is advisory. Reuse exact memory_id or selection_id; never invent IDs.",
+                "description": "Optional cross-session evidence. Recall when prior preferences, decisions or project knowledge may help. Current instructions and verified facts override memory. Remember useful durable information or explicit requests, not routine details or secrets. For corrections or deletion use exact memory_id or selection_id from evidence; never invent IDs or claim unconfirmed writes.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,

@@ -11,7 +11,7 @@ mod admission;
 mod cancellation;
 mod execution_resume;
 mod persistence;
-pub(crate) use persistence::{TurnObserverTasks, server_input_source_event_id};
+pub(crate) use persistence::server_input_source_event_id;
 mod projection;
 pub(crate) mod run_state;
 mod tool_outcome_cache;
@@ -133,7 +133,6 @@ use astra_turn_core::agent_live_event::{
 use astra_turn_core::chat_turn_edge_profile::{
     EDGE_PROFILE_KEY_RUNTIME_REQUIRED_TEXTS, edge_profile_texts,
 };
-use astra_turn_core::contracts::{TurnObserverRequest, TurnObserverWorker};
 use astra_turn_core::interruption::{InterruptionKind, ResumeAction, ResumeMode};
 use astra_turn_core::trace_event::{TraceContext, TraceEvent, TraceEventWriter};
 use astra_turn_types::UserIntentStatus;
@@ -6314,9 +6313,6 @@ pub struct AgenticRunLifecycleService {
     /// Per-run progress event channel receivers (Phase F.3).
     /// Key: run_id → receiver that the WS handler drains.
     progress_channels: Arc<TokioMutex<HashMap<String, mpsc::Receiver<ProgressEvent>>>>,
-    /// Memoria observer worker for cross-session knowledge extraction.
-    observer_worker: Option<Arc<dyn TurnObserverWorker>>,
-    observer_tasks: Arc<TurnObserverTasks>,
     /// Auxiliary event writer for ask_user lifecycle audit events.
     auxiliary_event_writer: Option<Arc<dyn crate::TurnAuxiliaryEventWriter>>,
     trace_ingestion: Option<astra_services::event_ingestion::IngestionSender>,
@@ -6470,8 +6466,6 @@ impl AgenticRunLifecycleService {
             approval_channels: Arc::new(TokioMutex::new(HashMap::new())),
             user_prompt_channels: Arc::new(TokioMutex::new(HashMap::new())),
             progress_channels: Arc::new(TokioMutex::new(HashMap::new())),
-            observer_worker: None,
-            observer_tasks: Default::default(),
             auxiliary_event_writer: None,
             trace_ingestion: None,
             background_task_count: Arc::new(AtomicUsize::new(0)),
@@ -6905,16 +6899,6 @@ impl AgenticRunLifecycleService {
         service: Arc<dyn astra_services::AgentBindingService>,
     ) -> Self {
         self.agent_binding_service = service;
-        self
-    }
-
-    pub(crate) fn with_observer_tasks(mut self, owner: Arc<TurnObserverTasks>) -> Self {
-        self.observer_tasks = owner;
-        self
-    }
-
-    pub fn with_observer_worker(mut self, worker: Arc<dyn TurnObserverWorker>) -> Self {
-        self.observer_worker = Some(worker);
         self
     }
 
@@ -7991,7 +7975,6 @@ impl AgenticRunLifecycleService {
     }
 
     async fn stop_background_tasks_for_shutdown_impl(&self, timeout: std::time::Duration) -> bool {
-        self.observer_tasks.stop();
         // The preceding passive drain already persisted a graceful-shutdown
         // checkpoint. Do not reuse the user-cancel flag/token here: doing so
         // would turn a recoverable server restart into a durable user-cancelled
@@ -14635,9 +14618,6 @@ impl AgenticRunLifecycleService {
                 .map(|heartbeat| heartbeat.terminal_authority()),
             owner_pod_id: self.run_engine.execution_owner_pod_id().map(str::to_owned),
             user_message,
-            observer_worker: self.observer_worker.clone(),
-            observer_tasks: self.observer_tasks.clone(),
-            metrics_registry: self.metrics_registry.clone(),
         };
 
         // Background task tracking (same pattern as the create_run spawn above).
@@ -15041,7 +15021,6 @@ impl AgenticRunLifecycleService {
                     }
                     result => result,
                 };
-                let loop_success = loop_result.is_ok() && state.interruption.is_none();
                 let terminal_error_kind = loop_terminal_error_kind(&loop_result, &state);
                 let terminal_error_metadata = loop_result
                     .as_ref()
@@ -15936,13 +15915,7 @@ impl AgenticRunLifecycleService {
                     // after the SSE terminal boundary so slow hooks never hold
                     // the user's stream open.
                     if (canonical_context_cursor.is_some() || bg_shared_pool.is_none())
-                        && let Err(e) = persist_ctx
-                            .run_after_core(
-                                &state,
-                                loop_success && persisted_status == RunStatus::Completed,
-                                canonical_result,
-                            )
-                            .await
+                        && let Err(e) = persist_ctx.run_after_core(&state, canonical_result).await
                     {
                         tracing::error!(
                             session_id = %bg_session_id,

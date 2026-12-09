@@ -1,9 +1,9 @@
 //! Background session-memory (`session-memory.md`) extraction.
 //!
-//! Fires from [`crate::turn::agentic_loop::finalization::finalize_and_render`]
-//! as fire-and-forget background work. See [`service::MemoryExtractionService`]
-//! for the coordinator and [`runner::run_extraction`] for the worker
-//! body.
+//! Explicit session close or CLI handoff schedules asynchronous extraction.
+//! [`service::MemoryExtractionService`] owns coordination and
+//! [`runner::run_extraction`] owns the worker body. Ordinary turns do not
+//! schedule extraction.
 //!
 //! Observability: every attempt emits exactly one
 //! [`astra_services::session_journal::JournalEvent::session_memory_extraction`]

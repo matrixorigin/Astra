@@ -7,8 +7,8 @@
 //! `tests/system_matrix_http_e2e.rs` setup; journey logic lives in `journey_*.rs`. See
 //! `docs/testing/system-e2e-matrix.md` for the capability ↔ route ↔ test mapping.
 
-#[path = "../support/memoria_observer_auth.rs"]
-mod memoria_observer_auth;
+#[path = "../support/memoria_mock_auth.rs"]
+mod memoria_mock_auth;
 
 use std::sync::Arc;
 
@@ -192,7 +192,7 @@ async fn build_state(
     if let Some(database) = database {
         settings.matrixone.database = database.to_string();
     }
-    // Runtime memory/observer clients are constructed by build_server_state,
+    // Runtime memory clients are constructed by build_server_state,
     // independently of the forwarder replaced below. Bind every client to
     // the fixture before construction; never let this mock-provider suite
     // observe or mutate the Memoria service configured in a developer's env.
@@ -270,11 +270,9 @@ async fn start_mock_memoria(memoria: Arc<E2eMemoriaStub>) -> String {
               body: axum::body::Bytes| {
             let memoria = memoria.clone();
             async move {
-                if let Err(status) = memoria_observer_auth::validate_observer_auth(
-                    &headers,
-                    MOCK_MEMORIA_MASTER_KEY,
-                    None,
-                ) {
+                if let Err(status) =
+                    memoria_mock_auth::validate_memory_auth(&headers, MOCK_MEMORIA_MASTER_KEY, None)
+                {
                     return status;
                 }
                 let Ok(mut payload) = serde_json::from_slice::<Value>(&body) else {
@@ -293,7 +291,7 @@ async fn start_mock_memoria(memoria: Arc<E2eMemoriaStub>) -> String {
         .route(
             "/v1/memories/retrieve",
             post(|headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
-                memoria_observer_auth::validate_observer_auth(&headers, MOCK_MEMORIA_MASTER_KEY, None)?;
+                memoria_mock_auth::validate_memory_auth(&headers, MOCK_MEMORIA_MASTER_KEY, None)?;
                 if body["query"] != "language preference" {
                     return Err(StatusCode::NOT_FOUND);
                 }
@@ -350,88 +348,6 @@ async fn start_mock_memoria(memoria: Arc<E2eMemoriaStub>) -> String {
     });
     tokio::task::yield_now().await;
     format!("http://{addr}")
-}
-
-#[tokio::test]
-async fn mock_memoria_accepts_production_observer_without_blanket_success() {
-    use astra_runtime::{DatabaseTurnObserverWorker, TurnObserverRequest, TurnObserverWorker};
-
-    let memoria = Arc::new(E2eMemoriaStub::default());
-    let base_url = start_mock_memoria(memoria.clone()).await;
-    // Mirror build_state: credentials inherited from CI/developer settings
-    // belong to the replaced upstream, not to this strict local mock.
-    let mut settings = astra_core::MemoriaSettings {
-        base_url: "http://127.0.0.1:1".to_owned(),
-        master_key: Some("different-upstream-test-key".to_owned()),
-        self_hosted_master_access: true,
-        issuer: None,
-        web_url: None,
-    };
-    bind_mock_memoria(&mut settings, base_url.clone());
-    let observer = DatabaseTurnObserverWorker::new(Some(Arc::new(
-        astra_runtime::turn::cloud::memoria_compact::HttpMemoriaPort::self_hosted(
-            settings.base_url,
-            settings.master_key.unwrap(),
-        ),
-    )));
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        observer.run(TurnObserverRequest {
-            standalone_guidance: false,
-            user_id: "fixture-user".to_string(),
-            session_id: "fixture-session".to_string(),
-            messages: vec![
-                json!({"role": "user", "content": "fixture observation"})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            ],
-            turn_count: 1,
-            session_start: None,
-        }),
-    )
-    .await
-    .expect("local observer deadline")
-    .expect("production observer reaches fixture");
-
-    assert_eq!(memoria.observations.lock().await.len(), 1);
-    let rejected = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
-        .post(format!("{base_url}/v1/observe"))
-        .header(
-            "Authorization",
-            format!("Memoria-Owner {MOCK_MEMORIA_MASTER_KEY}"),
-        )
-        .header("X-Impersonate-User", "fixture-user")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
-
-    let foreign_credential = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
-        .post(format!("{base_url}/v1/observe"))
-        .header("Authorization", "Memoria-Owner different-upstream-test-key")
-        .header("X-User-Id", "fixture-user")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(foreign_credential.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(memoria.observations.lock().await.len(), 1);
-
-    let response = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
-        .post(format!("{base_url}/unimplemented-operation"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 pub async fn get_json(

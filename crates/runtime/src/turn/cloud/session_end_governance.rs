@@ -41,9 +41,9 @@ pub fn build_episode_overview_with_narrative(
     narrative: Option<&SessionNarrative>,
 ) -> Option<String> {
     // Skip trivial sessions (nothing happened worth remembering).
-    if facts.turn == 0
-        && facts.active_files.is_empty()
+    if facts.active_files.is_empty()
         && facts.recent_tool_calls.is_empty()
+        && facts.error_state.total_errors == 0
         && narrative.is_none_or(session_narrative_is_empty)
     {
         return None;
@@ -368,7 +368,11 @@ mod tests {
 
     #[test]
     fn episode_overview_none_for_trivial_session() {
-        let facts = SessionFacts::default();
+        let facts = SessionFacts {
+            turn: 2,
+            estimated_tokens: 2_000,
+            ..Default::default()
+        };
         assert!(build_episode_overview(&facts).is_none());
     }
 

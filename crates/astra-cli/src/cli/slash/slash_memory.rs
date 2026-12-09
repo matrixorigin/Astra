@@ -1,11 +1,8 @@
-use crate::cli::surface::health_status_surface::health_status_icon;
 use crate::cli::{cli_config::cli_utils::map_thin_err, session::session_runtime};
 use astra_runtime::prompts;
 use astra_services::session_artifact_store::SessionArtifactStore;
 use crossterm::style::Stylize;
 
-pub(crate) const MEMORY_BROWSE_QUERY: &str = "memory knowledge fact preference plan task note";
-pub(crate) const MEMORY_STATS_TOP_K: usize = 200;
 const SESSION_MEMORY_STATUS_TAIL_LIMIT: usize = 128;
 
 const SECTION_DISPLAY_NAMES: &[(&str, &str)] = &[
@@ -102,45 +99,14 @@ pub(crate) async fn execute_memory_command(
             }
         }
         MemorySubcommand::Show(args) => {
-            let path = astra_thin_client::paths::memory_expand(&args.memory_id)
-                .ok_or("Invalid memory ID")?;
-            let body = api
-                .get_authed_path_text(token, &path)
-                .await
-                .map_err(|e| format!("Memory show failed: {}", map_thin_err(e)))?;
-            let memory = parse_memory_detail(&body)?;
-            if memory_result_id(&memory) != Some(args.memory_id.as_str()) {
-                return Err("Memory details do not match the requested ID.".into());
-            }
+            let memory = load_memory_detail(api, token, &args.memory_id).await?;
             print_memory_detail_value(&memory);
         }
         MemorySubcommand::Forget(args) => {
-            let reason = args
-                .reason
-                .as_deref()
-                .map(str::trim)
-                .filter(|reason| !reason.is_empty())
-                .unwrap_or("user requested astra memory forget");
-            let payload = serde_json::json!({"memory_ids": [&args.memory_id], "reason": reason});
-            let response = api
-                .post_memory_purge_json(token, &payload)
-                .await
-                .map_err(|e| format!("Purge failed: {}", map_thin_err(e)))?;
-            let status = response.status();
-            let body = response
-                .text()
-                .await
-                .map_err(|e| format!("Purge receipt read failed: {e}"))?;
-            if !status.is_success() {
-                return Err(format!(
-                    "Purge failed: {}",
-                    crate::cli::cli_config::cli_utils::read_api_error(status.as_u16(), &body)
-                ));
-            }
-            if status == reqwest::StatusCode::ACCEPTED {
-                return Err("Memory was not confirmed deleted: purge request accepted.".into());
-            }
-            eprintln!("{}", confirmed_memory_purge_notice(&body, &args.memory_id)?);
+            eprintln!(
+                "{}",
+                forget_memory(api, token, &args.memory_id, args.reason.as_deref()).await?
+            );
         }
         MemorySubcommand::Search(args) => {
             let top_k = astra_config::runtime_config::RuntimeConfig::load()
@@ -150,6 +116,55 @@ pub(crate) async fn execute_memory_command(
         }
     }
     Ok(())
+}
+
+pub(crate) async fn load_memory_detail(
+    api: &astra_thin_client::ThinClient,
+    token: &str,
+    memory_id: &str,
+) -> Result<serde_json::Value, String> {
+    let path = astra_thin_client::paths::memory_expand(memory_id).ok_or("Invalid memory ID")?;
+    let body = api
+        .get_authed_path_text(token, &path)
+        .await
+        .map_err(|e| format!("Memory show failed: {}", map_thin_err(e)))?;
+    let memory = parse_memory_detail(&body)?;
+    if memory_result_id(&memory) != Some(memory_id) {
+        return Err("Memory details do not match the requested ID.".into());
+    }
+    Ok(memory)
+}
+
+pub(crate) async fn forget_memory(
+    api: &astra_thin_client::ThinClient,
+    token: &str,
+    memory_id: &str,
+    reason: Option<&str>,
+) -> Result<String, String> {
+    let reason = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("user requested memory deletion");
+    let payload = serde_json::json!({"memory_ids": [memory_id], "reason": reason});
+    let response = api
+        .post_memory_purge_json(token, &payload)
+        .await
+        .map_err(|e| format!("Memory deletion was not confirmed: {}", map_thin_err(e)))?;
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|e| format!("Memory deletion was not confirmed: could not read receipt: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "Memory deletion was not confirmed: {}",
+            crate::cli::cli_config::cli_utils::read_api_error(status.as_u16(), &body)
+        ));
+    }
+    if status == reqwest::StatusCode::ACCEPTED {
+        return Err("Memory deletion was not confirmed: purge request accepted.".into());
+    }
+    confirmed_memory_purge_notice(&body, memory_id)
 }
 
 pub(crate) async fn load_memory_list(
@@ -204,7 +219,7 @@ pub(crate) fn format_session_memory_response(
         if let Some(hint) = status_hint.filter(|hint| !hint.trim().is_empty()) {
             out.push_str(&format!("\n\n{hint}"));
         } else {
-            out.push_str("\n\nNo session memory yet.");
+            out.push_str("\n\nNo session memory yet. Astra extracts it when the session is finalized; ask Astra to save important details earlier.");
         }
         return out;
     }
@@ -954,90 +969,60 @@ fn print_memory_detail_value(m: &serde_json::Value) {
     eprintln!();
 }
 
-pub(crate) fn memory_health_lines(body: &str) -> Vec<String> {
-    if body.trim().is_empty() {
-        return vec!["  Memory health returned an empty response.".to_string()];
-    }
-    match serde_json::from_str::<serde_json::Value>(body) {
-        Ok(v) => {
-            let mut lines = vec![
-                String::new(),
-                "  Memory Health".to_string(),
-                format!("  {}", "─".repeat(50)),
-            ];
-            let status = v.get("status").and_then(|v| v.as_str()).unwrap_or("ok");
-            let icon = health_status_icon(status);
-            lines.push(format!("  {icon} {status}"));
-            if let Some(total) = v
-                .get("total_memories")
-                .or_else(|| v.get("total"))
-                .and_then(|v| v.as_u64())
-            {
-                lines.push(format!("  total memories:        {total}"));
-            }
-            if let Some(gc) = v
-                .get("last_gc")
-                .or_else(|| v.get("last_consolidation"))
-                .and_then(|v| v.as_str())
-            {
-                lines.push(format!("  last consolidation:    {gc}"));
-            }
-            if let Some(q) = v.get("quarantined").and_then(|v| v.as_u64()) {
-                if q > 0 {
-                    lines.push(format!("  quarantined:           {q}"));
-                }
-            }
-            lines.push(String::new());
-            lines
-        }
-        Err(_) => vec![format!("  {}", body.trim())],
-    }
-}
-
-pub(crate) fn memory_stats_lines(arr: &[serde_json::Value]) -> Vec<String> {
-    const TYPE_ORDER: &[(&str, &str)] = &[
-        ("semantic", "Semantic"),
-        ("profile", "Profile"),
-        ("procedural", "Procedural"),
-        ("episodic", "Episodic"),
-        ("working", "Working"),
-    ];
-    let mut session_count = 0usize;
-    let mut counts = [0usize; 5];
-    for m in arr {
-        let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
-        if is_session_proto(content) {
-            session_count += 1;
-            continue;
-        }
-        let mtype = m
-            .get("memory_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("semantic");
-        let idx = TYPE_ORDER
-            .iter()
-            .position(|(k, _)| *k == mtype)
-            .unwrap_or(0);
-        counts[idx] += 1;
-    }
-    let total: usize = counts.iter().sum();
+/// Render the backend's per-type inventory without inventing a health status.
+/// The aggregate includes inactive and superseded rows, not only searchable
+/// memories. This is an explicit user request, never a per-turn lookup.
+pub(crate) fn memory_health_lines(body: &str) -> Result<Vec<String>, String> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| "Memory overview returned invalid JSON.".to_string())?;
+    let by_type = value
+        .as_object()
+        .ok_or("Memory overview returned an invalid response.")?;
     let mut lines = vec![
         String::new(),
-        "  Memory Stats".to_string(),
-        format!("  {}", "─".repeat(30)),
+        "  Memory overview".into(),
+        format!("  {}", "─".repeat(50)),
     ];
-    for (i, (_, label)) in TYPE_ORDER.iter().enumerate() {
-        if counts[i] > 0 {
-            lines.push(format!("  {label:<16}  {}", counts[i]));
+    let mut total = 0u64;
+    for (kind, stats) in by_type {
+        let count = stats
+            .get("total")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or("Memory overview is missing a valid record count.")?;
+        total = total
+            .checked_add(count)
+            .ok_or("Memory overview count overflowed.")?;
+        let kind: String = kind.chars().filter(|c| !c.is_control()).take(64).collect();
+        lines.push(format!("  {kind}: {count}"));
+        if let Some(confidence) = stats
+            .get("avg_confidence")
+            .and_then(serde_json::Value::as_f64)
+        {
+            lines.push(format!("    average confidence: {confidence:.2}"));
+        }
+        // Memoria names this field contradiction_rate, but its source query
+        // counts superseded records, not independently detected contradictions.
+        if let Some(superseded) = stats
+            .get("contradiction_rate")
+            .and_then(serde_json::Value::as_f64)
+        {
+            lines.push(format!(
+                "    superseded records: {:.1}%",
+                superseded * 100.0
+            ));
+        }
+        if let Some(hours) = stats
+            .get("avg_staleness_hours")
+            .and_then(serde_json::Value::as_f64)
+        {
+            lines.push(format!("    average age: {hours:.1} hours"));
         }
     }
-    if session_count > 0 {
-        lines.push(format!("  {:<16}  {} (hidden)", "Session:", session_count));
-    }
-    lines.push(format!("  {}", "─".repeat(30)));
-    lines.push(format!("  {:<16}  {}", "Total:", total));
+    lines.push(format!("  Total records: {total}"));
+    lines.push("  Includes inactive and superseded records.".into());
+    lines.push("  Automatic extraction status is not available in this view.".into());
     lines.push(String::new());
-    lines
+    Ok(lines)
 }
 
 #[cfg(test)]
@@ -1071,14 +1056,24 @@ mod tests {
     }
 
     #[test]
-    fn memory_health_lines_uses_shared_health_icon_semantics() {
-        let lines = memory_health_lines(r#"{"status":"healthy","total_memories":3}"#);
-        let rendered = lines.join("\n");
-        assert!(rendered.contains("✓ healthy"), "{rendered}");
-
-        let degraded = memory_health_lines(r#"{"status":"degraded","total_memories":3}"#);
-        let rendered = degraded.join("\n");
-        assert!(rendered.contains("⚠ degraded"), "{rendered}");
+    fn memory_overview_uses_backend_aggregates_and_rejects_unknown_responses() {
+        let lines = memory_health_lines(r#"{"profile":{"total":3,"avg_confidence":0.9,"contradiction_rate":0.25,"avg_staleness_hours":24.0},"semantic":{"total":2}}"#).unwrap().join("\n");
+        assert!(lines.contains("profile: 3"), "{lines}");
+        assert!(lines.contains("Total records: 5"), "{lines}");
+        assert!(lines.contains("superseded records: 25.0%"), "{lines}");
+        assert!(
+            lines.contains("Includes inactive and superseded"),
+            "{lines}"
+        );
+        assert!(!lines.contains("healthy"), "{lines}");
+        assert!(
+            memory_health_lines("{}")
+                .unwrap()
+                .join("\n")
+                .contains("Total records: 0")
+        );
+        assert!(memory_health_lines("not JSON").is_err());
+        assert!(memory_health_lines(r#"{"profile":{}}"#).is_err());
     }
 
     #[test]
@@ -1404,6 +1399,48 @@ mod tests {
             .is_err()
         );
         assert!(confirmed_memory_purge_notice(r#"{"memory_id":"generic"}"#, "mem-1").is_err());
+    }
+
+    #[tokio::test]
+    async fn memory_management_uses_exact_ids_and_reports_unconfirmed_deletion() {
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        Mock::given(method("GET"))
+            .and(path("/memory/expand/record-1"))
+            .and(header("authorization", "Bearer owner-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "memory_id": "record-1", "content": "durable preference"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let detail = super::load_memory_detail(&api, "owner-token", "record-1")
+            .await
+            .unwrap();
+        assert_eq!(detail["content"], "durable preference");
+        assert!(
+            super::load_memory_detail(&api, "owner-token", "../invalid")
+                .await
+                .is_err()
+        );
+        Mock::given(method("POST"))
+            .and(path("/memory/purge"))
+            .and(header("authorization", "Bearer owner-token"))
+            .and(body_json(
+                serde_json::json!({"memory_ids":["record-1"],"reason":"outdated"}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(202).set_body_json(serde_json::json!({"status":"accepted"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = super::forget_memory(&api, "owner-token", "record-1", Some("outdated"))
+            .await
+            .unwrap_err();
+        assert!(error.contains("not confirmed"), "{error}");
     }
 
     // ── Session-memory section parsing ────────────────────────────────

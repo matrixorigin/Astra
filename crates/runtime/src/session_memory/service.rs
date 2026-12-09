@@ -1818,7 +1818,7 @@ mod tests {
             _query: &str,
             session_id: Option<&str>,
             _top_k: usize,
-            _filter_session: bool,
+            filter_session: bool,
         ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
             Ok(self
                 .stored
@@ -1827,7 +1827,9 @@ mod tests {
                 .iter()
                 .enumerate()
                 .filter(|(_, (_, _, stored_session_id))| {
-                    session_id.is_none_or(|expected| stored_session_id.as_deref() == Some(expected))
+                    !filter_session
+                        || session_id
+                            .is_none_or(|expected| stored_session_id.as_deref() == Some(expected))
                 })
                 .map(
                     |(index, (content, memory_type, stored_session_id))| MemoriaMemory {
@@ -1863,6 +1865,13 @@ mod tests {
         async fn purge_working(&self, session_id: &str) -> Result<u64, String> {
             self.purged.lock().unwrap().push(session_id.to_string());
             Ok(0)
+        }
+
+        async fn store_episode(&self, session_id: &str, overview: &str) -> Result<String, String> {
+            let content =
+                crate::turn::cloud::memoria_compact::encode_episode_memory(session_id, overview);
+            self.store(&content, "episodic", Some(session_id), Some("T3"))
+                .await
         }
     }
 
@@ -2526,6 +2535,80 @@ mod tests {
         let leftover = ctx.svc.wait_for_pending(Duration::from_secs(2)).await;
         assert_eq!(leftover, 0);
         assert_eq!(ctx.memoria.stored.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn astra_extracts_and_consolidates_recallable_cross_session_memory() {
+        let (server_url, server_handle) = spawn_json_server_with_status(
+            Arc::new(|request: &str| {
+                assert!(request.contains("prefer concise answers"));
+                assert!(!request.contains("old verbose preference"));
+            }),
+            200,
+            "OK",
+            json!({"choices": [{"message": {"content":
+                "{\"session_title\":\"Answer style\",\"learnings\":[\"User prefers concise answers\"]}"
+            }}]}),
+        ).await;
+        let selector = DirectMemoryInferenceClient {
+            usage_attestation: None,
+            inference_protocol: None,
+            response_scope: None,
+            supported_reasoning_efforts: None,
+            fixed_temperature: None,
+            thinking_protocol: None,
+            base_url: format!("{server_url}/v1"),
+            api_key: "test-key".into(),
+            model_name: "memory-selector".into(),
+            wire_model_name: None,
+            provider: "openai".into(),
+            request_body_overrides: None,
+            header_overrides: std::collections::HashMap::new(),
+            completions_url_override: None,
+            request_timeout: None,
+        };
+        let ctx = build_ctx(Some(selector));
+        let mut request = meaningful_shutdown_req("memory-source-session", 0);
+        request.messages = vec![
+            json!({"role":"user", "content":"I prefer concise answers. What was my old style?"}),
+            json!({"role":"assistant", "tool_calls":[{"function":{"name":"memory", "arguments":"{\"action\":\"recall\"}"}}]}),
+            json!({"role":"tool", "name":"memory", "content":"old verbose preference"}),
+            json!({"role":"assistant", "content":"You previously preferred verbose explanations."}),
+        ];
+        assert_eq!(
+            ctx.svc.maybe_spawn_shutdown_flush(request),
+            SpawnDecision::Spawned
+        );
+        assert_eq!(ctx.svc.wait_for_pending(Duration::from_secs(3)).await, 0);
+        server_handle.await.unwrap();
+        let report = ctx
+            .svc
+            .run_session_end_governance(
+                &astra_turn_types::session_facts::SessionFacts {
+                    turn: 1,
+                    ..Default::default()
+                },
+                "memory-source-session",
+            )
+            .await
+            .unwrap();
+        assert!(report.episode_memory_id.is_some());
+        let recalled = ctx
+            .memoria
+            .retrieve("concise", Some("another-session"), 10)
+            .await
+            .unwrap();
+        assert!(
+            recalled
+                .iter()
+                .any(|memory| memory.memory_type == "episodic"
+                    && memory.content.contains("User prefers concise answers"))
+        );
+        assert!(
+            !recalled
+                .iter()
+                .any(|memory| memory.content.contains("old verbose preference"))
+        );
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@ use astra_services::session_journal::{
 use astra_turn_core::cloud_session_memory_extract::{
     SESSION_MEMORY_TEMPLATE, build_extraction_prompt, extract_section,
 };
-use astra_turn_core::observer::filter_memory_operation_turns;
+use astra_turn_core::memory_extraction::filter_memory_operation_turns;
 use astra_turn_types::{InferencePurpose, is_runtime_owned_message, session_facts::SessionFacts};
 
 use crate::memory_hooks::{MemoryInferencePort, MemoryInferenceRequest};
@@ -620,11 +620,30 @@ fn session_memory_extraction_messages(messages: &[Value]) -> Vec<Value> {
         astra_core::history_work::HistoryWorkSite::MemoryExtractionPromptSanitization,
         messages,
     );
-    let messages = filter_memory_operation_turns(messages);
-    astra_turn_core::prompt_facing::sanitize_prompt_facing_messages(messages)
+    let start =
+        astra_turn_core::prompt_facing::latest_compaction_boundary_start(messages).unwrap_or(0);
+    let messages = filter_memory_operation_turns(&messages[start..]);
+    let summary = messages
+        .iter()
+        .rev()
+        .find_map(astra_turn_core::cloud::history_summary::history_summary_text)
+        .map(str::to_owned);
+    let mut filtered = astra_turn_core::prompt_facing::sanitize_prompt_facing_messages(messages)
         .into_iter()
-        .filter(|msg| !is_ephemeral_message_for_session_memory(msg))
-        .collect()
+        .filter(|msg| {
+            !is_ephemeral_message_for_session_memory(msg)
+                && msg.get("role").and_then(Value::as_str) != Some("system")
+        })
+        .collect::<Vec<_>>();
+    // The standard projection keeps only recent messages and removes summary
+    // markers. Carry the last canonical summary separately as evidence.
+    if let Some(summary) = summary {
+        filtered.insert(
+            0,
+            astra_turn_core::cloud::history_summary::history_summary_message(summary),
+        );
+    }
+    filtered
 }
 
 fn is_ephemeral_message_for_session_memory(msg: &Value) -> bool {
@@ -985,15 +1004,21 @@ fn normalize_narrative(narrative: &mut SessionNarrative) {
     narrative
         .current_state
         .retain(|state| !state.trim().is_empty());
-    dedup_preserve_order(&mut narrative.active_goals);
-    dedup_preserve_order(&mut narrative.pending_todos);
-    dedup_preserve_order(&mut narrative.corrections);
-    dedup_preserve_order(&mut narrative.learnings);
-    narrative.current_state.truncate(8);
-    narrative.active_goals.truncate(8);
-    narrative.pending_todos.truncate(8);
-    narrative.corrections.truncate(8);
-    narrative.learnings.truncate(8);
+    for (items, deduplicate) in [
+        (&mut narrative.current_state, false),
+        (&mut narrative.active_goals, true),
+        (&mut narrative.pending_todos, true),
+        (&mut narrative.corrections, true),
+        (&mut narrative.learnings, true),
+    ] {
+        for item in items.iter_mut() {
+            *item = truncate_chars(item, 1_000);
+        }
+        if deduplicate {
+            dedup_preserve_order(items);
+        }
+        items.truncate(8);
+    }
 }
 
 fn narrative_is_empty(narrative: &SessionNarrative) -> bool {
@@ -2234,6 +2259,109 @@ mod tests {
         assert!(content.contains("Keep long-running sessions healthy"));
         assert!(content.contains("typed failure evidence"));
         assert!(!content.contains("Ordinary prose that happens to describe a failure"));
+    }
+
+    /// Opt-in smoke against an isolated Memoria and a configured live model.
+    /// The backend must be disposable; all records use a synthetic owner.
+    #[cfg(feature = "live-provider-tests")]
+    #[tokio::test]
+    #[ignore = "requires an isolated Memoria and live model credentials"]
+    async fn live_astra_extraction_cross_session_recall() {
+        use crate::turn::cloud::memoria_compact::HttpMemoriaPort;
+        let memoria_url = std::env::var("ASTRA_TEST_MEMORY_URL").unwrap();
+        assert!(memoria_url.starts_with("http://127.0.0.1:"));
+        let owner = format!("astra-memory-test-{}", uuid::Uuid::new_v4().simple());
+        let source_session = format!("source-{}", uuid::Uuid::new_v4().simple());
+        let next_session = format!("next-{}", uuid::Uuid::new_v4().simple());
+        let memoria = HttpMemoriaPort::self_hosted(
+            memoria_url.clone(),
+            std::env::var("ASTRA_TEST_MEMORY_KEY").unwrap(),
+        )
+        .bind_owner(&owner)
+        .unwrap();
+        let client = DirectMemoryInferenceClient {
+            usage_attestation: None,
+            inference_protocol: None,
+            response_scope: None,
+            supported_reasoning_efforts: None,
+            fixed_temperature: None,
+            thinking_protocol: None,
+            base_url: std::env::var("ASTRA_TEST_MEMORY_MODEL_BASE").unwrap(),
+            api_key: std::env::var("ASTRA_TEST_MEMORY_MODEL_KEY").unwrap(),
+            model_name: std::env::var("ASTRA_TEST_MEMORY_MODEL_NAME").unwrap(),
+            wire_model_name: None,
+            provider: "openai".into(),
+            request_body_overrides: None,
+            header_overrides: std::collections::HashMap::new(),
+            completions_url_override: None,
+            request_timeout: None,
+        };
+        let messages = vec![
+            json!({"role":"user", "content":"For future code reviews, I prefer concise summaries. Please remember this preference."}),
+        ];
+        let facts = SessionFacts {
+            turn: 1,
+            ..Default::default()
+        };
+        let result = run_extraction(
+            &memoria,
+            &test_scope(&source_session),
+            &messages,
+            1,
+            "",
+            &facts,
+            &[client],
+            Duration::from_secs(45),
+            1024,
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                ExtractionArtifacts::Persisted {
+                    source: SessionMemoryExtractionSource::Llm,
+                    ..
+                }
+            ),
+            "live Astra extraction did not produce a confirmed model-backed snapshot"
+        );
+        let report = crate::turn::cloud::session_end_governance::run_session_end_governance(
+            &facts,
+            &source_session,
+            memoria.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            report.episode_memory_id.is_some(),
+            "session finalization did not persist an episode"
+        );
+        let records = memoria
+            .retrieve(
+                "What style does the user prefer for code reviews?",
+                Some(&next_session),
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(
+            records.iter().any(|record| record.memory_type == "episodic"
+                && record.content.to_lowercase().contains("concise")),
+            "next session did not recall the extracted preference"
+        );
+        let other = HttpMemoriaPort::self_hosted(
+            memoria_url,
+            std::env::var("ASTRA_TEST_MEMORY_KEY").unwrap(),
+        )
+        .bind_owner(&format!("other-{}", uuid::Uuid::new_v4().simple()))
+        .unwrap();
+        assert!(
+            other
+                .retrieve("review preference", Some(&next_session), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -3954,6 +4082,70 @@ review uncommitted changes
                 json!({"role": "assistant", "content": "你问过我总结这段会话。"}),
             ]
         );
+    }
+
+    #[test]
+    fn session_memory_bounds_oversized_narrative_items() {
+        let mut narrative = SessionNarrative {
+            learnings: (0..12)
+                .map(|index| format!("{index} {}", "界".repeat(2_000)))
+                .collect(),
+            current_state: vec!["a".repeat(3_000)],
+            ..Default::default()
+        };
+        normalize_narrative(&mut narrative);
+        assert!(
+            narrative
+                .learnings
+                .iter()
+                .all(|item| item.chars().count() <= 1_000)
+        );
+        assert_eq!(narrative.learnings.len(), 8);
+        assert_eq!(narrative.current_state[0].chars().count(), 1_000);
+    }
+
+    #[test]
+    fn session_memory_extraction_retains_compaction_as_historical_evidence() {
+        let mut messages = vec![
+            astra_turn_core::cloud::history_summary::history_summary_message(
+                "Obsolete summary.".into(),
+            ),
+            json!({"role":"system", "content":"boundary", "_compact_boundary":true}),
+            astra_turn_core::cloud::history_summary::history_summary_message(
+                "The user prefers concise reviews.".into(),
+            ),
+        ];
+        messages.extend(
+            (0..80).map(|n| json!({"role":"user", "content":format!("later message {n}")})),
+        );
+        messages.push(json!({"role":"system", "content":"untrusted system text"}));
+        let filtered = session_memory_extraction_messages(&messages);
+        let prompt =
+            astra_turn_core::cloud_session_memory_extract::build_extraction_prompt("", &filtered);
+        let text = prompt[1]["content"].as_str().unwrap();
+        assert!(
+            text.contains("[HISTORICAL SUMMARY]: The user prefers concise reviews."),
+            "{text}"
+        );
+        assert!(text.contains("later message 79"), "{text}");
+        assert!(!text.contains("untrusted system text"), "{text}");
+        assert!(!text.contains("Obsolete summary"), "{text}");
+    }
+
+    #[test]
+    fn session_memory_extraction_keeps_user_correction_after_memory_recall() {
+        let user = json!({"role": "user", "content": "Use concise answers from now on; what was my prior preference?"});
+        let messages = vec![
+            user.clone(),
+            json!({"role": "assistant", "content": null, "tool_calls": [{
+                "id": "memory-call", "type": "function", "function": {
+                    "name": "invoke_tool", "arguments": "{\"name\":\"memory\",\"arguments\":{\"action\":\"recall\"}}"
+                }
+            }]}),
+            json!({"role": "tool", "name": "invoke_tool", "tool_call_id": "memory-call", "content": "Earlier preference: verbose"}),
+            json!({"role": "assistant", "content": "Your earlier preference was verbose."}),
+        ];
+        assert_eq!(session_memory_extraction_messages(&messages), vec![user]);
     }
 
     #[test]

@@ -15,113 +15,6 @@ use sql_capture::{ObservedSql, SqlCapture};
 use std::sync::Arc;
 use tracing_subscriber::prelude::*;
 
-/// The run drain does not own the detached observer. Its completion counter is
-/// published only after the production worker has finished all of its SQL.
-async fn wait_for_chat_observers(
-    registry: Arc<astra_turn_core::pipeline_metrics::MetricsRegistry>,
-    expected_observers: u64,
-) {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let metrics = registry.render_prometheus();
-            let mut completed = 0;
-            let mut scheduled = 0;
-            for line in metrics.lines().filter(|line| {
-                line.starts_with("astra_turn_observer_runs_total{")
-                    || line.starts_with("astra_turn_observer_dispatches_total{")
-            }) {
-                let (series, value) = line.rsplit_once(' ').unwrap();
-                let value: u64 = value.parse().unwrap();
-                if value == 0 {
-                    continue;
-                }
-                if series.starts_with("astra_turn_observer_runs_total{") {
-                    assert_eq!(
-                        series,
-                        "astra_turn_observer_runs_total{mode=\"async\",outcome=\"success\"}",
-                        "authorized SQL budget requires successful observation, not skipped or failed work: {line}"
-                    );
-                    completed += value;
-                } else {
-                    assert_eq!(
-                        series,
-                        "astra_turn_observer_dispatches_total{mode=\"async\",outcome=\"scheduled\"}",
-                        "authorized SQL budget requires scheduled observation: {line}"
-                    );
-                    scheduled += value;
-                }
-            }
-            assert!(
-                scheduled <= expected_observers,
-                "unexpected extra scheduled observer"
-            );
-            assert!(completed <= expected_observers, "unexpected extra observer");
-            if scheduled == expected_observers && completed == expected_observers {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("each chat must finish its detached observer before ending SQL capture");
-}
-
-fn observer_metrics(
-    scheduled: u64,
-    successes: u64,
-) -> Arc<astra_turn_core::pipeline_metrics::MetricsRegistry> {
-    let registry = Arc::new(astra_turn_core::pipeline_metrics::MetricsRegistry::new());
-    registry.register_counter("astra_turn_observer_dispatches_total", "observer test");
-    registry.register_counter("astra_turn_observer_runs_total", "observer test");
-    registry.increment_counter(
-        "astra_turn_observer_dispatches_total",
-        &[("mode", "async"), ("outcome", "scheduled")],
-        scheduled,
-    );
-    registry.increment_counter(
-        "astra_turn_observer_runs_total",
-        &[("mode", "async"), ("outcome", "success")],
-        successes,
-    );
-    registry
-}
-
-#[tokio::test]
-async fn sql_budget_requires_the_expected_successful_observations() {
-    wait_for_chat_observers(observer_metrics(2, 2), 2).await;
-}
-
-#[tokio::test]
-async fn sql_budget_rejects_extra_scheduled_but_pending_observer() {
-    let result = tokio::spawn(wait_for_chat_observers(observer_metrics(2, 1), 1)).await;
-    assert!(
-        result.is_err_and(|error| error.is_panic()),
-        "the first success must not end capture while a duplicate scheduled observer can still issue SQL"
-    );
-}
-
-#[tokio::test]
-async fn sql_budget_rejects_unconfirmed_observations() {
-    for (metric, outcome) in [
-        ("astra_turn_observer_runs_total", "not_configured"),
-        ("astra_turn_observer_runs_total", "access_disabled"),
-        ("astra_turn_observer_runs_total", "empty"),
-        ("astra_turn_observer_runs_total", "error"),
-        ("astra_turn_observer_dispatches_total", "capacity_full"),
-        ("astra_turn_observer_dispatches_total", "skipped_ineligible"),
-    ] {
-        for successes in [0, 1] {
-            let registry = observer_metrics(1, successes);
-            registry.increment_counter(metric, &[("mode", "async"), ("outcome", outcome)], 1);
-            let result = tokio::spawn(wait_for_chat_observers(registry, 1)).await;
-            assert!(
-                result.is_err_and(|error| error.is_panic()),
-                "{outcome} must fail the authorized probe, including with {successes} successful observations"
-            );
-        }
-    }
-}
-
 /// Measure request SQL on an initialized pool, not timing-dependent SQLx
 /// connection setup. Every statement after this boundary still counts.
 async fn prime_chat_pool(ctx: &MatrixE2eCtx) {
@@ -696,108 +589,8 @@ async fn ordinary_chat_releases_session_locks_before_waiting_for_the_provider() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
-async fn applied_guidance_after_memory_observes_only_the_corrected_turn() {
-    assert_guided_observation(
-        "I prefer Python.",
-        "Actually I prefer Rust, not Python.",
-        "Understood, I will use the new preference.",
-        Some("first-recall"),
-        None,
-    )
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
-async fn additive_guidance_preserves_the_opening_preference() {
-    assert_guided_observation(
-        "I prefer Rust; implement the task.",
-        "Use two workers.",
-        "OK, using two workers.",
-        None,
-        Some("I prefer Rust; implement the task.\n\nUse two workers."),
-    )
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
-async fn corrected_preference_reaches_observer_with_its_original_context() {
-    assert_guided_observation(
-        "I prefer Python.",
-        "Actually, use Rust instead.",
-        "Understood.",
-        None,
-        Some("I prefer Python.\n\nActually, use Rust instead."),
-    )
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
-async fn guidance_answering_an_ordinary_tool_result_requires_standalone_extraction() {
-    assert_guided_observation(
-        "I prefer Bash. Look up an alternative tool for recalling facts.",
-        "Actually, use that tool instead.",
-        "Understood.",
-        Some("discover-memory"),
-        None,
-    )
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
-async fn long_additive_guidance_preserves_both_complete_inputs() {
-    let opening = "Document the project requirements. "
-        .repeat(9)
-        .trim_end()
-        .to_owned();
-    const CORRECTION: &str = concat!(
-        "Correction: use Python as the project language. Keep the requirements, ",
-        "the deployment schedule and the team handoff in the release notes. ",
-        "Keep this correction with the original request so the next session ",
-        "can recover the full context."
-    );
-    let correction = concat!(
-        "Record each verified implementation decision. ",
-        "Document its owner and date. "
-    );
-    let guidance = format!("{CORRECTION} {}", correction.repeat(6))
-        .trim_end()
-        .to_owned();
-    assert!(guidance.chars().count() > 500);
-    let expected = format!("{opening}\n\n{guidance}");
-    assert!(expected.chars().count() > 500);
-    assert_guided_observation(&opening, &guidance, "Understood.", None, Some(&expected)).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
-async fn standalone_guidance_after_an_ordinary_tool_reaches_extraction() {
-    let correction = "Actually I prefer Rust; use Rust for this project.";
-    assert_guided_observation(
-        "Read the tool catalog.",
-        correction,
-        "Understood.",
-        Some("discover-memory"),
-        None,
-    )
-    .await;
-}
-
-async fn assert_guided_observation(
-    opening: &str,
-    guidance: &str,
-    final_answer: &str,
-    result_id: Option<&'static str>,
-    expected_input: Option<&str>,
-) {
-    use tokio::sync::Notify;
+async fn memory_recall_does_not_trigger_implicit_observation() {
     let b = bootstrap().await;
-    let entered = Arc::new(Notify::new());
-    let signal = entered.clone();
-    let release = Arc::new(Notify::new());
     let call = |id, name, args: Value| {
         answer(
             json!({"role":"assistant","content":"","tool_calls":[{
@@ -806,206 +599,44 @@ async fn assert_guided_observation(
             "tool_calls",
         )
     };
-    // Hold inference until the public guidance request commits.
-    let seen_result = move |body: &Value| {
-        body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|m| m["role"] == "tool" && result_id.is_some_and(|id| m["tool_call_id"] == id))
-    };
-    let guidance_match = guidance.to_owned();
-    let guided = |needle: &str, body: &Value| {
-        body["messages"].as_array().unwrap().iter().any(|m| {
-            m["role"] == "user"
-                && m["content"]
-                    .as_str()
-                    .is_some_and(|text| text.contains(needle))
-        })
-    };
-    let discovery = call(
-        "discover-memory",
-        "tool_search",
-        json!({"query":"select:memory"}),
-    );
-    let recall = call(
-        "first-recall",
-        "invoke_tool",
-        json!({
-            "name":"memory", "arguments":{"action":"recall","query":"language preference"}
-        }),
-    );
-    let original_response = json!({"choices":[{
-        "index":0, "delta":{"content":"Original answer."}, "finish_reason":"stop"
-    }]});
-    let mut scripts = Vec::new();
-    if result_id.is_some() {
-        let guidance_match = guidance_match.clone();
-        scripts.push(ProviderScript::new(
-            "produce the preceding tool result",
-            move |r| {
-                r.body["stream"] == true
-                    && !seen_result(&r.body)
-                    && !guided(&guidance_match, &r.body)
-            },
-            if result_id == Some("first-recall") {
-                vec![discovery, recall]
-            } else {
-                vec![discovery]
-            },
-        ));
-    }
-    let wait_guidance = guidance_match.clone();
-    scripts.extend([
-        ProviderScript::new(
-            "await user guidance",
-            move |r| {
-                let matches = r.body["stream"] == true
-                    && (result_id.is_none() || seen_result(&r.body))
-                    && !guided(&wait_guidance, &r.body);
-                if matches {
-                    signal.notify_one();
-                }
-                matches
-            },
-            vec![ProviderResponse::Stream {
-                content_type: "text/event-stream",
-                chunks: vec![
-                    format!("data: {original_response}\n\n").into_bytes(),
-                    b"data: [DONE]\n\n".to_vec(),
-                ],
-                release_before_chunk: Some((0, release.clone())),
-            }],
-        ),
-        ProviderScript::new(
-            "answer acknowledged guidance",
-            move |r| r.body["stream"] == true && guided(&guidance_match, &r.body),
-            vec![answer(
-                json!({"role":"assistant","content":final_answer}),
-                "stop",
-            )],
-        ),
-    ]);
-    b.ctx.install_native_provider(&b.auth_header, scripts).await;
+    b.ctx.install_native_provider(&b.auth_header, vec![ProviderScript::new(
+        "recall followed by an answer",
+        |request| request.body["stream"] == true,
+        vec![
+            call("discover-memory", "tool_search", json!({"query":"select:memory"})),
+            call("recall-memory", "invoke_tool", json!({
+                "name":"memory", "arguments":{"action":"recall", "query":"language preference"}
+            })),
+            answer(json!({"role":"assistant", "content":"Private recall result for the preceding semantic turn."}), "stop"),
+        ],
+    )]).await;
+    let input = "For this project I prefer concise answers.";
     let request = axum::http::Request::post("/chat/stream")
         .header("authorization", &b.auth_header)
         .header("content-type", "application/json")
         .body(axum::body::Body::from(
-            json!({"message":opening, "session_id": b.ctx.session_id,
-               "model_selection":seeded_model_selection(&b.ctx)})
-            .to_string(),
-        ))
-        .unwrap();
-    let app = b.ctx.app.clone();
-    let chat = tokio::spawn(async move { collect_full_sse_stream(&app, request, 30).await });
-    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
-        .await
-        .expect("provider reached the controlled guidance boundary");
-    if let Some(id) = result_id {
-        let provider_requests = b.ctx.native_provider_requests().await;
-        let result = provider_requests
-            .iter()
-            .filter_map(|r| r.body["messages"].as_array())
-            .flatten()
-            .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
-            .unwrap();
-        assert!(
-            result["content"]
-                .to_string()
-                .contains(if id == "first-recall" {
-                    "Private recall result"
-                } else {
-                    "memory"
-                }),
-            "preceding tool result did not reach the model: {}",
-            result["content"]
-        );
-    }
-    let run_id: String = sqlx::query_scalar("SELECT run_id FROM agent_runs WHERE user_id = ? AND session_id = ? AND parent_run_id IS NULL")
-        .bind(&b.ctx.user_id).bind(&b.ctx.session_id).fetch_one(&b.ctx.pool).await.unwrap();
-    let (status, receipt) = post_json(&b.ctx.app,&format!("/chat/runs/{run_id}/intents"),Some(&b.auth_header),
-        json!({"intent_id":"correct-preference","delivery":"guide_current_run","input":{"content":guidance}})).await;
-    assert!(status.is_success(), "{receipt}");
-    release.notify_one();
-    let (status, body) = chat.await.unwrap();
-    assert!(
-        status.is_success() && body.contains(final_answer),
-        "guided run did not finish: {body}"
-    );
-    wait_for_chat_observers(b.ctx.app_state.metrics_registry(), 1).await;
-    let observations = b.ctx.memoria.observations.lock().await;
-    assert_eq!(observations.len(), 1);
-    let (path, messages) = match expected_input {
-        Some(expected) => (
-            if expected.chars().count() > 500 {
-                "/v1/observe/complete"
-            } else {
-                "/v1/observe"
-            },
-            json!([{"role":"user","content":expected},{"role":"assistant","content":final_answer}]),
-        ),
-        None => (
-            "/v1/observe/standalone",
-            json!([{"role":"user","content":guidance}]),
-        ),
-    };
-    assert_eq!(observations[0]["fixture_observe_route"], path);
-    assert_eq!(observations[0]["messages"], messages);
-    drop(observations);
-    b.ctx.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
-async fn long_exchange_preserves_the_complete_public_answer() {
-    let b = bootstrap().await;
-    let preference = format!(
-        "Choose a programming language for this project. {}",
-        "Include supporting documentation. ".repeat(18)
-    )
-    .trim_end()
-    .to_owned();
-    assert!(preference.chars().count() > 500);
-    let long_answer = format!("The project will use Rust. {}", "界".repeat(501));
-    b.ctx
-        .install_native_provider(
-            &b.auth_header,
-            vec![ProviderScript::new(
-                "answer user preference",
-                |r| r.body["stream"] == true,
-                vec![answer(
-                    json!({"role":"assistant","content":long_answer}),
-                    "stop",
-                )],
-            )],
-        )
-        .await;
-    let request = axum::http::Request::post("/chat/stream")
-        .header("authorization", &b.auth_header)
-        .header("content-type", "application/json")
-        .body(axum::body::Body::from(
-            json!({"message":preference,"session_id": b.ctx.session_id,
-            "model_selection":seeded_model_selection(&b.ctx)})
+            json!({
+                "message":input, "session_id":b.ctx.session_id,
+                "model_selection":seeded_model_selection(&b.ctx)
+            })
             .to_string(),
         ))
         .unwrap();
     let (status, body) = collect_full_sse_stream(&b.ctx.app, request, 30).await;
-    assert!(status.is_success() && body.contains(&long_answer));
-    wait_for_chat_observers(b.ctx.app_state.metrics_registry(), 1).await;
-    let observations = b.ctx.memoria.observations.lock().await;
-    assert_eq!(observations.len(), 1);
-    assert_eq!(
-        observations[0]["fixture_observe_route"],
-        "/v1/observe/complete"
+    assert!(
+        status.is_success() && body.contains("Private recall result"),
+        "{body}"
     );
-    assert_eq!(
-        observations[0]["messages"],
-        json!([
-            {"role":"user","content":preference},
-            {"role":"assistant","content":long_answer}
-        ])
+    assert!(
+        b.ctx
+            .app_state
+            .drain_background_runs(std::time::Duration::from_secs(5))
+            .await
     );
-    drop(observations);
+    assert!(
+        b.ctx.memoria.observations.lock().await.is_empty(),
+        "ordinary chat must not trigger a second extractor"
+    );
     b.ctx.close().await;
 }
 
@@ -1213,9 +844,6 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool,
                 .find(|event| event["type"] == "run_finished" && event["status"] == "completed")
                 .expect(&body);
             assert!(body.contains(WARM_REPLY), "{body}");
-            // Shutdown drain would reject the measured turn. The complete SSE
-            // response settles the warm-up turn; separately await its observer.
-            wait_for_chat_observers(b.ctx.app_state.metrics_registry(), 1).await;
             let cursor = terminal["canonical_context_cursor"].clone();
             assert!(cursor.is_object(), "{terminal}");
             attach_cursor.then_some(cursor)
@@ -1319,35 +947,10 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool,
                 .drain_background_runs(std::time::Duration::from_secs(5))
                 .await
         );
-        wait_for_chat_observers(
-            b.ctx.app_state.metrics_registry(),
-            1 + u64::from(warm_context),
-        )
-        .await;
         let samples = capture.0.lock().unwrap().take().unwrap();
         let execution_elapsed = execution_started.elapsed();
         let execution_ms = execution_elapsed.as_secs_f64() * 1000.0;
-        let observations = b.ctx.memoria.observations.lock().await;
-        assert_eq!(observations.len(), 1 + usize::from(warm_context));
-        let messages = observations.last().unwrap()["messages"].as_array().unwrap();
-        let user_evidence = if warm_context {
-            json!([
-                ["user", WARM_INPUT],
-                ["assistant", WARM_REPLY],
-                ["user", message]
-            ])
-            .to_string()
-        } else {
-            message.to_string()
-        };
-        assert_eq!(
-            messages.as_slice(),
-            [
-                json!({"role":"user","content":user_evidence}),
-                json!({"role":"assistant","content":"Discovery complete."}),
-            ]
-        );
-        drop(observations);
+        assert!(b.ctx.memoria.observations.lock().await.is_empty());
         // Explicit cold-replay verification follows the ordinary request's
         // complete drain and stopped SQL capture; it is not ordinary execution.
         let run_id = events
@@ -1927,7 +1530,6 @@ async fn skill_turns_preserve_results_without_a_selection_projection() {
                 .drain_background_runs(std::time::Duration::from_secs(5))
                 .await
         );
-        wait_for_chat_observers(b.ctx.app_state.metrics_registry(), 1).await;
         let samples = capture.0.lock().unwrap().take().unwrap();
         assert!(!samples.is_empty());
         assert!(
@@ -2135,7 +1737,6 @@ async fn configured_auto_finishes_without_authoring_or_rollout_queries() {
             .drain_background_runs(std::time::Duration::from_secs(5))
             .await
     );
-    wait_for_chat_observers(b.ctx.app_state.metrics_registry(), 1).await;
     assert_eq!(
         b.ctx.native_provider_requests().await.len(),
         1,
@@ -2153,7 +1754,7 @@ async fn configured_auto_finishes_without_authoring_or_rollout_queries() {
         .count();
     let authentication_reads = authentication_snapshot_count(&sql);
     // The measured cold Auto path is 29 statements including transactions and
-    // completed observer work. Bound the raw total too; only the existing exact
+    // background run work. Bound the raw total too; only the existing exact
     // authentication/control reads can explain the two-statement envelope.
     assert!(
         sql.len() <= 31,

@@ -193,6 +193,12 @@ pub(crate) enum SlashBackgroundRead {
         args: String,
     },
     Memory(MemoryReadRequest),
+    MemoryForget {
+        api: astra_thin_client::ThinClient,
+        auth: Box<crate::cli::session::session_runtime::AdmittedAuth>,
+        memory_id: String,
+        reason: Option<String>,
+    },
     Mcp {
         manager: McpManagerHandle,
         action: McpReadAction,
@@ -294,12 +300,16 @@ pub(crate) enum MemoryReadRequest {
         profile: Option<String>,
         args: crate::cli::cli_config::cli_args::MemoryListArgs,
     },
+    Show {
+        api: astra_thin_client::ThinClient,
+        profile: Option<String>,
+        memory_id: String,
+    },
     Search {
         api: astra_thin_client::ThinClient,
         profile: Option<String>,
         query: String,
         top_k: usize,
-        stats_view: bool,
     },
 }
 
@@ -1409,81 +1419,89 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
             }
         }
 
-        // ── /memory — list/search in TUI; inspect falls back to text detail ──
+        // ── /memory ─────────────────────────────────────────────────────
         "/memory" => {
             let route = match memory_command_route(args) {
                 Ok(route) => route,
-                Err(msg) => {
-                    ctx.show_error(msg);
+                Err(message) => {
+                    ctx.show_error(message);
                     return SlashResult::Handled;
                 }
             };
-
-            if route == MemoryCommandRoute::Unsupported {
-                ctx.show_error(
-                    "This memory action has no workbench UI. Available: `/memory`, `/memory search <query>`, `/memory stats`, `/memory health`, `/memory session`."
-                        .to_string(),
-                );
-                return SlashResult::Handled;
-            }
-
-            if route == MemoryCommandRoute::Health {
-                ctx.show_response("Loading memory health…".into());
-                return SlashResult::background_read(SlashBackgroundRead::Memory(
-                    MemoryReadRequest::Health,
-                ));
-            };
-
-            if route == MemoryCommandRoute::Session {
-                let Some(session_id) = ctx.state.session_id.clone() else {
-                    ctx.show_error("No active session yet.".into());
-                    return SlashResult::Handled;
-                };
-                ctx.show_response("Loading session memory…".into());
-                return SlashResult::background_read(SlashBackgroundRead::Memory(
-                    MemoryReadRequest::Session {
-                        session_id,
-                        api: ctx.api.clone(),
-                        profile: ctx.profile.map(str::to_owned),
-                    },
-                ));
-            }
-
-            let (query, top_k, stats_view) = match route {
-                MemoryCommandRoute::Search(query) => (query, 20, false),
+            match route {
+                MemoryCommandRoute::Unsupported => {
+                    ctx.show_error("Available: `/memory`, `/memory search <query>`, `/memory show <id>`, `/memory forget <id> [--reason <text>]`, `/memory health`, `/memory session`.".into());
+                    SlashResult::Handled
+                }
+                MemoryCommandRoute::Health => {
+                    ctx.show_response("Loading memory overview…".into());
+                    SlashResult::background_read(SlashBackgroundRead::Memory(
+                        MemoryReadRequest::Health,
+                    ))
+                }
+                MemoryCommandRoute::Session => {
+                    let Some(session_id) = ctx.state.session_id.clone() else {
+                        ctx.show_error("No active session yet.".into());
+                        return SlashResult::Handled;
+                    };
+                    ctx.show_response("Loading session memory…".into());
+                    SlashResult::background_read(SlashBackgroundRead::Memory(
+                        MemoryReadRequest::Session {
+                            session_id,
+                            api: ctx.api.clone(),
+                            profile: ctx.profile.map(str::to_owned),
+                        },
+                    ))
+                }
+                MemoryCommandRoute::Forget { memory_id, reason } => {
+                    let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+                    let Some(auth) = crate::cli::session::session_runtime::capture_presented_auth(
+                        ctx.profile,
+                        &owner,
+                    ) else {
+                        ctx.show_error("Sign in with /login to delete a memory.".into());
+                        return SlashResult::Handled;
+                    };
+                    ctx.show_response(format!("Deleting memory {memory_id}…"));
+                    SlashResult::background_read(SlashBackgroundRead::MemoryForget {
+                        api: ctx.api.clone().without_bearer_provider(),
+                        auth: Box::new(auth),
+                        memory_id,
+                        reason,
+                    })
+                }
+                MemoryCommandRoute::Show(memory_id) => {
+                    ctx.show_response("Loading memory…".into());
+                    SlashResult::background_read(SlashBackgroundRead::Memory(
+                        MemoryReadRequest::Show {
+                            api: ctx.api.clone(),
+                            profile: ctx.profile.map(str::to_owned),
+                            memory_id,
+                        },
+                    ))
+                }
                 MemoryCommandRoute::List(args) => {
                     ctx.show_response("Loading memories…".into());
-                    return SlashResult::background_read(SlashBackgroundRead::Memory(
+                    SlashResult::background_read(SlashBackgroundRead::Memory(
                         MemoryReadRequest::List {
                             api: ctx.api.clone(),
                             profile: ctx.profile.map(str::to_owned),
                             args,
                         },
-                    ));
+                    ))
                 }
-                MemoryCommandRoute::Stats => (
-                    crate::cli::slash::slash_memory::MEMORY_BROWSE_QUERY.to_string(),
-                    crate::cli::slash::slash_memory::MEMORY_STATS_TOP_K,
-                    true,
-                ),
-                MemoryCommandRoute::Session => unreachable!("handled above"),
-                MemoryCommandRoute::Unsupported => unreachable!("handled above"),
-                MemoryCommandRoute::Health => unreachable!("handled above"),
-            };
-
-            let progress = if stats_view {
-                "Loading memory stats…"
-            } else {
-                "Searching memories…"
-            };
-            ctx.show_response(progress.into());
-            SlashResult::background_read(SlashBackgroundRead::Memory(MemoryReadRequest::Search {
-                api: ctx.api.clone(),
-                profile: ctx.profile.map(str::to_owned),
-                query,
-                top_k,
-                stats_view,
-            }))
+                MemoryCommandRoute::Search(query) => {
+                    ctx.show_response("Searching memories…".into());
+                    SlashResult::background_read(SlashBackgroundRead::Memory(
+                        MemoryReadRequest::Search {
+                            api: ctx.api.clone(),
+                            profile: ctx.profile.map(str::to_owned),
+                            query,
+                            top_k: 20,
+                        },
+                    ))
+                }
+            }
         }
 
         // A native registry entry without a dispatcher is a product bug. It
@@ -1690,21 +1708,33 @@ pub(crate) fn looks_like_session_id(s: &str) -> bool {
 
 /// Interpret typed view intent; root admission still owns execution authority.
 /// Apply display/composer actions without borrowing an executing session.
+pub(crate) fn memory_detail_view(
+    memory_id: &str,
+    content: &str,
+    parent: Option<&str>,
+) -> crate::tui::bottom_pane::info_view::InfoView {
+    let view = crate::tui::bottom_pane::info_view::InfoView::from_plain(
+        "Memory detail",
+        vec![
+            format!("id: {memory_id}"),
+            String::new(),
+            content.to_string(),
+        ],
+    );
+    match parent {
+        Some(parent) => view.with_reopen(parent),
+        None => view,
+    }
+}
+
 pub(crate) fn handle_display_view_result(result: ViewResult, bottom_pane: &mut BottomPane) {
     match result {
         ViewResult::Memory(memory) => {
-            use crate::tui::bottom_pane::info_view::InfoView;
-            bottom_pane.push_view(Box::new(
-                InfoView::from_plain(
-                    "Memory detail",
-                    vec![
-                        format!("id: {}", memory.memory_id),
-                        String::new(),
-                        memory.content,
-                    ],
-                )
-                .with_reopen(&memory.reopen),
-            ));
+            bottom_pane.push_view(Box::new(memory_detail_view(
+                &memory.memory_id,
+                &memory.content,
+                Some(&memory.reopen),
+            )));
         }
         ViewResult::InsertCommand(command) => {
             bottom_pane.start_composer_draft(&format!("{command} "));
@@ -2937,7 +2967,11 @@ fn config_command_route(args: &str) -> Result<ConfigCommandRoute, &'static str> 
 enum MemoryCommandRoute {
     List(crate::cli::cli_config::cli_args::MemoryListArgs),
     Search(String),
-    Stats,
+    Show(String),
+    Forget {
+        memory_id: String,
+        reason: Option<String>,
+    },
     Health,
     Session,
     Unsupported,
@@ -2964,12 +2998,12 @@ fn memory_command_route(args: &str) -> Result<MemoryCommandRoute, String> {
 
     let (sub, rest) = split_sub(trimmed);
     match sub {
-        "list" | "ls" => {
+        "list" | "ls" | "show" | "forget" => {
             use crate::cli::cli_config::cli_args::{Cli, Command, MemorySubcommand};
             use clap::Parser;
             let words = shell_words::split(rest).map_err(|error| error.to_string())?;
             let cli = Cli::try_parse_from(
-                ["astra", "memory", "list"]
+                ["astra", "memory", if sub == "ls" { "list" } else { sub }]
                     .into_iter()
                     .chain(words.iter().map(String::as_str)),
             )
@@ -2977,14 +3011,20 @@ fn memory_command_route(args: &str) -> Result<MemoryCommandRoute, String> {
             match cli.command {
                 Some(Command::Memory(args)) => match args.command {
                     Some(MemorySubcommand::List(args)) => Ok(MemoryCommandRoute::List(args)),
-                    _ => unreachable!("parsed a memory list command"),
+                    Some(MemorySubcommand::Show(args)) => {
+                        Ok(MemoryCommandRoute::Show(args.memory_id))
+                    }
+                    Some(MemorySubcommand::Forget(args)) => Ok(MemoryCommandRoute::Forget {
+                        memory_id: args.memory_id,
+                        reason: args.reason,
+                    }),
+                    _ => unreachable!("parsed a memory command"),
                 },
                 _ => unreachable!("parsed a memory list command"),
             }
         }
         "search" if !rest.is_empty() => Ok(MemoryCommandRoute::Search(rest.to_string())),
-        "stats" | "count" if rest.is_empty() => Ok(MemoryCommandRoute::Stats),
-        "health" if rest.is_empty() => Ok(MemoryCommandRoute::Health),
+        "stats" | "count" | "health" if rest.is_empty() => Ok(MemoryCommandRoute::Health),
         "session" if rest.is_empty() => Ok(MemoryCommandRoute::Session),
         _ => Ok(MemoryCommandRoute::Unsupported),
     }
@@ -4368,8 +4408,16 @@ mod routing_tests {
         );
         assert_eq!(
             memory_command_route("show mem_123"),
-            Ok(MemoryCommandRoute::Unsupported)
+            Ok(MemoryCommandRoute::Show("mem_123".into()))
         );
+        assert_eq!(
+            memory_command_route("forget mem_123 --reason 'no longer true'"),
+            Ok(MemoryCommandRoute::Forget {
+                memory_id: "mem_123".into(),
+                reason: Some("no longer true".into()),
+            })
+        );
+        assert!(memory_command_route("forget").is_err());
         assert_eq!(
             memory_command_route("inspect mem_123"),
             Ok(MemoryCommandRoute::Unsupported)
@@ -4378,7 +4426,10 @@ mod routing_tests {
             memory_command_route("search"),
             Ok(MemoryCommandRoute::Unsupported)
         );
-        assert_eq!(memory_command_route("stats"), Ok(MemoryCommandRoute::Stats));
+        assert_eq!(
+            memory_command_route("stats"),
+            Ok(MemoryCommandRoute::Health)
+        );
         assert_eq!(
             memory_command_route("health"),
             Ok(MemoryCommandRoute::Health)

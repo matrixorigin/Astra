@@ -2942,8 +2942,8 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     }
     read_only.store(true, Ordering::SeqCst);
     assert!(
-        port.resolve_observer_transport().await.unwrap().is_none(),
-        "revoking memory.write must stop an already constructed observer port"
+        port.resolve_tool_transport(true).await.is_err(),
+        "revoking memory.write must stop an already constructed port"
     );
     let close_path = format!("/sessions/{}/close", fixture.parent);
     let close_route = "/sessions/{session_id}/close";

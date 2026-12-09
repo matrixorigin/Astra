@@ -1,6 +1,6 @@
 use super::server::tool_transport::ToolExecutionService;
 use super::*;
-use crate::turn::services::{NoopTurnAuxiliaryEventWriter, NoopTurnObserverWorker};
+use crate::turn::services::NoopTurnAuxiliaryEventWriter;
 use astra_services::auth;
 
 const DEFAULT_NAME: &str = "Agent Engine API";
@@ -108,16 +108,12 @@ impl MemoriaHealth {
 
 #[derive(Clone)]
 pub(crate) struct TurnPersistenceState {
-    pub(crate) observer_worker: Arc<dyn TurnObserverWorker>,
-    pub(crate) observer_tasks: Arc<crate::server::run::lifecycle::TurnObserverTasks>,
     pub(crate) auxiliary_event_writer: Arc<dyn TurnAuxiliaryEventWriter>,
 }
 
 impl Default for TurnPersistenceState {
     fn default() -> Self {
         Self {
-            observer_worker: Arc::new(NoopTurnObserverWorker),
-            observer_tasks: Default::default(),
             auxiliary_event_writer: Arc::new(NoopTurnAuxiliaryEventWriter),
         }
     }
@@ -564,14 +560,6 @@ impl AppState {
         turn_auxiliary_event_writer: Arc<dyn TurnAuxiliaryEventWriter>,
     ) -> Self {
         self.turn_persistence.auxiliary_event_writer = turn_auxiliary_event_writer;
-        self
-    }
-
-    pub fn with_turn_observer_worker(
-        mut self,
-        turn_observer_worker: Arc<dyn TurnObserverWorker>,
-    ) -> Self {
-        self.turn_persistence.observer_worker = turn_observer_worker;
         self
     }
 

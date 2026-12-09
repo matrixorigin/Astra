@@ -3180,7 +3180,6 @@ pub(crate) fn apply_acknowledged_user_intents<H: AgenticLoopHost>(
         // effect and completion authority until the bounded classifier owns a
         // new value. Otherwise ReadOnly/MustMutate can leak across user
         // steering and make tool admission contradict the current request.
-        state.begin_observer_guidance(&last_guidance.intent_id);
         state.canonical_turn_chain_id = Some(last_guidance.intent_id.clone());
         state.turn_intent = None;
         state.task_profile.mutates_workspace = false;

@@ -882,7 +882,8 @@ pub fn runtime_recap_message(state: &SessionStateCompact) -> Option<Value> {
     ))
 }
 
-fn latest_compaction_boundary_start(messages: &[Value]) -> Option<usize> {
+/// Start of the latest canonical compaction boundary, when present.
+pub fn latest_compaction_boundary_start(messages: &[Value]) -> Option<usize> {
     messages.iter().rposition(|message| {
         message.get("_compact_boundary").and_then(Value::as_bool) == Some(true)
     })

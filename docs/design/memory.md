@@ -57,12 +57,17 @@ The design does not require one physical backend. Vector, fulltext, graph, tabul
 
 ## Credential authority and admission
 
-Extraction and remote session-end maintenance are Server-owned and run at
-explicit Session close/finalize boundaries. Ordinary model rounds neither recall nor refresh long-term memory, and do not
-load the current-session memory snapshot. Explicit memory tools and HTTP recall
-remain available. This removes implicit credential resolution and remote reads
-from every model preparation; users request memory when the task needs it. CLI
-exit hands off through `POST /sessions/{session_id}/memory/finalize` using the
+Astra owns memory extraction using its configured models, with a bounded
+rule-based session snapshot as fallback when inference is unavailable. Session-end
+maintenance runs at explicit close/finalize boundaries, using the existing asynchronous
+work owner. During a long-lived Session, the model can explicitly save durable
+facts before finalization. Model preparation does not automatically recall
+long-term memory or load the current-session memory snapshot. The model may use the memory tool when
+past context is relevant; users can also explicitly manage memory. This avoids
+an implicit remote read on every model round. When history was compacted,
+extraction includes the latest bounded summary as fallible evidence; later
+user corrections take precedence. Narrative items are bounded before storage.
+CLI exit hands off through `POST /sessions/{session_id}/memory/finalize` using the
 selected profile's fresh access token; it preserves the resumable Session and
 never falls back to a client-side purge if the handoff fails. Explicit session
 close enqueues the same maintenance within the canonical close transaction.
@@ -100,31 +105,10 @@ Consent denials in explicit tools and HTTP routes point to Memoria Settings → 
 
 Trusted self-hosted deployments may explicitly enable `MEMORIA_SELF_HOSTED_MASTER_ACCESS=1` with `MEMORIA_MASTER_KEY` and no `MEMORIA_WEB_URL`. A persisted scoped binding always wins, preserving its owner namespace and consent. Only an active local password account with no scoped binding and no retained Memoria identity may select the owner-bound master port. Disconnect, account deactivation/deletion and lookup errors fail closed, including for runtime ports created before the lifecycle change. These data requests authenticate with Memoria's owner-scoped master scheme, which validates the deployment secret but removes administrator authority before routing to memory handlers. Every request projects the authenticated Astra user as the Memoria owner; an unbound or incompatible backend fails closed. Memoria must contain the `Memoria-Owner` support introduced by `matrixorigin/Memoria#250` (not present in v0.5.1).
 
-Turn observation uses the same composition-owned `MemoriaPort` template as
-prompt recall and session memory. Each queued observation binds the authenticated
-Astra Session and resolves current write authority and transport before
-sending `/v1/observe`. The transport supplies the Memoria owner and authentication
-scheme, with exactly one `X-User-Id` header; the worker must not derive them from
-the request user ID or fall back to a deployment master key. Denied/read-only access skips observation; authority
-lookup failures and grants revoked after admission fail closed.
 
-Transport resolution performs fresh authority lookup without allocating an HTTP
-client. HTTP memory operations construct their client from the resolved transport;
-the observer keeps its own 10-second connect / 30-second request timeout and
-no-redirect policy. The Server resolves its session-bound observer transport once per dispatch.
+Transport resolution performs a fresh authority lookup before each explicit
+memory operation or session-end extraction.
 
-Observer run metrics distinguish `success` (backend accepted the request), `not_configured`
-(no authority template), `access_disabled` (write admission denied), `empty`, and
-`error`; success alone does not prove recall or prompt injection. Existing
-success-rate dashboards must exclude skipped outcomes from attempted-request
-denominators: use `success / (success + error)` and display skipped outcomes
-separately. The bundled dashboard already displays each outcome as a separate
-rate series and has no success-ratio alert.
-
-Setting a deployment master key alone no longer enables the observer. Self-hosted
-local-account fallback additionally requires `MEMORIA_SELF_HOSTED_MASTER_ACCESS=1`
-and the existing eligible-account checks. The dispatcher skips workers without an authority template. A direct call to an
-unconfigured worker reports `not_configured`.
 Provider request authentication does not itself grant memory access. A provider
 without a canonical memory binding remains disabled until an explicit identity
 and memory-authority integration is established.
@@ -135,8 +119,9 @@ MOI native UC uses the same resolver and consumers with an explicitly enabled
 product-owned authority, not the local-password fallback or a second Memoria
 login. Current UC status and canonical issuer mapping are checked for every
 operation. Its bounded owner namespace and server-only credential are described
-in [MOI native login](../guides/moi-native-login.md#built-in-memory). Ordinary
-model rounds do not initiate memory operations, even when this authority is enabled.
+in [MOI native login](../guides/moi-native-login.md#built-in-memory). Model
+preparation does not initiate memory reads, even when this authority is enabled;
+an explicit model tool call or session-end extraction still uses that authority.
 
 Optional reads report admission through the existing `MemoriaPort` read
 operation, with one fresh authority resolution per operation and no discarded
@@ -294,10 +279,10 @@ workspace or grant fails closed before UC/Memoria access.
 MOI decides `memory.read` and `memory.write` independently through current
 workspace IAM. The grant is `none`, `read_only`, `write_only` or `read_write`;
 write permission alone never enables reads, and read permission alone never
-enables observation or maintenance. Session-end consolidation also reads working
+enables memory writes or maintenance. Session-end consolidation also reads working
 memory: preparing or reusing its frozen snapshot requires fresh `memory.read`,
 in addition to write admission and the fresh write checks on later mutations.
-Write-only observation and saves remain allowed; consolidation waits for the
+Explicit write-only saves remain allowed; consolidation waits for the
 read grant rather than reading through a write-authorized deployment transport.
 Reflection also requires both grants because candidate responses can contain
 existing memory content. The canonical port resolves this compound requirement;
@@ -327,8 +312,8 @@ MOI seeds both grants once for eligible existing ordinary Roles without an
 explicit memory policy. MOI also preselects both in the new-role form. API
 callers supply their own complete policy. Administrators can remove either
 grant, and the backfill preserves explicit policies. Where built-in memory is
-configured, an eligible default Role can therefore authorize automatic
-observation without a separate permission change. Every operation resolves
+configured, an eligible default Role can therefore authorize session-end
+extraction without a separate permission change. Every operation resolves
 fresh authority. An admitted grant also requires the existing live UC
 account-status check. No decision is retained as a background capability, and
 no denial or dependency failure selects unrestricted deployment credentials.
@@ -377,12 +362,9 @@ including any trailing slash. Cross-project acceptance must exercise the actual
 MOI product path, user/workspace isolation and revocation, rather than treating
 fixtures or passing CI as end-to-end readiness.
 
-Observation acceptance proves that an observation was accepted, not that memory
-was recalled or injected into a subsequent conversation. This change does not
-wire automatic prompt recall: retained prefetch helpers have no production
-caller. Explicit memory-tool recall verifies that narrower operation only.
-The broader cross-session-memory issue remains open until a new conversation
-recalls nonempty memory into model context.
+Session-end extraction stores an episode; it does not prove a later conversation
+uses it. A model can recall memory through the explicit tool, and must treat
+retrieved information as fallible evidence.
 
 Close, memory-status and finalize retain request-bound HMAC verification of
 method/path/body and the Session's provider scope. Each lifecycle operation
@@ -414,50 +396,6 @@ reads, and an 8 KiB response limit for success/error and chunked bodies.
 Endpoint-specific pools preserve proxy and no-redirect policies; credentials
 remain request-local and identity/grant decisions are not cached. Other
 provider actions retain their 30-second deadline and 8 MiB response limit.
-A MOI observation resolves the Session binding, workspace IAM grants and UC
-account status at dispatch. The authority lookup has a ten-second deadline,
-and the Memoria request has a separate 30-second deadline.
-
-After the owning Server settles a Run, it can send one best-effort observation
-using bounded public conversation evidence. A new Run can retain the
-verified adjacent public exchange from its Session. The observer encodes the
-previous user message, assistant question and current reply as one ordered
-dialogue so raw storage retains the referent. If a tool, a history rewrite or the byte limit makes the adjacent
-exchange unusable, the new Run sends only its current user input to
-`POST /v1/observe/standalone`. The extractor can retain an independent
-preference and discard a confirmation whose referent is missing. Consecutive
-user inputs stay together. If acknowledged guidance follows a public assistant
-reply, the observer sends the exchange as one content string containing
-ordered JSON pairs of speaker and text. Memoria's raw fallback can then store
-the confirmation and its referent together. The complete opening or guided
-exchange, including role framing, must fit Memoria's 6,000-byte UTF-8 extraction window. The optional final answer is
-omitted if adding it would exceed the window.
-Exchanges over 500 characters use `POST /v1/observe/complete`. An older
-Memoria rejects that optional request and the Run still completes.
-After a tool or a restored guidance boundary, Astra sends only the newly
-acknowledged user guidance to `POST /v1/observe/standalone`. Subsequent guidance in the same window
-can add context when the user inputs are consecutive. If an assistant reply
-intervenes between those inputs, Astra skips the observation because a later
-confirmation may refer to that reply. Memoria asks its extractor whether the complete user text
-stands on its own and accepts only a verbatim result. Omitted tool output,
-earlier requests and assistant answers are excluded. Missing or failed
-extraction cannot create a raw memory. This endpoint also requires a
-Memoria version that supports it. Guidance
-batches are located by their acknowledged identities. A bounded fingerprint
-of the public predecessors detects changes across history rewrites, while
-compaction of unrelated history preserves the observation. A subsequent tool call
-ends the previous guidance window. A current memory call or missing tool evidence skips
-observation. A final answer that exceeds the remaining byte budget or lacks a
-matching guidance owner is omitted. Tool results and private model state are excluded. Four process-owned
-slots bound concurrent work. The dispatch counter records `capacity_full` when
-all four slots are held before eligibility is checked; it does not count only
-eligible turns. Saturation emits at most one warning per minute per dispatcher,
-with Session and Run IDs and no conversation content, even when
-metrics are disabled. The `astra_runtime::turn_observer` debug log records the
-Session for each such admission attempt when explicitly enabled. Later turns are
-eligible independently.
-Observation performs no catalog discovery, claim, receipt or replay. The
-existing durable session-end governance lifecycle continues separately.
 
 Exact memory deletion reports `not_found`, `partial` or `completed` from the
 confirmed removal count and the number of distinct requested identities.

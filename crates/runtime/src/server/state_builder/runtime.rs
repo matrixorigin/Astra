@@ -109,8 +109,6 @@ pub(super) async fn build_runtime_wiring(
     .with_model_catalog_cache(state.model_catalog_cache.clone())
     .with_agent_binding_service(state.agent_binding_service.clone())
     .with_reflect_service(state.reflect_service.clone())
-    .with_observer_worker(state.turn_persistence.observer_worker.clone())
-    .with_observer_tasks(state.turn_persistence.observer_tasks.clone())
     .with_auxiliary_event_writer(state.turn_persistence.auxiliary_event_writer.clone())
     .with_run_concurrency_limit(run_concurrency_limit)
     .with_metrics_registry(state.metrics_registry())

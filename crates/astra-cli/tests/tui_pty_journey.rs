@@ -2815,6 +2815,64 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_commands_show_exact_details_and_report_unconfirmed_deletion() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{body_json, header, method, path},
+    };
+
+    let _journey = pty_journey_lock().lock().await;
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/memory/health"))
+        .and(header("authorization", "Bearer pty-journey-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "profile":{"total":3,"avg_confidence":0.9,"contradiction_rate":0.0,"avg_staleness_hours":2.0},
+            "semantic":{"total":2,"avg_confidence":0.8,"contradiction_rate":0.5,"avg_staleness_hours":3.0}
+        })))
+        .expect(1)
+        .mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/memory/expand/record-1"))
+        .and(header("authorization", "Bearer pty-journey-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "memory_id":"record-1", "content":"A durable user preference"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/memory/purge"))
+        .and(header("authorization", "Bearer pty-journey-token"))
+        .and(body_json(
+            serde_json::json!({"memory_ids":["record-1"],"reason":"outdated"}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(202).set_body_json(serde_json::json!({"status":"accepted"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut astra = PtyAstra::spawn(home.path(), &server.uri());
+    astra.wait_for("Message Astra", Duration::from_secs(15));
+    astra.paste_and_submit("/memory stats");
+    astra.wait_for("Total records: 5", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b");
+    astra.wait_for_absent("Memory Health", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/memory show record-1");
+    astra.wait_for("A durable user preference", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b");
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/memory forget record-1 --reason outdated");
+    astra.wait_for("not confirmed", UI_TRANSITION_TIMEOUT);
+    assert!(!astra.current_screen().contains("Forgot memory record-1"));
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ctrl_o_round_trip_preserves_composer_draft_in_a_real_pty() {
     let _journey = pty_journey_lock().lock().await;
     let home = tempfile::tempdir().expect("temporary isolated Astra home");

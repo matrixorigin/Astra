@@ -25,8 +25,7 @@ use astra_runtime::{
     AuthRegisterRequestData, AuthService, AuthTokenRecord, AuthUserRecord, ErrorResponse,
     HealthChecker, ServiceInfo, SessionActivityRecord, SessionCreateRequestData, SessionListFilter,
     SessionListRecord, SessionRecord, SessionService, SessionUpdateRequestData,
-    TurnAuxiliaryEventRecord, TurnAuxiliaryEventWriter, TurnObserverOutcome, TurnObserverRequest,
-    TurnObserverWorker, build_app,
+    TurnAuxiliaryEventRecord, TurnAuxiliaryEventWriter, build_app,
 };
 use astra_services::skills::{
     SkillInfoRecord, SkillListCursor, SkillListItem, SkillListRecord, SkillPublishRequestData,
@@ -292,42 +291,6 @@ impl SessionService for StubSession {
 }
 
 // ── Recording test doubles ───────────────────────────────────────────────────
-
-/// Records all observer requests for test verification.
-#[derive(Default)]
-struct RecordingObserverWorker {
-    requests: tokio::sync::Mutex<Vec<TurnObserverRequest>>,
-}
-
-#[async_trait]
-impl TurnObserverWorker for RecordingObserverWorker {
-    async fn run(&self, request: TurnObserverRequest) -> Result<TurnObserverOutcome, String> {
-        self.requests.lock().await.push(request);
-        Ok(TurnObserverOutcome::Observed)
-    }
-}
-
-async fn assert_public_turn_observed(worker: &RecordingObserverWorker, answer: &str) {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let requests = worker.requests.lock().await;
-            if !requests.is_empty() {
-                assert_eq!(requests.len(), 1);
-                let messages = &requests[0].messages;
-                assert_eq!(messages.len(), 2);
-                assert_eq!(messages[0]["role"], "user");
-                assert_eq!(messages[1]["role"], "assistant");
-                assert!(messages[1]["content"].as_str().unwrap().contains(answer));
-                assert!(messages.iter().all(|message| message.len() == 2));
-                break;
-            }
-            drop(requests);
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("completed Run must dispatch its public turn");
-}
 
 #[derive(Clone, Debug)]
 struct NoopAuxiliaryEventWriter;
@@ -665,28 +628,22 @@ fn primary_request_for(request: &ProviderRequest, message: &str) -> bool {
         })
 }
 
-/// Build a test app with an observer and an Edge callback ledger.
-fn build_test_app_with_observer(
+/// Build a test app with an Edge callback ledger.
+fn build_test_app_with_ledger(
     models: Arc<TestModelService>,
     inference: Option<&ProviderObservationsFixture>,
-) -> (
-    Router,
-    Arc<RecordingObserverWorker>,
-    test_support::EdgeCallbackLedger,
-) {
+) -> (Router, test_support::EdgeCallbackLedger) {
     init_env();
     let base = AppState::new(ServiceInfo::default(), Arc::new(StubHealth))
         .with_auth_service(Arc::new(StubAuth))
         .with_session_service(Arc::new(StubSession));
 
     let ledger = base.edge_callback_ledger();
-    let observer_worker = Arc::new(RecordingObserverWorker::default());
     let lifecycle = test_run_lifecycle(
         test_fernet_encryptor("web-e2e-fernet-key-32-chars!!!"),
         ledger.clone(),
     )
     .with_model_service(models)
-    .with_observer_worker(observer_worker.clone())
     .with_auxiliary_event_writer(Arc::new(NoopAuxiliaryEventWriter));
 
     let lifecycle = if let Some(inference) = inference {
@@ -695,27 +652,25 @@ fn build_test_app_with_observer(
         lifecycle
     };
     let state = base.with_run_lifecycle_service(Arc::new(lifecycle));
-    (build_app(state), observer_worker, ledger)
+    (build_app(state), ledger)
 }
 
-fn build_test_app_with_observer_and_skills(
+fn build_test_app_with_skills(
     models: Arc<TestModelService>,
     inference: Option<&ProviderObservationsFixture>,
-) -> (Router, Arc<RecordingObserverWorker>) {
+) -> Router {
     init_env();
     let base = AppState::new(ServiceInfo::default(), Arc::new(StubHealth))
         .with_auth_service(Arc::new(StubAuth))
         .with_session_service(Arc::new(StubSession));
 
     let ledger = base.edge_callback_ledger();
-    let observer_worker = Arc::new(RecordingObserverWorker::default());
     let lifecycle = test_run_lifecycle(
         test_fernet_encryptor("web-e2e-fernet-key-32-chars!!!"),
         ledger,
     )
     .with_model_service(models)
     .with_skill_service(Arc::new(TestSkillService))
-    .with_observer_worker(observer_worker.clone())
     .with_auxiliary_event_writer(Arc::new(NoopAuxiliaryEventWriter));
 
     let lifecycle = if let Some(inference) = inference {
@@ -724,28 +679,26 @@ fn build_test_app_with_observer_and_skills(
         lifecycle
     };
     let state = base.with_run_lifecycle_service(Arc::new(lifecycle));
-    (build_app(state), observer_worker)
+    build_app(state)
 }
 
 fn build_test_app_with_agent_bindings(
     binding_service: Arc<InMemoryAgentBindingService>,
     models: Arc<TestModelService>,
     inference: Option<&ProviderObservationsFixture>,
-) -> (AppState, Arc<RecordingObserverWorker>) {
+) -> AppState {
     init_env();
     let base = AppState::new(ServiceInfo::default(), Arc::new(StubHealth))
         .with_auth_service(Arc::new(StubAuth))
         .with_session_service(Arc::new(StubSession));
 
     let ledger = base.edge_callback_ledger();
-    let observer_worker = Arc::new(RecordingObserverWorker::default());
     let lifecycle = test_run_lifecycle(
         test_fernet_encryptor("web-e2e-fernet-key-32-chars!!!"),
         ledger,
     )
     .with_model_service(models)
     .with_agent_binding_service(binding_service)
-    .with_observer_worker(observer_worker.clone())
     .with_auxiliary_event_writer(Arc::new(NoopAuxiliaryEventWriter));
 
     let lifecycle = if let Some(inference) = inference {
@@ -753,8 +706,7 @@ fn build_test_app_with_agent_bindings(
     } else {
         lifecycle
     };
-    let state = base.with_run_lifecycle_service(Arc::new(lifecycle));
-    (state, observer_worker)
+    base.with_run_lifecycle_service(Arc::new(lifecycle))
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -1494,7 +1446,7 @@ ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assista
 ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"Financial analysis completed with the user workflow."},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}))])]).await;
 let inference=ProviderObservationsFixture::default();
 let model_endpoint=format!("{}/v1",gateway.base_url);
-let (app,observer_worker)=build_test_app_with_agent_bindings(binding_service, Arc::new(TestModelService{judgment_base_url:Some(model_endpoint.clone())}),Some(&inference));
+let app=build_test_app_with_agent_bindings(binding_service, Arc::new(TestModelService{judgment_base_url:Some(model_endpoint.clone())}),Some(&inference));
 
         let events = provider_sessionless_stream_collect(
             &app,
@@ -1518,8 +1470,6 @@ let (app,observer_worker)=build_test_app_with_agent_bindings(binding_service, Ar
                 .as_str()
                 .is_some_and(|content| content.contains("Financial analysis completed"))
         }));
-
-        assert_public_turn_observed(&observer_worker, "Financial analysis completed").await;
 
         let calls = calls.lock().await;
         assert!(
@@ -1584,7 +1534,7 @@ async fn multi_agent_binding_http_e2e_reports_exact_missing_binding_id() {
     )
     .await;
     let missing_binding_id = "ab_missing_financial_extension";
-    let (app, _observer_worker) = build_test_app_with_agent_bindings(
+    let app = build_test_app_with_agent_bindings(
         binding_service,
         Arc::new(TestModelService::default()),
         None,
@@ -3894,7 +3844,7 @@ async fn edge_batch_and_sequential_callbacks_preserve_usage_history_and_cleanup(
     )])
     .await;
     let inference = ProviderObservationsFixture::default();
-    let (app, observer, ledger) = build_test_app_with_observer(
+    let (app, ledger) = build_test_app_with_ledger(
         Arc::new(TestModelService {
             judgment_base_url: Some(format!("{}/v1", gateway.base_url)),
         }),
@@ -3974,7 +3924,6 @@ async fn edge_batch_and_sequential_callbacks_preserve_usage_history_and_cleanup(
     assert!(usage.len() >= 4);
     assert_eq!(usage.last().unwrap()["input_tokens"], 228);
     assert_eq!(usage.last().unwrap()["output_tokens"], 34);
-    assert_public_turn_observed(&observer, "Completed the file analysis.").await;
     let wire = gateway.requests.lock().await;
     let messages = wire.last().unwrap().body["messages"].as_array().unwrap();
     let first_batch = messages
@@ -4064,7 +4013,7 @@ async fn skill_tool_call_is_intercepted_without_edge_tool_request() {
                     ]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}})),
 ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"I used the skill instructions.","reasoning_content":"","tool_calls":[]},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}))])]).await;
     let inference = ProviderObservationsFixture::default();
-    let (app, observer_worker) = build_test_app_with_observer_and_skills(
+    let app = build_test_app_with_skills(
         Arc::new(TestModelService {
             judgment_base_url: Some(format!("{}/v1", gateway.base_url)),
         }),
@@ -4085,8 +4034,6 @@ ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assista
         find_events(&events, "tool_request").is_empty(),
         "intercepted skill should not fall through to edge tool execution"
     );
-
-    assert_public_turn_observed(&observer_worker, "I used the skill instructions.").await;
     let wire = gateway.requests.lock().await;
     let result = wire[1].body["messages"]
         .as_array()
@@ -4136,7 +4083,7 @@ async fn cli_thin_client_single_admission_completes_server_owned_multi_round_loo
                     ]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}})),
 ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"The server completed the skill round.","reasoning_content":"","tool_calls":[]},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}))])]).await;
     let inference = ProviderObservationsFixture::default();
-    let (app, observer_worker) = build_test_app_with_observer_and_skills(
+    let app = build_test_app_with_skills(
         Arc::new(TestModelService {
             judgment_base_url: Some(format!("{}/v1", gateway.base_url)),
         }),
@@ -4212,8 +4159,6 @@ ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assista
         "terminal must carry a bounded observation count: {:?}",
         terminals[0]
     );
-
-    assert_public_turn_observed(&observer_worker, "The server completed the skill round.").await;
     assert!(
         gateway.requests.lock().await[1].body["messages"]
             .as_array()
@@ -4243,7 +4188,7 @@ async fn unknown_skill_returns_error_without_edge_tool_request() {
                     ]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}})),
 ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"The skill was unavailable.","reasoning_content":"","tool_calls":[]},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}))])]).await;
     let inference = ProviderObservationsFixture::default();
-    let (app, observer_worker) = build_test_app_with_observer_and_skills(
+    let app = build_test_app_with_skills(
         Arc::new(TestModelService {
             judgment_base_url: Some(format!("{}/v1", gateway.base_url)),
         }),
@@ -4265,8 +4210,6 @@ ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assista
         find_events(&events, "tool_request").is_empty(),
         "unknown skill should fail in interception, not as an edge tool"
     );
-
-    assert_public_turn_observed(&observer_worker, "The skill was unavailable.").await;
     let wire = gateway.requests.lock().await;
     let result = wire[1].body["messages"]
         .as_array()
@@ -5568,124 +5511,6 @@ async fn client_disconnect_run_still_finalizes() {
     assert_eq!(gateway.requests.lock().await.len(), 1);
 }
 
-// ── Hook DB + Observer Persistence Tests ─────────────────────────────────────
-
-/// Ordinary answers reach the observer without writing a hook projection.
-#[tokio::test]
-async fn ordinary_answer_reaches_observer() {
-    let gateway = ProviderGateway::start(vec![ProviderScript::new("ordinary_answer_reaches_observer", |request| primary_request_for(request, "hello"), vec![ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"Hi there!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}))])]).await;
-    let inference = ProviderObservationsFixture::default();
-    let (app, observer_worker, _ledger) = build_test_app_with_observer(
-        Arc::new(TestModelService {
-            judgment_base_url: Some(format!("{}/v1", gateway.base_url)),
-        }),
-        Some(&inference),
-    );
-
-    let events = chat_stream_collect(
-        &app,
-        json!({
-            "message": "hello",
-            "execution_policy": {"turn_intent":"fixed_default", "skill_auto_route":"disabled"},
-        }),
-    )
-    .await;
-    assert!(!events.is_empty());
-
-    poll_until(
-        || {
-            let observer = observer_worker.clone();
-            async move { !observer.requests.lock().await.is_empty() }
-        },
-        5,
-    )
-    .await;
-
-    // Observer should have been called with messages.
-    let requests = observer_worker.requests.lock().await;
-    assert_eq!(requests.len(), 1, "observer fired once");
-    assert_eq!(requests[0].user_id, USER_ID);
-    assert!(
-        requests[0]
-            .messages
-            .iter()
-            .any(
-                |message| message.get("role").and_then(Value::as_str) == Some("user")
-                    && message.get("content").and_then(Value::as_str) == Some("hello")
-            )
-    );
-    assert!(
-        requests[0]
-            .messages
-            .iter()
-            .any(
-                |message| message.get("role").and_then(Value::as_str) == Some("assistant")
-                    && message.get("content").and_then(Value::as_str) == Some("Hi there!")
-            )
-    );
-    let text = find_events(&events, "text_delta")
-        .into_iter()
-        .map(|event| event["content"].as_str().unwrap())
-        .collect::<String>();
-    assert_eq!(text, "Hi there!");
-    assert_eq!(find_events(&events, "turn_complete").len(), 1);
-    gateway.assert_complete();
-    inference.assert_quiescent();
-    assert_eq!(inference.attempt_count(), 1);
-    assert_eq!(gateway.requests.lock().await.len(), 1);
-}
-
-/// Observer receives correct session_id and turn_count.
-#[tokio::test]
-async fn observer_fired_with_correct_metadata() {
-    let gateway = ProviderGateway::start(vec![ProviderScript::new("observer_fired_with_correct_metadata", |request| primary_request_for(request, "hello"), vec![ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"Hi!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}))])]).await;
-    let inference = ProviderObservationsFixture::default();
-    let (app, observer_worker, _ledger) = build_test_app_with_observer(
-        Arc::new(TestModelService {
-            judgment_base_url: Some(format!("{}/v1", gateway.base_url)),
-        }),
-        Some(&inference),
-    );
-
-    let events = chat_stream_collect(
-        &app,
-        json!({
-            "message": "hello",
-            "execution_policy": {"turn_intent":"fixed_default", "skill_auto_route":"disabled"},
-            "session_id": "obs-session-123",
-        }),
-    )
-    .await;
-    let session_info = events.iter().find(|e| e["type"] == "session_info");
-    let session_id = session_info.unwrap()["session_id"].as_str().unwrap();
-    assert_eq!(session_id, "obs-session-123");
-
-    let ow = observer_worker.clone();
-    poll_until(
-        || {
-            let ow = ow.clone();
-            async move { !ow.requests.lock().await.is_empty() }
-        },
-        5,
-    )
-    .await;
-
-    let requests = observer_worker.requests.lock().await;
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].session_id, "obs-session-123");
-    assert!(requests[0].turn_count >= 1, "at least one turn completed");
-    let text = find_events(&events, "text_delta")
-        .into_iter()
-        .map(|event| event["content"].as_str().unwrap())
-        .collect::<String>();
-    assert_eq!(text, "Hi!");
-    assert_eq!(find_events(&events, "turn_complete").len(), 1);
-    gateway.assert_complete();
-    inference.assert_quiescent();
-    assert_eq!(inference.attempt_count(), 1);
-    assert_eq!(gateway.requests.lock().await.len(), 1);
-}
-
 #[tokio::test]
 async fn edge_callbacks_and_approval_reach_the_same_provider_execution() {
     let cases = [
@@ -5777,7 +5602,7 @@ ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assista
 ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"","tool_calls":[tool_call("tc-guidance-r9", "read_file", json!({"path": "Cargo.toml"}))]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}})),
 ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"Done.","reasoning_content":"","tool_calls":[]},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}))])]).await;
     let inference = ProviderObservationsFixture::default();
-    let (app, _observer, _ledger) = build_test_app_with_observer(
+    let (app, _ledger) = build_test_app_with_ledger(
         Arc::new(TestModelService {
             judgment_base_url: Some(format!("{}/v1", gateway.base_url)),
         }),
@@ -5865,7 +5690,7 @@ ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assista
 ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"","tool_calls":[tool_call("tc-analysis-r4", "grep", json!({"pattern": "TODO", "path": "src/"}))]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}})),
 ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"Done reviewing.","reasoning_content":"","tool_calls":[]},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}))])]).await;
     let inference = ProviderObservationsFixture::default();
-    let (app, observer_worker, _ledger) = build_test_app_with_observer(
+    let (app, _ledger) = build_test_app_with_ledger(
         Arc::new(TestModelService {
             judgment_base_url: Some(format!("{}/v1", gateway.base_url)),
         }),
@@ -5933,8 +5758,6 @@ ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assista
             .any(|event| event["full_text"].as_str() == Some("Done reviewing.")),
         "the repeated investigation should reach its final answer"
     );
-
-    assert_public_turn_observed(&observer_worker, "Done reviewing.").await;
     let wire = gateway.requests.lock().await;
     let tool_result_count = wire.last().unwrap().body["messages"]
         .as_array()
@@ -5960,7 +5783,7 @@ async fn execution_budget_extends_web_agent_run_when_progress_is_real() {
 ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"","tool_calls":[tool_call("tc-budget-r2", "glob", json!({"pattern": "src/**/*.rs"}))]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}})),
 ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"Completed after exploratory extension.","reasoning_content":"","tool_calls":[]},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}))])]).await;
     let inference = ProviderObservationsFixture::default();
-    let (app, _observer, _ledger) = build_test_app_with_observer(
+    let (app, _ledger) = build_test_app_with_ledger(
         Arc::new(TestModelService {
             judgment_base_url: Some(format!("{}/v1", gateway.base_url)),
         }),
@@ -6031,7 +5854,7 @@ async fn execution_budget_hard_limit_stops_web_agent_run_even_with_progress() {
     let gateway=ProviderGateway::start(vec![ProviderScript::new("execution_budget_hard_limit_stops_web_agent_run_even_with_progress", |request| primary_request_for(request,"explore the codebase and investigate the root cause"), vec![ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"","tool_calls":[tool_call("tc-hard-limit-r1", "read_file", json!({"path": "src/lib.rs"}))]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}})),
 ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"","tool_calls":[tool_call("tc-hard-limit-r2", "glob", json!({"pattern": "src/**/*.rs"}))]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}))])]).await;
     let inference = ProviderObservationsFixture::default();
-    let (app, _observer, _ledger) = build_test_app_with_observer(
+    let (app, _ledger) = build_test_app_with_ledger(
         Arc::new(TestModelService {
             judgment_base_url: Some(format!("{}/v1", gateway.base_url)),
         }),
@@ -6148,7 +5971,7 @@ async fn web_agent_stream_preserves_failed_edge_statuses_in_tool_call_end() {
 ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"","tool_calls":[tool_call("tc-budget-fail-r2", "glob", json!({"pattern": "src/**/*.rs"}))]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}})),
 ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"Edge operations returned partial failure and denial.","reasoning_content":"","tool_calls":[]},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}))])]).await;
     let inference = ProviderObservationsFixture::default();
-    let (app, _observer, _ledger) = build_test_app_with_observer(
+    let (app, _ledger) = build_test_app_with_ledger(
         Arc::new(TestModelService {
             judgment_base_url: Some(format!("{}/v1", gateway.base_url)),
         }),
@@ -6223,7 +6046,7 @@ ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assista
 async fn context_meta_exposes_memory_signal_context_flag() {
     let gateway = ProviderGateway::start(vec![ProviderScript::new("context_meta_exposes_memory_signal_context_flag", |request| primary_request_for(request, "remember that I prefer dark mode"), vec![ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"Stored."},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}))])]).await;
     let inference = ProviderObservationsFixture::default();
-    let (app, _observer, _ledger) = build_test_app_with_observer(
+    let (app, _ledger) = build_test_app_with_ledger(
         Arc::new(TestModelService {
             judgment_base_url: Some(format!("{}/v1", gateway.base_url)),
         }),
@@ -6276,7 +6099,7 @@ async fn context_meta_exposes_memory_signal_context_flag() {
 async fn context_meta_exposes_builder_supplied_context_signals() {
     let gateway = ProviderGateway::start(vec![ProviderScript::new("context_meta_exposes_builder_supplied_context_signals", |request| primary_request_for(request, "remember that I prefer dark mode"), vec![ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"Stored."},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}))])]).await;
     let inference = ProviderObservationsFixture::default();
-    let (app, _observer, _ledger) = build_test_app_with_observer(
+    let (app, _ledger) = build_test_app_with_ledger(
         Arc::new(TestModelService {
             judgment_base_url: Some(format!("{}/v1", gateway.base_url)),
         }),

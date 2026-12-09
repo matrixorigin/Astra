@@ -321,8 +321,9 @@ const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
 // the other distinct actions with a complete workbench interaction.
 const TUI_MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("search", "Search remembered facts (needs a query)"),
-    ("stats", "Open memory statistics"),
-    ("health", "Open memory health"),
+    ("show", "Show a memory by its full ID"),
+    ("forget", "Delete a memory by its full ID"),
+    ("health", "Open memory statistics"),
     ("session", "Show memory for this session"),
 ];
 
@@ -539,7 +540,7 @@ pub static COMMANDS: &[CommandMeta] = &[
     // ── Tools and durable work ────────────────────────────────────────────
     CommandMeta::new(
         "/memory",
-        "Browse and search saved memories",
+        "Browse and manage saved memories",
         CommandGroup::Tools,
     )
     .with_subcommands(MEMORY_SUBCOMMANDS)
@@ -1137,7 +1138,7 @@ mod tests {
             .collect();
         assert_eq!(
             memory_subcommands,
-            vec!["search", "stats", "health", "session"]
+            vec!["search", "show", "forget", "health", "session"]
         );
 
         let skill = resolve_command_meta("/skill").expect("skill command");
