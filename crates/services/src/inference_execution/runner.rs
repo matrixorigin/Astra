@@ -1444,16 +1444,22 @@ pub async fn request_runner_cancellation(
     if authenticated_user_id != identity.user_id {
         return Err(ServiceError::conflict("Runner cancellation owner mismatch"));
     }
-    let mut tx = crate::cancellation_safe_db::CancellationSafeTransaction::begin(pool.get())
-        .await
-        .map_err(persistence)?;
     let session = identity
         .scope
         .session_id()
         .ok_or_else(|| ServiceError::invalid("Runner cancellation requires session scope"))?;
-    crate::storage::admit_session_event_write(&mut tx, session, authenticated_user_id, false)
+    let mut tx = crate::cancellation_safe_db::CancellationSafeTransaction::begin(pool.get())
         .await
         .map_err(persistence)?;
+    if let Err(error) =
+        crate::storage::admit_session_event_write(&mut tx, session, authenticated_user_id, false)
+            .await
+    {
+        if matches!(error, sqlx::Error::RowNotFound) {
+            tx.rollback().await.map_err(persistence)?;
+        }
+        return Err(persistence(error));
+    }
     let row = sqlx::query(
         "SELECT runner_grant_json FROM inference_provider_attempts
         WHERE user_id = ? AND attempt_id = ? FOR UPDATE",
@@ -1462,8 +1468,13 @@ pub async fn request_runner_cancellation(
     .bind(identity.attempt_id.as_str())
     .fetch_optional(&mut *tx)
     .await
-    .map_err(persistence)?
-    .ok_or_else(|| ServiceError::not_found("Runner cancellation attempt absent"))?;
+    .map_err(persistence)?;
+    let Some(row) = row else {
+        tx.rollback().await.map_err(persistence)?;
+        return Err(ServiceError::not_found(
+            "Runner cancellation attempt absent",
+        ));
+    };
     if decode_grant(&row)?.attempt != *identity {
         return Err(ServiceError::conflict(
             "Runner cancellation identity mismatch",

@@ -931,6 +931,71 @@ async fn device_admission_rechecks_original_login_before_pat_and_workspace_polic
 
 #[tokio::test]
 #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn cancellation_recovers_a_committed_admission_without_discarding_missing_attempt_connections()
+ {
+    use common::mysql_response_proxy::{Boundary, ResponseProxy, proxy_pool};
+
+    let (shared, mut settings) = common::setup_pool_and_settings().await;
+    let user = format!("device-cancel-{}", Uuid::new_v4());
+    let session = Uuid::new_v4().to_string();
+    let run = Uuid::new_v4().to_string();
+    let (connection, binding) = runner_fixture(&shared, &user).await;
+    native_run(&shared, &user, &session, &run, "synthetic-uc-session").await;
+    let (_, plan) = dispatch_plan(&user, &session, &run, &binding);
+    let identity = plan.grant().attempt.clone();
+
+    settings.db_pool_min_connections = 1;
+    settings.db_pool_max_connections = 1;
+    let single = astra_core::SharedPool::new(&settings).await.unwrap();
+    let connection_id = async {
+        sqlx::query_scalar::<_, String>("SELECT CAST(CONNECTION_ID() AS CHAR)")
+            .fetch_one(single.get())
+            .await
+            .unwrap()
+    };
+    let before = connection_id.await;
+    let error = request_runner_cancellation(&single, &user, &identity)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ServiceErrorKind::NotFound);
+    let after: String = sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS CHAR)")
+        .fetch_one(single.get())
+        .await
+        .unwrap();
+    assert_eq!(
+        before, after,
+        "acknowledged rollback must return the connection"
+    );
+
+    // Hold only the COMMIT response: the server has committed admission but
+    // the caller cannot know it. Dropping that caller must still allow the
+    // canonical cancellation to prevent an escaped provider start.
+    let proxy = ResponseProxy::start(settings.host.clone(), settings.port, Boundary::Commit).await;
+    let proxied = proxy_pool(&settings, proxy.port).await;
+    let admission =
+        tokio::spawn(async move { admit_runner_provider_attempt_dispatch(&proxied, &plan).await });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        proxy.gate.received.notified(),
+    )
+    .await
+    .expect("admission COMMIT response must reach the barrier");
+    admission.abort();
+    assert!(admission.await.unwrap_err().is_cancelled());
+    proxy.gate.release.notify_one();
+    request_runner_cancellation(&shared, &user, &identity)
+        .await
+        .unwrap();
+    let delivery = claim_runner_delivery_with_transport(&shared, &connection, &identity, true)
+        .await
+        .unwrap()
+        .expect("the Runner must receive the cancellation");
+    assert!(matches!(delivery.action, RunnerDeliveryAction::Cancel(_)));
+    cleanup(shared.get(), &user, &session, &run).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
 async fn device_attempt_has_one_run_owner_and_replayable_custody() {
     let (shared, settings) = common::setup_pool_and_settings().await;
     let user = format!("device-{}", Uuid::new_v4());

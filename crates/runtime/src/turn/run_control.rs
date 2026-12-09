@@ -10,6 +10,14 @@ pub(crate) const CANCELLATION_ORIGIN_LOOKUP_TIMEOUT: std::time::Duration =
 static RUNTIME_NOTIFICATION_NONCE: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| uuid::Uuid::now_v7().simple().to_string());
 
+/// Bound durable cancellation database work across independent sessions.
+pub(crate) fn cancellation_retry_global_capacity() -> &'static std::sync::Arc<tokio::sync::Semaphore>
+{
+    static CAPACITY: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    CAPACITY.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(32)))
+}
+
 /// Run status for cross-pod control polling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunControlStatus {

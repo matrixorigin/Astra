@@ -1,6 +1,9 @@
 //! Device custody is interpreted by the canonical provider collectors.
 use super::*;
-use std::sync::Arc;
+use std::{
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
 
 /// Request-local transport under an existing canonical Run. The database
 /// retains immutable grant/response evidence; this type owns no Run lease.
@@ -294,7 +297,12 @@ impl RunDeviceInference {
             let mut until = initial_deadline;
             loop {
                 match *readiness.borrow_and_update() {
-                    RunnerReadiness::Ready => break,
+                    RunnerReadiness::Ready => {
+                        // A committed terminal needs no cancellation, even if
+                        // reading its retained payload subsequently fails.
+                        cancellation.armed = false;
+                        break;
+                    }
                     RunnerReadiness::Unavailable => {
                         return Err(response_recovery_error(
                             astra_core::ErrorKind::ContractViolation,
@@ -684,6 +692,50 @@ struct DeviceCancellation {
     identity: astra_turn_types::runner_inference::RunnerInferenceAttemptIdentity,
     armed: bool,
 }
+
+async fn retry_device_cancellation<F, Fut>(
+    capacity: &tokio::sync::Semaphore,
+    stagger: Duration,
+    mut request: F,
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = astra_services::ServiceResult<()>>,
+{
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for delay in [
+            Duration::ZERO,
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+        ] {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay + stagger).await;
+            }
+            let Ok(permit) = capacity.acquire().await else {
+                return false;
+            };
+            let result = request().await;
+            drop(permit);
+            match result {
+                Ok(()) => return true,
+                Err(error)
+                    if matches!(
+                        error.kind,
+                        astra_services::ServiceErrorKind::NotFound
+                            | astra_services::ServiceErrorKind::Persistence
+                            | astra_services::ServiceErrorKind::Network
+                    ) => {}
+                Err(_) => return false,
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
 impl Drop for DeviceCancellation {
     fn drop(&mut self) {
         if !self.armed {
@@ -694,21 +746,29 @@ impl Drop for DeviceCancellation {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 // Admission may still be committing when the caller drops.
-                // Retry only this idempotent cancellation intent, never the
-                // provider operation, within a bounded settlement window.
-                let _=tokio::time::timeout(Duration::from_secs(10),async {
-                    for _ in 0..20 {
-                        let result=astra_services::inference_execution::runner::request_runner_cancellation(&pool,&identity.user_id,&identity).await;
-                        edges.notify_runner_inference(&identity.user_id,identity.binding.runner_id.as_str());
-                        match result {
-                            Ok(())=>break,
-                            Err(error) if matches!(error.kind,astra_services::ServiceErrorKind::NotFound|astra_services::ServiceErrorKind::Persistence|astra_services::ServiceErrorKind::Network)=>tokio::time::sleep(Duration::from_millis(250)).await,
-                            Err(_)=>break,
-                        }
-                    }
-                }).await;
-                // Failure does not prove no execution. The finite grant and
-                // canonical Run fence remain authoritative after this task.
+                // The shared cancellation budget is held only during SQL.
+                let capacity = crate::turn::run_control::cancellation_retry_global_capacity();
+                // Stable staggering prevents simultaneous failures from retrying
+                // in lockstep without delaying the first cancellation attempt.
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                identity.attempt_id.as_str().hash(&mut hash);
+                let stagger = Duration::from_millis(hash.finish() % 251);
+                if retry_device_cancellation(capacity, stagger, || {
+                    astra_services::inference_execution::runner::request_runner_cancellation(
+                        &pool,
+                        &identity.user_id,
+                        &identity,
+                    )
+                })
+                .await
+                {
+                    edges.notify_runner_inference(
+                        &identity.user_id,
+                        identity.binding.runner_id.as_str(),
+                    );
+                }
+                // An uncertain write remains subject to the existing Run fence
+                // and pool-scoped recovery, without speculative socket wakes.
             });
         }
     }
@@ -954,6 +1014,104 @@ fn partial(error: StreamCollectError) -> LlmCallResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_retries_late_admission_and_releases_capacity() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let capacity = tokio::sync::Semaphore::new(1);
+        let calls = AtomicUsize::new(0);
+        let started = tokio::time::Instant::now();
+        let result = retry_device_cancellation(&capacity, Duration::ZERO, || async {
+            assert_eq!(capacity.available_permits(), 0);
+            match calls.fetch_add(1, Ordering::Relaxed) {
+                0 => Err(astra_services::ServiceError::not_found("not committed yet")),
+                1 => Err(astra_services::ServiceError::new(
+                    astra_services::ServiceErrorKind::Network,
+                    "temporary failure",
+                )),
+                _ => Ok(()),
+            }
+        });
+        tokio::pin!(result);
+        tokio::select! {
+            _ = &mut result => panic!("the first failure must be retried"),
+            _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+        }
+        assert_eq!(
+            capacity.available_permits(),
+            1,
+            "backoff must not hold capacity"
+        );
+        assert!(result.await);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(started.elapsed(), Duration::from_millis(1500));
+
+        let calls = AtomicUsize::new(0);
+        assert!(
+            !retry_device_cancellation(&capacity, Duration::ZERO, || async {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Err(astra_services::ServiceError::conflict("invalid identity"))
+            })
+            .await
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        assert!(
+            !retry_device_cancellation(&capacity, Duration::ZERO, || std::future::pending()).await
+        );
+        assert_eq!(
+            capacity.available_permits(),
+            1,
+            "timeout must release capacity"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_device_cancellations_have_bounded_database_work() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        const SESSIONS: usize = 1000;
+        const CAPACITY: usize = 32;
+        let capacity = Arc::new(tokio::sync::Semaphore::new(CAPACITY));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut tasks = tokio::task::JoinSet::new();
+        for session in 0..SESSIONS {
+            let (capacity, active, peak, calls) = (
+                capacity.clone(),
+                active.clone(),
+                peak.clone(),
+                calls.clone(),
+            );
+            tasks.spawn(async move {
+                retry_device_cancellation(
+                    &capacity,
+                    Duration::from_millis(session as u64 % 251),
+                    || async {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(current, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Err(astra_services::ServiceError::not_found("not committed"))
+                    },
+                )
+                .await
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            assert!(!result.unwrap());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), SESSIONS * 5);
+        assert!(peak.load(Ordering::SeqCst) <= CAPACITY);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn read_only_device_admission_obeys_work_deadline_and_cancel() {
         use astra_core::ErrorKind;
