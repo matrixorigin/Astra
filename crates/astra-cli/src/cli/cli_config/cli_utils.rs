@@ -1244,7 +1244,7 @@ pub(crate) fn terminal_width_usize() -> usize {
         .max(20)
 }
 
-pub(crate) use astra_text_utils::str_preview::{prefix_chars, truncate_str};
+pub(crate) use astra_text_utils::str_preview::truncate_str;
 
 pub(crate) fn urlencoding(s: &str) -> String {
     astra_text_utils::url_component::encode_url_component(s)

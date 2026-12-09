@@ -3392,27 +3392,6 @@ mod resume_tests {
             state.config_version_id.as_deref(),
             Some(expected_version.as_str())
         );
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/memory/search"))
-            .and(wiremock::matchers::body_json(
-                serde_json::json!({"query": "restored config", "top_k": 5}),
-            ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let memory_api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
-        crate::cli::slash::slash_memory::handle_memory_domain_command(
-            "/memory",
-            "search restored config",
-            &memory_api,
-            &mut state,
-            Some("fixture-token"),
-        )
-        .await
-        .unwrap();
-        server.verify().await;
         assert_eq!(
             serde_json::to_value(
                 &state
@@ -3502,15 +3481,6 @@ mod resume_tests {
             .expect(1)
             .mount(&fresh_server)
             .await;
-        Mock::given(method("POST"))
-            .and(path("/memory/search"))
-            .and(wiremock::matchers::body_json(
-                serde_json::json!({"query":"fresh config","top_k":7}),
-            ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-            .expect(2)
-            .mount(&fresh_server)
-            .await;
         let mut fresh_config = astra_config::RuntimeConfig::load();
         fresh_config.explain.report_format =
             Some(astra_config::runtime_config::ExplainReportFormat::Text);
@@ -3582,15 +3552,6 @@ mod resume_tests {
                 .unwrap(),
                 serde_json::to_value(&fresh_config).unwrap()
             );
-            crate::cli::slash::slash_memory::handle_memory_domain_command(
-                "/memory",
-                "search fresh config",
-                &fresh_api,
-                &mut state,
-                Some("fixture-token"),
-            )
-            .await
-            .unwrap();
         }
         fresh_server.verify().await;
         assert_eq!(

@@ -32,7 +32,8 @@ separate in parentheses.
 
 `astra memory list` shows up to 20 recent records, newest first, with their
 full IDs. Use `--type` to select a memory type and `--limit` to request
-1–500 records. List and search hide internal session snapshots and report how many
+1–500 records. When a next cursor is shown, pass it with `--cursor` and the same
+filters to view the next page. List and search hide internal session snapshots and report how many
 were hidden in the returned results. Listing uses the authenticated Astra Server's `/memory/list`
 endpoint. Upgrade the Server when installing the CLI version with this
 endpoint.

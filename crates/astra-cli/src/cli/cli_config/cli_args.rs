@@ -577,6 +577,9 @@ pub(crate) struct MemoryListArgs {
     /// Maximum number of entries to print.
     #[arg(long, default_value_t = DEFAULT_MEMORY_LIST_LIMIT, value_parser = clap::value_parser!(u32).range(1..=500))]
     pub limit: u32,
+    /// Continue from the cursor returned by a previous list request.
+    #[arg(long)]
+    pub cursor: Option<String>,
 }
 
 #[derive(Args, Debug)]

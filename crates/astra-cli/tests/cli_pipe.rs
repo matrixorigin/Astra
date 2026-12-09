@@ -102,6 +102,75 @@ async fn memory_commands_report_full_details_and_search_failure_to_the_caller() 
 }
 
 #[tokio::test]
+async fn memory_list_can_continue_past_hidden_session_records() {
+    use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const CURSOR: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let server = MockServer::start().await;
+    let home = tempfile::tempdir().unwrap();
+    for (cursor, items, next_cursor) in [
+        (
+            None,
+            serde_json::json!([
+                {"memory_id":"session-1","content":"[@session/active] internal"},
+                {"memory_id":"session-2","content":"[@session/active] internal"}
+            ]),
+            Some(CURSOR),
+        ),
+        (
+            Some(CURSOR),
+            serde_json::json!([{"memory_id":"older-memory","memory_type":"working","content":"older user memory"}]),
+            None,
+        ),
+    ] {
+        let mut mock = Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .and(query_param("limit", "2"))
+            .and(query_param("memory_type", "working"));
+        mock = match cursor {
+            Some(cursor) => mock.and(query_param("cursor", cursor)),
+            None => mock.and(query_param_is_missing("cursor")),
+        };
+        mock.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items":items,"next_cursor":next_cursor
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    }
+
+    for cursor in [None, Some(CURSOR)] {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
+        cmd.env_clear()
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("ASTRA_API_URL", server.uri())
+            .env("ASTRA_ACCESS_TOKEN", "fixture-token")
+            .env("TOKIO_WORKER_THREADS", "2")
+            .kill_on_drop(true)
+            .args(["memory", "list", "--type", "working", "--limit", "2"]);
+        if let Some(cursor) = cursor {
+            cmd.args(["--cursor", cursor]);
+        }
+        let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+            .await
+            .expect("memory list timed out")
+            .unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8_lossy(&output.stderr);
+        if cursor.is_none() {
+            assert!(text.contains("2 session entries hidden"), "{text}");
+            assert!(text.contains(CURSOR), "{text}");
+        } else {
+            assert!(text.contains("older user memory"), "{text}");
+            assert!(!text.contains("More memories"), "{text}");
+        }
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn session_status_uses_the_chat_bearer_and_reports_the_observed_state() {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};

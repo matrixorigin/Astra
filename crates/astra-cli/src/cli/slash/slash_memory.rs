@@ -1,10 +1,5 @@
 use crate::cli::surface::health_status_surface::health_status_icon;
-use crate::cli::{
-    cli_config::cli_utils::{map_thin_err, prefix_chars, print_json_or_raw},
-    session::session_runtime,
-    session::session_state::SessionState,
-    theme,
-};
+use crate::cli::{cli_config::cli_utils::map_thin_err, session::session_runtime};
 use astra_runtime::prompts;
 use astra_services::session_artifact_store::SessionArtifactStore;
 use crossterm::style::Stylize;
@@ -12,18 +7,7 @@ use crossterm::style::Stylize;
 pub(crate) const MEMORY_BROWSE_QUERY: &str = "memory knowledge fact preference plan task note";
 pub(crate) const MEMORY_BROWSE_TOP_K: usize = 50;
 pub(crate) const MEMORY_STATS_TOP_K: usize = 200;
-const MEMORY_DISMISS_TOP_K: usize = 3;
 const SESSION_MEMORY_STATUS_TAIL_LIMIT: usize = 128;
-
-const SECTION_NAMES: &[&str] = &[
-    "Active Goals",
-    "Pending Todos",
-    "Completed",
-    "L0 Critical",
-    "L1 Important",
-    "L2 Contextual",
-    "Learnings",
-];
 
 const SECTION_DISPLAY_NAMES: &[(&str, &str)] = &[
     ("Active Goals", "🎯 Active Goals"),
@@ -73,27 +57,6 @@ pub(crate) struct SessionMemorySurfaceStatus {
     pub(crate) stable_memory_epoch: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DismissCandidate {
-    memory_id: String,
-    preview: String,
-}
-
-fn parse_memory_forget_args(input: &str) -> Result<(String, String), String> {
-    let mut parts = input.splitn(2, "--reason");
-    let memory_id = parts.next().unwrap_or("").trim().to_string();
-    if memory_id.is_empty() {
-        return Err("usage: /memory forget <memory_id> [--reason TEXT]".to_string());
-    }
-    let reason = parts
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| "user requested /memory forget".to_string());
-    Ok((memory_id, reason))
-}
-
 fn confirmed_memory_purge_notice(body: &str, memory_id: &str) -> Result<String, String> {
     let receipt: serde_json::Value = serde_json::from_str(body)
         .map_err(|error| format!("Purge returned an invalid receipt: {error}"))?;
@@ -131,14 +94,21 @@ pub(crate) async fn execute_memory_command(
     match command.unwrap_or(MemorySubcommand::List(MemoryListArgs {
         memory_type: None,
         limit: DEFAULT_MEMORY_LIST_LIMIT,
+        cursor: None,
     })) {
         MemorySubcommand::List(args) => {
             #[derive(serde::Deserialize)]
             struct MemoryPage {
                 items: Vec<serde_json::Value>,
+                next_cursor: Option<String>,
             }
             let body = api
-                .get_memory_list_text(token, args.limit, args.memory_type.as_deref())
+                .get_memory_list_text(
+                    token,
+                    args.limit,
+                    args.memory_type.as_deref(),
+                    args.cursor.as_deref(),
+                )
                 .await
                 .map_err(|e| format!("Memory list failed: {}", map_thin_err(e)))?;
             let page: MemoryPage = serde_json::from_str(&body)
@@ -147,6 +117,11 @@ pub(crate) async fn execute_memory_command(
                 "{}",
                 format_visible_memories(&page.items, "No memories found.")?
             );
+            if let Some(cursor) = page.next_cursor {
+                eprintln!(
+                    "  More memories: rerun `astra memory list` with --cursor {cursor} and the same filters."
+                );
+            }
         }
         MemorySubcommand::Show(args) => {
             let path = astra_thin_client::paths::memory_expand(&args.memory_id)
@@ -197,602 +172,6 @@ pub(crate) async fn execute_memory_command(
         }
     }
     Ok(())
-}
-
-pub(crate) async fn handle_memory_domain_command(
-    cmd: &str,
-    arg: &str,
-    api: &astra_thin_client::ThinClient,
-    state: &mut SessionState,
-    token: Option<&str>,
-) -> Result<(), String> {
-    match cmd {
-        // ═══════════════════════════════════════════ Memory Commands ════
-        "/memory" => {
-            let Some(tok) = token else {
-                eprintln!("{}", "  Not logged in. Use /login.".yellow());
-                return Ok(());
-            };
-            let subcmd = arg.split_whitespace().next().unwrap_or("list");
-            let sub_arg = arg.strip_prefix(subcmd).unwrap_or("").trim();
-            match subcmd {
-                "session" => {
-                    let Some(session_id) = state.session_id.as_deref() else {
-                        eprintln!("  {}", "No active session yet.".yellow());
-                        return Ok(());
-                    };
-                    match load_current_session_memory(api, tok, session_id).await {
-                        Ok(record) => {
-                            let body = record
-                                .as_ref()
-                                .map(|memory| memory.body.as_str())
-                                .unwrap_or_default();
-                            let summary =
-                                record.as_ref().and_then(|memory| memory.summary.as_deref());
-                            let hint = latest_session_memory_status_hint(session_id);
-                            let status = session_memory_surface_status(session_id, record.as_ref());
-                            let out = format_session_memory_response(
-                                summary,
-                                body,
-                                Some(session_id),
-                                hint.as_ref().map(|h| h.summary.as_str()),
-                                Some(&status),
-                            );
-                            stdout_println!("{out}");
-                        }
-                        Err(error) => {
-                            eprintln!("  {} {}", theme::icon_err(), error.red());
-                        }
-                    }
-                }
-                "search" => {
-                    search_memories(
-                        api,
-                        tok,
-                        sub_arg,
-                        state.runtime_config.memory.retrieval_top_k,
-                    )
-                    .await?;
-                }
-                _ if sub_arg.is_empty() && (subcmd == "list" || subcmd == "ls") => {
-                    let payload = serde_json::json!({
-                        "query": MEMORY_BROWSE_QUERY,
-                        "top_k": MEMORY_BROWSE_TOP_K,
-                    });
-                    match api.post_memory_search_json(tok, &payload).await {
-                        Ok(r) if r.status().is_success() => {
-                            let body = r.text().await.unwrap_or_default();
-                            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&body) {
-                                if arr.is_empty() {
-                                    eprintln!("  {}", "No memories stored yet.".dim());
-                                } else {
-                                    render_memory_list(&arr);
-                                }
-                            } else {
-                                print_json_or_raw(&body);
-                            }
-                        }
-                        Ok(r) => {
-                            let status = r.status();
-                            let body = r.text().await.unwrap_or_default();
-                            eprintln!(
-                                "  ✗ Memory list failed: {}",
-                                crate::cli::cli_config::cli_utils::read_api_error(
-                                    status.as_u16(),
-                                    &body
-                                )
-                                .red()
-                            );
-                        }
-                        Err(e) => eprintln!("{}", format!("  ✗ Unreachable: {e}").red()),
-                    }
-                }
-                "dismiss" if !sub_arg.is_empty() => {
-                    // If arg looks like a memory ID, dismiss directly.
-                    // Otherwise search and confirm interactively.
-                    if sub_arg.contains("mem-")
-                        || (sub_arg.len() < 64 && sub_arg.contains('-') && !sub_arg.contains(' '))
-                    {
-                        let memory_id = sub_arg.trim().to_string();
-                        eprintln!(
-                            "  {} Dismissing {}",
-                            "⋯".dim(),
-                            prefix_chars(&memory_id, 8).dim()
-                        );
-                        match crate::edge_tools::memoria::memoria_feedback(
-                            &memory_id,
-                            "irrelevant",
-                            Some("user /memory dismiss"),
-                        )
-                        .await
-                        {
-                            Ok(_) => {
-                                eprintln!(
-                                    "  {} dismissed: {}",
-                                    theme::icon_ok(),
-                                    prefix_chars(&memory_id, 8).dim()
-                                );
-                            }
-                            Err(error) => {
-                                eprintln!(
-                                    "  {} failed to dismiss {}: {error}",
-                                    theme::icon_err(),
-                                    prefix_chars(&memory_id, 8).dim()
-                                );
-                            }
-                        }
-                        return Ok(());
-                    }
-                    // Search-based dismiss with interactive confirmation
-                    let payload = serde_json::json!({
-                        "query": sub_arg,
-                        "top_k": MEMORY_DISMISS_TOP_K,
-                    });
-                    match api.post_memory_search_json(tok, &payload).await {
-                        Ok(r) if r.status().is_success() => {
-                            let body = r.text().await.unwrap_or_default();
-                            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&body) {
-                                let candidates = collect_dismiss_candidates(&arr);
-                                if candidates.is_empty() {
-                                    eprintln!(
-                                        "  {}",
-                                        "No matching non-session memories to dismiss.".dim()
-                                    );
-                                } else {
-                                    use std::io::{IsTerminal, Write};
-
-                                    // Bail out *before* rendering candidates so
-                                    // scripted/CI runs don't see a misleading
-                                    // "we're about to dismiss these" preview
-                                    // followed by a refusal at the bottom.
-                                    if !std::io::stdin().is_terminal() {
-                                        eprintln!(
-                                            "  {} {}",
-                                            theme::icon_warn(),
-                                            "Cannot confirm /memory dismiss in non-interactive mode."
-                                                .yellow()
-                                        );
-                                        return Ok(());
-                                    }
-
-                                    eprintln!();
-                                    eprintln!(
-                                        "  {} Dismiss the following memor{}?",
-                                        theme::icon_warn(),
-                                        if candidates.len() == 1 { "y" } else { "ies" }
-                                    );
-                                    for candidate in &candidates {
-                                        eprintln!(
-                                            "    • {}  {}",
-                                            candidate.preview,
-                                            prefix_chars(&candidate.memory_id, 8).dim()
-                                        );
-                                    }
-                                    eprint!("  Confirm [y/N]: ");
-                                    let _ = std::io::stderr().flush();
-                                    let mut answer = String::new();
-                                    if std::io::stdin().read_line(&mut answer).is_err()
-                                        || !answer.trim().eq_ignore_ascii_case("y")
-                                    {
-                                        eprintln!("  {}", "Cancelled.".dim());
-                                        return Ok(());
-                                    }
-                                    let mut dismissed = 0u32;
-                                    let mut failed = 0u32;
-                                    for candidate in candidates {
-                                        match crate::edge_tools::memoria::memoria_feedback(
-                                            &candidate.memory_id,
-                                            "irrelevant",
-                                            Some("user /memory dismiss"),
-                                        )
-                                        .await
-                                        {
-                                            Ok(_) => {
-                                                eprintln!(
-                                                    "  {} dismissed: {}",
-                                                    theme::icon_ok(),
-                                                    candidate.preview
-                                                );
-                                                dismissed += 1;
-                                            }
-                                            Err(error) => {
-                                                eprintln!(
-                                                    "  {} failed to dismiss {}: {error}",
-                                                    theme::icon_err(),
-                                                    candidate.preview
-                                                );
-                                                failed += 1;
-                                            }
-                                        }
-                                    }
-                                    if dismissed > 0 {
-                                        eprintln!(
-                                            "  {} memories dismissed (retrieval score lowered)",
-                                            dismissed.to_string().magenta()
-                                        );
-                                    }
-                                    if failed > 0 {
-                                        eprintln!(
-                                            "  {} dismiss operation{} failed",
-                                            failed.to_string().yellow(),
-                                            if failed == 1 { "" } else { "s" }
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Ok(r) => {
-                            let status = r.status();
-                            let body = r.text().await.unwrap_or_default();
-                            eprintln!(
-                                "  ✗ Search failed: {}",
-                                crate::cli::cli_config::cli_utils::read_api_error(
-                                    status.as_u16(),
-                                    &body
-                                )
-                                .red()
-                            );
-                        }
-                        Err(e) => eprintln!("{}", format!("  ✗ Unreachable: {e}").red()),
-                    }
-                }
-                // ─── Show one memory by id ──────────────────────
-                "show" if !sub_arg.is_empty() => {
-                    let memory_id = sub_arg.trim();
-                    match crate::edge_tools::memoria::memoria_show(memory_id).await {
-                        Ok(body) => print_memory_detail(&body),
-                        Err(e) => eprintln!("{}", format!("  ✗ Show failed: {e}").red()),
-                    }
-                }
-                // ─── Hard-delete one memory by id ──────────────────
-                "forget" if !sub_arg.is_empty() => {
-                    // Grammar: "forget <id> --reason TEXT"
-                    let (memory_id, reason) = match parse_memory_forget_args(sub_arg) {
-                        Ok(parsed) => parsed,
-                        Err(msg) => {
-                            eprintln!(
-                                "  {}",
-                                format!("Could not parse {sub_arg:?}. {msg}").yellow()
-                            );
-                            return Ok(());
-                        }
-                    };
-                    let body =
-                        serde_json::json!({"memory_ids": [memory_id.clone()], "reason": reason});
-                    match crate::edge_tools::memoria::memoria_purge(&body).await {
-                        Ok(receipt) => match confirmed_memory_purge_notice(&receipt, &memory_id) {
-                            Ok(message) => {
-                                eprintln!("  {} {}", theme::icon_ok(), message.magenta());
-                            }
-                            Err(message) => eprintln!("  {}", message.yellow()),
-                        },
-                        Err(e) => eprintln!("{}", format!("  ✗ Purge failed: {e}").red()),
-                    }
-                }
-                // ─── Cloud: Snapshots ──────────────────────────────
-                "snapshot" => {
-                    let name = if sub_arg.is_empty() {
-                        format!("snap_{}", chrono::Utc::now().format("%Y%m%d_%H%M%S"))
-                    } else {
-                        sub_arg.to_string()
-                    };
-                    match crate::edge_tools::memoria::memoria_snapshot_create(&name).await {
-                        Ok(_) => {
-                            eprintln!(
-                                "  {} Snapshot '{}' created",
-                                theme::icon_ok(),
-                                name.magenta()
-                            )
-                        }
-                        Err(e) => eprintln!("  {} Snapshot failed: {e}", theme::icon_err()),
-                    }
-                }
-                "rollback" if !sub_arg.is_empty() => {
-                    match crate::edge_tools::memoria::memoria_snapshot_rollback(sub_arg).await {
-                        Ok(_) => {
-                            eprintln!(
-                                "  {} Rolled back to '{}'",
-                                theme::icon_ok(),
-                                sub_arg.magenta()
-                            )
-                        }
-                        Err(e) => eprintln!("  {} Rollback failed: {e}", theme::icon_err()),
-                    }
-                }
-                "snapshots" => match crate::edge_tools::memoria::memoria_snapshots_list().await {
-                    Ok(body) => print_snapshots_list(&body),
-                    Err(e) => eprintln!("  {} {e}", theme::icon_err()),
-                },
-                // ─── Cloud: Branches ──────────────────────────────
-                "branch" if !sub_arg.is_empty() => {
-                    match crate::edge_tools::memoria::memoria_branch_create(sub_arg).await {
-                        Ok(_) => {
-                            eprintln!(
-                                "  {} Branch '{}' created",
-                                theme::icon_ok(),
-                                sub_arg.magenta()
-                            )
-                        }
-                        Err(e) => eprintln!("  {} Branch failed: {e}", theme::icon_err()),
-                    }
-                }
-                "checkout" if !sub_arg.is_empty() => {
-                    match crate::edge_tools::memoria::memoria_branch_checkout(sub_arg).await {
-                        Ok(_) => eprintln!(
-                            "  {} Switched to branch '{}'",
-                            theme::icon_ok(),
-                            sub_arg.magenta()
-                        ),
-                        Err(e) => eprintln!("  {} Checkout failed: {e}", theme::icon_err()),
-                    }
-                }
-                "merge" if !sub_arg.is_empty() => {
-                    match crate::edge_tools::memoria::memoria_branch_merge(sub_arg).await {
-                        Ok(_) => {
-                            eprintln!(
-                                "  {} Branch '{}' merged",
-                                theme::icon_ok(),
-                                sub_arg.magenta()
-                            )
-                        }
-                        Err(e) => eprintln!("  {} Merge failed: {e}", theme::icon_err()),
-                    }
-                }
-                "diff" if !sub_arg.is_empty() => {
-                    // Try branch diff first; fall back to snapshot diff on 404.
-                    match crate::edge_tools::memoria::memoria_branch_diff(sub_arg).await {
-                        Ok(body) => print_memory_diff(&body, sub_arg),
-                        Err(branch_err) => {
-                            match crate::edge_tools::memoria::memoria_snapshot_diff(sub_arg).await {
-                                Ok(body) => print_memory_diff(&body, sub_arg),
-                                Err(_) => eprintln!(
-                                    "  {} diff failed (branch: {branch_err})",
-                                    theme::icon_err()
-                                ),
-                            }
-                        }
-                    }
-                }
-                "branches" => match crate::edge_tools::memoria::memoria_branches_list().await {
-                    Ok(body) => print_branches_list(&body),
-                    Err(e) => eprintln!("  {} {e}", theme::icon_err()),
-                },
-                // ─── Cloud: Analysis ─────────────────────────────
-                "reflect" => {
-                    eprintln!("  {} Analyzing memory patterns...", "⋯".dim());
-                    match crate::edge_tools::memoria::memoria_reflect().await {
-                        Ok(body) => print_reflect_result(&body),
-                        Err(e) => eprintln!("  {} {e}", theme::icon_err()),
-                    }
-                }
-                "health" => match crate::edge_tools::memoria::memoria_health().await {
-                    Ok(body) => print_health_status(&body),
-                    Err(e) => eprintln!("  {} {e}", theme::icon_err()),
-                },
-                // ─── Edit a session memory section ───────────────
-                "edit" => {
-                    if sub_arg.is_empty() || !SECTION_NAMES.contains(&sub_arg) {
-                        eprintln!("  {} /memory edit <section>", "Usage:".dim());
-                        eprintln!("  Sections: {}", SECTION_NAMES.join(" | "));
-                        return Ok(());
-                    }
-                    let section = sub_arg;
-                    let Some(session_id) = state.session_id.as_deref() else {
-                        eprintln!("  {}", "No active session yet.".yellow());
-                        return Ok(());
-                    };
-                    // 1. Retrieve current session memory
-                    let current_record =
-                        match load_current_session_memory(api, tok, session_id).await {
-                            Ok(record) => record,
-                            Err(e) => {
-                                eprintln!("  {} {e}", theme::icon_err());
-                                return Ok(());
-                            }
-                        };
-                    let (current_memory_id, current_body) = current_record
-                        .map(|record| (Some(record.memory_id), record.body))
-                        .unwrap_or((None, String::new()));
-                    // 2. Open $EDITOR with current section content
-                    let current_section =
-                        extract_md_section(&current_body, section).unwrap_or_default();
-                    let mut tmp = match tempfile::Builder::new()
-                        .prefix(&format!(
-                            "astra_memory_edit_{}_",
-                            section.replace(' ', "_").to_lowercase()
-                        ))
-                        .suffix(".md")
-                        .rand_bytes(6)
-                        .tempfile_in(std::env::temp_dir())
-                    {
-                        Ok(tmp) => tmp,
-                        Err(e) => {
-                            eprintln!("  {} Failed to create temp file: {e}", theme::icon_err());
-                            return Ok(());
-                        }
-                    };
-                    if let Err(e) =
-                        std::io::Write::write_all(tmp.as_file_mut(), current_section.as_bytes())
-                    {
-                        eprintln!("  {} Failed to seed temp file: {e}", theme::icon_err());
-                        return Ok(());
-                    }
-                    if let Err(e) = tmp.as_file().sync_all() {
-                        eprintln!("  {} Failed to flush temp file: {e}", theme::icon_err());
-                        return Ok(());
-                    }
-                    let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
-                    match std::process::Command::new(&editor).arg(tmp.path()).status() {
-                        Ok(s) if s.success() => {}
-                        _ => {
-                            eprintln!("  {} Editor exited with error", theme::icon_err());
-                            return Ok(());
-                        }
-                    }
-                    // 3. Read edited content and store back
-                    let new_content = match std::fs::read_to_string(tmp.path()) {
-                        Ok(content) => content,
-                        Err(e) => {
-                            eprintln!("  {} Failed to read edited content: {e}", theme::icon_err());
-                            return Ok(());
-                        }
-                    };
-                    if normalize_section_content(&new_content)
-                        == normalize_section_content(&current_section)
-                    {
-                        eprintln!("  {} No changes for section {section:?}.", "⋯".dim());
-                        return Ok(());
-                    }
-                    let updated = replace_md_section(&current_body, section, &new_content);
-                    match store_current_session_memory(
-                        api,
-                        tok,
-                        session_id,
-                        current_memory_id.as_deref(),
-                        &updated,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            eprintln!("  {} Section {section:?} updated.", theme::icon_ok())
-                        }
-                        Err(e) => eprintln!("  {} {e}", theme::icon_err()),
-                    }
-                }
-
-                "stats" => {
-                    let payload = serde_json::json!({
-                        "query": MEMORY_BROWSE_QUERY,
-                        "top_k": MEMORY_STATS_TOP_K,
-                    });
-                    match api.post_memory_search_json(tok, &payload).await {
-                        Ok(r) if r.status().is_success() => {
-                            let body = r.text().await.unwrap_or_default();
-                            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&body) {
-                                render_memory_stats(&arr);
-                            } else {
-                                print_json_or_raw(&body);
-                            }
-                        }
-                        Ok(r) => {
-                            let status = r.status();
-                            let body = r.text().await.unwrap_or_default();
-                            eprintln!(
-                                "  ✗ Stats failed: {}",
-                                crate::cli::cli_config::cli_utils::read_api_error(
-                                    status.as_u16(),
-                                    &body
-                                )
-                                .red()
-                            );
-                        }
-                        Err(e) => eprintln!("{}", format!("  ✗ Unreachable: {e}").red()),
-                    }
-                }
-
-                _ => {
-                    print_memory_usage();
-                }
-            }
-        }
-
-        _ => unreachable!("unexpected memory-domain command: {cmd}"),
-    }
-
-    Ok(())
-}
-
-fn print_memory_usage() {
-    eprintln!("  {} /memory <subcommand>", "Usage:".dim());
-    eprintln!();
-    eprintln!("  {}", "Mental model".dim());
-    eprintln!(
-        "  {}",
-        "    session      Current conversation state; auto-extracted and short-lived".dim()
-    );
-    eprintln!(
-        "  {}",
-        "    repository   Durable cross-session memories shown by list/search".dim()
-    );
-    eprintln!(
-        "  {}",
-        "    retrieved    Memories selected for the current prompt; inspect in /context".dim()
-    );
-    eprintln!();
-    eprintln!("  {}", "View & Search".dim());
-    eprintln!(
-        "  {}",
-        "    list                  List memories grouped by type".dim()
-    );
-    eprintln!("  {}", "    search <query>        Search by content".dim());
-    eprintln!(
-        "  {}",
-        "    show <id>             Inspect one memory in detail".dim()
-    );
-    eprintln!(
-        "  {}",
-        "    stats                 Count memories by type".dim()
-    );
-    eprintln!();
-    eprintln!("  {}", "Session".dim());
-    eprintln!(
-        "  {}",
-        "    session               Show current session memory".dim()
-    );
-    eprintln!(
-        "  {}",
-        "    edit <section>        Edit a session memory section".dim()
-    );
-    eprintln!();
-    eprintln!("  {}", "Clean up".dim());
-    eprintln!(
-        "  {}",
-        "    forget <id> [--reason] Permanently delete a memory".dim()
-    );
-    eprintln!(
-        "  {}",
-        "    dismiss <id|query>    Mark memories as irrelevant".dim()
-    );
-    eprintln!();
-    eprintln!("  {}", "Snapshots".dim());
-    eprintln!(
-        "  {}",
-        "    snapshot [name]       Create a memory checkpoint".dim()
-    );
-    eprintln!(
-        "  {}",
-        "    rollback <name>       Restore to a checkpoint".dim()
-    );
-    eprintln!(
-        "  {}",
-        "    snapshots             List all checkpoints".dim()
-    );
-    eprintln!();
-    eprintln!("  {}", "Branches".dim());
-    eprintln!(
-        "  {}",
-        "    branch <name>         Create experiment branch".dim()
-    );
-    eprintln!("  {}", "    checkout <name>       Switch to a branch".dim());
-    eprintln!(
-        "  {}",
-        "    merge <name>          Merge branch back into main".dim()
-    );
-    eprintln!(
-        "  {}",
-        "    diff <name>           Preview branch changes".dim()
-    );
-    eprintln!("  {}", "    branches              List all branches".dim());
-    eprintln!();
-    eprintln!("  {}", "Analysis".dim());
-    eprintln!(
-        "  {}",
-        "    reflect               Analyze memory patterns".dim()
-    );
-    eprintln!(
-        "  {}",
-        "    health                Memory hygiene status".dim()
-    );
 }
 
 pub(crate) fn format_session_memory_response(
@@ -1370,166 +749,11 @@ pub(crate) async fn load_current_session_memory_body_with_profile(
         .map(|record| record.body)
 }
 
-async fn store_current_session_memory(
-    api: &astra_thin_client::ThinClient,
-    token: &str,
-    session_id: &str,
-    memory_id: Option<&str>,
-    body: &str,
-) -> Result<(), String> {
-    let canonical_body =
-        astra_runtime::session_memory::runner::canonicalize_session_memory_markdown(
-            session_id,
-            body,
-            0,
-            &astra_turn_types::session_facts::SessionFacts::default(),
-        );
-    astra_runtime::session_memory::runner::persist_local_session_memory_artifact(
-        session_id,
-        &canonical_body,
-    )
-    .map_err(|error| format!("current session memory write failed: {error}"))?;
-    update_manual_session_memory_sync_metadata(session_id, "memoria_pending", None)
-        .map_err(|error| format!("current session memory metadata write failed: {error}"))?;
-    let encoded = astra_runtime::session_memory::runner::encode_session_memory_entry(
-        session_id,
-        &canonical_body,
-    );
-    let remote_memory_id = memory_id.filter(|memory_id| *memory_id != "local-session-memory");
-    if let Some(memory_id) = remote_memory_id {
-        let path = format!("/memory/{memory_id}/correct");
-        let payload = serde_json::json!({
-            "new_content": encoded,
-            "reason": "manual /memory edit",
-        });
-        api.put_bearer_path_json_text(token, &path, &payload)
-            .await
-            .map_err(|error| {
-                if let Err(write_error) = update_manual_session_memory_sync_metadata(
-                    session_id,
-                    "memoria_failed",
-                    Some(&error.to_string()),
-                ) {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        error = %write_error,
-                        "failed to persist manual session-memory sync failure metadata"
-                    );
-                }
-                format!("current session memory updated locally but cloud sync failed: {error}")
-            })?;
-        update_manual_session_memory_sync_metadata(session_id, "memoria_synced", None)?;
-        return Ok(());
-    }
-
-    let payload = serde_json::json!({
-        "content": encoded,
-        "memory_type": astra_runtime::session_memory::runner::SESSION_MEMORY_MEMORIA_TYPE,
-        "session_id": session_id,
-    });
-    let response = api
-        .post_memory_store_json(token, &payload)
-        .await
-        .map_err(|error| {
-            if let Err(write_error) = update_manual_session_memory_sync_metadata(
-                session_id,
-                "memoria_failed",
-                Some(&error.to_string()),
-            ) {
-                tracing::warn!(
-                    session_id = %session_id,
-                    error = %write_error,
-                    "failed to persist manual session-memory sync failure metadata"
-                );
-            }
-            format!("current session memory updated locally but cloud sync failed: {error}")
-        })?;
-    if response.status().is_success() {
-        update_manual_session_memory_sync_metadata(session_id, "memoria_synced", None)?;
-        Ok(())
-    } else {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        if let Err(write_error) = update_manual_session_memory_sync_metadata(
-            session_id,
-            "memoria_failed",
-            Some(body.trim()),
-        ) {
-            tracing::warn!(
-                session_id = %session_id,
-                error = %write_error,
-                "failed to persist manual session-memory sync failure metadata"
-            );
-        }
-        Err(format!(
-            "current session memory updated locally but cloud sync failed ({status}): {}",
-            body.trim()
-        ))
-    }
-}
-
-fn update_manual_session_memory_sync_metadata(
-    session_id: &str,
-    status: &str,
-    detail: Option<&str>,
-) -> Result<(), String> {
-    let mut metadata =
-        astra_runtime::session_memory::runner::load_local_session_memory_metadata(session_id)
-            .unwrap_or_default();
-    metadata.session_id = session_id.to_string();
-    if metadata.current_snapshot_source.as_deref() != Some("manual_edit") {
-        metadata.current_snapshot_source = Some("manual_edit".to_string());
-    }
-    if metadata.last_extraction_source.as_deref() != Some("manual_edit") {
-        metadata.last_extraction_source = Some("manual_edit".to_string());
-    }
-    metadata.last_remote_sync_status = Some(status.to_string());
-    metadata.last_remote_sync_at = Some(chrono::Utc::now().to_rfc3339());
-    metadata.last_remote_sync_detail = detail
-        .map(str::trim)
-        .filter(|detail| !detail.is_empty())
-        .map(str::to_string);
-    astra_runtime::session_memory::runner::persist_local_session_memory_metadata(
-        session_id, &metadata,
-    )
-}
-
 /// Extract a `## SectionName` block from a markdown string.
 /// Returns content between the header and the next `##` header (exclusive).
 fn extract_md_section(md: &str, section_name: &str) -> Option<String> {
-    let (_, content_start, section_end) = find_md_section_bounds(md, section_name)?;
+    let (content_start, section_end) = find_md_section_bounds(md, section_name)?;
     sanitize_md_section_content(&md[content_start..section_end])
-}
-
-/// Replace (or append) a `## SectionName` block in a markdown string.
-/// If the section exists its content is replaced; otherwise the section is appended.
-/// Pure function — no I/O.
-pub(crate) fn replace_md_section(md: &str, section_name: &str, new_content: &str) -> String {
-    let normalized = normalize_section_content(new_content);
-    if let Some((_, content_start, section_end)) = find_md_section_bounds(md, section_name) {
-        format!(
-            "{}{}{}",
-            &md[..content_start],
-            normalized,
-            &md[section_end..]
-        )
-    } else {
-        // Section absent — append at end
-        let sep = if md.is_empty() || md.ends_with('\n') {
-            ""
-        } else {
-            "\n"
-        };
-        format!("{}{}## {section_name}\n{}", md, sep, normalized)
-    }
-}
-
-fn normalize_section_content(content: &str) -> String {
-    if content.is_empty() || content.ends_with('\n') {
-        content.to_string()
-    } else {
-        format!("{content}\n")
-    }
 }
 
 fn sanitize_md_section_content(content: &str) -> Option<String> {
@@ -1552,9 +776,8 @@ fn sanitize_md_section_content(content: &str) -> Option<String> {
     (!stripped.is_empty()).then(|| stripped.to_string())
 }
 
-fn find_md_section_bounds(md: &str, section_name: &str) -> Option<(usize, usize, usize)> {
+fn find_md_section_bounds(md: &str, section_name: &str) -> Option<(usize, usize)> {
     let mut offset = 0usize;
-    let mut section_start = None;
     let mut content_start = None;
     let mut active_fence: Option<&'static str> = None;
 
@@ -1566,12 +789,11 @@ fn find_md_section_bounds(md: &str, section_name: &str) -> Option<(usize, usize,
             None
         };
 
-        if let Some(start) = section_start {
+        if let Some(start) = content_start {
             if heading.is_some() {
-                return Some((start, content_start.unwrap_or(offset), offset));
+                return Some((start, offset));
             }
         } else if heading == Some(section_name) {
-            section_start = Some(offset);
             content_start = Some(offset + line.len());
         }
 
@@ -1579,7 +801,7 @@ fn find_md_section_bounds(md: &str, section_name: &str) -> Option<(usize, usize,
         offset += line.len();
     }
 
-    section_start.map(|start| (start, content_start.unwrap_or(md.len()), md.len()))
+    content_start.map(|start| (start, md.len()))
 }
 
 fn markdown_h2_heading(line: &str) -> Option<&str> {
@@ -1634,78 +856,6 @@ pub(crate) fn format_memory_entry_line(m: &serde_json::Value) -> String {
             .collect();
         format!("[{mtype}] {preview}")
     }
-}
-
-/// Render `/memory list`: group visible entries by memory_type, collapse session protos.
-fn render_memory_list(arr: &[serde_json::Value]) {
-    const TYPE_ORDER: &[(&str, &str)] = &[
-        ("semantic", "Semantic"),
-        ("profile", "Profile"),
-        ("procedural", "Procedural"),
-        ("episodic", "Episodic"),
-        ("working", "Working"),
-    ];
-
-    let mut session_count = 0usize;
-    let mut buckets: Vec<Vec<&serde_json::Value>> = vec![Vec::new(); TYPE_ORDER.len()];
-
-    for m in arr {
-        let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
-        if is_session_proto(content) {
-            session_count += 1;
-            continue;
-        }
-        let mtype = m
-            .get("memory_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("semantic");
-        let idx = TYPE_ORDER
-            .iter()
-            .position(|(k, _)| *k == mtype)
-            .unwrap_or(0);
-        buckets[idx].push(m);
-    }
-
-    let total_visible: usize = buckets.iter().map(|b| b.len()).sum();
-    if total_visible == 0 && session_count == 0 {
-        eprintln!("  {}", "No memories stored yet.".dim());
-        return;
-    }
-
-    let mut counter = 1usize;
-    eprintln!();
-    for ((_, label), bucket) in TYPE_ORDER.iter().zip(buckets.iter()) {
-        if bucket.is_empty() {
-            continue;
-        }
-        eprintln!(
-            "  {}",
-            format!(
-                "── {label} ({}) ──────────────────────────────────────",
-                bucket.len()
-            )
-            .dim()
-        );
-        for m in bucket {
-            let id = memory_result_id(m).unwrap_or("");
-            let short_id = prefix_chars(id, 8);
-            eprintln!(
-                "  {}. {}  {}",
-                counter.to_string().magenta(),
-                format_memory_entry_line(m),
-                short_id.dim()
-            );
-            counter += 1;
-        }
-        eprintln!();
-    }
-    if session_count > 0 {
-        eprintln!(
-            "  {}",
-            format!("{session_count} session entries hidden — /memory session to view").dim()
-        );
-    }
-    eprintln!("  {} memories", total_visible.to_string().magenta());
 }
 
 async fn search_memories(
@@ -1779,14 +929,6 @@ fn parse_memory_detail(body: &str) -> Result<serde_json::Value, String> {
     Ok(memory)
 }
 
-/// Pretty-print a single memory for `/memory show`.
-fn print_memory_detail(body: &str) {
-    match parse_memory_detail(body) {
-        Ok(memory) => print_memory_detail_value(&memory),
-        Err(error) => eprintln!("{error}"),
-    }
-}
-
 fn print_memory_detail_value(m: &serde_json::Value) {
     let id = memory_result_id(m).unwrap_or("?");
     let mtype = m.get("memory_type").and_then(|v| v.as_str()).unwrap_or("?");
@@ -1812,205 +954,6 @@ fn print_memory_detail_value(m: &serde_json::Value) {
         eprintln!("  {line}");
     }
     eprintln!();
-}
-
-/// Pretty-print a snapshots list.
-fn print_snapshots_list(body: &str) {
-    match serde_json::from_str::<serde_json::Value>(body) {
-        Ok(v) => {
-            let arr = v
-                .as_array()
-                .or_else(|| v.get("snapshots").and_then(|s| s.as_array()));
-            match arr {
-                Some(snaps) if snaps.is_empty() => {
-                    eprintln!(
-                        "  {}",
-                        "No snapshots yet.  Create one: /memory snapshot [name]".dim()
-                    );
-                }
-                Some(snaps) => {
-                    eprintln!("\n  Snapshots  {}", format!("({})", snaps.len()).magenta());
-                    eprintln!("  {}", "─".repeat(50).dim());
-                    for snap in snaps {
-                        let name = snap.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-                        let ts = snap
-                            .get("created_at")
-                            .or_else(|| snap.get("timestamp"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        if ts.is_empty() {
-                            eprintln!("  {name}");
-                        } else {
-                            eprintln!("  {:<34}  {}", name, ts.dim());
-                        }
-                    }
-                    eprintln!();
-                }
-                None => print_json_or_raw(body),
-            }
-        }
-        Err(_) => eprintln!("  {}", body.trim()),
-    }
-}
-
-/// Pretty-print a branches list.
-fn print_branches_list(body: &str) {
-    match serde_json::from_str::<serde_json::Value>(body) {
-        Ok(v) => {
-            let arr = v
-                .as_array()
-                .or_else(|| v.get("branches").and_then(|b| b.as_array()));
-            match arr {
-                Some(branches) if branches.is_empty() => {
-                    eprintln!(
-                        "  {}",
-                        "No branches yet.  Create one: /memory branch <name>".dim()
-                    );
-                }
-                Some(branches) => {
-                    eprintln!(
-                        "\n  Branches  {}",
-                        format!("({})", branches.len()).magenta()
-                    );
-                    eprintln!("  {}", "─".repeat(50).dim());
-                    for branch in branches {
-                        let name = branch.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-                        let is_current = branch
-                            .get("current")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        let marker = if is_current { "*" } else { " " };
-                        eprintln!("  {marker} {name}");
-                    }
-                    eprintln!();
-                }
-                None => print_json_or_raw(body),
-            }
-        }
-        Err(_) => eprintln!("  {}", body.trim()),
-    }
-}
-
-/// Pretty-print a memory reflect result.
-fn print_reflect_result(body: &str) {
-    match serde_json::from_str::<serde_json::Value>(body) {
-        Ok(v) => {
-            eprintln!("\n  Memory Reflection");
-            eprintln!("  {}", "─".repeat(50).dim());
-            let summary = v
-                .get("summary")
-                .or_else(|| v.get("reflection"))
-                .or_else(|| v.get("result"))
-                .and_then(|v| v.as_str());
-            if let Some(txt) = summary {
-                for line in txt.lines() {
-                    eprintln!("  {line}");
-                }
-                eprintln!();
-            }
-            if let Some(insights) = v.get("insights").and_then(|v| v.as_array()) {
-                if !insights.is_empty() {
-                    eprintln!("  {}", "Insights:".dim());
-                    for item in insights {
-                        let s = item
-                            .as_str()
-                            .or_else(|| item.get("text").and_then(|v| v.as_str()))
-                            .unwrap_or("?");
-                        eprintln!("  • {s}");
-                    }
-                    eprintln!();
-                }
-            }
-            if summary.is_none()
-                && v.get("insights")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.is_empty())
-                    .unwrap_or(true)
-            {
-                print_json_or_raw(body);
-            }
-        }
-        Err(_) => eprintln!("  {}", body.trim()),
-    }
-}
-
-/// Pretty-print a memory health status.
-fn print_health_status(body: &str) {
-    for line in memory_health_lines(body) {
-        // Style labels dim, keep values/icon as-is.
-        if line.contains("total memories")
-            || line.contains("last consolidation")
-            || line.contains("quarantined")
-        {
-            if let Some((label, val)) = line.split_once(':') {
-                eprintln!("  {}{}:{}", label.trim().dim(), ":".dim(), val);
-                continue;
-            }
-        }
-        if line.starts_with("  ─") || line == "  Memory Health" {
-            eprintln!("{}", line.dim());
-        } else {
-            eprintln!("{line}");
-        }
-    }
-}
-
-/// Pretty-print a branch/snapshot diff.
-fn print_memory_diff(body: &str, name: &str) {
-    match serde_json::from_str::<serde_json::Value>(body) {
-        Ok(v) => {
-            let added = v.get("added").and_then(|v| v.as_array());
-            let removed = v.get("removed").and_then(|v| v.as_array());
-            let modified = v.get("modified").and_then(|v| v.as_array());
-            let total = added.map(|a| a.len()).unwrap_or(0)
-                + removed.map(|a| a.len()).unwrap_or(0)
-                + modified.map(|a| a.len()).unwrap_or(0);
-            if total == 0 {
-                eprintln!("  {} No differences vs '{name}'", "⋯".dim());
-                return;
-            }
-            eprintln!("\n  diff: {name}");
-            eprintln!("  {}", "─".repeat(50).dim());
-            for m in added.into_iter().flatten() {
-                eprintln!("  + {}", diff_entry_preview(m));
-            }
-            for m in removed.into_iter().flatten() {
-                eprintln!("  - {}", diff_entry_preview(m));
-            }
-            for m in modified.into_iter().flatten() {
-                eprintln!("  ~ {}", diff_entry_preview(m));
-            }
-            eprintln!();
-        }
-        Err(_) => print_json_or_raw(body),
-    }
-}
-
-fn diff_entry_preview(m: &serde_json::Value) -> String {
-    m.get("content")
-        .and_then(|v| v.as_str())
-        .map(|c| c.lines().next().unwrap_or("").chars().take(70).collect())
-        .unwrap_or_else(|| "?".to_string())
-}
-
-/// Render `/memory stats`: count memories by type.
-fn render_memory_stats(arr: &[serde_json::Value]) {
-    for line in memory_stats_lines(arr) {
-        // Style: title/separator dim, labels dim, counts magenta.
-        if line.starts_with("  ─") || line == "  Memory Stats" {
-            eprintln!("{}", line.dim());
-            continue;
-        }
-        // Lines like "  Semantic        5" or "  Total:           15" or "  Session:         3 (hidden)"
-        if let Some((label, val)) = line.split_once("  ") {
-            let label = label.trim();
-            if !label.is_empty() && !val.is_empty() {
-                eprintln!("  {:<16}  {}", label.dim(), val.magenta());
-                continue;
-            }
-        }
-        eprintln!("{line}");
-    }
 }
 
 pub(crate) fn memory_health_lines(body: &str) -> Vec<String> {
@@ -2099,31 +1042,14 @@ pub(crate) fn memory_stats_lines(arr: &[serde_json::Value]) -> Vec<String> {
     lines
 }
 
-fn collect_dismiss_candidates(arr: &[serde_json::Value]) -> Vec<DismissCandidate> {
-    arr.iter()
-        .filter_map(|memory| {
-            let content = memory.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            if is_session_proto(content) {
-                return None;
-            }
-            Some(DismissCandidate {
-                memory_id: memory_result_id(memory)?.to_string(),
-                preview: format_memory_entry_line(memory),
-            })
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        DismissCandidate, SECTION_NAMES, SessionMemorySurfaceStatus, collect_dismiss_candidates,
-        confirmed_memory_purge_notice, extract_md_section, format_session_memory_response,
-        is_session_proto, load_current_session_memory, load_local_session_memory,
-        memory_health_lines, memory_result_id, parse_memory_forget_args,
-        parse_session_memory_status_hint_from_journal_text, replace_md_section,
-        sanitize_md_section_content, select_session_memory_record,
-        session_memory_headline_from_body, store_current_session_memory,
+        SessionMemorySurfaceStatus, confirmed_memory_purge_notice, extract_md_section,
+        format_session_memory_response, is_session_proto, load_current_session_memory,
+        load_local_session_memory, memory_health_lines, memory_result_id,
+        parse_session_memory_status_hint_from_journal_text, sanitize_md_section_content,
+        select_session_memory_record, session_memory_headline_from_body,
     };
     use astra_services::SessionArtifactStore;
 
@@ -2441,96 +1367,6 @@ mod tests {
         std::fs::remove_file(&path).expect("remove session memory");
     }
 
-    #[tokio::test]
-    async fn store_current_session_memory_rejects_invalid_local_session_id_before_cloud_sync() {
-        let api =
-            astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).expect("thin client");
-        let error = store_current_session_memory(
-            &api,
-            "",
-            "bad/session-id",
-            None,
-            "# Session Memory\n\n## Current State\nshould fail locally first\n",
-        )
-        .await
-        .expect_err("invalid session id should fail before any cloud sync");
-
-        assert!(error.contains("current session memory write failed"));
-    }
-
-    #[tokio::test]
-    async fn store_current_session_memory_reports_local_success_when_cloud_sync_fails() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let _dir_guard = astra_services::session_journal::JournalDirGuard::new(tmp.path());
-        let session_id = format!(
-            "sess-store-local-first-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        );
-        let api =
-            astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).expect("thin client");
-        let body =
-            "# Session Memory\n\n## Current State\nlocal write should land before cloud sync\n";
-
-        let error = store_current_session_memory(&api, "", &session_id, None, body)
-            .await
-            .expect_err("unreachable cloud should fail after local write");
-
-        assert!(error.contains("updated locally but cloud sync failed"));
-        let path = astra_services::local_session_artifact_store()
-            .session_path(&session_id, "session-memory.md")
-            .expect("session path");
-        let written = std::fs::read_to_string(path).expect("local session-memory.md");
-        assert!(written.contains("local write should land before cloud sync"));
-        let metadata =
-            astra_runtime::session_memory::runner::load_local_session_memory_metadata(&session_id)
-                .expect("local metadata");
-        assert_eq!(
-            metadata.current_snapshot_source.as_deref(),
-            Some("manual_edit")
-        );
-        assert_eq!(
-            metadata.last_remote_sync_status.as_deref(),
-            Some("memoria_failed")
-        );
-    }
-
-    #[tokio::test]
-    async fn store_current_session_memory_treats_local_artifact_id_as_create_not_correct() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let _dir_guard = astra_services::session_journal::JournalDirGuard::new(tmp.path());
-        let session_id = format!(
-            "sess-local-artifact-id-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        );
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/memory/store"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let api = astra_thin_client::ThinClient::new(&server.uri(), None).expect("thin client");
-
-        store_current_session_memory(
-            &api,
-            "token",
-            &session_id,
-            Some("local-session-memory"),
-            "# Session Memory\n\n## Current State\nsynthetic local ids must store remotely\n",
-        )
-        .await
-        .expect("synthetic local ids should create/store remotely");
-    }
-
     // ── /memory subcommand contracts ──
 
     #[test]
@@ -2554,47 +1390,6 @@ mod tests {
     }
 
     #[test]
-    fn collect_dismiss_candidates_skips_session_entries_and_keeps_search_ids() {
-        let arr = vec![
-            serde_json::json!({
-                "id": "mem-1",
-                "memory_type": "semantic",
-                "content": "Remember the auth cleanup plan"
-            }),
-            serde_json::json!({
-                "memory_id": "mem-2",
-                "memory_type": "working",
-                "content": "[@session/active] session state"
-            }),
-        ];
-        let candidates = collect_dismiss_candidates(&arr);
-        assert_eq!(
-            candidates,
-            vec![DismissCandidate {
-                memory_id: "mem-1".to_string(),
-                preview: "[semantic] Remember the auth cleanup plan".to_string(),
-            }]
-        );
-    }
-
-    #[test]
-    fn memory_forget_requires_non_empty_id() {
-        assert!(parse_memory_forget_args("").is_err());
-        // --reason is now optional; defaults to "user requested /memory forget"
-        let parsed = parse_memory_forget_args("mem-1").unwrap();
-        assert_eq!(parsed.0, "mem-1");
-        assert_eq!(parsed.1, "user requested /memory forget");
-        // empty --reason still uses default
-        let parsed = parse_memory_forget_args("mem-1 --reason   ").unwrap();
-        assert_eq!(parsed.0, "mem-1");
-        assert_eq!(parsed.1, "user requested /memory forget");
-        // explicit reason works
-        let parsed = parse_memory_forget_args("mem-1 --reason duplicate stale memory").unwrap();
-        assert_eq!(parsed.0, "mem-1");
-        assert_eq!(parsed.1, "duplicate stale memory");
-    }
-
-    #[test]
     fn memory_forget_ui_requires_a_confirmed_complete_receipt() {
         assert!(
             confirmed_memory_purge_notice(
@@ -2613,7 +1408,7 @@ mod tests {
         assert!(confirmed_memory_purge_notice(r#"{"memory_id":"generic"}"#, "mem-1").is_err());
     }
 
-    // ── /memory edit — replace_md_section ───────────────────────────────
+    // ── Session-memory section parsing ────────────────────────────────
 
     #[test]
     fn extract_md_section_returns_exact_named_section() {
@@ -2660,117 +1455,6 @@ mod tests {
         assert_eq!(
             extract_md_section(body, "Active Goals").as_deref(),
             Some("- None remaining; task completed.")
-        );
-    }
-
-    #[test]
-    fn replace_md_section_replaces_existing_section() {
-        let body = "## Active Goals\n- old goal\n\n## Pending Todos\n- do stuff\n";
-        let result = replace_md_section(body, "Active Goals", "- new goal\n");
-        assert!(
-            result.contains("- new goal"),
-            "new content missing, got: {result:?}"
-        );
-        assert!(
-            !result.contains("- old goal"),
-            "old content still present, got: {result:?}"
-        );
-        // Other sections must be preserved
-        assert!(
-            result.contains("## Pending Todos"),
-            "other section lost, got: {result:?}"
-        );
-        assert!(
-            result.contains("- do stuff"),
-            "other section content lost, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn replace_md_section_adds_section_if_missing() {
-        let body = "## L0 Critical\n- keep this\n";
-        let result = replace_md_section(body, "Active Goals", "- brand new goal\n");
-        assert!(
-            result.contains("## Active Goals"),
-            "section not added, got: {result:?}"
-        );
-        assert!(
-            result.contains("- brand new goal"),
-            "content not added, got: {result:?}"
-        );
-        assert!(
-            result.contains("## L0 Critical"),
-            "existing section lost, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn replace_md_section_preserves_all_other_sections() {
-        let body = "## Active Goals\n- goal\n\n## Pending Todos\n- todo\n\n## Completed\n- done\n\n## L0 Critical\n- critical\n";
-        let result = replace_md_section(body, "Pending Todos", "- new todo\n");
-        assert!(result.contains("## Active Goals"), "Active Goals lost");
-        assert!(result.contains("- goal"), "Active Goals content lost");
-        assert!(result.contains("## Completed"), "Completed lost");
-        assert!(result.contains("- done"), "Completed content lost");
-        assert!(result.contains("## L0 Critical"), "L0 Critical lost");
-        assert!(result.contains("- critical"), "L0 Critical content lost");
-        assert!(result.contains("- new todo"), "new content missing");
-        assert!(
-            !result.contains("- todo\n"),
-            "old todo content still present"
-        );
-    }
-
-    #[test]
-    fn replace_md_section_valid_section_names() {
-        // All recognised section names must work without error
-        for name in SECTION_NAMES {
-            let body = format!("## {name}\n- content\n");
-            let result = replace_md_section(&body, name, "- replaced\n");
-            assert!(
-                result.contains("- replaced"),
-                "replace failed for section {name:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn replace_md_section_ignores_fenced_headers_inside_target_section() {
-        let body = "## Active Goals\n```md\n## Pending Todos\n- fake header\n```\n- keep goal\n\n## Pending Todos\n- real todo\n";
-        let result = replace_md_section(body, "Active Goals", "- rewritten goal\n");
-        assert!(
-            result.contains("## Active Goals\n- rewritten goal\n"),
-            "target section should be rewritten cleanly: {result:?}"
-        );
-        assert!(
-            !result.contains("```md\n## Pending Todos\n- fake header\n```"),
-            "old fenced content should be removed with the rewritten section: {result:?}"
-        );
-        assert!(
-            result.contains("## Pending Todos\n- real todo\n"),
-            "next real section should still be present: {result:?}"
-        );
-    }
-
-    #[test]
-    fn replace_md_section_ignores_fenced_headers_when_matching_target() {
-        let body = "## Active Goals\n```md\n## Pending Todos\n- fake header\n```\n- keep goal\n\n## Pending Todos\n- real todo\n";
-        let result = replace_md_section(body, "Pending Todos", "- updated todo\n");
-        assert!(
-            result.contains("```md\n## Pending Todos\n- fake header\n```"),
-            "code block content should stay untouched: {result:?}"
-        );
-        assert!(
-            result.contains("- keep goal"),
-            "preceding section content should stay untouched: {result:?}"
-        );
-        assert!(
-            result.contains("## Pending Todos\n- updated todo\n"),
-            "real section should be replaced: {result:?}"
-        );
-        assert!(
-            !result.contains("## Pending Todos\n- real todo\n"),
-            "old real section content should be replaced: {result:?}"
         );
     }
 }

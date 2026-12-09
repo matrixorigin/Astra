@@ -2,9 +2,8 @@ use super::spawn_mock;
 use crate::cli::cli_config::cli_args::Command;
 use crate::cli::command_router::execute_cli_command;
 use crate::cli::session::session_state::SessionState;
-use crate::cli::slash::slash_memory::handle_memory_domain_command;
 use crate::tests::isolate_credentials;
-use axum::{Router, routing::get, routing::post};
+use axum::{Router, routing::get};
 
 // ── command_router ────────────────────────────────────────────────────
 
@@ -94,34 +93,6 @@ fn history_as_messages_compacted_turn() {
     let msgs = crate::cli::session::session_projection::history_as_messages(&history);
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0]["role"], "assistant");
-}
-
-// ── slash_memory mock ─────────────────────────────────────────────────
-
-#[tokio::test]
-async fn slash_memory_search_with_mock() {
-    let app = Router::new().route(
-        "/memory/search",
-        post(|| async {
-            axum::Json(serde_json::json!([{"memory_id":"fixture", "content": "user prefers Rust", "memory_type": "profile", "score": 0.9}]))
-        }),
-    );
-    let base = spawn_mock(app).await;
-    let api = astra_thin_client::ThinClient::new(&base, None).unwrap();
-    let mut state = SessionState {
-        session_id: Some("sess-1".to_string()),
-        ..Default::default()
-    };
-    // This should not panic or error
-    let result = handle_memory_domain_command(
-        "/memory",
-        "search rust preferences",
-        &api,
-        &mut state,
-        Some("fake-token"),
-    )
-    .await;
-    assert!(result.is_ok());
 }
 
 #[tokio::test]
@@ -256,7 +227,8 @@ async fn memory_search_distinguishes_no_matches_from_failed_requests() {
     use wiremock::{Mock, MockServer, ResponseTemplate};
     let server = MockServer::start().await;
     let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
-    let mut state = SessionState::default();
+    use crate::cli::cli_config::cli_args::{MemorySearchArgs, MemorySubcommand};
+    use crate::cli::slash::slash_memory::execute_memory_command;
     for (query, response, expected_error) in [
         (
             "two words",
@@ -283,12 +255,12 @@ async fn memory_search_distinguishes_no_matches_from_failed_requests() {
             .expect(1)
             .mount(&server)
             .await;
-        let result = handle_memory_domain_command(
-            "/memory",
-            &format!("search {query}"),
+        let result = execute_memory_command(
             &api,
-            &mut state,
-            Some("fixture-token"),
+            "fixture-token",
+            Some(MemorySubcommand::Search(MemorySearchArgs {
+                query: vec![query.into()],
+            })),
         )
         .await;
         match expected_error {
@@ -297,12 +269,12 @@ async fn memory_search_distinguishes_no_matches_from_failed_requests() {
         }
     }
     assert!(
-        handle_memory_domain_command(
-            "/memory",
-            "search ",
+        execute_memory_command(
             &api,
-            &mut state,
-            Some("fixture-token")
+            "fixture-token",
+            Some(MemorySubcommand::Search(MemorySearchArgs {
+                query: vec![String::new()]
+            }))
         )
         .await
         .is_err()

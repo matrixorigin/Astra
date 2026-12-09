@@ -730,19 +730,16 @@ mod tests {
             "memory ready"
         );
         // Native memory requests must not follow even a same-origin redirect.
-        Mock::given(path("/memory/snapshots"))
+        Mock::given(path("/memory/health"))
             .respond_with(
                 ResponseTemplate::new(307)
                     .insert_header("Location", format!("{}/memory/redirected", selected.uri())),
             )
+            .with_priority(1)
             .expect(1)
             .mount(&selected)
             .await;
-        assert!(
-            crate::edge_tools::memoria::memoria_snapshots_list()
-                .await
-                .is_err()
-        );
+        assert!(crate::edge_tools::memoria::memoria_health().await.is_err());
         assert!(
             !selected
                 .received_requests()

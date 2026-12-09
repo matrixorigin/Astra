@@ -1215,6 +1215,7 @@ impl ThinClient {
         token: &str,
         limit: u32,
         memory_type: Option<&str>,
+        cursor: Option<&str>,
     ) -> Result<String, ThinClientError> {
         let mut url = self.url(paths::MEMORY_LIST)?;
         url.query_pairs_mut()
@@ -1222,6 +1223,9 @@ impl ThinClient {
         if let Some(memory_type) = memory_type {
             url.query_pairs_mut()
                 .append_pair("memory_type", memory_type);
+        }
+        if let Some(cursor) = cursor {
+            url.query_pairs_mut().append_pair("cursor", cursor);
         }
         let response = self
             .http

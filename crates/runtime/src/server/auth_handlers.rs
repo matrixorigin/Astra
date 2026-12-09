@@ -988,6 +988,7 @@ pub(super) async fn memory_proxy_retrieve_handler(
 pub(super) struct MemoryListQuery {
     limit: u32,
     memory_type: Option<String>,
+    cursor: Option<String>,
 }
 
 pub(super) async fn memory_proxy_list_handler(
@@ -1004,6 +1005,16 @@ pub(super) async fn memory_proxy_list_handler(
     let mut request = serde_json::json!({"limit": query.limit});
     if let Some(memory_type) = query.memory_type {
         request["memory_type"] = Value::String(memory_type);
+    }
+    if let Some(cursor) = query.cursor {
+        // Memoria ignores malformed cursors, which would silently repeat page one.
+        if cursor.len() != 32 || !cursor.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "memory list cursor must be a 32-character hexadecimal memory ID",
+            ));
+        }
+        request["cursor"] = Value::String(cursor);
     }
     memoria_management_proxy_call(
         &state,
