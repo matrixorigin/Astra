@@ -168,6 +168,12 @@ diagnostic says the session needs renewal.
 When an environment bearer or explicit legacy profile is selected,
 `astra doctor` uses the same source precedence as CLI chat and session
 requests, and its recovery guidance applies to the selected source.
+For legacy profiles, a rejected access token may still be renewable; the
+suggested refresh or login command keeps the selected endpoint and profile.
+Replace an unusable `ASTRA_ACCESS_TOKEN` to keep using it, or unset it before
+native login.
+The server-reported user ID must match a saved native or legacy account; an
+environment bearer is checked independently.
 
 Refresh attempts record bounded diagnostics by default in
 `~/.moi/auth-refresh.jsonl` (or the selected `MOI_AUTH_DIR`). The file is private

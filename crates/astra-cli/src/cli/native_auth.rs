@@ -224,7 +224,7 @@ pub(crate) fn bind_after_login(
 pub(crate) fn require_no_environment_bearer() -> Result<(), String> {
     if std::env::var_os("ASTRA_ACCESS_TOKEN").is_some() {
         return Err(
-            "cannot mix ASTRA_ACCESS_TOKEN with MOI login; select an explicit legacy --profile"
+            "cannot mix ASTRA_ACCESS_TOKEN with MOI login; unset it to use MOI, or select an explicit legacy --profile"
                 .into(),
         );
     }

@@ -4885,7 +4885,14 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
             .then_some(name.as_str())
     });
     print_doctor_status(
-        doctor_authentication(api, login_profile, native.as_deref(), environment_token).await,
+        doctor_authentication(
+            api,
+            login_profile,
+            creds.profiles.get(&name),
+            native.as_deref(),
+            environment_token,
+        )
+        .await,
         &mut issues,
     );
     stdout_println!();
@@ -5115,21 +5122,65 @@ fn doctor_native_auth_issue(issue: astra_credentials::native::AccessMiss) -> Str
     .into()
 }
 
-fn doctor_login_command(profile: Option<&str>) -> String {
-    match profile {
-        Some(profile) => format!("`astra --profile={} login`", shell_words::quote(profile)),
-        None => "`astra login`".into(),
+fn doctor_auth_command(
+    api: &astra_thin_client::ThinClient,
+    profile: Option<&str>,
+    action: &str,
+) -> String {
+    let url = api.api_origin();
+    let profile = profile
+        .map(|profile| format!(" --profile={}", shell_words::quote(profile)))
+        .unwrap_or_default();
+    format!(
+        "`astra --api-url={}{profile} {action}`",
+        shell_words::quote(&url)
+    )
+}
+
+fn doctor_legacy_recovery(
+    api: &astra_thin_client::ThinClient,
+    profile: Option<&str>,
+    saved: Option<&astra_credentials::Profile>,
+) -> String {
+    let can_refresh = saved.is_some_and(|saved| {
+        saved
+            .account_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+            && saved
+                .refresh_token
+                .as_deref()
+                .is_some_and(|token| !token.is_empty())
+    });
+    if can_refresh {
+        format!(
+            "Try {} to renew this profile's sign-in.",
+            doctor_auth_command(api, profile, "refresh")
+        )
+    } else {
+        let login = doctor_auth_command(api, profile, "login");
+        if std::env::var_os("ASTRA_ACCESS_TOKEN").is_some() {
+            format!(
+                "ASTRA_ACCESS_TOKEN is unusable. Replace it, or unset it and run {login} to sign in."
+            )
+        } else {
+            format!("Run {login} to sign in.")
+        }
     }
 }
 
 async fn doctor_authentication(
     api: &astra_thin_client::ThinClient,
     login_profile: Option<&str>,
+    saved_profile: Option<&astra_credentials::Profile>,
     native: Option<&crate::cli::native_auth::Binding>,
     environment_token: Option<String>,
 ) -> Result<String, String> {
     use astra_credentials::native::{AccessMiss, SignInStatus};
 
+    // Environment credentials can intentionally select a different account.
+    // Saved credentials remain bound to the identity installed at startup.
+    let uses_saved_credentials = native.is_some() || environment_token.is_none();
     let (token, rejected_hint) = if let Some(binding) = native {
         // Inspect an existing rotation without waiting for its writer. If a
         // refresh is needed, carry the credential owner's typed result.
@@ -5153,19 +5204,21 @@ async fn doctor_authentication(
     } else if let Some(token) = environment_token {
         (token, "Check or replace ASTRA_ACCESS_TOKEN.".into())
     } else {
-        let (_, name, _, token) = get_profile_and_token(login_profile).map_err(|_| {
+        let (_, name, profile, token) = get_profile_and_token(login_profile).map_err(|_| {
             format!(
-                "No usable saved sign-in. Run {} to sign in.",
-                doctor_login_command(login_profile)
+                "No usable saved sign-in. {}",
+                doctor_legacy_recovery(api, login_profile, saved_profile)
             )
         })?;
-        let login = doctor_login_command(Some(&name));
-        (
-            token,
-            format!("Run {login} using the same server URL to renew this profile's sign-in."),
-        )
+        let hint = doctor_legacy_recovery(api, Some(&name), Some(&profile));
+        (token, format!("Check the server. {hint}"))
     };
 
+    let expected_user_id = if uses_saved_credentials {
+        Some(cli_utils::cli_account_id().ok_or("Sign-in changed. Run `astra doctor` again.")?)
+    } else {
+        None
+    };
     // This diagnostic has already acquired the bearer for its selected owner.
     let body = api
         .clone()
@@ -5188,6 +5241,17 @@ async fn doctor_authentication(
         })?;
     let identity: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&body)
         .map_err(|_| "The server returned an invalid sign-in response.")?;
+    let user_id = identity
+        .get("user_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or("The server returned an invalid sign-in response.")?;
+    if expected_user_id
+        .as_deref()
+        .is_some_and(|expected| expected != user_id)
+    {
+        return Err("The server reports a different account for the selected sign-in. Check the server URL and credentials.".into());
+    }
     let name = identity
         .get("username")
         .or_else(|| identity.get("name"))
