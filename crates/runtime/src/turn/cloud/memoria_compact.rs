@@ -167,6 +167,20 @@ pub(crate) fn idempotent_memory_id(owner: &str, key: &str) -> Result<String, Str
         .collect())
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum IdempotentStoreError {
+    #[error("{0}")]
+    Unsupported(String),
+    #[error("{0}")]
+    Unconfirmed(String),
+}
+
+impl From<String> for IdempotentStoreError {
+    fn from(error: String) -> Self {
+        Self::Unconfirmed(error)
+    }
+}
+
 impl HttpMemoriaPort {
     /// Durable receipts use main, independently of a user's Memoria checkout.
     pub(crate) fn for_durable_session(mut self) -> Self {
@@ -331,11 +345,11 @@ impl HttpMemoriaPort {
         session_id: &str,
         trust_tier: &str,
         key: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, IdempotentStoreError> {
         let owner = self
             .owner_user_id
             .as_deref()
-            .ok_or("idempotent write requires an owner")?;
+            .ok_or_else(|| "idempotent write requires an owner".to_string())?;
         let expected = idempotent_memory_id(owner, key)?;
         let url = format!(
             "{}/v1/memories/idempotent",
@@ -350,13 +364,28 @@ impl HttpMemoriaPort {
             .send()
             .await
             .map_err(|error| format!("idempotent memory store failed: {error}"))?;
-        if !response.status().is_success() {
-            return Err(self.status_error("idempotent store", response.status()));
+        let status = response.status();
+        if !status.is_success() {
+            let error = self.status_error("idempotent store", status);
+            return Err(
+                if matches!(
+                    status,
+                    reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                ) {
+                    IdempotentStoreError::Unsupported(error)
+                } else {
+                    IdempotentStoreError::Unconfirmed(error)
+                },
+            );
         }
         let payload: Value = response.json().await.map_err(|error| error.to_string())?;
         let id = confirmed_memory_id(&payload)?;
         if id != expected {
-            return Err("memory backend returned an incompatible idempotency receipt".into());
+            return Err(
+                "memory backend returned an incompatible idempotency receipt"
+                    .to_string()
+                    .into(),
+            );
         }
         Ok(id)
     }
@@ -771,6 +800,19 @@ impl MemoriaPort for UserScopedMemoriaPort {
             .await
     }
 
+    async fn retrieve_scoped_inventory(
+        &self,
+        session_id: &str,
+        max_memories: usize,
+        memory_types: &[&str],
+    ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
+        self.client(false)
+            .await?
+            .0
+            .retrieve_scoped_inventory(session_id, max_memories, memory_types)
+            .await
+    }
+
     async fn store(
         &self,
         content: &str,
@@ -1056,6 +1098,16 @@ impl MemoriaPort for HttpMemoriaPort {
         memory_types: &[&str],
     ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
         self.list_scoped_typed(session_id, top_k, memory_types, false)
+            .await
+    }
+
+    async fn retrieve_scoped_inventory(
+        &self,
+        session_id: &str,
+        max_memories: usize,
+        memory_types: &[&str],
+    ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
+        HttpMemoriaPort::retrieve_scoped_inventory(self, session_id, max_memories, memory_types)
             .await
     }
 
@@ -1817,7 +1869,8 @@ mod tests {
         let error = client
             .store_idempotent("content", "working", "session", "T3", "key")
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         server.await.unwrap();
         assert!(
             captured

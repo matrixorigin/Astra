@@ -20,6 +20,7 @@ pub const SESSION_MEMORY_PREFIX: &str = "[@session/active]";
 pub const SESSION_MEMORY_MEMORIA_TYPE: &str = "working";
 const SESSION_MEMORY_SCHEMA_VERSION: u16 = 2;
 const CURRENT_SESSION_MEMORY_RETRIEVE_TOP_K: usize = 64;
+pub(crate) const MAX_SESSION_WORKING_MEMORIES: usize = 4096;
 const STALE_SNAPSHOT_CLEANUP_PAGE_SIZE: usize = 16;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -652,6 +653,13 @@ pub fn select_latest_session_memory_snapshot<'a>(
     memories: &'a [MemoriaMemory],
     session_id: &str,
 ) -> Option<(&'a MemoriaMemory, SessionMemorySnapshot)> {
+    select_latest_session_memory_snapshot_from(memories.iter(), session_id)
+}
+
+pub(crate) fn select_latest_session_memory_snapshot_from<'a>(
+    memories: impl IntoIterator<Item = &'a MemoriaMemory>,
+    session_id: &str,
+) -> Option<(&'a MemoriaMemory, SessionMemorySnapshot)> {
     let mut latest_active = None;
     let mut latest_key: Option<(u32, &str, &str)> = None;
     for memory in memories {
@@ -1051,10 +1059,10 @@ async fn store_session_memory(
     // the extraction was not removed or corrected while it was running.
     let mut memories = tokio::time::timeout(
         Duration::from_secs(3),
-        retrieve_prior_session_memory_page(
-            memoria,
+        memoria.retrieve_scoped_inventory(
             session_id,
-            CURRENT_SESSION_MEMORY_RETRIEVE_TOP_K,
+            MAX_SESSION_WORKING_MEMORIES,
+            &[SESSION_MEMORY_MEMORIA_TYPE],
         ),
     )
     .await
@@ -1319,6 +1327,16 @@ mod tests {
 
     #[async_trait::async_trait]
     impl MemoriaPort for PendingCleanupMemoria {
+        async fn retrieve_scoped_inventory(
+            &self,
+            session_id: &str,
+            max_memories: usize,
+            memory_types: &[&str],
+        ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
+            self.retrieve_scoped_typed("", session_id, max_memories, memory_types)
+                .await
+        }
+
         async fn retrieve_ext(
             &self,
             _query: &str,
@@ -1357,6 +1375,16 @@ mod tests {
 
     #[async_trait::async_trait]
     impl MemoriaPort for PendingReadMemoria {
+        async fn retrieve_scoped_inventory(
+            &self,
+            session_id: &str,
+            max_memories: usize,
+            memory_types: &[&str],
+        ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
+            self.retrieve_scoped_typed("", session_id, max_memories, memory_types)
+                .await
+        }
+
         async fn retrieve_ext(
             &self,
             _query: &str,
@@ -1384,6 +1412,16 @@ mod tests {
 
     #[async_trait::async_trait]
     impl MemoriaPort for PendingStoreMemoria {
+        async fn retrieve_scoped_inventory(
+            &self,
+            session_id: &str,
+            max_memories: usize,
+            memory_types: &[&str],
+        ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
+            self.retrieve_scoped_typed("", session_id, max_memories, memory_types)
+                .await
+        }
+
         async fn retrieve_ext(
             &self,
             _query: &str,
@@ -1411,6 +1449,16 @@ mod tests {
 
     #[async_trait::async_trait]
     impl MemoriaPort for CapturingMemoria {
+        async fn retrieve_scoped_inventory(
+            &self,
+            session_id: &str,
+            max_memories: usize,
+            memory_types: &[&str],
+        ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
+            self.retrieve_scoped_typed("", session_id, max_memories, memory_types)
+                .await
+        }
+
         async fn retrieve_ext(
             &self,
             _query: &str,
@@ -1453,6 +1501,16 @@ mod tests {
 
     #[async_trait::async_trait]
     impl MemoriaPort for FailingMemoria {
+        async fn retrieve_scoped_inventory(
+            &self,
+            session_id: &str,
+            max_memories: usize,
+            memory_types: &[&str],
+        ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
+            self.retrieve_scoped_typed("", session_id, max_memories, memory_types)
+                .await
+        }
+
         async fn retrieve_ext(
             &self,
             _query: &str,
@@ -1484,6 +1542,16 @@ mod tests {
 
     #[async_trait::async_trait]
     impl MemoriaPort for DeleteFailMemoria {
+        async fn retrieve_scoped_inventory(
+            &self,
+            session_id: &str,
+            max_memories: usize,
+            memory_types: &[&str],
+        ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
+            self.retrieve_scoped_typed("", session_id, max_memories, memory_types)
+                .await
+        }
+
         async fn retrieve_ext(
             &self,
             _query: &str,
@@ -1515,6 +1583,16 @@ mod tests {
 
     #[async_trait::async_trait]
     impl MemoriaPort for OverflowingMemoria {
+        async fn retrieve_scoped_inventory(
+            &self,
+            session_id: &str,
+            max_memories: usize,
+            memory_types: &[&str],
+        ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
+            self.retrieve_scoped_typed("", session_id, max_memories, memory_types)
+                .await
+        }
+
         async fn retrieve_ext(
             &self,
             _query: &str,
@@ -1558,6 +1636,16 @@ mod tests {
 
     #[async_trait::async_trait]
     impl MemoriaPort for FiniteDeleteMemoria {
+        async fn retrieve_scoped_inventory(
+            &self,
+            session_id: &str,
+            max_memories: usize,
+            memory_types: &[&str],
+        ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
+            self.retrieve_scoped_typed("", session_id, max_memories, memory_types)
+                .await
+        }
+
         async fn retrieve_ext(
             &self,
             _query: &str,

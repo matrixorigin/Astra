@@ -154,7 +154,10 @@ pub(crate) struct SessionFinalization {
     session_id: Option<String>,
     turn: u32,
     require_existing_journal: bool,
-    memory: Option<std::sync::Arc<dyn astra_runtime::turn::cloud::memoria_compact::MemoriaPort>>,
+    memory: Result<
+        Option<std::sync::Arc<dyn astra_runtime::turn::cloud::memoria_compact::MemoriaPort>>,
+        String,
+    >,
     facts: astra_runtime::SessionFacts,
     observability_hub: Option<std::sync::Arc<astra_runtime::observability::ObservabilityHub>>,
 }
@@ -189,10 +192,15 @@ impl SessionFinalization {
             session_id: state.session_id.clone(),
             turn: state.turn,
             require_existing_journal: false,
-            memory: if state.auto_memory_enabled {
-                state.session_memory_port.clone()
+            memory: if !state.auto_memory_enabled || state.session_id.is_none() {
+                Ok(None)
+            } else if let Some(port) = state.session_memory_port.clone() {
+                Ok(Some(port))
+            } else if state.ingestion_user_id.is_some() || state.server_resume_attachment.is_some()
+            {
+                Err("Session memory finalization was not attempted: the selected account could not be confirmed. Resume the session to retry.".into())
             } else {
-                None
+                Ok(None)
             },
             facts: shutdown_session_facts(state),
             observability_hub: state.observability_hub.clone(),
@@ -254,11 +262,21 @@ impl SessionFinalization {
 
 async fn finish_session_maintenance(
     session_id: Option<String>,
-    memory: Option<std::sync::Arc<dyn astra_runtime::turn::cloud::memoria_compact::MemoriaPort>>,
+    memory: Result<
+        Option<std::sync::Arc<dyn astra_runtime::turn::cloud::memoria_compact::MemoriaPort>>,
+        String,
+    >,
     facts: astra_runtime::SessionFacts,
     hub: Option<std::sync::Arc<astra_runtime::observability::ObservabilityHub>>,
     budget: Duration,
 ) -> Result<(), String> {
+    let memory = match memory {
+        Ok(memory) => memory,
+        Err(error) => {
+            finish_session_process_boundary(hub.as_ref(), session_id.as_deref());
+            return Err(error);
+        }
+    };
     let mut memory_maintenance = JoinSet::new();
     let mut memory_result = None;
     if let (Some(port), Some(sid)) = (memory, session_id.clone()) {
@@ -575,12 +593,22 @@ mod tests {
                 ..Default::default()
             };
             assert!(state.session_memory_port.is_none());
-            crate::cli::session::session_cleanup::finalize_session_with_budget(
+            let outcome = crate::cli::session::session_cleanup::finalize_session_with_budget(
                 &mut state,
                 std::time::Duration::from_secs(2),
             )
             .await
             .expect("local finalization does not require optional remote maintenance");
+            if state.session_id.is_some() {
+                assert!(
+                    outcome
+                        .memory_maintenance
+                        .unwrap_err()
+                        .contains("not attempted")
+                );
+            } else {
+                assert!(outcome.memory_maintenance.is_ok());
+            }
             assert!(
                 server.received_requests().await.unwrap().is_empty(),
                 "unbound session maintenance must not use the default account's credentials"

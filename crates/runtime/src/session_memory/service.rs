@@ -845,6 +845,17 @@ mod tests {
 
     #[async_trait]
     impl MemoriaPort for TestPort {
+        async fn retrieve_scoped_inventory(
+            &self,
+            session_id: &str,
+            max_memories: usize,
+            _memory_types: &[&str],
+        ) -> Result<Vec<astra_memoria::MemoriaMemory>, astra_memoria::MemoriaOperationError>
+        {
+            self.retrieve_ext("", Some(session_id), max_memories, true)
+                .await
+        }
+
         async fn admits_operation(&self, _write: bool) -> Result<bool, String> {
             Ok(self.admitted)
         }

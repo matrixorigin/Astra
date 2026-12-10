@@ -552,6 +552,17 @@ pub trait MemoriaPort: Send + Sync {
             .collect())
     }
 
+    /// Return a complete, bounded Session inventory, or an error if it cannot
+    /// be established. Ranked recall and truncated pages are not inventories.
+    async fn retrieve_scoped_inventory(
+        &self,
+        _session_id: &str,
+        _max_memories: usize,
+        _memory_types: &[&str],
+    ) -> Result<Vec<MemoriaMemory>, MemoriaOperationError> {
+        Err("Memoria transport does not support complete Session inventory".into())
+    }
+
     async fn store(
         &self,
         content: &str,

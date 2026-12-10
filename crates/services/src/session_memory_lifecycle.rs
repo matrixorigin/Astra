@@ -39,6 +39,8 @@ pub struct SessionMemoryWork {
     pub prepared_working: Option<Value>,
     /// Receipt of the working snapshot actually read/written by the settled attempt.
     pub working_memory_id: Option<String>,
+    /// Stable, content-free explanation when extraction cannot reconcile its source.
+    pub extraction_issue: Option<String>,
     pub extraction_requested: bool,
     pub finalize_requested: bool,
     /// CLI exit targets its idle generation; explicit close settles all already-admitted work.
@@ -64,6 +66,15 @@ pub fn memory_snapshot_fingerprint(id: &str, content: &str) -> String {
 }
 
 impl SessionMemoryWork {
+    fn prepared_working_confirmed(&self) -> bool {
+        self.prepared_working
+            .as_ref()
+            .and_then(|prepared| prepared.get("key"))
+            .and_then(Value::as_str)
+            .and_then(|key| self.receipts.get(key))
+            .is_some_and(|id| Some(id) == self.working_memory_id.as_ref())
+    }
+
     pub fn extraction_pending(&self) -> bool {
         self.active_request.is_some()
             || self.extraction_requested
@@ -318,13 +329,12 @@ impl SessionMemoryLifecycleStore {
                 false,
                 move |work| {
                     Box::pin(async move {
-                        if let Some(prepared) = work.prepared_working.as_ref() {
-                            let confirmed = prepared
-                                .get("key")
-                                .and_then(Value::as_str)
-                                .and_then(|key| work.receipts.get(key));
-                            if confirmed.is_some() && confirmed == work.working_memory_id.as_ref() {
-                                return Ok((true, work.clone()));
+                        if work.prepared_working.is_some() {
+                            if work.prepared_working_confirmed() {
+                                // A receipt proves a past write, not that its
+                                // snapshot is still the current source.
+                                work.extraction_issue = Some("confirmed_snapshot_changed".into());
+                                return Ok((false, work.clone()));
                             }
                             let recorded = work
                                 .active_request
@@ -335,7 +345,10 @@ impl SessionMemoryLifecycleStore {
                                 .and_then(Value::as_str);
                             // The result of the prepared write is uncertain. Do not
                             // replay it against a source the user has since changed.
-                            return Ok((recorded == Some(fingerprint.as_str()), work.clone()));
+                            let unchanged = recorded == Some(fingerprint.as_str());
+                            work.extraction_issue =
+                                (!unchanged).then(|| "uncertain_write_source_changed".into());
+                            return Ok((unchanged, work.clone()));
                         }
                         if let Some(source) = work
                             .active_request
@@ -355,6 +368,7 @@ impl SessionMemoryLifecycleStore {
                                 source.remove("partial_snapshot");
                                 source.remove("source_fingerprint");
                                 work.working_memory_id = memory_id;
+                                work.extraction_issue = Some("source_changed".into());
                                 return Ok((false, work.clone()));
                             }
                             if recorded.is_none() {
@@ -363,6 +377,7 @@ impl SessionMemoryLifecycleStore {
                             }
                         }
                         work.working_memory_id = memory_id;
+                        work.extraction_issue = None;
                         Ok((true, work.clone()))
                     })
                 },
@@ -370,6 +385,12 @@ impl SessionMemoryLifecycleStore {
             .await?;
         if !valid {
             if work.prepared_working.is_some() {
+                if work.prepared_working_confirmed() {
+                    return Err(
+                        "confirmed memory snapshot is no longer current; memory was not finalized"
+                            .into(),
+                    );
+                }
                 return Err("prepared memory write has an uncertain outcome and its source changed; inspect memory before retrying".into());
             }
             return Err(
@@ -441,6 +462,7 @@ impl SessionMemoryLifecycleStore {
         Ok(
             serde_json::json!({"session_id":session, "requested":work.finalize_requested,
             "pending":work.pending(), "extraction_pending":work.extraction_pending(),
+            "extraction_issue":work.extraction_issue,
             "completed_turn":work.completed_turn, "consolidation_complete":work.consolidation_complete,
             "optional_complete":work.optional_complete, "last_report":work.last_report,
             "attempts":row.try_get::<i64,_>("attempts").map_err(|error| error.to_string())?,
@@ -724,6 +746,7 @@ impl SessionMemoryLifecycleStore {
                     work.completed_turn = Some(turn);
                     work.active_request = None;
                     work.prepared_working = None;
+                    work.extraction_issue = None;
                     work.extraction_requested =
                         work.latest_fingerprint != work.completed_fingerprint;
                 }

@@ -112,7 +112,10 @@ override a disabled Server preference. Already submitted work may still finish.
 Explicit memory operations remain available. The general memory browser hides
 transient Session snapshots; `/memory session` displays the current snapshot.
 Direct/in-process providers continue to use the same governance algorithm.
-Without a bound memory provider and session identity, CLI exit skips maintenance.
+CLI exit skips maintenance when automatic memory is disabled, there is no Session
+identity, or a local Session has no bound account. If an account-bound Session
+has no confirmed memory provider, exit reports that the handoff was not attempted
+instead of claiming success.
 CLI turn entry does not retrieve, select, dismiss, inject or checkpoint automatic
 cross-session lessons. Explicit Memory remains available, including explicitly
 requested lesson-category memories. Session close/finalize retains the single
@@ -283,6 +286,11 @@ progress instead of creating duplicate archives.
 `GET /sessions/{session_id}/memory/status` exposes pending work, the settled turn,
 required/optional completion, failure flags and retry timing to the Session owner;
 it does not expose queued prompts, credentials or snapshot content.
+When source reconciliation cannot safely proceed, `extraction_issue` reports a
+content-free reason: `source_changed` is retried from canonical context;
+`confirmed_snapshot_changed` and `uncertain_write_source_changed` retain the
+unresolved write rather than replaying content that may have been deleted or corrected.
+The field clears once the source or exact receipt is reconciled.
 
 Durable working/episode/scene writes require Memoria's dedicated
 `POST /v1/memories/idempotent` protocol. Durable extraction and finalization
@@ -294,6 +302,9 @@ writing, so Astra retains working state and reports unavailable maintenance unti
 the matching backend is deployed. Similarity deduplication is not a substitute for
 an idempotency receipt. The existing direct transports and explicit memory tools
 retain their ordinary API and timeout contracts.
+After a lost write response, finding the exact resulting record is insufficient
+to confirm an extraction if its previously observed source was deleted or changed;
+the worker retains the unresolved attempt rather than replaying stale content.
 
 CLI bounds maintenance within its existing exit budget and allows at most five
 seconds for a session-switch handoff. These bounds cover the durable handoff,

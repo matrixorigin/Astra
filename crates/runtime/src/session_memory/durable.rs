@@ -3,7 +3,8 @@
 //! memory schema, authority resolver, extractor or governance sequence.
 
 use crate::turn::cloud::memoria_compact::{
-    HttpMemoriaPort, encode_episode_memory, encode_scene_memory, idempotent_memory_id,
+    HttpMemoriaPort, IdempotentStoreError, encode_episode_memory, encode_scene_memory,
+    idempotent_memory_id,
 };
 use astra_memoria::{MemoriaMemory, MemoriaOperationError, MemoriaPort, ReflectSummary};
 use astra_services::session_memory_lifecycle::{
@@ -52,19 +53,78 @@ impl DurableMemoriaPort {
         ),
         String,
     > {
+        let (work, memories) = self
+            .capture_extraction_inventory(super::runner::MAX_SESSION_WORKING_MEMORIES)
+            .await?;
+        let snapshot =
+            super::runner::select_latest_session_memory_snapshot(&memories, &self.claim.session_id)
+                .map(|(_, snapshot)| snapshot);
+        Ok((work, snapshot))
+    }
+
+    async fn capture_extraction_inventory(
+        &self,
+        max_memories: usize,
+    ) -> Result<(SessionMemoryWork, Vec<MemoriaMemory>), String> {
         let (client, owner) = self.transport(false).await?;
+        let memories = client
+            .retrieve_scoped_inventory(&self.claim.session_id, max_memories, &["working"])
+            .await
+            .map_err(|error| error.to_string())?;
         let source =
-            super::runner::load_current_session_memory_source(&client, &self.claim.session_id)
-                .await
-                .map_err(|error| error.to_string())?;
+            super::runner::select_latest_session_memory_snapshot(&memories, &self.claim.session_id);
         if let (Some(prepared), Some((memory, _))) =
             (self.claim.work.prepared_working.as_ref(), source.as_ref())
         {
             let key = prepared.get("key").and_then(Value::as_str);
+            let confirmed = key
+                .and_then(|key| self.claim.work.receipts.get(key))
+                .is_some_and(|id| {
+                    id == &memory.memory_id
+                        && self.claim.work.working_memory_id.as_ref() == Some(id)
+                });
+            // If the write response was lost, the new record alone does not
+            // prove that its source survived unchanged while the write ran.
+            // A confirmed receipt may already have cleaned up that source.
+            let source_unchanged = confirmed || {
+                let recorded = self
+                    .claim
+                    .work
+                    .active_request
+                    .as_ref()
+                    .and_then(|request| request.pointer("/canonical/source_fingerprint"))
+                    .and_then(Value::as_str);
+                let previous = super::runner::select_latest_session_memory_snapshot_from(
+                    memories
+                        .iter()
+                        .filter(|candidate| candidate.memory_id != memory.memory_id),
+                    &self.claim.session_id,
+                );
+                let previous_fingerprint =
+                    previous.as_ref().map_or_else(String::new, |(memory, _)| {
+                        astra_services::session_memory_lifecycle::memory_snapshot_fingerprint(
+                            &memory.memory_id,
+                            &memory.content,
+                        )
+                    });
+                let ambiguous = previous.as_ref().is_some_and(|(original, snapshot)| {
+                    memories.iter().any(|candidate| {
+                        candidate.memory_id != memory.memory_id
+                            && candidate.memory_id != original.memory_id
+                            && super::runner::decode_session_memory_snapshot(
+                                &candidate.content,
+                                &self.claim.session_id,
+                            )
+                            .is_some_and(|other| other.updated_turn >= snapshot.updated_turn)
+                    })
+                });
+                !ambiguous && recorded == Some(previous_fingerprint.as_str())
+            };
             if prepared.get("owner").and_then(Value::as_str) == Some(owner.as_str())
                 && prepared.get("content").and_then(Value::as_str) == Some(memory.content.as_str())
                 && let Some(key) = key
                 && memory.memory_id == idempotent_memory_id(&owner, key)?
+                && source_unchanged
             {
                 // A missing response is reconciled from the exact owner-bound
                 // record; never recreate it merely to recover its receipt.
@@ -85,12 +145,13 @@ impl DurableMemoriaPort {
                                 }
                                 work.receipts.insert(key, id.clone());
                                 work.working_memory_id = Some(id);
+                                work.extraction_issue = None;
                                 Ok(work.clone())
                             })
                         },
                     )
                     .await?;
-                return Ok((work, source.map(|(_, snapshot)| snapshot)));
+                return Ok((work, memories));
             }
         }
         let fingerprint = source.as_ref().map_or_else(String::new, |(memory, _)| {
@@ -107,7 +168,7 @@ impl DurableMemoriaPort {
                 source.as_ref().map(|(memory, _)| memory.memory_id.clone()),
             )
             .await?;
-        Ok((work, source.map(|(_, snapshot)| snapshot)))
+        Ok((work, memories))
     }
 
     pub async fn prepare_plan(&self) -> Result<FinalizationPlan, String> {
@@ -147,7 +208,11 @@ impl DurableMemoriaPort {
         // Optional backend reads never hold the Session admission fence.
         let memories = tokio::time::timeout(
             Duration::from_secs(10),
-            client.retrieve_scoped_inventory(&self.claim.session_id, 4096, &["working"]),
+            client.retrieve_scoped_inventory(
+                &self.claim.session_id,
+                super::runner::MAX_SESSION_WORKING_MEMORIES,
+                &["working"],
+            ),
         )
         .await
         .map_err(|_| "finalization snapshot deadline exceeded")?
@@ -207,7 +272,7 @@ impl DurableMemoriaPort {
         let session = self.claim.session_id.clone();
         let expected_active = self.claim.work.active_fingerprint.clone();
         let key_session = session.clone();
-        let (prepared, cached) = self
+        let (prepared, cached, newly_prepared) = self
             .store
             .with_fenced_state(
                 &self.claim.user_id,
@@ -238,6 +303,7 @@ impl DurableMemoriaPort {
                             "owner": owner, "key": key, "content": content,
                             "memory_type": memory_type, "tier": tier,
                         });
+                        let mut newly_prepared = false;
                         if stage == "working" {
                             if let Some(existing) = work.prepared_working.as_ref() {
                                 if existing != &prepared {
@@ -248,10 +314,11 @@ impl DurableMemoriaPort {
                                 }
                             } else {
                                 work.prepared_working = Some(prepared.clone());
+                                newly_prepared = true;
                             }
                         }
                         let cached = work.receipts.get(&key).cloned();
-                        Ok((prepared, cached))
+                        Ok((prepared, cached, newly_prepared))
                     })
                 },
             )
@@ -268,7 +335,7 @@ impl DurableMemoriaPort {
         if let Some(id) = cached {
             return Ok(id);
         }
-        let id = tokio::time::timeout(
+        let result = tokio::time::timeout(
             Duration::from_secs(3),
             client.store_idempotent(
                 prepared["content"]
@@ -282,8 +349,40 @@ impl DurableMemoriaPort {
                 &key,
             ),
         )
-        .await
-        .map_err(|_| "durable memory write deadline exceeded")??;
+        .await;
+        let id = match result {
+            Ok(Ok(id)) => id,
+            Ok(Err(IdempotentStoreError::Unsupported(error))) if is_working && newly_prepared => {
+                // Only this first dispatch is known not to have reached the
+                // dedicated endpoint. An older uncertain attempt must remain
+                // frozen even if a later server returns 404/405.
+                let rejected = prepared.clone();
+                self.store
+                    .with_fenced_state(
+                        &self.claim.user_id,
+                        &self.claim.session_id,
+                        Some(&self.claim.token),
+                        false,
+                        move |work| {
+                            Box::pin(async move {
+                                if work.prepared_working.as_ref() != Some(&rejected) {
+                                    return Err("working write checkpoint was superseded".into());
+                                }
+                                let key = rejected["key"].as_str().ok_or("missing prepared key")?;
+                                if work.receipts.contains_key(key) {
+                                    return Err("working write already has a receipt".into());
+                                }
+                                work.prepared_working = None;
+                                Ok(())
+                            })
+                        },
+                    )
+                    .await?;
+                return Err(error);
+            }
+            Ok(Err(error)) => return Err(error.to_string()),
+            Err(_) => return Err("durable memory write deadline exceeded".into()),
+        };
         self.store
             .with_fenced_state(
                 &self.claim.user_id,
@@ -428,26 +527,26 @@ impl MemoriaPort for DurableMemoriaPort {
             memories.retain(|memory| memory_types.contains(&memory.memory_type.as_str()));
             return Ok(memories);
         }
-        let client = self.transport(false).await?.0;
-        let memories = client
+        self.transport(false)
+            .await?
+            .0
             .retrieve_scoped_typed(query, session_id, top_k, memory_types)
-            .await?;
-        let snapshot = super::runner::select_latest_session_memory_snapshot(&memories, session_id)
-            .map(|(memory, _)| memory);
-        let fingerprint = snapshot.map_or_else(String::new, |memory| {
-            astra_services::session_memory_lifecycle::memory_snapshot_fingerprint(
-                &memory.memory_id,
-                &memory.content,
-            )
-        });
-        self.store
-            .capture_extraction_source(
-                &self.claim,
-                fingerprint,
-                snapshot.map(|memory| memory.memory_id.clone()),
-            )
-            .await?;
-        Ok(memories)
+            .await
+    }
+
+    async fn retrieve_scoped_inventory(
+        &self,
+        session_id: &str,
+        max_memories: usize,
+        memory_types: &[&str],
+    ) -> Result<Vec<MemoriaMemory>, MemoriaOperationError> {
+        if session_id != self.claim.session_id || memory_types != ["working"] {
+            return Err("memory_scope_violation: invalid extraction inventory scope".into());
+        }
+        self.capture_extraction_inventory(max_memories)
+            .await
+            .map(|(_, memories)| memories)
+            .map_err(Into::into)
     }
 
     async fn store(

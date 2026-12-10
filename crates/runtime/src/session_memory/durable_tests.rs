@@ -22,6 +22,7 @@ struct Backend {
     lose_episode_receipt: bool,
     lose_scene_receipt: bool,
     lose_working_receipt: bool,
+    fail_working_before_write: bool,
     lose_delete_receipt: bool,
     fail_reflection: bool,
     unsupported_idempotency: bool,
@@ -47,6 +48,9 @@ async fn store_memory(
     assert_eq!(body["branch"], "main");
     if backend.unsupported_idempotency {
         return (StatusCode::NOT_FOUND, Json(json!({})));
+    }
+    if backend.fail_working_before_write && body["memory_type"] == "working" {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
     }
     let kind = body["memory_type"].as_str().unwrap().to_string();
     *backend.calls.entry(kind.clone()).or_default() += 1;
@@ -331,33 +335,34 @@ async fn retry_now(f: &Fixture) {
     sqlx::query("UPDATE agent_session_memory_work SET next_attempt_at = NOW(6) WHERE user_id = ? AND session_id = ?").bind(&f.user).bind(&f.session).execute(f.pool.get()).await.unwrap();
 }
 
+async fn claim_extraction(f: &Fixture) -> DurableMemoriaPort {
+    f.store
+        .publish(
+            &f.user,
+            &f.session,
+            json!({"session_facts":{"turn":4},"canonical":{"next_batch":0}}),
+            "generation-4".into(),
+        )
+        .await
+        .unwrap();
+    f.store
+        .request_extraction(&f.user, &f.session)
+        .await
+        .unwrap();
+    DurableMemoriaPort {
+        inner: f.inner.clone(),
+        store: f.store.clone(),
+        claim: f.store.claim(&f.user, &f.session).await.unwrap().unwrap(),
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
 async fn extraction_revalidates_deleted_and_corrected_memory() {
     for (delete, checkpoint) in [(true, false), (false, false), (true, true), (false, true)] {
         let f = fixture().await;
-        f.store
-            .publish(
-                &f.user,
-                &f.session,
-                json!({"session_facts":{"turn":4},"canonical":{"next_batch":0}}),
-                "generation-4".into(),
-            )
-            .await
-            .unwrap();
-        f.store
-            .request_extraction(&f.user, &f.session)
-            .await
-            .unwrap();
-        let claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
-        let mut port = DurableMemoriaPort {
-            inner: f.inner.clone(),
-            store: f.store.clone(),
-            claim,
-        };
-        port.retrieve_scoped_typed("session memory", &f.session, 16, &["working"])
-            .await
-            .unwrap();
+        let mut port = claim_extraction(&f).await;
+        port.read_extraction_source().await.unwrap();
         if checkpoint {
             port.claim.work = f
                 .store
@@ -376,9 +381,7 @@ async fn extraction_revalidates_deleted_and_corrected_memory() {
             }
         }
         assert!(
-            port.retrieve_scoped_typed("session memory", &f.session, 16, &["working"])
-                .await
-                .is_err(),
+            port.read_extraction_source().await.is_err(),
             "a changed source must invalidate its partial checkpoint"
         );
         let work = f.store.load_claim_work(&port.claim).await.unwrap();
@@ -393,35 +396,25 @@ async fn extraction_revalidates_deleted_and_corrected_memory() {
 #[tokio::test]
 #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
 async fn prepared_write_is_retried_only_when_its_source_is_unchanged() {
-    for change in ["unchanged", "deleted", "corrected", "lost_reply"] {
+    for change in [
+        "unchanged",
+        "deleted",
+        "corrected",
+        "lost_reply",
+        "lost_reply_source_deleted",
+        "lost_reply_source_corrected",
+        "lost_reply_source_superseded",
+    ] {
         let f = fixture().await;
-        f.store
-            .publish(
-                &f.user,
-                &f.session,
-                json!({"session_facts":{"turn":4},"canonical":{"next_batch":0}}),
-                "generation-4".into(),
-            )
-            .await
-            .unwrap();
-        f.store
-            .request_extraction(&f.user, &f.session)
-            .await
-            .unwrap();
-        let claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
-        let port = DurableMemoriaPort {
-            inner: f.inner.clone(),
-            store: f.store.clone(),
-            claim,
-        };
+        let port = claim_extraction(&f).await;
         port.read_extraction_source().await.unwrap();
         let owner = {
             let mut backend = f.backend.lock().unwrap();
-            if change == "lost_reply" {
+            if change.starts_with("lost_reply") {
                 backend.inventory = Some(vec![backend.snapshot.clone()]);
                 backend.lose_working_receipt = true;
             } else {
-                backend.unsupported_idempotency = true;
+                backend.fail_working_before_write = true;
             }
             backend.owner.clone()
         };
@@ -447,11 +440,42 @@ async fn prepared_write_is_retried_only_when_its_source_is_unchanged() {
         };
         {
             let mut backend = f.backend.lock().unwrap();
-            backend.unsupported_idempotency = false;
+            backend.fail_working_before_write = false;
             if change == "corrected" {
                 let content = backend.snapshot["content"].as_str().unwrap();
                 backend.snapshot["content"] =
                     json!(content.replace("Complete the final turn", "Corrected task"));
+            }
+            if change == "lost_reply_source_deleted" {
+                backend
+                    .inventory
+                    .as_mut()
+                    .unwrap()
+                    .retain(|memory| memory["memory_id"] != "working-final");
+            } else if change == "lost_reply_source_corrected" {
+                let source = backend
+                    .inventory
+                    .as_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|memory| memory["memory_id"] == "working-final")
+                    .unwrap();
+                source["content"] = json!(
+                    source["content"]
+                        .as_str()
+                        .unwrap()
+                        .replace("Complete the final turn", "Corrected task")
+                );
+            } else if change == "lost_reply_source_superseded" {
+                let mut replacement = backend.snapshot.clone();
+                replacement["memory_id"] = json!("a-replacement");
+                replacement["content"] = json!(
+                    replacement["content"]
+                        .as_str()
+                        .unwrap()
+                        .replace("Complete the final turn", "Corrected task")
+                );
+                backend.inventory.as_mut().unwrap().push(replacement);
             }
         }
         if change == "deleted" {
@@ -475,7 +499,14 @@ async fn prepared_write_is_retried_only_when_its_source_is_unchanged() {
             assert_eq!(f.backend.lock().unwrap().calls.get("working"), Some(&1));
         } else {
             assert!(source.unwrap_err().contains("uncertain outcome"));
-            assert!(f.backend.lock().unwrap().writes.is_empty());
+            assert_eq!(
+                f.store.status(&f.user, &f.session).await.unwrap()["extraction_issue"],
+                "uncertain_write_source_changed"
+            );
+            assert_eq!(
+                f.backend.lock().unwrap().writes.len(),
+                usize::from(change.starts_with("lost_reply"))
+            );
             assert!(
                 f.store
                     .load_claim_work(&recovered.claim)
@@ -483,6 +514,223 @@ async fn prepared_write_is_retried_only_when_its_source_is_unchanged() {
                     .unwrap()
                     .prepared_working
                     .is_some()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn deleted_confirmed_snapshot_is_not_marked_complete() {
+    let f = fixture().await;
+    let port = claim_extraction(&f).await;
+    port.read_extraction_source().await.unwrap();
+    let content = {
+        let mut backend = f.backend.lock().unwrap();
+        backend.inventory = Some(vec![backend.snapshot.clone()]);
+        snapshot_at_turn(&backend.owner, &f.session, 4)["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let receipt = port
+        .store(&content, "working", Some(&f.session), Some("T3"))
+        .await
+        .unwrap();
+    f.store
+        .finish_extraction(&port.claim, false, 4)
+        .await
+        .unwrap();
+    port.transport(true)
+        .await
+        .unwrap()
+        .0
+        .delete_confirmed_or_absent(&receipt)
+        .await
+        .unwrap();
+    retry_now(&f).await;
+    let claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
+    let recovered = DurableMemoriaPort {
+        inner: f.inner.clone(),
+        store: f.store.clone(),
+        claim,
+    };
+    assert!(
+        recovered
+            .read_extraction_source()
+            .await
+            .unwrap_err()
+            .contains("confirmed memory snapshot is no longer current")
+    );
+    let status = f.store.status(&f.user, &f.session).await.unwrap();
+    assert_eq!(status["completed_turn"], 3);
+    assert_eq!(status["extraction_pending"], true);
+    assert_eq!(status["extraction_issue"], "confirmed_snapshot_changed");
+    assert!(
+        !f.backend
+            .lock()
+            .unwrap()
+            .inventory
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|memory| memory["memory_id"] == receipt)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn rejected_first_write_can_restart_after_source_correction() {
+    let f = fixture().await;
+    let port = claim_extraction(&f).await;
+    port.read_extraction_source().await.unwrap();
+    let content = {
+        let mut backend = f.backend.lock().unwrap();
+        backend.unsupported_idempotency = true;
+        snapshot_at_turn(&backend.owner, &f.session, 4)["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(
+        port.store(&content, "working", Some(&f.session), Some("T3"))
+            .await
+            .is_err()
+    );
+    assert!(
+        f.store
+            .load_claim_work(&port.claim)
+            .await
+            .unwrap()
+            .prepared_working
+            .is_none()
+    );
+    f.store
+        .finish_extraction(&port.claim, false, 4)
+        .await
+        .unwrap();
+    {
+        let mut backend = f.backend.lock().unwrap();
+        backend.unsupported_idempotency = false;
+        let corrected = backend.snapshot["content"]
+            .as_str()
+            .unwrap()
+            .replace("Complete the final turn", "Corrected task");
+        backend.snapshot["content"] = json!(corrected);
+    }
+    retry_now(&f).await;
+    let claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
+    let port = DurableMemoriaPort {
+        inner: f.inner.clone(),
+        store: f.store.clone(),
+        claim,
+    };
+    assert!(port.read_extraction_source().await.is_err());
+    let (_, snapshot) = port.read_extraction_source().await.unwrap();
+    assert!(snapshot.unwrap().to_markdown().contains("Corrected task"));
+    let corrected = content.replace("Complete the final turn", "Corrected task");
+    port.store(&corrected, "working", Some(&f.session), Some("T3"))
+        .await
+        .unwrap();
+    f.store
+        .finish_extraction(&port.claim, true, 4)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.store.status(&f.user, &f.session).await.unwrap()["completed_turn"],
+        4
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn unsupported_retry_does_not_clear_an_earlier_uncertain_write() {
+    let f = fixture().await;
+    let port = claim_extraction(&f).await;
+    port.read_extraction_source().await.unwrap();
+    let content = {
+        let mut backend = f.backend.lock().unwrap();
+        backend.fail_working_before_write = true;
+        snapshot_at_turn(&backend.owner, &f.session, 4)["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(
+        port.store(&content, "working", Some(&f.session), Some("T3"))
+            .await
+            .is_err()
+    );
+    f.store
+        .finish_extraction(&port.claim, false, 4)
+        .await
+        .unwrap();
+    {
+        let mut backend = f.backend.lock().unwrap();
+        backend.fail_working_before_write = false;
+        backend.unsupported_idempotency = true;
+    }
+    retry_now(&f).await;
+    let claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
+    let port = DurableMemoriaPort {
+        inner: f.inner.clone(),
+        store: f.store.clone(),
+        claim,
+    };
+    assert!(
+        port.store(&content, "working", Some(&f.session), Some("T3"))
+            .await
+            .is_err()
+    );
+    assert!(
+        f.store
+            .load_claim_work(&port.claim)
+            .await
+            .unwrap()
+            .prepared_working
+            .is_some()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn extraction_source_requires_complete_bounded_inventory() {
+    for noise_count in [64, 4096] {
+        let f = fixture().await;
+        let port = claim_extraction(&f).await;
+        {
+            let mut backend = f.backend.lock().unwrap();
+            let mut rows: Vec<Value> = (0..noise_count).map(|i| json!({
+                "memory_id":format!("{:032x}", u128::MAX - i), "user_id":backend.owner,
+                "session_id":backend.session, "memory_type":"working", "content":"other working memory"
+            })).collect();
+            let mut snapshot = backend.snapshot.clone();
+            snapshot["memory_id"] = json!("00000000000000000000000000000000");
+            rows.push(snapshot);
+            backend.inventory = Some(rows);
+        }
+        let result = port.read_extraction_source().await;
+        if noise_count == 64 {
+            let (work, snapshot) = result.unwrap();
+            assert!(
+                snapshot
+                    .unwrap()
+                    .to_markdown()
+                    .contains("Complete the final turn")
+            );
+            assert!(
+                work.active_request.unwrap()["canonical"]["source_fingerprint"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("00000000000000000000000000000000:")
+            );
+        } else {
+            assert!(result.unwrap_err().contains("bounded inventory"));
+            let work = f.store.load_claim_work(&port.claim).await.unwrap();
+            assert!(
+                work.active_request.unwrap()["canonical"]
+                    .get("source_fingerprint")
+                    .is_none()
             );
         }
     }
@@ -2255,11 +2503,9 @@ async fn stale_cleanup_preserves_receipt_through_close_and_restart(lose_response
         )
         .await
         .unwrap();
-    // Before this attempt writes, a typed read must still replace the previous
+    // Before this attempt writes, the inventory must replace the previous
     // generation's receipt with the highest-turn observed snapshot.
-    port.retrieve_scoped_typed("session memory", &f.session, 16, &["working"])
-        .await
-        .unwrap();
+    port.read_extraction_source().await.unwrap();
     assert_eq!(
         f.store
             .load_claim_work(&port.claim)
