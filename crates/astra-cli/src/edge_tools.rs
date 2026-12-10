@@ -4030,7 +4030,10 @@ impl ToolExecutor {
             match request.facet {
                 astra_core::ObservationFacet::Cache => return self.handle_introspect_cache(),
                 astra_core::ObservationFacet::SessionMemory => {
-                    return self.render_session_memory_introspect();
+                    return format!(
+                        "Remote session-memory snapshot: unknown (local evidence only)\n\n{}",
+                        Self::render_session_memory_introspect(self.active_session_id().as_deref())
+                    );
                 }
                 _ => {}
             }
@@ -4154,55 +4157,81 @@ impl ToolExecutor {
         }
     }
 
-    /// Render `introspect facet=session_memory`. Answers the
-    /// recurring question "what did astra extract this session, and
-    /// what did the last compaction inject?" without dumping enough
-    /// content to pressure context.
-    ///
-    /// Extraction events and prompt-placement traces are reconstructed from
-    /// the durable local journal. This keeps introspection aligned with the
-    /// cross-process source of truth instead of a second in-memory event copy.
-    fn render_session_memory_introspect(&self) -> String {
-        let surface_status = self
-            .active_session_id()
-            .filter(|sid| !sid.is_empty())
-            .map(|sid| {
-                let record = crate::cli::slash::slash_memory::load_local_session_memory(&sid);
-                crate::cli::slash::slash_memory::session_memory_surface_status(
-                    &sid,
-                    record.as_ref(),
-                )
-            });
-        let surface_block = surface_status
-            .as_ref()
-            .map(crate::cli::slash::slash_memory::render_session_memory_surface_status)
-            .filter(|block| !block.trim().is_empty());
-        let body = match self.load_active_session_memory_journal() {
-            Ok(Some((session_id, events))) => {
-                Self::render_session_memory_journal_fallback(&session_id, &events).unwrap_or_else(
-                    || {
-                        "# session-memory diagnostics\n\n\
-                         source: local_journal\n\
-                         No session-memory events or context-assembly traces recorded yet."
-                            .to_string()
-                    },
-                )
+    async fn handle_introspect_with_remote(&self, args: &Value) -> String {
+        let request = astra_turn_core::introspect::IntrospectRequest::from_args(args);
+        if args.get("explain").is_some()
+            || args.get("artifact").is_some()
+            || request.format.is_json()
+            || request.facet != astra_core::ObservationFacet::SessionMemory
+            || !request.source_policy.allows_edge_local_artifacts()
+            || request.source_policy == astra_core::SourcePolicy::LocalOnly
+        {
+            return self.handle_introspect(args);
+        }
+
+        let session = self.active_session_id();
+        let local = Self::render_session_memory_introspect(session.as_deref());
+        let remote = match (session, self.cloud_base.as_deref(), self.cloud_token()) {
+            (Some(session), Some(base), Some(token)) if !session.is_empty() => {
+                match astra_thin_client::ThinClient::new(base, None) {
+                    Ok(api) => crate::cli::slash::slash_memory::load_remote_session_memory(
+                        &api, &token, &session,
+                    )
+                    .await
+                    .map(|record| {
+                        if record.is_some() {
+                            "present"
+                        } else {
+                            "not returned"
+                        }
+                        .to_owned()
+                    }),
+                    Err(error) => Err(error.to_string()),
+                }
             }
-            Ok(None) => "# session-memory diagnostics\n\nNo active session journal.".to_string(),
-            Err(error) => format!("# session-memory diagnostics\n\njournal unavailable: {error}"),
+            _ => Err("no active session or authenticated server connection".into()),
         };
-        Self::prepend_session_memory_surface_status(surface_block.as_deref(), &body)
+        let status = match remote {
+            Ok(status) => format!("Remote session-memory snapshot: {status}"),
+            Err(error) => format!(
+                "Remote session-memory snapshot: unknown ({})",
+                Self::safe_session_memory_detail(&error, 512)
+            ),
+        };
+        format!("{status}\n\n{local}")
     }
 
-    fn load_active_session_memory_journal(
-        &self,
-    ) -> Result<Option<(String, Vec<astra_services::session_journal::JournalEvent>)>, String> {
-        let Some(session_id) = self.active_session_id().filter(|sid| !sid.is_empty()) else {
-            return Ok(None);
+    /// Local journal evidence is not an authoritative Server snapshot.
+    fn render_session_memory_introspect(session_id: Option<&str>) -> String {
+        let Some(session_id) = session_id.filter(|sid| !sid.is_empty()) else {
+            return "# session-memory diagnostics\n\nNo active session journal.".to_string();
         };
-        let events = astra_services::session_journal::read_journal(&session_id)
-            .map_err(|error| format!("failed to read session journal for {session_id}: {error}"))?;
-        Ok(Some((session_id, events)))
+        let window = match astra_services::session_journal::read_journal_observation_window(
+            &astra_services::OwnerScope::local_user(),
+            session_id,
+        ) {
+            Ok(window) => window,
+            Err(error) => {
+                return format!(
+                    "# session-memory diagnostics\n\njournal unavailable: failed to read session journal for {session_id}: {error}"
+                );
+            }
+        };
+        let mut body = Self::render_session_memory_journal_fallback(session_id, &window.events)
+            .unwrap_or_else(|| "# session-memory diagnostics\n\nsource: local_journal (bounded observation window)\nNo local session-memory events or context-assembly traces observed; Server evidence may exist.".to_string());
+        if !window.available {
+            body.push_str("\n\nNo local journal is available on this machine.");
+        }
+        if window.truncated {
+            body.push_str("\n\nLocal journal observation was truncated.");
+        }
+        if window.malformed_records > 0 {
+            body.push_str(&format!(
+                "\nMalformed records in local window: {}",
+                window.malformed_records
+            ));
+        }
+        body
     }
 
     fn render_session_memory_journal_fallback(
@@ -4214,6 +4243,7 @@ impl ToolExecutor {
         if events.is_empty() {
             return None;
         }
+        let safe_text = |text: &str| Self::safe_session_memory_detail(text, 512);
 
         let extractions: Vec<_> = events
             .iter()
@@ -4239,17 +4269,21 @@ impl ToolExecutor {
         });
 
         let mut out = String::from("# session-memory diagnostics\n\n");
-        writeln!(out, "source: local_journal").ok();
+        writeln!(out, "source: local_journal (bounded observation window)").ok();
         writeln!(out, "session_id: {session_id}").ok();
         writeln!(
             out,
             "session_end: {}",
-            if session_end { "present" } else { "missing" }
+            if session_end {
+                "present"
+            } else {
+                "not observed in local window"
+            }
         )
         .ok();
 
         if extractions.is_empty() {
-            out.push_str("\n## extraction journal\n(none recorded in local journal)\n");
+            out.push_str("\n## extraction journal\n(none observed in local window)\n");
         } else {
             let extracted = extractions
                 .iter()
@@ -4329,20 +4363,20 @@ impl ToolExecutor {
                     .and_then(|m| m.get("messages_count"))
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
-                let mut line = format!("- t{} {}", event.turn.unwrap_or(0), outcome,);
+                let mut line = format!("- t{} {}", event.turn.unwrap_or(0), safe_text(outcome));
                 if source != "-" {
-                    line.push_str(&format!(" source={source}"));
+                    line.push_str(&format!(" source={}", safe_text(source)));
                 }
                 if reason != "-" {
-                    line.push_str(&format!(" reason={reason}"));
+                    line.push_str(&format!(" reason={}", safe_text(reason)));
                 }
                 if let Some(llm_reason) = llm_reason {
-                    line.push_str(&format!(" llm_reason={llm_reason}"));
+                    line.push_str(&format!(" llm_reason={}", safe_text(llm_reason)));
                 }
                 if let Some(llm_detail) = llm_detail {
-                    line.push_str(&format!(" llm_detail={llm_detail}"));
+                    line.push_str(&format!(" llm_detail={}", safe_text(llm_detail)));
                 }
-                line.push_str(&format!(" model={model} messages={messages}"));
+                line.push_str(&format!(" model={} messages={messages}", safe_text(model)));
                 writeln!(out, "{line}").ok();
             }
             if extractions.len() > 8 {
@@ -4356,7 +4390,7 @@ impl ToolExecutor {
                 out,
                 "\nlast_turn_error: t{} {}",
                 event.turn.unwrap_or(0),
-                error
+                safe_text(error)
             )
             .ok();
         }
@@ -4367,12 +4401,7 @@ impl ToolExecutor {
                 .and_then(|m| m.get("alert_message"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("prompt cache break");
-            writeln!(out, "last_cache_alert: {msg}").ok();
-        }
-        if !session_end {
-            out.push_str(
-                "\nnote: session_end is missing, so any shutdown-time session-memory flush did not run.\n",
-            );
+            writeln!(out, "last_cache_alert: {}", safe_text(msg)).ok();
         }
         if let Some(pipeline) = Self::render_session_memory_pipeline_traces(&events) {
             writeln!(out, "\n{pipeline}").ok();
@@ -4432,6 +4461,7 @@ impl ToolExecutor {
             .get("memory_type")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("-");
+        let source = Self::safe_session_memory_detail(source, 80);
         let tokens = session_memory
             .get("tokens")
             .and_then(serde_json::Value::as_u64)
@@ -4439,22 +4469,24 @@ impl ToolExecutor {
         let preview = session_memory
             .get("content_preview")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .replace('\n', " ⏎ ");
-        let preview =
-            astra_text_utils::credential_redaction::redact_credentials_for_display(&preview).0;
-        let preview: String = preview.chars().take(80).collect();
+            .unwrap_or("");
+        let preview = Self::safe_session_memory_detail(preview, 80);
 
         Some(format!(
             "- t{turn} session_memory=present source={source} tokens={tokens} retrieved_memories={selected} preview=\"{preview}\""
         ))
     }
 
-    fn prepend_session_memory_surface_status(surface_block: Option<&str>, body: &str) -> String {
-        match surface_block.filter(|block| !block.trim().is_empty()) {
-            Some(block) => format!("{block}\n\n{body}"),
-            None => body.to_string(),
-        }
+    fn safe_session_memory_detail(text: &str, max_chars: usize) -> String {
+        astra_text_utils::credential_redaction::redact_credentials_for_display_streaming(
+            text,
+            256 * 1024,
+        )
+        .map(|(redacted, _)| {
+            let single_line = redacted.replace(['\r', '\n'], " ⏎ ");
+            astra_text_utils::str_preview::truncate_str(&single_line, max_chars)
+        })
+        .unwrap_or_else(|_| "[detail exceeds safe display limit]".to_string())
     }
 
     /// `introspect(facet="cache")` — prefer recent `llm_capture_*.json`
@@ -6218,7 +6250,7 @@ impl ToolExecutor {
                         .to_string()
                     }
                 }
-                "introspect" => self.handle_introspect(args),
+                "introspect" => self.handle_introspect_with_remote(args).await,
                 "model_catalog" => {
                     use astra_turn_core::model_catalog::{
                         CatalogError, ModelCatalogRequest, unavailable_page,
@@ -11685,6 +11717,73 @@ pub(crate) mod tests {
 
     // ── introspect facet=session_memory (unhappy first) ───────────────
 
+    #[tokio::test]
+    async fn introspect_session_memory_uses_authenticated_remote_source() {
+        use astra_services::SessionArtifactStore;
+        use wiremock::matchers::{body_partial_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(tmp.path());
+        let stale = astra_services::local_session_artifact_store()
+            .session_path("session-1", "session-memory.md")
+            .unwrap();
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        std::fs::write(stale, "stale local state must not be reported").unwrap();
+        for status in [200, 503] {
+            let server = MockServer::start().await;
+            let payload = json!({"memories":[{
+                "memory_id":"current", "memory_type":"working", "session_id":"session-1",
+                "content":astra_runtime::session_memory::runner::encode_session_memory_entry(
+                    "session-1", "## Active Goals\n- Continue review\n")
+            }]});
+            Mock::given(method("POST"))
+                .and(path("/memory/retrieve"))
+                .and(header("authorization", "Bearer selected-token"))
+                .and(body_partial_json(
+                    json!({"session_id":"session-1","session_scope":"only"}),
+                ))
+                .respond_with(if status == 200 {
+                    ResponseTemplate::new(status).set_body_json(payload)
+                } else {
+                    ResponseTemplate::new(status).set_body_json(
+                        json!({"detail":"unavailable Bearer synthetic-private-token-0123456789"}),
+                    )
+                })
+                .expect(1)
+                .mount(&server)
+                .await;
+            let executor = test_executor()
+                .with_cloud(server.uri(), "selected-token")
+                .with_active_session_id("session-1");
+            let output = executor
+                .execute("introspect", &json!({"facet":"session_memory"}))
+                .await;
+            assert!(!output.contains("stale local state"), "{output}");
+            if status == 200 {
+                assert!(
+                    output.contains("Remote session-memory snapshot: present"),
+                    "{output}"
+                );
+            } else {
+                assert!(
+                    output.contains("Remote session-memory snapshot: unknown"),
+                    "{output}"
+                );
+                assert!(output.contains("unavailable"), "{output}");
+                assert!(!output.contains("synthetic-private-token"), "{output}");
+            }
+            let local = executor
+                .execute(
+                    "introspect",
+                    &json!({"facet":"session_memory","source_policy":"local_only"}),
+                )
+                .await;
+            assert!(local.contains("unknown (local evidence only)"), "{local}");
+            server.verify().await;
+        }
+    }
+
     #[test]
     fn introspect_session_memory_missing_observatory_falls_back_to_journal() {
         let tmp = tempfile::tempdir().unwrap();
@@ -11723,12 +11822,62 @@ pub(crate) mod tests {
         let executor = test_executor().with_active_session_id(session_id);
         let out = executor.handle_introspect(&serde_json::json!({"facet": "session_memory"}));
         assert!(out.contains("source: local_journal"), "{out}");
-        assert!(out.contains("session_end: missing"), "{out}");
+        assert!(
+            out.contains("session_end: not observed in local window"),
+            "{out}"
+        );
         assert!(out.contains("errored reason=llm_error"), "{out}");
         assert!(
             out.contains("last_turn_error: t2 [cancelled] user_interrupted"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn introspect_session_memory_bounds_local_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(tmp.path());
+        let session_id = "sess-introspect-bounded";
+        let writer = astra_services::session_journal::JournalWriter::new(session_id).unwrap();
+        let breadcrumbs = astra_services::session_journal::SessionMemoryExtractionBreadcrumbs {
+            llm_detail: Some("x".repeat(300_000)),
+            ..Default::default()
+        };
+        writer.append(&astra_services::session_journal::JournalEvent::session_memory_extraction(
+            Some(session_id), 1, 1,
+            astra_services::session_journal::SessionMemoryExtractionOutcome::Errored {
+                reason: astra_services::session_journal::SessionMemoryExtractionErrorReason::LlmError,
+            },
+            &breadcrumbs,
+        )).unwrap();
+        let error = format!(
+            "Bearer synthetic-private-token-0123456789 {}",
+            "x".repeat(4_000)
+        );
+        writer
+            .append(&astra_services::session_journal::JournalEvent::turn_error(
+                Some(session_id),
+                2,
+                None,
+                "continue",
+                &error,
+                0,
+            ))
+            .unwrap();
+        let executor = test_executor().with_active_session_id(session_id);
+        let out = executor.handle_introspect(&json!({"facet":"session_memory"}));
+        assert!(
+            out.contains("source: local_journal (bounded observation window)"),
+            "{out}"
+        );
+        assert!(out.contains("none observed in local window"), "{out}");
+        assert!(
+            out.contains("Local journal observation was truncated"),
+            "{out}"
+        );
+        assert!(!out.contains("errored reason=llm_error"), "{out}");
+        assert!(!out.contains("synthetic-private-token"), "{out}");
+        assert!(out.chars().count() < 2_000, "{}", out.chars().count());
     }
 
     #[test]

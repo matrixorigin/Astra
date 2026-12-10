@@ -21,6 +21,7 @@ struct Backend {
     calls: BTreeMap<String, usize>,
     lose_episode_receipt: bool,
     lose_scene_receipt: bool,
+    lose_working_receipt: bool,
     lose_delete_receipt: bool,
     fail_reflection: bool,
     unsupported_idempotency: bool,
@@ -71,6 +72,7 @@ async fn store_memory(
     }
     if (kind == "episodic" && std::mem::take(&mut backend.lose_episode_receipt))
         || (kind == "semantic" && std::mem::take(&mut backend.lose_scene_receipt))
+        || (kind == "working" && std::mem::take(&mut backend.lose_working_receipt))
     {
         return (StatusCode::CREATED, Json(json!({})));
     }
@@ -386,6 +388,178 @@ async fn extraction_revalidates_deleted_and_corrected_memory() {
         assert!(source.get("source_fingerprint").is_none());
         assert!(f.backend.lock().unwrap().writes.is_empty());
     }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn prepared_write_is_retried_only_when_its_source_is_unchanged() {
+    for change in ["unchanged", "deleted", "corrected", "lost_reply"] {
+        let f = fixture().await;
+        f.store
+            .publish(
+                &f.user,
+                &f.session,
+                json!({"session_facts":{"turn":4},"canonical":{"next_batch":0}}),
+                "generation-4".into(),
+            )
+            .await
+            .unwrap();
+        f.store
+            .request_extraction(&f.user, &f.session)
+            .await
+            .unwrap();
+        let claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
+        let port = DurableMemoriaPort {
+            inner: f.inner.clone(),
+            store: f.store.clone(),
+            claim,
+        };
+        port.read_extraction_source().await.unwrap();
+        let owner = {
+            let mut backend = f.backend.lock().unwrap();
+            if change == "lost_reply" {
+                backend.inventory = Some(vec![backend.snapshot.clone()]);
+                backend.lose_working_receipt = true;
+            } else {
+                backend.unsupported_idempotency = true;
+            }
+            backend.owner.clone()
+        };
+        let prepared_content = snapshot_at_turn(&owner, &f.session, 4)["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            port.store(&prepared_content, "working", Some(&f.session), Some("T3"))
+                .await
+                .is_err()
+        );
+        f.store
+            .finish_extraction(&port.claim, false, 4)
+            .await
+            .unwrap();
+        retry_now(&f).await;
+        let claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
+        let recovered = DurableMemoriaPort {
+            inner: f.inner.clone(),
+            store: f.store.clone(),
+            claim,
+        };
+        {
+            let mut backend = f.backend.lock().unwrap();
+            backend.unsupported_idempotency = false;
+            if change == "corrected" {
+                let content = backend.snapshot["content"].as_str().unwrap();
+                backend.snapshot["content"] =
+                    json!(content.replace("Complete the final turn", "Corrected task"));
+            }
+        }
+        if change == "deleted" {
+            recovered
+                .transport(true)
+                .await
+                .unwrap()
+                .0
+                .delete_confirmed_or_absent("working-final")
+                .await
+                .unwrap();
+        }
+        let source = recovered.read_extraction_source().await;
+        if change == "unchanged" || change == "lost_reply" {
+            let (work, _) = source.unwrap();
+            let prepared = work.prepared_working.clone().unwrap();
+            let mut recovered = recovered;
+            recovered.claim.work = work;
+            recovered.replay_prepared_working(&prepared).await.unwrap();
+            assert_eq!(f.backend.lock().unwrap().writes.len(), 1);
+            assert_eq!(f.backend.lock().unwrap().calls.get("working"), Some(&1));
+        } else {
+            assert!(source.unwrap_err().contains("uncertain outcome"));
+            assert!(f.backend.lock().unwrap().writes.is_empty());
+            assert!(
+                f.store
+                    .load_claim_work(&recovered.claim)
+                    .await
+                    .unwrap()
+                    .prepared_working
+                    .is_some()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn empty_snapshot_is_a_valid_incremental_baseline() {
+    let f = fixture().await;
+    f.backend.lock().unwrap().working_active = false;
+    let head = json!({
+        "schema_version":1,
+        "key":{"schema_version":1,"isolation_domain":"server","owner_user_id":f.user,"session_id":f.session,"branch_id":"main"},
+        "cursor":{"schema_version":1,"owner_id":f.user,"session_id":f.session,"branch_id":"main","completed_turn":4,"journal_event_seq":4,"conversation_seq":4,"canonical_root_hash":"root","projection_schema":1,"compaction_generation":0},
+        "latest_manifest_root":"manifest","total_canonical_bytes":0,"total_message_count":0,"writer_epoch":1
+    });
+    f.store
+        .publish(
+            &f.user,
+            &f.session,
+            json!({"session_facts":{"turn":4},"canonical":{"head":head,"next_batch":0}}),
+            "generation-4".into(),
+        )
+        .await
+        .unwrap();
+    f.store
+        .request_extraction(&f.user, &f.session)
+        .await
+        .unwrap();
+    let claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
+    let port = DurableMemoriaPort {
+        inner: f.inner.clone(),
+        store: f.store.clone(),
+        claim,
+    };
+    assert!(port.read_extraction_source().await.unwrap().1.is_none());
+    f.store
+        .finish_extraction(&port.claim, true, 4)
+        .await
+        .unwrap();
+    f.store
+        .publish(
+            &f.user,
+            &f.session,
+            json!({"session_facts":{"turn":5},"canonical":{"head":head,"next_batch":0}}),
+            "generation-5".into(),
+        )
+        .await
+        .unwrap();
+    f.store
+        .request_extraction(&f.user, &f.session)
+        .await
+        .unwrap();
+    let claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
+    let port = DurableMemoriaPort {
+        inner: f.inner.clone(),
+        store: f.store.clone(),
+        claim,
+    };
+    let (work, _) = port.read_extraction_source().await.unwrap();
+    let baseline = work.completed_source.unwrap();
+    assert_eq!(baseline.head.cursor.completed_turn, 4);
+    assert_eq!(baseline.snapshot_fingerprint, "");
+    assert_eq!(
+        work.active_request.unwrap()["canonical"]["source_fingerprint"],
+        ""
+    );
+
+    // A newly created snapshot invalidates the absent baseline rather than
+    // allowing the old head to be skipped.
+    f.backend.lock().unwrap().working_active = true;
+    assert!(port.read_extraction_source().await.is_err());
+    let (work, _) = port.read_extraction_source().await.unwrap();
+    assert_ne!(
+        work.active_request.unwrap()["canonical"]["source_fingerprint"],
+        ""
+    );
 }
 
 async fn close_session(f: &Fixture) {

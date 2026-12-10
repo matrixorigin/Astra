@@ -2,38 +2,35 @@
 
 use serde_json::Value;
 
-use crate::tool::{
-    deferred_activation::parse_deferred_tool_invocation, policy::is_tool_concurrency_safe,
-};
+use crate::tool::deferred_activation::parse_deferred_tool_invocation;
 
-fn memory_call_is_read_only(name: &str, input: &Value) -> Option<bool> {
-    if name != "memory" && name != "invoke_tool" {
-        return None;
+fn is_memory_call(name: &str, input: &Value) -> bool {
+    if name == "memory" {
+        return true;
+    }
+    if name != "invoke_tool" {
+        return false;
     }
     let decoded;
     let input = if let Some(raw) = input.as_str() {
         decoded = serde_json::from_str::<Value>(raw).ok();
-        decoded.as_ref()?
+        let Some(decoded) = decoded.as_ref() else {
+            return false;
+        };
+        decoded
     } else {
         input
     };
-    if name == "invoke_tool" {
-        let invocation = parse_deferred_tool_invocation(input).ok()?;
-        return (invocation.name == "memory")
-            .then(|| is_tool_concurrency_safe("memory", Some(&invocation.arguments)));
-    }
-    Some(is_tool_concurrency_safe("memory", Some(input)))
+    parse_deferred_tool_invocation(input).is_ok_and(|invocation| invocation.name == "memory")
 }
 
 /// Avoid re-learning memory results or replaying the current memory write. A
-/// read-only lookup must not discard independent new facts in the user's input.
-/// For those turns retain only human input, because assistant output may quote
-/// a retrieved memory. Unrecognized memory actions are treated as writes.
+/// memory operation must not discard independent facts in the user's input.
+/// Retain only human input for those turns: assistant output may quote memory.
 pub fn filter_memory_operation_turns(messages: &[Value]) -> Vec<Value> {
     let mut filtered = Vec::with_capacity(messages.len());
     let mut start = 0;
     let append = |filtered: &mut Vec<Value>, segment: &[Value]| {
-        let mut read_only = true;
         let mut has_call = false;
         let mut has_result = false;
         for message in segment {
@@ -50,13 +47,7 @@ pub fn filter_memory_operation_turns(messages: &[Value]) -> Vec<Value> {
             for call in calls {
                 let function = &call["function"];
                 if let Some(name) = function.get("name").and_then(Value::as_str) {
-                    // Malformed direct memory calls are never treated as reads.
-                    let result = memory_call_is_read_only(name, &function["arguments"])
-                        .or_else(|| (name == "memory").then_some(false));
-                    if let Some(safe) = result {
-                        has_call = true;
-                        read_only &= safe;
-                    }
+                    has_call |= is_memory_call(name, &function["arguments"]);
                 }
             }
             let blocks = message
@@ -69,27 +60,17 @@ pub fn filter_memory_operation_turns(messages: &[Value]) -> Vec<Value> {
                     continue;
                 }
                 if let Some(name) = block.get("name").and_then(Value::as_str) {
-                    let result = memory_call_is_read_only(name, &block["input"])
-                        .or_else(|| (name == "memory").then_some(false));
-                    if let Some(safe) = result {
-                        has_call = true;
-                        read_only &= safe;
-                    }
+                    has_call |= is_memory_call(name, &block["input"]);
                 }
             }
         }
-        if has_result && !has_call {
-            return;
-        }
-        if has_call && !read_only {
-            return;
-        }
+        let has_memory = has_call || has_result;
         filtered.extend(
             segment
                 .iter()
                 .filter(|message| {
                     !astra_turn_types::is_runtime_owned_message(message)
-                        && (!has_call || astra_turn_types::is_human_user_message(message))
+                        && (!has_memory || astra_turn_types::is_human_user_message(message))
                 })
                 .map(astra_core::model_wire::responses::without_continuation),
         );
@@ -131,17 +112,28 @@ mod tests {
     }
 
     #[test]
-    fn writes_unknown_calls_and_orphan_memory_results_are_excluded() {
-        for call in [
+    fn writes_unknown_calls_and_orphan_memory_results_keep_only_user_evidence() {
+        let mut calls = vec![
             json!({"role":"assistant", "tool_calls":[{"function":{"name":"memory", "arguments":"{\"action\":\"forget\"}"}}]}),
             json!({"role":"assistant", "tool_calls":[{"function":{"name":"memory", "arguments":"not json"}}]}),
             json!({"role":"tool", "name":"memory", "content":"unknown"}),
-        ] {
+        ];
+        for action in ["remember", "update", "forget"] {
+            calls.push(json!({"role":"assistant", "tool_calls":[{"function":{
+                "name":"invoke_tool",
+                "arguments":json!({"name":"memory","arguments":{"action":action}}).to_string()
+            }}]}));
+        }
+        for call in calls {
             let messages = vec![
-                json!({"role":"user","content":"Forget this preference."}),
+                json!({"role":"user","content":"Forget this preference; I also prefer concise answers."}),
                 call,
+                json!({"role":"assistant","content":"The old preference was verbose."}),
             ];
-            assert!(filter_memory_operation_turns(&messages).is_empty());
+            assert_eq!(
+                filter_memory_operation_turns(&messages),
+                vec![messages[0].clone()]
+            );
         }
     }
 

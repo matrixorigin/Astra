@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use astra_prompts::memory_proto::{MemoryEntry, NS_SESSION, ST_ACTIVE};
-use astra_services::SessionArtifactStore;
 use astra_services::session_journal::SessionMemoryExtractionErrorReason;
 use astra_turn_core::cloud_session_memory_extract::{
     SESSION_MEMORY_TEMPLATE, build_extraction_prompt, extract_section,
@@ -22,7 +21,6 @@ pub const SESSION_MEMORY_MEMORIA_TYPE: &str = "working";
 const SESSION_MEMORY_SCHEMA_VERSION: u16 = 2;
 const CURRENT_SESSION_MEMORY_RETRIEVE_TOP_K: usize = 64;
 const STALE_SNAPSHOT_CLEANUP_PAGE_SIZE: usize = 16;
-const LOCAL_SESSION_MEMORY_METADATA_FILE: &str = "session-memory.meta.json";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionNarrative {
@@ -113,50 +111,6 @@ pub struct SessionMemorySnapshot {
     #[serde(default)]
     pub facts: SessionFacts,
     pub narrative: SessionNarrative,
-}
-
-fn default_stable_memory_epoch() -> u32 {
-    1
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SessionMemoryArtifactMetadata {
-    pub session_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_local_refresh_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub current_snapshot_source: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_extracted_turn: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_extraction_source: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_remote_sync_status: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_remote_sync_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_remote_sync_detail: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_selector_model: Option<String>,
-    #[serde(default = "default_stable_memory_epoch")]
-    pub stable_memory_epoch: u32,
-}
-
-impl Default for SessionMemoryArtifactMetadata {
-    fn default() -> Self {
-        Self {
-            session_id: String::new(),
-            last_local_refresh_at: None,
-            current_snapshot_source: None,
-            last_extracted_turn: None,
-            last_extraction_source: None,
-            last_remote_sync_status: None,
-            last_remote_sync_at: None,
-            last_remote_sync_detail: None,
-            last_selector_model: None,
-            stable_memory_epoch: default_stable_memory_epoch(),
-        }
-    }
 }
 
 impl SessionMemorySnapshot {
@@ -692,30 +646,6 @@ pub(crate) async fn load_current_session_memory_source(
             Err(e)
         }
     }
-}
-
-pub fn load_local_session_memory_metadata(
-    session_id: &str,
-) -> Option<SessionMemoryArtifactMetadata> {
-    let session_id = session_id.trim();
-    if session_id.is_empty() {
-        return None;
-    }
-    let path = astra_services::local_session_artifact_store()
-        .session_path(session_id, LOCAL_SESSION_MEMORY_METADATA_FILE)
-        .ok()?;
-    let raw = std::fs::read_to_string(path).ok()?;
-    let mut metadata = serde_json::from_str::<SessionMemoryArtifactMetadata>(&raw).ok()?;
-    if metadata.session_id.trim().is_empty() {
-        metadata.session_id = session_id.to_string();
-    }
-    // Older or manually edited metadata files may explicitly store `0`,
-    // which bypasses serde's defaulting. Normalize it here so the rest of
-    // the read path can treat the epoch as a total invariant.
-    if metadata.stable_memory_epoch == 0 {
-        metadata.stable_memory_epoch = default_stable_memory_epoch();
-    }
-    Some(metadata)
 }
 
 pub fn select_latest_session_memory_snapshot<'a>(
@@ -2065,6 +1995,9 @@ mod tests {
         };
         let messages = vec![
             json!({"role":"user", "content":"For future code reviews, I prefer concise summaries. Please remember this preference."}),
+            json!({"role":"assistant", "tool_calls":[{"function":{
+                "name":"invoke_tool", "arguments":"{\"name\":\"memory\",\"arguments\":{\"action\":\"remember\"}}"
+            }}]}),
         ];
         let facts = SessionFacts {
             turn: 1,
@@ -3882,7 +3815,7 @@ review uncommitted changes
     }
 
     #[test]
-    fn session_memory_extraction_excludes_structured_memory_operation_turns() {
+    fn session_memory_extraction_keeps_user_evidence_without_memory_results() {
         let messages = vec![
             json!({"role": "user", "content": "Remember the release date is June 15."}),
             json!({
@@ -3907,6 +3840,7 @@ review uncommitted changes
         assert_eq!(
             session_memory_extraction_messages(&messages),
             vec![
+                json!({"role": "user", "content": "Remember the release date is June 15."}),
                 json!({"role": "user", "content": "Rust ownership prevents data races."}),
                 json!({"role": "assistant", "content": "That is a useful fact."}),
             ]

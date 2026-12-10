@@ -3,7 +3,7 @@
 //! memory schema, authority resolver, extractor or governance sequence.
 
 use crate::turn::cloud::memoria_compact::{
-    HttpMemoriaPort, encode_episode_memory, encode_scene_memory,
+    HttpMemoriaPort, encode_episode_memory, encode_scene_memory, idempotent_memory_id,
 };
 use astra_memoria::{MemoriaMemory, MemoriaOperationError, MemoriaPort, ReflectSummary};
 use astra_services::session_memory_lifecycle::{
@@ -52,11 +52,47 @@ impl DurableMemoriaPort {
         ),
         String,
     > {
-        let client = self.transport(false).await?.0;
+        let (client, owner) = self.transport(false).await?;
         let source =
             super::runner::load_current_session_memory_source(&client, &self.claim.session_id)
                 .await
                 .map_err(|error| error.to_string())?;
+        if let (Some(prepared), Some((memory, _))) =
+            (self.claim.work.prepared_working.as_ref(), source.as_ref())
+        {
+            let key = prepared.get("key").and_then(Value::as_str);
+            if prepared.get("owner").and_then(Value::as_str) == Some(owner.as_str())
+                && prepared.get("content").and_then(Value::as_str) == Some(memory.content.as_str())
+                && let Some(key) = key
+                && memory.memory_id == idempotent_memory_id(&owner, key)?
+            {
+                // A missing response is reconciled from the exact owner-bound
+                // record; never recreate it merely to recover its receipt.
+                let prepared = prepared.clone();
+                let key = key.to_owned();
+                let id = memory.memory_id.clone();
+                let work = self
+                    .store
+                    .with_fenced_state(
+                        &self.claim.user_id,
+                        &self.claim.session_id,
+                        Some(&self.claim.token),
+                        false,
+                        move |work| {
+                            Box::pin(async move {
+                                if work.prepared_working.as_ref() != Some(&prepared) {
+                                    return Err("working write checkpoint was superseded".into());
+                                }
+                                work.receipts.insert(key, id.clone());
+                                work.working_memory_id = Some(id);
+                                Ok(work.clone())
+                            })
+                        },
+                    )
+                    .await?;
+                return Ok((work, source.map(|(_, snapshot)| snapshot)));
+            }
+        }
         let fingerprint = source.as_ref().map_or_else(String::new, |(memory, _)| {
             astra_services::session_memory_lifecycle::memory_snapshot_fingerprint(
                 &memory.memory_id,

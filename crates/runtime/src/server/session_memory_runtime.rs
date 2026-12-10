@@ -401,7 +401,7 @@ pub(crate) async fn drive_session_memory_work(
             }
             // This is the read the extractor already required; retaining its
             // result avoids a second Memoria request before the first batch.
-            let initial_snapshot = if current_claim.work.prepared_working.is_none() {
+            let initial_snapshot = {
                 let port = DurableMemoriaPort {
                     inner: Arc::new(client.clone()),
                     store: store.clone(),
@@ -421,8 +421,6 @@ pub(crate) async fn drive_session_memory_work(
                     .map(str::to_owned);
                 current_claim.work = work;
                 snapshot
-            } else {
-                None
             };
             use astra_services::session_context_coordinator::{
                 DatabaseSessionContextCoordinator, SessionContextCoordinator,

@@ -318,43 +318,60 @@ impl SessionMemoryLifecycleStore {
                 false,
                 move |work| {
                     Box::pin(async move {
-                        if work.prepared_working.is_none() {
-                            if let Some(source) = work
-                                .active_request
-                                .as_mut()
-                                .and_then(|request| request.get_mut("canonical"))
-                                .and_then(Value::as_object_mut)
-                            {
-                                let recorded =
-                                    source.get("source_fingerprint").and_then(Value::as_str);
-                                let next = source
-                                    .get("next_batch")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(0);
-                                if recorded.is_some_and(|recorded| recorded != fingerprint)
-                                    || (recorded.is_none() && next > 0)
-                                {
-                                    source.insert("next_batch".into(), Value::from(0));
-                                    source.remove("partial_snapshot");
-                                    source.remove("source_fingerprint");
-                                    work.working_memory_id = memory_id;
-                                    return Ok((false, work.clone()));
-                                }
-                                if recorded.is_none() {
-                                    source.insert(
-                                        "source_fingerprint".into(),
-                                        Value::from(fingerprint),
-                                    );
-                                }
+                        if let Some(prepared) = work.prepared_working.as_ref() {
+                            let confirmed = prepared
+                                .get("key")
+                                .and_then(Value::as_str)
+                                .and_then(|key| work.receipts.get(key));
+                            if confirmed.is_some() && confirmed == work.working_memory_id.as_ref() {
+                                return Ok((true, work.clone()));
                             }
-                            work.working_memory_id = memory_id;
+                            let recorded = work
+                                .active_request
+                                .as_ref()
+                                .and_then(|request| {
+                                    request.pointer("/canonical/source_fingerprint")
+                                })
+                                .and_then(Value::as_str);
+                            // The result of the prepared write is uncertain. Do not
+                            // replay it against a source the user has since changed.
+                            return Ok((recorded == Some(fingerprint.as_str()), work.clone()));
                         }
+                        if let Some(source) = work
+                            .active_request
+                            .as_mut()
+                            .and_then(|request| request.get_mut("canonical"))
+                            .and_then(Value::as_object_mut)
+                        {
+                            let recorded = source.get("source_fingerprint").and_then(Value::as_str);
+                            let next = source
+                                .get("next_batch")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            if recorded.is_some_and(|recorded| recorded != fingerprint)
+                                || (recorded.is_none() && next > 0)
+                            {
+                                source.insert("next_batch".into(), Value::from(0));
+                                source.remove("partial_snapshot");
+                                source.remove("source_fingerprint");
+                                work.working_memory_id = memory_id;
+                                return Ok((false, work.clone()));
+                            }
+                            if recorded.is_none() {
+                                source
+                                    .insert("source_fingerprint".into(), Value::from(fingerprint));
+                            }
+                        }
+                        work.working_memory_id = memory_id;
                         Ok((true, work.clone()))
                     })
                 },
             )
             .await?;
         if !valid {
+            if work.prepared_working.is_some() {
+                return Err("prepared memory write has an uncertain outcome and its source changed; inspect memory before retrying".into());
+            }
             return Err(
                 "session memory changed during extraction; retry from canonical context".into(),
             );
@@ -699,13 +716,9 @@ impl SessionMemoryLifecycleStore {
                         });
                     work.completed_source =
                         head.zip(snapshot_fingerprint)
-                            .and_then(|(head, snapshot_fingerprint)| {
-                                (!snapshot_fingerprint.is_empty()).then_some(
-                                    CompletedMemorySource {
-                                        head,
-                                        snapshot_fingerprint,
-                                    },
-                                )
+                            .map(|(head, snapshot_fingerprint)| CompletedMemorySource {
+                                head,
+                                snapshot_fingerprint,
                             });
                     work.completed_fingerprint = work.active_fingerprint.take();
                     work.completed_turn = Some(turn);

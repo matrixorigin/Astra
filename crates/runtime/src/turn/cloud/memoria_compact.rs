@@ -157,6 +157,16 @@ pub struct HttpMemoriaPort {
     durable_main_branch: bool,
 }
 
+pub(crate) fn idempotent_memory_id(owner: &str, key: &str) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let identity = json!(["memoria.store.v1", owner, "main", key]);
+    let digest = Sha256::digest(serde_json::to_vec(&identity).map_err(|error| error.to_string())?);
+    Ok(digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
 impl HttpMemoriaPort {
     /// Durable receipts use main, independently of a user's Memoria checkout.
     pub(crate) fn for_durable_session(mut self) -> Self {
@@ -322,18 +332,11 @@ impl HttpMemoriaPort {
         trust_tier: &str,
         key: &str,
     ) -> Result<String, String> {
-        use sha2::{Digest, Sha256};
         let owner = self
             .owner_user_id
             .as_deref()
             .ok_or("idempotent write requires an owner")?;
-        let identity = json!(["memoria.store.v1", owner, "main", key]);
-        let digest =
-            Sha256::digest(serde_json::to_vec(&identity).map_err(|error| error.to_string())?);
-        let expected: String = digest[..16]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let expected = idempotent_memory_id(owner, key)?;
         let url = format!(
             "{}/v1/memories/idempotent",
             self.base_url.trim_end_matches('/')

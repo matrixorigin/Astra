@@ -198,14 +198,20 @@ with overlapping boundary context. Intermediate, sanitized narrative is kept in
 the existing work record; only a fully processed head is published to Memoria.
 The completed-turn watermark advances after all batches finish and any changed
 snapshot is published. The settled Context head and the exact working-snapshot
-fingerprint form the baseline for the next extraction. When both still match,
+fingerprint form the baseline for the next extraction, including a confirmed
+absence of a snapshot. When both still match,
 the coordinator validates and reads only the appended canonical Context;
 compaction or a changed snapshot requires a full read. A retry continues from
 the last confirmed batch, but discards its partial result if its input snapshot
-was deleted or corrected. Memoria does not provide an atomic conditional write
-against that input, so deletion concurrent with the final write can still race
-the last check. This intentionally trades
-per-turn long-term-memory freshness for fewer writes and model calls. Runtime-only
+was deleted or corrected. A prepared write with a missing response is accepted
+without replay when its exact owner-bound id and content are already visible;
+otherwise it is replayed only while its source still matches. A changed source
+leaves the outcome unresolved rather than recreating stale memory. Memoria does
+not provide an atomic conditional write against that input, so deletion
+concurrent with the final write can still race the last check. Idempotent retry
+also depends on Memoria retaining its receipt or tombstone; physical erasure ends
+that guarantee. This intentionally trades per-turn long-term-memory freshness
+for fewer writes and model calls. Runtime-only
 per-turn facts are not checkpointed separately for memory; extraction derives
 content from the committed conversation and turn coordinate. No in-process
 snapshot or per-turn handoff is required for recovery.

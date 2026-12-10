@@ -1320,7 +1320,7 @@ enum MemoryReadEffect {
     Health(Result<String, String>),
     Session {
         session_id: String,
-        result: Box<Result<MemorySessionSurface, String>>,
+        result: Box<Result<Option<crate::cli::slash::slash_memory::SessionMemoryRecord>, String>>,
     },
     List {
         args: crate::cli::cli_config::cli_args::MemoryListArgs,
@@ -1331,12 +1331,6 @@ enum MemoryReadEffect {
         query: String,
         result: Result<Vec<serde_json::Value>, String>,
     },
-}
-
-struct MemorySessionSurface {
-    record: Option<crate::cli::slash::slash_memory::SessionMemoryRecord>,
-    status_hint: Option<crate::cli::slash::slash_memory::SessionMemoryStatusHint>,
-    status: crate::cli::slash::slash_memory::SessionMemorySurfaceStatus,
 }
 
 struct SlashBackgroundReadCompletion {
@@ -1820,20 +1814,11 @@ async fn load_memory_session_surface(
     session_id: String,
     api: astra_thin_client::ThinClient,
     profile: Option<String>,
-) -> Result<MemorySessionSurface, String> {
+) -> Result<Option<crate::cli::slash::slash_memory::SessionMemoryRecord>, String> {
     let token = crate::cli::session::session_runtime::fresh_access_token(&api, profile.as_deref())
         .await
         .ok_or_else(|| "Not logged in. Use /login.".to_string())?;
-    let record =
-        crate::cli::slash::slash_memory::load_remote_session_memory(&api, &token, &session_id)
-            .await?;
-    let status =
-        crate::cli::slash::slash_memory::SessionMemorySurfaceStatus::remote(record.as_ref());
-    Ok(MemorySessionSurface {
-        record,
-        status_hint: None,
-        status,
-    })
+    crate::cli::slash::slash_memory::load_remote_session_memory(&api, &token, &session_id).await
 }
 
 async fn load_memory_search(
@@ -2374,26 +2359,18 @@ fn apply_memory_read_effect(
             )));
         }
         MemoryReadEffect::Session { session_id, result } => match *result {
-            Ok(surface) => {
-                let body = surface
-                    .record
+            Ok(record) => {
+                let body = record
                     .as_ref()
                     .map(|memory| memory.body.as_str())
                     .unwrap_or_default();
-                let summary = surface
-                    .record
-                    .as_ref()
-                    .and_then(|memory| memory.summary.as_deref());
+                let summary = record.as_ref().and_then(|memory| memory.summary.as_deref());
                 chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
                     crate::cli::slash::slash_memory::format_session_memory_response(
                         summary,
                         body,
                         Some(&session_id),
-                        surface
-                            .status_hint
-                            .as_ref()
-                            .map(|hint| hint.summary.as_str()),
-                        Some(&surface.status),
+                        record.is_some(),
                     ),
                 ));
             }
@@ -31494,32 +31471,17 @@ mod tests {
     fn background_session_memory_keeps_snapshot_and_status_as_separate_facts() {
         let mut bottom_pane = BottomPane::new();
         let mut widget = chat_widget::ChatWidget::new("session-memory");
-        let surface = MemorySessionSurface {
-            record: Some(crate::cli::slash::slash_memory::SessionMemoryRecord {
-                memory_id: "local-session-memory".into(),
-                summary: Some("Review branch state".into()),
-                body: "## Active Goals\n- Finish the review".into(),
-            }),
-            status_hint: None,
-            status: crate::cli::slash::slash_memory::SessionMemorySurfaceStatus {
-                snapshot: "local current-session artifact".into(),
-                snapshot_provenance: Some("canonical local artifact".into()),
-                extraction: Some("fresh".into()),
-                prompt_injection: Some("present on turn 4; 85 tokens".into()),
-                repository_prompt_memories: None,
-                user_preferences: None,
-                remote_sync: Some("not required".into()),
-                last_local_refresh_at: Some("2026-07-13T00:00:00Z".into()),
-                stable_memory_epoch: Some(4),
-            },
-        };
+        let record = Some(crate::cli::slash::slash_memory::SessionMemoryRecord {
+            summary: Some("Review branch state".into()),
+            body: "## Active Goals\n- Finish the review".into(),
+        });
 
         apply_slash_background_read_effect(
             true,
             0,
             SlashBackgroundReadEffect::Memory(MemoryReadEffect::Session {
                 session_id: "session-memory".into(),
-                result: Box::new(Ok(surface)),
+                result: Box::new(Ok(record)),
             }),
             &mut bottom_pane,
             &mut widget,
@@ -31534,7 +31496,7 @@ mod tests {
                 ..
             }) if text.contains("Review branch state")
                 && text.contains("Finish the review")
-                && text.contains("Current Session Snapshot: local current-session artifact")
+                && text.contains("Current Session Snapshot: remote Memoria session memory")
         ));
     }
 

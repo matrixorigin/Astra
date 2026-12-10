@@ -1,9 +1,6 @@
 use crate::cli::{cli_config::cli_utils::map_thin_err, session::session_runtime};
 use astra_runtime::prompts;
-use astra_services::session_artifact_store::SessionArtifactStore;
 use crossterm::style::Stylize;
-
-const SESSION_MEMORY_STATUS_TAIL_LIMIT: usize = 128;
 
 const SECTION_DISPLAY_NAMES: &[(&str, &str)] = &[
     ("Active Goals", "🎯 Active Goals"),
@@ -30,48 +27,8 @@ const FALLBACK_SECTION_DISPLAY_NAMES: &[(&str, &str)] = &[
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionMemoryRecord {
-    pub(crate) memory_id: String,
     pub(crate) summary: Option<String>,
     pub(crate) body: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SessionMemoryStatusHint {
-    pub(crate) summary: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SessionMemorySurfaceStatus {
-    pub(crate) snapshot: String,
-    pub(crate) snapshot_provenance: Option<String>,
-    pub(crate) extraction: Option<String>,
-    pub(crate) prompt_injection: Option<String>,
-    pub(crate) repository_prompt_memories: Option<String>,
-    pub(crate) user_preferences: Option<String>,
-    pub(crate) remote_sync: Option<String>,
-    pub(crate) last_local_refresh_at: Option<String>,
-    pub(crate) stable_memory_epoch: Option<u32>,
-}
-
-impl SessionMemorySurfaceStatus {
-    pub(crate) fn remote(record: Option<&SessionMemoryRecord>) -> Self {
-        Self {
-            snapshot: if record.is_some() {
-                "remote Memoria session memory"
-            } else {
-                "not available"
-            }
-            .into(),
-            snapshot_provenance: None,
-            extraction: None,
-            prompt_injection: None,
-            repository_prompt_memories: None,
-            user_preferences: None,
-            remote_sync: None,
-            last_local_refresh_at: None,
-            stable_memory_epoch: None,
-        }
-    }
 }
 
 fn confirmed_memory_purge_notice(body: &str, memory_id: &str) -> Result<String, String> {
@@ -229,8 +186,7 @@ pub(crate) fn format_session_memory_response(
     summary: Option<&str>,
     body: &str,
     session_id: Option<&str>,
-    status_hint: Option<&str>,
-    surface_status: Option<&SessionMemorySurfaceStatus>,
+    has_snapshot: bool,
 ) -> String {
     let mut out = String::new();
     let headline = summary
@@ -245,20 +201,17 @@ pub(crate) fn format_session_memory_response(
         out.push_str(&format!("\nsession: {sid}"));
     }
 
-    if let Some(status) = surface_status {
-        let block = render_session_memory_surface_status(status);
-        if !block.is_empty() {
-            out.push_str("\n\n");
-            out.push_str(&block);
-        }
-    }
+    let snapshot = if has_snapshot {
+        "remote Memoria session memory"
+    } else {
+        "not available"
+    };
+    out.push_str(&format!(
+        "\n\nMemory Status\n- Current Session Snapshot: {snapshot}"
+    ));
 
     if body.trim().is_empty() {
-        if let Some(hint) = status_hint.filter(|hint| !hint.trim().is_empty()) {
-            out.push_str(&format!("\n\n{hint}"));
-        } else {
-            out.push_str("\n\nNo current-session snapshot is available. It may not have been created or may have been cleaned up; use /memory search to find saved memories.");
-        }
+        out.push_str("\n\nNo current-session snapshot is available. It may not have been created or may have been cleaned up; use /memory search to find saved memories.");
         return out;
     }
 
@@ -270,384 +223,41 @@ pub(crate) fn format_session_memory_response(
     out
 }
 
-pub(crate) fn render_session_memory_surface_status(status: &SessionMemorySurfaceStatus) -> String {
-    let mut lines = vec![
-        "Memory Status".to_string(),
-        format!("- Current Session Snapshot: {}", status.snapshot),
-    ];
-    if let Some(provenance) = status.snapshot_provenance.as_deref() {
-        lines.push(format!("- Snapshot Provenance: {provenance}"));
-    }
-    if let Some(ts) = status.last_local_refresh_at.as_deref() {
-        lines.push(format!("- Last Local Refresh: {ts}"));
-    }
-    if let Some(extraction) = status.extraction.as_deref() {
-        lines.push(format!("- Extraction Status: {extraction}"));
-    }
-    if let Some(injection) = status.prompt_injection.as_deref() {
-        lines.push(format!("- Current Session Snapshot Injection: {injection}"));
-    }
-    if let Some(repo) = status.repository_prompt_memories.as_deref() {
-        lines.push(format!("- Repository Memory Injection: {repo}"));
-    }
-    if let Some(preferences) = status.user_preferences.as_deref() {
-        lines.push(format!("- User Preferences: {preferences}"));
-    }
-    if let Some(sync) = status.remote_sync.as_deref() {
-        lines.push(format!("- Remote Sync: {sync}"));
-    }
-    if let Some(epoch) = status.stable_memory_epoch {
-        lines.push(format!("- Stable Memory Epoch: {epoch}"));
-    }
-    lines.join("\n")
-}
-
-pub(crate) fn session_memory_surface_status(
-    session_id: &str,
-    record: Option<&SessionMemoryRecord>,
-) -> SessionMemorySurfaceStatus {
-    let metadata =
-        astra_runtime::session_memory::runner::load_local_session_memory_metadata(session_id);
-    let snapshot = match record {
-        Some(record) if record.memory_id == "local-session-memory" => {
-            "local current-session artifact".to_string()
-        }
-        Some(_) => "remote Memoria session memory".to_string(),
-        None => metadata
-            .as_ref()
-            .and_then(|meta| meta.current_snapshot_source.as_deref())
-            .map(|source| format!("not loaded (last writer: {source})"))
-            .unwrap_or_else(|| "not available".to_string()),
-    };
-    let extraction = latest_session_memory_status_hint(session_id).map(|hint| hint.summary);
-    let snapshot_provenance = metadata.as_ref().and_then(render_snapshot_provenance);
-    let prompt_trace = latest_prompt_memory_trace(session_id);
-    let prompt_injection = prompt_trace.as_ref().map(|trace| {
-        let status = if trace.session_memory_present {
-            "present"
-        } else {
-            "absent"
-        };
-        format!(
-            "{status} on turn {}; {} tokens",
-            trace.turn, trace.session_memory_tokens
-        )
-    });
-    let repository_prompt_memories = prompt_trace.as_ref().map(|trace| {
-        format!(
-            "{} repository {} on turn {}",
-            trace.repository_memory_count,
-            if trace.repository_memory_count == 1 {
-                "memory"
-            } else {
-                "memories"
-            },
-            trace.turn
-        )
-    });
-    let user_preferences = prompt_trace.as_ref().and_then(|trace| {
-        if trace.user_preferences_tokens == 0 {
-            None
-        } else {
-            Some(format!(
-                "{} prompt tokens on turn {}",
-                trace.user_preferences_tokens, trace.turn
-            ))
-        }
-    });
-    let remote_sync = metadata
-        .as_ref()
-        .and_then(render_remote_sync_status)
-        .or_else(|| {
-            record
-                .filter(|record| record.memory_id != "local-session-memory")
-                .map(|_| "using remote Memoria snapshot".to_string())
-        });
-    SessionMemorySurfaceStatus {
-        snapshot,
-        snapshot_provenance,
-        extraction,
-        prompt_injection,
-        repository_prompt_memories,
-        user_preferences,
-        remote_sync,
-        last_local_refresh_at: metadata
-            .as_ref()
-            .and_then(|meta| meta.last_local_refresh_at.clone()),
-        stable_memory_epoch: metadata
-            .as_ref()
-            .map(|meta| meta.stable_memory_epoch)
-            .filter(|epoch| *epoch > 0),
-    }
-}
-
-fn render_snapshot_provenance(
-    metadata: &astra_runtime::session_memory::runner::SessionMemoryArtifactMetadata,
-) -> Option<String> {
-    let mut parts = Vec::new();
-    if let Some(turn) = metadata.last_extracted_turn {
-        parts.push(format!("turn {turn}"));
-    }
-    if let Some(source) = metadata
-        .last_extraction_source
-        .as_deref()
-        .filter(|source| !source.trim().is_empty())
-    {
-        parts.push(format!("source {}", source.replace('_', " ")));
-    }
-    if let Some(writer) = metadata
-        .current_snapshot_source
-        .as_deref()
-        .filter(|writer| !writer.trim().is_empty())
-    {
-        parts.push(format!("writer {}", writer.replace('_', " ")));
-    }
-    if let Some(model) = metadata
-        .last_selector_model
-        .as_deref()
-        .filter(|model| !model.trim().is_empty())
-    {
-        parts.push(format!("selector {model}"));
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(" · "))
-    }
-}
-
-fn render_remote_sync_status(
-    metadata: &astra_runtime::session_memory::runner::SessionMemoryArtifactMetadata,
-) -> Option<String> {
-    let status = match metadata.last_remote_sync_status.as_deref()? {
-        "memoria_pending" => "pending remote Memoria sync",
-        "memoria_synced" => "Memoria sync complete",
-        "memoria_failed" => "Memoria sync failed",
-        other => other,
-    };
-    let when = metadata
-        .last_remote_sync_at
-        .as_deref()
-        .map(|ts| format!(" at {ts}"))
-        .unwrap_or_default();
-    let detail = metadata
-        .last_remote_sync_detail
-        .as_deref()
-        .filter(|detail| !detail.trim().is_empty())
-        .map(|detail| format!(" ({detail})"))
-        .unwrap_or_default();
-    Some(format!("{status}{when}{detail}"))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PromptMemoryTraceStatus {
-    turn: u32,
-    session_memory_present: bool,
-    session_memory_tokens: u64,
-    repository_memory_count: usize,
-    user_preferences_tokens: u64,
-}
-
-fn latest_prompt_memory_trace(session_id: &str) -> Option<PromptMemoryTraceStatus> {
-    let events = astra_services::session_journal::read_journal_tail(
-        session_id,
-        SESSION_MEMORY_STATUS_TAIL_LIMIT,
-    )
-    .ok()?;
-    events.iter().rev().find_map(|event| {
-        if event.event_type
-            != astra_services::session_journal::JournalEventType::ContextAssemblyRecorded
-        {
-            return None;
-        }
-        let trace = event.context_assembly_trace.as_ref()?;
-        let system_prompt = trace.get("system_prompt")?;
-        let session_memory = system_prompt.get("session_memory_injected");
-        let repository_memory_count = system_prompt
-            .get("repository_memories")
-            .and_then(serde_json::Value::as_array)
-            .map(|entries| entries.len())
-            .unwrap_or(0);
-        let user_preferences_tokens = system_prompt
-            .get("user_preferences_tokens")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        Some(PromptMemoryTraceStatus {
-            turn: event.turn.unwrap_or(0),
-            session_memory_present: session_memory.is_some_and(|value| !value.is_null()),
-            session_memory_tokens: session_memory
-                .and_then(|value| value.get("tokens"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-            repository_memory_count,
-            user_preferences_tokens,
-        })
-    })
-}
-
 fn select_session_memory_record(
     payload: &serde_json::Value,
     session_id: &str,
-) -> Option<SessionMemoryRecord> {
+) -> Result<Option<SessionMemoryRecord>, String> {
+    // The authenticated Server verifies the owner; Edge also checks that
+    // every returned row belongs to the requested Session.
+    astra_memoria::validate_strict_recall_session_payload(payload, session_id)?;
     let memories = payload
         .get("memories")
         .and_then(serde_json::Value::as_array)
         .or_else(|| payload.get("items").and_then(serde_json::Value::as_array))
         .or_else(|| payload.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| {
+        .ok_or("Session memory response has no memory collection")?
+        .iter()
+        .map(|entry| {
             serde_json::from_value::<astra_runtime::turn::cloud::memoria_compact::MemoriaMemory>(
                 entry.clone(),
             )
-            .ok()
         })
-        .collect::<Vec<_>>();
-    let (memory, snapshot) =
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Invalid session memory response: {error}"))?;
+    let Some((memory, snapshot)) =
         astra_runtime::session_memory::runner::select_latest_session_memory_snapshot(
             &memories, session_id,
-        )?;
+        )
+    else {
+        return Ok(None);
+    };
     let summary = prompts::memory_proto::MemoryEntry::parse(&memory.content)
         .map(|entry| entry.compact_view().trim().to_string())
         .filter(|summary| !summary.is_empty());
-    Some(SessionMemoryRecord {
-        memory_id: memory.memory_id.clone(),
+    Ok(Some(SessionMemoryRecord {
         summary,
         body: snapshot.to_markdown(),
-    })
-}
-
-fn parse_session_memory_status_hint_from_journal_text(
-    journal_text: &str,
-) -> Option<SessionMemoryStatusHint> {
-    let mut latest: Option<SessionMemoryStatusHint> = None;
-
-    for line in journal_text.lines() {
-        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if event.get("type").and_then(serde_json::Value::as_str)
-            != Some("session_memory_extraction")
-        {
-            continue;
-        }
-        let Some(metadata) = event.get("metadata").and_then(serde_json::Value::as_object) else {
-            continue;
-        };
-        let Some(outcome) = metadata.get("outcome").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let turn = event
-            .get("turn")
-            .and_then(serde_json::Value::as_u64)
-            .map(|turn| format!("turn {turn}"))
-            .unwrap_or_else(|| "recent turn".to_string());
-        match outcome {
-            "extracted" => {
-                let source = metadata
-                    .get("source")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("background");
-                latest = Some(SessionMemoryStatusHint {
-                    summary: format!(
-                        "Latest extraction completed on {turn} via {}. If this view is still empty, the snapshot may still be loading.",
-                        humanize_session_memory_source(source)
-                    ),
-                });
-            }
-            "errored" => {
-                let reason = metadata
-                    .get("reason")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown_error");
-                let detail = metadata
-                    .get("persist_detail")
-                    .or_else(|| metadata.get("llm_detail"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                latest = Some(SessionMemoryStatusHint {
-                    summary: humanize_session_memory_error(turn.as_str(), reason, detail),
-                });
-            }
-            "skipped" => {
-                let reason = metadata
-                    .get("reason")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown_skip");
-                latest = Some(SessionMemoryStatusHint {
-                    summary: humanize_session_memory_skip(turn.as_str(), reason),
-                });
-            }
-            _ => {}
-        }
-    }
-
-    latest
-}
-
-fn humanize_session_memory_source(source: &str) -> &'static str {
-    match source {
-        "llm" => "the background extractor",
-        "rule_fallback" => "the fallback extractor",
-        _ => "the extractor",
-    }
-}
-
-fn humanize_session_memory_error(turn: &str, reason: &str, detail: &str) -> String {
-    let reason_text = match reason {
-        "llm_timeout" => "timed out while generating session memory",
-        "llm_error" => "hit a model error while generating session memory",
-        "empty_response" => "returned an empty session-memory update",
-        "snapshot_read_failed" => "could not read the previous session-memory snapshot",
-        "purge_failed" => "could not replace the previous session-memory snapshot",
-        "write_failed" => "could not store the new session-memory snapshot",
-        _ => "failed while updating session memory",
-    };
-    if detail.is_empty() {
-        format!("Latest extraction on {turn} {reason_text}.")
-    } else {
-        format!("Latest extraction on {turn} {reason_text}: {detail}.")
-    }
-}
-
-fn humanize_session_memory_skip(turn: &str, reason: &str) -> String {
-    match reason {
-        "in_flight" => format!(
-            "Session memory extraction was already running before {turn}, so this turn did not start a duplicate run."
-        ),
-        "no_growth" => format!(
-            "Session memory was not refreshed on {turn} because the conversation had not changed enough since the last snapshot."
-        ),
-        "already_current" => format!(
-            "Session memory already contains a durable snapshot through {turn}, so a duplicate extraction was not started."
-        ),
-        "selector_cooldown" => format!(
-            "Session memory was not refreshed on {turn} because the extractor model is cooling down after a recent failure."
-        ),
-        "memoria_unhealthy" => format!(
-            "Session memory was not refreshed on {turn} because the memory backend is temporarily unhealthy."
-        ),
-        "no_session_id" => {
-            format!("Session memory could not start on {turn} because no session id was available.")
-        }
-        _ => format!("Session memory was skipped on {turn}."),
-    }
-}
-
-pub(crate) fn latest_session_memory_status_hint(
-    session_id: &str,
-) -> Option<SessionMemoryStatusHint> {
-    let events = astra_services::session_journal::read_journal_tail(
-        session_id,
-        SESSION_MEMORY_STATUS_TAIL_LIMIT,
-    )
-    .ok()?;
-    let journal = events
-        .into_iter()
-        .filter_map(|event| serde_json::to_string(&event).ok())
-        .collect::<Vec<_>>()
-        .join("\n");
-    parse_session_memory_status_hint_from_journal_text(&journal)
+    }))
 }
 
 /// Load the selected account's authoritative remote Session snapshot.
@@ -693,26 +303,10 @@ pub(crate) async fn load_remote_session_memory(
         }
         let payload = serde_json::from_slice(&bytes)
             .map_err(|error| format!("memory retrieve parse failed: {error}"))?;
-        Ok(select_session_memory_record(&payload, session_id))
+        select_session_memory_record(&payload, session_id)
     })
     .await
     .map_err(|_| "Session memory retrieval timed out.".to_string())?
-}
-
-pub(crate) fn load_local_session_memory(session_id: &str) -> Option<SessionMemoryRecord> {
-    let path = astra_services::local_session_artifact_store()
-        .session_path(session_id, "session-memory.md")
-        .ok()?;
-    let body = std::fs::read_to_string(path).ok()?;
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(SessionMemoryRecord {
-        memory_id: "local-session-memory".to_string(),
-        summary: session_memory_headline_from_body(trimmed),
-        body: trimmed.to_string(),
-    })
 }
 
 fn session_memory_headline_from_body(body: &str) -> Option<String> {
@@ -1063,11 +657,9 @@ pub(crate) fn memory_health_lines(body: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        SessionMemorySurfaceStatus, confirmed_memory_purge_notice, extract_md_section,
-        format_session_memory_response, load_local_session_memory, memory_health_lines,
-        memory_result_id, parse_session_memory_status_hint_from_journal_text,
-        sanitize_md_section_content, select_session_memory_record,
-        session_memory_headline_from_body,
+        confirmed_memory_purge_notice, extract_md_section, format_session_memory_response,
+        memory_health_lines, memory_result_id, sanitize_md_section_content,
+        select_session_memory_record, session_memory_headline_from_body,
     };
     use astra_services::SessionArtifactStore;
 
@@ -1231,7 +823,7 @@ mod tests {
             ),
         ];
         for (body, present, absent) in cases {
-            let result = format_session_memory_response(None, body, None, None, None);
+            let result = format_session_memory_response(None, body, None, true);
             for text in present {
                 assert!(result.contains(text), "missing {text:?}: {result:?}");
             }
@@ -1246,7 +838,7 @@ mod tests {
         let body =
             "## Active Goals\n- Ship the fix\n\n## Completed\n- Root-caused the regression\n";
         let result =
-            format_session_memory_response(Some("Task complete"), body, Some("sess-1"), None, None);
+            format_session_memory_response(Some("Task complete"), body, Some("sess-1"), true);
         assert!(result.starts_with("Task complete"));
         assert!(result.contains("session: sess-1"));
         assert!(result.contains("🎯 Active Goals"));
@@ -1275,61 +867,6 @@ mod tests {
     }
 
     #[test]
-    fn format_session_memory_response_uses_hint_when_body_empty() {
-        let result = format_session_memory_response(
-            None,
-            "",
-            Some("sess-1"),
-            Some("Latest extraction on turn 3 could not store the new session-memory snapshot."),
-            None,
-        );
-        assert!(result.contains("Session memory"));
-        assert!(result.contains("session: sess-1"));
-        assert!(!result.contains("No session memory extracted yet."));
-        assert!(result.contains("could not store the new session-memory snapshot"));
-    }
-
-    #[test]
-    fn format_session_memory_response_renders_surface_status_block() {
-        let status = SessionMemorySurfaceStatus {
-            snapshot: "local current-session artifact".to_string(),
-            snapshot_provenance: Some(
-                "turn 9 · source llm · writer background extraction · selector mini-judge"
-                    .to_string(),
-            ),
-            extraction: Some(
-                "Latest extraction completed on turn 9 via the background extractor.".to_string(),
-            ),
-            prompt_injection: Some("present on turn 10; 27 tokens".to_string()),
-            repository_prompt_memories: Some("2 repository memories on turn 10".to_string()),
-            user_preferences: Some("200 prompt tokens on turn 10".to_string()),
-            remote_sync: Some("Memoria sync complete at 2026-05-25T10:00:00+08:00".to_string()),
-            last_local_refresh_at: Some("2026-05-25T10:00:00+08:00".to_string()),
-            stable_memory_epoch: Some(1),
-        };
-        let result = format_session_memory_response(
-            Some("Task complete"),
-            "## Active Goals\n- Ship it\n",
-            Some("sess-1"),
-            None,
-            Some(&status),
-        );
-        assert!(result.contains("Memory Status"));
-        assert!(result.contains("Current Session Snapshot: local current-session artifact"));
-        assert!(
-            result.contains(
-                "Snapshot Provenance: turn 9 · source llm · writer background extraction · selector mini-judge"
-            )
-        );
-        assert!(
-            result.contains("Current Session Snapshot Injection: present on turn 10; 27 tokens")
-        );
-        assert!(result.contains("Repository Memory Injection: 2 repository memories on turn 10"));
-        assert!(result.contains("User Preferences: 200 prompt tokens on turn 10"));
-        assert!(result.contains("Stable Memory Epoch: 1"));
-    }
-
-    #[test]
     fn select_session_memory_record_decodes_protocol_entry() {
         let payload = serde_json::json!({
             "memories": [
@@ -1355,8 +892,9 @@ mod tests {
             serde_json::json!({"items":payload["memories"]}),
             payload["memories"].clone(),
         ] {
-            let record = select_session_memory_record(&response, "sess-1").expect("session memory");
-            assert_eq!(record.memory_id, "mem-1");
+            let record = select_session_memory_record(&response, "sess-1")
+                .unwrap()
+                .expect("session memory");
             assert!(
                 record
                     .summary
@@ -1393,87 +931,24 @@ mod tests {
         };
         let payload = serde_json::json!({"memories":[
             memory("older", "sess-1", 2, "old state"),
-            memory("foreign", "sess-other", 99, "wrong session"),
             memory("latest", "sess-1", 3, "current state")
         ]});
-        let record = select_session_memory_record(&payload, "sess-1").unwrap();
-        assert_eq!(record.memory_id, "latest");
+        let record = select_session_memory_record(&payload, "sess-1")
+            .unwrap()
+            .unwrap();
         assert!(record.body.contains("current state"));
+        assert!(select_session_memory_record(&serde_json::json!({"memories":[memory("foreign", "sess-other", 99, "wrong session")]}), "sess-1").is_err());
     }
 
     #[test]
-    fn parse_session_memory_status_hint_prefers_error_detail() {
-        let journal = r#"
-{"type":"session_memory_extraction","turn":7,"metadata":{"outcome":"skipped","reason":"in_flight"}}
-{"type":"session_memory_extraction","turn":15,"metadata":{"outcome":"errored","reason":"write_failed","persist_detail":"memory store HTTP 500 Internal Server Error"}}
-"#;
-        let hint =
-            parse_session_memory_status_hint_from_journal_text(journal).expect("status hint");
-        assert!(hint.summary.contains("turn 15"));
-        assert!(
-            hint.summary
-                .contains("could not store the new session-memory snapshot")
-        );
-        assert!(hint.summary.contains("500 Internal Server Error"));
-    }
-
-    #[test]
-    fn parse_session_memory_status_hint_humanizes_in_flight_skip() {
-        let journal = r#"
-{"type":"session_memory_extraction","turn":8,"metadata":{"outcome":"skipped","reason":"in_flight"}}
-"#;
-        let hint =
-            parse_session_memory_status_hint_from_journal_text(journal).expect("status hint");
-        assert!(hint.summary.contains("already running before turn 8"));
-        assert!(hint.summary.contains("did not start a duplicate run"));
-        assert!(!hint.summary.contains("in_flight"));
-    }
-
-    #[test]
-    fn parse_session_memory_status_hint_uses_latest_success_over_earlier_skip() {
-        let journal = r#"
-{"type":"session_memory_extraction","turn":8,"metadata":{"outcome":"skipped","reason":"in_flight"}}
-{"type":"session_memory_extraction","turn":8,"metadata":{"outcome":"extracted","source":"llm","bytes_written":1769}}
-"#;
-        let hint =
-            parse_session_memory_status_hint_from_journal_text(journal).expect("status hint");
-        assert!(
-            hint.summary
-                .contains("Latest extraction completed on turn 8")
-        );
-        assert!(hint.summary.contains("background extractor"));
-        assert!(!hint.summary.contains("duplicate run"));
-    }
-
-    #[test]
-    fn load_local_session_memory_reads_session_memory_md() {
-        let session_id = format!(
-            "sess-local-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        );
-        let artifact_path = astra_services::local_session_artifact_store()
-            .session_path(&session_id, "session-memory.md")
-            .expect("session path");
-        if let Some(parent) = artifact_path.parent() {
-            std::fs::create_dir_all(parent).expect("create session dir");
+    fn malformed_session_memory_is_not_reported_as_absent() {
+        for payload in [
+            serde_json::json!({}),
+            serde_json::json!({"memories":[{"session_id":"sess-1"}]}),
+            serde_json::json!({"memories":[{"session_id":"other","content":"foreign"}]}),
+        ] {
+            assert!(select_session_memory_record(&payload, "sess-1").is_err());
         }
-        std::fs::write(
-            &artifact_path,
-            "# Session Memory\n\n## Current State\nSummarized locally before remote persistence.\n",
-        )
-        .expect("write session memory");
-
-        let record = load_local_session_memory(&session_id).expect("local session memory");
-        assert_eq!(record.memory_id, "local-session-memory");
-        assert!(record.summary.as_deref().is_some_and(|summary| {
-            summary.contains("Summarized locally before remote persistence.")
-        }));
-        assert!(record.body.contains("# Session Memory"));
-
-        std::fs::remove_file(&artifact_path).expect("remove session memory");
     }
 
     #[tokio::test]
@@ -1521,7 +996,6 @@ mod tests {
             .await
             .expect("load session memory")
             .expect("record");
-        assert_eq!(record.memory_id, "remote-current");
         assert!(record.body.contains("Current remote state"));
         assert!(!record.body.contains("Old local state"));
 
@@ -1537,14 +1011,6 @@ mod tests {
         assert!(shown.contains("use concise answers"));
         assert!(shown.contains("may be refreshed"));
         assert!(!shown.contains("internal"));
-        let failed = super::parse_session_memory_status_hint_from_journal_text(
-            r#"{"type":"session_memory_extraction","turn":4,"metadata":{"outcome":"errored","reason":"snapshot_read_failed"}}"#,
-        ).unwrap();
-        assert!(
-            failed
-                .summary
-                .contains("could not read the previous session-memory snapshot")
-        );
     }
 
     #[test]
