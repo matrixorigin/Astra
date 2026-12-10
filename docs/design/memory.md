@@ -217,10 +217,14 @@ was deleted or corrected. A prepared write with a missing response is accepted
 without replay when its exact owner-bound id and content are already visible;
 otherwise it is replayed only while its source still matches. If a confirmed
 snapshot changes and a newer canonical input is available, the existing worker
-discards the old prepared write and retries from that input. Without newer input,
-or when the write outcome is uncertain, a changed source remains unresolved
-rather than replaying stale memory. A first write that cannot connect never
-reached the backend, so its preparation is discarded and a corrected source can
+discards the old prepared write and retries from that input. An uncertain write
+whose exact ID and frozen content are absent from a complete inventory can yield
+to newer input without replaying its frozen payload. The inventory only describes what is
+visible at that time; a late in-flight write can still complete. Without newer
+input, or when the uncertain payload is still present, the changed source remains
+unresolved. Source changes can require re-extracting canonical conversation;
+deleting a memory does not delete that conversation. A first write that cannot
+connect never reached the backend, so its preparation is discarded and a corrected source can
 be retried. A later connection failure cannot clear an older uncertain write.
 Memoria does
 not provide an atomic conditional write against that input, so deletion
@@ -308,8 +312,8 @@ required/optional completion, failure flags and retry timing to the Session owne
 it does not expose queued prompts, credentials or snapshot content.
 When source reconciliation cannot safely proceed, `extraction_issue` reports a
 content-free reason: `source_changed` is retried from canonical context;
-`confirmed_snapshot_changed` and `uncertain_write_source_changed` retain the
-unresolved write rather than replaying content that may have been deleted or corrected.
+`confirmed_snapshot_changed` and `uncertain_write_source_changed` report an
+unresolved write when it cannot yet yield to a newer generation.
 `extraction_issue_detail` explains the condition without exposing memory content.
 Both fields clear once the source or exact receipt is reconciled.
 

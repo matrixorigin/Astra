@@ -144,7 +144,7 @@ fn extraction_issue_detail(issue: Option<&str>) -> Option<&'static str> {
             "The previously written snapshot changed or is no longer available; a newer committed turn can restart extraction.",
         ),
         Some("uncertain_write_source_changed") => Some(
-            "A memory write may have succeeded, but its source changed. Inspect the current memory; the old write cannot be safely replayed.",
+            "A memory write may have succeeded, but its source changed. Extraction is waiting to avoid replaying the old content.",
         ),
         _ => None,
     }
@@ -341,6 +341,7 @@ impl SessionMemoryLifecycleStore {
         claim: &SessionMemoryWorkClaim,
         fingerprint: String,
         memory_id: Option<String>,
+        missing_prepared_key: Option<String>,
     ) -> Result<SessionMemoryWork, String> {
         let (valid, work) = self
             .with_fenced_state(
@@ -350,12 +351,27 @@ impl SessionMemoryLifecycleStore {
                 false,
                 move |work| {
                     Box::pin(async move {
-                        if work.prepared_working.is_some() {
-                            if work.prepared_working_confirmed() {
-                                // A receipt proves a past write, not that its
-                                // snapshot is still the current source. A newer
-                                // canonical input can replace this attempt without
-                                // replaying the changed or deleted snapshot.
+                        if let Some(prepared) = work.prepared_working.as_ref() {
+                            let confirmed = work.prepared_working_confirmed();
+                            let recorded = work
+                                .active_request
+                                .as_ref()
+                                .and_then(|request| {
+                                    request.pointer("/canonical/source_fingerprint")
+                                })
+                                .and_then(Value::as_str);
+                            let unchanged = recorded == Some(fingerprint.as_str());
+                            if !confirmed && unchanged {
+                                work.extraction_issue = None;
+                                return Ok((true, work.clone()));
+                            }
+                            let missing = missing_prepared_key.as_deref().is_some_and(|key| {
+                                prepared.get("key").and_then(Value::as_str) == Some(key)
+                                    && !work.receipts.contains_key(key)
+                            });
+                            if confirmed || missing {
+                                // A newer canonical input can replace this
+                                // attempt without replaying its old payload.
                                 if work.pending_request.is_some()
                                     && work.latest_fingerprint != work.active_fingerprint
                                 {
@@ -374,22 +390,13 @@ impl SessionMemoryLifecycleStore {
                                     work.extraction_issue = Some("source_changed".into());
                                     return Ok((false, work.clone()));
                                 }
+                            }
+                            if confirmed {
                                 work.extraction_issue = Some("confirmed_snapshot_changed".into());
                                 return Ok((false, work.clone()));
                             }
-                            let recorded = work
-                                .active_request
-                                .as_ref()
-                                .and_then(|request| {
-                                    request.pointer("/canonical/source_fingerprint")
-                                })
-                                .and_then(Value::as_str);
-                            // The result of the prepared write is uncertain. Do not
-                            // replay it against a source the user has since changed.
-                            let unchanged = recorded == Some(fingerprint.as_str());
-                            work.extraction_issue =
-                                (!unchanged).then(|| "uncertain_write_source_changed".into());
-                            return Ok((unchanged, work.clone()));
+                            work.extraction_issue = Some("uncertain_write_source_changed".into());
+                            return Ok((false, work.clone()));
                         }
                         if let Some(source) = work
                             .active_request

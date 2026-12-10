@@ -137,6 +137,27 @@ impl crate::memory_hooks::MemoryInferencePort for TestMemoryInference {
         })
     }
 }
+
+#[derive(Debug)]
+struct CorrectedTaskInference;
+
+#[async_trait::async_trait]
+impl crate::memory_hooks::MemoryInferencePort for CorrectedTaskInference {
+    fn model_name(&self) -> &str {
+        "test-memory-model"
+    }
+
+    async fn complete(
+        &self,
+        _request: crate::memory_hooks::MemoryInferenceRequest<'_>,
+    ) -> Result<crate::memory_hooks::MemoryInferenceResponse, astra_core::ClassifiedError> {
+        Ok(crate::memory_hooks::MemoryInferenceResponse {
+            text: r#"{"current_state":["Continue the corrected task"]}"#.into(),
+            model_used: "test-memory-model".into(),
+            judgment_provenance: None,
+        })
+    }
+}
 async fn list_memory(
     State(state): State<Arc<Mutex<Backend>>>,
     Query(query): Query<BTreeMap<String, String>>,
@@ -529,6 +550,186 @@ async fn prepared_write_is_retried_only_when_its_source_is_unchanged() {
                     .prepared_working
                     .is_some()
             );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn newer_generation_can_replace_missing_uncertain_write_after_source_change() {
+    for (write_visible, source_change) in [
+        (false, "corrected"),
+        (false, "deleted"),
+        (true, "corrected"),
+        (true, "different_id"),
+        (false, "unchanged"),
+    ] {
+        let f = fixture().await;
+        let port = claim_extraction(&f).await;
+        port.read_extraction_source().await.unwrap();
+        let content = {
+            let mut backend = f.backend.lock().unwrap();
+            backend.inventory = Some(vec![backend.snapshot.clone()]);
+            backend.fail_working_before_write = !write_visible;
+            backend.lose_working_receipt = write_visible;
+            snapshot_at_turn(&backend.owner, &f.session, 4)["content"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert!(
+            port.store(&content, "working", Some(&f.session), Some("T3"))
+                .await
+                .is_err()
+        );
+        f.store
+            .finish_extraction(&port.claim, false, 4)
+            .await
+            .unwrap();
+        {
+            let mut backend = f.backend.lock().unwrap();
+            backend.fail_working_before_write = false;
+            if source_change == "deleted" {
+                backend
+                    .inventory
+                    .as_mut()
+                    .unwrap()
+                    .retain(|memory| memory["memory_id"] != "working-final");
+            } else if source_change != "unchanged" {
+                let original = backend
+                    .inventory
+                    .as_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|memory| memory["memory_id"] == "working-final")
+                    .unwrap();
+                original["content"] = json!(
+                    original["content"]
+                        .as_str()
+                        .unwrap()
+                        .replace("Complete the final turn", "Corrected task")
+                );
+            }
+            if source_change == "different_id" {
+                let written = backend
+                    .inventory
+                    .as_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|memory| memory["memory_id"] != "working-final")
+                    .unwrap();
+                written["memory_id"] = json!("00000000000000000000000000000001");
+            }
+        }
+        sqlx::query("INSERT INTO session_context_heads (isolation_domain, owner_user_id, session_id, branch_id, completed_turn) VALUES ('server', ?, ?, 'main', 5)")
+            .bind(&f.user).bind(&f.session).execute(f.pool.get()).await.unwrap();
+        retry_now(&f).await;
+        let mut claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
+        claim.work = f
+            .store
+            .publish_recovery(
+                &claim,
+                json!({"session_facts":{"turn":5},"canonical":{"next_batch":0}}),
+                "generation-5".into(),
+                5,
+            )
+            .await
+            .unwrap();
+        let port = DurableMemoriaPort {
+            inner: f.inner.clone(),
+            store: f.store.clone(),
+            claim,
+        };
+        let result = port.read_extraction_source().await;
+        if !write_visible && source_change != "unchanged" {
+            assert!(result.unwrap_err().contains("session memory changed"));
+            let work = f.store.load_claim_work(&port.claim).await.unwrap();
+            assert!(work.prepared_working.is_none());
+            assert_eq!(work.active_request.unwrap()["session_facts"]["turn"], 5);
+            assert_eq!(work.completed_turn, Some(3));
+            assert!(f.backend.lock().unwrap().writes.is_empty());
+            f.store
+                .finish_extraction(&port.claim, false, 4)
+                .await
+                .unwrap();
+            retry_now(&f).await;
+            let claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
+            let mut port = DurableMemoriaPort {
+                inner: f.inner.clone(),
+                store: f.store.clone(),
+                claim,
+            };
+            let (work, snapshot) = port.read_extraction_source().await.unwrap();
+            if source_change == "deleted" {
+                assert!(snapshot.is_none());
+            } else {
+                assert_eq!(
+                    snapshot.as_ref().unwrap().narrative.task_spec,
+                    "Corrected task"
+                );
+            }
+            port.claim.work = work;
+            let current = snapshot
+                .map(|snapshot| snapshot.to_markdown())
+                .unwrap_or_default();
+            let scope = astra_turn_types::InferenceInvocationScope::Session {
+                session_id: f.session.clone(),
+                turn: 5,
+                round: 0,
+                operation_id: "memory_extraction".into(),
+                logical_attempt: 0,
+            };
+            let facts = astra_turn_types::session_facts::SessionFacts {
+                turn: 5,
+                ..Default::default()
+            };
+            let memory = Arc::new(port.clone()) as Arc<dyn MemoriaPort>;
+            let outcome = crate::session_memory::runner::run_extraction(
+                &memory,
+                &scope,
+                &[json!({"role":"user","content":"Continue the corrected task"})],
+                5,
+                &current,
+                &facts,
+                &[CorrectedTaskInference],
+                Duration::from_secs(1),
+                1024,
+                crate::session_memory::runner::ExtractionTarget::Publish,
+            )
+            .await;
+            assert!(matches!(
+                outcome,
+                crate::session_memory::runner::ExtractionArtifacts::Persisted { .. }
+            ));
+            let backend = f.backend.lock().unwrap();
+            assert_eq!(backend.writes.len(), 1);
+            let written = backend.writes.values().next().unwrap()["content"]
+                .as_str()
+                .unwrap();
+            assert!(!written.contains("Complete the final turn"));
+            if source_change == "corrected" {
+                assert!(written.contains("Corrected task"));
+            }
+            assert_ne!(backend.writes.values().next().unwrap()["content"], content);
+            drop(backend);
+            f.store
+                .finish_extraction(&port.claim, true, 5)
+                .await
+                .unwrap();
+            assert_eq!(
+                f.store.status(&f.user, &f.session).await.unwrap()["completed_turn"],
+                5
+            );
+        } else {
+            if source_change != "unchanged" {
+                assert!(result.unwrap_err().contains("uncertain outcome"));
+            } else {
+                assert!(result.is_ok());
+            }
+            let work = f.store.load_claim_work(&port.claim).await.unwrap();
+            assert!(work.prepared_working.is_some());
+            assert_eq!(work.active_request.unwrap()["session_facts"]["turn"], 4);
+            assert_eq!(work.pending_request.unwrap()["session_facts"]["turn"], 5);
         }
     }
 }

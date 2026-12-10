@@ -154,6 +154,27 @@ impl DurableMemoriaPort {
                 return Ok((work, memories));
             }
         }
+        // A complete inventory can show that this frozen payload is not
+        // currently present. If its source changed, a newer generation may
+        // proceed without replaying it. The backend may still complete an
+        // in-flight request after this read.
+        let missing_prepared_key = self
+            .claim
+            .work
+            .prepared_working
+            .as_ref()
+            .and_then(|prepared| {
+                let key = prepared.get("key")?.as_str()?;
+                if prepared.get("owner")?.as_str()? != owner {
+                    return None;
+                }
+                let id = idempotent_memory_id(&owner, key).ok()?;
+                let content = prepared.get("content")?.as_str()?;
+                (!memories
+                    .iter()
+                    .any(|memory| memory.memory_id == id || memory.content == content))
+                .then(|| key.to_owned())
+            });
         let fingerprint = source.as_ref().map_or_else(String::new, |(memory, _)| {
             astra_services::session_memory_lifecycle::memory_snapshot_fingerprint(
                 &memory.memory_id,
@@ -166,6 +187,7 @@ impl DurableMemoriaPort {
                 &self.claim,
                 fingerprint,
                 source.as_ref().map(|(memory, _)| memory.memory_id.clone()),
+                missing_prepared_key,
             )
             .await?;
         Ok((work, memories))
