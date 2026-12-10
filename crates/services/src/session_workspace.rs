@@ -302,6 +302,9 @@ pub struct WorkspaceMetadata {
     /// predates mode persistence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// User-assigned local display name for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
     /// ISO 8601 creation timestamp.
     pub created_at: String,
     /// ISO 8601 last-updated timestamp.
@@ -470,6 +473,7 @@ impl WorkspaceMetadata {
             model: astra_core::model_override::normalize_model_override(Some(model))
                 .map(str::to_string),
             permission_mode: None,
+            session_name: None,
             created_at: now.clone(),
             updated_at: now,
             turn_count: 0,
@@ -514,6 +518,7 @@ impl WorkspaceMetadata {
             model: astra_core::model_override::normalize_model_override(Some(model))
                 .map(str::to_string),
             permission_mode: None,
+            session_name: None,
             created_at: now.clone(),
             updated_at: now,
             turn_count: 0,

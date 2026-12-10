@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::io::{self, Stdout, stdout};
+use std::io::{self, IsTerminal, Stdout, stdout};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -42,6 +42,30 @@ pub(crate) type CustomTerminal = custom_terminal::Terminal<CrosstermBackend<Stdo
 /// does not expect.
 const KEYBOARD_ENHANCEMENT_FLAGS: KeyboardEnhancementFlags =
     KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+
+/// OSC 0 updates both the terminal tab and window title. Control characters
+/// are removed so a display name cannot inject terminal escape sequences.
+fn write_session_title(writer: &mut impl Write, name: Option<&str>) -> io::Result<()> {
+    let title: String = name
+        .unwrap_or_default()
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    writer.write_all(format!("\x1b]0;{title}\x1b\\").as_bytes())?;
+    writer.flush()
+}
+
+/// Update the title only for an interactive terminal. Redirected stdout must
+/// remain free of terminal control sequences.
+pub(crate) fn set_session_title(name: Option<&str>) {
+    let mut output = stdout();
+    if !output.is_terminal() {
+        return;
+    }
+    if let Err(error) = write_session_title(&mut output, name) {
+        tracing::debug!(%error, "failed to update terminal session title");
+    }
+}
 
 /// Whether Astra currently owns an outstanding `PushKeyboardEnhancementFlags`
 /// entry -- a fact distinct from whether the terminal *supports* the
@@ -933,9 +957,26 @@ mod tests {
 
     use super::{
         MAX_HISTORY_CHARS_PER_DRAW, MAX_HISTORY_LINES_PER_DRAW, PendingHistory,
-        QueuedAssistantHistory, take_pending_history_batch,
+        QueuedAssistantHistory, take_pending_history_batch, write_session_title,
     };
     use crate::tui::history_cell::{HistoryCell, assistant::AssistantCell};
+
+    #[test]
+    fn session_title_preserves_unicode_and_strips_control_characters() {
+        let mut output = Vec::new();
+        write_session_title(&mut output, Some("模型-\x1b]0;injected\x07\n")).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "\x1b]0;模型-]0;injected\x1b\\"
+        );
+    }
+
+    #[test]
+    fn missing_session_name_clears_the_terminal_title() {
+        let mut output = Vec::new();
+        write_session_title(&mut output, None).unwrap();
+        assert_eq!(output, b"\x1b]0;\x1b\\");
+    }
 
     struct RecordingBackend {
         inner: ratatui::backend::TestBackend,

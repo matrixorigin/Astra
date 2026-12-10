@@ -473,6 +473,13 @@ pub static COMMANDS: &[CommandMeta] = &[
     .with_tui_route(TuiCommandRoute::Native)
     .primary(),
     CommandMeta::new(
+        "/rename",
+        "Rename this session and its terminal title",
+        CommandGroup::Sessions,
+    )
+    .with_arg_hint("<name>")
+    .with_tui_route(TuiCommandRoute::Native),
+    CommandMeta::new(
         "/timeline",
         "Review turns, outcomes, and timing",
         CommandGroup::Sessions,
@@ -1096,6 +1103,7 @@ mod tests {
                 "/history",
                 "/copy",
                 "/resume",
+                "/rename",
                 "/timeline",
                 "/worktrees",
                 "/exit",

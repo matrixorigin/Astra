@@ -753,12 +753,42 @@ fn load_prepared_workspace_restore(
 }
 
 fn apply_prepared_workspace_restore(state: &mut SessionState, prepared: &PreparedWorkspaceRestore) {
+    state.session_name = prepared
+        .workspace
+        .as_ref()
+        .and_then(|workspace| workspace.session_name.clone());
     state.session_persistence_error = prepared.session_persistence_error.clone();
     session_startup::apply_session_runtime_config(
         state,
         prepared.runtime_config.clone(),
         prepared.config_version_id.clone(),
     );
+}
+
+/// Persist a display-name change before exposing it to the active session.
+/// Older sessions without workspace metadata remain resumable, but cannot be
+/// renamed until their local metadata has been rebuilt.
+pub(crate) fn rename_session(
+    state: &mut SessionState,
+    requested_name: &str,
+) -> Result<String, String> {
+    let name = requested_name.trim();
+    if name.is_empty() {
+        return Err("Usage: /rename <name>".to_string());
+    }
+    let session_id = state
+        .session_id
+        .clone()
+        .ok_or_else(|| "No active session to rename".to_string())?;
+    let updated = session_workspace::update_existing_workspace(&session_id, |workspace| {
+        workspace.session_name = Some(name.to_string());
+    })
+    .map_err(|error| format!("could not save session name: {error}"))?;
+    if updated.is_none() {
+        return Err("Local session metadata is unavailable; resume the session to rebuild it before renaming".to_string());
+    }
+    state.session_name = Some(name.to_string());
+    Ok(name.to_string())
 }
 
 fn persist_resumed_workspace_metadata(
@@ -3579,6 +3609,7 @@ mod resume_tests {
 
         let mut ws = session_workspace::read_workspace(&session_id).unwrap();
         ws.discovered_skills = vec!["session-recovery".to_string()];
+        ws.session_name = Some("模型-catalog-debug".to_string());
         ws.last_persistence_error = Some("failed to append turn event".to_string());
         session_workspace::write_workspace(&ws).unwrap();
 
@@ -3627,6 +3658,18 @@ mod resume_tests {
         assert!(
             state.journal.is_some(),
             "switch should initialize a journal"
+        );
+        assert_eq!(state.session_name.as_deref(), Some("模型-catalog-debug"));
+
+        let renamed = super::rename_session(&mut state, "renamed 模型").unwrap();
+        assert_eq!(renamed, "renamed 模型");
+        assert_eq!(state.session_name.as_deref(), Some("renamed 模型"));
+        assert_eq!(
+            session_workspace::read_workspace(&session_id)
+                .unwrap()
+                .session_name
+                .as_deref(),
+            Some("renamed 模型")
         );
     }
 

@@ -220,6 +220,14 @@ fn initialize_session_artifacts(state: &mut SessionState, session_id: &str) {
                 false,
             ),
         };
+    // An explicitly supplied name is local display metadata. Do not erase a
+    // saved name when an unnamed launch resumes an existing session.
+    if let Some(name) = state.session_name.as_ref() {
+        if ws.session_name.as_ref() != Some(name) {
+            ws.session_name = Some(name.clone());
+            dirty = true;
+        }
+    }
     // A process can exit after the primary turn/context event is journaled but
     // before the deferred workspace sidecar runs. Repair that deterministic
     // recovery window from the journal so `/resume`, `/session`, and explain
@@ -1149,6 +1157,7 @@ mod tests {
 
         let mut state = SessionState {
             model: Some(("gpt-5".to_string()).into()),
+            session_name: Some("启动-session".into()),
             ..Default::default()
         };
         initialize_journal(&mut state, &sid);
@@ -1169,6 +1178,7 @@ mod tests {
         assert_eq!(restored_ws.total_tokens_in, 10);
         assert_eq!(restored_ws.total_tokens_out, 5);
         assert_eq!(restored_ws.status, "active");
+        assert_eq!(restored_ws.session_name.as_deref(), Some("启动-session"));
     }
 
     #[test]

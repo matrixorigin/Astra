@@ -81,7 +81,7 @@ impl SessionSource for FsSessionSource {
                         tokens_out: ws.total_tokens_out,
                         cost_usd: None,
                         summary: decorate_picker_summary(
-                            ws.summary,
+                            ws.session_name.or(ws.summary),
                             ws.last_persistence_error.as_deref(),
                         ),
                         status: ws.status,
@@ -449,6 +449,31 @@ mod tests {
             assert_eq!(entry.status, "journal_only");
             assert_eq!(entry.cwd, "(journal only)");
             assert_eq!(entry.summary.as_deref(), Some("resume from journal"));
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn fs_source_prefers_saved_session_name_and_filters_by_it() {
+        with_tmp_sessions_dir(|sessions_dir| {
+            let _guard = JournalDirGuard::new(sessions_dir);
+            let sid = "sessmeta-named";
+            let mut ws = write_picker_session(sessions_dir, sid);
+            ws.session_name = Some("模型-catalog-debug".into());
+            session_workspace::write_workspace(&ws).expect("rewrite named workspace");
+
+            let entries = FsSessionSource::new().list(10);
+            let entry = entries
+                .iter()
+                .find(|entry| entry.id == sid)
+                .expect("named session");
+            assert_eq!(entry.summary.as_deref(), Some("模型-catalog-debug"));
+
+            let mut discovery = SessionDiscovery::new(FsSessionSource::new(), 10);
+            discovery.set_filter("模型-catalog");
+            let matches = discovery.matches();
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].id, sid);
         });
     }
 

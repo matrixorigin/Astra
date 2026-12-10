@@ -841,6 +841,7 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
             .await
             {
                 Ok(session_id) => {
+                    crate::tui::terminal::set_session_title(None);
                     ctx.show_response(format!("Started new session {session_id}"));
                     SlashResult::Handled
                 }
@@ -1074,6 +1075,18 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
             SlashResult::background_read(SlashBackgroundRead::Timeline { session_id: sid })
         }
 
+        // ── Session display name ─────────────────────────────────────
+        "/rename" => {
+            match crate::cli::slash::slash_session::rename_session(ctx.state, args) {
+                Ok(name) => {
+                    crate::tui::terminal::set_session_title(Some(&name));
+                    ctx.show_response(format!("Renamed session to {name}"));
+                }
+                Err(error) => ctx.show_error(error),
+            }
+            SlashResult::Handled
+        }
+
         // ── Resume picker (TUI-native) ──────────────────────────────
         "/resume" => {
             if !args.is_empty() {
@@ -1097,7 +1110,10 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                 )
                 .await
                 {
-                    Ok(()) => ctx.show_response(format!("Resumed session {session_id}")),
+                    Ok(()) => {
+                        crate::tui::terminal::set_session_title(ctx.state.session_name.as_deref());
+                        ctx.show_response(format!("Resumed session {session_id}"));
+                    }
                     Err(error) => ctx.show_error(format!("Could not resume session: {error}")),
                 }
                 return SlashResult::Handled;

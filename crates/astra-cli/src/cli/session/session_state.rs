@@ -830,6 +830,7 @@ impl SessionState {
     /// session boundary to clear the asynchronously shared background-task view.
     pub fn reset_for_new_session(&mut self) {
         self.advance_session_attachment();
+        self.session_name = None;
         // A registry generation belongs to exactly one session. Old producers
         // may still be retiring after the bounded rebind deadline; replacing
         // the Arc keeps their late observations isolated from the new model
@@ -1076,6 +1077,7 @@ mod default_tests {
         let mut state = SessionState {
             pending_recovery: Some("stale".into()),
             run_id: Some("run-1".into()),
+            session_name: Some("old-session-name".into()),
             turn: 3,
             last_response: Some("answer".into()),
             continuation_anchor: Some(ContinuationAnchor::rendered_for_test("anchor")),
@@ -1108,6 +1110,7 @@ mod default_tests {
 
         assert!(state.pending_recovery.is_none());
         assert!(state.run_id.is_none());
+        assert!(state.session_name.is_none());
         assert_eq!(state.turn, 0);
         assert!(state.last_response.is_none());
         assert!(state.continuation_anchor.is_none());

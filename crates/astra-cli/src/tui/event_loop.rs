@@ -9810,6 +9810,7 @@ pub(crate) async fn run_tui_session(
             return Err(format!("TUI init failed: {error}"));
         }
     };
+    super::terminal::set_session_title(state.session_name.as_deref());
     startup_terminal.handoff();
     let session_shutdown_token = tokio_util::sync::CancellationToken::new();
     let shutdown_monitor_token = session_shutdown_token.clone();
@@ -14467,6 +14468,8 @@ pub(crate) async fn run_tui_session(
                                                     "Could not resume session: {error}"
                                                 )),
                                             );
+                                        } else {
+                                            super::terminal::set_session_title(state.session_name.as_deref());
                                         }
                                         bottom_pane.set_session_attachment(state.session_id.as_deref(), state.session_attachment_epoch);
                                         let session_rebound = state.session_id != pre_sid
