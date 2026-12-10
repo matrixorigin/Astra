@@ -1484,15 +1484,60 @@ impl AdmittedAuth {
         api: &astra_thin_client::ThinClient,
         rejected: Option<&str>,
     ) -> Option<String> {
+        self.access_token_with_rotation_wait(api, rejected, true)
+            .await
+            .ok()
+    }
+
+    /// Keep the credential owner's recovery outcome available to callers
+    /// which distinguish a safe network failure from an uncertain rotation.
+    pub(crate) async fn access_token_result(
+        &self,
+        api: &astra_thin_client::ThinClient,
+        rejected: Option<&str>,
+    ) -> Result<String, AccessMiss> {
+        self.access_token_with_rotation_wait(api, rejected, false)
+            .await
+    }
+
+    async fn access_token_with_rotation_wait(
+        &self,
+        api: &astra_thin_client::ThinClient,
+        rejected: Option<&str>,
+        wait: bool,
+    ) -> Result<String, AccessMiss> {
         match self {
             Self::Owner(owner) if owner.is_current() => {
-                let token = owner_access_token(api, owner, rejected).await;
-                owner.is_current().then_some(token).flatten()
+                let result = owner_access_token_result(api, owner, rejected, wait).await;
+                if owner.is_current() {
+                    result
+                } else {
+                    Err(AccessMiss::AccountChanged)
+                }
             }
-            Self::Owner(_) => None,
-            Self::Static(bearer) if rejected != Some(bearer.as_ref()) => Some(bearer.to_string()),
-            Self::Static(_) => None,
+            Self::Owner(_) => Err(AccessMiss::AccountChanged),
+            Self::Static(bearer) if rejected != Some(bearer.as_ref()) => Ok(bearer.to_string()),
+            Self::Static(_) => Err(AccessMiss::ReauthenticationRequired),
         }
+    }
+
+    /// The native owner records intent before sending and fences concurrent
+    /// rotations. A completed or still-owned rotation is safe to check again;
+    /// an unconfirmed one is not.
+    pub(crate) async fn can_retry_after_timeout(&self) -> bool {
+        let Self::Owner(owner) = self else {
+            return false;
+        };
+        let Some(binding) = owner.native_binding.as_ref() else {
+            return false;
+        };
+        owner.is_current()
+            && matches!(
+                binding.sign_in_status().await,
+                Ok(astra_credentials::native::SignInStatus::SignedIn
+                    | astra_credentials::native::SignInStatus::RefreshInProgress)
+            )
+            && owner.is_current()
     }
 }
 
@@ -1682,41 +1727,72 @@ pub(crate) async fn owner_access_token(
     owner: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
     rejected_access_token: Option<&str>,
 ) -> Option<String> {
+    owner_access_token_result(api, owner, rejected_access_token, true)
+        .await
+        .ok()
+}
+
+async fn owner_access_token_result(
+    api: &astra_thin_client::ThinClient,
+    owner: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
+    rejected_access_token: Option<&str>,
+    wait: bool,
+) -> Result<String, AccessMiss> {
     let account = owner
         .server_account_id
         .as_deref()
-        .filter(|id| !id.trim().is_empty())?;
-    let profile = owner.profile_name.as_deref()?;
+        .filter(|id| !id.trim().is_empty())
+        .ok_or(AccessMiss::NotLoggedIn)?;
+    let profile = owner
+        .profile_name
+        .as_deref()
+        .ok_or(AccessMiss::NotLoggedIn)?;
     if let Some(binding) = &owner.native_binding {
         if binding.endpoint().trim_end_matches('/') != api.api_origin().trim_end_matches('/') {
-            return None;
+            return Err(AccessMiss::AccountChanged);
         }
-        let token = binding
-            .access_token_with_rejected(rejected_access_token)
-            .await
-            .ok()?;
-        return (rejected_access_token != Some(token.as_str())).then_some(token);
+        let token = if wait {
+            binding
+                .access_token_with_rejected(rejected_access_token)
+                .await
+        } else {
+            binding
+                .try_access_token_with_rejected(rejected_access_token)
+                .await
+        }
+        .map_err(|error| error.access_miss())?;
+        return (rejected_access_token != Some(token.as_str()))
+            .then_some(token)
+            .ok_or(AccessMiss::ReauthenticationRequired);
     }
-    let binding = owner.legacy_binding.as_ref()?.clone();
+    let binding = owner
+        .legacy_binding
+        .as_ref()
+        .ok_or(AccessMiss::NotLoggedIn)?
+        .clone();
     let pair = binding.pair.clone().lock_owned().await;
     let (pair, credentials) = credential_io(move || {
         let credentials = crate::cli::cli_config::cli_utils::credential_store().load();
         (pair, credentials)
     })
     .await
-    .ok()?;
-    let credentials = credentials.ok()?;
-    let expected = credentials.profiles.get(profile).filter(|entry| {
-        binding.matches_profile(profile)
-            && entry.account_id.as_deref() == Some(account)
-            && entry.access_token == pair.0
-            && entry.refresh_token == pair.1
-    })?;
+    .map_err(|_| AccessMiss::Unavailable)?;
+    let credentials = credentials.map_err(|_| AccessMiss::Unavailable)?;
+    let expected = credentials
+        .profiles
+        .get(profile)
+        .filter(|entry| {
+            binding.matches_profile(profile)
+                && entry.account_id.as_deref() == Some(account)
+                && entry.access_token == pair.0
+                && entry.refresh_token == pair.1
+        })
+        .ok_or(AccessMiss::AccountChanged)?;
     if let Some(token) = crate::cli::cli_config::cli_utils::bound_profile_access_token(expected)
         && !access_token_needs_refresh(token, chrono::Utc::now().timestamp())
         && rejected_access_token != Some(token)
     {
-        return Some(token.to_owned());
+        return Ok(token.to_owned());
     }
     // One refresh only. Do not borrow a concurrent replacement via the ordinary
     // interactive auth race-recovery path or follow current_profile afterward.
@@ -1724,24 +1800,37 @@ pub(crate) async fn owner_access_token(
     drop(pair);
     let refreshed = try_refresh_token(api, profile, &expected, Some(binding.clone()))
         .await
-        .ok()?;
+        .map_err(|error| match error {
+            SilentRefreshError::Thin(astra_thin_client::ThinClientError::Http(error))
+                if error.is_connect() =>
+            {
+                AccessMiss::NetworkUnavailable
+            }
+            SilentRefreshError::SaveFailed(_) => AccessMiss::Unavailable,
+            _ => AccessMiss::ReauthenticationRequired,
+        })?;
     let pair = binding.pair.clone().lock_owned().await;
     let (pair, credentials) = credential_io(move || {
         let credentials = crate::cli::cli_config::cli_utils::credential_store().load();
         (pair, credentials)
     })
     .await
-    .ok()?;
-    let credentials = credentials.ok()?;
-    let saved = credentials.profiles.get(profile)?;
+    .map_err(|_| AccessMiss::Unavailable)?;
+    let credentials = credentials.map_err(|_| AccessMiss::Unavailable)?;
+    let saved = credentials
+        .profiles
+        .get(profile)
+        .ok_or(AccessMiss::AccountChanged)?;
     (binding.matches_profile(profile)
         && saved.account_id.as_deref() == Some(account)
         && saved.access_token.as_deref() == Some(refreshed.access_token.as_str())
         && saved.refresh_token.as_deref() == Some(refreshed.refresh_token.as_str())
         && saved.access_token == pair.0
         && saved.refresh_token == pair.1
+        && rejected_access_token != Some(refreshed.access_token.as_str())
         && !access_token_needs_refresh(&refreshed.access_token, chrono::Utc::now().timestamp()))
     .then_some(refreshed.access_token)
+    .ok_or(AccessMiss::AccountChanged)
 }
 
 /// Token for a user-visible turn. Unlike `fresh_access_token`, a failure stays

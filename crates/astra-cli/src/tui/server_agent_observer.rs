@@ -585,7 +585,7 @@ fn refresh_interval(state: &ObserverState, attached_root: Option<(&str, &str)>) 
 #[derive(Debug)]
 enum SnapshotFetchError {
     AuthenticationUnavailable,
-    CredentialBusy,
+    CredentialTemporarilyUnavailable,
     Timeout,
     ObserverRuntimeUnavailable,
     ObserverTaskPanicked,
@@ -595,6 +595,16 @@ enum SnapshotFetchError {
 }
 
 impl SnapshotFetchError {
+    fn from_credential_miss(miss: crate::cli::session::session_runtime::AccessMiss) -> Self {
+        use crate::cli::session::session_runtime::AccessMiss;
+        match miss {
+            AccessMiss::NetworkUnavailable | AccessMiss::RefreshInProgress => {
+                Self::CredentialTemporarilyUnavailable
+            }
+            _ => Self::AuthenticationUnavailable,
+        }
+    }
+
     fn invalidates_access_token(&self) -> bool {
         match self {
             Self::AuthenticationUnavailable => true,
@@ -651,6 +661,19 @@ struct SnapshotFetchSuccess {
     started_at: Instant,
 }
 
+async fn credential_timeout_error(
+    auth: &crate::cli::session::session_runtime::AdmittedAuth,
+) -> SnapshotFetchError {
+    if matches!(
+        tokio::time::timeout(Duration::from_secs(1), auth.can_retry_after_timeout()).await,
+        Ok(true)
+    ) {
+        SnapshotFetchError::CredentialTemporarilyUnavailable
+    } else {
+        SnapshotFetchError::AuthenticationUnavailable
+    }
+}
+
 async fn fetch_snapshot(
     api: &ThinClient,
     profile: Option<&str>,
@@ -668,7 +691,8 @@ async fn fetch_snapshot(
                 let profile = profile.map(str::to_owned);
                 crate::cli::session::session_runtime::credential_io(move || {
                     let _permit = permit;
-                    let owner = crate::cli::cli_config::cli_utils::try_cli_owner_auth_snapshot()?;
+                    let owner =
+                        crate::cli::cli_config::cli_utils::try_presented_owner_auth_snapshot()?;
                     let selected_profile = if owner.native_binding.is_some() {
                         None
                     } else {
@@ -690,15 +714,17 @@ async fn fetch_snapshot(
                 astra_credentials::CredentialError::Io { source, .. }
                     if source.kind() == std::io::ErrorKind::WouldBlock =>
                 {
-                    SnapshotFetchError::CredentialBusy
+                    SnapshotFetchError::CredentialTemporarilyUnavailable
                 }
                 _ => SnapshotFetchError::AuthenticationUnavailable,
             })?
             .ok_or(SnapshotFetchError::AuthenticationUnavailable)?;
-            let token = tokio::time::timeout_at(deadline, auth.access_token(api, None))
+            let token = match tokio::time::timeout_at(deadline, auth.access_token_result(api, None))
                 .await
-                .map_err(|_| SnapshotFetchError::AuthenticationUnavailable)?
-                .ok_or(SnapshotFetchError::AuthenticationUnavailable)?;
+            {
+                Ok(result) => result.map_err(SnapshotFetchError::from_credential_miss)?,
+                Err(_) => return Err(credential_timeout_error(&auth).await),
+            };
             ObserverCredential { token, auth }
         }
     };
@@ -721,13 +747,17 @@ async fn fetch_snapshot(
         {
             // The captured authority can adopt a concurrent rotation by the
             // same owner; a static environment bearer cannot borrow a profile.
-            credential.token = tokio::time::timeout_at(
+            credential.token = match tokio::time::timeout_at(
                 deadline,
-                credential.auth.access_token(&api, Some(&credential.token)),
+                credential
+                    .auth
+                    .access_token_result(&api, Some(&credential.token)),
             )
             .await
-            .map_err(|_| SnapshotFetchError::AuthenticationUnavailable)?
-            .ok_or(SnapshotFetchError::AuthenticationUnavailable)?;
+            {
+                Ok(result) => result.map_err(SnapshotFetchError::from_credential_miss)?,
+                Err(_) => return Err(credential_timeout_error(&credential.auth).await),
+            };
             read(&credential.token).await?
         }
         result => result?,
@@ -846,10 +876,10 @@ fn log_fetch_error(session_id: &str, error: &SnapshotFetchError, consecutive_fai
             consecutive_failures,
             "durable agent observer has no current authentication"
         ),
-        SnapshotFetchError::CredentialBusy => tracing::debug!(
+        SnapshotFetchError::CredentialTemporarilyUnavailable => tracing::debug!(
             session_id,
             consecutive_failures,
-            "durable agent observer credential store is busy"
+            "durable agent observer credentials are temporarily unavailable"
         ),
         SnapshotFetchError::Timeout => tracing::warn!(
             session_id,
@@ -1376,7 +1406,10 @@ mod tests {
             )
             .await
             .expect("credential capture must not wait on the file lock");
-            assert!(matches!(result, Err(SnapshotFetchError::CredentialBusy)));
+            assert!(matches!(
+                result,
+                Err(SnapshotFetchError::CredentialTemporarilyUnavailable)
+            ));
             assert!(matches!(result, Err(ref error) if error.unavailable_message().is_none()));
             assert!(capture.try_lock().is_ok());
         }
@@ -1413,7 +1446,170 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn observer_refresh_uses_native_identity_even_with_legacy_profile_argument() {
+    async fn observer_environment_bearer_does_not_wait_for_legacy_credentials() {
+        use crate::cli::cli_config::cli_utils::{self, CredentialsFile, Profile};
+        use fs2::FileExt;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _credentials = crate::tests::isolate_credentials();
+        let _env = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let mut credentials = CredentialsFile::default();
+        credentials.profiles.insert(
+            "default".into(),
+            Profile {
+                account_id: Some("owner".into()),
+                access_token: Some("saved-access".into()),
+                refresh_token: Some("saved-refresh".into()),
+                ..Default::default()
+            },
+        );
+        cli_utils::save_credentials(&credentials).unwrap();
+        let _identity =
+            cli_utils::install_cli_profile_identity_for_test("default", Some("owner")).unwrap();
+        unsafe {
+            std::env::set_var("ASTRA_ACCESS_TOKEN", "environment-token");
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(
+                cli_utils::credential_store()
+                    .path()
+                    .with_extension("json.lock"),
+            )
+            .unwrap();
+        FileExt::lock_exclusive(&file).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sessions/session-1/runs"))
+            .and(header("authorization", "Bearer environment-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(snapshot("session-1", "env")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = ThinClient::new(&server.uri(), None).unwrap();
+        let capture = Arc::new(tokio::sync::Mutex::new(()));
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            fetch_snapshot(&api, None, "session-1", None, &capture),
+        )
+        .await
+        .expect("the unrelated credential lock must not block the environment bearer")
+        .unwrap();
+        assert_eq!(result.snapshot.snapshot_revision, "env");
+        drop(file);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn observer_waits_for_safe_native_rotation_but_never_replays_uncertain_refresh() {
+        use crate::cli::cli_config::cli_utils;
+        use fs2::FileExt;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _credentials = crate::tests::isolate_credentials();
+        let _env = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sessions/session-1/runs"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/protocol/openid-connect/token"))
+            .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_secs(6)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let root = tempfile::tempdir().unwrap();
+        let store =
+            astra_credentials::native::NativeStore::with_directory(root.path().join("native"));
+        let mut session = crate::cli::native_auth::test_session();
+        let origin = server.uri();
+        session.environment.issuer = origin.clone();
+        session.environment.astra_url = origin.clone();
+        session.environment.moi_url = origin.clone();
+        session.environment.authorization_endpoint = format!("{origin}/authorize");
+        session.environment.token_endpoint = format!("{origin}/protocol/openid-connect/token");
+        session.environment.revocation_endpoint =
+            format!("{origin}/protocol/openid-connect/revoke");
+        session.environment.jwks_uri = format!("{origin}/protocol/openid-connect/certs");
+        let (session, _) = store.publish(session).unwrap();
+        let binding = crate::cli::native_auth::binding_for_test(store.clone(), session.clone());
+        let _active = crate::cli::native_auth::install_active_for_test(binding.clone());
+        let _identity = cli_utils::install_cli_profile_identity_for_test(
+            &binding.profile_name(),
+            Some(&session.astra_user_id),
+        )
+        .unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(
+                root.path()
+                    .join("native")
+                    .join(format!("refresh-{}.lock", session.environment.key())),
+            )
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            lock.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        FileExt::lock_exclusive(&lock).unwrap();
+        let api = ThinClient::new(&origin, None).unwrap();
+        let capture = Arc::new(tokio::sync::Mutex::new(()));
+        let pending = tokio::time::timeout(
+            Duration::from_secs(3),
+            fetch_snapshot(&api, None, "session-1", None, &capture),
+        )
+        .await
+        .expect("another rotation must not block the observer");
+        assert!(matches!(
+            pending,
+            Err(SnapshotFetchError::CredentialTemporarilyUnavailable)
+        ));
+        drop(lock);
+
+        // A rotation still owned after the read deadline is temporary, but a
+        // later 503 can have consumed the refresh token and must not be replayed.
+        let slow = fetch_snapshot(&api, None, "session-1", None, &capture).await;
+        assert!(matches!(
+            slow,
+            Err(SnapshotFetchError::CredentialTemporarilyUnavailable)
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(
+                    binding.sign_in_status().await,
+                    Ok(astra_credentials::native::SignInStatus::ReauthenticationRequired)
+                ) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the uncertain rotation should finish settlement");
+        let result = fetch_snapshot(&api, None, "session-1", None, &capture).await;
+        assert!(matches!(
+            result,
+            Err(SnapshotFetchError::AuthenticationUnavailable)
+        ));
+        assert!(store.current().unwrap().refresh_pending);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn observer_treats_unreachable_native_issuer_as_transient() {
         use crate::cli::cli_config::cli_utils;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1423,6 +1619,59 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/sessions/session-1/runs"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let root = tempfile::tempdir().unwrap();
+        let store =
+            astra_credentials::native::NativeStore::with_directory(root.path().join("native"));
+        let mut session = crate::cli::native_auth::test_session();
+        session.environment.issuer = issuer.clone();
+        session.environment.astra_url = server.uri();
+        session.environment.moi_url = server.uri();
+        session.environment.authorization_endpoint = format!("{issuer}/authorize");
+        session.environment.token_endpoint = format!("{issuer}/protocol/openid-connect/token");
+        session.environment.revocation_endpoint =
+            format!("{issuer}/protocol/openid-connect/revoke");
+        session.environment.jwks_uri = format!("{issuer}/protocol/openid-connect/certs");
+        let (session, _) = store.publish(session).unwrap();
+        let binding = crate::cli::native_auth::binding_for_test(store.clone(), session.clone());
+        let _active = crate::cli::native_auth::install_active_for_test(binding.clone());
+        let _identity = cli_utils::install_cli_profile_identity_for_test(
+            &binding.profile_name(),
+            Some(&session.astra_user_id),
+        )
+        .unwrap();
+        let api = ThinClient::new(&server.uri(), None).unwrap();
+        let capture = Arc::new(tokio::sync::Mutex::new(()));
+        let result = fetch_snapshot(&api, None, "session-1", None, &capture).await;
+        assert!(matches!(result, Err(ref error)
+            if matches!(error, SnapshotFetchError::CredentialTemporarilyUnavailable)
+            && error.unavailable_message().is_none()));
+        assert!(!store.current().unwrap().refresh_pending);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn observer_refresh_uses_native_identity_even_with_legacy_profile_argument() {
+        use crate::cli::cli_config::cli_utils;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _credentials = crate::tests::isolate_credentials();
+        let _env = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        unsafe {
+            std::env::set_var("ASTRA_ACCESS_TOKEN", "unrelated-environment-bearer");
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sessions/session-1/runs"))
+            .and(header("authorization", "Bearer test-access-a"))
             .respond_with(ResponseTemplate::new(401))
             .expect(1)
             .mount(&server)

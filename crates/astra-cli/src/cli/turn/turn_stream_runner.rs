@@ -116,13 +116,13 @@ pub(crate) async fn execute_stream_turn(request: TurnExecutionRequest<'_>) -> Tu
     )
     .await;
     // Close the TUI stream at transport close, except when there was no Run
-    // and the same input can still recover under this attachment.
+    // and the same input can still recover under its admitted owner.
     if was_user_cancel
         || !result.as_ref().is_err_and(|failure| {
             super::turn_retry::is_rejected_busy_server_admission(failure)
+                || super::turn_retry::can_refresh_rejected_server_auth(failure)
                 || (input.admitted_server_turn.is_some()
-                    && (super::turn_retry::can_recover_server_attachment(failure)
-                        || super::turn_retry::can_refresh_rejected_server_auth(failure)))
+                    && super::turn_retry::can_recover_server_attachment(failure))
         })
     {
         state.tui_stream_event_tx = None;
@@ -140,20 +140,16 @@ pub(crate) async fn execute_stream_turn(request: TurnExecutionRequest<'_>) -> Tu
 
     match result {
         result if was_user_cancel => TurnAttempt::Interrupted(Box::new(result)),
-        Err(failure) if failure_before_turn_start(&failure, input.admitted_server_turn) => {
+        Err(failure) if failure_before_turn_start(&failure) => {
             TurnAttempt::NotStarted(Box::new(failure))
         }
         result => TurnAttempt::Completed(Box::new(result)),
     }
 }
 
-pub(super) fn failure_before_turn_start(
-    failure: &crate::TurnFailure,
-    attachment: Option<&super::turn_entry::AdmittedServerTurn>,
-) -> bool {
+pub(super) fn failure_before_turn_start(failure: &crate::TurnFailure) -> bool {
     failure.partial.server_admission_not_dispatched
-        || (attachment.is_some() && super::turn_retry::is_rejected_server_admission(failure))
-        || super::turn_retry::is_rejected_busy_server_admission(failure)
+        || super::turn_retry::is_rejected_server_admission(failure)
 }
 
 async fn prepare_turn_stream_state(state: &SessionState) -> PreparedTurnStreamState {

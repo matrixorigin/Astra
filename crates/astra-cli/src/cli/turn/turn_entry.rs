@@ -284,12 +284,10 @@ async fn run_chat_turn(request: TurnExecutionRequest<'_>) -> TurnAttempt {
     let attempt = execute_stream_turn(TurnExecutionRequest { state, input }).await;
     let not_started = match &attempt {
         TurnAttempt::NotStarted(_) => true,
-        TurnAttempt::Interrupted(result) => result.as_ref().as_ref().is_err_and(|failure| {
-            super::turn_stream_runner::failure_before_turn_start(
-                failure,
-                input.admitted_server_turn,
-            )
-        }),
+        TurnAttempt::Interrupted(result) => result
+            .as_ref()
+            .as_ref()
+            .is_err_and(|failure| super::turn_stream_runner::failure_before_turn_start(failure)),
         TurnAttempt::Completed(_) => false,
     };
     if not_started {

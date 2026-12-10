@@ -38,14 +38,16 @@ pub(crate) async fn prepare_auth_refresh_retry(
     failure: &crate::TurnFailure,
     ui: &mut dyn crate::cli::ui_adapter::ReplUiAdapter,
 ) -> Option<String> {
-    if !should_retry_after_auth_refresh(failure) {
+    if !(should_retry_after_auth_refresh(failure)
+        || super::turn_retry::can_refresh_rejected_server_auth(failure))
+    {
         return None;
     }
 
     // Only the credential that entered this turn may authorize a refresh.
     // In particular, an environment bearer must never refresh a saved profile.
     let owner = owner.filter(|owner| owner.is_current())?;
-    ui.show_warning("  Token expired, attempting refresh…");
+    ui.show_warning("  Sign-in was rejected; attempting refresh…");
     let new_token = session_runtime::AdmittedAuth::Owner(owner.clone())
         .access_token(api, Some(admitted_token))
         .await?;

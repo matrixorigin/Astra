@@ -903,6 +903,23 @@ impl NativeStore {
         .await
     }
 
+    /// Do not wait for another owner's rotation lock. A rotation started by
+    /// this caller still uses the same durable settlement protocol.
+    pub async fn try_credential_with_rejected_token(
+        &self,
+        target: &str,
+        expected_generation: Option<&str>,
+        rejected_access_token: Option<&str>,
+    ) -> Result<Credential, CredentialFailure> {
+        self.credential_with_lock_wait(
+            target,
+            expected_generation,
+            rejected_access_token,
+            std::time::Duration::ZERO,
+        )
+        .await
+    }
+
     pub(crate) async fn credential_with_lock_wait(
         &self,
         target: &str,

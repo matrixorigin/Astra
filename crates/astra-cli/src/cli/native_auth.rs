@@ -121,10 +121,34 @@ impl Binding {
         &self,
         rejected: Option<&str>,
     ) -> Result<String, native::CredentialFailure> {
-        let credential = self
-            .store
-            .credential_with_rejected_token("astra", Some(&self.session.generation), rejected)
-            .await?;
+        self.access_token_with_rotation_wait(rejected, true).await
+    }
+
+    pub(crate) async fn try_access_token_with_rejected(
+        &self,
+        rejected: Option<&str>,
+    ) -> Result<String, native::CredentialFailure> {
+        self.access_token_with_rotation_wait(rejected, false).await
+    }
+
+    async fn access_token_with_rotation_wait(
+        &self,
+        rejected: Option<&str>,
+        wait: bool,
+    ) -> Result<String, native::CredentialFailure> {
+        let credential = if wait {
+            self.store
+                .credential_with_rejected_token("astra", Some(&self.session.generation), rejected)
+                .await?
+        } else {
+            self.store
+                .try_credential_with_rejected_token(
+                    "astra",
+                    Some(&self.session.generation),
+                    rejected,
+                )
+                .await?
+        };
         if credential.endpoint != self.session.environment.astra_url
             || credential.subject != self.session.subject
             || credential.environment != self.session.environment.key()

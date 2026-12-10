@@ -36,6 +36,8 @@ pub enum MockScenario {
     InterruptedStream,
     /// The first stream disconnects, then a busy Session accepts a follow-up.
     DisconnectThenBusyThenComplete,
+    /// Server rejects the first admission's bearer, then accepts its refresh.
+    AuthRejectedOnceThenComplete,
     /// Admission is busy while the Run tree cannot show the blocker.
     DisconnectThenHiddenBusy { writer: bool },
     /// A failed root terminal, with the current action receipt optionally omitted.
@@ -89,6 +91,7 @@ impl MockScenario {
             Self::SlowWithFirstAnswer(_) => "slow response with an explicit first answer",
             Self::InterruptedStream => "stream interrupted after partial output",
             Self::DisconnectThenBusyThenComplete => "disconnect, busy Session, then completion",
+            Self::AuthRejectedOnceThenComplete => "rejected admission bearer, then completion",
             Self::DisconnectThenHiddenBusy { .. } => {
                 "disconnect, hidden Session blocker, then completion"
             }
@@ -1012,6 +1015,20 @@ async fn handle_chat_turn(
         MockScenario::CompletedAction { end, .. } if end.disconnects() => Some(end),
         _ => None,
     };
+    if state.scenario == MockScenario::AuthRejectedOnceThenComplete && turn == 1 {
+        let body = sse_line(&serde_json::json!({
+            "type": "error", "message": "bearer rejected", "error_kind": "auth",
+            "http_status": 401, "metadata": {"attempt_admission_state":"rejected", "http_status":401}
+        }));
+        return Response::builder()
+            .header("content-type", "text/event-stream")
+            .header(
+                astra_server_types::AGENT_INTERACTION_API_MAJOR_HEADER,
+                astra_server_types::AGENT_INTERACTION_API_MAJOR,
+            )
+            .body(axum::body::Body::from(body))
+            .expect("valid HTTP response");
+    }
     if state.scenario.disconnected_busy()
         && turn > 1
         && !state.disconnected_run_finished.load(Ordering::Acquire)
@@ -1088,6 +1105,7 @@ async fn handle_chat_turn(
         }
         MockScenario::InterruptedStream => unreachable!("interrupted fixture returned above"),
         MockScenario::DisconnectThenBusyThenComplete
+        | MockScenario::AuthRejectedOnceThenComplete
         | MockScenario::DisconnectThenHiddenBusy { .. } => body_complete(
             &format!("mock-run-{turn}"),
             "Message received after the session became available.",

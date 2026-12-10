@@ -507,12 +507,16 @@ pub(crate) fn cli_owner_auth_snapshot() -> CliOwnerAuthSnapshot {
     .unwrap()
 }
 
-/// Capture the same owner without waiting for another process's credential
-/// file lock while holding the legacy binding registry.
-pub(crate) fn try_cli_owner_auth_snapshot()
+/// Capture the presented owner without waiting for an unrelated legacy file.
+/// Native authentication retains precedence over an environment bearer.
+pub(crate) fn try_presented_owner_auth_snapshot()
 -> Result<CliOwnerAuthSnapshot, astra_credentials::CredentialError> {
     cli_owner_auth_snapshot_with(|profile, account| {
-        capture_legacy_auth_binding(profile, account, None, true)
+        if crate::cli::session::session_runtime::has_environment_access_token() {
+            Ok(None)
+        } else {
+            capture_legacy_auth_binding(profile, account, None, true)
+        }
     })
 }
 
