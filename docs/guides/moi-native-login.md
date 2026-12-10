@@ -243,7 +243,7 @@ memory is a server-managed capability, not another end-user login.
 disablement.
 
 All configuration below belongs to the deployed Astra Server, **not the user's
-local CLI**. Enabling `ASTRA_UC_ISSUER` requires all remaining settings:
+local CLI**. Settings marked optional use server defaults when omitted:
 
 | Setting | Meaning |
 | --- | --- |
@@ -253,7 +253,16 @@ local CLI**. Enabling `ASTRA_UC_ISSUER` requires all remaining settings:
 | `ASTRA_MOI_API_URL` | Product API base advertised to native clients |
 | `ASTRA_GENESIS_URL` | Genesis service origin |
 | `ASTRA_GENESIS_USAGE_SIGNING_KEY` | Optional dedicated server-only key (at least 32 bytes) for Genesis runtime usage provenance; enable after the TaaS verifier is deployed. Never ship it to CLI profiles or reuse the UC client secret. |
-| `ASTRA_UC_MEMORY_ENABLED=1` | Explicitly enable MOI built-in memory for UC users; otherwise disabled |
+| `ASTRA_UC_MEMORY_ENABLED=1` | Optional opt-in to MOI built-in memory for UC users |
+| `ASTRA_GENESIS_CATALOG_REQUEST_TIMEOUT_SECS` | Optional per-request timeout for retrieving the runtime PAT from UC and fetching MOI's model policy. Default: 10 seconds. |
+| `ASTRA_GENESIS_CATALOG_TIMEOUT_SECS` | Optional overall budget for Genesis model catalog resolution, including preparation and all Offerings pages. Default: 20 seconds. |
+
+The two catalog values are positive integer seconds. Set the overall budget
+at least as high as the per-request timeout, and leave time for the remaining
+stages when raising a request limit. The general UC client timeout still
+applies to login, token refresh, and service bearer acquisition. The CLI gives
+model catalog requests 30 seconds, including other request work and transit.
+Check ingress and client deadlines before raising the Server budget.
 
 ### Built-in memory
 
@@ -318,18 +327,13 @@ unselected Genesis model with an invalid context size cannot block the product
 catalog. Selected models still require valid metadata; missing values are not
 replaced with defaults. Pagination and response decoding remain strict.
 
-The PAT, product policy and all Genesis pages share a 20-second catalog budget.
-The model-page request may use that budget rather than the UC client's general
-10-second request limit. CLI catalog requests wait up to 30 seconds, and native
-Astra bootstrap up to 40 seconds, so dependency failures can reach the client
-before its own HTTP deadline. Token refresh and unrelated UC requests retain
-their existing limits. Exceeding the catalog budget returns HTTP 504 with
-`genesis_timeout`; inference revalidation retains the server error code instead
-of reducing dependency failures to an unknown model-resolution error. These
-bounds do not introduce authorization caching or make a slow database healthy.
-The aggregate deadline is an end-to-end ceiling, not the sum of per-hop limits:
-slow preparation reduces the time remaining for model pages. The page timeout
-only overrides the shorter UC client default; the aggregate deadline wins.
+The PAT, product policy, and all Genesis pages share one catalog deadline,
+which defaults to 20 seconds. Time spent in preparation reduces the time left
+for the remaining pages. Genesis page requests can use the remaining catalog
+budget. The CLI catalog limit is 30 seconds, and native Astra bootstrap has a
+40-second limit. A catalog deadline or a dependency HTTP request timeout
+returns HTTP 504 with `genesis_timeout`. Inference revalidation preserves the
+server error code in the model-resolution error.
 Genesis HTTP 408/504 maps to `genesis_timeout`; 403 to `genesis_access_denied`;
 401 to 503 / `genesis_credential_rejected` because it concerns the server-held
 PAT, not the user's UC session. Other upstream failures remain `genesis_not_ready`.

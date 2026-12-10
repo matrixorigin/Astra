@@ -1437,6 +1437,7 @@ mod moi_memory_tests {
         });
         let mut uc =
             super::super::uc::UcNativeProvider::new(astra_core::config::UcNativeSettings {
+                genesis_catalog_timeouts: Default::default(),
                 genesis_usage_signing_key: None,
                 issuer,
                 adapter_url: origin.clone(),
