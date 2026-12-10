@@ -70,6 +70,32 @@ struct ObserverInner {
     state: Mutex<ObserverState>,
 }
 
+/// The bearer and the authority that supplied it must rotate together.
+#[derive(Clone)]
+struct ObserverCredential {
+    token: String,
+    auth: crate::cli::session::session_runtime::AdmittedAuth,
+}
+
+impl ObserverCredential {
+    fn is_current(&self) -> bool {
+        match &self.auth {
+            crate::cli::session::session_runtime::AdmittedAuth::Owner(owner) => owner.is_current(),
+            crate::cli::session::session_runtime::AdmittedAuth::Static(_) => true,
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for ObserverCredential {
+    fn from(token: &str) -> Self {
+        Self {
+            token: token.to_owned(),
+            auth: crate::cli::session::session_runtime::AdmittedAuth::new(token, None),
+        }
+    }
+}
+
 struct ObserverState {
     session_id: String,
     binding_generation: u64,
@@ -80,7 +106,7 @@ struct ObserverState {
     last_successful_fetch_started_at: Option<Instant>,
     consecutive_failures: u32,
     unavailable_message: Option<&'static str>,
-    access_token: Option<String>,
+    access_token: Option<ObserverCredential>,
     notice_stream_ready: bool,
     missing_admission_reads: u8,
     pending_admissions: Vec<String>,
@@ -405,6 +431,7 @@ async fn watch_admissions(inner: Arc<ObserverInner>, generation: u64, session_id
     let stagger = Duration::from_millis(
         RandomState::new().hash_one(&session_id) % (QUIET_POLL_INTERVAL.as_millis() as u64),
     );
+    let api = inner.api.clone().without_bearer_provider();
     loop {
         let mut retry_interval = QUIET_POLL_INTERVAL;
         let access_token = {
@@ -412,12 +439,16 @@ async fn watch_admissions(inner: Arc<ObserverInner>, generation: u64, session_id
             if state.binding_generation != generation {
                 return;
             }
-            state.access_token.clone()
+            state
+                .access_token
+                .as_ref()
+                .filter(|credential| credential.is_current())
+                .map(|credential| credential.token.clone())
         };
         if let Some(token) = access_token {
             let request = tokio::time::timeout(
                 REQUEST_TIMEOUT,
-                inner.api.watch_session_run_admissions(&token, &session_id),
+                api.watch_session_run_admissions(&token, &session_id),
             )
             .await;
             match request {
@@ -604,7 +635,7 @@ impl SnapshotFetchError {
 
 struct SnapshotFetchSuccess {
     snapshot: SessionRunTreeSnapshot,
-    access_token: String,
+    access_token: ObserverCredential,
     started_at: Instant,
 }
 
@@ -612,21 +643,42 @@ async fn fetch_snapshot(
     api: &ThinClient,
     profile: Option<&str>,
     session_id: &str,
-    access_token: Option<String>,
+    access_token: Option<ObserverCredential>,
 ) -> Result<SnapshotFetchSuccess, SnapshotFetchError> {
     use crate::cli::session::session_runtime::{
-        AdmittedAuth, capture_admitted_auth_owner, fresh_access_token,
+        AdmittedAuth, capture_admitted_auth_owner, capture_presented_auth, fresh_access_token,
     };
 
     let started_at = Instant::now();
     let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
-    let mut token = match access_token {
-        Some(token) => token,
-        None => tokio::time::timeout_at(deadline, fresh_access_token(api, profile))
-            .await
-            .map_err(|_| SnapshotFetchError::AuthenticationUnavailable)?
-            .ok_or(SnapshotFetchError::AuthenticationUnavailable)?,
+    let mut credential = match access_token {
+        Some(credential) => credential,
+        None => tokio::time::timeout_at(deadline, async {
+            let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+            let selected_profile = if owner.native_binding.is_some() {
+                None
+            } else {
+                profile
+            };
+            if let Some(auth) = capture_presented_auth(selected_profile, &owner) {
+                let token = auth.access_token(api, None).await?;
+                Some(ObserverCredential { token, auth })
+            } else {
+                let token = fresh_access_token(api, profile).await?;
+                let owner = capture_admitted_auth_owner(api, selected_profile, &token).await?;
+                Some(ObserverCredential {
+                    auth: AdmittedAuth::Owner(owner),
+                    token,
+                })
+            }
+        })
+        .await
+        .map_err(|_| SnapshotFetchError::AuthenticationUnavailable)?
+        .ok_or(SnapshotFetchError::AuthenticationUnavailable)?,
     };
+    if !credential.is_current() {
+        return Err(SnapshotFetchError::AuthenticationUnavailable);
+    }
     let api = api.clone().without_bearer_provider();
     let read = async |token: &str| {
         tokio::time::timeout_at(
@@ -637,35 +689,29 @@ async fn fetch_snapshot(
         .map_err(|_| SnapshotFetchError::Timeout)?
         .map_err(SnapshotFetchError::Transport)
     };
-    let snapshot = match read(&token).await {
+    let snapshot = match read(&credential.token).await {
         Err(SnapshotFetchError::Transport(ThinClientError::Api { status, .. }))
             if status == reqwest::StatusCode::UNAUTHORIZED =>
         {
-            // Refresh only the owner proven to have supplied this bearer.
-            // A static environment token cannot acquire profile authority.
-            token = tokio::time::timeout_at(deadline, async {
-                // Native authentication selects its bound identity ahead of a
-                // legacy profile, as in fresh_access_token.
-                let selected_profile = if crate::cli::native_auth::active().is_some() {
-                    None
-                } else {
-                    profile
-                };
-                let owner = capture_admitted_auth_owner(&api, selected_profile, &token).await?;
-                AdmittedAuth::Owner(owner)
-                    .access_token(&api, Some(&token))
-                    .await
-            })
+            // The captured authority can adopt a concurrent rotation by the
+            // same owner; a static environment bearer cannot borrow a profile.
+            credential.token = tokio::time::timeout_at(
+                deadline,
+                credential.auth.access_token(&api, Some(&credential.token)),
+            )
             .await
             .map_err(|_| SnapshotFetchError::AuthenticationUnavailable)?
             .ok_or(SnapshotFetchError::AuthenticationUnavailable)?;
-            read(&token).await?
+            read(&credential.token).await?
         }
         result => result?,
     };
+    if !credential.is_current() {
+        return Err(SnapshotFetchError::AuthenticationUnavailable);
+    }
     Ok(SnapshotFetchSuccess {
         snapshot: validate_snapshot(snapshot, session_id)?,
-        access_token: token,
+        access_token: credential,
         started_at,
     })
 }
@@ -1134,6 +1180,96 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn observer_adopts_concurrent_rotation_only_for_its_captured_owner() {
+        use crate::cli::cli_config::cli_utils::{self, CredentialsFile, Profile};
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _credentials = crate::tests::isolate_credentials();
+        let _env = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let mut credentials = CredentialsFile::default();
+        credentials.profiles.insert(
+            "default".into(),
+            Profile {
+                account_id: Some("owner".into()),
+                access_token: Some("access-a".into()),
+                refresh_token: Some("refresh-a".into()),
+                ..Default::default()
+            },
+        );
+        cli_utils::save_credentials(&credentials).unwrap();
+        let _identity =
+            cli_utils::install_cli_profile_identity_for_test("default", Some("owner")).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sessions/session-1/runs"))
+            .and(header("authorization", "Bearer access-a"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(snapshot("session-1", "initial")),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/sessions/session-1/runs"))
+            .and(header("authorization", "Bearer access-a"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/auth/refresh"))
+            .and(body_json(serde_json::json!({"refresh_token":"refresh-a"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "user_id":"owner", "access_token":"access-b", "refresh_token":"refresh-b"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/sessions/session-1/runs"))
+            .and(header("authorization", "Bearer access-b"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(snapshot("session-1", "rotated")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = ThinClient::new(&server.uri(), None).unwrap();
+
+        let initial = fetch_snapshot(&api, None, "session-1", None).await.unwrap();
+        assert_eq!(initial.access_token.token, "access-a");
+        // Another operation rotates the same bound owner while this observer
+        // still has the previously accepted bearer in its cache.
+        assert_eq!(
+            initial
+                .access_token
+                .auth
+                .access_token(&api, Some("access-a"))
+                .await
+                .as_deref(),
+            Some("access-b")
+        );
+        let rotated = fetch_snapshot(&api, None, "session-1", Some(initial.access_token))
+            .await
+            .unwrap();
+        assert_eq!(rotated.access_token.token, "access-b");
+        assert_eq!(rotated.snapshot.snapshot_revision, "rotated");
+
+        let _other =
+            cli_utils::install_cli_profile_identity_for_test("other", Some("different-owner"))
+                .unwrap();
+        let result = fetch_snapshot(&api, None, "session-1", Some(rotated.access_token)).await;
+        assert!(matches!(
+            result,
+            Err(SnapshotFetchError::AuthenticationUnavailable)
+        ));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn observer_refresh_uses_native_identity_even_with_legacy_profile_argument() {
         use crate::cli::cli_config::cli_utils;
         use wiremock::matchers::{method, path};
@@ -1177,13 +1313,7 @@ mod tests {
         .unwrap();
         let api = ThinClient::new(&origin, None).unwrap();
 
-        let result = fetch_snapshot(
-            &api,
-            Some("unused-legacy-profile"),
-            "session-1",
-            Some(session.access_token),
-        )
-        .await;
+        let result = fetch_snapshot(&api, Some("unused-legacy-profile"), "session-1", None).await;
         assert!(matches!(
             result,
             Err(SnapshotFetchError::AuthenticationUnavailable)
@@ -1241,10 +1371,8 @@ mod tests {
             .mount(&server)
             .await;
         let api = ThinClient::new(&server.uri(), None).unwrap();
-        let success = fetch_snapshot(&api, None, "session-1", Some("access-a".into()))
-            .await
-            .unwrap();
-        assert_eq!(success.access_token, "access-b");
+        let success = fetch_snapshot(&api, None, "session-1", None).await.unwrap();
+        assert_eq!(success.access_token.token, "access-b");
         assert_eq!(success.snapshot.snapshot_revision, "refreshed");
         server.verify().await;
 
@@ -1265,6 +1393,10 @@ mod tests {
         )
         .await
         .unwrap();
+        let credential = ObserverCredential {
+            token: "access-b".into(),
+            auth: crate::cli::session::session_runtime::AdmittedAuth::Owner(owner.clone()),
+        };
         let lock = owner
             .legacy_binding
             .as_ref()
@@ -1272,8 +1404,7 @@ mod tests {
             .pair
             .try_lock()
             .unwrap();
-        let stalled =
-            fetch_snapshot(&stalled_api, None, "session-1", Some("access-b".into())).await;
+        let stalled = fetch_snapshot(&stalled_api, None, "session-1", Some(credential)).await;
         assert!(matches!(
             stalled,
             Err(SnapshotFetchError::AuthenticationUnavailable)
@@ -2085,7 +2216,10 @@ mod tests {
             Err(SnapshotFetchError::Timeout),
         );
         assert_eq!(
-            lock_state(&observer.inner, "test").access_token.as_deref(),
+            lock_state(&observer.inner, "test")
+                .access_token
+                .as_ref()
+                .map(|credential| credential.token.as_str()),
             Some("cached-token")
         );
 
