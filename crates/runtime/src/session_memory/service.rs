@@ -534,7 +534,6 @@ impl MemoryExtractionService {
             }
             ExtractionArtifacts::Persisted {
                 bytes_written,
-                store_attempt,
                 selector_model,
                 failed_candidates,
                 cleanup_error_reason,
@@ -553,7 +552,7 @@ impl MemoryExtractionService {
                 let bc = SessionMemoryExtractionBreadcrumbs {
                     messages_count: Some(messages_count),
                     selector_model: Some(selector_model.clone()),
-                    attempt: Some(store_attempt),
+                    attempt: Some(1),
                     llm_reason: None,
                     llm_detail: None,
                     persist_detail: None,
@@ -1027,7 +1026,7 @@ mod tests {
                 .await,
             BatchOutcome::Failed
         ));
-        assert_eq!(writes.load(Ordering::SeqCst), 2);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
         let event = events.try_recv().expect("typed extraction failure");
         assert_eq!(event.metadata.as_ref().unwrap()["reason"], "write_failed");
     }

@@ -26,6 +26,7 @@ struct Backend {
     lose_delete_receipt: bool,
     fail_reflection: bool,
     unsupported_idempotency: bool,
+    correct_after_unsupported: bool,
     extraction_prompts: Vec<String>,
     fail_extraction_at: Option<usize>,
     delete_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
@@ -47,6 +48,15 @@ async fn store_memory(
     assert_eq!(body["session_id"], backend.session);
     assert_eq!(body["branch"], "main");
     if backend.unsupported_idempotency {
+        if std::mem::take(&mut backend.correct_after_unsupported) {
+            backend.unsupported_idempotency = false;
+            backend.snapshot["content"] = json!(
+                backend.snapshot["content"]
+                    .as_str()
+                    .unwrap()
+                    .replace("Complete the final turn", "Corrected task")
+            );
+        }
         return (StatusCode::NOT_FOUND, Json(json!({})));
     }
     if backend.fail_working_before_write && body["memory_type"] == "working" {
@@ -548,7 +558,18 @@ async fn deleted_confirmed_snapshot_is_not_marked_complete() {
         .delete_confirmed_or_absent(&receipt)
         .await
         .unwrap();
-    retry_now(&f).await;
+    sqlx::query("INSERT INTO session_context_heads (isolation_domain, owner_user_id, session_id, branch_id, completed_turn) VALUES ('server', ?, ?, 'main', 4)")
+        .bind(&f.user)
+        .bind(&f.session)
+        .execute(f.pool.get())
+        .await
+        .unwrap();
+    // A second handoff must not discard the evidence that the now-deleted
+    // snapshot was already written.
+    f.store
+        .request_finalization(&f.user, &f.session)
+        .await
+        .unwrap();
     let claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
     let recovered = DurableMemoriaPort {
         inner: f.inner.clone(),
@@ -639,6 +660,50 @@ async fn rejected_first_write_can_restart_after_source_correction() {
     assert_eq!(
         f.store.status(&f.user, &f.session).await.unwrap()["completed_turn"],
         4
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn rejected_write_defers_retry_after_source_correction() {
+    use crate::session_memory::runner::{ExtractionArtifacts, ExtractionTarget, run_extraction};
+    let f = fixture().await;
+    let port = claim_extraction(&f).await;
+    port.read_extraction_source().await.unwrap();
+    {
+        let mut backend = f.backend.lock().unwrap();
+        backend.unsupported_idempotency = true;
+        backend.correct_after_unsupported = true;
+    }
+    let scope = astra_turn_types::InferenceInvocationScope::Session {
+        session_id: f.session.clone(),
+        turn: 4,
+        round: 0,
+        operation_id: "memory_extraction".into(),
+        logical_attempt: 0,
+    };
+    let memoria = Arc::new(port) as Arc<dyn MemoriaPort>;
+    let result = run_extraction(
+        &memoria,
+        &scope,
+        &[json!({"role":"user", "content":"Complete the final turn"})],
+        4,
+        "",
+        &Default::default(),
+        &[TestMemoryInference],
+        Duration::from_secs(1),
+        1024,
+        ExtractionTarget::Publish,
+    )
+    .await;
+    assert!(matches!(result, ExtractionArtifacts::PersistFailed { .. }));
+    let backend = f.backend.lock().unwrap();
+    assert!(backend.writes.is_empty());
+    assert!(
+        backend.snapshot["content"]
+            .as_str()
+            .unwrap()
+            .contains("Corrected task")
     );
 }
 

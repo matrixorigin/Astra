@@ -85,7 +85,13 @@ impl SessionMemoryWork {
     }
     pub fn reset_plan(&mut self) {
         self.plan = None;
-        self.receipts.clear();
+        let working_key = self
+            .prepared_working
+            .as_ref()
+            .and_then(|prepared| prepared.get("key"))
+            .and_then(Value::as_str);
+        self.receipts
+            .retain(|key, _| Some(key.as_str()) == working_key);
         self.purged_ids.clear();
         self.reflection = None;
         self.consolidation_complete = false;

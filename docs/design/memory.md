@@ -233,7 +233,9 @@ watermark and the exact frozen plan. The lease does not grant memory authority:
 every read/write resolves current owner and consent. Extraction retains its 20-second attempt
 budget; finalization retains a 60-second attempt budget. Restart and lease expiry
 recover unfinished work. Failed attempts back off from 5 seconds to one hour;
-the managed recovery worker polls every two seconds with concurrency two.
+the managed recovery worker owns retries and polls every two seconds with
+concurrency two. An extraction makes one write attempt before handing failure
+back to that worker.
 
 The journal freezes an uncertain working-write payload before HTTP dispatch,
 then freezes the final snapshot and runtime facts before consolidation. The
@@ -246,7 +248,11 @@ survive restart without a truncating character cast. Required
 writes must return exact, nonempty, protocol-compatible receipts. Once a working
 write is prepared, subsequent reads cannot replace its receipt identity; stale
 snapshot cleanup remains best effort even if a deletion succeeds but its response
-is lost. Reads before a new write may still record a reused existing snapshot.
+is lost. Plan resets preserve the prepared working receipt until extraction
+settles. Cleanup uses the already-read complete inventory and attempts at most
+128 older snapshot deletions within its existing time budget; remaining entries
+are reported as incomplete cleanup. Reads before a new write may still record a
+reused existing snapshot.
 Episode receipts, exact working IDs removed, reflection candidates and scene
 receipts are checkpointed separately. A failed archive cannot authorize cleanup. Cleanup only
 removes the captured owner/session working IDs and accepts an already absent ID

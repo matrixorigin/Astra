@@ -21,7 +21,7 @@ pub const SESSION_MEMORY_MEMORIA_TYPE: &str = "working";
 const SESSION_MEMORY_SCHEMA_VERSION: u16 = 2;
 const CURRENT_SESSION_MEMORY_RETRIEVE_TOP_K: usize = 64;
 pub(crate) const MAX_SESSION_WORKING_MEMORIES: usize = 4096;
-const STALE_SNAPSHOT_CLEANUP_PAGE_SIZE: usize = 16;
+const MAX_STALE_SNAPSHOT_DELETES: usize = 128;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionNarrative {
@@ -298,7 +298,6 @@ pub(crate) enum ExtractionArtifacts {
     },
     Persisted {
         bytes_written: u64,
-        store_attempt: u32,
         selector_model: String,
         failed_candidates: Vec<LlmCandidateFailure>,
         cleanup_error_reason: Option<SessionMemoryExtractionErrorReason>,
@@ -338,7 +337,6 @@ struct StoreSessionMemoryFailure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StoredSessionMemory {
     bytes_written: u64,
-    attempt: u32,
     cleanup_error_reason: Option<SessionMemoryExtractionErrorReason>,
 }
 
@@ -478,7 +476,6 @@ pub(crate) async fn run_extraction<C: MemoryInferencePort>(
                     Ok(stored) => {
                         return ExtractionArtifacts::Persisted {
                             bytes_written: stored.bytes_written,
-                            store_attempt: stored.attempt,
                             selector_model: client.model_name().to_string(),
                             failed_candidates,
                             cleanup_error_reason: stored.cleanup_error_reason,
@@ -1055,9 +1052,7 @@ async fn store_session_memory(
     content: &str,
 ) -> Result<StoredSessionMemory, StoreSessionMemoryFailure> {
     let encoded = encode_session_memory(session_id, turn_number, session_facts, content);
-    // Reuse cleanup's first scoped read to verify that the memory merged into
-    // the extraction was not removed or corrected while it was running.
-    let mut memories = tokio::time::timeout(
+    let memories = tokio::time::timeout(
         Duration::from_secs(3),
         memoria.retrieve_scoped_inventory(
             session_id,
@@ -1074,79 +1069,47 @@ async fn store_session_memory(
         reason: SessionMemoryExtractionErrorReason::SnapshotReadFailed,
         detail: Some("Current session memory changed or could not be confirmed".into()),
     })?;
-    // Cleanup uses smaller pages to bound delete work per iteration.
-    memories.truncate(STALE_SNAPSHOT_CLEANUP_PAGE_SIZE);
-    let mut prior = Some(memories);
-    let mut last_detail = None;
-
-    for attempt in 1..=2 {
-        let store = tokio::time::timeout(
-            SESSION_MEMORY_STORE_ATTEMPT_TIMEOUT,
-            memoria.store(
-                &encoded,
-                SESSION_MEMORY_MEMORIA_TYPE,
-                Some(session_id),
-                Some("T3"),
-            ),
-        )
-        .await;
-        match store {
-            Err(_) => {
-                last_detail = Some(format!(
-                    "session-memory store attempt exceeded {}ms",
-                    SESSION_MEMORY_STORE_ATTEMPT_TIMEOUT.as_millis()
-                ));
-                if attempt == 2 {
-                    return Err(StoreSessionMemoryFailure {
-                        reason: SessionMemoryExtractionErrorReason::WriteFailed,
-                        detail: last_detail,
-                    });
-                }
-            }
-            Ok(Ok(memory_id)) => {
-                let cleanup_error_reason = tokio::time::timeout(
-                    STALE_SNAPSHOT_CLEANUP_TIMEOUT,
-                    cleanup_prior_session_memory_entries(
-                        memoria,
-                        session_id,
-                        &memory_id,
-                        &encoded,
-                        prior.take(),
-                    ),
-                )
-                .await
-                .map_or(
-                    Some(SessionMemoryExtractionErrorReason::PurgeFailed),
-                    Result::err,
-                );
-                if let Some(reason) = cleanup_error_reason {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        ?reason,
-                        "new session-memory snapshot is durable but stale snapshot cleanup was incomplete"
-                    );
-                }
-                return Ok(StoredSessionMemory {
-                    bytes_written: encoded.len() as u64,
-                    attempt,
-                    cleanup_error_reason,
-                });
-            }
-            Ok(Err(error)) => {
-                last_detail = Some(summarize_llm_detail(&error));
-                if attempt == 2 {
-                    return Err(StoreSessionMemoryFailure {
-                        reason: SessionMemoryExtractionErrorReason::WriteFailed,
-                        detail: last_detail,
-                    });
-                }
-            }
-        }
-    }
-
-    Err(StoreSessionMemoryFailure {
+    // The durable worker owns retries and revalidates the source on recovery.
+    let memory_id = tokio::time::timeout(
+        SESSION_MEMORY_STORE_ATTEMPT_TIMEOUT,
+        memoria.store(
+            &encoded,
+            SESSION_MEMORY_MEMORIA_TYPE,
+            Some(session_id),
+            Some("T3"),
+        ),
+    )
+    .await
+    .map_err(|_| StoreSessionMemoryFailure {
         reason: SessionMemoryExtractionErrorReason::WriteFailed,
-        detail: last_detail,
+        detail: Some(format!(
+            "session-memory store attempt exceeded {}ms",
+            SESSION_MEMORY_STORE_ATTEMPT_TIMEOUT.as_millis()
+        )),
+    })?
+    .map_err(|error| StoreSessionMemoryFailure {
+        reason: SessionMemoryExtractionErrorReason::WriteFailed,
+        detail: Some(summarize_llm_detail(&error)),
+    })?;
+    let cleanup_error_reason = tokio::time::timeout(
+        STALE_SNAPSHOT_CLEANUP_TIMEOUT,
+        cleanup_prior_session_memory_entries(memoria, session_id, &memory_id, &encoded, memories),
+    )
+    .await
+    .map_or(
+        Some(SessionMemoryExtractionErrorReason::PurgeFailed),
+        Result::err,
+    );
+    if let Some(reason) = cleanup_error_reason {
+        tracing::warn!(
+            session_id = %session_id,
+            ?reason,
+            "new session-memory snapshot is durable but stale snapshot cleanup was incomplete"
+        );
+    }
+    Ok(StoredSessionMemory {
+        bytes_written: encoded.len() as u64,
+        cleanup_error_reason,
     })
 }
 
@@ -1155,116 +1118,39 @@ async fn cleanup_prior_session_memory_entries(
     session_id: &str,
     current_memory_id: &str,
     current_encoded: &str,
-    mut prior: Option<Vec<MemoriaMemory>>,
+    prior: Vec<MemoriaMemory>,
 ) -> Result<(), SessionMemoryExtractionErrorReason> {
-    // The new snapshot is already durable. Cleanup is deliberately
-    // best-effort: duplicate stale snapshots are safe because readers select
-    // the highest `updated_turn`; deleting the only valid snapshot is not.
-    // Loop until no stale decodable entries remain, with a cap for backends
-    // whose delete endpoint silently does nothing.
-    const MAX_PAGES: usize = 8;
+    // The complete pre-write inventory is already available. Delete only
+    // older snapshots and bound work without hiding them behind unrelated rows.
     let current_turn = decode_session_memory_snapshot(current_encoded, session_id)
         .map(|snapshot| snapshot.updated_turn)
         .ok_or(SessionMemoryExtractionErrorReason::WriteFailed)?;
-    let mut seen_memory_ids = std::collections::HashSet::new();
-    for _ in 0..MAX_PAGES {
-        let memories = match prior.take() {
-            Some(memories) => memories,
-            None => {
-                retrieve_prior_session_memory_page(
-                    memoria,
-                    session_id,
-                    STALE_SNAPSHOT_CLEANUP_PAGE_SIZE,
-                )
-                .await?
-            }
-        };
-
-        let stale_candidates: Vec<&MemoriaMemory> = memories
-            .iter()
-            .filter(|memory| {
-                decode_session_memory_snapshot(&memory.content, session_id)
-                    .is_some_and(|snapshot| snapshot.updated_turn < current_turn)
-            })
-            .filter(|memory| {
-                if !current_memory_id.is_empty() {
-                    memory.memory_id != current_memory_id
-                } else {
-                    memory.content != current_encoded
-                }
-            })
-            .collect();
-        if stale_candidates.is_empty() {
-            return Ok(());
-        }
-
-        let to_delete: Vec<String> = stale_candidates
-            .into_iter()
-            .filter_map(|memory| {
-                let id = memory.memory_id.as_str();
-                if id.is_empty() {
-                    return None;
-                }
-                if !seen_memory_ids.insert(id.to_string()) {
-                    return None;
-                }
-                Some(id.to_string())
-            })
-            .collect();
-
-        if to_delete.is_empty() {
-            return Err(SessionMemoryExtractionErrorReason::PurgeFailed);
-        }
-        for id in &to_delete {
-            memoria
-                .delete(id)
-                .await
-                .map_err(|_| SessionMemoryExtractionErrorReason::PurgeFailed)?;
-        }
-    }
-    let remaining =
-        retrieve_prior_session_memory_page(memoria, session_id, STALE_SNAPSHOT_CLEANUP_PAGE_SIZE)
-            .await?;
-    if !remaining
-        .iter()
+    let mut stale = prior
+        .into_iter()
         .filter(|memory| {
             decode_session_memory_snapshot(&memory.content, session_id)
                 .is_some_and(|snapshot| snapshot.updated_turn < current_turn)
         })
-        .any(|memory| {
+        .filter(|memory| {
             if !current_memory_id.is_empty() {
                 memory.memory_id != current_memory_id
             } else {
                 memory.content != current_encoded
             }
-        })
-    {
-        return Ok(());
+        });
+    for memory in stale.by_ref().take(MAX_STALE_SNAPSHOT_DELETES) {
+        if memory.memory_id.is_empty() {
+            return Err(SessionMemoryExtractionErrorReason::PurgeFailed);
+        }
+        memoria
+            .delete(&memory.memory_id)
+            .await
+            .map_err(|_| SessionMemoryExtractionErrorReason::PurgeFailed)?;
     }
-    tracing::warn!(
-        session_id = %session_id,
-        page_size = STALE_SNAPSHOT_CLEANUP_PAGE_SIZE,
-        max_pages = MAX_PAGES,
-        unique_candidates = seen_memory_ids.len(),
-        "session memory purge hit page cap before exhausting prior entries"
-    );
-    Err(SessionMemoryExtractionErrorReason::PurgeFailed)
-}
-
-async fn retrieve_prior_session_memory_page(
-    memoria: &Arc<dyn MemoriaPort>,
-    session_id: &str,
-    page_size: usize,
-) -> Result<Vec<MemoriaMemory>, SessionMemoryExtractionErrorReason> {
-    memoria
-        .retrieve_scoped_typed(
-            &format!("{SESSION_MEMORY_PREFIX} {session_id} session memory"),
-            session_id,
-            page_size,
-            &[SESSION_MEMORY_MEMORIA_TYPE],
-        )
-        .await
-        .map_err(|_| SessionMemoryExtractionErrorReason::PurgeFailed)
+    if stale.next().is_some() {
+        return Err(SessionMemoryExtractionErrorReason::PurgeFailed);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1302,16 +1188,6 @@ mod tests {
 
     struct DeleteFailMemoria {
         retrieve_results: Vec<MemoriaMemory>,
-    }
-
-    struct OverflowingMemoria {
-        next_id: Mutex<usize>,
-    }
-
-    #[derive(Default)]
-    struct FiniteDeleteMemoria {
-        remaining: Mutex<usize>,
-        stored: Mutex<Vec<String>>,
     }
 
     #[derive(Default)]
@@ -1578,115 +1454,6 @@ mod tests {
 
         async fn delete(&self, _memory_id: &str) -> Result<(), String> {
             Err("delete failed".to_string())
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl MemoriaPort for OverflowingMemoria {
-        async fn retrieve_scoped_inventory(
-            &self,
-            session_id: &str,
-            max_memories: usize,
-            memory_types: &[&str],
-        ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
-            self.retrieve_scoped_typed("", session_id, max_memories, memory_types)
-                .await
-        }
-
-        async fn retrieve_ext(
-            &self,
-            _query: &str,
-            _session_id: Option<&str>,
-            _top_k: usize,
-            _filter_session: bool,
-        ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
-            let mut next_id = self.next_id.lock().unwrap();
-            let memory = MemoriaMemory {
-                memory_id: format!("mem-overflow-{}", *next_id),
-                content: encode_session_memory_entry(
-                    "sess-overflow",
-                    "# Session Memory\n\noverflow",
-                ),
-                memory_type: SESSION_MEMORY_MEMORIA_TYPE.to_string(),
-                session_id: Some("sess-overflow".to_string()),
-                ..Default::default()
-            };
-            *next_id += 1;
-            Ok(vec![memory])
-        }
-
-        async fn store(
-            &self,
-            _content: &str,
-            _memory_type: &str,
-            _session_id: Option<&str>,
-            _trust_tier: Option<&str>,
-        ) -> Result<String, String> {
-            Ok("mem-new".to_string())
-        }
-
-        async fn purge_working(&self, _session_id: &str) -> Result<u64, String> {
-            Ok(0)
-        }
-
-        async fn delete(&self, _memory_id: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl MemoriaPort for FiniteDeleteMemoria {
-        async fn retrieve_scoped_inventory(
-            &self,
-            session_id: &str,
-            max_memories: usize,
-            memory_types: &[&str],
-        ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
-            self.retrieve_scoped_typed("", session_id, max_memories, memory_types)
-                .await
-        }
-
-        async fn retrieve_ext(
-            &self,
-            _query: &str,
-            _session_id: Option<&str>,
-            _top_k: usize,
-            _filter_session: bool,
-        ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
-            let remaining = *self.remaining.lock().unwrap();
-            if remaining == 0 {
-                return Ok(Vec::new());
-            }
-            Ok(vec![MemoriaMemory {
-                memory_id: format!("mem-bounded-{remaining}"),
-                content: encode_session_memory_entry("sess-bounded", "# Session Memory\n\nbounded"),
-                memory_type: SESSION_MEMORY_MEMORIA_TYPE.to_string(),
-                session_id: Some("sess-bounded".to_string()),
-                ..Default::default()
-            }])
-        }
-
-        async fn store(
-            &self,
-            content: &str,
-            _memory_type: &str,
-            _session_id: Option<&str>,
-            _trust_tier: Option<&str>,
-        ) -> Result<String, String> {
-            self.stored.lock().unwrap().push(content.to_string());
-            Ok("mem-bounded-new".to_string())
-        }
-
-        async fn purge_working(&self, _session_id: &str) -> Result<u64, String> {
-            Ok(0)
-        }
-
-        async fn delete(&self, _memory_id: &str) -> Result<(), String> {
-            let mut remaining = self.remaining.lock().unwrap();
-            if *remaining > 0 {
-                *remaining -= 1;
-            }
-            Ok(())
         }
     }
 
@@ -3145,6 +2912,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cleanup_uses_complete_inventory_and_bounds_deletes() {
+        for count in [1, MAX_STALE_SNAPSHOT_DELETES + 1] {
+            let memoria = Arc::new(CapturingMemoria::default());
+            {
+                let mut rows = memoria.retrieve_results.lock().unwrap();
+                for index in 0..16 {
+                    rows.push(MemoriaMemory {
+                        memory_id: format!("noise-{index}"),
+                        content: "ordinary working memory".into(),
+                        memory_type: "working".into(),
+                        session_id: Some("session".into()),
+                        ..Default::default()
+                    });
+                }
+                for index in 0..count {
+                    rows.push(MemoriaMemory {
+                        memory_id: format!("stale-{index}"),
+                        content: SessionMemorySnapshot::from_markdown(
+                            "session",
+                            "## Current State\n- old",
+                            1,
+                            SessionFacts::default(),
+                        )
+                        .to_memory_entry()
+                        .encode(),
+                        memory_type: "working".into(),
+                        session_id: Some("session".into()),
+                        ..Default::default()
+                    });
+                }
+            }
+            let port = Arc::clone(&memoria) as Arc<dyn MemoriaPort>;
+            let result = store_session_memory(
+                &port,
+                "session",
+                2,
+                &SessionFacts::default(),
+                "## Current State\n- new",
+            )
+            .await
+            .expect("new snapshot remains durable");
+            assert_eq!(
+                memoria.deleted.lock().unwrap().len(),
+                count.min(MAX_STALE_SNAPSHOT_DELETES)
+            );
+            assert_eq!(
+                result.cleanup_error_reason,
+                (count > MAX_STALE_SNAPSHOT_DELETES)
+                    .then_some(SessionMemoryExtractionErrorReason::PurgeFailed)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn cleanup_never_deletes_competing_same_or_newer_turn_snapshots() {
         let encode = |turn, state: &str| {
             SessionMemorySnapshot::from_markdown(
@@ -3183,12 +3004,13 @@ mod tests {
         ]);
         let memoria_dyn = Arc::clone(&memoria) as Arc<dyn MemoriaPort>;
 
+        let prior = memoria.retrieve_results.lock().unwrap().clone();
         let _ = cleanup_prior_session_memory_entries(
             &memoria_dyn,
             "sess-race",
             "writer-a-turn-3",
             &current,
-            None,
+            prior,
         )
         .await;
 
@@ -3267,75 +3089,6 @@ mod tests {
             ),
             _ => panic!("the new durable snapshot remains successful even if cleanup fails"),
         }
-    }
-
-    #[tokio::test]
-    async fn run_extraction_keeps_success_when_stale_cleanup_hits_page_cap() {
-        let memoria = Arc::new(OverflowingMemoria {
-            next_id: Mutex::new(0),
-        }) as Arc<dyn MemoriaPort>;
-        let artifacts = run_extraction(
-            &memoria,
-            &test_scope("sess-overflow"),
-            &sample_messages(),
-            3,
-            "",
-            &SessionFacts::default(),
-            &successful_selector(),
-            Duration::from_secs(3),
-            256,
-            ExtractionTarget::Publish,
-        )
-        .await;
-
-        match artifacts {
-            ExtractionArtifacts::Persisted {
-                cleanup_error_reason,
-                ..
-            } => assert_eq!(
-                cleanup_error_reason,
-                Some(SessionMemoryExtractionErrorReason::PurgeFailed),
-                "bounded cleanup exhaustion must surface as structured degradation"
-            ),
-            _ => panic!("page-capped cleanup must not roll back the new snapshot"),
-        }
-    }
-
-    #[tokio::test]
-    async fn run_extraction_persists_when_final_probe_after_page_cap_is_empty() {
-        let memoria = Arc::new(FiniteDeleteMemoria {
-            remaining: Mutex::new(8),
-            stored: Mutex::new(Vec::new()),
-        });
-        let memoria_dyn = Arc::clone(&memoria) as Arc<dyn MemoriaPort>;
-        let artifacts = run_extraction(
-            &memoria_dyn,
-            &test_scope("sess-bounded"),
-            &sample_messages(),
-            3,
-            "",
-            &SessionFacts::default(),
-            &successful_selector(),
-            Duration::from_secs(3),
-            256,
-            ExtractionTarget::Publish,
-        )
-        .await;
-
-        match artifacts {
-            ExtractionArtifacts::Persisted { .. } => {}
-            _ => panic!("expected persisted extraction"),
-        }
-        assert_eq!(
-            *memoria.remaining.lock().unwrap(),
-            0,
-            "all prior entries should eventually be cleaned after store"
-        );
-        assert_eq!(
-            memoria.stored.lock().unwrap().len(),
-            1,
-            "new session memory should still be stored after the final empty probe"
-        );
     }
 
     #[test]
@@ -3669,12 +3422,6 @@ mod tests {
                 load_current_session_memory(memoria.as_ref(), "session")
                     .await
                     .is_none()
-            );
-            assert_eq!(
-                retrieve_prior_session_memory_page(&memoria, "session", 10)
-                    .await
-                    .unwrap_err(),
-                SessionMemoryExtractionErrorReason::PurgeFailed
             );
         }
     }
