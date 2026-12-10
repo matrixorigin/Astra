@@ -6694,7 +6694,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
         // Parallel progress is static: terminal animation workers must not
         // block callback settlement if the terminal stops reading.
         let parallel_count = conc_reqs.len();
-        let use_grouped_tool_ui = self.render().md.is_some() && parallel_count > 1;
+        let use_grouped_tool_ui = self.render().tool_ui_on_stderr() && parallel_count > 1;
 
         let mut ui_indices: Vec<Option<usize>> = Vec::with_capacity(conc_reqs.len());
         for (i, (_, req)) in conc_reqs.iter().enumerate() {
@@ -7743,6 +7743,10 @@ impl StreamRenderState {
         }
     }
 
+    fn tool_ui_on_stderr(&self) -> bool {
+        self.md.is_some() || !io::stdout().is_terminal()
+    }
+
     fn stop_tool_stderr_running(&mut self) {
         if let Some(s) = self.tool_stderr_running.take() {
             s.stop_clear();
@@ -7903,7 +7907,7 @@ impl StreamRenderState {
             self.clear_thinking_with_summary(pane, &summary);
         }
         self.suppress_reasoning_viewport = true;
-        if self.md.is_some() {
+        if self.tool_ui_on_stderr() {
             if !animate {
                 let prefix = match self.tool_batch_progress {
                     Some((cur, total)) if total > 1 => format!("[{}/{}] ", cur, total),
@@ -8071,7 +8075,7 @@ impl StreamRenderState {
                 .map(|summary| format_terminal_tool_summary(tool, summary, false))
                 .unwrap_or_default()
         };
-        if self.md.is_some() {
+        if self.tool_ui_on_stderr() {
             self.stop_tool_stderr_running();
             let description = self.format_tool_description_with_output(tool, args, Some(output));
             let styled_desc = style_tool_description(tool, &description);
