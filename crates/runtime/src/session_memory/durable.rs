@@ -140,25 +140,55 @@ impl DurableMemoriaPort {
         let session = self.claim.session_id.clone();
         let expected_active = self.claim.work.active_fingerprint.clone();
         let key_session = session.clone();
-        let (prepared, cached) = self.store.with_fenced_state(&self.claim.user_id, &self.claim.session_id, Some(&self.claim.token), stage != "working", move |work| Box::pin(async move {
-            let generation = if stage == "working" {
-                if work.active_request.is_none() || work.active_fingerprint != expected_active { return Err("extraction generation was superseded".into()); }
-                work.active_fingerprint.clone()
-            } else {
-                ensure_current_plan(work, &owner)?;
-                work.completed_fingerprint.clone()
-            };
-            let identity = json!([key_session, generation, stage, content]);
-            let key = format!("astra.memory.v1:{:x}", Sha256::digest(serde_json::to_vec(&identity).map_err(|error| error.to_string())?));
-            let prepared = json!({"owner":owner, "key":key, "content":content, "memory_type":memory_type, "tier":tier});
-            if stage == "working" {
-                if let Some(existing) = work.prepared_working.as_ref() {
-                    if existing != &prepared { return Err("uncertain working write must replay its frozen payload".into()); }
-                } else { work.prepared_working = Some(prepared.clone()); }
-            }
-            let cached = work.receipts.get(&key).cloned();
-            Ok((prepared, cached))
-        })).await?;
+        let (prepared, cached) = self
+            .store
+            .with_fenced_state(
+                &self.claim.user_id,
+                &self.claim.session_id,
+                Some(&self.claim.token),
+                stage != "working",
+                move |work| {
+                    Box::pin(async move {
+                        let generation = if stage == "working" {
+                            if work.active_request.is_none()
+                                || work.active_fingerprint != expected_active
+                            {
+                                return Err("extraction generation was superseded".into());
+                            }
+                            work.active_fingerprint.clone()
+                        } else {
+                            ensure_current_plan(work, &owner)?;
+                            work.completed_fingerprint.clone()
+                        };
+                        let identity = json!([key_session, generation, stage, content]);
+                        let key = format!(
+                            "astra.memory.v1:{:x}",
+                            Sha256::digest(
+                                serde_json::to_vec(&identity).map_err(|error| error.to_string())?
+                            )
+                        );
+                        let prepared = json!({
+                            "owner": owner, "key": key, "content": content,
+                            "memory_type": memory_type, "tier": tier,
+                        });
+                        if stage == "working" {
+                            if let Some(existing) = work.prepared_working.as_ref() {
+                                if existing != &prepared {
+                                    return Err(
+                                        "uncertain working write must replay its frozen payload"
+                                            .into(),
+                                    );
+                                }
+                            } else {
+                                work.prepared_working = Some(prepared.clone());
+                            }
+                        }
+                        let cached = work.receipts.get(&key).cloned();
+                        Ok((prepared, cached))
+                    })
+                },
+            )
+            .await?;
         let prepared_owner = prepared["owner"]
             .as_str()
             .ok_or("missing prepared owner")?
