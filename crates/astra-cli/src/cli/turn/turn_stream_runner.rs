@@ -107,10 +107,11 @@ pub(crate) async fn execute_stream_turn(request: TurnExecutionRequest<'_>) -> Tu
     // Close the TUI stream at transport close, except when there was no Run
     // and the same input can still recover under this attachment.
     if was_user_cancel
-        || input.admitted_server_turn.is_none()
         || !result.as_ref().is_err_and(|failure| {
-            super::turn_retry::can_recover_server_attachment(failure)
-                || super::turn_retry::can_refresh_rejected_server_auth(failure)
+            super::turn_retry::is_rejected_busy_server_admission(failure)
+                || (input.admitted_server_turn.is_some()
+                    && (super::turn_retry::can_recover_server_attachment(failure)
+                        || super::turn_retry::can_refresh_rejected_server_auth(failure)))
         })
     {
         state.tui_stream_event_tx = None;
@@ -132,6 +133,7 @@ pub(super) fn failure_before_turn_start(
 ) -> bool {
     failure.partial.server_admission_not_dispatched
         || (attachment.is_some() && super::turn_retry::is_rejected_server_admission(failure))
+        || super::turn_retry::is_rejected_busy_server_admission(failure)
 }
 
 async fn prepare_turn_stream_state(state: &SessionState) -> PreparedTurnStreamState {

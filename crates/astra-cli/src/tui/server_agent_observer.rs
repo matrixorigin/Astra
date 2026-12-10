@@ -77,6 +77,7 @@ struct ObserverState {
     request_in_flight: bool,
     refresh_pending: bool,
     last_fetch: Instant,
+    last_successful_fetch_started_at: Option<Instant>,
     consecutive_failures: u32,
     access_token: Option<String>,
     notice_stream_ready: bool,
@@ -108,6 +109,7 @@ impl ServerAgentObserver {
                     last_fetch: Instant::now()
                         .checked_sub(QUIET_POLL_INTERVAL)
                         .unwrap_or_else(Instant::now),
+                    last_successful_fetch_started_at: None,
                     consecutive_failures: 0,
                     access_token: None,
                     notice_stream_ready: false,
@@ -138,6 +140,7 @@ impl ServerAgentObserver {
             state.last_fetch = Instant::now()
                 .checked_sub(QUIET_POLL_INTERVAL)
                 .unwrap_or_else(Instant::now);
+            state.last_successful_fetch_started_at = None;
             state.projection.sequence = state.projection.sequence.wrapping_add(1);
             state.projection.truth_state = if state.session_id.is_empty() {
                 ServerAgentTruthState::Unbound
@@ -295,6 +298,27 @@ impl Drop for ServerAgentObserver {
     fn drop(&mut self) {
         abort_task(&self.notice_task);
         abort_task(&self.fetch_task);
+    }
+}
+
+impl crate::cli::turn::turn_entry::SessionRunObserver for ServerAgentObserver {
+    fn retry_hint_after(&self, session_id: &str, after: Instant) -> bool {
+        let state = lock_state(&self.inner, "busy_retry_hint");
+        let projection = &state.projection;
+        // Only a read started after the rejection can provide a fresh hint.
+        // A truncated tree can omit runs, so the Server still decides
+        // admission; no extra observation request is scheduled here.
+        projection.truth_state == ServerAgentTruthState::Confirmed
+            && state
+                .last_successful_fetch_started_at
+                .is_some_and(|started| started >= after)
+            && projection.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.session_id == session_id
+                    && snapshot.runs.iter().all(|run| {
+                        run.status.is_terminal()
+                            || run.status == astra_thin_client::SessionRunLifecycleStatus::Paused
+                    })
+            })
     }
 }
 
@@ -560,6 +584,7 @@ fn apply_fetch_result(
     state.last_fetch = Instant::now();
     match result {
         Ok(success) => {
+            state.last_successful_fetch_started_at = Some(success.started_at);
             let snapshot = success.snapshot;
             if !state.refresh_pending {
                 state
@@ -728,6 +753,86 @@ mod tests {
             None,
             Some(session_id),
         )
+    }
+
+    #[test]
+    fn recovery_uses_a_subsequent_session_read_as_a_retry_hint() {
+        use crate::cli::turn::turn_entry::SessionRunObserver;
+
+        let observer = observer("session-1");
+        let after = Instant::now();
+        let mut tree = snapshot("session-1", "finished");
+        tree.runs[0].run_id = "root-1".into();
+        tree.runs[0].parent_run_id = None;
+        tree.runs[0].status = SessionRunLifecycleStatus::Completed;
+        {
+            let mut state = lock_state(&observer.inner, "test");
+            state.projection.truth_state = ServerAgentTruthState::Confirmed;
+            state.projection.snapshot = Some(tree);
+            state.last_successful_fetch_started_at = Some(after - Duration::from_secs(1));
+        }
+        assert!(!observer.retry_hint_after("session-1", after));
+        {
+            let mut state = lock_state(&observer.inner, "test");
+            state.last_successful_fetch_started_at = Some(after);
+        }
+        assert!(!observer.retry_hint_after("other-session", after));
+        assert!(observer.retry_hint_after("session-1", after));
+        {
+            let mut state = lock_state(&observer.inner, "test");
+            let tree = state.projection.snapshot.as_mut().unwrap();
+            tree.truncated = true;
+        }
+        assert!(observer.retry_hint_after("session-1", after));
+        {
+            let mut state = lock_state(&observer.inner, "test");
+            let tree = state.projection.snapshot.as_mut().unwrap();
+            tree.truncated = false;
+            tree.runs[0].status = SessionRunLifecycleStatus::Running;
+        }
+        assert!(!observer.retry_hint_after("session-1", after));
+        {
+            let mut state = lock_state(&observer.inner, "test");
+            state.projection.snapshot.as_mut().unwrap().runs[0].status =
+                SessionRunLifecycleStatus::Paused;
+        }
+        assert!(observer.retry_hint_after("session-1", after));
+        {
+            let mut state = lock_state(&observer.inner, "test");
+            state.projection.snapshot.as_mut().unwrap().runs[0].status =
+                SessionRunLifecycleStatus::Completed;
+            state.projection.truth_state = ServerAgentTruthState::Stale;
+        }
+        assert!(!observer.retry_hint_after("session-1", after));
+    }
+
+    #[test]
+    fn recovery_ignores_an_in_flight_read_started_before_rejection() {
+        use crate::cli::turn::turn_entry::SessionRunObserver;
+
+        let observer = observer("session-1");
+        let after = Instant::now();
+        let mut tree = snapshot("session-1", "same-revision");
+        tree.runs[0].status = SessionRunLifecycleStatus::Completed;
+        let success = |started_at| SnapshotFetchSuccess {
+            snapshot: tree.clone(),
+            access_token: "token".into(),
+            started_at,
+        };
+
+        // Completion after the rejection is insufficient if the read was
+        // already in flight; it may have observed the previous state.
+        apply_fetch_result(
+            &observer.inner,
+            0,
+            "session-1",
+            Ok(success(after - Duration::from_secs(1))),
+        );
+        assert!(!observer.retry_hint_after("session-1", after));
+
+        // An unchanged revision still records that a fresh read occurred.
+        apply_fetch_result(&observer.inner, 0, "session-1", Ok(success(after)));
+        assert!(observer.retry_hint_after("session-1", after));
     }
 
     async fn notice_observer(responses: Vec<Response>) -> (ServerAgentObserver, Arc<AtomicUsize>) {

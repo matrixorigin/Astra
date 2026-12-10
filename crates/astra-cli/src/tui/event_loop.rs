@@ -11956,6 +11956,7 @@ pub(crate) async fn run_tui_session(
                                                 attachment_epoch: target.0.attachment_epoch,
                                             }),
                                             post_commit_tx: Some(turn_post_commit_tx.clone()),
+                                            run_observer: Some((&server_agent_observer, &turn_model_owner)),
                                             explain_analyze_terminal_degraded: Some(
                                                 explain_analyze_terminal_degraded.as_ref(),
                                             ),
@@ -31571,6 +31572,7 @@ mod tests {
                     api: &api,
                     profile: None,
                     post_commit_tx: None,
+                    run_observer: None,
                     admission: None,
                     explain_analyze_terminal_degraded: None,
                 },

@@ -155,6 +155,16 @@ pub(crate) struct TurnContext<'a> {
     /// Shared outer-turn marker used to keep a TUI Explain Analyze projection
     /// incomplete when terminal repair cannot reach its stream consumer.
     pub(crate) explain_analyze_terminal_degraded: Option<&'a std::sync::atomic::AtomicBool>,
+    /// Existing surface observation, used only after a definite busy rejection.
+    pub(crate) run_observer: Option<(
+        &'a dyn SessionRunObserver,
+        &'a crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
+    )>,
+}
+
+/// A read-only wake hint. The server remains the admission authority.
+pub(crate) trait SessionRunObserver: Send + Sync {
+    fn retry_hint_after(&self, session_id: &str, after: Instant) -> bool;
 }
 
 /// A queued input's immutable attachment, checked again at admission/retry.
@@ -1060,6 +1070,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -1152,6 +1163,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -1286,6 +1298,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -1344,6 +1357,7 @@ mod tests {
                     api: &api,
                     profile: None,
                     post_commit_tx: None,
+                    run_observer: None,
                     admission: None,
                     explain_analyze_terminal_degraded: None,
                 },
@@ -1381,6 +1395,7 @@ mod tests {
                 api: &api,
                 profile: None,
                 post_commit_tx: None,
+                run_observer: None,
                 admission: None,
                 explain_analyze_terminal_degraded: None,
             },
@@ -1427,6 +1442,7 @@ mod tests {
                     api: &api,
                     profile: None,
                     post_commit_tx: None,
+                    run_observer: None,
                     admission: Some(super::TurnAdmission {
                         owner: &owner,
                         session_id: Some("bound-session"),
@@ -1456,6 +1472,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -1613,6 +1630,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -1703,6 +1721,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -1809,6 +1828,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -1829,6 +1849,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -1933,6 +1954,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -1979,6 +2001,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };

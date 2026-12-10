@@ -2915,6 +2915,61 @@ async fn session_status_shortcut_keeps_the_draft_until_the_user_sends_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnected_session_sends_a_busy_followup_after_the_run_finishes() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::DisconnectThenBusyThenComplete)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("original task");
+    astra.wait_for(
+        "The connection to the task was interrupted",
+        UI_TRANSITION_TIMEOUT,
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("follow-up");
+    astra.wait_for("The session is busy", UI_TRANSITION_TIMEOUT);
+    assert_eq!(mock.received_requests().len(), 2);
+    assert!(mock.cancellation_requests().is_empty());
+
+    astra.write(b"\x03"); // Ctrl+C stops this unadmitted turn.
+    astra.wait_for("Stopped waiting", UI_TRANSITION_TIMEOUT);
+    astra.wait_for_screen("restored follow-up", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.lines().any(|line| line.contains("› follow-up"))
+    });
+    assert!(mock.cancellation_requests().is_empty());
+    astra.write(b"\r");
+    let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+    while mock.received_requests().len() < 3 {
+        assert!(Instant::now() < deadline, "follow-up was not resent");
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+    mock.finish_disconnected_run();
+    astra.wait_for(
+        "Message received after the session became available",
+        Duration::from_secs(25),
+    );
+    let requests = mock.received_requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0]["message"], "original task");
+    assert_eq!(requests[1]["message"], "follow-up");
+    assert_eq!(requests[2]["message"], "follow-up");
+    assert_eq!(requests[3]["message"], "follow-up");
+    assert!(mock.cancellation_requests().is_empty());
+
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn copy_uses_the_cleaned_ordinary_root_answer() {
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;

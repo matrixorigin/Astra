@@ -34,6 +34,8 @@ pub enum MockScenario {
     SlowWithFirstAnswer(&'static str),
     /// A Server-owned Run loses its execution stream after the first output.
     InterruptedStream,
+    /// The first stream disconnects, then a busy Session accepts a follow-up.
+    DisconnectThenBusyThenComplete,
     /// A failed root terminal, with the current action receipt optionally omitted.
     FailedAction {
         acknowledge: bool,
@@ -84,6 +86,7 @@ impl MockScenario {
             Self::Slow => "3s delay before response (tests progress display)",
             Self::SlowWithFirstAnswer(_) => "slow response with an explicit first answer",
             Self::InterruptedStream => "stream interrupted after partial output",
+            Self::DisconnectThenBusyThenComplete => "disconnect, busy Session, then completion",
             Self::FailedAction { .. } => "confirmed failed root for a stdio action",
             Self::CompletedAction { .. } => "confirmed completed root for a stdio action",
             Self::ChildCompletionBeforeRoot { .. } => "child text before the root completion",
@@ -499,6 +502,7 @@ struct ServerState {
     lose_next_tool_ack: Arc<AtomicBool>,
     tool_result_retries: Arc<AtomicU32>,
     completed_fanout_children: Arc<AtomicU8>,
+    disconnected_run_finished: Arc<AtomicBool>,
     cancellation_requests: Arc<Mutex<Vec<String>>>,
     completed_slow_runs: Arc<Mutex<Vec<String>>>,
     callback_ready: Arc<tokio::sync::Notify>,
@@ -993,28 +997,23 @@ async fn handle_chat_turn(
         MockScenario::CompletedAction { end, .. } if end.disconnects() => Some(end),
         _ => None,
     };
-    if state.scenario == MockScenario::InterruptedStream || interrupted_action.is_some() {
+    if state.scenario == MockScenario::DisconnectThenBusyThenComplete
+        && turn > 1
+        && !state.disconnected_run_finished.load(Ordering::Acquire)
+    {
+        return busy_session_response();
+    }
+    if state.scenario == MockScenario::InterruptedStream
+        || (state.scenario == MockScenario::DisconnectThenBusyThenComplete && turn == 1)
+        || interrupted_action.is_some()
+    {
         use futures_util::StreamExt;
         // Exercise a genuine rejected admission with no Run or session_info.
         if state.scenario == MockScenario::InterruptedStream
             && turn == 1
             && request_body["message"] == "wait for the session slot"
         {
-            let error = sse_line(&serde_json::json!({
-                "type": "error",
-                "message": "session already has an active run",
-                "http_status": 409,
-                "error_code": "session_execution_slot_occupied",
-                "metadata": {"admission_state":"rejected"}
-            }));
-            return Response::builder()
-                .header("content-type", "text/event-stream")
-                .header(
-                    astra_server_types::AGENT_INTERACTION_API_MAJOR_HEADER,
-                    astra_server_types::AGENT_INTERACTION_API_MAJOR,
-                )
-                .body(axum::body::Body::from(error))
-                .unwrap();
+            return busy_session_response();
         }
         let run = "mock-run-1";
         let body = interrupted_action
@@ -1069,6 +1068,11 @@ async fn handle_chat_turn(
             body
         }
         MockScenario::InterruptedStream => unreachable!("interrupted fixture returned above"),
+        MockScenario::DisconnectThenBusyThenComplete => body_complete(
+            &format!("mock-run-{turn}"),
+            "Message received after the session became available.",
+            false,
+        ),
         MockScenario::CompletedAction { end, .. } => {
             let run = format!("mock-run-{turn}");
             session_info(&run) + &completed_action(&run, end)
@@ -1126,6 +1130,24 @@ async fn handle_chat_turn(
     response
         .body(axum::body::Body::from(sse_body))
         .expect("valid HTTP response")
+}
+
+fn busy_session_response() -> Response<axum::body::Body> {
+    let body = sse_line(&serde_json::json!({
+        "type": "error",
+        "message": "session already has an active run",
+        "http_status": 409,
+        "error_code": "session_execution_slot_occupied",
+        "metadata": {"admission_state":"rejected"}
+    }));
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .header(
+            astra_server_types::AGENT_INTERACTION_API_MAJOR_HEADER,
+            astra_server_types::AGENT_INTERACTION_API_MAJOR,
+        )
+        .body(axum::body::Body::from(body))
+        .unwrap()
 }
 
 async fn handle_unimplemented_mock_route(method: Method, uri: Uri) -> StatusCode {
@@ -1328,6 +1350,43 @@ fn orchestration_snapshot(
         SESSION_RUN_TREE_SCHEMA_VERSION, SessionRunAction, SessionRunLifecycleStatus as Status,
         SessionRunNode, SessionRunRuntimeFacts, SessionRunTreeSnapshot,
     };
+    if state.scenario == MockScenario::DisconnectThenBusyThenComplete {
+        let finished = state.disconnected_run_finished.load(Ordering::Acquire);
+        return Ok(SessionRunTreeSnapshot {
+            schema_version: SESSION_RUN_TREE_SCHEMA_VERSION,
+            session_id: "mock-session".into(),
+            snapshot_revision: format!("disconnected:{finished}"),
+            observed_at: "2026-10-04T00:00:01Z".into(),
+            node_limit: 200,
+            truncated: false,
+            runs: vec![SessionRunNode {
+                run_id: "mock-run-1".into(),
+                parent_run_id: None,
+                root_run_id: Some("mock-run-1".into()),
+                depth: 0,
+                agent_id: Some("root".into()),
+                agent_name: None,
+                status: if finished {
+                    Status::Completed
+                } else {
+                    Status::Running
+                },
+                waiting_for: None,
+                error_code: None,
+                error_message: None,
+                run_event_high_watermark: 1,
+                total_tool_calls: 0,
+                runtime: SessionRunRuntimeFacts::default(),
+                available_actions: if finished {
+                    vec![]
+                } else {
+                    vec![SessionRunAction::Cancel]
+                },
+                created_at: "2026-10-04T00:00:00Z".into(),
+                updated_at: "2026-10-04T00:00:01Z".into(),
+            }],
+        });
+    }
     let (root, count) = match state.scenario {
         MockScenario::AgentThenComplete => ("mock-run-agent-root", 1),
         MockScenario::FanoutThenComplete | MockScenario::FanoutPartialThenComplete => {
@@ -1619,6 +1678,7 @@ pub struct MockLlmServer {
     lose_next_tool_ack: Arc<AtomicBool>,
     tool_result_retries: Arc<AtomicU32>,
     completed_fanout_children: Arc<AtomicU8>,
+    disconnected_run_finished: Arc<AtomicBool>,
     cancellation_requests: Arc<Mutex<Vec<String>>>,
     held_response_release: Option<Arc<tokio::sync::Notify>>,
     held_binding_release: Option<Arc<tokio::sync::Notify>>,
@@ -1700,6 +1760,7 @@ impl MockLlmServer {
         let lose_next_tool_ack = Arc::new(AtomicBool::new(false));
         let tool_result_retries = Arc::new(AtomicU32::new(0));
         let completed_fanout_children = Arc::new(AtomicU8::new(0));
+        let disconnected_run_finished = Arc::new(AtomicBool::new(false));
         let cancellation_requests = Arc::new(Mutex::new(Vec::new()));
         let held_response_release = hold_response.then(|| Arc::new(tokio::sync::Notify::new()));
         let held_binding_release = hold_binding.then(|| Arc::new(tokio::sync::Notify::new()));
@@ -1714,6 +1775,7 @@ impl MockLlmServer {
             lose_next_tool_ack: lose_next_tool_ack.clone(),
             tool_result_retries: tool_result_retries.clone(),
             completed_fanout_children: completed_fanout_children.clone(),
+            disconnected_run_finished: disconnected_run_finished.clone(),
             cancellation_requests: cancellation_requests.clone(),
             completed_slow_runs: Arc::new(Mutex::new(Vec::new())),
             callback_ready: Arc::new(tokio::sync::Notify::new()),
@@ -1765,6 +1827,7 @@ impl MockLlmServer {
             lose_next_tool_ack,
             tool_result_retries,
             completed_fanout_children,
+            disconnected_run_finished,
             cancellation_requests,
             held_response_release,
             held_binding_release,
@@ -1780,6 +1843,12 @@ impl MockLlmServer {
             .lock()
             .map(|requests| requests.clone())
             .unwrap_or_default()
+    }
+
+    /// Settle the detached Run observed by the busy-follow-up fixture.
+    pub fn finish_disconnected_run(&self) {
+        self.disconnected_run_finished
+            .store(true, Ordering::Release);
     }
 
     /// Publish the fixture's first two slot results at an explicit test boundary.
