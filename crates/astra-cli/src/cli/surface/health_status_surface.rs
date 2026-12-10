@@ -39,6 +39,48 @@ pub(crate) fn api_health_body_is_healthy(body: &str) -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn doctor_health_status(body: &str) -> Result<String, String> {
+    let report: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| "Server did not report a recognized health status.")?;
+    let status = report["status"].as_str().unwrap_or_default();
+    let healthy = health_status_is_healthy(status);
+    let label = match status {
+        _ if healthy => "Healthy",
+        "degraded" => "Degraded",
+        "unhealthy" => "Unhealthy",
+        _ => return Err("Server did not report a recognized health status.".into()),
+    };
+    let database = report["database"]
+        .as_str()
+        .filter(|state| matches!(*state, "connected" | "unavailable" | "misconfigured"))
+        .map(|state| format!("database: {state}"));
+    let memoria = report["memoria"]
+        .as_str()
+        .filter(|state| matches!(*state, "connected" | "unavailable" | "disabled"))
+        .map(|state| format!("Memoria: {state}"));
+    let api_major = report["interaction_api_major"]
+        .as_str()
+        .and_then(|major| major.parse::<u16>().ok())
+        .map(|major| format!("interaction API: {major}"));
+    let build = report["build_git_sha"]
+        .as_str()
+        .filter(|sha| matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|sha| match report["build_git_dirty"].as_bool() {
+            Some(true) => format!("build: {sha} (dirty)"),
+            _ => format!("build: {sha}"),
+        });
+    let facts = [database, memoria, api_major, build]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let summary = if facts.is_empty() {
+        label.into()
+    } else {
+        format!("{label} ({})", facts.join(", "))
+    };
+    if healthy { Ok(summary) } else { Err(summary) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
