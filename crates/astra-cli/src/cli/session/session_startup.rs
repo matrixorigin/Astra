@@ -118,6 +118,19 @@ fn initialize_journal_with_launch_name(
     initialize_session_artifacts(state, session_id, persist_launch_name);
 }
 
+/// `--session-id` bypasses `bind_initial_session`, so persist its explicit
+/// launch name once during startup rather than waiting for a later turn.
+fn persist_explicit_session_id_launch_name(
+    state: &mut SessionState,
+    explicit_session_id: Option<&str>,
+    launch_name: Option<&str>,
+) {
+    if let (Some(session_id), Some(name)) = (explicit_session_id, launch_name) {
+        state.session_name = Some(name.to_string());
+        initialize_journal_for_launch_pub(state, session_id);
+    }
+}
+
 /// Restore replaces the launch state's name with the saved workspace label.
 /// Apply an explicit launch override only after that restore has rebuilt the
 /// workspace, using the same durable writer as `/rename`.
@@ -253,10 +266,16 @@ fn initialize_session_artifacts(
         };
     // Only initial binding may persist a launch-supplied name. Per-turn journal
     // initialization can hold stale state after another window renamed the session.
-    if persist_launch_name
-        && let Some(name) = state.session_name.as_ref()
-        && ws.session_name.as_ref() != Some(name)
-    {
+    let launch_name = if persist_launch_name {
+        state
+            .session_name
+            .as_ref()
+            .filter(|name| ws.session_name.as_ref() != Some(name))
+            .cloned()
+    } else {
+        None
+    };
+    if let Some(name) = launch_name.as_ref() {
         ws.session_name = Some(name.clone());
         dirty = true;
     }
@@ -337,6 +356,26 @@ fn initialize_session_artifacts(
         if let Err(e) = astra_services::session_workspace::write_workspace(&ws) {
             eprintln!("  ⚠ workspace write failed during init: {e}");
             record_session_persistence_error(state, "failed to write workspace metadata");
+        }
+    }
+    if let Some(name) = launch_name {
+        // Ordinary snapshot writes preserve the latest on-disk name. An
+        // explicit launch name must use the field-level writer to override it.
+        match astra_services::session_workspace::update_existing_workspace(
+            session_id,
+            move |workspace| workspace.session_name = Some(name),
+        ) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                eprintln!(
+                    "  ⚠ launch session name could not be saved: workspace metadata is unavailable"
+                );
+                record_session_persistence_error(state, "failed to persist launch session name");
+            }
+            Err(error) => {
+                eprintln!("  ⚠ launch session name could not be saved: {error}");
+                record_session_persistence_error(state, "failed to persist launch session name");
+            }
         }
     }
 
@@ -774,6 +813,11 @@ pub(crate) async fn complete_session_startup(
     if let Some(name) = cli_context.session_name.as_ref() {
         state.session_name = Some(name.clone());
     }
+    persist_explicit_session_id_launch_name(
+        state,
+        cli_context.session_id.as_deref(),
+        cli_context.session_name.as_deref(),
+    );
 
     // Permission-mode notices are rendered with the session banner below.
 
@@ -962,8 +1006,8 @@ pub(crate) async fn complete_session_startup(
 mod tests {
     use super::{
         CliSessionMemoryMemoriaPort, build_cli_session_memory_port, initialize_journal,
-        initialize_journal_for_launch_pub, prune_stale_pending_recovery,
-        sync_pending_observability_config,
+        initialize_journal_for_launch_pub, persist_explicit_session_id_launch_name,
+        prune_stale_pending_recovery, sync_pending_observability_config,
     };
     use crate::cli::session::session_state::SessionState;
     use astra_runtime::turn::cloud::memoria_compact::MemoriaPort;
@@ -1250,6 +1294,42 @@ mod tests {
                 .session_name
                 .as_deref(),
             Some("after")
+        );
+    }
+
+    #[test]
+    fn explicit_session_id_launch_name_survives_reopen() {
+        let (_tmp, _g) = crate::tests::isolated_sessions_dir();
+        let sid = format!("test-explicit-session-id-name-{}", uuid::Uuid::new_v4());
+        let mut workspace =
+            astra_services::session_workspace::WorkspaceMetadata::new(&sid, "gpt-5");
+        workspace.session_name = Some("old-label".into());
+        astra_services::session_workspace::write_workspace(&workspace).unwrap();
+
+        let mut state = SessionState {
+            model: Some("gpt-5".to_string().into()),
+            ..Default::default()
+        };
+        state.set_session_id(sid.clone());
+        persist_explicit_session_id_launch_name(&mut state, Some(&sid), Some("排障"));
+
+        assert_eq!(state.session_name.as_deref(), Some("排障"));
+        assert_eq!(
+            astra_services::session_workspace::read_workspace(&sid)
+                .unwrap()
+                .session_name
+                .as_deref(),
+            Some("排障")
+        );
+
+        // The existing-ID first-turn path must preserve the explicitly saved name.
+        initialize_journal(&mut state, &sid);
+        assert_eq!(
+            astra_services::session_workspace::read_workspace(&sid)
+                .unwrap()
+                .session_name
+                .as_deref(),
+            Some("排障")
         );
     }
 

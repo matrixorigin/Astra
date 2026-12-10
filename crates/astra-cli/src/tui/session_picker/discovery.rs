@@ -458,9 +458,12 @@ mod tests {
         with_tmp_sessions_dir(|sessions_dir| {
             let _guard = JournalDirGuard::new(sessions_dir);
             let sid = "sessmeta-named";
-            let mut ws = write_picker_session(sessions_dir, sid);
-            ws.session_name = Some("模型-catalog-debug".into());
-            session_workspace::write_workspace(&ws).expect("rewrite named workspace");
+            write_picker_session(sessions_dir, sid);
+            session_workspace::update_existing_workspace(sid, |workspace| {
+                workspace.session_name = Some("模型-catalog-debug".into());
+            })
+            .expect("rename named workspace")
+            .expect("named workspace exists");
 
             let entries = FsSessionSource::new().list(10);
             let entry = entries

@@ -3609,9 +3609,13 @@ mod resume_tests {
 
         let mut ws = session_workspace::read_workspace(&session_id).unwrap();
         ws.discovered_skills = vec!["session-recovery".to_string()];
-        ws.session_name = Some("模型-catalog-debug".to_string());
         ws.last_persistence_error = Some("failed to append turn event".to_string());
         session_workspace::write_workspace(&ws).unwrap();
+        session_workspace::update_existing_workspace(&session_id, |workspace| {
+            workspace.session_name = Some("模型-catalog-debug".to_string());
+        })
+        .unwrap()
+        .unwrap();
 
         let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
         let mut state = SessionState {
@@ -3686,9 +3690,11 @@ mod resume_tests {
         let session_id = format!("launch-name-override-{}", uuid::Uuid::new_v4());
         write_local_resumable_session(&session_id, 2);
 
-        let mut workspace = session_workspace::read_workspace(&session_id).unwrap();
-        workspace.session_name = Some("saved-label".to_string());
-        session_workspace::write_workspace(&workspace).unwrap();
+        session_workspace::update_existing_workspace(&session_id, |workspace| {
+            workspace.session_name = Some("saved-label".to_string());
+        })
+        .unwrap()
+        .unwrap();
 
         let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
         let mut state = SessionState {
