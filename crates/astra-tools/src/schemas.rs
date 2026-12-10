@@ -2525,7 +2525,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "memory",
-                "description": "Optional cross-session evidence. Recall when prior preferences, decisions or project knowledge may help. Current instructions and verified facts override memory. Remember useful durable information or explicit requests, not routine details or secrets. For corrections or deletion use exact memory_id or selection_id from evidence; never invent IDs or claim unconfirmed writes.",
+                "description": "Cross-session memory: recall is fallible; save durable non-secret facts. Use exact IDs for updates or deletion.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,

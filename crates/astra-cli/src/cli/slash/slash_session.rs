@@ -1080,7 +1080,7 @@ async fn apply_restored_session(
     api: &astra_thin_client::ThinClient,
     state: &mut SessionState,
     mut restored: RestoredSession,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let local_resume_allowed = session_continuation::local_journal_privacy_allows_resume(
         &restored.session_id,
     )
@@ -1402,6 +1402,13 @@ async fn apply_restored_session(
     )?;
     drop(workspace_lease);
 
+    let memory_notice = crate::cli::session::session_cleanup::handoff_memory_before_session_switch(
+        state,
+        api,
+        profile,
+        &restored.session_id,
+    )
+    .await;
     state.prepare_for_session_rebind().await;
     state.reset_for_session_restore();
     state.set_session_id(restored.session_id.clone());
@@ -1592,7 +1599,7 @@ async fn apply_restored_session(
         }
     }
 
-    Ok(())
+    Ok(memory_notice)
 }
 
 pub(crate) async fn restore_session_into_state(
@@ -1600,7 +1607,7 @@ pub(crate) async fn restore_session_into_state(
     profile: Option<&str>,
     api: &astra_thin_client::ThinClient,
     state: &mut SessionState,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let restored =
         session_restore_client::restore_session_snapshot_with_client(profile, api, session_id)
             .await?;

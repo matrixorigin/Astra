@@ -289,7 +289,10 @@ fn explain_command_for_command(args: &str) -> Result<ExplainSlashCommand, String
 /// Authentication, local artifact reads and remote retrieval happen in the
 /// background worker; the event loop only projects a typed completion.
 pub(crate) enum MemoryReadRequest {
-    Health,
+    Health {
+        api: astra_thin_client::ThinClient,
+        auth: Box<crate::cli::session::session_runtime::AdmittedAuth>,
+    },
     Session {
         session_id: String,
         api: astra_thin_client::ThinClient,
@@ -850,8 +853,11 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
             )
             .await
             {
-                Ok(session_id) => {
+                Ok((session_id, memory_notice)) => {
                     ctx.show_response(format!("Started new session {session_id}"));
+                    if let Some(notice) = memory_notice {
+                        ctx.show_info(notice);
+                    }
                     SlashResult::Handled
                 }
                 Err(error) => {
@@ -1107,7 +1113,12 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                 )
                 .await
                 {
-                    Ok(()) => ctx.show_response(format!("Resumed session {session_id}")),
+                    Ok(memory_notice) => {
+                        ctx.show_response(format!("Resumed session {session_id}"));
+                        if let Some(notice) = memory_notice {
+                            ctx.show_info(notice);
+                        }
+                    }
                     Err(error) => ctx.show_error(format!("Could not resume session: {error}")),
                 }
                 return SlashResult::Handled;
@@ -1434,9 +1445,20 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                     SlashResult::Handled
                 }
                 MemoryCommandRoute::Health => {
+                    let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+                    let Some(auth) = crate::cli::session::session_runtime::capture_presented_auth(
+                        ctx.profile,
+                        &owner,
+                    ) else {
+                        ctx.show_error("Not logged in. Use /login.".into());
+                        return SlashResult::Handled;
+                    };
                     ctx.show_response("Loading memory overview…".into());
                     SlashResult::background_read(SlashBackgroundRead::Memory(
-                        MemoryReadRequest::Health,
+                        MemoryReadRequest::Health {
+                            api: ctx.api.clone().without_bearer_provider(),
+                            auth: Box::new(auth),
+                        },
                     ))
                 }
                 MemoryCommandRoute::Session => {

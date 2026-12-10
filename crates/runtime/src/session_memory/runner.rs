@@ -387,10 +387,11 @@ struct StoreSessionMemoryFailure {
     detail: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct StoredSessionMemory {
     bytes_written: u64,
     attempt: u32,
+    content: String,
     cleanup_error_reason: Option<SessionMemoryExtractionErrorReason>,
 }
 
@@ -454,7 +455,7 @@ pub(crate) async fn run_extraction<C: MemoryInferencePort>(
                 source: SessionMemoryExtractionSource::RuleFallback,
                 bytes_written: stored.bytes_written,
                 store_attempt: stored.attempt,
-                content: fallback,
+                content: stored.content,
                 selector_model: None,
                 failed_candidates: Vec::new(),
                 cleanup_error_reason: stored.cleanup_error_reason,
@@ -544,7 +545,7 @@ pub(crate) async fn run_extraction<C: MemoryInferencePort>(
                             source: SessionMemoryExtractionSource::Llm,
                             bytes_written: stored.bytes_written,
                             store_attempt: stored.attempt,
-                            content: updated,
+                            content: stored.content,
                             selector_model: Some(client.model_name().to_string()),
                             failed_candidates,
                             cleanup_error_reason: stored.cleanup_error_reason,
@@ -592,7 +593,7 @@ pub(crate) async fn run_extraction<C: MemoryInferencePort>(
             error_detail: last_failure.and_then(|f| f.detail.clone()),
             bytes_written: stored.bytes_written,
             store_attempt: stored.attempt,
-            content: fallback,
+            content: stored.content,
             selector_model: last_failure.map(|f| f.model_name.clone()),
             failed_candidates,
             cleanup_error_reason: stored.cleanup_error_reason,
@@ -622,12 +623,13 @@ fn session_memory_extraction_messages(messages: &[Value]) -> Vec<Value> {
     );
     let start =
         astra_turn_core::prompt_facing::latest_compaction_boundary_start(messages).unwrap_or(0);
-    let messages = filter_memory_operation_turns(&messages[start..]);
+    let messages = &messages[start..];
     let summary = messages
         .iter()
         .rev()
         .find_map(astra_turn_core::cloud::history_summary::history_summary_text)
         .map(str::to_owned);
+    let messages = filter_memory_operation_turns(messages);
     let mut filtered = astra_turn_core::prompt_facing::sanitize_prompt_facing_messages(messages)
         .into_iter()
         .filter(|msg| {
@@ -1221,14 +1223,51 @@ async fn store_session_memory(
     session_facts: &SessionFacts,
     content: &str,
 ) -> Result<StoredSessionMemory, StoreSessionMemoryFailure> {
-    let encoded = SessionMemorySnapshot::from_markdown(
+    let mut snapshot = SessionMemorySnapshot::from_markdown(
         session_id,
         content,
         turn_number,
         session_facts.clone(),
-    )
-    .to_memory_entry()
-    .encode();
+    );
+    let sensitive = astra_tools::memoria::contains_sensitive_memory_content;
+    for value in [
+        &mut snapshot.narrative.session_title,
+        &mut snapshot.narrative.task_spec,
+    ] {
+        if sensitive(value) {
+            value.clear();
+        }
+    }
+    for items in [
+        &mut snapshot.narrative.current_state,
+        &mut snapshot.narrative.active_goals,
+        &mut snapshot.narrative.pending_todos,
+        &mut snapshot.narrative.corrections,
+        &mut snapshot.narrative.learnings,
+    ] {
+        items.retain(|item| !sensitive(item));
+    }
+    snapshot
+        .facts
+        .active_files
+        .retain(|file| !sensitive(&file.path) && !sensitive(&file.last_action));
+    snapshot
+        .facts
+        .recent_tool_calls
+        .retain(|tool| !sensitive(&tool.name));
+    snapshot.facts.blocked_tools.retain(|tool| !sensitive(tool));
+    if snapshot
+        .facts
+        .error_state
+        .last_error
+        .as_deref()
+        .is_some_and(sensitive)
+    {
+        snapshot.facts.error_state.last_error = None;
+        snapshot.facts.error_state.last_error_turn = None;
+    }
+    let content = snapshot.to_markdown();
+    let encoded = snapshot.to_memory_entry().encode();
     let mut last_detail = None;
 
     for attempt in 1..=2 {
@@ -1275,6 +1314,7 @@ async fn store_session_memory(
                 return Ok(StoredSessionMemory {
                     bytes_written: encoded.len() as u64,
                     attempt,
+                    content,
                     cleanup_error_reason,
                 });
             }
@@ -2389,6 +2429,60 @@ mod tests {
             }
             _ => panic!("expected fallback persistence"),
         }
+    }
+
+    #[tokio::test]
+    async fn rule_fallback_drops_sensitive_user_content_without_retrying() {
+        let client = Arc::new(CapturingMemoria::default());
+        let memoria = client.clone() as Arc<dyn MemoriaPort>;
+        let artifacts = run_extraction(
+            &memoria,
+            &test_scope("sess-1"),
+            &[json!({"role":"user", "content":"api_key=synthetic-secret"})],
+            1,
+            "",
+            &SessionFacts::default(),
+            &[] as &[DirectMemoryInferenceClient],
+            Duration::from_secs(3),
+            256,
+        )
+        .await;
+        let ExtractionArtifacts::Persisted { content, .. } = artifacts else {
+            panic!("the remaining snapshot should persist without retrying")
+        };
+        assert!(!content.contains("synthetic-secret"));
+        let stored = client.stored.lock().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert!(!stored[0].0.contains("synthetic-secret"));
+    }
+
+    #[tokio::test]
+    async fn snapshot_keeps_safe_facts_when_other_items_are_sensitive() {
+        let client = Arc::new(CapturingMemoria::default());
+        let memoria = client.clone() as Arc<dyn MemoriaPort>;
+        let mut facts = SessionFacts::default();
+        facts.error_state.last_error = Some("api_key=synthetic-secret".into());
+        facts.error_state.last_error_turn = Some(1);
+        facts.blocked_tools = vec!["safe-tool".into(), "Bearer synthetic-secret".into()];
+        let content = "# Session Memory\n\n## Current State\n- Prefer concise replies\n- api_key=synthetic-secret";
+        let result = store_session_memory(&memoria, "sess-1", 1, &facts, content)
+            .await
+            .unwrap();
+        assert!(result.content.contains("Prefer concise replies"));
+        assert!(!result.content.contains("synthetic-secret"));
+        let stored = client.stored.lock().unwrap();
+        assert_eq!(stored.len(), 1);
+        let snapshot = decode_session_memory_snapshot(&stored[0].0, "sess-1").unwrap();
+        assert!(
+            snapshot
+                .narrative
+                .current_state
+                .iter()
+                .any(|s| s.contains("concise"))
+        );
+        assert_eq!(snapshot.facts.blocked_tools, ["safe-tool"]);
+        assert!(snapshot.facts.error_state.last_error.is_none());
+        assert!(!stored[0].0.contains("synthetic-secret"));
     }
 
     #[tokio::test]
@@ -4130,6 +4224,32 @@ review uncommitted changes
         assert!(text.contains("later message 79"), "{text}");
         assert!(!text.contains("untrusted system text"), "{text}");
         assert!(!text.contains("Obsolete summary"), "{text}");
+    }
+
+    #[test]
+    fn session_memory_retains_summary_in_a_turn_with_memory_operations() {
+        for action in ["recall", "remember"] {
+            let messages = vec![
+                json!({"role":"user", "content":"Continue the task"}),
+                astra_turn_core::cloud::history_summary::history_summary_message(
+                    "Earlier task context".into(),
+                ),
+                json!({"role":"assistant", "tool_calls":[{"function":{
+                    "name":"memory", "arguments":format!("{{\"action\":\"{action}\"}}")
+                }}]}),
+                json!({"role":"tool", "name":"memory", "content":"retrieved memory"}),
+            ];
+            let filtered = session_memory_extraction_messages(&messages);
+            let prompt = astra_turn_core::cloud_session_memory_extract::build_extraction_prompt(
+                "", &filtered,
+            );
+            let text = prompt[1]["content"].as_str().unwrap();
+            assert!(
+                text.contains("[HISTORICAL SUMMARY]: Earlier task context"),
+                "{action}: {text}"
+            );
+            assert!(!text.contains("retrieved memory"), "{action}: {text}");
+        }
     }
 
     #[test]

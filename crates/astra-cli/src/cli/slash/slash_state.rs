@@ -58,14 +58,21 @@ pub(crate) async fn bind_initial_session(
 
 pub(crate) async fn start_fresh_session(
     api: &astra_thin_client::ThinClient,
-    _profile: Option<&str>,
+    profile: Option<&str>,
     token: &str,
     state: &mut SessionState,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     let (config, version) =
         crate::cli::session::session_startup::prepare_session_runtime_config(state, None)?;
     let preferred = state.model_preference_for_rebind(None).await;
     let session_id = create_server_session_identity(api, token).await?;
+    let memory_notice = crate::cli::session::session_cleanup::handoff_memory_before_session_switch(
+        state,
+        api,
+        profile,
+        &session_id,
+    )
+    .await;
     state.prepare_for_session_rebind().await;
     state.reset_for_new_session();
     if let Some(choice) = preferred {
@@ -77,7 +84,7 @@ pub(crate) async fn start_fresh_session(
     crate::cli::session::session_startup::apply_session_runtime_config(state, config, version);
     crate::cli::session::session_startup::initialize_journal_pub(state, &session_id);
     state.remember_bound_session_model(&session_id);
-    Ok(session_id)
+    Ok((session_id, memory_notice))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

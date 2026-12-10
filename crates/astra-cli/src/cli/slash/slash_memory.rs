@@ -135,6 +135,23 @@ pub(crate) async fn load_memory_detail(
     Ok(memory)
 }
 
+pub(crate) async fn load_memory_health(
+    api: &astra_thin_client::ThinClient,
+    auth: &session_runtime::AdmittedAuth,
+) -> Result<String, String> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let token = auth
+            .access_token(api, None)
+            .await
+            .ok_or("The selected Server account is no longer available.")?;
+        api.get_authed_path_text(&token, "/memory/health")
+            .await
+            .map_err(map_thin_err)
+    })
+    .await
+    .map_err(|_| "Memory overview timed out.".to_string())?
+}
+
 pub(crate) async fn forget_memory(
     api: &astra_thin_client::ThinClient,
     token: &str,
@@ -643,39 +660,23 @@ pub(crate) async fn load_remote_session_memory(
         "session_scope": "only",
         "memory_types": [astra_runtime::session_memory::runner::SESSION_MEMORY_MEMORIA_TYPE],
     });
-    if let Ok(response) = api.post_memory_retrieve_json(token, &typed_payload).await {
-        let status = response.status();
-        if status.is_success() {
-            let payload: serde_json::Value = response
-                .json()
-                .await
-                .map_err(|error| format!("memory retrieve parse failed: {error}"))?;
-            if let Some(record) = select_session_memory_record(&payload, session_id) {
-                return Ok(Some(record));
-            }
-        }
-    }
-    let fallback_payload = serde_json::json!({
-        "query": astra_runtime::session_memory::runner::SESSION_MEMORY_PREFIX,
-        "top_k": SESSION_MEMORY_TOP_K,
-        "session_id": session_id,
-        "session_scope": "only",
-    });
-    let response = match api
-        .post_memory_retrieve_json(token, &fallback_payload)
+    let response = api
+        .post_memory_retrieve_json(token, &typed_payload)
         .await
-    {
-        Ok(response) => response,
-        Err(error) => return Err(format!("memory retrieve failed: {error}")),
-    };
+        .map_err(|error| format!("memory retrieve failed: {}", map_thin_err(error)))?;
     let status = response.status();
-    let payload: serde_json::Value = response
-        .json()
+    let body = response
+        .text()
         .await
-        .map_err(|error| format!("memory retrieve parse failed: {error}"))?;
+        .map_err(|error| format!("memory retrieve read failed: {error}"))?;
     if !status.is_success() {
-        return Err(format!("memory retrieve failed ({status})"));
+        return Err(format!(
+            "memory retrieve failed: {}",
+            crate::cli::cli_config::cli_utils::read_api_error(status.as_u16(), &body)
+        ));
     }
+    let payload = serde_json::from_str(&body)
+        .map_err(|error| format!("memory retrieve parse failed: {error}"))?;
     Ok(select_session_memory_record(&payload, session_id))
 }
 
@@ -754,6 +755,9 @@ pub(crate) async fn load_current_session_memory_body_with_profile(
     profile: Option<&str>,
     session_id: &str,
 ) -> Option<String> {
+    if let Some(record) = load_local_session_memory(session_id) {
+        return Some(record.body);
+    }
     let token = session_runtime::fresh_access_token(api, profile).await?;
     load_current_session_memory(api, &token, session_id)
         .await
@@ -1035,6 +1039,59 @@ mod tests {
         select_session_memory_record, session_memory_headline_from_body,
     };
     use astra_services::SessionArtifactStore;
+
+    #[tokio::test]
+    async fn memory_health_uses_the_selected_endpoint_and_token() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let selected = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/memory/health"))
+            .and(header("authorization", "Bearer selected-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("selected"))
+            .expect(1)
+            .mount(&selected)
+            .await;
+        let api = astra_thin_client::ThinClient::new(&selected.uri(), None).unwrap();
+        let auth = crate::cli::session::session_runtime::AdmittedAuth::new("selected-token", None);
+        assert_eq!(
+            super::load_memory_health(&api, &auth).await.unwrap(),
+            "selected"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_session_memory_does_not_retry_empty_or_failed_typed_queries() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for status in [200, 503] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/memory/retrieve"))
+                .and(body_partial_json(serde_json::json!({
+                    "session_id": "session-1", "session_scope": "only", "memory_types": ["working"]
+                })))
+                .respond_with(if status == 200 {
+                    ResponseTemplate::new(status).set_body_json(serde_json::json!({"memories": []}))
+                } else {
+                    ResponseTemplate::new(status)
+                        .set_body_json(serde_json::json!({"detail": "unavailable"}))
+                })
+                .expect(1)
+                .mount(&server)
+                .await;
+            let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+            let result = super::load_remote_session_memory(&api, "token", "session-1").await;
+            if status == 200 {
+                assert!(result.unwrap().is_none());
+            } else {
+                assert!(result.unwrap_err().contains("unavailable"));
+            }
+            server.verify().await;
+        }
+    }
 
     #[test]
     fn visible_memory_output_hides_session_records_and_preserves_full_ids() {
@@ -1355,6 +1412,16 @@ mod tests {
             record
                 .body
                 .contains("Prefer the local session-memory artifact")
+        );
+        assert!(
+            super::load_current_session_memory_body_with_profile(
+                &api,
+                Some("profile-without-credentials"),
+                &session_id,
+            )
+            .await
+            .unwrap()
+            .contains("Prefer the local session-memory artifact")
         );
 
         std::fs::remove_file(&path).expect("remove session memory");

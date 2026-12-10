@@ -67,23 +67,73 @@ pub(crate) fn resume_hint_for_exit(
 }
 
 /// Commit local session state, then run memory maintenance under one budget.
-pub(crate) async fn finalize_session(state: &mut SessionState) -> Result<(), String> {
-    finalize_session_with_budget(state, Duration::from_secs(5)).await
-}
-
 pub(crate) async fn finalize_session_with_budget(
     state: &mut SessionState,
     budget: Duration,
-) -> Result<(), String> {
+) -> Result<SessionFinalizationOutcome, String> {
     let result = SessionFinalization::capture(state)
         .run(budget)
         .await
-        .map(|_| ())
         .map_err(|error| error.to_string());
     if let Err(error) = &result {
         state.session_persistence_error = Some(error.clone());
     }
     result
+}
+
+/// Hand the previous session to the existing memory owner when the user
+/// switches sessions. This is not a per-turn operation or a session close.
+pub(crate) async fn handoff_memory_before_session_switch(
+    state: &SessionState,
+    api: &astra_thin_client::ThinClient,
+    profile: Option<&str>,
+    next_session_id: &str,
+) -> Option<String> {
+    let session_id = state.session_id.as_deref()?;
+    if !state.auto_memory_enabled
+        || session_id == next_session_id
+        || (state.turn == 0 && state.history.is_empty() && state.server_resume_attachment.is_none())
+    {
+        return None;
+    }
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        let port = match &state.session_memory_port {
+            Some(port) => port.clone(),
+            None => {
+                let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+                crate::cli::session::session_runtime::capture_presented_auth(profile, &owner)?;
+                match crate::cli::session::session_startup::build_cli_session_memory_port(
+                    api,
+                    profile,
+                    state.ingestion_user_id.as_deref(),
+                )
+                .await
+                {
+                    Some(port) => port,
+                    None => return Some(Err("the selected account could not be confirmed".into())),
+                }
+            }
+        };
+        Some(
+            astra_runtime::turn::cloud::session_end_governance::run_session_end_governance(
+                &shutdown_session_facts(state),
+                session_id,
+                port.as_ref(),
+            )
+            .await,
+        )
+    })
+    .await;
+    match result {
+        Ok(Some(Ok(report))) if report.scheduled => {
+            Some("Previous session memory is being prepared in the background.".into())
+        }
+        Ok(Some(Ok(_))) | Ok(None) => None,
+        Ok(Some(Err(error))) => Some(format!(
+            "Previous session memory handoff was not confirmed: {error}. Resume that session to retry."
+        )),
+        Err(_) => Some("Previous session memory handoff timed out; its outcome is unknown. Resume that session to retry.".into()),
+    }
 }
 
 /// The canonical finalizer's owned input. Login can supervise this work without
@@ -129,7 +179,11 @@ impl SessionFinalization {
             session_id: state.session_id.clone(),
             turn: state.turn,
             require_existing_journal: false,
-            memory: state.session_memory_port.clone(),
+            memory: if state.auto_memory_enabled {
+                state.session_memory_port.clone()
+            } else {
+                None
+            },
             facts: shutdown_session_facts(state),
             observability_hub: state.observability_hub.clone(),
         }
@@ -230,7 +284,7 @@ async fn finish_session_maintenance(
     if let Some(result) = memory_result {
         result.await
             .map_err(|_| "Session memory finalization did not complete; resume the session and exit to retry.".to_string())?
-            .map_err(|_| "Session memory finalization was not confirmed; resume the session and exit to retry.".to_string())?;
+            .map_err(|error| format!("Session memory finalization was not confirmed: {error}"))?;
     }
     Ok(())
 }
@@ -665,7 +719,11 @@ mod tests {
             journal: Some(journal),
             ..Default::default()
         };
-        assert!(super::finalize_session(&mut state).await.is_err());
+        assert!(
+            super::finalize_session_with_budget(&mut state, Duration::ZERO)
+                .await
+                .is_err()
+        );
         std::fs::remove_dir(&path).unwrap();
         super::finalize_session_with_budget(&mut state, Duration::ZERO)
             .await
@@ -687,7 +745,11 @@ mod tests {
             turn: 1,
             ..Default::default()
         };
-        assert!(super::finalize_session(&mut state).await.is_err());
+        assert!(
+            super::finalize_session_with_budget(&mut state, Duration::ZERO)
+                .await
+                .is_err()
+        );
         std::fs::remove_file(workspace).unwrap();
         state.turn = 2;
         state

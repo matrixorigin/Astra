@@ -2268,9 +2268,11 @@ fn dispatch_slash_background_read(
                 .await,
             ),
             slash_dispatch::SlashBackgroundRead::Memory(request) => match request {
-                slash_dispatch::MemoryReadRequest::Health => SlashBackgroundReadEffect::Memory(
-                    MemoryReadEffect::Health(crate::edge_tools::memoria::memoria_health().await),
-                ),
+                slash_dispatch::MemoryReadRequest::Health { api, auth } => {
+                    SlashBackgroundReadEffect::Memory(MemoryReadEffect::Health(
+                        crate::cli::slash::slash_memory::load_memory_health(&api, &auth).await,
+                    ))
+                }
                 slash_dispatch::MemoryReadRequest::Session {
                     session_id,
                     api,
@@ -14627,7 +14629,7 @@ pub(crate) async fn run_tui_session(
                                         let w = guard.terminal.size().map(|s| s.width).unwrap_or(80);
                                         let pre_sid = state.session_id.clone();
                                         let pre_attachment_epoch = state.session_attachment_epoch;
-                                        if let Err(error) = crate::cli::slash::slash_session::restore_session_into_state(
+                                        let memory_notice = match crate::cli::slash::slash_session::restore_session_into_state(
                                             &name,
                                             profile,
                                             api,
@@ -14635,12 +14637,16 @@ pub(crate) async fn run_tui_session(
                                         )
                                         .await
                                         {
-                                            chat_widget.commit_system(
-                                                history_cell::system::SystemCell::error(format!(
-                                                    "Could not resume session: {error}"
-                                                )),
-                                            );
-                                        }
+                                            Ok(notice) => notice,
+                                            Err(error) => {
+                                                chat_widget.commit_system(
+                                                    history_cell::system::SystemCell::error(format!(
+                                                        "Could not resume session: {error}"
+                                                    )),
+                                                );
+                                                None
+                                            }
+                                        };
                                         bottom_pane.set_session_attachment(state.session_id.as_deref(), state.session_attachment_epoch);
                                         let session_rebound = state.session_id != pre_sid
                                             || state.session_attachment_epoch != pre_attachment_epoch;
@@ -14681,6 +14687,9 @@ pub(crate) async fn run_tui_session(
                                                 &plan_task_observer,
                                                 &mut board_user_pin,
                                             );
+                                        }
+                                        if let Some(notice) = memory_notice {
+                                            chat_widget.commit_system(history_cell::system::SystemCell::info(notice));
                                         }
                                         if restored_work_submissions > 0 {
                                             chat_widget.commit_system(
@@ -15608,9 +15617,29 @@ pub(crate) async fn run_tui_session(
     } else {
         Duration::from_secs(8)
     };
+    let started = std::time::Instant::now();
+    let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+    let recover_memory = state.auto_memory_enabled
+        && state.session_id.is_some()
+        && state.session_memory_port.is_none()
+        && crate::cli::session::session_runtime::capture_presented_auth(profile, &owner).is_some();
+    if recover_memory {
+        state.session_memory_port = tokio::time::timeout(
+            Duration::from_secs(1),
+            crate::cli::session::session_startup::build_cli_session_memory_port(
+                api,
+                profile,
+                state.ingestion_user_id.as_deref(),
+            ),
+        )
+        .await
+        .ok()
+        .flatten();
+    }
+    let memory_binding_unavailable = recover_memory && state.session_memory_port.is_none();
     let finalization = crate::cli::session::session_cleanup::finalize_session_with_budget(
         &mut state,
-        finalization_budget,
+        finalization_budget.saturating_sub(started.elapsed()),
     )
     .await;
     if let Err(error) = &finalization {
@@ -15624,13 +15653,22 @@ pub(crate) async fn run_tui_session(
     }
     drop(event_stream);
     drop(guard);
+    if let Ok(outcome) = &finalization
+        && let Err(error) = &outcome.memory_maintenance
+    {
+        eprintln!("Memory: {error}");
+    } else if memory_binding_unavailable {
+        eprintln!(
+            "Memory finalization was not attempted: the account could not be confirmed. Resume this session and exit to retry."
+        );
+    }
     if finalization.is_ok()
         && let Some((label, command)) = resume_hint
     {
         stdout_println!("{}", label.dim());
         stdout_println!("  {}", command.cyan());
     }
-    result.and(finalization)
+    result.and(finalization.map(|_| ()))
 }
 
 /// Handle a TUI app event for BOTTOM-PANE state only.
@@ -16911,7 +16949,8 @@ mod tests {
         state.unified_skill_registry = modules.unified_skill_registry.clone();
         state.mcp_manager = modules.mcp_manager.clone();
         state.session_memory_port =
-            crate::cli::session::session_startup::build_cli_session_memory_port(&api, None).await;
+            crate::cli::session::session_startup::build_cli_session_memory_port(&api, None, None)
+                .await;
         assert!(state.session_memory_port.is_some());
         let mut retired = Some((
             crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot(),

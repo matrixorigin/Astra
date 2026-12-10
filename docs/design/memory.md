@@ -61,16 +61,24 @@ Astra owns memory extraction using its configured models, with a bounded
 rule-based session snapshot as fallback when inference is unavailable. Session-end
 maintenance runs at explicit close/finalize boundaries, using the existing asynchronous
 work owner. During a long-lived Session, the model can explicitly save durable
-facts before finalization. Model preparation does not automatically recall
-long-term memory or load the current-session memory snapshot. The model may use the memory tool when
-past context is relevant; users can also explicitly manage memory. This avoids
-an implicit remote read on every model round. When history was compacted,
+facts before finalization. The model can use the existing memory tool to save
+durable preferences and decisions as they arise, subject to the same current
+owner and consent checks as explicit operations. Model preparation does not
+automatically recall long-term memory or load the current-session memory
+snapshot. Users can also explicitly manage memory. This avoids an implicit
+remote read on every model round; a model-selected memory operation can still
+add a tool round trip. When history was compacted,
 extraction includes the latest bounded summary as fallible evidence; later
 user corrections take precedence. Narrative items are bounded before storage.
-CLI exit hands off through `POST /sessions/{session_id}/memory/finalize` using the
-selected profile's fresh access token; it preserves the resumable Session and
-never falls back to a client-side purge if the handoff fails. Explicit session
-close enqueues the same maintenance within the canonical close transaction.
+CLI exit and switching to a different Session hand off through
+`POST /sessions/{session_id}/memory/finalize` using the selected profile's
+fresh access token. A queued handoff preserves the resumable Session and does
+not mean that memory has already been stored. Failure is reported and does not
+prevent the switch or trigger a client-side purge. A previously bound
+account is retained when startup identity discovery is unavailable. Explicit
+session close enqueues the same maintenance within the canonical close transaction.
+The CLI's automatic-memory preference controls CLI-initiated background
+handoff; explicit memory operations remain available.
 Direct/in-process providers continue to use the same governance algorithm.
 Without a bound memory provider and session identity, CLI exit skips maintenance.
 CLI turn entry does not retrieve, select, dismiss, inject or checkpoint automatic
@@ -236,7 +244,8 @@ the matching backend is deployed. Similarity deduplication is not a substitute f
 an idempotency receipt. The existing direct transports and explicit memory tools
 retain their ordinary API and timeout contracts.
 
-CLI keeps its five-second exit budget; that budget covers the durable handoff,
+CLI bounds maintenance within its existing exit budget and allows at most five
+seconds for a session-switch handoff. These bounds cover the durable handoff,
 not remote completion. A queued acknowledgment is never reported as a confirmed
 archive. Disconnect/revocation blocks future journal operations without erasing
 remote memories. Deleting an Astra Session removes its queued journal inputs and

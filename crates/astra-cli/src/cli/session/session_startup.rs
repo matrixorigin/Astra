@@ -554,7 +554,7 @@ impl astra_runtime::turn::cloud::memoria_compact::MemoriaPort for CliSessionMemo
                 &serde_json::json!({}),
             )
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(crate::cli::cli_config::cli_utils::map_thin_err)?;
         let value: serde_json::Value =
             serde_json::from_str(&response).map_err(|error| error.to_string())?;
         if value["accepted"] != true || value["session_id"] != session_id {
@@ -661,7 +661,11 @@ impl astra_runtime::turn::cloud::memoria_compact::MemoriaPort for CliSessionMemo
 pub(crate) async fn build_cli_session_memory_port(
     api: &astra_thin_client::ThinClient,
     profile: Option<&str>,
+    bound_user_id: Option<&str>,
 ) -> Option<std::sync::Arc<dyn astra_runtime::turn::cloud::memoria_compact::MemoriaPort>> {
+    if let Some(user_id) = bound_user_id {
+        return Some(session_memory_port_for_authenticated_user(api, profile, user_id).await);
+    }
     #[derive(serde::Deserialize)]
     struct AuthMeWire {
         user_id: String,
@@ -815,10 +819,10 @@ pub(crate) async fn complete_session_startup(
         state.synced_tool_health_entries = cross_session_health_entries;
     }
 
-    state.session_memory_port = if native_auth_unavailable {
+    state.session_memory_port = if native_auth_unavailable && state.ingestion_user_id.is_none() {
         None
     } else {
-        build_cli_session_memory_port(api, profile).await
+        build_cli_session_memory_port(api, profile, state.ingestion_user_id.as_deref()).await
     };
     tracer.phase("matrix_pool");
 
@@ -926,7 +930,7 @@ mod tests {
     use crate::cli::session::session_state::SessionState;
     use astra_runtime::turn::cloud::memoria_compact::MemoriaPort;
     use astra_services::session_journal;
-    use wiremock::matchers::{body_json, header_exists, method, path};
+    use wiremock::matchers::{body_json, header, header_exists, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn write_resumable_session(session_id: &str) {
@@ -1613,7 +1617,7 @@ mod tests {
             .await;
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
 
-        let svc = build_cli_session_memory_port(&api, None).await;
+        let svc = build_cli_session_memory_port(&api, None, None).await;
         assert!(
             svc.is_some(),
             "authenticated CLI should build session memory extractor"
@@ -1622,7 +1626,7 @@ mod tests {
 
     #[serial_test::serial]
     #[tokio::test]
-    async fn build_cli_session_memory_port_skips_when_auth_me_fails() {
+    async fn unbound_session_can_retry_memory_binding_after_identity_outage() {
         let _creds_guard = crate::tests::isolate_credentials();
         write_profile_with_token("sess-memory");
 
@@ -1630,17 +1634,77 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/auth/me"))
             .and(header_exists("authorization"))
-            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
-                "detail": "unauthorized"
+            .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({
+                "detail": "temporarily unavailable"
             })))
             .mount(&server)
             .await;
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
 
-        let svc = build_cli_session_memory_port(&api, None).await;
+        let svc = build_cli_session_memory_port(&api, None, None).await;
         assert!(
             svc.is_none(),
-            "missing auth identity should disable session memory extractor"
+            "a missing identity must not select another account"
+        );
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/auth/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "user_id": "user-123"
+            })))
+            .mount(&server)
+            .await;
+        assert!(
+            build_cli_session_memory_port(&api, None, None)
+                .await
+                .is_some()
+        );
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn bound_owner_can_finalize_after_startup_identity_outage() {
+        let _home = crate::test_utils::HomeGuard::temp();
+        let _creds = crate::tests::isolate_credentials();
+        let _identity = crate::cli::cli_config::cli_utils::install_cli_profile_identity_for_test(
+            "default", None,
+        )
+        .unwrap();
+        let _token = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        crate::cli::auth_flow::save_profile_auth_tokens(
+            None,
+            "owner",
+            &crate::cli::auth_flow::AuthTokenPayload {
+                user_id: "owner".into(),
+                access_token: "access-owner".into(),
+                refresh_token: "refresh-owner".into(),
+            },
+        )
+        .unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/auth/me"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/sessions/session-1/memory/finalize"))
+            .and(header("authorization", "Bearer access-owner"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "accepted": true, "session_id": "session-1"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let port = build_cli_session_memory_port(&api, None, Some("owner"))
+            .await
+            .unwrap();
+        assert!(
+            port.schedule_session_finalization("session-1")
+                .await
+                .unwrap()
         );
     }
 
@@ -1714,13 +1778,114 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            crate::cli::session::session_cleanup::finalize_session_with_budget(
+            state.auto_memory_enabled = false;
+            let disabled = crate::cli::session::session_cleanup::finalize_session_with_budget(
                 &mut state,
                 std::time::Duration::from_secs(2),
             )
             .await
             .unwrap();
+            assert!(disabled.memory_maintenance.is_ok());
+            assert!(server.received_requests().await.unwrap().is_empty());
+            state.auto_memory_enabled = true;
+            let outcome = crate::cli::session::session_cleanup::finalize_session_with_budget(
+                &mut state,
+                std::time::Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.memory_maintenance.is_ok(), status == 202);
+            if status == 503 {
+                assert!(
+                    outcome
+                        .memory_maintenance
+                        .unwrap_err()
+                        .contains("unavailable")
+                );
+            }
             assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            server.verify().await;
+        }
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn switching_sessions_hands_off_memory_without_blocking_the_switch_on_failure() {
+        use std::sync::Arc;
+        let _creds_guard = crate::tests::isolate_credentials();
+        let (_sessions, _sessions_guard) = crate::tests::isolated_sessions_dir();
+        write_profile_with_token("old-session");
+        for status in [200, 503] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/sessions"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "session_id":"new-session"
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/sessions/old-session/memory/finalize"))
+                .respond_with(if status == 200 {
+                    ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                        "accepted":true,"session_id":"old-session"
+                    }))
+                } else {
+                    ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                        "detail":"temporarily unavailable"
+                    }))
+                })
+                .expect(1)
+                .mount(&server)
+                .await;
+            let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+            let mut state = SessionState {
+                session_id: Some("old-session".into()),
+                turn: 1,
+                session_memory_port: Some(Arc::new(
+                    CliSessionMemoryMemoriaPort::new(api.clone(), None, "astra-user").await,
+                )),
+                ..Default::default()
+            };
+            state.auto_memory_enabled = false;
+            assert!(
+                crate::cli::session::session_cleanup::handoff_memory_before_session_switch(
+                    &state,
+                    &api,
+                    None,
+                    "new-session"
+                )
+                .await
+                .is_none()
+            );
+            state.auto_memory_enabled = true;
+            assert!(
+                crate::cli::session::session_cleanup::handoff_memory_before_session_switch(
+                    &state,
+                    &api,
+                    None,
+                    "old-session"
+                )
+                .await
+                .is_none()
+            );
+            let (session, notice) = crate::cli::slash::slash_state::start_fresh_session(
+                &api,
+                None,
+                "test-token",
+                &mut state,
+            )
+            .await
+            .unwrap();
+            assert_eq!(session, "new-session");
+            assert_eq!(state.session_id.as_deref(), Some("new-session"));
+            let notice = notice.unwrap();
+            assert!(notice.contains(if status == 200 {
+                "being prepared"
+            } else {
+                "not confirmed"
+            }));
             server.verify().await;
         }
     }
