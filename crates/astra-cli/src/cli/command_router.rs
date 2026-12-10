@@ -46,7 +46,7 @@ use crate::cli::workspace_inspection::{handle_grep_command, handle_review_comman
 use crate::cli::{diff_presenter, journal_diff, journal_digest, journal_tree, theme};
 use astra_thin_client::{ThinClientError, paths};
 use clap::CommandFactory;
-use crossterm::{style::Stylize, terminal};
+use crossterm::style::Stylize;
 use std::io::IsTerminal;
 use std::io::Read;
 
@@ -2062,7 +2062,7 @@ async fn execute_cli_command_impl(
                 provider: None,
                 explain: ExplainMode::Off,
                 runtime_config: std::sync::Arc::new(astra_config::RuntimeConfig::load()),
-                render_md: terminal::size().is_ok(),
+                render_md: std::io::stdout().is_terminal(),
                 verbose_mode: true,
                 render_policy: crate::cli::stream::stream_render::RenderPolicy::Stream,
                 cli_context: Some(cli_context),
@@ -2664,7 +2664,6 @@ async fn execute_cli_command_impl(
                 } else {
                     session_routing.continuation_turn_inputs()?
                 };
-            let is_tty = terminal::size().is_ok();
             let _pipeline = setup_await!(create_pipeline_modules(api, profile.as_deref()));
             let mut pm = {
                 let project_root = std::env::current_dir().unwrap_or_default();
@@ -2722,7 +2721,7 @@ async fn execute_cli_command_impl(
             // --json implies --quiet
             let quiet = args.quiet || args.json;
             // When quiet, don't render markdown (no terminal formatting)
-            let render_md = is_tty && !quiet;
+            let render_md = std::io::stdout().is_terminal() && !quiet;
 
             let render_policy = if quiet {
                 crate::cli::stream::stream_render::RenderPolicy::Silent
