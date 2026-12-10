@@ -596,12 +596,10 @@ enum SnapshotFetchError {
 
 impl SnapshotFetchError {
     fn from_credential_miss(miss: crate::cli::session::session_runtime::AccessMiss) -> Self {
-        use crate::cli::session::session_runtime::AccessMiss;
-        match miss {
-            AccessMiss::NetworkUnavailable | AccessMiss::RefreshInProgress => {
-                Self::CredentialTemporarilyUnavailable
-            }
-            _ => Self::AuthenticationUnavailable,
+        if miss.is_transient() {
+            Self::CredentialTemporarilyUnavailable
+        } else {
+            Self::AuthenticationUnavailable
         }
     }
 
@@ -1372,10 +1370,36 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/sessions/session-1/runs"))
             .and(header("authorization", "Bearer access-a"))
+            .respond_with(ResponseTemplate::new(401))
+            .up_to_n_times(2)
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/sessions/session-1/runs"))
+            .and(header("authorization", "Bearer access-b"))
             .respond_with(ResponseTemplate::new(200).set_body_json(snapshot("session-1", "ok")))
             .expect(1)
             .mount(&server)
             .await;
+        Mock::given(method("POST"))
+            .and(path("/auth/refresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "user_id": "owner", "access_token": "access-b", "refresh_token": "refresh-b"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = ThinClient::new(&server.uri(), None).unwrap();
+        let owner = crate::cli::session::session_runtime::capture_admitted_auth_owner(
+            &api, None, "access-a",
+        )
+        .await
+        .unwrap();
+        let cached = ObserverCredential {
+            token: "access-a".into(),
+            auth: crate::cli::session::session_runtime::AdmittedAuth::Owner(owner),
+        };
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1391,11 +1415,28 @@ mod tests {
             let _ = held.recv_timeout(Duration::from_secs(20));
             drop(file);
         });
-        let api = ThinClient::new(&server.uri(), None).unwrap();
         let observer = ServerAgentObserver::new(api.clone(), None, Some("session-1"));
         let replacement = ServerAgentObserver::new(api.clone(), None, Some("session-1"));
         let capture = Arc::clone(&observer.inner.credential_capture);
         assert!(Arc::ptr_eq(&capture, &replacement.inner.credential_capture));
+        let cached_result = tokio::time::timeout(
+            Duration::from_secs(3),
+            fetch_snapshot(&api, None, "session-1", Some(cached.clone()), &capture),
+        )
+        .await
+        .expect("cached credential validation must not wait on the file lock");
+        assert!(matches!(
+            cached_result,
+            Err(SnapshotFetchError::CredentialTemporarilyUnavailable)
+        ));
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|request| { request.url.path() != "/auth/refresh" })
+        );
         // Contention is a transient observation failure, not a sign-in error.
         // Repeated reads must finish without retaining either the operation
         // gate or the process-wide registry while the external lock is held.
@@ -1435,12 +1476,104 @@ mod tests {
             Err(SnapshotFetchError::AuthenticationUnavailable)
         ));
         drop(_other);
-        assert!(
-            fetch_snapshot(&api, None, "session-1", None, &capture)
-                .await
-                .is_ok(),
-            "a temporary file lock must not prevent a later same-owner read"
+        let recovered = fetch_snapshot(&api, None, "session-1", Some(cached), &capture)
+            .await
+            .expect("a temporary file lock must not prevent the same owner from refreshing");
+        assert_eq!(recovered.access_token.token, "access-b");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn observer_does_not_replay_an_unconfirmed_legacy_rotation() {
+        use crate::cli::cli_config::cli_utils::{self, CredentialsFile, Profile};
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _credentials = crate::tests::isolate_credentials();
+        let _env = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let mut credentials = CredentialsFile::default();
+        credentials.profiles.insert(
+            "default".into(),
+            Profile {
+                account_id: Some("owner".into()),
+                access_token: Some("access-a".into()),
+                refresh_token: Some("refresh-a".into()),
+                ..Default::default()
+            },
         );
+        cli_utils::save_credentials(&credentials).unwrap();
+        let _identity =
+            cli_utils::install_cli_profile_identity_for_test("default", Some("owner")).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sessions/session-1/runs"))
+            .and(header("authorization", "Bearer access-c"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(snapshot("session-1", "ok")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/sessions/session-1/runs"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/auth/refresh"))
+            .and(body_json(serde_json::json!({"refresh_token":"refresh-a"})))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/auth/refresh"))
+            .and(body_json(serde_json::json!({"refresh_token":"refresh-b"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "user_id":"owner", "access_token":"access-c", "refresh_token":"refresh-c"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = ThinClient::new(&server.uri(), None).unwrap();
+        let owner = crate::cli::session::session_runtime::capture_admitted_auth_owner(
+            &api, None, "access-a",
+        )
+        .await
+        .unwrap();
+        let cached = ObserverCredential {
+            token: "access-a".into(),
+            auth: crate::cli::session::session_runtime::AdmittedAuth::Owner(owner),
+        };
+        let capture = Arc::new(tokio::sync::Mutex::new(()));
+        for credential in [Some(cached), None] {
+            assert!(matches!(
+                fetch_snapshot(&api, None, "session-1", credential, &capture).await,
+                Err(SnapshotFetchError::AuthenticationUnavailable)
+            ));
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.url.path() == "/auth/refresh")
+                .count(),
+            1,
+            "recapturing credentials must not replay an unconfirmed refresh"
+        );
+        // A fresh login replaces the old credential generation and must clear
+        // its fence, so recovery does not leave the user permanently stuck.
+        let profile = credentials.profiles.get_mut("default").unwrap();
+        profile.access_token = Some("access-b".into());
+        profile.refresh_token = Some("refresh-b".into());
+        cli_utils::replace_profile_auth(|| {
+            cli_utils::save_credentials(&credentials)?;
+            Ok("default".into())
+        })
+        .unwrap();
+        let recovered = fetch_snapshot(&api, None, "session-1", None, &capture)
+            .await
+            .expect("a new login must be able to refresh");
+        assert_eq!(recovered.access_token.token, "access-c");
         server.verify().await;
     }
 
@@ -1779,8 +1912,8 @@ mod tests {
         assert_eq!(success.snapshot.snapshot_revision, "refreshed");
         server.verify().await;
 
-        // The deadline covers credential acquisition too. A locked refresh
-        // owner must not leave the observer permanently in flight.
+        // A refresh already owned by another caller is temporary and must
+        // not leave the observer waiting on the owner's lock.
         let stalled_server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/sessions/session-1/runs"))
@@ -1811,7 +1944,7 @@ mod tests {
             fetch_snapshot(&stalled_api, None, "session-1", Some(credential), &capture).await;
         assert!(matches!(
             stalled,
-            Err(SnapshotFetchError::AuthenticationUnavailable)
+            Err(SnapshotFetchError::CredentialTemporarilyUnavailable)
         ));
         drop(lock);
         stalled_server.verify().await;

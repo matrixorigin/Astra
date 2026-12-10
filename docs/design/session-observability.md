@@ -512,16 +512,18 @@ durable active child still count even when the displayed status is terminal.
 While a message is waiting, a visible active Run triggers a coalesced refresh
 at the normal active-Run interval; without a queued message the existing
 observation cadence is unchanged. An incomplete tree cannot prove the absence
-of an unseen Run. The hint does
-not cover writers or reservations, and the Server still decides admission. A
-second confirmed busy rejection remains queued for a fresh observation, with
-at most two retries in total. Persistent or
-intervention-requiring blockers return the input for review. Stopping the wait
-returns it to the composer. An observer 401 refreshes only the account bound to
-the rejected token; if authentication or the Session observation cannot be
-confirmed because of a non-retryable response, the input returns to the
-composer. A temporary Run-tree transport failure stays in the observer's
-normal backoff. This path neither cancels the earlier Run nor
+of an unseen Run. The hint does not cover writers or reservations, and the
+Server still decides admission. The first two busy rejections can request a
+coalesced refresh; later retries wait for existing notices or safety reads. A
+hidden blocker can delay retry until the normal 15- or 60-second observation
+cadence, and each retry repeats the existing admission SQL. The input remains
+queued until admission, cancellation, or a non-retryable failure. Stopping the
+wait returns it to the composer. A 401 refreshes only the owner bound to the
+rejected bearer. Proven temporary credential and Run-tree failures keep the
+message queued. Native credential rotation uses its existing durable intent;
+the legacy credential owner fences an unconfirmed rotation within this CLI
+process, but cannot guarantee that another process or a restart will not
+reuse it. This path neither cancels the earlier Run nor
 replays its message or tools. The snapshot is a retry hint, not proof that
 execution or external effects have settled. A lost executor stream is not
 reattached by this mechanism. For restored Sessions, a rejected stale cursor

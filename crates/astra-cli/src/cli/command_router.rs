@@ -5138,8 +5138,8 @@ fn doctor_native_auth_issue(
             "Sign-in needs to be renewed. Run {}.",
             doctor_auth_command(api, None, "login")
         ),
-        AccessMiss::RefreshInProgress => format!(
-            "Sign-in refresh is in progress. Wait a moment, then retry {}.",
+        AccessMiss::RefreshInProgress | AccessMiss::CredentialBusy => format!(
+            "Sign-in is temporarily busy. Wait a moment, then retry {}.",
             doctor_auth_command(api, None, "doctor")
         ),
         AccessMiss::AccountChanged => format!(

@@ -715,11 +715,21 @@ pub enum AccessMiss {
     NetworkUnavailable,
     ReauthenticationRequired,
     RefreshInProgress,
+    /// The selected credential file is temporarily locked by another writer.
+    CredentialBusy,
     AccountChanged,
     Unavailable,
 }
 
 impl AccessMiss {
+    /// The credential owner proved this outcome can be retried safely.
+    pub fn is_transient(self) -> bool {
+        matches!(
+            self,
+            Self::NetworkUnavailable | Self::RefreshInProgress | Self::CredentialBusy
+        )
+    }
+
     /// Before the workbench exists, recovery commands must be shell commands.
     pub fn startup_warning(self) -> &'static str {
         match self {
@@ -732,6 +742,9 @@ impl AccessMiss {
             }
             Self::RefreshInProgress => {
                 "Your sign-in is still being refreshed. Try starting Astra again shortly; you do not need to log in again."
+            }
+            Self::CredentialBusy => {
+                "Your sign-in is temporarily busy. Try starting Astra again shortly."
             }
             Self::AccountChanged => "Your sign-in changed. Restart Astra.",
             Self::Unavailable => "Cannot use your saved sign-in. Try starting Astra again.",
@@ -748,6 +761,7 @@ impl AccessMiss {
             Self::RefreshInProgress => {
                 "  Sign-in refresh is still running. Retry this message; do not log in again."
             }
+            Self::CredentialBusy => "  Sign-in is temporarily busy. Retry this message shortly.",
             Self::AccountChanged => "  Sign-in changed. Restart Astra.",
             Self::Unavailable => {
                 "  Could not use the saved sign-in. Retry this message; do not log in again."
