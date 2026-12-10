@@ -4720,50 +4720,36 @@ mod resume_tests {
             })))
             .mount(&server)
             .await;
-        let handoff_received = std::sync::Arc::new(tokio::sync::Notify::new());
-        Mock::given(method("POST"))
-            .and(path("/sessions/old-session/memory/finalize"))
-            .respond_with({
-                let handoff_received = handoff_received.clone();
-                move |_request: &wiremock::Request| {
-                    handoff_received.notify_one();
-                    ResponseTemplate::new(200)
-                        .set_delay(std::time::Duration::from_secs(4))
-                        .set_body_json(
-                            serde_json::json!({"accepted":true,"session_id":"old-session"}),
-                        )
-                }
-            })
-            .expect(1)
-            .mount(&server)
-            .await;
+        let (memory_port, handoff) = crate::test_utils::gated_memory_handoff(false);
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
 
         let mut state = SessionState::default();
         state.set_session_id("old-session");
         state.turn = 1;
-        state.session_memory_port = Some(
-            crate::cli::session::session_startup::session_memory_port_for_authenticated_user(
-                &api,
-                None,
-                "astra-user",
-            )
-            .await,
-        );
+        state.session_memory_port = Some(memory_port);
         let notice = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(10),
             restore_session_into_state(&session_id, None, &api, &mut state),
         )
         .await
         .expect("restore must not wait for the old session's handoff")
         .unwrap();
         assert!(notice.unwrap().contains("outcome is not yet confirmed"));
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            handoff_received.notified(),
-        )
-        .await
-        .expect("handoff should continue in the background");
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), handoff.started)
+                .await
+                .unwrap()
+                .unwrap(),
+            "old-session"
+        );
+        handoff
+            .release
+            .send(())
+            .expect("handoff must remain active during restore");
+        tokio::time::timeout(std::time::Duration::from_secs(10), handoff.completed)
+            .await
+            .unwrap()
+            .unwrap();
         server.verify().await;
 
         let anchor = state.continuation_anchor.expect("continuation anchor");

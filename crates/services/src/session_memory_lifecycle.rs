@@ -254,7 +254,7 @@ impl SessionMemoryLifecycleStore {
         request: Value,
         fingerprint: String,
         turn: u32,
-    ) -> Result<(), String> {
+    ) -> Result<SessionMemoryWork, String> {
         self.with_fenced_state(
             &claim.user_id,
             &claim.session_id,
@@ -281,7 +281,7 @@ impl SessionMemoryLifecycleStore {
                         work.active_request = work.pending_request.take();
                         work.active_fingerprint = work.latest_fingerprint.clone();
                     }
-                    Ok(())
+                    Ok(work.clone())
                 })
             },
         )

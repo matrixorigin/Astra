@@ -612,11 +612,13 @@ async fn missed_handoff_recovers_from_canonical_context_and_preserves_close_inte
             .any(|message| message["content"] == "canonical-turn-4")
     );
     let request = json!({"inference_scope":{"turn":4},"session_facts":{"turn":4},"messages":materialized.messages});
-    store
+    let current = store
         .publish_recovery(&claim, request, "recovered-generation".into(), 4)
         .await
         .unwrap();
-    let current = store.load_claim_work(&claim).await.unwrap();
+    let persisted = store.load_claim_work(&claim).await.unwrap();
+    assert_eq!(current.active_request, persisted.active_request);
+    assert_eq!(current.pending_request, persisted.pending_request);
     assert!(current.finalize_requested);
     assert_eq!(current.finalize_turn, Some(4));
     // The older active attempt remains frozen until acknowledged; only then
@@ -710,7 +712,7 @@ async fn concurrent_background_discovery_recovers_canonical_input_once() {
             .completed_turn,
         1
     );
-    store
+    let published = store
         .publish_recovery(
             &claim,
             json!({"inference_scope":{"turn":1},"session_facts":{"turn":1}}),
@@ -719,6 +721,11 @@ async fn concurrent_background_discovery_recovers_canonical_input_once() {
         )
         .await
         .unwrap();
+    assert_eq!(published.active_fingerprint.as_deref(), Some("turn-1"));
+    assert_eq!(
+        published.active_request.as_ref().unwrap()["session_facts"]["turn"],
+        1
+    );
     store.finish_extraction(&claim, true, 1).await.unwrap();
     store
         .publish(

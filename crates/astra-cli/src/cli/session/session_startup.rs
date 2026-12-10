@@ -1848,14 +1848,12 @@ mod tests {
 
     #[serial_test::serial]
     #[tokio::test]
-    async fn switching_sessions_hands_off_memory_without_blocking_the_switch_on_failure() {
-        use std::sync::Arc;
+    async fn switching_sessions_hands_off_memory_without_blocking_the_switch() {
         let _creds_guard = crate::tests::isolate_credentials();
         let (_sessions, _sessions_guard) = crate::tests::isolated_sessions_dir();
         write_profile_with_token("old-session");
-        for status in [200, 503] {
+        for fail in [false, true] {
             let server = MockServer::start().await;
-            let received = Arc::new(tokio::sync::Notify::new());
             Mock::given(method("POST"))
                 .and(path("/sessions"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1864,32 +1862,12 @@ mod tests {
                 .expect(1)
                 .mount(&server)
                 .await;
-            Mock::given(method("POST"))
-                .and(path("/sessions/old-session/memory/finalize"))
-                .respond_with({
-                    let received = Arc::clone(&received);
-                    move |_request: &wiremock::Request| {
-                        received.notify_one();
-                        let body = if status == 200 {
-                            serde_json::json!({"accepted":true,"session_id":"old-session"})
-                        } else {
-                            serde_json::json!({"detail":"temporarily unavailable"})
-                        };
-                        ResponseTemplate::new(status)
-                            .set_delay(std::time::Duration::from_millis(900))
-                            .set_body_json(body)
-                    }
-                })
-                .expect(1)
-                .mount(&server)
-                .await;
             let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+            let (memory_port, handoff) = crate::test_utils::gated_memory_handoff(fail);
             let mut state = SessionState {
                 session_id: Some("old-session".into()),
                 turn: 1,
-                session_memory_port: Some(Arc::new(
-                    CliSessionMemoryMemoriaPort::new(api.clone(), None, "astra-user").await,
-                )),
+                session_memory_port: Some(memory_port),
                 ..Default::default()
             };
             state.auto_memory_enabled = false;
@@ -1913,7 +1891,7 @@ mod tests {
                 .is_none()
             );
             let (session, notice) = tokio::time::timeout(
-                std::time::Duration::from_millis(500),
+                std::time::Duration::from_secs(10),
                 crate::cli::slash::slash_state::start_fresh_session(
                     &api,
                     None,
@@ -1926,11 +1904,22 @@ mod tests {
             .unwrap();
             assert_eq!(session, "new-session");
             assert_eq!(state.session_id.as_deref(), Some("new-session"));
-            let notice = notice.unwrap();
-            assert!(notice.contains("outcome is not yet confirmed"));
-            tokio::time::timeout(std::time::Duration::from_secs(5), received.notified())
+            assert!(notice.unwrap().contains("outcome is not yet confirmed"));
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(10), handoff.started)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                "old-session"
+            );
+            handoff
+                .release
+                .send(())
+                .expect("handoff must remain active during the switch");
+            tokio::time::timeout(std::time::Duration::from_secs(10), handoff.completed)
                 .await
-                .expect("handoff request should continue in the background");
+                .unwrap()
+                .unwrap();
             server.verify().await;
         }
     }

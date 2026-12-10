@@ -378,10 +378,9 @@ pub(crate) async fn drive_session_memory_work(
                 "{:x}",
                 Sha256::digest(serde_json::to_vec(&value).map_err(|error| error.to_string())?)
             );
-            store
+            current_claim.work = store
                 .publish_recovery(&claim, value, fingerprint, head.cursor.completed_turn)
                 .await?;
-            current_claim.work = store.load_claim_work(&claim).await?;
         }
         if current_claim.work.active_request.is_some() {
             let value = current_claim
