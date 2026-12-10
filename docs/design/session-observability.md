@@ -515,9 +515,12 @@ observation cadence is unchanged. An incomplete tree cannot prove the absence
 of an unseen Run. The hint does not cover writers or reservations, and the
 Server still decides admission. A queued input subscribes to confirmed releases
 through the existing scoped observation stream, including when the release races
-the busy response. Other observers do not receive these notices. This is only a
-hint; it cannot grant admission. The first two busy rejections can request a
-coalesced refresh. If a notification is lost, a
+the busy response. Other observers do not receive these notices. Admission
+notices and capacity hints use separate bounded buffers for local and peer
+delivery: a lost admission invalidates observation, while a lost capacity hint
+falls back to the existing safety read. There is no ordering guarantee between
+the two types, and a hint cannot grant admission. The first two busy rejections
+can request a coalesced refresh. If a notification is lost, a
 lease expires, or the stream is unavailable, later retries use existing safety
 reads and may wait for the normal 15- or 60-second observation cadence. Each
 retry repeats the existing admission SQL. The release itself adds no SQL, while

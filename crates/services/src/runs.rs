@@ -12411,6 +12411,7 @@ pub(crate) fn notify_session_capacity(
 pub struct DatabaseRunStateStore {
     pool: SharedPool,
     admission_notices: Option<RunTreeNotices>,
+    capacity_notices: Option<RunTreeNotices>,
     scope_encryptor: Option<std::sync::Arc<crate::auth::FernetTokenEncryptor>>,
     owner_pod_id: String,
     lease_ttl: Duration,
@@ -13104,11 +13105,7 @@ impl DatabaseRunStateStore {
         }
 
         if release_recovery_owner {
-            notify_session_capacity(
-                self.admission_notices.as_ref(),
-                user_id,
-                expected_session_id,
-            );
+            notify_session_capacity(self.capacity_notices.as_ref(), user_id, expected_session_id);
         }
         Ok(StatusTransitionCommit {
             applied: true,
@@ -13126,6 +13123,7 @@ impl DatabaseRunStateStore {
         Self {
             pool,
             admission_notices: None,
+            capacity_notices: None,
             scope_encryptor: None,
             owner_pod_id: default_owner_pod_id(),
             lease_ttl: Self::DEFAULT_LEASE_TTL,
@@ -13204,8 +13202,13 @@ impl DatabaseRunStateStore {
         self
     }
 
-    pub fn with_admission_notices(mut self, sender: RunTreeNotices) -> Self {
-        self.admission_notices = Some(sender);
+    pub fn with_run_notices(
+        mut self,
+        admissions: RunTreeNotices,
+        capacity: RunTreeNotices,
+    ) -> Self {
+        self.admission_notices = Some(admissions);
+        self.capacity_notices = Some(capacity);
         self
     }
 
@@ -19119,7 +19122,7 @@ impl RunStateStore for DatabaseRunStateStore {
             );
         }
         notify_session_capacity(
-            self.admission_notices.as_ref(),
+            self.capacity_notices.as_ref(),
             request.user_id,
             request.expected_session_id,
         );
@@ -21950,7 +21953,7 @@ impl RunStateStore for DatabaseRunStateStore {
         }?;
         if matches!(outcome, AtomicExecutionOwnerCancellation::Committed) {
             notify_session_capacity(
-                self.admission_notices.as_ref(),
+                self.capacity_notices.as_ref(),
                 request.user_id,
                 request.expected_session_id,
             );
@@ -25650,11 +25653,7 @@ impl RunStateStore for DatabaseRunStateStore {
         let released = result.rows_affected() > 0;
         connection.release();
         if released {
-            notify_session_capacity(
-                self.admission_notices.as_ref(),
-                user_id,
-                expected_session_id,
-            );
+            notify_session_capacity(self.capacity_notices.as_ref(), user_id, expected_session_id);
         }
         Ok(released)
     }
@@ -25696,7 +25695,7 @@ impl RunStateStore for DatabaseRunStateStore {
         connection.release();
         if released {
             notify_session_capacity(
-                self.admission_notices.as_ref(),
+                self.capacity_notices.as_ref(),
                 &claimed_run.user_id,
                 &claimed_run.session_id,
             );
@@ -34830,8 +34829,9 @@ mod tests {
     #[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
     async fn database_recovery_settlement_fences_stale_claims_and_reconciles_commit_ack_loss() {
         let (store, pool) = setup_database_run_state_store_it().await;
-        let (notices, mut observed) = tokio::sync::broadcast::channel(8);
-        let store = store.with_admission_notices(notices);
+        let (admissions, mut admitted) = tokio::sync::broadcast::channel(8);
+        let (capacity, mut observed) = tokio::sync::broadcast::channel(8);
+        let store = store.with_run_notices(admissions, capacity);
         let nonce = Uuid::new_v4();
         let user = format!("recovery-retire-u-{nonce}");
         let session = format!("recovery-retire-s-{nonce}");
@@ -34841,7 +34841,13 @@ mod tests {
         run.user_id = user.clone();
         run.session_id = session.clone();
         store.insert_run(run.clone()).await.unwrap();
-        while observed.try_recv().is_ok() {}
+        let admission = admitted.try_recv().unwrap();
+        assert_eq!(admission.run_id.as_deref(), Some(run_id.as_str()));
+        assert!(admission.confirmed && !admission.capacity_changed);
+        assert!(matches!(
+            observed.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
         store.append_event(&user, &session, &run_id,
             json!({"event_type": "fixture_fact", "idempotency_key": "existing-fact", "data": {}}))
             .await.unwrap();
@@ -34922,6 +34928,10 @@ mod tests {
                 capacity_changed: true,
             }
         );
+        assert!(matches!(
+            admitted.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
         let settled = store.load_run(&user, &run_id).await.unwrap().unwrap();
         assert_eq!(settled.status, STATUS_FAILED);
         assert!(settled.owner_pod_id.is_none());
@@ -34958,7 +34968,7 @@ mod tests {
         };
         let (store, pool) = setup_database_run_state_store_it().await;
         let (notices, mut observed) = tokio::sync::broadcast::channel(8);
-        let store = store.with_admission_notices(notices);
+        let store = store.with_run_notices(notices.clone(), notices);
         let suffix = Uuid::new_v4();
         let user = format!("activity-user-{suffix}");
         let session = format!("activity-session-{suffix}");
@@ -39762,7 +39772,7 @@ mod tests {
         insert_active_database_session_fixture(&pool, &user_id, &session_id).await;
         let (admissions, mut observed) = tokio::sync::broadcast::channel(4);
         let store = DatabaseRunStateStore::new(pool.clone())
-            .with_admission_notices(admissions)
+            .with_run_notices(admissions.clone(), admissions)
             .with_owner_pod_id("create-ack-owner")
             .with_run_create_commit_ack_loss_once();
         let mut run = durable_run_record(&run_id);

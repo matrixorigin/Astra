@@ -205,6 +205,7 @@ pub(crate) fn spawn_local_delivery(
 ) -> tokio::task::JoinHandle<()> {
     let observation = Arc::clone(&state.run_observation);
     let mut admissions = state.run_admissions.subscribe();
+    let mut capacities = state.run_capacity.subscribe();
     observation.delivery_active.store(true, Ordering::Release);
     tokio::spawn(async move {
         loop {
@@ -214,6 +215,13 @@ pub(crate) fn spawn_local_delivery(
                 notice = admissions.recv() => match notice {
                     Ok(notice) => observation.publish(notice),
                     Err(broadcast::error::RecvError::Lagged(_)) => { observation.gap.send_replace(()); },
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                notice = capacities.recv() => match notice {
+                    Ok(notice) => observation.publish(notice),
+                    // Capacity changes are hints; the existing safety read
+                    // recovers a lost hint without invalidating other sessions.
+                    Err(broadcast::error::RecvError::Lagged(_)) => {},
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
             }
@@ -322,7 +330,8 @@ pub(crate) async fn peer_run_admissions(
     }
     // Export only this Server's own commit notices. Received peer events are
     // delivered to local subscribers and never fed into this channel.
-    let mut notices = state.run_admissions.subscribe();
+    let mut admissions = state.run_admissions.subscribe();
+    let mut capacities = state.run_capacity.subscribe();
     let shutdown = state.run_observation.shutdown.clone();
     let events = async_stream::stream! {
         yield Ok::<_, Infallible>("null\n".to_owned());
@@ -331,19 +340,29 @@ pub(crate) async fn peer_run_admissions(
         );
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tokio::select! {
+            let notice = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => break,
-                notice = notices.recv() => {
+                notice = admissions.recv() => {
                     // Stream termination is the gap signal on overflow.
                     let Ok(notice) = notice else { break };
-                    let Ok(mut line) = serde_json::to_string(&notice) else { break };
-                    if line.len() >= MAX_PEER_NOTICE_BYTES { break }
-                    line.push('\n');
-                    yield Ok(line);
+                    notice
                 }
-                _ = heartbeat.tick() => yield Ok("null\n".to_owned()),
-            }
+                notice = capacities.recv() => match notice {
+                    Ok(notice) => notice,
+                    // Missing a hint falls back to the normal safety read.
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                _ = heartbeat.tick() => {
+                    yield Ok("null\n".to_owned());
+                    continue;
+                }
+            };
+            let Ok(mut line) = serde_json::to_string(&notice) else { break };
+            if line.len() >= MAX_PEER_NOTICE_BYTES { break }
+            line.push('\n');
+            yield Ok(line);
         }
     };
     Ok(axum::response::Response::builder()
@@ -468,6 +487,135 @@ mod tests {
             .delivery_active
             .store(true, Ordering::Release);
         state
+    }
+
+    #[tokio::test]
+    async fn capacity_burst_does_not_invalidate_uninterested_sessions_at_source() {
+        let state = AppState::new(crate::ServiceInfo::default(), Arc::new(Healthy));
+        let mut observer = state
+            .run_observation
+            .subscribe(("owner".into(), "session".into()), false);
+        let mut waiting = state
+            .run_observation
+            .subscribe(("waiting".into(), "session".into()), true);
+        let cancel = CancellationToken::new();
+        let delivery = spawn_local_delivery(&state, cancel.clone());
+        let unrelated = RunTreeNotice {
+            user_id: "other".into(),
+            session_id: "unrelated".into(),
+            run_id: None,
+            confirmed: false,
+            capacity_changed: true,
+        };
+        for _ in 0..257 {
+            state.run_capacity.send(unrelated.clone()).unwrap();
+        }
+        let hint = RunTreeNotice {
+            user_id: "waiting".into(),
+            session_id: "session".into(),
+            ..unrelated
+        };
+        state.run_capacity.send(hint.clone()).unwrap();
+        let admission = RunTreeNotice {
+            user_id: "owner".into(),
+            session_id: "session".into(),
+            run_id: Some("run".into()),
+            confirmed: true,
+            capacity_changed: false,
+        };
+        state.run_admissions.send(admission.clone()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), observer.receiver.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            admission
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), waiting.receiver.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            hint
+        );
+        assert!(!observer.gap.has_changed().unwrap());
+        for _ in 0..257 {
+            state.run_admissions.send(admission.clone()).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(3), observer.gap.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        cancel.cancel();
+        delivery.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn capacity_burst_does_not_disconnect_peer_admission_delivery() {
+        use astra_services::auth::StubAuthService;
+        use futures_util::StreamExt;
+
+        let state = covered_state(Arc::new(StubAuthService));
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer test-peer".parse().unwrap());
+        let response = peer_run_admissions(State(state.clone()), headers)
+            .await
+            .unwrap();
+        let mut body = response.into_body().into_data_stream();
+        assert_eq!(&body.next().await.unwrap().unwrap()[..], b"null\n");
+
+        let unrelated = RunTreeNotice {
+            user_id: "other".into(),
+            session_id: "unrelated".into(),
+            run_id: None,
+            confirmed: false,
+            capacity_changed: true,
+        };
+        for _ in 0..257 {
+            state.run_capacity.send(unrelated.clone()).unwrap();
+        }
+        let hint = RunTreeNotice {
+            user_id: "waiting".into(),
+            session_id: "session".into(),
+            ..unrelated
+        };
+        state.run_capacity.send(hint.clone()).unwrap();
+        let admission = RunTreeNotice {
+            user_id: "owner".into(),
+            session_id: "session".into(),
+            run_id: Some("run".into()),
+            confirmed: true,
+            capacity_changed: false,
+        };
+        state.run_admissions.send(admission.clone()).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(3), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<RunTreeNotice>(&first).unwrap(),
+            admission
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let next = body.next().await.unwrap().unwrap();
+                if serde_json::from_slice::<RunTreeNotice>(&next).unwrap() == hint {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        for _ in 0..257 {
+            state.run_admissions.send(admission.clone()).unwrap();
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), body.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -693,6 +841,7 @@ mod tests {
         });
         let source_shutdown = source.run_observation.shutdown.clone();
         let admissions = source.run_admissions.clone();
+        let capacities = source.run_capacity.clone();
         let app = axum::Router::new()
             .route(
                 PEER_ADMISSIONS_PATH,
@@ -748,7 +897,7 @@ mod tests {
             capacity_changed: true,
             ..notice
         };
-        admissions.send(capacity.clone()).unwrap();
+        capacities.send(capacity.clone()).unwrap();
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(3), subscription.receiver.recv())
                 .await
