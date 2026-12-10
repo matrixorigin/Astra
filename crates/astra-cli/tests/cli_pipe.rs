@@ -3202,7 +3202,7 @@ async fn no_color_chat_preserves_plain_progress_and_answer() {
     };
     use nix::pty::{Winsize, openpty};
     use serde_json::json;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::process::Stdio;
 
     let app = Router::new()
@@ -3233,6 +3233,43 @@ async fn no_color_chat_preserves_plain_progress_and_answer() {
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let sgr = regex::Regex::new("\x1b\\[[0-9;:]*m").unwrap();
+    let command_for = |home: &std::path::Path, no_color_flag: bool| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
+        command.args([
+            "--api-url",
+            &base_url,
+            "--profile",
+            "pipe-e2e",
+            "--model",
+            "mock-model",
+            "--no-instructions",
+            "chat",
+        ]);
+        if no_color_flag {
+            command.arg("--no-color");
+        }
+        command
+            .args([
+                "--no-resume",
+                "--permission-mode",
+                "bypass",
+                "-m",
+                "exercise offline tool progress",
+            ])
+            .current_dir(home)
+            .env("HOME", home)
+            .env("ASTRA_LOCAL_STATE_ROOT", home.join(".astra"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("ASTRA_ACCESS_TOKEN", "pipe-e2e-token")
+            .env("ASTRA_API_URL", &base_url)
+            .env("TERM", "xterm-256color")
+            .env_remove("NO_COLOR")
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    };
     for (case, no_color, flag) in [
         ("colored", None, false),
         ("flag", None, true),
@@ -3250,42 +3287,10 @@ async fn no_color_chat_preserves_plain_progress_and_answer() {
             None,
         )
         .unwrap();
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
-        command.args([
-            "--api-url",
-            &base_url,
-            "--profile",
-            "pipe-e2e",
-            "--model",
-            "mock-model",
-            "--no-instructions",
-        ]);
-        command.arg("chat");
-        if flag {
-            command.arg("--no-color");
-        }
+        let mut command = command_for(home.path(), flag);
         command
-            .args([
-                "--no-resume",
-                "--permission-mode",
-                "bypass",
-                "-m",
-                "exercise offline color rendering",
-            ])
-            .current_dir(home.path())
-            .env("HOME", home.path())
-            .env("ASTRA_LOCAL_STATE_ROOT", home.path().join(".astra"))
-            .env("XDG_CONFIG_HOME", home.path().join(".config"))
-            .env("XDG_CACHE_HOME", home.path().join(".cache"))
-            .env("XDG_DATA_HOME", home.path().join(".local/share"))
-            .env("ASTRA_ACCESS_TOKEN", "pipe-e2e-token")
-            .env("ASTRA_API_URL", &base_url)
-            .env("TERM", "xterm-256color")
-            .env_remove("NO_COLOR")
             .stdin(Stdio::from(pty.slave.try_clone().unwrap()))
-            .stderr(Stdio::from(pty.slave))
-            .stdout(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::from(pty.slave));
         if let Some(value) = no_color {
             command.env("NO_COLOR", value);
         }
@@ -3340,6 +3345,57 @@ async fn no_color_chat_preserves_plain_progress_and_answer() {
             stdout.trim(),
             "offline color answer",
             "{case}: stdout contract changed"
+        );
+    }
+
+    // A closed or stalled diagnostic consumer cannot block the answer.
+    for blocked in [false, true] {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+
+        let home = tempfile::tempdir().unwrap();
+        let mut command = command_for(home.path(), false);
+        let reader = if blocked {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            let flags = OFlag::from_bits_truncate(fcntl(&writer, FcntlArg::F_GETFL).unwrap());
+            fcntl(&writer, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).unwrap();
+            for payload in [&[b'x'; 4096][..], b"x".as_slice()] {
+                loop {
+                    match writer.write(payload) {
+                        Ok(n) => assert!(n > 0),
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(error) => panic!("fill stderr pipe: {error}"),
+                    }
+                }
+            }
+            fcntl(&writer, FcntlArg::F_SETFL(flags)).unwrap();
+            command.stderr(Stdio::from(writer));
+            Some(reader)
+        } else {
+            command.stderr(Stdio::piped());
+            None
+        };
+        let mut child = command
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        if !blocked {
+            drop(child.stderr.take());
+        }
+        let output =
+            tokio::time::timeout(std::time::Duration::from_secs(20), child.wait_with_output())
+                .await
+                .expect("stderr must not block the turn")
+                .unwrap();
+        drop(reader);
+        assert!(
+            output.status.success(),
+            "blocked={blocked}: {:?}",
+            output.status
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            "offline color answer"
         );
     }
     server.abort();

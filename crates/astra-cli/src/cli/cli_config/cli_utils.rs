@@ -64,7 +64,23 @@ fn capture_legacy_auth_binding(
         return Ok(None);
     };
     let store = credential_store();
-    let mut bindings = astra_core::sync_poison::recover_mutex_lock(&LEGACY_AUTH_BINDINGS);
+    let mut bindings = if nonblocking {
+        match LEGACY_AUTH_BINDINGS.try_lock() {
+            Ok(bindings) => bindings,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                tracing::warn!("legacy credential registry lock was poisoned; recovering");
+                poisoned.into_inner()
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(astra_credentials::CredentialError::Io {
+                    path: store.path().clone(),
+                    source: std::io::ErrorKind::WouldBlock.into(),
+                });
+            }
+        }
+    } else {
+        astra_core::sync_poison::recover_mutex_lock(&LEGACY_AUTH_BINDINGS)
+    };
     bindings.retain(|_, entry| entry.binding.strong_count() > 0);
     let credentials = if nonblocking {
         store.try_load()?
@@ -1498,6 +1514,70 @@ mod tests {
             .expect("enqueue B");
         assert_eq!(outbox_a.status().expect("status A").pending, 1);
         assert_eq!(outbox_b.status().expect("status B").pending, 1);
+    }
+
+    #[cfg(unix)]
+    #[serial_test::serial]
+    #[test]
+    fn nonblocking_owner_capture_does_not_wait_for_a_registry_user_blocked_on_file() {
+        use fs2::FileExt;
+        use std::sync::{TryLockError, mpsc};
+        use std::time::{Duration, Instant};
+
+        let _credentials = crate::tests::isolate_credentials();
+        let _env = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let _identity =
+            install_cli_profile_identity_for_test("profile-a", Some("account-a")).unwrap();
+        let mut credentials = CredentialsFile::default();
+        credentials.profiles.insert(
+            "profile-a".into(),
+            Profile {
+                account_id: Some("account-a".into()),
+                access_token: Some("access-a".into()),
+                refresh_token: Some("refresh-a".into()),
+                ..Default::default()
+            },
+        );
+        save_credentials(&credentials).unwrap();
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(super::credential_store().path().with_extension("json.lock"))
+            .unwrap();
+        FileExt::lock_exclusive(&file).unwrap();
+        let blocking =
+            std::thread::spawn(|| super::legacy_auth_binding("profile-a", Some("account-a")));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if matches!(
+                super::LEGACY_AUTH_BINDINGS.try_lock(),
+                Err(TryLockError::WouldBlock)
+            ) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "registry owner did not start");
+            std::thread::yield_now();
+        }
+
+        let (sent, received) = mpsc::channel();
+        let capture = std::thread::spawn(move || {
+            let result = super::try_presented_owner_auth_snapshot().map(|_| ());
+            sent.send(result).unwrap();
+        });
+        let early = received.recv_timeout(Duration::from_secs(1));
+        drop(file);
+        blocking.join().unwrap();
+        capture.join().unwrap();
+        assert!(
+            matches!(
+                early,
+                Ok(Err(astra_credentials::CredentialError::Io { source, .. }))
+                    if source.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "nonblocking capture waited for the registry owner"
+        );
+        assert!(super::try_presented_owner_auth_snapshot().is_ok());
     }
 
     #[serial_test::serial]
