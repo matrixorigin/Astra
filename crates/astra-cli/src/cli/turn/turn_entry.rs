@@ -171,8 +171,11 @@ pub(crate) enum SessionRunRetryHint {
 }
 
 pub(crate) trait SessionRunObserver: Send + Sync {
+    fn set_waiting(&self, session_id: &str, waiting: bool);
     fn notify_busy(&self, session_id: &str);
     fn retry_hint_after(&self, session_id: &str, after: Instant) -> SessionRunRetryHint;
+    fn capacity_hint_since(&self, session_id: &str, after: Instant) -> bool;
+    fn retry_wakeup(&self) -> &tokio::sync::Notify;
 }
 
 /// A queued input's immutable attachment, checked again at admission/retry.

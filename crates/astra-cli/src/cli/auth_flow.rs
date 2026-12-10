@@ -171,6 +171,7 @@ pub(crate) fn clear_profile_auth(profile: Option<&str>) -> Result<(), String> {
                 if let Some(entry) = creds.profiles.get_mut(&name) {
                     entry.access_token = None;
                     entry.refresh_token = None;
+                    entry.refresh_pending = false;
                     entry.last_session_id = None;
                 }
                 name
@@ -228,6 +229,7 @@ pub(crate) fn save_profile_auth_tokens(
                     account_id: Some(tokens.user_id.clone()),
                     access_token: Some(access.clone()),
                     refresh_token: Some(refresh.clone()),
+                    refresh_pending: false,
                     last_session_id: prev_session,
                     memoria_api_key: existing.memoria_api_key,
                 };
@@ -256,8 +258,8 @@ pub(crate) fn save_refreshed_profile_tokens(
     let user_id = tokens.user_id.clone();
     let access = tokens.access_token.clone();
     let refresh = tokens.refresh_token.clone();
-    binding.commit_rotation(expected, pair, (Some(access.clone()), Some(refresh.clone())), || credential_store()
-        .mutate(|creds| {
+    binding.commit_rotation(expected, pair, (Some(access.clone()), Some(refresh.clone())), || {
+        let (saved, directory_synced) = credential_store().mutate_durable(|creds| {
             let name = profile;
             let entry = creds.profiles.get_mut(name)
                 .ok_or_else(|| "refresh credential source was removed".to_string())?;
@@ -279,14 +281,22 @@ pub(crate) fn save_refreshed_profile_tokens(
             if entry.account_id != expected.account_id
                 || entry.access_token != expected.access_token
                 || entry.refresh_token != expected.refresh_token
+                || !entry.refresh_pending
             {
                 return Err("refresh credential source was replaced".to_string());
             }
             entry.access_token = Some(access.clone());
             entry.refresh_token = Some(refresh.clone());
+            entry.refresh_pending = false;
             Ok(())
         })
-        .map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())?;
+        saved?;
+        if !directory_synced {
+            tracing::warn!("rotated credentials are visible but crash durability is unconfirmed");
+        }
+        Ok(())
+    })
 }
 
 pub(crate) async fn do_login(

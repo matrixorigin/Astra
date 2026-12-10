@@ -88,6 +88,7 @@ impl Drop for Subscription {
 pub(crate) async fn session_run_admissions(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
+    Query(options): Query<RunObservationOptions>,
     headers: HeaderMap,
 ) -> Result<
     Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>,
@@ -142,17 +143,22 @@ pub(crate) async fn session_run_admissions(
             };
             match received {
                 Ok(notice) => {
+                    if notice.capacity_changed && !options.include_capacity {
+                        continue;
+                    }
                     // A keepalive conveys no Session fact. Reauthorize before
                     // delivering each fact, including on long-lived connections.
                     if !tokio::time::timeout(Duration::from_secs(5), state.auth_service.current_user(&headers))
                         .await.is_ok_and(|result| result.is_ok_and(|current| current.user_id == user.user_id)) {
                         break;
                     }
-                    let event = match (notice.confirmed, &notice.run_id) {
+                    let event = if notice.capacity_changed {
+                        "capacity_changed"
+                    } else { match (notice.confirmed, &notice.run_id) {
                         (true, Some(_)) => "admitted",
                         (true, None) => "deleted",
                         (false, _) => "uncertain",
-                    };
+                    }};
                     let data = serde_json::json!({
                         "type": "run_observation_notice",
                         "event": event,
@@ -169,6 +175,12 @@ pub(crate) async fn session_run_admissions(
         }
     };
     Ok(Sse::new(events))
+}
+
+#[derive(Default, serde::Deserialize)]
+pub(crate) struct RunObservationOptions {
+    #[serde(default)]
+    include_capacity: bool,
 }
 
 pub(crate) fn spawn_local_delivery(
@@ -417,6 +429,148 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn capacity_notices_reauthorize_only_observers_that_requested_them() {
+        use astra_services::auth::{
+            AuthLoginRequestData, AuthRefreshRequestData, AuthRegisterRequestData, AuthService,
+            AuthTokenRecord, AuthUserRecord, StubAuthService,
+        };
+        use futures_util::StreamExt;
+        use std::sync::atomic::AtomicUsize;
+
+        struct Healthy;
+        #[async_trait::async_trait]
+        impl crate::HealthChecker for Healthy {
+            async fn database_healthy(&self) -> bool {
+                true
+            }
+        }
+        struct CountingAuth(AtomicUsize);
+        #[async_trait::async_trait]
+        impl AuthService for CountingAuth {
+            async fn register(
+                &self,
+                _: AuthRegisterRequestData,
+            ) -> Result<AuthUserRecord, (StatusCode, Json<ErrorResponse>)> {
+                unreachable!()
+            }
+            async fn login(
+                &self,
+                _: AuthLoginRequestData,
+            ) -> Result<AuthTokenRecord, (StatusCode, Json<ErrorResponse>)> {
+                unreachable!()
+            }
+            async fn refresh(
+                &self,
+                _: AuthRefreshRequestData,
+            ) -> Result<AuthTokenRecord, (StatusCode, Json<ErrorResponse>)> {
+                unreachable!()
+            }
+            async fn logout(
+                &self,
+                _: AuthRefreshRequestData,
+            ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+                unreachable!()
+            }
+            async fn current_user(
+                &self,
+                headers: &HeaderMap,
+            ) -> Result<AuthUserRecord, (StatusCode, Json<ErrorResponse>)> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                StubAuthService.current_user(headers).await
+            }
+        }
+
+        let auth = Arc::new(CountingAuth(AtomicUsize::new(0)));
+        let mut state = AppState::new(crate::ServiceInfo::default(), Arc::new(Healthy))
+            .with_auth_service(auth.clone())
+            .with_session_service(Arc::new(
+                super::super::session_run_tree::tests::OwnedSessionService { allow: true },
+            ));
+        state.run_observation_peers = Some(Peers {
+            origins: vec![],
+            credential: "test-peer".into(),
+            client: reqwest::Client::new(),
+        });
+        state
+            .run_observation
+            .delivery_active
+            .store(true, Ordering::Release);
+        let observation = state.run_observation.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route(
+                "/sessions/{session_id}/runs/admissions",
+                axum::routing::get(session_run_admissions),
+            )
+            .with_state(state);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("{base}/sessions/session-1/runs/admissions");
+        let mut normal = client
+            .get(&url)
+            .bearer_auth("test")
+            .send()
+            .await
+            .unwrap()
+            .bytes_stream();
+        let mut waiting = client
+            .get(&url)
+            .bearer_auth("test")
+            .query(&[("include_capacity", true)])
+            .send()
+            .await
+            .unwrap()
+            .bytes_stream();
+        assert!(
+            String::from_utf8_lossy(&normal.next().await.unwrap().unwrap())
+                .contains("run_observation_ready")
+        );
+        assert!(
+            String::from_utf8_lossy(&waiting.next().await.unwrap().unwrap())
+                .contains("run_observation_ready")
+        );
+        assert_eq!(auth.0.load(Ordering::SeqCst), 2);
+        observation.publish(RunTreeNotice {
+            user_id: "test-user".into(),
+            session_id: "session-1".into(),
+            run_id: None,
+            confirmed: false,
+            capacity_changed: true,
+        });
+        let event = tokio::time::timeout(Duration::from_secs(2), waiting.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&event).contains("capacity_changed"));
+        observation.publish(RunTreeNotice {
+            user_id: "test-user".into(),
+            session_id: "session-1".into(),
+            run_id: Some("run".into()),
+            confirmed: true,
+            capacity_changed: false,
+        });
+        let event = tokio::time::timeout(Duration::from_secs(2), normal.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&event).contains("admitted"));
+        let event = tokio::time::timeout(Duration::from_secs(2), waiting.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&event).contains("admitted"));
+        // Two initial authentications, the requested capacity event, and
+        // one admission for each observer. The normal stream did not
+        // reauthorize for an event it did not request.
+        assert_eq!(auth.0.load(Ordering::SeqCst), 5);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn admission_notices_only_wake_subscribers_of_the_same_owner_and_session() {
         let observation = Arc::new(RunObservation::default());
         let mut own = observation.subscribe(("owner".into(), "session".into()));
@@ -427,9 +581,18 @@ mod tests {
             session_id: "session".into(),
             run_id: Some("run".into()),
             confirmed: false,
+            capacity_changed: false,
         };
         observation.publish(notice.clone());
         assert_eq!(own.receiver.try_recv().unwrap(), notice);
+        let capacity = RunTreeNotice {
+            run_id: None,
+            confirmed: false,
+            capacity_changed: true,
+            ..notice
+        };
+        observation.publish(capacity.clone());
+        assert_eq!(own.receiver.try_recv().unwrap(), capacity);
         assert!(matches!(
             foreign.receiver.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
@@ -504,6 +667,7 @@ mod tests {
             session_id: "session".into(),
             run_id: Some("run".into()),
             confirmed: true,
+            capacity_changed: false,
         };
         admissions.send(notice.clone()).unwrap();
         assert_eq!(

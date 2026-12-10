@@ -12,6 +12,18 @@ pub(crate) const ATTACHMENT_RECOVERY_TIMEOUT: std::time::Duration =
 // A raced or incomplete tree should be repaired promptly, without turning a
 // persistent invisible blocker into accelerated status polling.
 const MAX_BUSY_REFRESH_HINTS: u8 = 2;
+
+struct BusyObservation<'a> {
+    observer: &'a dyn super::turn_entry::SessionRunObserver,
+    session_id: &'a str,
+}
+
+impl Drop for BusyObservation<'_> {
+    fn drop(&mut self) {
+        self.observer.set_waiting(self.session_id, false);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurnSettlementOutcome {
     NotStarted,
@@ -34,6 +46,8 @@ pub(crate) async fn settle_turn_attempt(
     let mut busy_rejections = 0_u8;
     let mut attachment_refreshed = false;
     let mut auth_refreshed = false;
+    let mut attempted_at = dispatch.turn_start;
+    let mut busy_observation = None;
     // Each rejection refers to the bearer actually used on that attempt,
     // which may already have rotated during a busy or continuation wait.
     let mut attempted_token = std::borrow::Cow::Borrowed(dispatch.token);
@@ -57,6 +71,13 @@ pub(crate) async fn settle_turn_attempt(
                             "The account or conversation changed. Your message was not sent.",
                         );
                         return Ok(TurnSettlementOutcome::NotStarted);
+                    }
+                    if busy_observation.is_none() {
+                        observer.set_waiting(dispatch.session_id, true);
+                        busy_observation = Some(BusyObservation {
+                            observer,
+                            session_id: dispatch.session_id,
+                        });
                     }
                     let after = std::time::Instant::now();
                     // Promptly repair a raced or incomplete view, then wait
@@ -112,13 +133,17 @@ pub(crate) async fn settle_turn_attempt(
                             }
                             super::turn_entry::SessionRunRetryHint::Wait => {}
                         }
+                        if observer.capacity_hint_since(dispatch.session_id, attempted_at) {
+                            break;
+                        }
                         tokio::select! {
                             biased;
                             _ = &mut cancelled => {
                                 restore_busy_input(state, dispatch, "Stopped waiting. Your message was not sent; the previous task may still be running.");
                                 return Ok(TurnSettlementOutcome::NotStarted);
                             }
-                            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                            _ = observer.retry_wakeup().notified() => {}
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
                         }
                     }
                     let auth = crate::cli::session::session_runtime::AdmittedAuth::new(
@@ -169,6 +194,7 @@ pub(crate) async fn settle_turn_attempt(
                     let retry_api = dispatch.ctx.api.clone().without_bearer_provider();
                     let mut request = retry_request(state, dispatch, &bearer);
                     request.input.api = &retry_api;
+                    attempted_at = std::time::Instant::now();
                     attempt = run_chat_turn(request).await;
                     attempted_token = std::borrow::Cow::Owned(bearer);
                     continue;
@@ -188,6 +214,7 @@ pub(crate) async fn settle_turn_attempt(
                     .await
                     {
                         Ok(bearer) if dispatch.ctx.permits_admission(state) => {
+                            attempted_at = std::time::Instant::now();
                             let attempt =
                                 run_chat_turn(retry_request(state, dispatch, &bearer)).await;
                             attempted_token = std::borrow::Cow::Owned(bearer);
@@ -208,6 +235,7 @@ pub(crate) async fn settle_turn_attempt(
                     continue;
                 }
                 if !auth_refreshed {
+                    let retry_started = std::time::Instant::now();
                     match try_retry_after_auth_refresh(
                         state,
                         dispatch,
@@ -219,6 +247,7 @@ pub(crate) async fn settle_turn_attempt(
                     {
                         Ok(Some((retry, token))) => {
                             auth_refreshed = true;
+                            attempted_at = retry_started;
                             attempt = retry;
                             attempted_token = std::borrow::Cow::Owned(token);
                             continue;
@@ -678,8 +707,11 @@ mod tests {
     struct TestRunObserver {
         session_id: String,
         last_quiet_read: std::sync::Mutex<Option<Instant>>,
+        last_capacity_hint: std::sync::Mutex<Option<Instant>>,
+        retry_wakeup: tokio::sync::Notify,
         busy_notifications: AtomicUsize,
         authentication_unavailable: std::sync::atomic::AtomicBool,
+        waiting: std::sync::atomic::AtomicBool,
     }
 
     impl Default for TestRunObserver {
@@ -687,8 +719,11 @@ mod tests {
             Self {
                 session_id: "session-1".into(),
                 last_quiet_read: std::sync::Mutex::new(None),
+                last_capacity_hint: std::sync::Mutex::new(None),
+                retry_wakeup: tokio::sync::Notify::new(),
                 busy_notifications: AtomicUsize::new(0),
                 authentication_unavailable: std::sync::atomic::AtomicBool::new(false),
+                waiting: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -696,10 +731,35 @@ mod tests {
     impl TestRunObserver {
         fn observe_quiet(&self) {
             *self.last_quiet_read.lock().unwrap() = Some(Instant::now());
+            self.retry_wakeup.notify_one();
+        }
+
+        fn observe_capacity(&self) {
+            *self.last_capacity_hint.lock().unwrap() = Some(Instant::now());
+            self.retry_wakeup.notify_one();
         }
     }
 
     impl SessionRunObserver for TestRunObserver {
+        fn set_waiting(&self, session_id: &str, waiting: bool) {
+            if session_id == self.session_id {
+                self.waiting.store(waiting, Ordering::SeqCst);
+            }
+        }
+
+        fn capacity_hint_since(&self, session_id: &str, after: Instant) -> bool {
+            session_id == self.session_id
+                && self
+                    .last_capacity_hint
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|at| at >= after)
+        }
+
+        fn retry_wakeup(&self) -> &tokio::sync::Notify {
+            &self.retry_wakeup
+        }
+
         fn notify_busy(&self, session_id: &str) {
             if session_id == self.session_id {
                 self.busy_notifications.fetch_add(1, Ordering::SeqCst);
@@ -781,14 +841,23 @@ mod tests {
         let ambiguous = busy_failure(true);
         assert!(!super::is_rejected_busy_server_admission(&ambiguous));
         assert!(!super::super::turn_stream_runner::failure_before_turn_start(&ambiguous));
-        for (cancel, session_changed, has_observer, busy_twice, background, auth_failure) in [
-            (false, false, true, false, false, false),
-            (true, false, true, false, false, false),
-            (false, true, true, false, false, false),
-            (false, false, false, false, false, false),
-            (false, false, true, true, false, false),
-            (false, false, true, false, true, false),
-            (false, false, true, false, false, true),
+        for (
+            cancel,
+            session_changed,
+            has_observer,
+            busy_twice,
+            background,
+            auth_failure,
+            raced_release,
+        ) in [
+            (false, false, true, false, false, false, false),
+            (true, false, true, false, false, false, false),
+            (false, true, true, false, false, false, false),
+            (false, false, false, false, false, false, false),
+            (false, false, true, true, false, false, false),
+            (false, false, true, true, false, false, true),
+            (false, false, true, false, true, false, false),
+            (false, false, true, false, false, true, false),
         ] {
             let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
             let observer = TestRunObserver::default();
@@ -850,13 +919,15 @@ mod tests {
                         while calls.load(Ordering::SeqCst) == 0 {
                             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                        assert_eq!(
-                            calls.load(Ordering::SeqCst),
-                            1,
-                            "a fresh read is required before another retry"
-                        );
-                        observer.observe_quiet();
+                        if !raced_release {
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                            assert_eq!(
+                                calls.load(Ordering::SeqCst),
+                                1,
+                                "a fresh read is required before another retry"
+                            );
+                            observer.observe_quiet();
+                        }
                     }
                 }
             };
@@ -864,6 +935,10 @@ mod tests {
                 settle_turn_attempt(&mut state, &mut dispatch, attempt, |request| {
                     assert_eq!(request.input.message, "new message");
                     let call = calls.fetch_add(1, Ordering::SeqCst);
+                    if busy_twice && call == 0 && raced_release {
+                        // The release arrives before this POST reports busy.
+                        observer.observe_capacity();
+                    }
                     Box::pin(async move {
                         let failure = if busy_twice && call == 0 {
                             busy_failure(false)
@@ -879,6 +954,7 @@ mod tests {
                 action,
             );
             assert_eq!(outcome.unwrap(), super::TurnSettlementOutcome::NotStarted);
+            assert!(!observer.waiting.load(Ordering::SeqCst));
             assert_eq!(
                 calls.load(Ordering::SeqCst),
                 usize::from(

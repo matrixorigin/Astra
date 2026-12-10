@@ -296,9 +296,11 @@ does not duplicate a durable effect or grant a second live Run owner.
 With a complete, fixed set of Server peers, a bound TUI can observe Run-tree
 invalidations through its Server. The Server sends owner-and-Session-scoped
 notices for Run creation and Session deletion at the existing commit
-boundaries. The notice is a hint to refresh the canonical tree. It carries
-an exact Run ID for an acknowledged admission and never creates a displayed
-Run by itself.
+boundaries. An observer waiting to submit an unadmitted message can also opt in
+to release hints. A release hint wakes an admission retry; it never proves the
+Session is idle. Other notices are hints to refresh the canonical tree. An
+acknowledged admission carries an exact Run ID and never creates a displayed Run
+by itself.
 
 Configure `ASTRA_RUN_OBSERVATION_PEERS` on each Server with the comma-separated
 direct HTTPS origins of every other writer. All writers must share the

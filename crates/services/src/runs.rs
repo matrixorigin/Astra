@@ -12355,6 +12355,14 @@ pub struct RunTreeNotice {
     /// An admission carries its exact Run ID. A Session deletion does not.
     pub run_id: Option<String>,
     pub confirmed: bool,
+    /// A committed or uncertain release may allow a new admission. This is
+    /// only a wake-up hint; it does not assert that the Session is idle.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub capacity_changed: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 pub type RunTreeNotices = tokio::sync::broadcast::Sender<RunTreeNotice>;
@@ -12374,6 +12382,23 @@ impl Drop for PublishRunTreeNotice<'_> {
             session_id: self.session_id.to_owned(),
             run_id: self.run_id.map(str::to_owned),
             confirmed: self.confirmed,
+            capacity_changed: false,
+        });
+    }
+}
+
+pub(crate) fn notify_session_capacity(
+    sender: Option<&RunTreeNotices>,
+    user_id: &str,
+    session_id: &str,
+) {
+    if let Some(sender) = sender {
+        let _ = sender.send(RunTreeNotice {
+            user_id: user_id.to_owned(),
+            session_id: session_id.to_owned(),
+            run_id: None,
+            confirmed: false,
+            capacity_changed: true,
         });
     }
 }
@@ -13078,6 +13103,13 @@ impl DatabaseRunStateStore {
             );
         }
 
+        if release_recovery_owner {
+            notify_session_capacity(
+                self.admission_notices.as_ref(),
+                user_id,
+                expected_session_id,
+            );
+        }
         Ok(StatusTransitionCommit {
             applied: true,
             recovery,
@@ -19086,6 +19118,11 @@ impl RunStateStore for DatabaseRunStateStore {
                 "recovered exact orphan cancellation commit acknowledgement"
             );
         }
+        notify_session_capacity(
+            self.admission_notices.as_ref(),
+            request.user_id,
+            request.expected_session_id,
+        );
         Ok(true)
     }
 
@@ -21861,7 +21898,7 @@ impl RunStateStore for DatabaseRunStateStore {
                 return Err(deadline.timeout("execution_owner_cancellation", request.run_id));
             }
         };
-        match attempt {
+        let outcome = match attempt {
             ExecutionOwnerCancellationAttempt::Resolved(outcome) => {
                 if let Err(error) = connection
                     .restore_and_release(
@@ -21910,7 +21947,15 @@ impl RunStateStore for DatabaseRunStateStore {
                     Err(reconcile_error) => Err(format!("{commit_error}; {reconcile_error}")),
                 }
             }
+        }?;
+        if matches!(outcome, AtomicExecutionOwnerCancellation::Committed) {
+            notify_session_capacity(
+                self.admission_notices.as_ref(),
+                request.user_id,
+                request.expected_session_id,
+            );
         }
+        Ok(outcome)
     }
 
     async fn update_run_usage_if_current_owner(
@@ -25604,6 +25649,13 @@ impl RunStateStore for DatabaseRunStateStore {
         .map_err(|source| db_error("release_owner_lease", run_id, source).to_string())?;
         let released = result.rows_affected() > 0;
         connection.release();
+        if released {
+            notify_session_capacity(
+                self.admission_notices.as_ref(),
+                user_id,
+                expected_session_id,
+            );
+        }
         Ok(released)
     }
 
@@ -25640,8 +25692,16 @@ impl RunStateStore for DatabaseRunStateStore {
         .await
         .map_err(|_| deadline.timeout("release_settled_recovery_lease", &claimed_run.run_id))?
         .map_err(|source| db_error("release_settled_recovery_lease", &claimed_run.run_id, source).to_string())?;
+        let released = result.rows_affected() > 0;
         connection.release();
-        Ok(result.rows_affected() > 0)
+        if released {
+            notify_session_capacity(
+                self.admission_notices.as_ref(),
+                &claimed_run.user_id,
+                &claimed_run.session_id,
+            );
+        }
+        Ok(released)
     }
 
     async fn find_blocking_session_run(
@@ -34770,6 +34830,8 @@ mod tests {
     #[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
     async fn database_recovery_settlement_fences_stale_claims_and_reconciles_commit_ack_loss() {
         let (store, pool) = setup_database_run_state_store_it().await;
+        let (notices, mut observed) = tokio::sync::broadcast::channel(8);
+        let store = store.with_admission_notices(notices);
         let nonce = Uuid::new_v4();
         let user = format!("recovery-retire-u-{nonce}");
         let session = format!("recovery-retire-s-{nonce}");
@@ -34779,6 +34841,7 @@ mod tests {
         run.user_id = user.clone();
         run.session_id = session.clone();
         store.insert_run(run.clone()).await.unwrap();
+        while observed.try_recv().is_ok() {}
         store.append_event(&user, &session, &run_id,
             json!({"event_type": "fixture_fact", "idempotency_key": "existing-fact", "data": {}}))
             .await.unwrap();
@@ -34832,6 +34895,10 @@ mod tests {
         );
         assert_eq!(unchanged.status, STATUS_RUNNING);
         assert_eq!(unchanged.last_event_idx, current.run.last_event_idx);
+        assert!(matches!(
+            observed.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
         assert!(
             store
                 .clone()
@@ -34844,6 +34911,16 @@ mod tests {
                 )
                 .await
                 .expect("the exact durable event receipt reconciles a lost acknowledgement")
+        );
+        assert_eq!(
+            observed.try_recv().unwrap(),
+            RunTreeNotice {
+                user_id: user.clone(),
+                session_id: session.clone(),
+                run_id: None,
+                confirmed: false,
+                capacity_changed: true,
+            }
         );
         let settled = store.load_run(&user, &run_id).await.unwrap().unwrap();
         assert_eq!(settled.status, STATUS_FAILED);
@@ -34880,6 +34957,8 @@ mod tests {
             ToolInvocationTerminalOutcome,
         };
         let (store, pool) = setup_database_run_state_store_it().await;
+        let (notices, mut observed) = tokio::sync::broadcast::channel(8);
+        let store = store.with_admission_notices(notices);
         let suffix = Uuid::new_v4();
         let user = format!("activity-user-{suffix}");
         let session = format!("activity-session-{suffix}");
@@ -34939,6 +35018,7 @@ mod tests {
         } else {
             (remote_store, store, right)
         };
+        while observed.try_recv().is_ok() {}
         assert!(
             !losing_store
                 .release_owner_lease(&user, &session, &winner.run_id, winner.run_generation,)
@@ -34946,6 +35026,10 @@ mod tests {
                 .unwrap(),
             "another Server cannot retire the winner's lease"
         );
+        assert!(matches!(
+            observed.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
         // Terminal publication may precede executor exit. Its still-live
         // lease must block admission even though no status blocks it now.
         sqlx::query("UPDATE agent_runs SET status = 'completed' WHERE user_id = ? AND run_id = ?")
@@ -34962,6 +35046,26 @@ mod tests {
                 .await
                 .unwrap()
         );
+        assert_eq!(
+            observed.try_recv().unwrap(),
+            RunTreeNotice {
+                user_id: user.clone(),
+                session_id: session.clone(),
+                run_id: None,
+                confirmed: false,
+                capacity_changed: true,
+            }
+        );
+        assert!(
+            !store
+                .release_owner_lease(&user, &session, &winner.run_id, winner.run_generation)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            observed.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
         store
             .insert_run(next.clone())
             .await
@@ -39690,6 +39794,7 @@ mod tests {
                 session_id: session_id.clone(),
                 run_id: Some(run_id.clone()),
                 confirmed: true,
+                capacity_changed: false,
             },
         );
         assert!(matches!(

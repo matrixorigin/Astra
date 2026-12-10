@@ -50,6 +50,9 @@ pub struct Profile {
     pub access_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
+    /// A refresh may have consumed the saved token but has not settled.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub refresh_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,6 +66,7 @@ impl std::fmt::Debug for Profile {
             .field("account_id", &self.account_id)
             .field("access_token", &self.access_token.as_ref().map(|_| "***"))
             .field("refresh_token", &self.refresh_token.as_ref().map(|_| "***"))
+            .field("refresh_pending", &self.refresh_pending)
             .field("last_session_id", &self.last_session_id)
             .field(
                 "memoria_api_key",
@@ -70,6 +74,10 @@ impl std::fmt::Debug for Profile {
             )
             .finish()
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// Derive the stable local artifact owner for one CLI credential profile.
@@ -207,6 +215,35 @@ impl CredentialStore {
     where
         F: FnOnce(&mut CredentialsFile) -> R,
     {
+        self.mutate_inner(false, false, f).map(|(result, _)| result)
+    }
+
+    /// A refresh intent must be durable before its single-use token is sent.
+    /// The bool reports directory durability after the rename became visible.
+    pub fn try_mutate_durable<F, R>(&self, f: F) -> Result<(R, bool), CredentialError>
+    where
+        F: FnOnce(&mut CredentialsFile) -> R,
+    {
+        self.mutate_inner(true, true, f)
+    }
+
+    /// Settlement may wait for the existing file writer after a request starts.
+    pub fn mutate_durable<F, R>(&self, f: F) -> Result<(R, bool), CredentialError>
+    where
+        F: FnOnce(&mut CredentialsFile) -> R,
+    {
+        self.mutate_inner(false, true, f)
+    }
+
+    fn mutate_inner<F, R>(
+        &self,
+        nonblocking: bool,
+        durable: bool,
+        f: F,
+    ) -> Result<(R, bool), CredentialError>
+    where
+        F: FnOnce(&mut CredentialsFile) -> R,
+    {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| CredentialError::Io {
                 path: parent.to_path_buf(),
@@ -220,12 +257,15 @@ impl CredentialStore {
         let lock_path = self.path.with_extension("json.lock");
         let lock_file = open_lock_file(&lock_path)?;
 
-        lock_file
-            .lock_exclusive()
-            .map_err(|e| CredentialError::Io {
-                path: lock_path.clone(),
-                source: e,
-            })?;
+        let locked = if nonblocking {
+            FileExt::try_lock_exclusive(&lock_file)
+        } else {
+            FileExt::lock_exclusive(&lock_file)
+        };
+        locked.map_err(|e| CredentialError::Io {
+            path: lock_path.clone(),
+            source: e,
+        })?;
 
         // Read current data from the actual credentials file
         let mut data: CredentialsFile = if self.path.exists() {
@@ -268,7 +308,29 @@ impl CredentialStore {
         }
 
         // lock released when `lock_file` drops
-        Ok(result)
+        let directory_synced = !durable
+            || self
+                .path
+                .parent()
+                .is_some_and(|parent| File::open(parent).and_then(|dir| dir.sync_all()).is_ok());
+        Ok((result, directory_synced))
+    }
+
+    /// Serialize rotation of one profile across processes without holding
+    /// the credential-file transaction lock over a network request.
+    pub fn try_lock_refresh(&self, profile: &str) -> Result<Option<File>, CredentialError> {
+        use sha2::{Digest, Sha256};
+        let key = format!("{:x}", Sha256::digest(profile.as_bytes()));
+        let lock_path = self.path.with_extension(format!("json.refresh-{key}.lock"));
+        let file = open_lock_file(&lock_path)?;
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(Some(file)),
+            Err(source) if source.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(source) => Err(CredentialError::Io {
+                path: lock_path,
+                source,
+            }),
+        }
     }
 }
 

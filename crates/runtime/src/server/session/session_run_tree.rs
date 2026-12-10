@@ -240,7 +240,7 @@ fn project_run_node_with_status(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use astra_core::{STATUS_CANCELLED, STATUS_COMPLETED, STATUS_DELEGATED, STATUS_PAUSED};
     use astra_services::auth::{
@@ -311,8 +311,8 @@ mod tests {
         }
     }
 
-    struct OwnedSessionService {
-        allow: bool,
+    pub(in crate::server::session) struct OwnedSessionService {
+        pub(in crate::server::session) allow: bool,
     }
 
     #[async_trait]

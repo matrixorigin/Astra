@@ -80,8 +80,14 @@ pub(super) fn build_core_state(
     let execution_grant_signer = astra_services::ExecutionGrantSigner::new(execution_grant_key)
         .expect("derived execution grant key has the required length");
 
+    let state = AppState::new(
+        ServiceInfo::default(),
+        Arc::new(build_health_checker(settings, shared_pool, control_pool)),
+    );
+    let notices = state.run_admissions.clone();
     let session_context_coordinator: Arc<dyn astra_services::SessionContextCoordinator> = Arc::new(
-        astra_services::DatabaseSessionContextCoordinator::new(shared_pool.clone()),
+        astra_services::DatabaseSessionContextCoordinator::new(shared_pool.clone())
+            .with_capacity_notices(notices.clone()),
     );
     let session_handoff_service = Arc::new(astra_services::DatabaseSessionHandoffService::new(
         shared_pool.clone(),
@@ -95,11 +101,6 @@ pub(super) fn build_core_state(
         .with_scope_encryptor(Arc::clone(shared_encryptor)),
     );
 
-    let state = AppState::new(
-        ServiceInfo::default(),
-        Arc::new(build_health_checker(settings, shared_pool, control_pool)),
-    );
-    let notices = state.run_admissions.clone();
     state
         .with_cors_origins(settings.api.cors_origins.clone())
         .with_shared_pool(shared_pool.clone())

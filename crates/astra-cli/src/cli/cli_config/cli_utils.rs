@@ -19,9 +19,6 @@ pub(crate) struct LegacyAuthBinding {
 struct LegacyBindingEntry {
     binding: std::sync::Weak<LegacyAuthBinding>,
     fingerprint: [u8; 32],
-    // An in-flight or unconfirmed rotation must not be sent again by a
-    // different caller in this process, even if the owner is recaptured.
-    refresh_unconfirmed: bool,
 }
 
 static LEGACY_AUTH_BINDINGS: LazyLock<
@@ -68,7 +65,7 @@ fn capture_legacy_auth_binding(
     };
     let store = credential_store();
     let mut bindings = astra_core::sync_poison::recover_mutex_lock(&LEGACY_AUTH_BINDINGS);
-    bindings.retain(|_, entry| entry.binding.strong_count() > 0 || entry.refresh_unconfirmed);
+    bindings.retain(|_, entry| entry.binding.strong_count() > 0);
     let credentials = if nonblocking {
         store.try_load()?
     } else {
@@ -118,9 +115,6 @@ fn capture_legacy_auth_binding(
             .revoked
             .store(true, std::sync::atomic::Ordering::Release);
     }
-    let refresh_unconfirmed = bindings
-        .get(&key)
-        .is_some_and(|entry| entry.refresh_unconfirmed);
     let binding = std::sync::Arc::new(LegacyAuthBinding {
         key: key.clone(),
         pair: std::sync::Arc::new(tokio::sync::Mutex::new(pair)),
@@ -131,40 +125,12 @@ fn capture_legacy_auth_binding(
         LegacyBindingEntry {
             binding: std::sync::Arc::downgrade(&binding),
             fingerprint,
-            refresh_unconfirmed,
         },
     );
     Ok(Some(binding))
 }
 
 impl LegacyAuthBinding {
-    /// Fence refresh on this owner until settlement proves it is safe again.
-    /// A replacement login retires the entry through `replace_profile_auth`.
-    pub(crate) fn begin_refresh(&self) -> bool {
-        let mut bindings = astra_core::sync_poison::recover_mutex_lock(&LEGACY_AUTH_BINDINGS);
-        let Some(entry) = bindings
-            .get_mut(&self.key)
-            .filter(|entry| self.is_active() && entry.binding.as_ptr() == std::ptr::from_ref(self))
-        else {
-            return false;
-        };
-        if entry.refresh_unconfirmed {
-            return false;
-        }
-        entry.refresh_unconfirmed = true;
-        true
-    }
-
-    pub(crate) fn finish_refresh(&self) {
-        let mut bindings = astra_core::sync_poison::recover_mutex_lock(&LEGACY_AUTH_BINDINGS);
-        if let Some(entry) = bindings
-            .get_mut(&self.key)
-            .filter(|entry| entry.binding.as_ptr() == std::ptr::from_ref(self))
-        {
-            entry.refresh_unconfirmed = false;
-        }
-    }
-
     fn validated_token(&self, pair: &TokenPair) -> Option<String> {
         let mut bindings = astra_core::sync_poison::recover_mutex_lock(&LEGACY_AUTH_BINDINGS);
         let entry = bindings.get_mut(&self.key)?;
@@ -176,18 +142,19 @@ impl LegacyAuthBinding {
         }
         // A read failure denies this read; only confirmed replacement retires the owner.
         let credentials = credential_store().load().ok()?;
-        let matches = credentials
-            .profiles
-            .get(&self.key.1)
-            .is_some_and(|profile| {
-                entry.fingerprint
-                    == credential_fingerprint(
-                        profile.account_id.as_deref(),
-                        &(profile.access_token.clone(), profile.refresh_token.clone()),
-                    )
-                    && profile.access_token == pair.0
-                    && profile.refresh_token == pair.1
-            });
+        let profile = credentials.profiles.get(&self.key.1);
+        if profile.is_some_and(|profile| profile.refresh_pending) {
+            return None;
+        }
+        let matches = profile.is_some_and(|profile| {
+            entry.fingerprint
+                == credential_fingerprint(
+                    profile.account_id.as_deref(),
+                    &(profile.access_token.clone(), profile.refresh_token.clone()),
+                )
+                && profile.access_token == pair.0
+                && profile.refresh_token == pair.1
+        });
         if !matches {
             self.revoked
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -653,6 +620,9 @@ pub(crate) fn configure_cli_profile_identity(
 }
 
 pub(crate) fn bound_profile_access_token(profile: &Profile) -> Option<&str> {
+    if profile.refresh_pending {
+        return None;
+    }
     profile
         .account_id
         .as_deref()
@@ -2646,6 +2616,7 @@ mod tests {
             refresh_token: Some("rt-refresh-abcdef".into()),
             last_session_id: Some("sess-001".into()),
             memoria_api_key: Some("mem-key-xyz".into()),
+            refresh_pending: false,
         };
         let dbg = format!("{:?}", profile);
         assert!(dbg.contains("alice"), "username should be visible");

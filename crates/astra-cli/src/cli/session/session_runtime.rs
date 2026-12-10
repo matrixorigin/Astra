@@ -1066,6 +1066,8 @@ pub(crate) enum SilentRefreshError {
     SaveFailed(String),
     /// The same owner already has an unconfirmed rotation.
     Unconfirmed,
+    /// Another process owns this profile's refresh or its file transaction.
+    Busy,
 }
 
 impl SilentRefreshError {
@@ -1074,7 +1076,8 @@ impl SilentRefreshError {
             SilentRefreshError::Thin(e) => should_keep_credentials_on_refresh_error(e),
             SilentRefreshError::BadResponse(_)
             | SilentRefreshError::SaveFailed(_)
-            | SilentRefreshError::Unconfirmed => true,
+            | SilentRefreshError::Unconfirmed
+            | SilentRefreshError::Busy => true,
         }
     }
 }
@@ -1103,6 +1106,9 @@ pub(crate) async fn try_silent_auth(api: &astra_thin_client::ThinClient, profile
     let Some(prof) = creds.profiles.get(&name) else {
         return;
     };
+    if prof.refresh_pending {
+        return;
+    }
 
     // Try existing access_token
     if let Some(token) = prof.access_token.as_ref() {
@@ -1167,6 +1173,9 @@ async fn recover_credentials_after_refresh_race(
     let Some(prof) = creds.profiles.get(&name) else {
         return false;
     };
+    if prof.refresh_pending {
+        return false;
+    }
     if let Some(tok) = prof.access_token.as_ref() {
         if let Ok(resp) = api
             .get_auth_me_text_timeout(tok, std::time::Duration::from_secs(3))
@@ -1201,6 +1210,59 @@ pub(crate) async fn credential_io<T: Send + 'static>(
     receiver
         .await
         .map_err(|_| std::io::Error::other("credential worker terminated"))
+}
+
+fn legacy_refresh_storage_error(error: astra_credentials::CredentialError) -> SilentRefreshError {
+    match error {
+        astra_credentials::CredentialError::Io { ref source, .. }
+            if source.kind() == std::io::ErrorKind::WouldBlock =>
+        {
+            SilentRefreshError::Busy
+        }
+        _ => SilentRefreshError::SaveFailed(error.to_string()),
+    }
+}
+
+fn set_legacy_refresh_pending(
+    store: &astra_credentials::CredentialStore,
+    profile: &str,
+    expected: &astra_credentials::Profile,
+    pending: bool,
+) -> Result<(), SilentRefreshError> {
+    let update = |credentials: &mut astra_credentials::CredentialsFile| {
+        let saved = credentials.profiles.get_mut(profile).ok_or_else(|| {
+            SilentRefreshError::SaveFailed("refresh credential source was removed".into())
+        })?;
+        if saved.account_id != expected.account_id
+            || saved.access_token != expected.access_token
+            || saved.refresh_token != expected.refresh_token
+        {
+            return Err(SilentRefreshError::SaveFailed(
+                "refresh credential source changed".into(),
+            ));
+        }
+        if pending && saved.refresh_pending {
+            return Err(SilentRefreshError::Unconfirmed);
+        }
+        if !pending && !saved.refresh_pending {
+            return Err(SilentRefreshError::SaveFailed(
+                "refresh intent changed".into(),
+            ));
+        }
+        saved.refresh_pending = pending;
+        Ok(())
+    };
+    let (result, directory_synced) = if pending {
+        store.try_mutate_durable(update)
+    } else {
+        store.mutate_durable(update)
+    }
+    .map_err(legacy_refresh_storage_error)?;
+    result?;
+    if pending && !directory_synced {
+        return Err(SilentRefreshError::Unconfirmed);
+    }
+    Ok(())
 }
 
 /// Try to refresh an expired access token using the stored refresh_token.
@@ -1246,8 +1308,9 @@ pub(crate) async fn try_refresh_token(
         .ok_or_else(|| {
             SilentRefreshError::SaveFailed("refresh credential source changed or is unbound".into())
         })?;
-    if (saved.access_token != expected.access_token
-        || saved.refresh_token != expected.refresh_token)
+    if !saved.refresh_pending
+        && (saved.access_token != expected.access_token
+            || saved.refresh_token != expected.refresh_token)
         && let Some(access) = saved.access_token.as_ref()
         && !access_token_needs_refresh(access, chrono::Utc::now().timestamp())
         && let (Some(account), Some(refresh)) = (&saved.account_id, &saved.refresh_token)
@@ -1292,14 +1355,40 @@ async fn refresh_locked_legacy_token(
             SilentRefreshError::SaveFailed("refresh credential source changed or is unbound".into())
         })?
         .to_owned();
-    // The shared owner, not an individual waiter, fences an unconfirmed
-    // rotation. This also covers observer recapture after a failed request.
-    if !binding.begin_refresh() {
-        return Err(SilentRefreshError::Unconfirmed);
-    }
     // From the network boundary onward, a dropped waiter must not abandon a
     // rotated token pair before checked persistence finishes.
     tokio::spawn(async move {
+        let lock_profile = profile.clone();
+        let lock_expected = expected.clone();
+        let lock_binding = binding.clone();
+        let rotation = credential_io(move || {
+            if !lock_binding.matches_profile(&lock_profile) {
+                return Err(SilentRefreshError::SaveFailed("refresh login binding was replaced".into()));
+            }
+            let store = crate::cli::cli_config::cli_utils::credential_store();
+            let rotation = store
+                .try_lock_refresh(&lock_profile)
+                .map_err(legacy_refresh_storage_error)?
+                .ok_or(SilentRefreshError::Busy)?;
+            set_legacy_refresh_pending(&store, &lock_profile, &lock_expected, true)?;
+            Ok(rotation)
+        })
+        .await
+        .map_err(|_| SilentRefreshError::SaveFailed("credential write interrupted".into()))??;
+        if !binding.matches_profile(&profile) {
+            let clear_profile = profile.clone();
+            let clear_expected = expected.clone();
+            let _ = credential_io(move || {
+                let _rotation = rotation;
+                set_legacy_refresh_pending(
+                    &crate::cli::cli_config::cli_utils::credential_store(),
+                    &clear_profile,
+                    &clear_expected,
+                    false,
+                )
+            }).await;
+            return Err(SilentRefreshError::SaveFailed("refresh login binding was replaced".into()));
+        }
         let body = match api
             .post_auth_refresh_json(&serde_json::json!({ "refresh_token": refresh_token }))
             .await
@@ -1307,7 +1396,19 @@ async fn refresh_locked_legacy_token(
             Ok(body) => body,
             Err(error) => {
                 if matches!(&error, astra_thin_client::ThinClientError::Http(error) if error.is_connect()) {
-                    binding.finish_refresh();
+                    let clear_profile = profile.clone();
+                    let clear_expected = expected.clone();
+                    credential_io(move || {
+                        let _rotation = rotation;
+                        set_legacy_refresh_pending(
+                            &crate::cli::cli_config::cli_utils::credential_store(),
+                            &clear_profile,
+                            &clear_expected,
+                            false,
+                        )
+                    })
+                    .await
+                    .map_err(|_| SilentRefreshError::SaveFailed("credential write interrupted".into()))??;
                 }
                 return Err(SilentRefreshError::Thin(error));
             }
@@ -1323,10 +1424,10 @@ async fn refresh_locked_legacy_token(
         // The settlement retains the binding lock and the rotated pair until
         // checked persistence finishes, even if its original waiter timed out.
         credential_io(move || {
+            let _rotation = rotation;
             let mut pair = pair;
             save_refreshed_profile_tokens(&profile, &expected, &tokens, &binding, &mut pair)
                 .map_err(SilentRefreshError::SaveFailed)?;
-            binding.finish_refresh();
             Ok(tokens)
         })
         .await
@@ -1345,11 +1446,18 @@ pub(crate) async fn attempt_token_refresh(
     api: &astra_thin_client::ThinClient,
     profile: Option<&str>,
 ) -> bool {
+    attempt_token_refresh_result(api, profile).await.is_ok()
+}
+
+async fn attempt_token_refresh_result(
+    api: &astra_thin_client::ThinClient,
+    profile: Option<&str>,
+) -> Result<(), AccessMiss> {
     if crate::cli::native_auth::active().is_some() {
         // The native bearer provider rotates UC credentials before dispatch.
         // A rejected native token must never send a legacy profile's refresh
         // token to this server; explicit sign-in owns recovery in that case.
-        return false;
+        return Err(AccessMiss::NotLoggedIn);
     }
     let creds = load_credentials();
     let name = profile_name(profile, &creds);
@@ -1362,18 +1470,18 @@ pub(crate) async fn attempt_token_refresh(
             "auth",
             "token refresh skipped: no refresh_token stored for profile '{name}'"
         );
-        return false;
+        return Err(AccessMiss::NotLoggedIn);
     };
     let refresh_str = refresh.clone();
     match try_refresh_token(api, &name, &creds.profiles[&name], None).await {
-        Ok(_) => true,
+        Ok(_) => Ok(()),
         Err(err) => {
             if err.keep_credentials() {
                 astra_core::agent_warn!(
                     "auth",
                     "token refresh failed (credentials preserved): {err:?}"
                 );
-                return false;
+                return Err(legacy_refresh_access_miss(err));
             }
             astra_core::agent_warn!(
                 "auth",
@@ -1387,7 +1495,11 @@ pub(crate) async fn attempt_token_refresh(
                     "token refresh race-recovery also failed for profile '{name}'"
                 );
             }
-            recovered
+            if recovered {
+                Ok(())
+            } else {
+                Err(legacy_refresh_access_miss(err))
+            }
         }
     }
 }
@@ -1707,8 +1819,18 @@ pub(crate) async fn fresh_access_token(
     api: &astra_thin_client::ThinClient,
     profile: Option<&str>,
 ) -> Option<String> {
+    fresh_access_token_result(api, profile).await.ok()
+}
+
+async fn fresh_access_token_result(
+    api: &astra_thin_client::ThinClient,
+    profile: Option<&str>,
+) -> Result<String, AccessMiss> {
     if let Some(binding) = crate::cli::native_auth::active() {
-        return binding.access_token().await.ok();
+        return binding
+            .access_token()
+            .await
+            .map_err(|error| error.access_miss());
     }
     let now = chrono::Utc::now().timestamp();
     if let Some(token) = active_env_access_token(now) {
@@ -1716,7 +1838,7 @@ pub(crate) async fn fresh_access_token(
             target: "astra_cli::auth",
             "fresh_access_token: using ASTRA_ACCESS_TOKEN env var (valid, not expired)"
         );
-        return Some(token);
+        return Ok(token);
     }
     tracing::debug!(
         target: "astra_cli::auth",
@@ -1725,32 +1847,26 @@ pub(crate) async fn fresh_access_token(
 
     let creds = load_credentials();
     let name = profile_name(profile, &creds);
-    let profile_entry = creds.profiles.get(&name)?;
+    let profile_entry = creds.profiles.get(&name).ok_or(AccessMiss::NotLoggedIn)?;
+    if profile_entry.refresh_pending {
+        return Err(legacy_pending_miss(name).await);
+    }
     let access = profile_entry.access_token.clone();
     let has_refresh = profile_entry.refresh_token.is_some();
     drop(creds);
 
-    if let Some(token) = access {
-        if !access_token_needs_refresh(&token, now) {
-            return Some(token);
-        }
-        if !has_refresh {
-            return None;
-        }
-        if attempt_token_refresh(api, profile).await {
-            return current_access_token(profile).filter(|fresh| {
-                !access_token_needs_refresh(fresh, chrono::Utc::now().timestamp())
-            });
-        }
-        return None;
+    if let Some(token) = access
+        && !access_token_needs_refresh(&token, now)
+    {
+        return Ok(token);
     }
-
-    if has_refresh && attempt_token_refresh(api, profile).await {
-        return current_access_token(profile)
-            .filter(|fresh| !access_token_needs_refresh(fresh, chrono::Utc::now().timestamp()));
+    if !has_refresh {
+        return Err(AccessMiss::NotLoggedIn);
     }
-
-    None
+    attempt_token_refresh_result(api, profile).await?;
+    current_access_token(profile)
+        .filter(|fresh| !access_token_needs_refresh(fresh, chrono::Utc::now().timestamp()))
+        .ok_or(AccessMiss::NotLoggedIn)
 }
 
 pub(crate) use astra_credentials::native::AccessMiss;
@@ -1775,6 +1891,49 @@ fn legacy_credential_error(error: astra_credentials::CredentialError) -> AccessM
             AccessMiss::CredentialBusy
         }
         _ => AccessMiss::Unavailable,
+    }
+}
+
+fn legacy_refresh_access_miss(error: SilentRefreshError) -> AccessMiss {
+    match error {
+        SilentRefreshError::Thin(astra_thin_client::ThinClientError::Http(error))
+            if error.is_connect() =>
+        {
+            AccessMiss::NetworkUnavailable
+        }
+        SilentRefreshError::Busy => AccessMiss::RefreshInProgress,
+        SilentRefreshError::SaveFailed(_) => AccessMiss::Unavailable,
+        _ => AccessMiss::ReauthenticationRequired,
+    }
+}
+
+async fn legacy_pending_miss(profile: String) -> AccessMiss {
+    match credential_io(move || {
+        let store = crate::cli::cli_config::cli_utils::credential_store();
+        let Some(_rotation) = store
+            .try_lock_refresh(&profile)
+            .map_err(legacy_credential_error)?
+        else {
+            return Ok(AccessMiss::RefreshInProgress);
+        };
+        let credentials = store.try_load().map_err(legacy_credential_error)?;
+        Ok(
+            if credentials
+                .profiles
+                .get(&profile)
+                .is_some_and(|saved| saved.refresh_pending)
+            {
+                AccessMiss::ReauthenticationRequired
+            } else {
+                // A concurrent owner settled while this read was in flight.
+                AccessMiss::RefreshInProgress
+            },
+        )
+    })
+    .await
+    {
+        Ok(Ok(miss)) | Ok(Err(miss)) => miss,
+        Err(_) => AccessMiss::Unavailable,
     }
 }
 
@@ -1843,6 +2002,10 @@ async fn owner_access_token_result(
                 && entry.refresh_token == pair.1
         })
         .ok_or(AccessMiss::AccountChanged)?;
+    if expected.refresh_pending {
+        drop(pair);
+        return Err(legacy_pending_miss(profile.to_owned()).await);
+    }
     if let Some(token) = crate::cli::cli_config::cli_utils::bound_profile_access_token(expected)
         && !access_token_needs_refresh(token, chrono::Utc::now().timestamp())
         && rejected_access_token != Some(token)
@@ -1860,15 +2023,7 @@ async fn owner_access_token_result(
         pair,
     )
     .await
-    .map_err(|error| match error {
-        SilentRefreshError::Thin(astra_thin_client::ThinClientError::Http(error))
-            if error.is_connect() =>
-        {
-            AccessMiss::NetworkUnavailable
-        }
-        SilentRefreshError::SaveFailed(_) => AccessMiss::Unavailable,
-        _ => AccessMiss::ReauthenticationRequired,
-    })?;
+    .map_err(legacy_refresh_access_miss)?;
     let pair = if wait {
         binding.pair.clone().lock_owned().await
     } else {
@@ -1890,6 +2045,10 @@ async fn owner_access_token_result(
         .profiles
         .get(profile)
         .ok_or(AccessMiss::AccountChanged)?;
+    if saved.refresh_pending {
+        drop(pair);
+        return Err(legacy_pending_miss(profile.to_owned()).await);
+    }
     (binding.matches_profile(profile)
         && saved.account_id.as_deref() == Some(account)
         && saved.access_token.as_deref() == Some(refreshed.access_token.as_str())
@@ -1909,15 +2068,7 @@ pub(crate) async fn presented_access_token(
     api: &astra_thin_client::ThinClient,
     profile: Option<&str>,
 ) -> Result<String, AccessMiss> {
-    if let Some(binding) = crate::cli::native_auth::active() {
-        return binding
-            .access_token()
-            .await
-            .map_err(|error| error.access_miss());
-    }
-    fresh_access_token(api, profile)
-        .await
-        .ok_or(AccessMiss::NotLoggedIn)
+    fresh_access_token_result(api, profile).await
 }
 
 pub(crate) fn initialize_session_state(
@@ -2548,6 +2699,7 @@ pub(crate) fn current_access_token(profile: Option<&str>) -> Option<String> {
     creds
         .profiles
         .get(&name)
+        .filter(|profile| !profile.refresh_pending)
         .and_then(|p| p.access_token.clone())
 }
 
@@ -5153,6 +5305,221 @@ mod tests {
 mod admitted_owner_tests {
     use super::capture_admitted_auth_owner;
     use crate::cli::cli_config::cli_utils::{self, CredentialsFile, Profile, save_credentials};
+
+    #[tokio::test]
+    async fn legacy_refresh_process_fixture() {
+        let Some(directory) = std::env::var_os("ASTRA_TEST_LEGACY_REFRESH_DIR") else {
+            return;
+        };
+        let _credentials = astra_credentials::set_test_credentials_dir(directory.into());
+        let api = astra_thin_client::ThinClient::new(
+            &std::env::var("ASTRA_TEST_LEGACY_REFRESH_URL").unwrap(),
+            None,
+        )
+        .unwrap();
+        let profile = cli_utils::credential_store().load().unwrap().profiles["default"].clone();
+        let outcome = super::try_refresh_token(&api, "default", &profile, None).await;
+        match std::env::var("ASTRA_TEST_LEGACY_REFRESH_MODE")
+            .unwrap()
+            .as_str()
+        {
+            "busy" => assert!(matches!(outcome, Err(super::SilentRefreshError::Busy))),
+            "unconfirmed" => assert!(matches!(
+                outcome,
+                Err(super::SilentRefreshError::Unconfirmed)
+            )),
+            _ => panic!("the first refresh must be interrupted while in flight"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn stalled_legacy_refresh_settles_without_replaying_the_token() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _credentials = crate::tests::isolate_credentials();
+        let _environment = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let mut credentials = CredentialsFile::default();
+        credentials.profiles.insert(
+            "default".into(),
+            Profile {
+                account_id: Some("owner".into()),
+                access_token: Some("header.eyJleHAiOjF9.signature".into()),
+                refresh_token: Some("refresh-a".into()),
+                ..Default::default()
+            },
+        );
+        save_credentials(&credentials).unwrap();
+        let server = MockServer::start().await;
+        let (seen, mut observed) = tokio::sync::oneshot::channel();
+        let seen = std::sync::Mutex::new(Some(seen));
+        Mock::given(method("POST"))
+            .and(path("/auth/refresh"))
+            .respond_with(move |_: &wiremock::Request| {
+                if let Some(sender) = seen.lock().unwrap().take() {
+                    let _ = sender.send(());
+                }
+                ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(120))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let refresh_api = api.clone();
+        let refresh = tokio::spawn(async move {
+            super::presented_access_token(&refresh_api, Some("default")).await
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match observed.try_recv() {
+                Ok(()) => break,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "refresh request did not arrive"
+                    );
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => panic!("refresh request observer failed: {error}"),
+            }
+        }
+        tokio::time::advance(std::time::Duration::from_secs(31)).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !refresh.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "refresh deadline did not settle"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(
+            refresh.await.unwrap(),
+            Err(super::AccessMiss::ReauthenticationRequired)
+        ));
+        assert!(cli_utils::credential_store().load().unwrap().profiles["default"].refresh_pending);
+        assert!(matches!(
+            super::presented_access_token(&api, Some("default")).await,
+            Err(super::AccessMiss::ReauthenticationRequired)
+        ));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn legacy_rotation_is_fenced_across_processes_and_owner_crash() {
+        use std::process::Stdio;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _credentials = crate::tests::isolate_credentials();
+        let _environment = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let mut credentials = CredentialsFile::default();
+        credentials.profiles.insert(
+            "default".into(),
+            Profile {
+                account_id: Some("owner".into()),
+                access_token: Some("header.eyJleHAiOjF9.signature".into()),
+                refresh_token: Some("refresh-a".into()),
+                ..Default::default()
+            },
+        );
+        save_credentials(&credentials).unwrap();
+        let server = MockServer::start().await;
+        let (seen, observed) = tokio::sync::oneshot::channel();
+        let seen = std::sync::Mutex::new(Some(seen));
+        Mock::given(method("POST"))
+            .and(path("/auth/refresh"))
+            .respond_with(move |_: &wiremock::Request| {
+                if let Some(sender) = seen.lock().unwrap().take() {
+                    let _ = sender.send(());
+                }
+                ResponseTemplate::new(503).set_delay(std::time::Duration::from_secs(30))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let directory = cli_utils::credential_store()
+            .path()
+            .parent()
+            .unwrap()
+            .to_owned();
+        let spawn = |mode: &str| {
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .arg("--exact")
+                .arg("cli::session::session_runtime::admitted_owner_tests::legacy_refresh_process_fixture")
+                .arg("--nocapture")
+                .env("ASTRA_TEST_LEGACY_REFRESH_DIR", &directory)
+                .env("ASTRA_TEST_LEGACY_REFRESH_URL", server.uri())
+                .env("ASTRA_TEST_LEGACY_REFRESH_MODE", mode)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap()
+        };
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unavailable_url = format!("http://{}", unused.local_addr().unwrap());
+        drop(unused);
+        let unavailable = astra_thin_client::ThinClient::new(&unavailable_url, None).unwrap();
+        assert!(matches!(
+            super::presented_access_token(&unavailable, Some("default")).await,
+            Err(super::AccessMiss::NetworkUnavailable)
+        ));
+        assert!(!cli_utils::credential_store().load().unwrap().profiles["default"].refresh_pending);
+        let lock = cli_utils::credential_store()
+            .try_lock_refresh("default")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            super::presented_access_token(&api, Some("default")).await,
+            Err(super::AccessMiss::RefreshInProgress)
+        ));
+        drop(lock);
+        let mut first = spawn("first");
+        tokio::time::timeout(std::time::Duration::from_secs(10), observed)
+            .await
+            .expect("refresh did not reach the issuer")
+            .unwrap();
+        assert!(cli_utils::credential_store().load().unwrap().profiles["default"].refresh_pending);
+        assert!(matches!(
+            super::presented_access_token(&api, Some("default")).await,
+            Err(super::AccessMiss::RefreshInProgress)
+        ));
+        let concurrent = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            spawn("busy").wait_with_output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            concurrent.status.success(),
+            "{}",
+            String::from_utf8_lossy(&concurrent.stderr)
+        );
+        first.kill().await.unwrap();
+        let _ = first.wait().await.unwrap();
+        assert!(matches!(
+            super::presented_access_token(&api, Some("default")).await,
+            Err(super::AccessMiss::ReauthenticationRequired)
+        ));
+        let restarted = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            spawn("unconfirmed").wait_with_output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            restarted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&restarted.stderr)
+        );
+        server.verify().await;
+    }
 
     #[test]
     fn cancelled_credential_io_does_not_hold_runtime_shutdown() {

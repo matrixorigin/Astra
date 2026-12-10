@@ -72,6 +72,7 @@ struct ObserverInner {
     /// A timed-out capture may still be blocked in the OS. Keep ownership of
     /// that one operation until it returns instead of spawning another worker.
     credential_capture: Arc<tokio::sync::Mutex<()>>,
+    retry_wakeup: tokio::sync::Notify,
     state: Mutex<ObserverState>,
 }
 
@@ -104,11 +105,14 @@ impl From<&str> for ObserverCredential {
 struct ObserverState {
     session_id: String,
     binding_generation: u64,
+    notice_generation: u64,
+    waiting_for_capacity: bool,
     projection: ServerAgentProjection,
     request_in_flight: bool,
     refresh_pending: bool,
     last_fetch: Instant,
     last_successful_fetch_started_at: Option<Instant>,
+    last_capacity_hint: Option<Instant>,
     consecutive_failures: u32,
     unavailable_message: Option<&'static str>,
     access_token: Option<ObserverCredential>,
@@ -130,9 +134,12 @@ impl ServerAgentObserver {
                 api,
                 profile: profile.map(str::to_string),
                 credential_capture: Arc::clone(&CREDENTIAL_CAPTURE),
+                retry_wakeup: tokio::sync::Notify::new(),
                 state: Mutex::new(ObserverState {
                     session_id,
                     binding_generation: 0,
+                    notice_generation: 0,
+                    waiting_for_capacity: false,
                     projection: ServerAgentProjection {
                         truth_state,
                         ..ServerAgentProjection::unbound()
@@ -143,6 +150,7 @@ impl ServerAgentObserver {
                         .checked_sub(QUIET_POLL_INTERVAL)
                         .unwrap_or_else(Instant::now),
                     last_successful_fetch_started_at: None,
+                    last_capacity_hint: None,
                     consecutive_failures: 0,
                     unavailable_message: None,
                     access_token: None,
@@ -165,6 +173,8 @@ impl ServerAgentObserver {
             }
             state.session_id = session_id;
             state.binding_generation = state.binding_generation.wrapping_add(1);
+            state.notice_generation = state.notice_generation.wrapping_add(1);
+            state.waiting_for_capacity = false;
             state.notice_stream_ready = false;
             state.missing_admission_reads = 0;
             state.pending_admissions.clear();
@@ -176,6 +186,7 @@ impl ServerAgentObserver {
                 .checked_sub(QUIET_POLL_INTERVAL)
                 .unwrap_or_else(Instant::now);
             state.last_successful_fetch_started_at = None;
+            state.last_capacity_hint = None;
             state.projection.sequence = state.projection.sequence.wrapping_add(1);
             state.projection.truth_state = if state.session_id.is_empty() {
                 ServerAgentTruthState::Unbound
@@ -187,6 +198,7 @@ impl ServerAgentObserver {
         }
         self.abort_fetch();
         abort_task(&self.notice_task);
+        self.inner.retry_wakeup.notify_one();
     }
 
     /// Clone the snapshot only when there is a new projection to apply.
@@ -281,11 +293,20 @@ impl ServerAgentObserver {
             return;
         }
         let generation = state.binding_generation;
+        let notice_generation = state.notice_generation;
+        let include_capacity = state.waiting_for_capacity;
         let session_id = state.session_id.clone();
         drop(state);
         let inner = Arc::clone(&self.inner);
         *task = Some(runtime.spawn(async move {
-            watch_admissions(inner, generation, session_id).await;
+            watch_admissions(
+                inner,
+                generation,
+                notice_generation,
+                session_id,
+                include_capacity,
+            )
+            .await;
         }));
     }
 
@@ -338,8 +359,34 @@ impl Drop for ServerAgentObserver {
 }
 
 impl crate::cli::turn::turn_entry::SessionRunObserver for ServerAgentObserver {
+    fn set_waiting(&self, session_id: &str, waiting: bool) {
+        {
+            let mut state = lock_state(&self.inner, "set_capacity_interest");
+            if state.session_id != session_id || state.waiting_for_capacity == waiting {
+                return;
+            }
+            state.waiting_for_capacity = waiting;
+            state.notice_generation = state.notice_generation.wrapping_add(1);
+            if state.notice_stream_ready {
+                state.notice_stream_ready = false;
+                invalidate_observed_tree(&mut state);
+            }
+        }
+        abort_task(&self.notice_task);
+        self.maybe_start_notices();
+    }
+
     fn notify_busy(&self, session_id: &str) {
         self.schedule_refresh(false, Some(session_id));
+    }
+
+    fn capacity_hint_since(&self, session_id: &str, after: Instant) -> bool {
+        let state = lock_state(&self.inner, "capacity_retry_hint");
+        state.session_id == session_id && state.last_capacity_hint.is_some_and(|at| at >= after)
+    }
+
+    fn retry_wakeup(&self) -> &tokio::sync::Notify {
+        &self.inner.retry_wakeup
     }
 
     fn retry_hint_after(
@@ -434,7 +481,13 @@ fn invalidate_observed_tree(state: &mut ObserverState) {
     }
 }
 
-async fn watch_admissions(inner: Arc<ObserverInner>, generation: u64, session_id: String) {
+async fn watch_admissions(
+    inner: Arc<ObserverInner>,
+    generation: u64,
+    notice_generation: u64,
+    session_id: String,
+    include_capacity: bool,
+) {
     use astra_thin_client::protocol::StreamEvent;
 
     use std::hash::{BuildHasher, RandomState};
@@ -447,7 +500,9 @@ async fn watch_admissions(inner: Arc<ObserverInner>, generation: u64, session_id
         let mut retry_interval = QUIET_POLL_INTERVAL;
         let access_token = {
             let state = lock_state(&inner, "notice_stream_token");
-            if state.binding_generation != generation {
+            if state.binding_generation != generation
+                || state.notice_generation != notice_generation
+            {
                 return;
             }
             state
@@ -459,7 +514,7 @@ async fn watch_admissions(inner: Arc<ObserverInner>, generation: u64, session_id
         if let Some(token) = access_token {
             let request = tokio::time::timeout(
                 REQUEST_TIMEOUT,
-                api.watch_session_run_admissions(&token, &session_id),
+                api.watch_session_run_admissions(&token, &session_id, include_capacity),
             )
             .await;
             match request {
@@ -469,7 +524,9 @@ async fn watch_admissions(inner: Arc<ObserverInner>, generation: u64, session_id
                         tokio::time::timeout(NOTICE_FRAME_TIMEOUT, notices.next()).await
                     {
                         let mut state = lock_state(&inner, "notice_stream_event");
-                        if state.binding_generation != generation {
+                        if state.binding_generation != generation
+                            || state.notice_generation != notice_generation
+                        {
                             return;
                         }
                         match event_type.as_str() {
@@ -498,6 +555,13 @@ async fn watch_admissions(inner: Arc<ObserverInner>, generation: u64, session_id
                                 }
                                 invalidate_observed_tree(&mut state);
                             }
+                            "run_observation_notice"
+                                if raw["event"] == "capacity_changed"
+                                    && state.notice_stream_ready =>
+                            {
+                                state.last_capacity_hint = Some(Instant::now());
+                                inner.retry_wakeup.notify_one();
+                            }
                             _ => break,
                         }
                     }
@@ -513,7 +577,9 @@ async fn watch_admissions(inner: Arc<ObserverInner>, generation: u64, session_id
         }
         {
             let mut state = lock_state(&inner, "notice_stream_gap");
-            if state.binding_generation != generation {
+            if state.binding_generation != generation
+                || state.notice_generation != notice_generation
+            {
                 return;
             }
             if state.notice_stream_ready {
@@ -865,6 +931,7 @@ fn apply_fetch_result(
             log_fetch_error(session_id, &error, state.consecutive_failures);
         }
     }
+    inner.retry_wakeup.notify_one();
 }
 
 fn log_fetch_error(session_id: &str, error: &SnapshotFetchError, consecutive_failures: u32) {
@@ -2204,6 +2271,54 @@ mod tests {
             assert!(Instant::now() < deadline, "notice transition timed out");
             tokio::task::yield_now().await;
         }
+    }
+
+    #[tokio::test]
+    async fn capacity_notice_is_a_scoped_wakeup_not_an_idle_claim() {
+        use crate::cli::turn::turn_entry::SessionRunObserver;
+        use futures_util::stream;
+        use tokio::sync::oneshot;
+
+        let (release, released) = oneshot::channel();
+        let response = Sse::new(
+            stream::iter([ready_frame()])
+                .chain(stream::once(async move {
+                    released.await.unwrap();
+                    Ok(Event::default()
+                        .data(r#"{"type":"run_observation_notice","event":"capacity_changed"}"#))
+                }))
+                .chain(stream::pending()),
+        );
+        let normal = Sse::new(stream::iter([ready_frame()]).chain(stream::pending()));
+        let (observer, calls) =
+            notice_observer(vec![normal.into_response(), response.into_response()]).await;
+        wait_for_notice(|| lock_state(&observer.inner, "test").notice_stream_ready).await;
+        observer.set_waiting("session-1", true);
+        wait_for_notice(|| calls.load(Ordering::SeqCst) == 2).await;
+        wait_for_notice(|| lock_state(&observer.inner, "test").notice_stream_ready).await;
+        // Capture this before the admission response: a release can race the
+        // rejection, and must still wake the same queued message.
+        let attempted_at = Instant::now();
+        lock_state(&observer.inner, "test").refresh_pending = false;
+        release.send(()).unwrap();
+        wait_for_notice(|| observer.capacity_hint_since("session-1", attempted_at)).await;
+        assert!(!observer.capacity_hint_since("another-session", attempted_at));
+        assert!(!lock_state(&observer.inner, "test").refresh_pending);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                observer.retry_wakeup().notified()
+            )
+            .await
+            .is_ok()
+        );
+
+        // An old hint must not cause a later rejected attempt to spin.
+        assert!(
+            !observer.capacity_hint_since("session-1", Instant::now() + Duration::from_secs(1))
+        );
+        observer.rebind_session(Some("session-2"));
+        assert!(!observer.capacity_hint_since("session-2", attempted_at));
     }
 
     #[tokio::test(start_paused = true)]

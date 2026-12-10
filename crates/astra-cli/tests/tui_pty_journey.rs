@@ -3053,6 +3053,97 @@ async fn truncated_busy_followup_remains_queued_until_release() {
     hidden_busy_followup_remains_queued_until_release(false).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_followup_wakes_on_a_scoped_capacity_notice() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use axum::{
+        Router,
+        extract::Query,
+        response::sse::{Event, Sse},
+        routing::get,
+    };
+    use futures_util::StreamExt;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let _journey = pty_journey_lock().lock().await;
+    let (released, _) = tokio::sync::broadcast::channel::<()>(8);
+    let subscribed = Arc::new(AtomicBool::new(false));
+    let notice_tx = released.clone();
+    let notice_subscribed = Arc::clone(&subscribed);
+    let routes = Router::new().route(
+        "/sessions/{session_id}/runs/admissions",
+        get(move |Query(params): Query<std::collections::HashMap<String, String>>| {
+            let events = notice_tx.subscribe();
+            let include = params.get("include_capacity").is_some_and(|value| value == "true");
+            let notice_subscribed = Arc::clone(&notice_subscribed);
+            async move {
+                if include {
+                    notice_subscribed.store(true, Ordering::Release);
+                }
+                let ready = futures_util::stream::once(async {
+                    Ok::<_, std::convert::Infallible>(Event::default().data(r#"{"type":"run_observation_ready"}"#))
+                });
+                let notices = futures_util::stream::unfold(events, move |mut events| async move {
+                    loop {
+                        events.recv().await.ok()?;
+                        if include {
+                            return Some((Ok::<_, std::convert::Infallible>(Event::default().data(
+                                r#"{"type":"run_observation_notice","event":"capacity_changed"}"#,
+                            )), events));
+                        }
+                    }
+                });
+                Sse::new(ready.chain(notices))
+            }
+        }),
+    );
+    let mock = MockLlmServer::start_with_routes(
+        MockScenario::DisconnectThenHiddenBusy { writer: true },
+        routes,
+    )
+    .await
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("original task");
+    astra.wait_for(
+        "The connection to the task was interrupted",
+        UI_TRANSITION_TIMEOUT,
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("follow-up");
+    astra.wait_for("The session is busy", UI_TRANSITION_TIMEOUT);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while mock.busy_rejection_count() < 3 || !subscribed.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "queued observer did not subscribe"
+        );
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+    mock.finish_disconnected_run();
+    released.send(()).unwrap();
+    astra.wait_for(
+        "Message received after the session became available",
+        Duration::from_secs(5),
+    );
+    assert!(mock.cancellation_requests().is_empty());
+    assert!(
+        mock.received_requests()[1..]
+            .iter()
+            .all(|request| request["message"] == "follow-up")
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
 async fn hidden_busy_followup_remains_queued_until_release(writer: bool) {
     use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
 
