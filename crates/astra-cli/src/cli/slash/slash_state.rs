@@ -51,7 +51,7 @@ pub(crate) async fn bind_initial_session(
     let session_id = create_server_session_identity(api, token).await?;
     state.set_session_id(session_id.clone());
     crate::cli::session::session_startup::apply_session_runtime_config(state, config, version);
-    crate::cli::session::session_startup::initialize_journal_pub(state, &session_id);
+    crate::cli::session::session_startup::initialize_journal_for_launch_pub(state, &session_id);
     state.remember_bound_session_model(&session_id);
     Ok(session_id)
 }
@@ -75,7 +75,7 @@ pub(crate) async fn start_fresh_session(
     }
     state.set_session_id(session_id.clone());
     crate::cli::session::session_startup::apply_session_runtime_config(state, config, version);
-    crate::cli::session::session_startup::initialize_journal_pub(state, &session_id);
+    crate::cli::session::session_startup::initialize_journal_for_launch_pub(state, &session_id);
     state.remember_bound_session_model(&session_id);
     Ok(session_id)
 }

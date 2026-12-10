@@ -97,6 +97,8 @@ Session names are stored in local workspace metadata. Resume restores the saved
 name, the session picker displays and filters by it, and `/clear` starts an
 unnamed session. Terminal titles are emitted only to an interactive TTY;
 redirected and machine-readable output does not receive title escape sequences.
+An unnamed session preserves a pre-existing title. Once Astra sets a named
+title, it clears that title when the session becomes unnamed or the TUI exits.
 
 `/session analyze [id]` opens a concise session summary; `/session history [id]`
 opens that transcript; and `/session export [id]` writes it as Markdown in the

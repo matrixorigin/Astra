@@ -55,6 +55,30 @@ fn write_session_title(writer: &mut impl Write, name: Option<&str>) -> io::Resul
     writer.flush()
 }
 
+static SESSION_TITLE_OWNED: AtomicBool = AtomicBool::new(false);
+
+/// Preserve a pre-existing title until Astra writes a named session title.
+/// Once owned, clearing the name also clears the title; releasing an already
+/// unowned title is deliberately a no-op.
+fn update_session_title(
+    writer: &mut impl Write,
+    name: Option<&str>,
+    owned: &mut bool,
+) -> io::Result<()> {
+    match name {
+        Some(_) => {
+            write_session_title(writer, name)?;
+            *owned = true;
+        }
+        None if *owned => {
+            write_session_title(writer, None)?;
+            *owned = false;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
 /// Update the title only for an interactive terminal. Redirected stdout must
 /// remain free of terminal control sequences.
 pub(crate) fn set_session_title(name: Option<&str>) {
@@ -62,9 +86,16 @@ pub(crate) fn set_session_title(name: Option<&str>) {
     if !output.is_terminal() {
         return;
     }
-    if let Err(error) = write_session_title(&mut output, name) {
+    let mut owned = SESSION_TITLE_OWNED.load(Ordering::Acquire);
+    let result = update_session_title(&mut output, name, &mut owned);
+    SESSION_TITLE_OWNED.store(owned, Ordering::Release);
+    if let Err(error) = result {
         tracing::debug!(%error, "failed to update terminal session title");
     }
+}
+
+fn release_session_title() {
+    set_session_title(None);
 }
 
 /// Whether Astra currently owns an outstanding `PushKeyboardEnhancementFlags`
@@ -945,6 +976,7 @@ impl Drop for TerminalGuard {
         pop_keyboard_enhancement_if_owned();
         let _ = disable_raw_mode();
         let _ = execute!(stdout(), DisableBracketedPaste);
+        release_session_title();
         let _ = stdout_println!();
     }
 }
@@ -957,7 +989,8 @@ mod tests {
 
     use super::{
         MAX_HISTORY_CHARS_PER_DRAW, MAX_HISTORY_LINES_PER_DRAW, PendingHistory,
-        QueuedAssistantHistory, take_pending_history_batch, write_session_title,
+        QueuedAssistantHistory, take_pending_history_batch, update_session_title,
+        write_session_title,
     };
     use crate::tui::history_cell::{HistoryCell, assistant::AssistantCell};
 
@@ -975,6 +1008,55 @@ mod tests {
     fn missing_session_name_clears_the_terminal_title() {
         let mut output = Vec::new();
         write_session_title(&mut output, None).unwrap();
+        assert_eq!(output, b"\x1b]0;\x1b\\");
+    }
+
+    #[test]
+    fn session_title_lifecycle_preserves_unowned_and_releases_owned() {
+        let mut output = Vec::new();
+        let mut owned = false;
+
+        // An unnamed launch must not erase a title owned by another program.
+        update_session_title(&mut output, None, &mut owned).unwrap();
+        assert!(output.is_empty());
+        assert!(!owned);
+
+        update_session_title(&mut output, Some("模型"), &mut owned).unwrap();
+        assert!(owned);
+        assert_eq!(
+            String::from_utf8(output.clone()).unwrap(),
+            "\x1b]0;模型\x1b\\"
+        );
+
+        // TUI exit and a named-to-unnamed transition release an owned title.
+        output.clear();
+        update_session_title(&mut output, None, &mut owned).unwrap();
+        assert!(!owned);
+        assert_eq!(output, b"\x1b]0;\x1b\\");
+
+        // Repeated cleanup must not clear somebody else's later title.
+        output.clear();
+        update_session_title(&mut output, None, &mut owned).unwrap();
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn same_account_login_reasserts_title_and_account_change_clears_it() {
+        let mut output = Vec::new();
+        let mut owned = false;
+        update_session_title(&mut output, Some("same-account"), &mut owned).unwrap();
+        assert!(owned);
+
+        // Same-account login keeps the post-commit name and reasserts its title.
+        output.clear();
+        update_session_title(&mut output, Some("same-account"), &mut owned).unwrap();
+        assert!(owned);
+        assert_eq!(output, b"\x1b]0;same-account\x1b\\");
+
+        // An owner change resets the name and releases the old owned title.
+        output.clear();
+        update_session_title(&mut output, None, &mut owned).unwrap();
+        assert!(!owned);
         assert_eq!(output, b"\x1b]0;\x1b\\");
     }
 

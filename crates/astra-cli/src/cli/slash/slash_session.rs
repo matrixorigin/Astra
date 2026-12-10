@@ -1657,7 +1657,7 @@ mod resume_tests {
     use super::{
         apply_heavy_checkpoint_fallback, apply_restored_session, apply_resume_recovery_state,
         build_step_resume_guidance, restore_session_into_state, resume_persistence_warning,
-        session_restore_client,
+        session_restore_client, session_startup,
     };
     use crate::cli::permission_manager::PermissionMode;
     use crate::cli::session::session_state::SessionState;
@@ -3670,6 +3670,57 @@ mod resume_tests {
                 .session_name
                 .as_deref(),
             Some("renamed 模型")
+        );
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn explicit_launch_name_overrides_restored_workspace_name() {
+        let _identity = crate::cli::cli_config::cli_utils::install_cli_profile_identity_for_test(
+            "default", None,
+        )
+        .unwrap();
+        let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
+        let _creds_guard = crate::tests::isolate_credentials();
+        let _token_guard = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let session_id = format!("launch-name-override-{}", uuid::Uuid::new_v4());
+        write_local_resumable_session(&session_id, 2);
+
+        let mut workspace = session_workspace::read_workspace(&session_id).unwrap();
+        workspace.session_name = Some("saved-label".to_string());
+        session_workspace::write_workspace(&workspace).unwrap();
+
+        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
+        let mut state = SessionState {
+            session_name: Some("new-label".into()),
+            ..Default::default()
+        };
+        restore_session_into_state(&session_id, None, &api, &mut state)
+            .await
+            .expect("local resume should restore the saved workspace");
+
+        // Restore remains authoritative until startup applies the explicit
+        // launch override. Interactive resume stops at this saved label.
+        assert_eq!(state.session_name.as_deref(), Some("saved-label"));
+        session_startup::apply_launch_name_after_restore(&mut state, Some("new-label")).unwrap();
+        assert_eq!(state.session_name.as_deref(), Some("new-label"));
+        assert_eq!(
+            session_workspace::read_workspace(&session_id)
+                .unwrap()
+                .session_name
+                .as_deref(),
+            Some("new-label")
+        );
+
+        // An unnamed launch must not erase the override on a later restore.
+        session_startup::apply_launch_name_after_restore(&mut state, None).unwrap();
+        assert_eq!(state.session_name.as_deref(), Some("new-label"));
+        assert_eq!(
+            session_workspace::read_workspace(&session_id)
+                .unwrap()
+                .session_name
+                .as_deref(),
+            Some("new-label")
         );
     }
 
