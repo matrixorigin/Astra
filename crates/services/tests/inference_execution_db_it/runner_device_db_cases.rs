@@ -2107,14 +2107,33 @@ async fn queued_device_attempts_keep_their_deadline_until_capacity_is_available(
             .unwrap(),
         vec![(connection.runner_id.as_str().to_owned(), user.clone())]
     );
-    assert!(
-        list_runner_reconciliation(&shared, &connection, 8)
-            .await
-            .unwrap()
-            .is_empty(),
-        "occupied slots must not produce candidate transactions"
-    );
     let first = first.unwrap();
+    // Filling the queue can outlast a delivery claim. Exercise both lease
+    // states explicitly while the same four grants still occupy capacity.
+    for expired in [Some(&first), None] {
+        sqlx::query(
+            "UPDATE inference_provider_attempts
+             SET runner_dispatch_claim_expires_at = IF(attempt_id = ?, NOW(6), DATE_ADD(NOW(6), INTERVAL 1 DAY))
+             WHERE user_id = ? AND runner_id = ? AND runner_dispatch_claim_token IS NOT NULL
+               AND runner_dispatch_claim_expires_at IS NOT NULL",
+        )
+        .bind(expired.map(|grant| grant.attempt.attempt_id.as_str()))
+        .bind(&user)
+        .bind(connection.runner_id.as_str())
+        .execute(shared.get())
+        .await
+        .unwrap();
+        let candidates = list_runner_reconciliation(&shared, &connection, 8)
+            .await
+            .unwrap();
+        match expired {
+            Some(grant) => assert_eq!(candidates, vec![(grant.clone(), true)]),
+            None => assert!(
+                candidates.is_empty(),
+                "live claims must suppress redelivery"
+            ),
+        }
+    }
     request_runner_cancellation(&shared, &user, &first.attempt)
         .await
         .unwrap();
