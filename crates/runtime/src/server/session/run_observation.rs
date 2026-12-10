@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 
-type Scope = (String, String);
+type Scope = (String, String, bool);
 type Sender = broadcast::Sender<RunTreeNotice>;
 
 #[derive(Default)]
@@ -34,7 +34,12 @@ impl RunObservation {
             && self.live_peers.load(Ordering::Acquire) == peers.origins.len()
     }
 
-    fn subscribe(self: &Arc<Self>, scope: Scope) -> Subscription {
+    fn subscribe(
+        self: &Arc<Self>,
+        scope: (String, String),
+        include_capacity: bool,
+    ) -> Subscription {
+        let scope = (scope.0, scope.1, include_capacity);
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let sender = sessions
             .get(&scope)
@@ -56,9 +61,23 @@ impl RunObservation {
 
     pub(crate) fn publish(&self, notice: RunTreeNotice) {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let scope = (notice.user_id.clone(), notice.session_id.clone());
-        if let Some(sender) = sessions.get(&scope).and_then(Weak::upgrade) {
-            let _ = sender.send(notice);
+        let mut scope = (notice.user_id.clone(), notice.session_id.clone(), false);
+        let normal = if notice.capacity_changed {
+            None
+        } else {
+            sessions.get(&scope).and_then(Weak::upgrade)
+        };
+        scope.2 = true;
+        let with_capacity = sessions.get(&scope).and_then(Weak::upgrade);
+        match (normal, with_capacity) {
+            (Some(normal), Some(with_capacity)) => {
+                let _ = normal.send(notice.clone());
+                let _ = with_capacity.send(notice);
+            }
+            (Some(sender), None) | (None, Some(sender)) => {
+                let _ = sender.send(notice);
+            }
+            (None, None) => {}
         }
     }
 }
@@ -114,7 +133,7 @@ pub(crate) async fn session_run_admissions(
         .await?;
     let mut subscription = state
         .run_observation
-        .subscribe((user.user_id.clone(), session_id));
+        .subscribe((user.user_id.clone(), session_id), options.include_capacity);
     if !observation.has_coverage(peers) {
         return Err(error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -143,9 +162,6 @@ pub(crate) async fn session_run_admissions(
             };
             match received {
                 Ok(notice) => {
-                    if notice.capacity_changed && !options.include_capacity {
-                        continue;
-                    }
                     // A keepalive conveys no Session fact. Reauthorize before
                     // delivering each fact, including on long-lived connections.
                     if !tokio::time::timeout(Duration::from_secs(5), state.auth_service.current_user(&headers))
@@ -428,6 +444,77 @@ impl Drop for LivePeer<'_> {
 mod tests {
     use super::*;
 
+    struct Healthy;
+    #[async_trait::async_trait]
+    impl crate::HealthChecker for Healthy {
+        async fn database_healthy(&self) -> bool {
+            true
+        }
+    }
+
+    fn covered_state(auth: Arc<dyn astra_services::auth::AuthService>) -> AppState {
+        let mut state = AppState::new(crate::ServiceInfo::default(), Arc::new(Healthy))
+            .with_auth_service(auth)
+            .with_session_service(Arc::new(
+                super::super::session_run_tree::tests::OwnedSessionService { allow: true },
+            ));
+        state.run_observation_peers = Some(Peers {
+            origins: vec![],
+            credential: "test-peer".into(),
+            client: reqwest::Client::new(),
+        });
+        state
+            .run_observation
+            .delivery_active
+            .store(true, Ordering::Release);
+        state
+    }
+
+    #[tokio::test]
+    async fn capacity_burst_does_not_gap_observers_without_capacity_interest() {
+        use astra_services::auth::StubAuthService;
+        use axum::response::IntoResponse;
+        use futures_util::StreamExt;
+
+        let state = covered_state(Arc::new(StubAuthService));
+        let observation = state.run_observation.clone();
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer test".parse().unwrap());
+        let response = session_run_admissions(
+            State(state),
+            Path("session-1".into()),
+            Query(RunObservationOptions::default()),
+            headers,
+        )
+        .await
+        .unwrap()
+        .into_response();
+        let mut body = response.into_body().into_data_stream();
+        let ready = body.next().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&ready).contains("run_observation_ready"));
+
+        let mut notice = RunTreeNotice {
+            user_id: "test-user".into(),
+            session_id: "session-1".into(),
+            run_id: None,
+            confirmed: false,
+            capacity_changed: true,
+        };
+        for _ in 0..32 {
+            observation.publish(notice.clone());
+        }
+        notice.run_id = Some("run-1".into());
+        notice.confirmed = true;
+        notice.capacity_changed = false;
+        observation.publish(notice);
+        let event = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&event).contains("admitted"));
+    }
+
     #[tokio::test]
     async fn capacity_notices_reauthorize_only_observers_that_requested_them() {
         use astra_services::auth::{
@@ -437,13 +524,6 @@ mod tests {
         use futures_util::StreamExt;
         use std::sync::atomic::AtomicUsize;
 
-        struct Healthy;
-        #[async_trait::async_trait]
-        impl crate::HealthChecker for Healthy {
-            async fn database_healthy(&self) -> bool {
-                true
-            }
-        }
         struct CountingAuth(AtomicUsize);
         #[async_trait::async_trait]
         impl AuthService for CountingAuth {
@@ -481,20 +561,7 @@ mod tests {
         }
 
         let auth = Arc::new(CountingAuth(AtomicUsize::new(0)));
-        let mut state = AppState::new(crate::ServiceInfo::default(), Arc::new(Healthy))
-            .with_auth_service(auth.clone())
-            .with_session_service(Arc::new(
-                super::super::session_run_tree::tests::OwnedSessionService { allow: true },
-            ));
-        state.run_observation_peers = Some(Peers {
-            origins: vec![],
-            credential: "test-peer".into(),
-            client: reqwest::Client::new(),
-        });
-        state
-            .run_observation
-            .delivery_active
-            .store(true, Ordering::Release);
+        let state = covered_state(auth.clone());
         let observation = state.run_observation.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -573,9 +640,10 @@ mod tests {
     #[tokio::test]
     async fn admission_notices_only_wake_subscribers_of_the_same_owner_and_session() {
         let observation = Arc::new(RunObservation::default());
-        let mut own = observation.subscribe(("owner".into(), "session".into()));
-        let mut foreign = observation.subscribe(("other".into(), "session".into()));
-        let mut unrelated = observation.subscribe(("owner".into(), "second".into()));
+        let mut own = observation.subscribe(("owner".into(), "session".into()), true);
+        let mut normal = observation.subscribe(("owner".into(), "session".into()), false);
+        let mut foreign = observation.subscribe(("other".into(), "session".into()), true);
+        let mut unrelated = observation.subscribe(("owner".into(), "second".into()), true);
         let notice = RunTreeNotice {
             user_id: "owner".into(),
             session_id: "session".into(),
@@ -585,6 +653,7 @@ mod tests {
         };
         observation.publish(notice.clone());
         assert_eq!(own.receiver.try_recv().unwrap(), notice);
+        assert_eq!(normal.receiver.try_recv().unwrap(), notice);
         let capacity = RunTreeNotice {
             run_id: None,
             confirmed: false,
@@ -594,6 +663,10 @@ mod tests {
         observation.publish(capacity.clone());
         assert_eq!(own.receiver.try_recv().unwrap(), capacity);
         assert!(matches!(
+            normal.receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
             foreign.receiver.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
@@ -601,20 +674,12 @@ mod tests {
             unrelated.receiver.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
-        drop((own, foreign, unrelated));
+        drop((own, normal, foreign, unrelated));
         assert!(observation.sessions.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn peer_stream_delivers_scoped_notice_and_reports_disconnect() {
-        struct Healthy;
-        #[async_trait::async_trait]
-        impl crate::HealthChecker for Healthy {
-            async fn database_healthy(&self) -> bool {
-                true
-            }
-        }
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url =
             reqwest::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
@@ -652,7 +717,7 @@ mod tests {
 
         let mut subscription = target
             .run_observation
-            .subscribe(("owner".into(), "session".into()));
+            .subscribe(("owner".into(), "session".into()), true);
         let cancel = CancellationToken::new();
         let peers = spawn_peer_delivery(&target, cancel.clone());
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -676,6 +741,20 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             notice
+        );
+        let capacity = RunTreeNotice {
+            run_id: None,
+            confirmed: false,
+            capacity_changed: true,
+            ..notice
+        };
+        admissions.send(capacity.clone()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), subscription.receiver.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            capacity
         );
 
         source_shutdown.cancel();
