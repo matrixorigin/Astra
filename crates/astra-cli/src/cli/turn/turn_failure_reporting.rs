@@ -442,7 +442,7 @@ mod tests {
         let (_sessions, _journal) = crate::tests::isolated_sessions_dir();
         let _credentials = crate::tests::isolate_credentials();
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        let mut ui = TuiUiAdapter::new(tx, Default::default(), "submission", None);
+        let mut ui = TuiUiAdapter::new(tx, Default::default(), "submission", None, None);
         let mut state = SessionState {
             session_id: Some("session-1".into()),
             ..SessionState::default()
@@ -472,7 +472,7 @@ mod tests {
         let (_sessions, _journal) = crate::tests::isolated_sessions_dir();
         let _credentials = crate::tests::isolate_credentials();
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let mut ui = TuiUiAdapter::new(tx, Default::default(), "submission", None);
+        let mut ui = TuiUiAdapter::new(tx, Default::default(), "submission", None, None);
         let mut state = SessionState::default();
         let raw = format!(
             "Bash reported success on this device.{}HTTP 405 · request-id-42",

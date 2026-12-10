@@ -1561,7 +1561,7 @@ fn release_work_start_submissions(
         return false;
     }
     if bottom_pane.composer.is_empty() {
-        queued_followup_submissions.extend(pending.drain(..).map(NextTurnSubmission::Interactive));
+        queued_followup_submissions.extend(pending.drain(..).map(NextTurnSubmission::interactive));
         return true;
     }
 
@@ -3441,7 +3441,7 @@ fn settle_followup_submissions(
         queued_followups.extend(
             unapplied_current_turn
                 .into_iter()
-                .map(NextTurnSubmission::Interactive),
+                .map(NextTurnSubmission::interactive),
         );
         queued_followups.append(post_output_current_turn);
         return None;
@@ -3451,7 +3451,7 @@ fn settle_followup_submissions(
     restored.extend(
         unapplied_current_turn
             .into_iter()
-            .map(NextTurnSubmission::Interactive),
+            .map(NextTurnSubmission::interactive),
     );
     restored.append(post_output_current_turn);
     (!restored.is_empty()).then_some(restored)
@@ -3478,7 +3478,15 @@ fn restore_queued_input(entries: VecDeque<NextTurnSubmission>, bottom_pane: &mut
     let mut interactive = Vec::new();
     for entry in entries {
         match entry {
-            NextTurnSubmission::Interactive(text) => interactive.push(text),
+            NextTurnSubmission::Interactive { text, scope } => match scope {
+                None => interactive.push(text),
+                Some(scope) => {
+                    if !interactive.is_empty() {
+                        bottom_pane.restore_inputs_into_composer(std::mem::take(&mut interactive));
+                    }
+                    bottom_pane.restore_scoped_input(text, scope);
+                }
+            },
             NextTurnSubmission::Guidance(intent) => {
                 bottom_pane.retain_returned_root_guidance(intent);
             }
@@ -3700,8 +3708,23 @@ fn consume_queued_handoff(
         return None;
     }
     let next = queue.pop_front()?;
+    if let NextTurnSubmission::Interactive {
+        scope: Some(scope), ..
+    } = &next
+        && !scope.permits_handoff(current_attachment.0, current_attachment.1)
+    {
+        queue.push_front(next);
+        restore_queued_input(std::mem::take(queue), bottom_pane);
+        chat_widget.commit_system(history_cell::system::SystemCell::info(
+            "The sign-in or Session changed. Unsent messages were kept for review.",
+        ));
+        return None;
+    }
     if let NextTurnSubmission::Guidance(intent) = &next
-        && !bottom_pane.can_restore_root_guidance(intent)
+        && (!bottom_pane.can_restore_root_guidance(intent)
+            || intent.root_scope().is_some_and(|scope| {
+                !scope.permits_handoff(current_attachment.0, current_attachment.1)
+            }))
     {
         queue.push_front(next);
         restore_queued_input(std::mem::take(queue), bottom_pane);
@@ -3784,7 +3807,7 @@ fn admit_idle_followup(
     if !submission_starts_conversation(text) || queued_followup_submissions.is_empty() {
         return false;
     }
-    queued_followup_submissions.push_back(NextTurnSubmission::Interactive(text.to_string()));
+    queued_followup_submissions.push_back(NextTurnSubmission::interactive(text.to_string()));
     true
 }
 
@@ -9550,6 +9573,8 @@ fn apply_restore_input_request(
             }]),
             bottom_pane,
         );
+    } else if let Some(scope) = &request.scope {
+        bottom_pane.restore_scoped_input(request.text.clone(), scope.clone());
     } else {
         bottom_pane.restore_into_composer(&request.text);
     }
@@ -11093,8 +11118,9 @@ pub(crate) async fn run_tui_session(
                         let runtime_notification_submission =
                             runtime_notification_event && runtime_notification_turn_pending;
                         let queued_replay = matches!(event, TuiEvent::QueuedSubmission(_));
-                        let (continuation, bottom_pane_action) = match event {
+                        let (continuation, bottom_pane_action, queued_owner) = match event {
                             TuiEvent::QueuedSubmission(context) => {
+                                let queued_context_owner = context.owner.clone();
                                 let mut gate = followup_release_gate(model_catalog_loading, background_reads.in_flight);
                                 gate.foreground_busy = !login_tasks.is_empty();
                                 let next = consume_queued_handoff(
@@ -11107,10 +11133,15 @@ pub(crate) async fn run_tui_session(
                                     continue;
                                 };
                                 match next {
-                                    NextTurnSubmission::Interactive(text) => (None, BottomPaneAction::SubmitInput(text)),
-                                    NextTurnSubmission::Guidance(intent) => (None, BottomPaneAction::SubmitInput(
-                                        intent.composer_text().into_owned())),
-                                    NextTurnSubmission::Conversation { target, content } => (Some(target), BottomPaneAction::SubmitInput(content)),
+                                    NextTurnSubmission::Interactive { text, scope } => (None, BottomPaneAction::SubmitInput(text), Some(scope.map_or(queued_context_owner.clone(), |scope| scope.owner()))),
+                                    NextTurnSubmission::Guidance(intent) => {
+                                        let owner = intent.root_scope().map_or(queued_context_owner, |scope| scope.owner());
+                                        (None, BottomPaneAction::SubmitInput(intent.composer_text().into_owned()), Some(owner))
+                                    },
+                                    NextTurnSubmission::Conversation { target, content } => {
+                                        let owner = target.0.owner.clone();
+                                        (Some(target), BottomPaneAction::SubmitInput(content), Some(owner))
+                                    },
                                 }
                             }
                             TuiEvent::Key(key, input_at) => {
@@ -11246,7 +11277,7 @@ pub(crate) async fn run_tui_session(
                         } else {
                             bottom_pane.handle_session_key_at(key, input_at, chat_widget.history())
                         };
-                                (None, bottom_pane_action)
+                                (None, bottom_pane_action, None)
                             }
                             _ => unreachable!("only submission events enter this branch"),
                         };
@@ -11892,7 +11923,7 @@ pub(crate) async fn run_tui_session(
                                     let turn_model_choice = state.model.clone();
                                     let turn_model_session = state.session_id.clone();
                                     let turn_model_epoch = state.session_attachment_epoch;
-                                    let turn_model_owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+                                    let turn_model_owner = queued_owner.unwrap_or_else(crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot);
                                     let mut staged_model: Option<NextModelSelection> = None;
                                     let mut pending_active_plan: Option<PendingActivePlan> = None;
                                     let mut applied_active_plan = false;
@@ -11970,6 +12001,7 @@ pub(crate) async fn run_tui_session(
                                             restore_input_queue.clone(),
                                             turn_submission_id.clone(),
                                             continuation.clone(),
+                                            Some(turn_scope.clone()),
                                         );
                                         // Authentication is part of the polled turn future, not
                                         // an await in the UI event handler. Slow refreshes therefore
@@ -13785,7 +13817,8 @@ pub(crate) async fn run_tui_session(
 
                                     drop(active_remote_run_id);
                                     let first_bound_session = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session).clone();
-                                    let same_turn_scope = turn_model_owner.is_current() && model_selection_attachment_matches(
+                                    let presented_owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+                                    let same_turn_scope = turn_model_owner == presented_owner && turn_model_owner.is_current() && model_selection_attachment_matches(
                                         turn_model_session.as_deref(), turn_model_epoch,
                                         state.session_id.as_deref(), state.session_attachment_epoch,
                                         first_bound_session.as_deref().unwrap_or(""),
@@ -13897,7 +13930,7 @@ pub(crate) async fn run_tui_session(
                                         turn_result,
                                         Ok(crate::cli::turn::turn_entry::InteractiveTurnOutcome::Completed(_))
                                     );
-                                    let should_start_followups = !guidance_handoff_blocked
+                                    let should_start_followups = same_turn_scope && !guidance_handoff_blocked
                                         && !bottom_pane.has_turn_guidance_needing_attention(&turn_submission_id)
                                         && should_start_queued_followups(
                                         turn_succeeded,
@@ -15906,7 +15939,7 @@ mod tests {
     fn interactive_queue<const N: usize>(items: [String; N]) -> VecDeque<NextTurnSubmission> {
         items
             .into_iter()
-            .map(NextTurnSubmission::Interactive)
+            .map(NextTurnSubmission::interactive)
             .collect()
     }
 
@@ -15914,7 +15947,7 @@ mod tests {
         items
             .into_iter()
             .map(|item| match item {
-                NextTurnSubmission::Interactive(text) => text,
+                NextTurnSubmission::Interactive { text, .. } => text,
                 NextTurnSubmission::Guidance(intent) => intent.composer_text().into_owned(),
                 NextTurnSubmission::Conversation { .. } => panic!("expected interactive custody"),
             })
@@ -15959,7 +15992,7 @@ mod tests {
                         target,
                         content: "instruction A".into()
                     },
-                    NextTurnSubmission::Interactive(later.into()),
+                    NextTurnSubmission::interactive(later.into()),
                 ])
             );
             assert!(pane.take_queued_next_turn_submissions().is_empty());
@@ -15996,7 +16029,7 @@ mod tests {
                 &mut armed,
                 followup_release_gate(false, 0)
             ),
-            Some(NextTurnSubmission::Interactive("first".into())),
+            Some(NextTurnSubmission::interactive("first".into())),
         );
         armed = true;
         assert_eq!(
@@ -16096,6 +16129,7 @@ mod tests {
             queue.clone(),
             "continuation-submission",
             Some(target.clone()),
+            None,
         );
         assert!(ui_adapter::ReplUiAdapter::restore_input(
             &mut adapter,
@@ -17290,6 +17324,7 @@ mod tests {
         let request = RestoreInputRequest {
             text: "rejected message".into(),
             continuation: None,
+            scope: None,
             session_id: Some("session-a".into()),
             submission_id: "submission-a".into(),
         };
@@ -17317,6 +17352,7 @@ mod tests {
         let stale = RestoreInputRequest {
             text: "stale session message".into(),
             continuation: None,
+            scope: None,
             session_id: Some("session-old".into()),
             submission_id: "submission-old".into(),
         };
@@ -17333,6 +17369,7 @@ mod tests {
         let later = RestoreInputRequest {
             text: "another rejected message".into(),
             continuation: None,
+            scope: None,
             session_id: Some("session-a".into()),
             submission_id: "submission-b".into(),
         };
@@ -17355,6 +17392,7 @@ mod tests {
         let request = RestoreInputRequest {
             text: "first message".into(),
             continuation: None,
+            scope: None,
             session_id: Some("server-assigned-session".into()),
             submission_id: "active-submission".into(),
         };
@@ -18252,7 +18290,7 @@ mod tests {
         merge_unsubmitted_guidance(&mut queued, pane.finish_turn_user_intents("turn"));
         assert_eq!(
             queued.pop_front(),
-            Some(NextTurnSubmission::Interactive("/session".into()))
+            Some(NextTurnSubmission::interactive("/session".into()))
         );
         assert!(
             matches!(queued.pop_front(), Some(NextTurnSubmission::Guidance(intent)) if intent.text == "later question")
@@ -20229,7 +20267,7 @@ mod tests {
         let action = pane.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
         assert!(queue_explicit_active_followup(&action, &mut pane));
         let mut queue = pane.take_queued_next_turn_submissions();
-        queue.push_back(NextTurnSubmission::Interactive("second".into()));
+        queue.push_back(NextTurnSubmission::interactive("second".into()));
         // A stale paste tail is consumed without creating a new draft.
         assert!(matches!(
             pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
@@ -20243,13 +20281,13 @@ mod tests {
         assert!(pane.composer.is_empty());
         assert_eq!(
             replay_one_for_test(&mut queue, &mut pane, &mut chat),
-            Some(NextTurnSubmission::Interactive("pasted request".into()))
+            Some(NextTurnSubmission::interactive("pasted request".into()))
         );
         assert!(pane.composer.is_empty());
         assert_eq!(queue, interactive_queue(["second".into()]));
         assert_eq!(
             replay_one_for_test(&mut queue, &mut pane, &mut chat),
-            Some(NextTurnSubmission::Interactive("second".into()))
+            Some(NextTurnSubmission::interactive("second".into()))
         );
         assert!(replay_one_for_test(&mut queue, &mut pane, &mut chat).is_none());
     }
@@ -20333,7 +20371,7 @@ mod tests {
             if case == "ready" {
                 assert_eq!(
                     result,
-                    Some(NextTurnSubmission::Interactive("accepted".into()))
+                    Some(NextTurnSubmission::interactive("accepted".into()))
                 );
                 assert!(queue.is_empty());
             } else {
@@ -20398,7 +20436,7 @@ mod tests {
             &mut armed,
             followup_release_gate(false, 0),
         );
-        assert_eq!(next, Some(NextTurnSubmission::Interactive("older".into())));
+        assert_eq!(next, Some(NextTurnSubmission::interactive("older".into())));
         assert_eq!(queue, interactive_queue(["new physical submission".into()]));
     }
 
@@ -20419,7 +20457,7 @@ mod tests {
         for raw in texts {
             assert_eq!(
                 replay_one_for_test(&mut queue, &mut pane, &mut chat),
-                Some(NextTurnSubmission::Interactive(raw.into()))
+                Some(NextTurnSubmission::interactive(raw.into()))
             );
         }
         assert!(queue.is_empty());
@@ -20476,7 +20514,7 @@ mod tests {
             turn_settlement_followup_handoff(&mut followups, &mut pane, &mut chat, false, 0,),
             QueuedFollowupHandoff::SubmitNext,
         );
-        let Some(NextTurnSubmission::Interactive(text)) =
+        let Some(NextTurnSubmission::Interactive { text, .. }) =
             replay_one_for_test(&mut followups, &mut pane, &mut chat)
         else {
             panic!("ready head must dispatch");
@@ -20943,7 +20981,7 @@ mod tests {
             turn_settlement_followup_handoff(&mut queued, &mut pane, &mut chat, false, 0,),
             QueuedFollowupHandoff::SubmitNext
         );
-        let Some(NextTurnSubmission::Interactive(replayed)) =
+        let Some(NextTurnSubmission::Interactive { text: replayed, .. }) =
             replay_one_for_test(&mut queued, &mut pane, &mut chat)
         else {
             panic!("ready head must dispatch");
@@ -23644,7 +23682,7 @@ mod tests {
                 .take_queued_next_turn_submissions()
                 .into_iter()
                 .collect::<Vec<_>>(),
-            vec![NextTurnSubmission::Interactive("queued follow-up".into())],
+            vec![NextTurnSubmission::interactive("queued follow-up".into())],
             "opening `/tasks` must leave the next-turn FIFO untouched"
         );
 
@@ -24853,10 +24891,10 @@ mod tests {
             let unsent = pane.finish_turn_user_intents("turn");
             let mut queue = pane.take_queued_next_turn_submissions();
             merge_unsubmitted_guidance(&mut queue, unsent);
-            assert_eq!(
+            assert!(matches!(
                 queue.pop_front(),
-                Some(NextTurnSubmission::Interactive("/session".into()))
-            );
+                Some(NextTurnSubmission::Interactive { text, scope: Some(_) }) if text == "/session"
+            ));
             state.set_session_id("session-b");
             let mut widget = chat_widget::ChatWidget::new("session-b");
             assert_eq!(
@@ -31621,7 +31659,8 @@ mod tests {
             let effective = slash_dispatch::parse_submission(raw).text();
             let queue: RestoreInputQueue = Arc::new(std::sync::Mutex::new(VecDeque::new()));
             let (tx, _rx) = tokio::sync::mpsc::channel(8);
-            let mut ui = ui_adapter::TuiUiAdapter::new(tx, queue.clone(), "escaped-submit", None);
+            let mut ui =
+                ui_adapter::TuiUiAdapter::new(tx, queue.clone(), "escaped-submit", None, None);
             let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
             let mut state = crate::cli::session::session_state::SessionState::default();
             let outcome = crate::cli::turn::turn_entry::handle_chat_input_with_ui(
@@ -31757,7 +31796,7 @@ mod tests {
                     SubmissionProjection::Conversation(&expected)
                 );
             }
-            let queued = VecDeque::from([NextTurnSubmission::Interactive(raw.to_string())]);
+            let queued = VecDeque::from([NextTurnSubmission::interactive(raw.to_string())]);
             assert_eq!(queued.front().unwrap().text(), raw, "queue keeps raw input");
             let mut widget = chat_widget::ChatWidget::new(String::new());
             commit_submission_projection(&mut widget, raw);

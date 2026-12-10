@@ -530,6 +530,10 @@ queued until admission, cancellation, or a non-retryable failure. Stopping the
 wait returns it to the composer. A 401 refreshes only the owner bound to the
 rejected bearer. Proven temporary credential and Run-tree failures keep the
 message queued. Native credential rotation uses its existing durable intent.
+Messages queued during an active turn retain that turn's login and Session
+through handoff. If either changes, unsent input is kept for review instead of
+being automatically sent under the replacement authority. A confirmed token
+rotation for the same login continues normally.
 Legacy credentials record the same uncertainty in their existing credential
 file and coordinate refresh across updated processes that share that file. A
 stalled legacy refresh has a bounded HTTP deadline. If its outcome cannot be

@@ -573,6 +573,9 @@ pub(crate) fn try_presented_owner_auth_snapshot()
 fn remember_legacy_binding(snapshot: &CliOwnerAuthSnapshot) {
     // Keep the already-bound login available while a different process holds
     // the credential lock. Effects still revalidate the store.
+    let Some(binding) = &snapshot.legacy_binding else {
+        return;
+    };
     let mut current = match CLI_PROFILE_IDENTITY.write() {
         Ok(current) => current,
         Err(poisoned) => poisoned.into_inner(),
@@ -580,12 +583,9 @@ fn remember_legacy_binding(snapshot: &CliOwnerAuthSnapshot) {
     if let Some(identity) = current.as_mut()
         && snapshot.profile_name.as_deref() == Some(identity.profile_name.as_str())
         && snapshot.server_account_id == identity.account_id
-        && snapshot
-            .legacy_binding
-            .as_ref()
-            .is_none_or(|binding| binding.is_active())
+        && binding.is_active()
     {
-        identity.legacy_binding = snapshot.legacy_binding.clone();
+        identity.legacy_binding = Some(binding.clone());
     }
 }
 
@@ -1673,6 +1673,46 @@ mod tests {
             snapshot.legacy_binding.as_ref().unwrap()
         ));
         assert!(super::try_presented_owner_auth_snapshot().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[serial_test::serial]
+    #[test]
+    fn stale_unbound_snapshot_cannot_clear_a_new_login_binding() {
+        use fs2::FileExt;
+
+        let _credentials = crate::tests::isolate_credentials();
+        let _env = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let _identity = install_cli_profile_identity_for_test("default", Some("owner")).unwrap();
+        let stale = super::cli_owner_auth_snapshot();
+        assert!(stale.legacy_binding.is_none());
+        crate::cli::auth_flow::save_profile_auth_tokens(
+            Some("default"),
+            "user",
+            &crate::cli::auth_flow::AuthTokenPayload {
+                user_id: "owner".into(),
+                access_token: "fresh-access".into(),
+                refresh_token: "fresh-refresh".into(),
+            },
+        )
+        .unwrap();
+        let current = super::cli_owner_auth_snapshot();
+        super::remember_legacy_binding(&stale);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(super::credential_store().path().with_extension("json.lock"))
+            .unwrap();
+        FileExt::lock_exclusive(&file).unwrap();
+        let during_lock = super::cli_owner_auth_snapshot();
+        drop(file);
+        assert!(std::sync::Arc::ptr_eq(
+            current.legacy_binding.as_ref().unwrap(),
+            during_lock
+                .legacy_binding
+                .as_ref()
+                .expect("stale unbound snapshot cleared the new login")
+        ));
     }
 
     #[serial_test::serial]

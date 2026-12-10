@@ -1528,7 +1528,7 @@ mod tests {
             let restored =
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
             let (ui_tx, mut ui_rx) = tokio::sync::mpsc::channel(16);
-            let mut ui = TuiUiAdapter::new(ui_tx, restored.clone(), "queued-auth", None);
+            let mut ui = TuiUiAdapter::new(ui_tx, restored.clone(), "queued-auth", None, None);
             let mut dispatch = TurnDispatch {
                 ctx: &ctx,
                 line: "follow-up",
@@ -1871,7 +1871,13 @@ mod tests {
         let restore_queue =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         let (ui_tx, mut ui_rx) = tokio::sync::mpsc::channel(16);
-        let mut ui = TuiUiAdapter::new(ui_tx, restore_queue.clone(), "queued-submission", None);
+        let mut ui = TuiUiAdapter::new(
+            ui_tx,
+            restore_queue.clone(),
+            "queued-submission",
+            None,
+            None,
+        );
         let mut dispatch = TurnDispatch {
             ctx: &context,
             line: "follow-up",

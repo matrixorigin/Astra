@@ -3315,6 +3315,84 @@ async fn queued_followup_survives_a_rotation_in_another_process() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_followup_stays_with_the_original_login() {
+    use astra_cli::cli::mock_llm::MockLlmServer;
+
+    let _journey = pty_journey_lock().lock().await;
+    for replace_login in [false, true] {
+        let mock = MockLlmServer::start_with_held_slow_response(axum::Router::new())
+            .await
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        seed_trusted_workspace(home.path());
+        seed_account(home.path());
+        let store = astra_credentials::CredentialStore::with_path(
+            home.path().join(".astra/credentials.json"),
+        );
+        store
+            .mutate(|credentials| {
+                credentials
+                    .profiles
+                    .get_mut("pty-journey")
+                    .unwrap()
+                    .auth_generation = Some("original-login".into());
+            })
+            .unwrap();
+        let mut astra =
+            PtyAstra::spawn_with_config(home.path(), &mock.base_url, "mock-model", "", &[]);
+        astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+        astra.paste_and_submit("original task");
+        let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+        while mock.received_requests().is_empty() {
+            assert!(Instant::now() < deadline, "original task did not start");
+            astra.receive(Duration::from_millis(25));
+            tokio::task::yield_now().await;
+        }
+        astra.write(b"\x1b[200~queued private follow-up\x1b[201~\x11");
+        astra.wait_for("queued private follow-up", UI_TRANSITION_TIMEOUT);
+        store
+            .mutate(|credentials| {
+                let profile = credentials.profiles.get_mut("pty-journey").unwrap();
+                profile.access_token = Some("changed-access".into());
+                if replace_login {
+                    profile.auth_generation = Some("replacement-login".into());
+                }
+            })
+            .unwrap();
+        mock.release_held_response();
+        if replace_login {
+            astra.wait_for_screen("retained follow-up", UI_TRANSITION_TIMEOUT, |screen| {
+                screen
+                    .lines()
+                    .any(|line| line.contains("│› queued private follow-up"))
+            });
+            assert_eq!(
+                mock.received_requests().len(),
+                1,
+                "queued follow-up was sent under a different login"
+            );
+        } else {
+            let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+            while mock.received_requests().len() < 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "same-login rotation blocked the queued message\n{}",
+                    astra.screen_diagnostic()
+                );
+                astra.receive(Duration::from_millis(25));
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                mock.received_requests()[1]["message"],
+                "queued private follow-up"
+            );
+        }
+        astra.signal(nix::sys::signal::Signal::SIGHUP);
+        assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn busy_followup_keeps_previous_run_controls_available() {
     use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
 
