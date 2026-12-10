@@ -503,6 +503,8 @@ struct ServerState {
     tool_result_retries: Arc<AtomicU32>,
     completed_fanout_children: Arc<AtomicU8>,
     disconnected_run_finished: Arc<AtomicBool>,
+    omit_disconnected_run_once: Arc<AtomicBool>,
+    run_tree_reads: Arc<AtomicU32>,
     cancellation_requests: Arc<Mutex<Vec<String>>>,
     completed_slow_runs: Arc<Mutex<Vec<String>>>,
     callback_ready: Arc<tokio::sync::Notify>,
@@ -1352,7 +1354,11 @@ fn orchestration_snapshot(
     };
     if state.scenario == MockScenario::DisconnectThenBusyThenComplete {
         let finished = state.disconnected_run_finished.load(Ordering::Acquire);
-        return Ok(SessionRunTreeSnapshot {
+        let omit = !finished
+            && state
+                .omit_disconnected_run_once
+                .swap(false, Ordering::AcqRel);
+        let mut snapshot = SessionRunTreeSnapshot {
             schema_version: SESSION_RUN_TREE_SCHEMA_VERSION,
             session_id: "mock-session".into(),
             snapshot_revision: format!("disconnected:{finished}"),
@@ -1385,7 +1391,13 @@ fn orchestration_snapshot(
                 created_at: "2026-10-04T00:00:00Z".into(),
                 updated_at: "2026-10-04T00:00:01Z".into(),
             }],
-        });
+        };
+        if omit {
+            snapshot.snapshot_revision = "disconnected:partial".into();
+            snapshot.truncated = true;
+            snapshot.runs.clear();
+        }
+        return Ok(snapshot);
     }
     let (root, count) = match state.scenario {
         MockScenario::AgentThenComplete => ("mock-run-agent-root", 1),
@@ -1471,6 +1483,7 @@ async fn handle_run_tree(
     if session_id != "mock-session" {
         return Err(StatusCode::NOT_FOUND);
     }
+    state.run_tree_reads.fetch_add(1, Ordering::AcqRel);
     orchestration_snapshot(&state).map(axum::Json)
 }
 
@@ -1679,6 +1692,8 @@ pub struct MockLlmServer {
     tool_result_retries: Arc<AtomicU32>,
     completed_fanout_children: Arc<AtomicU8>,
     disconnected_run_finished: Arc<AtomicBool>,
+    omit_disconnected_run_once: Arc<AtomicBool>,
+    run_tree_reads: Arc<AtomicU32>,
     cancellation_requests: Arc<Mutex<Vec<String>>>,
     held_response_release: Option<Arc<tokio::sync::Notify>>,
     held_binding_release: Option<Arc<tokio::sync::Notify>>,
@@ -1761,6 +1776,8 @@ impl MockLlmServer {
         let tool_result_retries = Arc::new(AtomicU32::new(0));
         let completed_fanout_children = Arc::new(AtomicU8::new(0));
         let disconnected_run_finished = Arc::new(AtomicBool::new(false));
+        let omit_disconnected_run_once = Arc::new(AtomicBool::new(false));
+        let run_tree_reads = Arc::new(AtomicU32::new(0));
         let cancellation_requests = Arc::new(Mutex::new(Vec::new()));
         let held_response_release = hold_response.then(|| Arc::new(tokio::sync::Notify::new()));
         let held_binding_release = hold_binding.then(|| Arc::new(tokio::sync::Notify::new()));
@@ -1776,6 +1793,8 @@ impl MockLlmServer {
             tool_result_retries: tool_result_retries.clone(),
             completed_fanout_children: completed_fanout_children.clone(),
             disconnected_run_finished: disconnected_run_finished.clone(),
+            omit_disconnected_run_once: omit_disconnected_run_once.clone(),
+            run_tree_reads: run_tree_reads.clone(),
             cancellation_requests: cancellation_requests.clone(),
             completed_slow_runs: Arc::new(Mutex::new(Vec::new())),
             callback_ready: Arc::new(tokio::sync::Notify::new()),
@@ -1828,6 +1847,8 @@ impl MockLlmServer {
             tool_result_retries,
             completed_fanout_children,
             disconnected_run_finished,
+            omit_disconnected_run_once,
+            run_tree_reads,
             cancellation_requests,
             held_response_release,
             held_binding_release,
@@ -1849,6 +1870,17 @@ impl MockLlmServer {
     pub fn finish_disconnected_run(&self) {
         self.disconnected_run_finished
             .store(true, Ordering::Release);
+    }
+
+    /// Return a partial Run tree once, without changing Server admission.
+    pub fn omit_disconnected_run_from_next_snapshot(&self) {
+        self.omit_disconnected_run_once
+            .store(true, Ordering::Release);
+    }
+
+    /// Number of Run-tree requests observed by the mock Server.
+    pub fn run_tree_read_count(&self) -> u32 {
+        self.run_tree_reads.load(Ordering::Acquire)
     }
 
     /// Publish the fixture's first two slot results at an explicit test boundary.

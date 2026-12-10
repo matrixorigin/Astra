@@ -162,8 +162,9 @@ pub(crate) struct TurnContext<'a> {
     )>,
 }
 
-/// A read-only wake hint. The server remains the admission authority.
+/// Wake and observe the existing session projection; the Server owns admission.
 pub(crate) trait SessionRunObserver: Send + Sync {
+    fn notify_busy(&self, session_id: &str);
     fn retry_hint_after(&self, session_id: &str, after: Instant) -> bool;
 }
 
@@ -629,13 +630,6 @@ pub(crate) async fn handle_chat_input_with_ui(
         },
     })
     .await;
-    if let Some(run_control) = &local_run_control {
-        // The stream runner releases the active slot at transport close. Put
-        // the same provider back for auth/session retries and for facts that
-        // arrive during slower post-stream settlement.
-        *astra_core::sync_poison::recover_mutex_lock(&state.active_turn_local_run_control) =
-            Some(run_control.clone());
-    }
     let turn_usage_sink = std::sync::Arc::new(std::sync::Mutex::new(None));
     let mut dispatch = TurnDispatch {
         ctx: &ctx,
@@ -803,10 +797,6 @@ pub(crate) async fn handle_runtime_notifications_with_ui(
         },
     })
     .await;
-    if let Some(run_control) = &local_run_control {
-        *astra_core::sync_poison::recover_mutex_lock(&state.active_turn_local_run_control) =
-            Some(run_control.clone());
-    }
     let turn_usage_sink = std::sync::Arc::new(std::sync::Mutex::new(None));
     let mut dispatch = TurnDispatch {
         ctx: &ctx,

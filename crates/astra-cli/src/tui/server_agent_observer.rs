@@ -162,17 +162,17 @@ impl ServerAgentObserver {
 
     /// An explicit user refresh may bypass the current backoff.
     pub(crate) fn request_refresh(&self) -> bool {
-        self.schedule_refresh(true)
+        self.schedule_refresh(true, None)
     }
 
     /// Live hints are coalesced and retain the existing read/backoff limits.
     pub(crate) fn notify_refresh(&self) -> bool {
-        self.schedule_refresh(false)
+        self.schedule_refresh(false, None)
     }
 
-    fn schedule_refresh(&self, explicit: bool) -> bool {
+    fn schedule_refresh(&self, explicit: bool, session_id: Option<&str>) -> bool {
         let mut state = lock_state(&self.inner, "schedule_refresh");
-        if state.session_id.is_empty() {
+        if state.session_id.is_empty() || session_id.is_some_and(|id| id != state.session_id) {
             return false;
         }
         // A hint can follow the read's database snapshot. Keep the read,
@@ -302,6 +302,10 @@ impl Drop for ServerAgentObserver {
 }
 
 impl crate::cli::turn::turn_entry::SessionRunObserver for ServerAgentObserver {
+    fn notify_busy(&self, session_id: &str) {
+        self.schedule_refresh(false, Some(session_id));
+    }
+
     fn retry_hint_after(&self, session_id: &str, after: Instant) -> bool {
         let state = lock_state(&self.inner, "busy_retry_hint");
         let projection = &state.projection;
@@ -817,6 +821,33 @@ mod tests {
     }
 
     #[test]
+    fn busy_rejection_coalesces_a_fresh_read_for_the_bound_session() {
+        use crate::cli::turn::turn_entry::SessionRunObserver;
+
+        let observer = observer("session-1");
+        let mut tree = snapshot("session-1", "quiet");
+        tree.runs[0].status = SessionRunLifecycleStatus::Completed;
+        {
+            let mut state = lock_state(&observer.inner, "test");
+            state.notice_stream_ready = true;
+            state.projection.truth_state = ServerAgentTruthState::Confirmed;
+            state.projection.snapshot = Some(tree);
+            assert_eq!(refresh_interval(&state, None), COVERED_QUIET_POLL_INTERVAL);
+        }
+
+        observer.notify_busy("other-session");
+        assert!(!lock_state(&observer.inner, "test").refresh_pending);
+        observer.notify_busy("session-1");
+        observer.notify_busy("session-1");
+        let mut state = lock_state(&observer.inner, "test");
+        assert!(state.refresh_pending);
+        assert_eq!(state.projection.truth_state, ServerAgentTruthState::Stale);
+        assert_eq!(refresh_interval(&state, None), ACTIVE_POLL_INTERVAL);
+        state.consecutive_failures = 4;
+        assert_eq!(refresh_interval(&state, None), Duration::from_secs(8));
+    }
+
+    #[test]
     fn recovery_ignores_an_in_flight_read_started_before_rejection() {
         use crate::cli::turn::turn_entry::SessionRunObserver;
 
@@ -831,7 +862,9 @@ mod tests {
         };
 
         // Completion after the rejection is insufficient if the read was
-        // already in flight; it may have observed the previous state.
+        // already in flight; the busy wake must schedule another read.
+        lock_state(&observer.inner, "test").request_in_flight = true;
+        observer.notify_busy("session-1");
         apply_fetch_result(
             &observer.inner,
             0,
@@ -839,8 +872,11 @@ mod tests {
             Ok(success(after - Duration::from_secs(1))),
         );
         assert!(!observer.retry_hint_after("session-1", after));
+        assert!(lock_state(&observer.inner, "test").refresh_pending);
 
-        // An unchanged revision still records that a fresh read occurred.
+        // Starting the coalesced refresh clears the pending flag. An
+        // unchanged revision still records that a fresh read occurred.
+        lock_state(&observer.inner, "test").refresh_pending = false;
         apply_fetch_result(&observer.inner, 0, "session-1", Ok(success(after)));
         assert!(observer.retry_hint_after("session-1", after));
     }

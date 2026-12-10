@@ -55,6 +55,13 @@ pub(crate) async fn settle_turn_attempt(
                         return Ok(TurnSettlementOutcome::NotStarted);
                     }
                     let after = std::time::Instant::now();
+                    if !state
+                        .tui_cancel_token
+                        .as_ref()
+                        .is_some_and(|token| token.is_cancelled())
+                    {
+                        observer.notify_busy(dispatch.session_id);
+                    }
                     if busy_retries == 0 {
                         dispatch.ui.show_info(
                             "The session is busy. Your message is queued; Astra will retry when the session appears available. Ctrl+C stops waiting; Ctrl+G opens tasks.",
@@ -539,6 +546,7 @@ mod tests {
     struct TestRunObserver {
         session_id: String,
         last_quiet_read: std::sync::Mutex<Option<Instant>>,
+        busy_notifications: AtomicUsize,
     }
 
     impl Default for TestRunObserver {
@@ -546,6 +554,7 @@ mod tests {
             Self {
                 session_id: "session-1".into(),
                 last_quiet_read: std::sync::Mutex::new(None),
+                busy_notifications: AtomicUsize::new(0),
             }
         }
     }
@@ -557,6 +566,12 @@ mod tests {
     }
 
     impl SessionRunObserver for TestRunObserver {
+        fn notify_busy(&self, session_id: &str) {
+            if session_id == self.session_id {
+                self.busy_notifications.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
         fn retry_hint_after(&self, session_id: &str, after: Instant) -> bool {
             session_id == self.session_id.as_str()
                 && self
@@ -725,7 +740,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn disconnected_stream_then_busy_followup_waits_and_sends_once() {
+    async fn disconnected_stream_then_busy_retries_preserve_control_and_notifications() {
         use crate::cli::mock_llm::{MockLlmServer, MockScenario};
         use crate::cli::turn::turn_entry::{
             ChatInput, InteractiveTurnOutcome, handle_chat_input_with_ui,
@@ -780,21 +795,55 @@ mod tests {
         .unwrap();
         assert!(matches!(first, InteractiveTurnOutcome::Failed(_)));
         assert_eq!(server.received_requests().len(), 1);
+        assert!(
+            state
+                .active_turn_local_run_control
+                .lock()
+                .unwrap()
+                .is_none()
+        );
         state.tui_stream_event_tx = Some(stream_tx);
+        let turn_control = super::super::local_run_control::LocalRunControl::shared();
+        *state.active_turn_local_run_control.lock().unwrap() = Some(turn_control.clone());
+        let active_control = state.active_turn_local_run_control.clone();
 
         let release = async {
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                while server.received_requests().len() < 2 {
+                while observer.busy_notifications.load(Ordering::SeqCst) < 1 {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             })
             .await
             .expect("the follow-up reaches admission");
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             assert_eq!(
                 server.received_requests().len(),
                 2,
                 "busy input must wait before retry"
+            );
+            turn_control
+                .accept_runtime_notification("background task finished")
+                .unwrap();
+            // A quiet snapshot is only a hint: the Server can still reject
+            // this retry because the tree is partial or admission raced it.
+            observer.observe_quiet();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while observer.busy_notifications.load(Ordering::SeqCst) < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the second busy rejection enters a fresh wait");
+            assert_eq!(server.received_requests().len(), 3);
+            assert!(
+                active_control
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|current| std::sync::Arc::ptr_eq(current, &turn_control))
+            );
+            assert!(
+                turn_control.admitted_auth().borrow().is_none(),
+                "a rejected attempt must not bind TUI controls to a nonexistent Run"
             );
             server.finish_disconnected_run();
             observer.observe_quiet();
@@ -816,10 +865,18 @@ mod tests {
             ui.errors
         );
         let requests = server.received_requests();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         assert_eq!(requests[0]["message"], "original task");
         assert_eq!(requests[1]["message"], "follow-up");
         assert_eq!(requests[2]["message"], "follow-up");
+        assert_eq!(requests[3]["message"], "follow-up");
+        for request in &requests[2..] {
+            assert!(
+                request.to_string().contains("background task finished"),
+                "the accepted retry must retain facts sent to a rejected attempt"
+            );
+        }
+        assert!(turn_control.take_pending_runtime_notifications().is_empty());
         assert!(server.cancellation_requests().is_empty());
         assert!(ui.restored_inputs.is_empty());
     }

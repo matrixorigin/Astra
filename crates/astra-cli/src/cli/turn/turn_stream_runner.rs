@@ -88,12 +88,23 @@ pub(crate) async fn execute_stream_turn(request: TurnExecutionRequest<'_>) -> Tu
             },
         }));
     }
-    let prepared = prepare_turn_stream_state(state).await;
+    let mut prepared = prepare_turn_stream_state(state).await;
+    // A preinstalled control belongs to the outer turn, including retries and
+    // settlement. The stream must release only a control that it installed.
+    let stream_owns_control = {
+        let mut control =
+            astra_core::sync_poison::recover_mutex_lock(&state.active_turn_local_run_control);
+        if let Some(existing) = control.as_ref() {
+            prepared.run_control = existing.clone();
+            false
+        } else {
+            *control = Some(prepared.run_control.clone());
+            true
+        }
+    };
     prepared.run_control.publish_admitted_auth(
         crate::cli::session::session_runtime::AdmittedAuth::new(input.token, auth_owner.clone()),
     );
-    *astra_core::sync_poison::recover_mutex_lock(&state.active_turn_local_run_control) =
-        Some(prepared.run_control.clone());
     let mut params = build_turn_stream_params(state, input, &prepared);
     params.auth_owner = auth_owner.clone();
     let (result, was_user_cancel) = await_stream_with_interrupts(
@@ -116,7 +127,16 @@ pub(crate) async fn execute_stream_turn(request: TurnExecutionRequest<'_>) -> Tu
     {
         state.tui_stream_event_tx = None;
     }
-    *astra_core::sync_poison::recover_mutex_lock(&state.active_turn_local_run_control) = None;
+    if stream_owns_control {
+        let mut control =
+            astra_core::sync_poison::recover_mutex_lock(&state.active_turn_local_run_control);
+        if control
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &prepared.run_control))
+        {
+            *control = None;
+        }
+    }
 
     match result {
         result if was_user_cancel => TurnAttempt::Interrupted(Box::new(result)),

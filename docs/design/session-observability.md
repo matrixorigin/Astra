@@ -504,9 +504,11 @@ failure and retains its local exclusion until its own authority settles.
 
 When the Server definitively rejects a new TUI message because a Run or a
 transient writer still owns the Session, the TUI holds that unadmitted message in
-memory while its existing Session observer refreshes on its existing schedule.
-A subsequent read with no visible blocking Run can trigger a retry; the Server
-still decides admission. A second confirmed busy rejection remains queued for a
+memory and signals its existing Session observer to refresh. This coalesced wake
+uses the observer's normal rate limit and backoff; it may trigger an additional
+read but adds no separate polling path. A subsequent read with no visible
+blocking Run can trigger a retry; the Server still decides admission. A second
+confirmed busy rejection remains queued for a
 fresh observation, with at most two retries in total. Persistent or
 intervention-requiring blockers return the input for review. Stopping the wait
 returns it to the composer. This path neither cancels the earlier Run nor

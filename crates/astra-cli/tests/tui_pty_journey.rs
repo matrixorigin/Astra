@@ -2992,6 +2992,26 @@ async fn busy_followup_keeps_previous_run_controls_available() {
     astra.paste_and_submit("follow-up");
     astra.wait_for("The session is busy", UI_TRANSITION_TIMEOUT);
 
+    // A partial tree may wake a speculative retry even though admission is
+    // still busy. Exercise controls after that second rejection as well.
+    mock.omit_disconnected_run_from_next_snapshot();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while mock.received_requests().len() < 3 {
+        assert!(Instant::now() < deadline, "the first retry was not sent");
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+    let reads = mock.run_tree_read_count();
+    let refresh_deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+    while mock.run_tree_read_count() == reads {
+        assert!(
+            Instant::now() < refresh_deadline,
+            "the second busy wait did not refresh"
+        );
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+
     astra.write(&[0x07]); // Ctrl+G opens the existing Run's workbench.
     astra.wait_for("Agent runs", UI_TRANSITION_TIMEOUT);
     astra.wait_for("X stop", UI_TRANSITION_TIMEOUT);
@@ -3014,9 +3034,10 @@ async fn busy_followup_keeps_previous_run_controls_available() {
         Duration::from_secs(25),
     );
     let requests = mock.received_requests();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     assert_eq!(requests[1]["message"], "follow-up");
     assert_eq!(requests[2]["message"], "follow-up");
+    assert_eq!(requests[3]["message"], "follow-up");
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
