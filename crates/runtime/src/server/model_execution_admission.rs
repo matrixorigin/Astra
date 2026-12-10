@@ -11,6 +11,219 @@ use axum::{Json, http::StatusCode};
 
 use crate::error_response_coded;
 
+const MAX_IMAGE_PARTS: usize = 4;
+const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+fn image_part_error(
+    message: &'static str,
+    code: &'static str,
+) -> (StatusCode, Json<ErrorResponse>) {
+    error_response_coded(StatusCode::BAD_REQUEST, message, code)
+}
+
+fn normalized_image_part(
+    part: &serde_json::Value,
+) -> Result<serde_json::Value, (StatusCode, Json<ErrorResponse>)> {
+    use base64::Engine as _;
+
+    let object = part
+        .as_object()
+        .ok_or_else(|| image_part_error("image part must be an object", "invalid_image_part"))?;
+    if object.len() != 2
+        || object.get("type").and_then(serde_json::Value::as_str) != Some("image_url")
+    {
+        return Err(image_part_error(
+            "unsupported image content part",
+            "invalid_image_part",
+        ));
+    }
+    let image = object
+        .get("image_url")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| image_part_error("image_url must be an object", "invalid_image_part"))?;
+    if image.len() != 1 {
+        return Err(image_part_error(
+            "image_url only supports a data url",
+            "invalid_image_part",
+        ));
+    }
+    let url = image
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| image_part_error("image_url.url must be a string", "invalid_image_part"))?;
+    let (metadata, payload) = url.split_once(',').ok_or_else(|| {
+        image_part_error("image must use a base64 data url", "invalid_image_part")
+    })?;
+    let mime = metadata
+        .strip_prefix("data:")
+        .and_then(|value| value.strip_suffix(";base64"))
+        .filter(|mime| {
+            matches!(
+                *mime,
+                "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+            )
+        })
+        .ok_or_else(|| image_part_error("unsupported image media type", "invalid_image_part"))?;
+    // Bound the encoded input before allocating a decoded image buffer.
+    if payload.is_empty() || payload.len() > (MAX_IMAGE_BYTES.div_ceil(3) * 4) + 4 {
+        return Err(image_part_error(
+            "image exceeds the 4 MiB limit",
+            "image_too_large",
+        ));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map_err(|_| image_part_error("image contains invalid base64", "invalid_image_part"))?;
+    if bytes.is_empty() {
+        return Err(image_part_error(
+            "image must not be empty",
+            "invalid_image_part",
+        ));
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(image_part_error(
+            "image exceeds the 4 MiB limit",
+            "image_too_large",
+        ));
+    }
+    Ok(serde_json::json!({
+        "type": "image_url",
+        "image_url": {"url": format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))}
+    }))
+}
+
+/// Build the initial provider-compatible user content without changing the
+/// established behavior of non-image request parts.
+pub(crate) fn initial_user_content(
+    message: &str,
+    parts: &[serde_json::Value],
+    execution: Option<&AdmittedModelExecution>,
+) -> Result<serde_json::Value, (StatusCode, Json<ErrorResponse>)> {
+    let mut images = parts
+        .iter()
+        .filter(|part| part.get("type").and_then(serde_json::Value::as_str) == Some("image_url"))
+        .map(normalized_image_part)
+        .collect::<Result<Vec<_>, _>>()?;
+    if images.is_empty() {
+        return Ok(serde_json::Value::String(message.to_owned()));
+    }
+    if !execution.is_some_and(|execution| execution.supports_image_input) {
+        return Err(image_part_error(
+            "the selected model does not support image input",
+            "model_input_modality_unsupported",
+        ));
+    }
+    if images.len() > MAX_IMAGE_PARTS {
+        return Err(image_part_error(
+            "at most 4 images are allowed",
+            "too_many_images",
+        ));
+    }
+    let mut content = Vec::with_capacity(images.len() + usize::from(!message.is_empty()));
+    if !message.is_empty() {
+        content.push(serde_json::json!({"type": "text", "text": message}));
+    }
+    content.append(&mut images);
+    Ok(serde_json::Value::Array(content))
+}
+
+#[cfg(test)]
+mod image_part_tests {
+    use super::initial_user_content;
+    use base64::Engine as _;
+    use serde_json::json;
+
+    fn execution(supports_image_input: bool) -> astra_services::AdmittedModelExecution {
+        astra_services::AdmittedModelExecution {
+            supports_image_input,
+            usage_attestation: None,
+            inference_protocol: None,
+            responses_reasoning_history: None,
+            response_scope: None,
+            subscription: None,
+            admitted_at: std::time::Instant::now(),
+            price_snapshot: None,
+            offering_id: "offering".into(),
+            source_identity: None,
+            access_kind: astra_services::ModelAccessKind::AstraCloud,
+            execution_placement: astra_services::ModelExecutionPlacement::Server,
+            model_name: "model".into(),
+            wire_model_name: None,
+            api_key: String::new(),
+            base_url: String::new(),
+            provider: "openai".into(),
+            cache_capability: None,
+            thinking_capability: None,
+            fixed_temperature: None,
+            supported_reasoning_efforts: None,
+            thinking_protocol: None,
+            request_body_overrides: None,
+            context_window: None,
+            max_completion_tokens: None,
+            header_overrides: Default::default(),
+            completions_url_override: None,
+            request_timeout_ms: None,
+        }
+    }
+
+    fn image() -> serde_json::Value {
+        let payload = base64::engine::general_purpose::STANDARD.encode([0x89, 0x50, 0x4e, 0x47]);
+        json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{payload}")}})
+    }
+
+    #[test]
+    fn multimodal_message_contains_text_and_image_parts() {
+        let content =
+            initial_user_content("read this", &[image()], Some(&execution(true))).unwrap();
+        assert_eq!(content[0], json!({"type":"text","text":"read this"}));
+        assert_eq!(content[1]["type"], "image_url");
+        assert!(
+            content[1]
+                .pointer("/image_url/url")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+    }
+
+    #[test]
+    fn image_only_message_does_not_invent_a_text_part() {
+        let content = initial_user_content("", &[image()], Some(&execution(true))).unwrap();
+        assert_eq!(content.as_array().unwrap().len(), 1);
+        assert_eq!(content[0]["type"], "image_url");
+    }
+
+    #[test]
+    fn text_model_and_invalid_images_fail_before_provider_dispatch() {
+        let unsupported =
+            initial_user_content("", &[image()], Some(&execution(false))).unwrap_err();
+        assert_eq!(unsupported.0, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            unsupported.1.0.error_code.as_deref(),
+            Some("model_input_modality_unsupported")
+        );
+        let invalid = initial_user_content(
+            "",
+            &[json!({"type":"image_url","image_url":{"url":"https://example.com/a.png"}})],
+            Some(&execution(true)),
+        )
+        .unwrap_err();
+        assert_eq!(
+            invalid.1.0.error_code.as_deref(),
+            Some("invalid_image_part")
+        );
+    }
+
+    #[test]
+    fn non_image_parts_and_plain_text_keep_the_legacy_shape() {
+        let content =
+            initial_user_content("plain", &[json!({"type":"text","text":"ignored"})], None)
+                .unwrap();
+        assert_eq!(content, json!("plain"));
+    }
+}
+
 /// Resolve the baseline before any model-dependent prompt construction.
 pub(crate) async fn admit_auto_model_request(
     service: &Arc<dyn ModelService>,

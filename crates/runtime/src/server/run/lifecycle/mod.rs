@@ -5030,6 +5030,7 @@ impl LoopExecutionFacts {
     /// it must never call this initializer to replace consumed execution state.
     fn initial(
         message: String,
+        content: serde_json::Value,
         user_intent: String,
         turn_intent: Option<astra_config::user_profile::TurnIntent>,
         task_profile: astra_turn_core::chat_turn_heuristics::TaskExecutionProfile,
@@ -5047,7 +5048,7 @@ impl LoopExecutionFacts {
         let max_turns = agentic_turn_budget.initial_turns;
         Self {
             turn_event_buffer: None,
-            messages: vec![json!({"role": "user", "content": message})],
+            messages: vec![json!({"role": "user", "content": content})],
             tool_ledger_receipt: Default::default(),
             max_turns,
             remaining_turns: max_turns,
@@ -12685,6 +12686,11 @@ impl AgenticRunLifecycleService {
         };
 
         let prompt_user_message = request.message.trim().to_string();
+        let prompt_user_content = crate::server::model_execution_admission::initial_user_content(
+            &prompt_user_message,
+            &request.parts,
+            request.admitted_model_execution.as_ref(),
+        )?;
         let prompt_user_intent = request
             .user_intent
             .as_deref()
@@ -12794,6 +12800,7 @@ impl AgenticRunLifecycleService {
         );
         Ok(LoopExecutionFacts::initial(
             prompt_user_message,
+            prompt_user_content,
             prompt_user_intent,
             None,
             task_profile,
@@ -25969,6 +25976,7 @@ impl SubRunExecutor for ServerSubRunExecutor {
 
         let facts = LoopExecutionFacts::initial(
             full_task.clone(),
+            serde_json::Value::String(full_task.clone()),
             full_task,
             inherited_turn_intent,
             task_profile,

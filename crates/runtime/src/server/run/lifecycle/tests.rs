@@ -4225,6 +4225,7 @@ impl astra_services::ModelService for ActiveTestModelService {
     ) -> Result<Vec<astra_services::ModelListItem>, (StatusCode, Json<ErrorResponse>)> {
         *self.catalog_requests.lock().unwrap() += 1;
         Ok(vec![astra_services::ModelListItem {
+            supports_image_input: false,
             supported_reasoning_efforts: None,
             thinking_protocol: None,
             offering_id: "model-test-model".to_string(),
@@ -32642,6 +32643,7 @@ fn shared_child_assembly_preserves_restored_identity_budget_and_workspace_eviden
     );
     let mut facts = LoopExecutionFacts::initial(
         request.message.clone(),
+        serde_json::Value::String(request.message.clone()),
         request.message.clone(),
         None,
         profile,

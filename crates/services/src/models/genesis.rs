@@ -281,6 +281,7 @@ impl DatabaseModelService {
                 }
                 let control = genesis_reasoning_control(model.reasoning_control);
                 items.push(ModelListItem {
+                    supports_image_input: model.model_type == "chat_multimodal",
                     thinking_capability: control.as_ref().map(|_| ThinkingCapability::EffortOnly),
                     thinking_protocol: control.as_ref().map(|c| c.protocol),
                     supported_reasoning_efforts: control.map(|c| c.supported_efforts),
@@ -346,6 +347,7 @@ impl DatabaseModelService {
         let provider = self.uc_provider.as_ref().ok_or_else(unavailable)?;
         let base_url = format!("{}/v1", provider.settings.genesis_url);
         let execution = AdmittedModelExecution {
+            supports_image_input: item.supports_image_input,
             usage_attestation: None,
             responses_reasoning_history: None,
             inference_protocol: None,

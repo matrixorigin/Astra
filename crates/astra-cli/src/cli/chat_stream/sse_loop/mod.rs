@@ -575,6 +575,7 @@ async fn stream_chat_sse_inner(
         term_width,
         render_policy: p.render_policy,
         message: p.message,
+        parts: p.parts,
         user_intent: p.user_intent,
         input_runtime_required_texts: p.input_runtime_required_texts,
         input_runtime_volatile_texts: p.input_runtime_volatile_texts,

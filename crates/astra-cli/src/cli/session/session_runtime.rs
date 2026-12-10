@@ -2998,6 +2998,7 @@ mod tests {
         ModelListItemResponse {
             supported_reasoning_efforts: None,
             thinking_protocol: None,
+            supports_image_input: false,
             offering_id: offering_id.to_string(),
             access_id: "self-hosted".to_string(),
             access_kind: ModelAccessKind::SelfHosted,

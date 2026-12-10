@@ -11140,9 +11140,35 @@ pub(crate) async fn run_tui_session(
                             }
                             continue;
                         }
+                        if matches!(key.code, crossterm::event::KeyCode::Char('v'))
+                            && key.modifiers.intersects(
+                                crossterm::event::KeyModifiers::CONTROL
+                                    | crossterm::event::KeyModifiers::SUPER,
+                            )
+                        {
+                            let model_name = astra_core::model_override::normalize_model_override(
+                                state.model.as_deref(),
+                            )
+                            .map(str::to_owned);
+                            let result = crate::tui::multimodal::attach_clipboard_image(
+                                &mut state.pending_image_parts,
+                                model_name.as_deref(),
+                                bottom_pane.current_model_catalog(),
+                            )
+                            .await;
+                            let cell = match result {
+                                Ok(message) => history_cell::system::SystemCell::info(message),
+                                Err(message) => history_cell::system::SystemCell::error(message),
+                            };
+                            chat_widget.commit_system(cell);
+                            let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
+                            flush_chat_widget(&mut guard, &mut chat_widget, width);
+                            frame_requester.schedule_frame();
+                            continue;
+                        }
                         if runtime_notification_event && !runtime_notification_submission {
-                            // A real user submission may have consumed and re-armed the
-                            // scheduled wake before this queued event was observed.
+                            // A real user submission may have consumed and re-armed
+                            // the scheduled wake before this queued event was observed.
                             continue;
                         }
                         match handle_global_key_action(
@@ -11248,6 +11274,11 @@ pub(crate) async fn run_tui_session(
                             continue;
                         }
                         let bottom_pane_action = if runtime_notification_submission {
+                            BottomPaneAction::SubmitInput(String::new())
+                        } else if key.code == crossterm::event::KeyCode::Enter
+                            && bottom_pane.composer.text().trim().is_empty()
+                            && !state.pending_image_parts.is_empty()
+                        {
                             BottomPaneAction::SubmitInput(String::new())
                         } else {
                             bottom_pane.handle_session_key_at(key, input_at, chat_widget.history())

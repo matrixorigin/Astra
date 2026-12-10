@@ -395,6 +395,7 @@ pub(crate) async fn handle_review_command(
         token: tok,
         auth_owner,
         message: &prompt,
+        parts: &[],
         user_intent: &prompt,
         input_runtime_required_texts: &[],
         input_runtime_volatile_texts: &[],

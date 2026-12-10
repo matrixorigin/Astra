@@ -136,9 +136,268 @@ async fn run_clipboard_candidate(
     }
 }
 
+pub(crate) const MAX_CLIPBOARD_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CLIPBOARD_OUTPUT_BYTES: usize = MAX_CLIPBOARD_IMAGE_BYTES * 2 + 64 * 1024;
+const IMAGE_CLIPBOARD_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClipboardImage {
+    pub(crate) mime: &'static str,
+    pub(crate) bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+enum ClipboardOutputKind {
+    Raw,
+    MacOsHex,
+    Base64,
+}
+
+struct ClipboardImageCommand {
+    program: &'static str,
+    args: Vec<&'static str>,
+    output_kind: ClipboardOutputKind,
+}
+
+/// Read one image without blocking the caller's event loop. Every helper has
+/// bounded stdout and a hard deadline, and is killed/reaped on every early
+/// return that can leave a live child behind.
+pub(crate) async fn read_clipboard_image_async() -> Result<ClipboardImage, String> {
+    let mut attempts = Vec::new();
+    for candidate in clipboard_image_commands() {
+        let result = run_clipboard_output_candidate(
+            candidate.program,
+            &candidate.args,
+            IMAGE_CLIPBOARD_ATTEMPT_TIMEOUT,
+            MAX_CLIPBOARD_OUTPUT_BYTES,
+        )
+        .await
+        .and_then(|output| match candidate.output_kind {
+            ClipboardOutputKind::Raw => decode_supported_image(output),
+            ClipboardOutputKind::MacOsHex => parse_macos_image_output(&output),
+            ClipboardOutputKind::Base64 => parse_base64_image_output(&output),
+        });
+        match result {
+            Ok(image) => return Ok(image),
+            Err(error) => attempts.push(format!("{}: {error}", candidate.program)),
+        }
+    }
+    if attempts.is_empty() {
+        Err("clipboard image reading is unsupported on this platform".to_string())
+    } else {
+        Err(format!(
+            "no supported clipboard image found ({})",
+            attempts.join("; ")
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn clipboard_image_commands() -> Vec<ClipboardImageCommand> {
+    // AppleScript returns `«data PNGf<hex>»`; decoding that output avoids a
+    // pngpaste dependency and keeps the image in the bounded stdout stream.
+    const SCRIPT: &str = r#"on clipboardImage()
+    try
+        return the clipboard as «class PNGf»
+    end try
+    try
+        return the clipboard as «class JPEG»
+    end try
+    try
+        return the clipboard as «class GIFf»
+    end try
+    try
+        return the clipboard as «class WEBP»
+    end try
+    error "clipboard does not contain a supported image"
+end clipboardImage
+return clipboardImage()"#;
+    vec![ClipboardImageCommand {
+        program: "osascript",
+        args: vec!["-e", SCRIPT],
+        output_kind: ClipboardOutputKind::MacOsHex,
+    }]
+}
+
+#[cfg(target_os = "linux")]
+fn clipboard_image_commands() -> Vec<ClipboardImageCommand> {
+    let mut commands = Vec::new();
+    // Prefer Wayland, including on XWayland desktops where it is available.
+    for mime in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
+        commands.push(ClipboardImageCommand {
+            program: "wl-paste",
+            args: vec!["--no-newline", "--type", mime],
+            output_kind: ClipboardOutputKind::Raw,
+        });
+    }
+    for mime in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
+        commands.push(ClipboardImageCommand {
+            program: "xclip",
+            args: vec!["-selection", "clipboard", "-t", mime, "-o"],
+            output_kind: ClipboardOutputKind::Raw,
+        });
+    }
+    commands
+}
+
+#[cfg(target_os = "windows")]
+fn clipboard_image_commands() -> Vec<ClipboardImageCommand> {
+    const SCRIPT: &str = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $image = [System.Windows.Forms.Clipboard]::GetImage(); if ($null -eq $image) { exit 2 }; $stream = New-Object System.IO.MemoryStream; $image.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png); [Console]::Out.Write([Convert]::ToBase64String($stream.ToArray())); $stream.Dispose(); $image.Dispose()";
+    ["pwsh", "powershell"]
+        .into_iter()
+        .map(|program| ClipboardImageCommand {
+            program,
+            args: vec!["-NoProfile", "-NonInteractive", "-Command", SCRIPT],
+            output_kind: ClipboardOutputKind::Base64,
+        })
+        .collect()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn clipboard_image_commands() -> Vec<ClipboardImageCommand> {
+    Vec::new()
+}
+
+async fn run_clipboard_output_candidate(
+    command: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+    max_output: usize,
+) -> Result<Vec<u8>, String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut child = tokio::process::Command::new(command)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("failed to start: {error}"))?;
+
+    let attempt = async {
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "stdout pipe was unavailable".to_string())?;
+        let mut output = Vec::new();
+        let mut buffer = [0_u8; 16 * 1024];
+        loop {
+            let read = stdout
+                .read(&mut buffer)
+                .await
+                .map_err(|error| format!("failed to read stdout: {error}"))?;
+            if read == 0 {
+                break;
+            }
+            if output.len().saturating_add(read) > max_output {
+                return Err(format!("stdout exceeded {max_output} bytes"));
+            }
+            output.extend_from_slice(&buffer[..read]);
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|error| format!("failed to wait: {error}"))?;
+        if status.success() {
+            Ok(output)
+        } else {
+            Err(format!("exited with status {status}"))
+        }
+    };
+
+    match tokio::time::timeout(timeout, attempt).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(error)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(error)
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(format!("timed out after {}ms", timeout.as_millis()))
+        }
+    }
+}
+
+fn parse_macos_image_output(output: &[u8]) -> Result<ClipboardImage, String> {
+    let text = std::str::from_utf8(output)
+        .map_err(|_| "osascript returned non-UTF-8 image data".to_string())?;
+    let data_start = text
+        .find("data ")
+        .ok_or_else(|| "osascript did not return image data".to_string())?;
+    let hex_start = data_start + "data ".len() + 4; // Four-character AppleEvent type.
+    let hex_end = text[hex_start..]
+        .find('»')
+        .map(|offset| hex_start + offset)
+        .unwrap_or(text.len());
+    let hex: String = text[hex_start..hex_end]
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    if hex.len() % 2 != 0 {
+        return Err("osascript returned truncated hexadecimal image data".to_string());
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for offset in (0..hex.len()).step_by(2) {
+        let high = hex_nibble(hex.as_bytes()[offset])?;
+        let low = hex_nibble(hex.as_bytes()[offset + 1])?;
+        bytes.push((high << 4) | low);
+    }
+    decode_supported_image(bytes)
+}
+
+fn hex_nibble(byte: u8) -> Result<u8, String> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err("osascript returned invalid hexadecimal image data".to_string()),
+    }
+}
+
+fn parse_base64_image_output(output: &[u8]) -> Result<ClipboardImage, String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let encoded: Vec<u8> = output
+        .iter()
+        .copied()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    let bytes = STANDARD
+        .decode(encoded)
+        .map_err(|error| format!("invalid base64 image data: {error}"))?;
+    decode_supported_image(bytes)
+}
+
+fn decode_supported_image(bytes: Vec<u8>) -> Result<ClipboardImage, String> {
+    if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err(format!(
+            "image is {} bytes; maximum is {MAX_CLIPBOARD_IMAGE_BYTES} bytes",
+            bytes.len()
+        ));
+    }
+    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else {
+        return Err("clipboard data is not a PNG, JPEG, WebP, or GIF image".to_string());
+    };
+    Ok(ClipboardImage { mime, bytes })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::run_clipboard_candidate;
+    use super::{
+        MAX_CLIPBOARD_IMAGE_BYTES, decode_supported_image, parse_base64_image_output,
+        parse_macos_image_output, run_clipboard_candidate, run_clipboard_output_candidate,
+    };
 
     #[cfg(unix)]
     #[tokio::test]
@@ -167,5 +426,71 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn parses_macos_hex_and_windows_base64_image_output() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        const PNG_HEX: &str = "89504E470D0A1A0A";
+        let mac = parse_macos_image_output(format!("«data PNGf{PNG_HEX}»\n").as_bytes())
+            .expect("macOS image");
+        assert_eq!(mac.mime, "image/png");
+        assert_eq!(mac.bytes, b"\x89PNG\r\n\x1a\n");
+
+        let windows = parse_base64_image_output(
+            format!("{}\r\n", STANDARD.encode(b"\x89PNG\r\n\x1a\n")).as_bytes(),
+        )
+        .expect("Windows image");
+        assert_eq!(windows, mac);
+    }
+
+    #[test]
+    fn recognizes_all_supported_image_formats() {
+        for (bytes, mime) in [
+            (&b"\x89PNG\r\n\x1a\n"[..], "image/png"),
+            (&b"\xff\xd8\xff\xe0"[..], "image/jpeg"),
+            (&b"RIFF\x04\x00\x00\x00WEBP"[..], "image/webp"),
+            (&b"GIF89a"[..], "image/gif"),
+        ] {
+            assert_eq!(decode_supported_image(bytes.to_vec()).unwrap().mime, mime);
+        }
+        assert!(decode_supported_image(b"plain text".to_vec()).is_err());
+    }
+
+    #[test]
+    fn decoded_image_size_limit_is_exact() {
+        let mut at_limit = b"\x89PNG\r\n\x1a\n".to_vec();
+        at_limit.resize(MAX_CLIPBOARD_IMAGE_BYTES, 0);
+        assert!(decode_supported_image(at_limit).is_ok());
+
+        let mut over_limit = b"\x89PNG\r\n\x1a\n".to_vec();
+        over_limit.resize(MAX_CLIPBOARD_IMAGE_BYTES + 1, 0);
+        let error = decode_supported_image(over_limit).unwrap_err();
+        assert!(error.contains("maximum"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_candidate_enforces_stdout_limit_and_process_deadline() {
+        let limited = run_clipboard_output_candidate(
+            "sh",
+            &["-c", "printf 12345"],
+            std::time::Duration::from_secs(1),
+            4,
+        )
+        .await;
+        assert!(limited.unwrap_err().contains("stdout exceeded"));
+
+        let started = std::time::Instant::now();
+        let timed_out = run_clipboard_output_candidate(
+            "sh",
+            &["-c", "exec sleep 30"],
+            std::time::Duration::from_millis(20),
+            1024,
+        )
+        .await;
+        assert!(timed_out.unwrap_err().contains("timed out"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 }

@@ -474,6 +474,8 @@ pub(crate) struct SessionState {
     // ── TUI mode overrides ──
     /// When set, `run_chat_turn` uses this render policy instead of `Stream`.
     pub tui_render_policy: Option<crate::cli::stream::stream_render::RenderPolicy>,
+    /// Image content parts attached to the next interactive user turn.
+    pub pending_image_parts: Vec<serde_json::Value>,
     /// When set, `run_chat_turn` injects this channel into ChatTurnParams.
     pub tui_stream_event_tx: Option<crate::cli::chat_stream::StreamEventTx>,
     /// Live child-agent event lane; does not gate parent TurnComplete.
@@ -646,6 +648,7 @@ impl Default for SessionState {
             },
             csl_manager: None,
             tui_render_policy: None,
+            pending_image_parts: Vec::new(),
             tui_stream_event_tx: None,
             tui_agent_live_event_sink: None,
             tui_cancel_token: None,

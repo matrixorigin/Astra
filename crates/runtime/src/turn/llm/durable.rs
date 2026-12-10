@@ -4754,6 +4754,7 @@ mod tests {
         persistence: Arc<dyn InferenceLedgerPersistence>,
     ) -> DurableInferenceLedger {
         let execution = astra_services::AdmittedModelExecution {
+            supports_image_input: false,
             usage_attestation: None,
             responses_reasoning_history: None,
             inference_protocol: None,

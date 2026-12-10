@@ -603,6 +603,7 @@ mod tests {
 
     fn offered(name: &str, provider: &str, id: &str) -> ModelListItem {
         ModelListItem {
+            supports_image_input: false,
             supported_reasoning_efforts: None,
             thinking_protocol: None,
             offering_id: id.into(),
