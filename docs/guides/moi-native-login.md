@@ -243,7 +243,8 @@ memory is a server-managed capability, not another end-user login.
 disablement.
 
 All configuration below belongs to the deployed Astra Server, **not the user's
-local CLI**. Settings marked optional use server defaults when omitted:
+local CLI**. Setting `ASTRA_UC_ISSUER` enables UC integration and requires
+the adapter URL, client secret, MOI API URL, and Genesis URL listed below.
 
 | Setting | Meaning |
 | --- | --- |
@@ -331,9 +332,12 @@ The PAT, product policy, and all Genesis pages share one catalog deadline,
 which defaults to 20 seconds. Time spent in preparation reduces the time left
 for the remaining pages. Genesis page requests can use the remaining catalog
 budget. The CLI catalog limit is 30 seconds, and native Astra bootstrap has a
-40-second limit. A catalog deadline or a dependency HTTP request timeout
-returns HTTP 504 with `genesis_timeout`. Inference revalidation preserves the
-server error code in the model-resolution error.
+40-second limit. Expiry of the shared deadline returns HTTP 504 with
+`genesis_timeout`. The same code applies when the PAT, policy, or Offerings
+request times out while waiting for response headers. If a request deadline
+expires while reading the response body, the PAT and Offerings paths report
+`genesis_not_ready`, and the policy path reports `moi_model_policy_unavailable`.
+Inference revalidation preserves the server error code in the model-resolution error.
 Genesis HTTP 408/504 maps to `genesis_timeout`; 403 to `genesis_access_denied`;
 401 to 503 / `genesis_credential_rejected` because it concerns the server-held
 PAT, not the user's UC session. Other upstream failures remain `genesis_not_ready`.
