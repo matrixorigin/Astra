@@ -4832,6 +4832,28 @@ pub(crate) async fn run_print_mode(
 // ═══════════════════════════════════════════════════════ Doctor ═══════════
 
 async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) {
+    let owner = cli_utils::cli_owner_auth_snapshot();
+    let has_native_binding = owner.native_binding.is_some();
+    let environment_token = if !has_native_binding {
+        session_runtime::active_env_access_token(chrono::Utc::now().timestamp())
+    } else {
+        None
+    };
+    let creds = load_credentials();
+    let name = owner
+        .profile_name
+        .clone()
+        .unwrap_or_else(|| profile_name(profile, &creds));
+    let login_profile = profile.or_else(|| {
+        (!has_native_binding
+            && owner
+                .server_account_id
+                .as_deref()
+                .is_some_and(|account| !account.trim().is_empty()))
+        .then_some(name.as_str())
+    });
+    let saved_profile = creds.profiles.get(&name).cloned();
+
     stdout_println!("\n{}", "Astra Doctor".bold());
     stdout_println!("{}\n", "═".repeat(50).dim());
     let mut issues: Vec<String> = Vec::new();
@@ -4871,33 +4893,18 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
 
     // 3. Authentication
     stdout_println!("{}", "Authentication".bold().magenta());
-    let native = crate::cli::native_auth::active();
-    let environment_token = if native.is_none() {
-        session_runtime::active_env_access_token(chrono::Utc::now().timestamp())
-    } else {
-        None
-    };
-    let creds = load_credentials();
-    let (owner_name, owner_account) = cli_utils::installed_cli_owner_metadata();
-    let name = owner_name.unwrap_or_else(|| profile_name(profile, &creds));
     if environment_token.is_some() {
         stdout_println!("  {} ASTRA_ACCESS_TOKEN", "Source:".dim());
     } else {
         stdout_println!("  {} {}", "Profile:".dim(), name);
     }
-    let login_profile = profile.or_else(|| {
-        (native.is_none()
-            && owner_account
-                .as_deref()
-                .is_some_and(|account| !account.trim().is_empty()))
-        .then_some(name.as_str())
-    });
     print_doctor_status(
         doctor_authentication(
             api,
+            &owner,
             login_profile,
-            creds.profiles.get(&name),
-            native.as_deref(),
+            saved_profile.as_ref(),
+            has_native_binding,
             environment_token,
         )
         .await,
@@ -5198,17 +5205,22 @@ fn doctor_legacy_recovery(
 
 async fn doctor_authentication(
     api: &astra_thin_client::ThinClient,
+    owner: &cli_utils::CliOwnerAuthSnapshot,
     login_profile: Option<&str>,
     saved_profile: Option<&astra_credentials::Profile>,
-    native: Option<&crate::cli::native_auth::Binding>,
+    has_native_binding: bool,
     environment_token: Option<String>,
 ) -> Result<String, String> {
     use astra_credentials::native::{AccessMiss, SignInStatus};
 
     // Environment credentials can intentionally select a different account.
     // Saved credentials remain bound to the identity installed at startup.
-    let uses_saved_credentials = native.is_some() || environment_token.is_none();
-    let (token, rejected_hint) = if let Some(binding) = native {
+    let uses_saved_credentials = has_native_binding || environment_token.is_none();
+    let (token, rejected_hint) = if has_native_binding {
+        let binding = owner
+            .native_binding
+            .as_deref()
+            .ok_or_else(|| doctor_native_auth_issue(api, AccessMiss::AccountChanged))?;
         // Inspect an existing rotation without waiting for its writer. If a
         // refresh is needed, carry the credential owner's typed result.
         match binding.sign_in_status().await {
@@ -5238,18 +5250,37 @@ async fn doctor_authentication(
     } else if let Some(token) = environment_token {
         (token, "Check or replace ASTRA_ACCESS_TOKEN.".into())
     } else {
-        let (_, name, profile, token) = get_profile_and_token(login_profile).map_err(|_| {
+        if !owner.is_current() {
+            return Err(format!(
+                "Sign-in changed. Run {} again.",
+                doctor_auth_command(api, login_profile, "doctor")
+            ));
+        }
+        let token = owner.access_token().await;
+        if !owner.is_current() {
+            return Err(format!(
+                "Sign-in changed. Run {} again.",
+                doctor_auth_command(api, login_profile, "doctor")
+            ));
+        }
+        let token = token.ok_or_else(|| {
             format!(
                 "No usable saved sign-in. {}",
                 doctor_legacy_recovery(api, login_profile, saved_profile)
             )
         })?;
-        let hint = doctor_legacy_recovery(api, Some(&name), Some(&profile));
+        let profile = saved_profile.ok_or_else(|| {
+            format!(
+                "No usable saved sign-in. {}",
+                doctor_legacy_recovery(api, login_profile, None)
+            )
+        })?;
+        let hint = doctor_legacy_recovery(api, login_profile, Some(profile));
         (token, format!("Check the server. {hint}"))
     };
 
     let expected_user_id = if uses_saved_credentials {
-        Some(cli_utils::cli_account_id().ok_or_else(|| {
+        Some(owner.server_account_id.clone().ok_or_else(|| {
             format!(
                 "Sign-in changed. Run {} again.",
                 doctor_auth_command(api, login_profile, "doctor")
@@ -5258,6 +5289,12 @@ async fn doctor_authentication(
     } else {
         None
     };
+    if uses_saved_credentials && !owner.is_current() {
+        return Err(format!(
+            "Sign-in changed. Run {} again.",
+            doctor_auth_command(api, login_profile, "doctor")
+        ));
+    }
     // This diagnostic has already acquired the bearer for its selected owner.
     let body = api
         .clone()

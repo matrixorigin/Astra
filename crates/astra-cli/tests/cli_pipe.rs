@@ -668,6 +668,145 @@ async fn doctor_uses_the_selected_environment_credential() {
 
 #[tokio::test]
 #[cfg(unix)]
+async fn doctor_does_not_use_legacy_credentials_replaced_during_health_check() {
+    use astra_credentials::{CredentialStore, Profile};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::sync::Notify;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{body_json, method, path},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let login_server = MockServer::start().await;
+    let login_url = login_server.uri();
+    // Hold the health request until the concurrent login replaces the profile.
+    let health_started = Arc::new(Notify::new());
+    let release_health = Arc::new(Notify::new());
+    let auth_checks = Arc::new(AtomicUsize::new(0));
+    let observed_health = health_started.clone();
+    let health_release = release_health.clone();
+    let observed_auth_checks = auth_checks.clone();
+    let app = axum::Router::new()
+        .route(
+            "/health",
+            axum::routing::get(move || {
+                let started = observed_health.clone();
+                let release = health_release.clone();
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    axum::Json(serde_json::json!({"status":"healthy"}))
+                }
+            }),
+        )
+        .route(
+            "/auth/me",
+            axum::routing::get(move || {
+                let checks = observed_auth_checks.clone();
+                async move {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({"user_id":"account-a"}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let selected_url = format!("http://{}", listener.local_addr().unwrap());
+    let selected_server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let store = CredentialStore::with_path(root.path().join(".astra/credentials.json"));
+    store
+        .mutate(|file| {
+            file.profiles.insert(
+                "personal".into(),
+                Profile {
+                    account_id: Some("account-a".into()),
+                    access_token: Some("synthetic-account-a-token".into()),
+                    refresh_token: Some("synthetic-account-a-refresh".into()),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/auth/login"))
+        .and(body_json(
+            serde_json::json!({"username":"synthetic-user", "password":"synthetic-password"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "user_id":"account-b",
+            "access_token":"synthetic-account-b-token",
+            "refresh_token":"synthetic-account-b-refresh"
+        })))
+        .expect(1)
+        .mount(&login_server)
+        .await;
+
+    let mut doctor_command = isolated_cli(root.path());
+    doctor_command.args([
+        "--api-url",
+        selected_url.as_str(),
+        "--profile",
+        "personal",
+        "doctor",
+    ]);
+    let doctor = tokio::spawn(async move {
+        tokio::time::timeout(std::time::Duration::from_secs(10), doctor_command.output())
+            .await
+            .expect("doctor timed out")
+            .unwrap()
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), health_started.notified())
+        .await
+        .expect("doctor did not begin its health check");
+
+    let login = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        isolated_cli(root.path())
+            .args([
+                "--api-url",
+                login_url.as_str(),
+                "--profile",
+                "personal",
+                "login",
+                "--username",
+                "synthetic-user",
+                "--password",
+                "synthetic-password",
+            ])
+            .output(),
+    )
+    .await
+    .expect("concurrent login timed out")
+    .unwrap();
+    assert!(
+        login.status.success(),
+        "{}",
+        String::from_utf8_lossy(&login.stderr)
+    );
+
+    release_health.notify_one();
+    let doctor = doctor.await.unwrap();
+    assert!(doctor.status.success());
+    let output = String::from_utf8(doctor.stdout).unwrap();
+    assert!(output.contains("Sign-in changed"), "{output}");
+    assert_eq!(
+        auth_checks.load(Ordering::SeqCst),
+        0,
+        "doctor sent an auth check with credentials replaced during the health request"
+    );
+    selected_server.abort();
+    login_server.verify().await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
 async fn doctor_guidance_recovers_legacy_credentials_on_the_selected_server() {
     use astra_credentials::{CredentialStore, Profile};
     use wiremock::{
