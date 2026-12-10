@@ -346,7 +346,11 @@ impl crate::cli::turn::turn_entry::SessionRunObserver for ServerAgentObserver {
         if state.session_id != session_id {
             return SessionRunRetryHint::Wait;
         }
-        if let Some(message) = state.unavailable_message
+        // A busy notification can race an older in-flight read. Its error is
+        // stale while the coalesced follow-up is pending or in flight.
+        if !state.refresh_pending
+            && !state.request_in_flight
+            && let Some(message) = state.unavailable_message
             && state.last_fetch >= after
         {
             return SessionRunRetryHint::Unavailable(message);
@@ -1570,8 +1574,6 @@ mod tests {
     fn recovery_ignores_an_in_flight_read_started_before_rejection() {
         use crate::cli::turn::turn_entry::SessionRunObserver;
 
-        let observer = observer("session-1");
-        let after = Instant::now();
         let mut tree = snapshot("session-1", "same-revision");
         tree.runs[0].status = SessionRunLifecycleStatus::Completed;
         tree.run_execution_active = Some(false);
@@ -1581,30 +1583,45 @@ mod tests {
             started_at,
         };
 
-        // Completion after the rejection is insufficient if the read was
-        // already in flight; the busy wake must schedule another read.
-        lock_state(&observer.inner, "test").request_in_flight = true;
-        observer.notify_busy("session-1");
-        apply_fetch_result(
-            &observer.inner,
-            0,
-            "session-1",
-            Ok(success(after - Duration::from_secs(1))),
-        );
-        assert_eq!(
-            observer.retry_hint_after("session-1", after),
-            SessionRunRetryHint::Wait
-        );
-        assert!(lock_state(&observer.inner, "test").refresh_pending);
+        for old_read_failed in [false, true] {
+            let observer = observer("session-1");
+            // A result from a read already in flight cannot decide recovery,
+            // even if that result completes after the busy rejection.
+            lock_state(&observer.inner, "test").request_in_flight = true;
+            let after = Instant::now();
+            observer.notify_busy("session-1");
+            let old_result = if old_read_failed {
+                Err(SnapshotFetchError::Transport(ThinClientError::Api {
+                    status: reqwest::StatusCode::NOT_FOUND,
+                    body: String::new(),
+                }))
+            } else {
+                Ok(success(after - Duration::from_secs(1)))
+            };
+            apply_fetch_result(&observer.inner, 0, "session-1", old_result);
+            assert_eq!(
+                observer.retry_hint_after("session-1", after),
+                SessionRunRetryHint::Wait
+            );
 
-        // Starting the coalesced refresh clears the pending flag. An
-        // unchanged revision still records that a fresh read occurred.
-        lock_state(&observer.inner, "test").refresh_pending = false;
-        apply_fetch_result(&observer.inner, 0, "session-1", Ok(success(after)));
-        assert_eq!(
-            observer.retry_hint_after("session-1", after),
-            SessionRunRetryHint::Ready
-        );
+            // The old error also remains stale while the coalesced read is
+            // in flight. An unchanged revision is still a fresh observation.
+            {
+                let mut state = lock_state(&observer.inner, "test");
+                assert!(state.refresh_pending);
+                state.refresh_pending = false;
+                state.request_in_flight = true;
+            }
+            assert_eq!(
+                observer.retry_hint_after("session-1", after),
+                SessionRunRetryHint::Wait
+            );
+            apply_fetch_result(&observer.inner, 0, "session-1", Ok(success(after)));
+            assert_eq!(
+                observer.retry_hint_after("session-1", after),
+                SessionRunRetryHint::Ready
+            );
+        }
     }
 
     async fn notice_observer(responses: Vec<Response>) -> (ServerAgentObserver, Arc<AtomicUsize>) {

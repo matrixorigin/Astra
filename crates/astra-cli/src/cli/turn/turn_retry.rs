@@ -380,7 +380,7 @@ async fn wait_for_pre_admission_recovery<T>(
     };
     tokio::select! {
         biased;
-        _ = cancelled => Err("Recovery was stopped before the message was sent"),
+        _ = cancelled => Err("Recovery was cancelled before the message was sent"),
         result = tokio::time::timeout(ATTACHMENT_RECOVERY_TIMEOUT, recovery) =>
             result.map_err(|_| "Recovery timed out before the message was sent"),
     }
