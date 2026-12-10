@@ -1080,7 +1080,7 @@ async fn apply_restored_session(
     api: &astra_thin_client::ThinClient,
     state: &mut SessionState,
     mut restored: RestoredSession,
-) -> Result<Option<String>, String> {
+) -> Result<(), String> {
     let local_resume_allowed = session_continuation::local_journal_privacy_allows_resume(
         &restored.session_id,
     )
@@ -1402,12 +1402,6 @@ async fn apply_restored_session(
     )?;
     drop(workspace_lease);
 
-    let memory_notice = crate::cli::session::session_cleanup::handoff_memory_before_session_switch(
-        state,
-        api,
-        profile,
-        &restored.session_id,
-    );
     state.prepare_for_session_rebind().await;
     state.reset_for_session_restore();
     state.set_session_id(restored.session_id.clone());
@@ -1598,7 +1592,7 @@ async fn apply_restored_session(
         }
     }
 
-    Ok(memory_notice)
+    Ok(())
 }
 
 pub(crate) async fn restore_session_into_state(
@@ -1606,7 +1600,7 @@ pub(crate) async fn restore_session_into_state(
     profile: Option<&str>,
     api: &astra_thin_client::ThinClient,
     state: &mut SessionState,
-) -> Result<Option<String>, String> {
+) -> Result<(), String> {
     let restored =
         session_restore_client::restore_session_snapshot_with_client(profile, api, session_id)
             .await?;
@@ -3460,7 +3454,6 @@ mod resume_tests {
         let previous_version = state.config_version_id.clone();
         crate::cli::slash::slash_state::start_fresh_session(
             &fresh_api,
-            None,
             "fixture-token",
             &mut state,
         )
@@ -3505,7 +3498,6 @@ mod resume_tests {
         );
         crate::cli::slash::slash_state::start_fresh_session(
             &fresh_api,
-            None,
             "fixture-token",
             &mut state,
         )
@@ -4082,7 +4074,7 @@ mod resume_tests {
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let body = serde_json::json!({"memories":[{
             "memory_id":"synthetic-session-memory", "session_id":sid,
-            "content":astra_runtime::session_memory::runner::encode_session_memory_entry(&sid, "## Active Goals\n- Continue\n"),
+            "content":crate::test_utils::fixture_session_memory_entry(&sid, "## Active Goals\n- Continue\n"),
             "memory_type":"working",
         }]}).to_string();
         let server = tokio::spawn(async move {
@@ -4700,10 +4692,7 @@ mod resume_tests {
 ## Completed
 - Removed legacy memory extraction
 ";
-        let encoded = astra_runtime::session_memory::runner::encode_session_memory_entry(
-            &session_id,
-            memory_body,
-        );
+        let encoded = crate::test_utils::fixture_session_memory_entry(&session_id, memory_body);
 
         let server = MockServer::start().await;
         mock_canonical_resume(&server, &session_id, 3).await;
@@ -4720,36 +4709,18 @@ mod resume_tests {
             })))
             .mount(&server)
             .await;
-        let (memory_port, handoff) = crate::test_utils::gated_memory_handoff(false);
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
 
         let mut state = SessionState::default();
         state.set_session_id("old-session");
         state.turn = 1;
-        state.session_memory_port = Some(memory_port);
-        let notice = tokio::time::timeout(
+        tokio::time::timeout(
             std::time::Duration::from_secs(10),
             restore_session_into_state(&session_id, None, &api, &mut state),
         )
         .await
-        .expect("restore must not wait for the old session's handoff")
+        .expect("restore must complete")
         .unwrap();
-        assert!(notice.unwrap().contains("outcome is not yet confirmed"));
-        assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(10), handoff.started)
-                .await
-                .unwrap()
-                .unwrap(),
-            "old-session"
-        );
-        handoff
-            .release
-            .send(())
-            .expect("handoff must remain active during restore");
-        tokio::time::timeout(std::time::Duration::from_secs(10), handoff.completed)
-            .await
-            .unwrap()
-            .unwrap();
         server.verify().await;
 
         let anchor = state.continuation_anchor.expect("continuation anchor");

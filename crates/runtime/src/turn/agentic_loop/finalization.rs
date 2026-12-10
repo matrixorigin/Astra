@@ -2833,170 +2833,15 @@ mod tests {
         assert_eq!(state.session_facts.recent_tool_calls.len(), 2);
     }
 
-    // Turn completion must not schedule optional extraction or duplicate its
-    // canonical input, even with an extraction service attached.
-    #[derive(Default)]
-    struct CapturingMemoriaForFinalize {
-        stored: std::sync::Mutex<Vec<(String, String, Option<String>)>>,
-    }
-
-    #[async_trait::async_trait]
-    impl crate::turn::cloud::memoria_compact::MemoriaPort for CapturingMemoriaForFinalize {
-        async fn retrieve_ext(
-            &self,
-            _q: &str,
-            _sid: Option<&str>,
-            _k: usize,
-            _f: bool,
-        ) -> Result<
-            Vec<crate::turn::cloud::memoria_compact::MemoriaMemory>,
-            astra_memoria::MemoriaOperationError,
-        > {
-            Ok(Vec::new())
-        }
-        async fn store(
-            &self,
-            content: &str,
-            ty: &str,
-            sid: Option<&str>,
-            _t: Option<&str>,
-        ) -> Result<String, String> {
-            self.stored.lock().unwrap().push((
-                content.to_string(),
-                ty.to_string(),
-                sid.map(str::to_string),
-            ));
-            Ok("mem".to_string())
-        }
-        async fn purge_working(&self, _sid: &str) -> Result<u64, String> {
-            Ok(0)
-        }
-    }
-
-    fn attach_memory_extraction_service(
-        state: &mut AgenticLoopState,
-    ) -> (
-        tokio::sync::mpsc::Receiver<astra_services::event_ingestion::IngestionEvent>,
-        std::sync::Arc<CapturingMemoriaForFinalize>,
-    ) {
-        use std::sync::Arc;
-        let (ingestion, rx) = astra_services::event_ingestion::IngestionSender::for_tests(256);
-        let memoria = Arc::new(CapturingMemoriaForFinalize::default());
-        let svc = Arc::new(crate::session_memory::MemoryExtractionService::new(
-            Arc::new(crate::session_memory::ConstMemoryInferenceResolver(None)),
-            Arc::clone(&memoria) as Arc<dyn crate::turn::cloud::memoria_compact::MemoriaPort>,
-            ingestion,
-            state.owner_user_id.as_deref().unwrap_or("test-user"),
-            Arc::new(crate::session_memory::BackgroundActivityBroker::new()),
-        ));
-        state.memory_extraction_service = Some(svc);
-        (rx, memoria)
-    }
-
     #[tokio::test]
     async fn finalize_and_render_without_session_id_does_not_panic() {
         let mut host = MockHost::new(Vec::new());
         let mut state = make_state();
         state.current_session_id = None;
-        state.error_recovery.consecutive_same_error = 1;
         state
             .messages
             .push(serde_json::json!({"role": "user", "content": "no sid"}));
-        let (_rx, _memoria) = attach_memory_extraction_service(&mut state);
-
         finalize_and_render(&mut host, &mut state).await;
-        // assertion: we got here without panicking.
-    }
-
-    #[tokio::test]
-    async fn finalize_and_render_does_not_extract_memory_on_turn_completion() {
-        let sid = format!(
-            "finalize-skips-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-
-        let mut host = MockHost::new(Vec::new());
-        let mut state = make_state();
-        state.current_session_id = Some(sid.clone());
-        state.owner_user_id = Some("test-user".into());
-        state.error_recovery.consecutive_same_error = 0;
-        state
-            .messages
-            .push(serde_json::json!({"role": "user", "content": "clean turn"}));
-        let (_rx, memoria) = attach_memory_extraction_service(&mut state);
-
-        finalize_and_render(&mut host, &mut state).await;
-
-        assert!(
-            memoria.stored.lock().unwrap().is_empty(),
-            "turn completion must not dispatch optional session-finalization work"
-        );
-    }
-
-    #[tokio::test]
-    #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
-    async fn turn_completion_does_not_duplicate_canonical_input_in_memory_journal() {
-        let settings = astra_core::MatrixOneSettings::from_env();
-        crate::isolated_database::require_isolated_database(&settings.database);
-        astra_services::storage::ensure_core_schema(&settings, "mysql")
-            .await
-            .unwrap();
-        let pool = astra_core::SharedPool::new(&settings).await.unwrap();
-        let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let user = format!("handoff-owner-{nonce}");
-        let session = format!("handoff-session-{nonce}");
-        sqlx::query(
-            "INSERT INTO agent_sessions (user_id, session_id, status) VALUES (?, ?, 'active')",
-        )
-        .bind(&user)
-        .bind(&session)
-        .execute(pool.get())
-        .await
-        .unwrap();
-        let mut state = make_state();
-        state.current_session_id = Some(session.clone());
-        state.owner_user_id = Some(user.clone());
-        state.session_turn = 1;
-        state.session_facts.turn = 1;
-        state
-            .messages
-            .push(serde_json::json!({"role":"user","content":"durable handoff"}));
-        let (_rx, memoria) = attach_memory_extraction_service(&mut state);
-        let svc = std::sync::Arc::try_unwrap(state.memory_extraction_service.take().unwrap())
-            .unwrap_or_else(|_| panic!("fixture owns its service"));
-        state.memory_extraction_service =
-            Some(std::sync::Arc::new(svc.with_durable_store(pool.clone())));
-        let mut host = MockHost::new(Vec::new());
-
-        finalize_and_render(&mut host, &mut state).await;
-
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM agent_session_memory_work WHERE user_id = ? AND session_id = ?",
-        )
-        .bind(&user)
-        .bind(&session)
-        .fetch_one(pool.get())
-        .await
-        .unwrap();
-        assert_eq!(
-            count, 0,
-            "the Context owner already holds this turn's input"
-        );
-        assert!(memoria.stored.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn finalize_and_render_without_service_is_silent_noop() {
-        let mut host = MockHost::new(Vec::new());
-        let mut state = make_state();
-        state.current_session_id = Some("no-svc".to_string());
-        state.total_prompt = 50_000; // would normally trigger
-        assert!(state.memory_extraction_service.is_none());
-        finalize_and_render(&mut host, &mut state).await;
-        // Implicit: no panic, no file, no events.
     }
 
     #[tokio::test]
@@ -3131,8 +2976,7 @@ mod tests {
         }];
         state.total_prompt = 15000;
 
-        // Error facts belong to turn settlement, independently of tracing or
-        // optional memory extraction.
+        // Error facts belong to turn settlement independently of tracing.
         update_session_facts_from_turn(&mut state);
 
         // Error tracked in facts

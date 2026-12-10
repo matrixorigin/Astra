@@ -1,25 +1,26 @@
 //! Typed execution boundary for memory-related inference.
 //!
-//! Memory consumers depend on [`MemoryInferencePort`], not provider connection
-//! details. Server-side callers use the admitted model route; edge CLI callers
-//! implement the same port through Astra Server.
+//! Memory relevance evaluation depends on [`MemoryInferencePort`], not provider
+//! connection details.
 
 #[cfg(test)]
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
 use astra_turn_core::thinking_config::ThinkingConfig;
 use astra_turn_types::InferencePurpose;
 use async_trait::async_trait;
 use serde_json::Value;
 
+#[cfg(test)]
 use crate::turn::llm::client::{LlmCall, LlmExecutionRoute, global_llm_client};
 
 #[cfg(test)]
 use crate::turn::llm::client::call_llm_nonstream;
 
-/// One typed inference request issued by memory extraction or retrieval.
+/// One typed inference request issued by memory relevance evaluation.
 ///
 /// Purpose is explicit at this boundary so an Astra Server proxy can preserve
 /// attribution while a direct provider adapter can keep Astra-only metadata
@@ -57,8 +58,6 @@ pub trait MemoryInferencePort: Send + Sync + std::fmt::Debug {
         request: MemoryInferenceRequest<'_>,
     ) -> Result<MemoryInferenceResponse, astra_core::ClassifiedError>;
 }
-
-pub type MemoryInferenceClient = Arc<dyn MemoryInferencePort>;
 
 #[async_trait]
 impl<T> MemoryInferencePort for Arc<T>
@@ -119,152 +118,6 @@ impl DirectMemoryInferenceClient {
             completions_url_override: self.completions_url_override.as_deref(),
             request_timeout: self.request_timeout,
         }
-    }
-}
-
-pub(crate) struct DurableMemoryInferenceClient {
-    offering_id: String,
-    model_name: String,
-    shared_pool: astra_core::SharedPool,
-    model_service: Arc<dyn astra_services::ModelService>,
-    user_id: String,
-}
-
-impl DurableMemoryInferenceClient {
-    pub(crate) fn new(
-        offering_id: String,
-        model_name: String,
-        shared_pool: astra_core::SharedPool,
-        model_service: Arc<dyn astra_services::ModelService>,
-        user_id: impl Into<String>,
-    ) -> Self {
-        Self {
-            offering_id,
-            model_name,
-            shared_pool,
-            model_service,
-            user_id: user_id.into(),
-        }
-    }
-}
-
-impl std::fmt::Debug for DurableMemoryInferenceClient {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DurableMemoryInferenceClient")
-            .field("offering_id", &self.offering_id)
-            .field("model_name", &self.model_name)
-            .finish()
-    }
-}
-
-#[async_trait]
-impl MemoryInferencePort for DurableMemoryInferenceClient {
-    fn model_name(&self) -> &str {
-        &self.model_name
-    }
-
-    async fn complete(
-        &self,
-        request: MemoryInferenceRequest<'_>,
-    ) -> Result<MemoryInferenceResponse, astra_core::ClassifiedError> {
-        // Reuse the run/completion admission contract for every background
-        // provider attempt. Never retain stale plaintext routes in the client.
-        let execution = self
-            .model_service
-            .admit_model_offering(self.user_id.clone(), self.offering_id.clone())
-            .await
-            .map_err(|(status, axum::Json(error))| {
-                astra_core::ClassifiedError::new(
-                    astra_core::ErrorKind::PolicyDenied,
-                    format!("Memory model admission failed ({status}): {}", error.detail),
-                )
-            })?;
-        // Retrieval reranking is a typed batched judgment. Its output budget
-        // is a minimum needed to represent every candidate decision, rather
-        // than a best-effort generation ceiling. Reject an admitted Offering
-        // that cannot satisfy that contract before reserving durable inference
-        // state or contacting the provider; callers can then use their normal
-        // deterministic fallback without treating truncated JSON as a model
-        // decision.
-        if request.purpose == InferencePurpose::MemoryRetrievalRerank
-            && astra_turn_types::output_budget_exceeds_completion_cap(
-                request.max_output_tokens,
-                execution.max_completion_tokens,
-            )
-        {
-            tracing::warn!(
-                offering_id = %self.offering_id,
-                model_name = %execution.model_name,
-                configured_max_completion_tokens = ?execution.max_completion_tokens,
-                required_output_tokens = request.max_output_tokens,
-                "memory judgment route cannot emit a complete typed answer; no provider request dispatched"
-            );
-            return Err(astra_core::ClassifiedError::new(
-                astra_core::ErrorKind::ResourceLimit,
-                "memory judgment Offering output limit is below the required typed answer budget",
-            ));
-        }
-        let memory_thinking = if execution.subscription.is_some() {
-            // The subscription Responses contract does not accept the
-            // explicit Off setting, even if its model advertises "none".
-            ThinkingConfig::ModelDefault
-        } else if execution.inference_protocol
-            == Some(astra_core::model_wire::LlmProviderProtocol::OpenAiResponses)
-        {
-            ThinkingConfig::bounded_auxiliary(
-                &execution.provider,
-                execution
-                    .thinking_capability
-                    .map(|capability| capability.as_str()),
-                execution.thinking_protocol.unwrap_or_else(|| {
-                    astra_core::model_wire::thinking::canonical_thinking_protocol(
-                        &execution.provider,
-                        &execution.base_url,
-                        execution.upstream_model_name(),
-                    )
-                }),
-                execution.supported_reasoning_efforts.as_deref(),
-            )
-        } else {
-            ThinkingConfig::Off
-        };
-        let memory_temperature = if execution.subscription.is_some()
-            || execution.inference_protocol
-                == Some(astra_core::model_wire::LlmProviderProtocol::OpenAiResponses)
-        {
-            None
-        } else {
-            Some(request.preferred_temperature)
-        };
-        let route = LlmExecutionRoute::from_admitted(&execution);
-        let ledger = crate::turn::llm::durable::DurableInferenceLedger::new(
-            self.shared_pool.clone(),
-            &self.user_id,
-            execution.clone(),
-        );
-        let result = ledger
-            .execute_nonstream(
-                global_llm_client(),
-                request.invocation_scope.clone(),
-                LlmCall {
-                    purpose: request.purpose,
-                    messages: request.messages,
-                    tools: &[],
-                    cache_capability: None,
-                    route,
-                    max_output_tokens: Some(request.max_output_tokens),
-                    temperature: memory_temperature,
-                    thinking: &memory_thinking,
-                },
-                request.deadline,
-            )
-            .await
-            .into_result()?;
-        Ok(MemoryInferenceResponse {
-            text: result.full_text,
-            model_used: result.model_used,
-            judgment_provenance: result.judgment_provenance,
-        })
     }
 }
 

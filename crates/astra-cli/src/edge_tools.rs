@@ -6003,7 +6003,7 @@ impl ToolExecutor {
                             return "Error: memory session_audit requires an active session_id"
                                 .to_string();
                         };
-                        let mut inventory = match astra_services::session_memory_inventory::load_local_session_memory_inventory(
+                        let inventory = match astra_services::session_memory_inventory::load_local_session_memory_inventory(
                             &session_id,
                         ) {
                             Ok(inventory) => inventory,
@@ -6013,46 +6013,6 @@ impl ToolExecutor {
                                 );
                             }
                         };
-                        if let Some(base) = self.cloud_base.as_deref() {
-                            let Some(token) = self.cloud_token() else {
-                                return "Error: session memory status requires an authenticated server connection".to_string();
-                            };
-                            let result = async {
-                                let api = astra_thin_client::ThinClient::new(base, None)
-                                    .map_err(|error| error.to_string())?;
-                                api.get_bearer_path_query_json::<Value>(
-                                    &token,
-                                    &astra_thin_client::paths::session_memory_status(&session_id),
-                                    &[],
-                                )
-                                .await
-                                .map_err(|error| error.to_string())
-                            };
-                            let status = match tokio::time::timeout(
-                                std::time::Duration::from_secs(5),
-                                result,
-                            )
-                            .await
-                            {
-                                Ok(Ok(status)) => status,
-                                Ok(Err(error)) => {
-                                    return format!(
-                                        "Error: session memory status unavailable: {}",
-                                        Self::safe_session_memory_detail(&error, 512)
-                                    );
-                                }
-                                Err(_) => {
-                                    return "Error: session memory status timed out".to_string();
-                                }
-                            };
-                            if status.get("session_id").and_then(Value::as_str)
-                                != Some(session_id.as_str())
-                                || !status.get("requested").is_some_and(Value::is_boolean)
-                            {
-                                return "Error: session memory status response has an invalid session or shape".to_string();
-                            }
-                            inventory.lifecycle = Some(status);
-                        }
                         return serde_json::to_string(&inventory).unwrap_or_else(|error| {
                             format!("Error: serialize session memory extraction audit: {error}")
                         });
@@ -11099,57 +11059,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn memory_session_audit_reports_server_lifecycle_or_an_error() {
-        use wiremock::matchers::{header, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = astra_services::session_journal::JournalDirGuard::new(temp.path());
-        for (status, response_session) in [(200, "session-1"), (200, "other"), (503, "session-1")] {
-            let server = MockServer::start().await;
-            Mock::given(method("GET"))
-                .and(path("/sessions/session-1/memory/status"))
-                .and(header("authorization", "Bearer selected-token"))
-                .respond_with(if status == 200 {
-                    ResponseTemplate::new(status).set_body_json(json!({
-                        "session_id":response_session, "requested":false, "extraction_pending":true,
-                        "extraction_issue":"uncertain_write_source_changed", "attempts":3
-                    }))
-                } else {
-                    ResponseTemplate::new(status).set_body_json(json!({
-                        "detail":"unavailable Bearer synthetic-private-token-0123456789"
-                    }))
-                })
-                .expect(1)
-                .mount(&server)
-                .await;
-            let executor = test_executor()
-                .with_cloud(server.uri(), "selected-token")
-                .with_active_session_id("session-1");
-            let result = astra_tools::ToolExecutor::execute_with_metadata(
-                &executor,
-                "memory",
-                &json!({"action":"session_audit"}),
-            )
-            .await;
-            if status == 200 && response_session == "session-1" {
-                assert!(!result.is_error, "{result:?}");
-                let audit: Value = serde_json::from_str(&result.output).unwrap();
-                assert_eq!(audit["inventory_source"], "local_journal");
-                assert_eq!(
-                    audit["lifecycle"]["extraction_issue"],
-                    "uncertain_write_source_changed"
-                );
-                assert_eq!(audit["lifecycle"]["attempts"], 3);
-            } else {
-                assert!(result.is_error, "{result:?}");
-                assert!(result.output.contains("session memory status"));
-                assert!(!result.output.contains("synthetic-private-token"));
-            }
-        }
-    }
-
-    #[tokio::test]
     async fn memory_session_audit_surfaces_corrupt_journal_instead_of_reporting_zero() {
         let temp = tempfile::tempdir().unwrap();
         let _guard = astra_services::session_journal::JournalDirGuard::new(temp.path());
@@ -11876,7 +11785,7 @@ pub(crate) mod tests {
             let server = MockServer::start().await;
             let memory = json!({
                 "memory_id":"current", "memory_type":"working", "session_id":"session-1",
-                "content":astra_runtime::session_memory::runner::encode_session_memory_entry(
+                "content":crate::test_utils::fixture_session_memory_entry(
                     "session-1", "## Active Goals\n- Continue review\n")
             });
             let payload = json!({"memories": if present { vec![memory] } else { vec![] }});

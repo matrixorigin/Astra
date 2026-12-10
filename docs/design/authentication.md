@@ -230,8 +230,7 @@ authentication (including any environment-identity check) also has a 15-second
 deadline. Once exchange starts, Escape/Ctrl-C reports that completion is pending
 instead of claiming cancellation after credentials may have committed.
 Runtime retirement and session finalization also run on this supervised owner
-from an owned snapshot of the canonical finalizer's inputs. The terminal does
-not await optional memory maintenance. Password account replacement keeps
+from an owned snapshot of the canonical finalizer's inputs. Password account replacement keeps
 credentials unpublished until the old owner's durable boundary settles.
 If the local journal cannot be opened or the end cannot be prepared, the
 original credentials, runtime, transcript and checkout remain attached for
@@ -242,18 +241,12 @@ If credential publication then fails, the original account remains selected but
 the retired Session is detached from state and the visible transcript. Its
 journal is retained with an explicit resume/retry notice. A successful password
 switch also replaces the old transcript, including edit-last input; same-owner
-reauthentication preserves it. Password memory-maintenance failures are reported
-separately without undoing a successful sign-in.
-Browser login stops the execution runtime first, but finalizes the captured
+reauthentication preserves it. Browser login stops the execution runtime first, but finalizes the captured
 Session only after publication proves that the account or environment changed.
 Same-owner browser reauthentication preserves the Session, transcript and model;
 cancellation never writes a SessionEnd or completes its workspace. Old-session
-journal or optional memory-finalization failures are reported separately from
-committed authentication: the new account still rebuilds its services and
-registers execution. If the old credential generation no longer admits memory
-finalization, the CLI retains the old session data and explicitly asks the user
-to sign in to that account, resume its session and exit to retry. It never borrows
-the new account's credentials or silently claims that memory was finalized.
+journal failures are reported separately from committed authentication: the new
+account still rebuilds its services and registers execution.
 Graceful shutdown settles the resulting
 prepared publication through the same credential owner.
 Native UC browser login rejects an environment bearer before opening the browser
@@ -261,18 +254,15 @@ or publishing credentials, using the same guard as native process binding. A
 rejected attempt therefore leaves the original account usable after restart.
 
 Both password and browser completion rebuild identity-owned Skill/MCP services
-and the session-memory port before runtime initialization. Credential publication
+before runtime initialization. Credential publication
 invalidates the preceding private cache with a fresh registry, never the writable
 process-wide empty registry. Password completion rebuilds these identity services
 even when execution registration fails; a same-account runtime and heartbeat can
-continue with the current memory and Skill providers. The
+continue with the current Skill providers. The
 event loop replaces its own registry, MCP and observer references and restarts
-discovery; signed-out onboarding installs the memory port for the first time.
-The memory service uses the canonical account ID already returned by password
-authentication or UC binding. Credential settlement does not repeat `/auth/me`;
-optional startup identity discovery has a ten-second overall deadline. Cancelling
-browser waiting reattaches the exact retired memory service only while its
-original credential binding remains current, without another network request.
+discovery.
+Explicit memory operations resolve the current authenticated account and
+Session when they execute; signing in does not start memory maintenance.
 Post-login preference reads, model discovery and outbox wakeups use the existing
 catalog task owner independently of Edge registration success. Registration
 failure remains visible and does not automatically submit queued input.
@@ -355,18 +345,13 @@ ignore the new attempt-only field rather than interpreting it as the legacy
 `admission_state: rejected` guarantee. An admitted run or resume failure is never
 relabeled as an unexecuted turn.
 
-At browser re-login the CLI detaches its old session-memory service while waiting
-for authentication. Actual account replacement finalizes only the captured old
-owner's journal and workspace; optional memory maintenance uses that service's
-captured bearer or verified refresh authority, never replacement credentials.
-Successful completion rebuilds that service with
-the authenticated identity, including when the process started signed out. It
-also replaces the remote skill registry and its private cache, restarts external
-discovery, and attaches both the workbench and runtime to the new registry.
-Same-account re-login still replaces these clients because the credential
-generation changed; previously created transports remain generation-pinned.
-Cancelling browser waiting restores the previous identity's memory service and
-external discovery through the same completion path as an unsuccessful login.
+At browser re-login, account replacement finalizes only the captured old
+owner's journal and workspace. Successful completion replaces the remote skill
+registry and private cache, restarts external discovery, and attaches the
+workbench and runtime to the new registry. Same-account re-login still replaces
+these clients because the credential generation changed. Cancelling browser
+waiting restores external discovery through the same completion path as an
+unsuccessful login.
 Native CLI memory proxy operations use the selected environment's endpoint and
 refreshing generation-bound credential together, ignoring conflicting legacy
 URL configuration and refusing HTTP redirects. Legacy memory proxy routing is

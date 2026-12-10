@@ -4362,7 +4362,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
     // PR 5a: post-sampling hook. Fires exactly once after a
     // successful turn has been received AND cleanly ingested
     // (non-Fatal outcome), BEFORE any side effects (tool phase,
-    // microcompact prep, memory extraction).
+    // microcompact prep).
     //
     // Fatal ingest outcomes include SSE-embedded rate limits,
     // context-window overflows, and provider 5xx strings. On those,

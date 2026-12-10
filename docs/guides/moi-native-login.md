@@ -280,24 +280,18 @@ scoped Memoria consent takes precedence. The memory namespace is `uc_` followed
 by the base64url SHA-256 of issuer, a NUL separator and subject; it fits Memoria's
 64-byte owner contract without truncation or cross-issuer account merging.
 
-Recall, explicit tools, HTTP memory routes and background writes use that same
-resolver. Requests use `Authorization: Memoria-Owner ...` and the resolved owner,
+Recall, explicit tools and HTTP memory routes use that same resolver. Requests use `Authorization: Memoria-Owner ...` and the resolved owner,
 never an unrestricted Bearer master credential. The deployment key remains on
 the Server; clients do not receive or configure it. Memoria must support this
 owner-scoped scheme (0.5.2 or a verified compatible image). Old images fail
 closed; do not silently retry with the Bearer master scheme.
-Durable session-memory extraction and finalization additionally require Memoria's
-`POST /v1/memories/idempotent` endpoint. Upgrade Memoria before enabling the matched
-Astra image; an older backend preserves working memory and reports failed
-maintenance instead of falling back to an ordinary write.
 This Astra build also requires fresh schema contract `2026-10-14-v102` for its
 recovery journal. The repository rejects older schema markers instead of
 automatically migrating them; coordinate the database rollout before replacing
 an existing deployment image.
 
-Automatic prompt recall shares one 750 ms budget across authorization and
-retrieval. Failure contributes no memory evidence and does not prevent the model
-turn. Explicit writes still report their real failure; no success is fabricated.
+Models recall or save memory through the explicit tool when appropriate.
+Failures and pending writes are reported without claiming that storage succeeded.
 The UC extension does not authorize MOI-managed runtime grants as native users.
 
 The UC deployment must register the native public client, resource audiences,

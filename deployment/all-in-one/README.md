@@ -136,9 +136,9 @@ ASTRA_EDGE_WORKSPACE_DIR=/path/to/repo make stack-up-server-edge
 
 With the default self-hosted configuration, `astra login` prompts for the local Astra username and password. The example pins Memoria 0.5.3 and explicitly sets `MEMORIA_SELF_HOSTED_MASTER_ACCESS=1`. Astra uses the configured `MEMORIA_MASTER_KEY` through the non-admin `Memoria-Owner` scheme only for active local password accounts with no scoped binding or retained Memoria identity. Existing scoped owners and `none` / `read_only` consent remain authoritative; disconnect and account deactivation deny already-created runtime consumers. The Server's implicit default is still disabled, and hosted/browser-login deployments must leave the flag disabled.
 
-The pinned Memoria 0.5.3 image supports [idempotent writes](https://github.com/matrixorigin/Memoria/pull/310)
-for session-memory finalization. Astra extracts session memory with its configured
-model; Memoria stores and retrieves the resulting records.
+The configured Memoria service handles memory operations selected by the model
+or requested through memory management commands. Creating, switching or closing
+a Session does not trigger automatic memory extraction or maintenance.
 
 Existing `.env` files are not overwritten by `stack-env`. If upgrading from an image that predates owner-scoped authentication, back up the database, set `MEMORIA_IMAGE` to a verified compatible image and `MEMORIA_SELF_HOSTED_MASTER_ACCESS=1`, then run `make stack-up` to recreate affected containers. `make stack-setup` preserves explicit opt-outs and custom images. Updating only the image leaves access disabled (403); enabling only the flag with an old image fails authentication (401). To upgrade an existing 0.5.2 installation, set `MEMORIA_IMAGE` to the 0.5.3 digest from `.env.example` before recreating the Memoria service.
 

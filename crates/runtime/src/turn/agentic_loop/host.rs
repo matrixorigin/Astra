@@ -1075,8 +1075,8 @@ pub trait AgenticLoopHost: Send {
 
     /// The final user-visible output is now immutable and available to the
     /// host. This is intentionally a separate lifecycle boundary from full
-    /// turn settlement: checkpointing, telemetry, memory extraction, and
-    /// remote projections may continue afterwards, but they must not make an
+    /// turn settlement: checkpointing, telemetry and remote projections may
+    /// continue afterwards, but they must not make an
     /// already-visible answer look as though the model is still generating.
     ///
     /// Implementations may publish a typed output-settled event here. The
@@ -4025,13 +4025,6 @@ pub struct AgenticLoopState {
     /// Used for facts-first anchor, injection, compaction, and microcompact pin list.
     pub session_facts: astra_turn_types::session_facts::SessionFacts,
 
-    // ── Session-memory extraction (LLM-backed L1) ──
-    /// Shared service for explicit session finalization and sub-run wiring.
-    /// Ordinary turn completion does not schedule extraction or duplicate its
-    /// inputs. The service owns selector resolution, debounce and worker custody.
-    pub memory_extraction_service:
-        Option<std::sync::Arc<crate::session_memory::MemoryExtractionService>>,
-
     // ── Approval checkpoint persistence ──
     /// Approval overrides synchronized from CLI's PermissionManager before each turn.
     /// Written to HeavyCheckpoint so approval decisions survive session restarts.
@@ -4214,7 +4207,6 @@ impl AgenticLoopState {
             runtime_tool_executor: None,
             interruption: None,
             session_facts: Default::default(),
-            memory_extraction_service: None,
             approval_overrides: None,
             session_turn: 0,
             canonical_turn_chain_id: None,

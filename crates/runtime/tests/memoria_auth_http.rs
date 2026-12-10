@@ -267,7 +267,7 @@ async fn public_memoria_auth_uses_one_provider_and_enforces_disconnect() {
         local.user_id.clone(),
     )
     .with_self_hosted_fallback(base.clone(), "self-hosted-fallback-key".into());
-    assert!(local_port.admits_operation(true).await.unwrap());
+    assert!(local_port.resolve_tool_transport(true).await.is_ok());
     let write_transport = local_port
         .resolve_tool_transport(true)
         .await
@@ -296,11 +296,17 @@ async fn public_memoria_auth_uses_one_provider_and_enforces_disconnect() {
         .unwrap();
     assert_eq!(local_transport.owner_user_id, local.user_id);
     assert!(local_transport.owner_scoped_master);
+    let tool = astra_tools::memoria::MemoriaToolGateway::new(None, None)
+        .require_composition_port()
+        .with_memoria_port(Arc::new(local_port.clone()));
+    let receipt = tool
+        .call(
+            "remember",
+            &json!({"content":"local", "memory_type":"semantic"}),
+        )
+        .await;
     assert_eq!(
-        local_port
-            .store("local", "semantic", None, None)
-            .await
-            .unwrap(),
+        serde_json::from_str::<Value>(&receipt).unwrap()["memory_id"],
         "local-memory"
     );
     // Even with self-hosted fallback enabled, the persisted scoped binding
@@ -388,8 +394,21 @@ async fn public_memoria_auth_uses_one_provider_and_enforces_disconnect() {
             login["user_id"].as_str().unwrap().to_string(),
         )
         .with_self_hosted_fallback(base, "self-hosted-fallback-key".into());
-    assert!(retained_scoped_port.admits_operation(false).await.unwrap());
-    assert!(!retained_scoped_port.admits_operation(true).await.unwrap());
+    let retained_tool = astra_tools::memoria::MemoriaToolGateway::new(None, None)
+        .require_composition_port()
+        .with_memoria_port(Arc::new(retained_scoped_port.clone()));
+    assert!(
+        retained_scoped_port
+            .resolve_tool_transport(false)
+            .await
+            .is_ok()
+    );
+    assert!(
+        retained_scoped_port
+            .resolve_tool_transport(true)
+            .await
+            .is_err()
+    );
     assert!(
         retained_scoped_port
             .resolve_tool_transport(true)
@@ -474,7 +493,12 @@ async fn public_memoria_auth_uses_one_provider_and_enforces_disconnect() {
             .unwrap()
             .is_empty()
     );
-    assert!(retained_scoped_port.admits_operation(true).await.unwrap());
+    assert!(
+        retained_scoped_port
+            .resolve_tool_transport(true)
+            .await
+            .is_ok()
+    );
     changed["memory_access"] = json!("none");
     sqlx::query("UPDATE auth_tokens SET metadata = ? WHERE type = 'memoria_connection' AND provider = 'memoria' AND scope_user_id = ?")
         .bind(changed.to_string()).bind(user_id).execute(pool.get()).await.unwrap();
@@ -497,12 +521,11 @@ async fn public_memoria_auth_uses_one_provider_and_enforces_disconnect() {
         MemoryRetrievalOutcome::NotAttempted
     );
     assert_no_summary(&retained_scoped_port).await;
-    let denial = retained_scoped_port
-        .store("revoked after admission", "semantic", None, None)
-        .await
-        .unwrap_err();
+    let denial = retained_tool
+        .call("remember", &json!({"content":"revoked after admission"}))
+        .await;
     assert_eq!(
-        denial,
+        serde_json::from_str::<Value>(&denial).unwrap()["error"],
         astra_services::auth::memoria::MemoryAccess::None
             .denial_message(true)
             .unwrap()
@@ -596,7 +619,6 @@ async fn public_memoria_auth_uses_one_provider_and_enforces_disconnect() {
     );
     assert_no_summary(&retained_scoped_port).await;
     assert_eq!(reads.count(), reads_after_disconnect);
-    assert!(!retained_scoped_port.admits_operation(false).await.unwrap());
     assert!(
         retained_scoped_port
             .resolve_tool_transport(false)
@@ -605,9 +627,18 @@ async fn public_memoria_auth_uses_one_provider_and_enforces_disconnect() {
     );
     assert!(
         retained_scoped_port
-            .store("revoked", "semantic", None, None)
+            .resolve_tool_transport(false)
             .await
             .is_err()
+    );
+    let denied = retained_tool
+        .call("remember", &json!({"content":"revoked"}))
+        .await;
+    assert!(
+        serde_json::from_str::<Value>(&denied)
+            .unwrap()
+            .get("error")
+            .is_some()
     );
     assert_eq!(calls.load(Ordering::SeqCst), calls_after_disconnect);
 
@@ -616,7 +647,7 @@ async fn public_memoria_auth_uses_one_provider_and_enforces_disconnect() {
         .execute(pool.get())
         .await
         .unwrap();
-    assert!(!local_port.admits_operation(true).await.unwrap());
+    assert!(local_port.resolve_tool_transport(true).await.is_err());
     assert!(local_port.resolve_tool_transport(true).await.is_err());
     assert!(matches!(
         local_port.retrieve("query", None, 1).await,
@@ -624,11 +655,12 @@ async fn public_memoria_auth_uses_one_provider_and_enforces_disconnect() {
     ));
     assert_eq!(reads.count(), reads_after_disconnect);
     assert!(local_port.resolve_tool_transport(true).await.is_err());
+    let denied = tool.call("remember", &json!({"content":"inactive"})).await;
     assert!(
-        local_port
-            .store("inactive", "semantic", None, None)
-            .await
-            .is_err()
+        serde_json::from_str::<Value>(&denied)
+            .unwrap()
+            .get("error")
+            .is_some()
     );
     assert_eq!(calls.load(Ordering::SeqCst), calls_after_disconnect);
     sqlx::query("DELETE FROM auth_users WHERE user_id = ?")
@@ -636,18 +668,19 @@ async fn public_memoria_auth_uses_one_provider_and_enforces_disconnect() {
         .execute(pool.get())
         .await
         .unwrap();
-    assert!(!local_port.admits_operation(false).await.unwrap());
+    assert!(local_port.resolve_tool_transport(false).await.is_err());
     assert!(matches!(
         local_port.retrieve("query", None, 1).await,
         Err(MemoriaOperationError::Disabled(_))
     ));
     assert_eq!(reads.count(), reads_after_disconnect);
     assert!(local_port.resolve_tool_transport(false).await.is_err());
+    let denied = tool.call("remember", &json!({"content":"deleted"})).await;
     assert!(
-        local_port
-            .store("deleted", "semantic", None, None)
-            .await
-            .is_err()
+        serde_json::from_str::<Value>(&denied)
+            .unwrap()
+            .get("error")
+            .is_some()
     );
     assert_eq!(calls.load(Ordering::SeqCst), calls_after_disconnect);
     // Closing this isolated fixture's pool creates a real authority lookup

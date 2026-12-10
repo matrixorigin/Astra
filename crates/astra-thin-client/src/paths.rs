@@ -166,16 +166,6 @@ pub fn session(id: &str) -> String {
     format!("/sessions/{id}")
 }
 
-#[inline]
-pub fn session_memory_finalize(id: &str) -> String {
-    format!("/sessions/{}/memory/finalize", model_segment(id))
-}
-
-#[inline]
-pub fn session_memory_status(id: &str) -> String {
-    format!("/sessions/{}/memory/status", model_segment(id))
-}
-
 pub fn session_run_activity(session_id: &str, run_id: &str) -> String {
     format!(
         "/sessions/{}/runs/{}/activity",
@@ -541,14 +531,6 @@ mod tests {
     #[test]
     fn session_path() {
         assert_eq!(session("abc"), "/sessions/abc");
-    }
-
-    #[test]
-    fn session_memory_status_encodes_opaque_id() {
-        assert_eq!(
-            session_memory_status("a/b?c"),
-            "/sessions/a%2Fb%3Fc/memory/status"
-        );
     }
 
     #[test]

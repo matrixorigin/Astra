@@ -97,10 +97,8 @@ impl PostLoopPersistContext {
         canonical_result: Result<(), String>,
     ) -> Result<(), String> {
         if let Err(error) = canonical_result {
-            // Memory extraction and session-end hooks are derived
-            // from the canonical turn. Publishing any of
-            // them after the canonical transaction
-            // failed creates a second, contradictory source of truth. Retain
+            // Session-end hooks are derived from the canonical turn. Publishing
+            // them after a failed transaction creates a contradictory source of truth. Retain
             // the classified terminal failure and append-only provider/tool
             // evidence, but fail closed before derived state escapes.
             return Err(format!("canonical transaction failed: {error}"));

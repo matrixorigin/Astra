@@ -47,7 +47,6 @@ fn client_failure_kind(error: &ThinClientError) -> ErrorKind {
 fn judgment_session_request(client_session_ref: Option<String>) -> SessionCreateRequest {
     SessionCreateRequest {
         client_session_ref,
-        auto_memory_enabled: Some(false),
         title: Some("Evidence judgment".into()),
         metadata: Some(serde_json::Map::from_iter([
             ("purpose".into(), json!("verification_judge")),

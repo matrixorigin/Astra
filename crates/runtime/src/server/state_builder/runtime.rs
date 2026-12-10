@@ -35,13 +35,8 @@ pub(super) async fn build_runtime_wiring(
     ));
     let matrix_rt = Arc::new(
         crate::matrix_cloud_runtime::MatrixCloudRuntime::attach(shared_pool.clone(), "default")
-            .with_encryptor(
-                Arc::clone(run_encryptor),
-                memoria_port,
-                state.model_service.clone(),
-            ),
+            .with_encryptor(Arc::clone(run_encryptor)),
     );
-    let memory_extraction_service = matrix_rt.clone_memory_extraction_service();
     let workspace_record_store = Arc::new(astra_services::DatabaseWorkspaceRecordStore::new(
         shared_pool.clone(),
     ));
@@ -65,8 +60,8 @@ pub(super) async fn build_runtime_wiring(
         .with_edge_connection_pool(state.edge_connection_pool.clone())
         .with_skill_service(state.skill_service.clone())
         .with_reflect_service(state.reflect_service.clone());
-        if let Some(svc) = memory_extraction_service.as_ref() {
-            exec = exec.with_memory_extraction_service(Arc::clone(svc));
+        if let Some(svc) = memoria_port.as_ref() {
+            exec = exec.with_memoria_client(Arc::clone(svc));
         }
         Arc::new(exec)
     };
@@ -117,8 +112,8 @@ pub(super) async fn build_runtime_wiring(
     .with_run_concurrency_limit(run_concurrency_limit)
     .with_metrics_registry(state.metrics_registry())
     .with_tool_execution_service(state.tool_execution_service.clone());
-    if let Some(svc) = memory_extraction_service.as_ref() {
-        run_lifecycle = run_lifecycle.with_memory_extraction_service(Arc::clone(svc));
+    if let Some(svc) = memoria_port.as_ref() {
+        run_lifecycle = run_lifecycle.with_memoria_client(Arc::clone(svc));
     }
 
     #[cfg(feature = "harness")]

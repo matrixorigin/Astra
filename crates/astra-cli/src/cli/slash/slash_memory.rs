@@ -245,9 +245,9 @@ fn select_session_memory_record(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("Invalid session memory response: {error}"))?;
     let Some((memory, snapshot)) =
-        astra_runtime::session_memory::runner::select_latest_session_memory_snapshot(
+        astra_runtime::session_memory::snapshot::select_latest_session_memory_snapshot(
             &memories, session_id,
-        )
+        )?
     else {
         return Ok(None);
     };
@@ -269,11 +269,11 @@ pub(crate) async fn load_remote_session_memory(
     const SESSION_MEMORY_TOP_K: usize = 64;
     const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
     let typed_payload = serde_json::json!({
-        "query": astra_runtime::session_memory::runner::SESSION_MEMORY_PREFIX,
+        "query": astra_runtime::session_memory::snapshot::SESSION_MEMORY_PREFIX,
         "top_k": SESSION_MEMORY_TOP_K,
         "session_id": session_id,
         "session_scope": "only",
-        "memory_types": [astra_runtime::session_memory::runner::SESSION_MEMORY_MEMORIA_TYPE],
+        "memory_types": [astra_runtime::session_memory::snapshot::SESSION_MEMORY_MEMORIA_TYPE],
     });
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let mut response = api
@@ -717,6 +717,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_session_display_uses_the_authoritative_snapshot_response() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let content = crate::test_utils::fixture_session_memory_entry(
+            "session-1",
+            "## Current State\n- Current corrected state\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/memory/retrieve"))
+            .and(body_partial_json(serde_json::json!({
+                "query":astra_runtime::session_memory::snapshot::SESSION_MEMORY_PREFIX,
+                "session_id":"session-1", "memory_types":["working"]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "memories":[{"memory_id":"current", "session_id":"session-1", "memory_type":"working", "content":content}]
+            })))
+            .expect(1)
+            .mount(&server).await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let record = super::load_remote_session_memory(&api, "token", "session-1")
+            .await
+            .unwrap()
+            .unwrap();
+        let displayed = format_session_memory_response(
+            record.summary.as_deref(),
+            &record.body,
+            Some("session-1"),
+            true,
+        );
+        assert!(displayed.contains("Current corrected state"), "{displayed}");
+    }
+
+    #[tokio::test]
     async fn remote_session_memory_rejects_oversized_response() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -872,7 +907,7 @@ mod tests {
             "memories": [
                 {
                     "memory_id": "mem-1",
-                    "content": astra_runtime::session_memory::runner::encode_session_memory_entry(
+                    "content": crate::test_utils::fixture_session_memory_entry(
                         "sess-1",
                         "## Active Goals\n- Fix memory\n"
                     ),
@@ -907,7 +942,7 @@ mod tests {
 
     #[test]
     fn session_memory_selects_newest_matching_snapshot_regardless_of_order() {
-        use astra_runtime::session_memory::runner::{SessionMemorySnapshot, SessionNarrative};
+        use astra_runtime::session_memory::snapshot::{SessionMemorySnapshot, SessionNarrative};
         let memory = |id: &str, row_session: &str, turn: u32, state: &str| {
             let snapshot = SessionMemorySnapshot {
                 schema_version: 2,
@@ -983,7 +1018,7 @@ mod tests {
                     "memory_id": "remote-current",
                     "memory_type": "working",
                     "session_id": session_id,
-                    "content": astra_runtime::session_memory::runner::encode_session_memory_entry(
+                    "content": crate::test_utils::fixture_session_memory_entry(
                         &session_id, "## Current State\n- Current remote state\n"
                     )
                 }]

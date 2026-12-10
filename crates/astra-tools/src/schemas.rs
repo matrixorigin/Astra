@@ -2525,7 +2525,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "memory",
-                "description": "Remember or recall durable facts, preferences and decisions across sessions. Recall is fallible; never store secrets.",
+                "description": "Save, recall or manage useful facts, preferences and context when appropriate. Recall is fallible; never store secrets.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -2533,7 +2533,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "action": {
                             "type": "string",
                             "enum": ["remember","recall","session_audit","expand","forget","update","reflect","profile","feedback"],
-                            "description": "Operation. session_audit reports extraction lifecycle, not stored records; recall is ranked, not a count."
+                            "description": "Operation. session_audit reports historical extraction events; recall is ranked, not a count."
                         },
                         "content": {"type": "string"},
                         "query": {"type": "string"},

@@ -460,7 +460,7 @@ pub static TOOL_CATALOG: &[ToolMeta] = &[
     // make the compact remember/recall surface resident.
     ToolMeta {
         name: "memory",
-        description: "Memory operations: store, retrieve, purge, correct, profile, search, feedback. Pass action parameter.",
+        description: "Remember, recall and manage useful facts, preferences and context when appropriate.",
         triggers: &[
             "memory", "remember", "recall", "forget", "store", "retrieve", "记忆", "记住", "回忆",
             "存储",

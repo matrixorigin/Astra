@@ -9,6 +9,5 @@ pub mod compact_prompt;
 pub mod grouping;
 pub mod history_summary;
 pub mod session_facts;
-pub mod session_memory_extract;
 pub mod summary;
 pub mod tool_delivery;

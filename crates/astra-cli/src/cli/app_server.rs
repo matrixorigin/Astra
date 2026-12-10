@@ -1403,10 +1403,9 @@ async fn start_server_thread(
     }
     // Publish only a Server-issued identity. The old local UUID was not a
     // session and made the first turn fail with "Session not found".
-    let session_id =
-        crate::cli::slash::slash_state::create_server_session_identity(api, token, None)
-            .await
-            .map_err(AppServerFailure::turn_failed)?;
+    let session_id = crate::cli::slash::slash_state::create_server_session_identity(api, token)
+        .await
+        .map_err(AppServerFailure::turn_failed)?;
     let mut guard = state.lock().await;
     set_thread_if_idle(
         &mut guard,

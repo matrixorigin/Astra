@@ -7,95 +7,52 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
-/// A memory handoff that remains pending until a test explicitly releases it.
-pub(crate) struct MemoryHandoffGate {
-    pub started: tokio::sync::oneshot::Receiver<String>,
-    pub release: tokio::sync::oneshot::Sender<()>,
-    pub completed: tokio::sync::oneshot::Receiver<()>,
-}
-
-struct GatedMemoryHandoff {
-    started: Mutex<Option<tokio::sync::oneshot::Sender<String>>>,
-    release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-    completed: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    fail: bool,
-}
-
-pub(crate) fn gated_memory_handoff(
-    fail: bool,
-) -> (
-    std::sync::Arc<dyn astra_runtime::turn::cloud::memoria_compact::MemoriaPort>,
-    MemoryHandoffGate,
-) {
-    let (started_tx, started) = tokio::sync::oneshot::channel();
-    let (release, release_rx) = tokio::sync::oneshot::channel();
-    let (completed_tx, completed) = tokio::sync::oneshot::channel();
-    (
-        std::sync::Arc::new(GatedMemoryHandoff {
-            started: Mutex::new(Some(started_tx)),
-            release: Mutex::new(Some(release_rx)),
-            completed: Mutex::new(Some(completed_tx)),
-            fail,
-        }),
-        MemoryHandoffGate {
-            started,
-            release,
-            completed,
-        },
-    )
-}
-
-#[async_trait::async_trait]
-impl astra_runtime::turn::cloud::memoria_compact::MemoriaPort for GatedMemoryHandoff {
-    async fn schedule_session_finalization(&self, session_id: &str) -> Result<bool, String> {
-        let started = self.started.lock().unwrap().take().expect("one handoff");
-        let release = self.release.lock().unwrap().take().expect("one handoff");
-        started
-            .send(session_id.to_owned())
-            .map_err(|_| "test dropped handoff".to_string())?;
-        release
-            .await
-            .map_err(|_| "test dropped handoff".to_string())?;
-        let _ = self
-            .completed
-            .lock()
-            .unwrap()
-            .take()
-            .expect("one handoff")
-            .send(());
-        if self.fail {
-            Err("simulated failure".into())
-        } else {
-            Ok(true)
+pub(crate) fn fixture_session_memory_entry(session_id: &str, markdown: &str) -> String {
+    use astra_runtime::session_memory::snapshot::{SessionMemorySnapshot, SessionNarrative};
+    let mut narrative = SessionNarrative::default();
+    let mut section = "";
+    for line in markdown.lines() {
+        let line = line.trim();
+        if let Some(heading) = line.strip_prefix("## ") {
+            section = heading;
+            continue;
+        }
+        let value = line.strip_prefix("- ").unwrap_or(line).trim();
+        if value.is_empty() {
+            continue;
+        }
+        match section {
+            "Session Title" => narrative.session_title = value.to_owned(),
+            "Task Specification" => narrative.task_spec = value.to_owned(),
+            "Current State" => narrative.current_state.push(value.to_owned()),
+            "Active Goals" => narrative.active_goals.push(value.to_owned()),
+            "Pending Todos" => narrative.pending_todos.push(value.to_owned()),
+            "Errors & Corrections" => narrative.corrections.push(value.to_owned()),
+            "Learnings" => narrative.learnings.push(value.to_owned()),
+            _ => {}
         }
     }
-
-    async fn retrieve_ext(
-        &self,
-        _query: &str,
-        _session: Option<&str>,
-        _top_k: usize,
-        _filter: bool,
-    ) -> Result<
-        Vec<astra_runtime::turn::cloud::memoria_compact::MemoriaMemory>,
-        astra_runtime::turn::cloud::memoria_compact::MemoriaOperationError,
-    > {
-        unreachable!("handoff must only schedule finalization")
-    }
-
-    async fn store(
-        &self,
-        _content: &str,
-        _kind: &str,
-        _session: Option<&str>,
-        _trust: Option<&str>,
-    ) -> Result<String, String> {
-        unreachable!("handoff must only schedule finalization")
-    }
-
-    async fn purge_working(&self, _session: &str) -> Result<u64, String> {
-        unreachable!("handoff must only schedule finalization")
-    }
+    let label = narrative
+        .current_state
+        .first()
+        .or(narrative.active_goals.first())
+        .cloned()
+        .unwrap_or_else(|| "Session memory".to_string());
+    let snapshot = SessionMemorySnapshot {
+        schema_version: 2,
+        session_id: session_id.to_owned(),
+        updated_turn: 0,
+        facts: Default::default(),
+        narrative,
+    };
+    astra_prompts::memory_proto::MemoryEntry::new_layered(
+        "session",
+        "active",
+        &label,
+        None,
+        Some(&serde_json::to_string(&snapshot).unwrap()),
+    )
+    .encode()
 }
 
 pub(crate) fn mock_model_catalog_json(names: &[&str]) -> serde_json::Value {

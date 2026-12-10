@@ -6783,20 +6783,6 @@ pub(crate) mod tests {
         {
             unreachable!()
         }
-
-        async fn store(
-            &self,
-            _content: &str,
-            _memory_type: &str,
-            _session_id: Option<&str>,
-            _trust_tier: Option<&str>,
-        ) -> Result<String, String> {
-            unreachable!()
-        }
-
-        async fn purge_working(&self, _session_id: &str) -> Result<u64, String> {
-            unreachable!()
-        }
     }
 
     #[test]
@@ -17813,7 +17799,7 @@ for line in sys.stdin:
             .execute("memory", &json!({"action": "session_audit"}))
             .await;
         let inventory: Value = serde_json::from_str(&result).expect("structured session audit");
-        assert_eq!(inventory["schema_version"].as_u64(), Some(2));
+        assert_eq!(inventory["schema_version"].as_u64(), Some(3));
         assert_eq!(
             inventory["report_type"].as_str(),
             Some("session_memory_extraction_audit")

@@ -96,7 +96,6 @@
 //! | Writer                          | Layers emitted          | Abstract source                                                                                                       |
 //! | ------------------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------- |
 //! | `memoria_compact.rs`            | abstract + detail       | LLM-synthesized in the same call that produces the compacted block. Prompt asks for "one-line topic < 150 chars".     |
-//! | `session_end_governance.rs`     | abstract + overview + detail | Deterministic from section counts, e.g. `"Session <sid>: N corrections, M learnings, K decisions"`. No extra LLM call. |
 //! | Short structural facts (pref, task, plan, insight) | abstract only | The fact *is* the abstract. Writer rejects its own input if it would exceed `ABSTRACT_MAX_CHARS`.             |
 //! | External/unstructured           | abstract only           | Writer synthesizes via simple heuristic (first sentence, trimmed, padded if < MIN). If even that fails, the write is refused at L2 — we do not ship unsynthesized content into the compact view. |
 //!

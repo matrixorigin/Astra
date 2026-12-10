@@ -427,12 +427,7 @@ fn spawn_password_registration(
         let result = crate::cli::edge_lifecycle::register_after_login(&api, &prepared.token).await;
         // Identity services are usable independently of execution registration.
         let services = Some(Box::new(
-            crate::cli::auth_flow::build_identity_services(
-                &api,
-                profile.as_deref(),
-                &prepared.user_id,
-            )
-            .await,
+            crate::cli::auth_flow::build_identity_services(&api, profile.as_deref()).await,
         ));
         Ok(LoginEffect::PasswordRegistered {
             context,
@@ -549,17 +544,13 @@ async fn settle_login_tasks_for_shutdown(
             }
             Ok(Ok(LoginEffect::PasswordAuthenticated { context, result })) => {
                 match settle_password_authentication(profile, &context, result, state).await {
-                    Ok(prepared) => {
-                        notices.extend(prepared.retirement_notice);
+                    Ok(_) => {
                         notices.push("Sign-in saved. Start Astra again to continue.".into());
                     }
                     Err(error) => notices.push(error),
                 }
             }
-            Ok(Ok(LoginEffect::PasswordRegistered {
-                result, prepared, ..
-            })) => {
-                notices.extend(prepared.retirement_notice);
+            Ok(Ok(LoginEffect::PasswordRegistered { result, .. })) => {
                 notices.push(
                     result
                         .err()
@@ -568,8 +559,7 @@ async fn settle_login_tasks_for_shutdown(
             }
             Ok(Ok(LoginEffect::PasswordPrepared { context, result })) => {
                 match apply_password_preparation(profile, &context, result, state) {
-                    Ok(prepared) => {
-                        notices.extend(prepared.retirement_notice);
+                    Ok(_) => {
                         notices.push("Sign-in saved. Start Astra again to continue.".into());
                     }
                     Err(error) => notices.push(error),
@@ -604,18 +594,15 @@ fn cancel_login_on_key(
     Some(cancelled)
 }
 
-type RetiredLoginMemory = (
-    crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
-    Option<Arc<dyn astra_runtime::turn::cloud::memoria_compact::MemoriaPort>>,
-);
+type RetiredLoginOwner = crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot;
 
 /// Browser credentials can commit just before a callback or shutdown error.
 /// Never resume the old attachment under a different authenticated owner.
 fn retire_obsolete_browser_attachment(
     state: &mut crate::SessionState,
-    retired: Option<&RetiredLoginMemory>,
+    retired: Option<&RetiredLoginOwner>,
 ) -> Result<bool, String> {
-    if retired.is_some_and(|(owner, _)| owner.owner_scope != astra_services::local_owner_scope()) {
+    if retired.is_some_and(|owner| owner.owner_scope != astra_services::local_owner_scope()) {
         crate::cli::auth_flow::commit_browser_session_identity(
             state,
             true,
@@ -658,19 +645,13 @@ fn reset_auth_chat_projection(
 
 fn restore_login_identity_services(
     state: &mut crate::cli::session::session_state::SessionState,
-    retired: &mut Option<RetiredLoginMemory>,
+    retired: &mut Option<RetiredLoginOwner>,
     discovery: &mut tokio::task::JoinHandle<
         crate::cli::session::session_runtime::ExternalPipelineDiscoveryReport,
     >,
     discovery_pending: &mut bool,
 ) {
-    // Cancellation retains the original authority. Reattach its exact service
-    // without another network probe; never attach it after credential changes.
-    if let Some((owner, memory)) = retired.take() {
-        if owner.is_current() {
-            state.session_memory_port = memory;
-        }
-    }
+    retired.take();
     if !*discovery_pending {
         *discovery = tokio::spawn(
             crate::cli::session::session_runtime::discover_external_pipeline_capabilities(
@@ -1417,18 +1398,14 @@ async fn ensure_work_start_session(
     api: &astra_thin_client::ThinClient,
     token: &str,
     session_id: Option<String>,
-    auto_memory_enabled: bool,
 ) -> Result<String, String> {
     if let Some(session_id) = session_id.filter(|value| !value.trim().is_empty()) {
         return Ok(session_id);
     }
-    let mut body = serde_json::json!({
+    let body = serde_json::json!({
         "title": "Work",
         "metadata": {"created_by": "tui_work_start"}
     });
-    if !auto_memory_enabled {
-        body["auto_memory_enabled"] = serde_json::json!(false);
-    }
     let raw = api
         .post_sessions_json(token, &body)
         .await
@@ -1465,14 +1442,7 @@ fn dispatch_work_start(
                 // `/work start` is a first-class lifecycle action. A fresh
                 // TUI therefore creates its durable Session as part of this
                 // operation instead of requiring a throwaway chat message.
-                match ensure_work_start_session(
-                    &request.api,
-                    &token,
-                    request.session_id,
-                    request.auto_memory_enabled,
-                )
-                .await
-                {
+                match ensure_work_start_session(&request.api, &token, request.session_id).await {
                     Ok(created_session_id) => {
                         session_id = Some(created_session_id);
                         let session_id = session_id
@@ -10017,7 +9987,7 @@ pub(crate) async fn run_tui_session(
     let (login_progress_tx, mut login_progress_rx) = tokio::sync::mpsc::unbounded_channel();
     let login_phase = Arc::new(super::login_control::LoginControl::default());
     let mut login_view_open = false;
-    let mut login_retired_memory: Option<RetiredLoginMemory> = None;
+    let mut login_retired_owner: Option<RetiredLoginOwner> = None;
     let mut model_catalog_loading = false;
     let mut deferred_model_catalog_effects = std::collections::VecDeque::new();
     let mut model_picker_scope: Option<ModelPickerScope> = None;
@@ -10525,7 +10495,6 @@ pub(crate) async fn run_tui_session(
                         // The retirement owner refuses active shell/agent work before
                         // taking any runtime or memory service from the Session.
                         let previous_auth = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
-                        let previous_memory = state.session_memory_port.clone();
                         let mut retirement = match auth_flow::prepare_browser_session_retirement(&mut state) {
                             Ok(retirement) => retirement,
                             Err(error) => {
@@ -10535,7 +10504,7 @@ pub(crate) async fn run_tui_session(
                                 continue;
                             }
                         };
-                        login_retired_memory = Some((previous_auth.clone(), previous_memory));
+                        login_retired_owner = Some(previous_auth.clone());
                         if external_skill_discovery_pending {
                             external_skill_discovery.abort();
                             let _ = (&mut external_skill_discovery).await;
@@ -10603,9 +10572,6 @@ pub(crate) async fn run_tui_session(
                         }
                         match prepared {
                             Ok(prepared) => {
-                                if let Some(notice) = &prepared.retirement_notice {
-                                    chat_widget.commit_system(history_cell::system::SystemCell::warning(notice));
-                                }
                                 if external_skill_discovery_pending {
                                     external_skill_discovery.abort();
                                     let _ = (&mut external_skill_discovery).await;
@@ -10662,7 +10628,7 @@ pub(crate) async fn run_tui_session(
                         schedule_queued_handoff(&handoff, &state, |event| event_stream.push_front(event), &mut followup_replay_armed);
                     }
                     Ok(LoginEffect::Completed { uc, identity }) => {
-                        login_retired_memory = None;
+                        login_retired_owner = None;
                         loop_try!(apply_browser_session_identity(&identity, &mut state, &mut chat_widget));
                         if identity.owner_changed {
                             rebind_workbench_observers(None, &task_board, &server_agent_observer, &plan_task_observer, &mut board_user_pin);
@@ -10720,7 +10686,7 @@ pub(crate) async fn run_tui_session(
                         // Cancellation before publication retains the old identity.
                         // Reattach its retired service only while the original
                         // credential binding is current, without an identity read.
-                        if loop_try!(retire_obsolete_browser_attachment(&mut state, login_retired_memory.as_ref())) {
+                        if loop_try!(retire_obsolete_browser_attachment(&mut state, login_retired_owner.as_ref())) {
                             crate::cli::edge_lifecycle::stop_heartbeat(&mut edge_heartbeat_task).await;
                             authenticated_api = if crate::cli::native_auth::active().is_some() {
                                 loop_try!(crate::cli::native_auth::bind_after_login(api))
@@ -10734,7 +10700,7 @@ pub(crate) async fn run_tui_session(
                             rebind_workbench_observers(None, &task_board, &server_agent_observer, &plan_task_observer, &mut board_user_pin);
                             refresh_footer_from_state(&mut bottom_pane, &state);
                         }
-                        restore_login_identity_services(&mut state, &mut login_retired_memory, &mut external_skill_discovery, &mut external_skill_discovery_pending);
+                        restore_login_identity_services(&mut state, &mut login_retired_owner, &mut external_skill_discovery, &mut external_skill_discovery_pending);
                         recover_queued_followups_after_cancelled_read(
                             &mut queued_followup_submissions,
                             &mut bottom_pane,
@@ -14585,7 +14551,7 @@ pub(crate) async fn run_tui_session(
                                         let w = guard.terminal.size().map(|s| s.width).unwrap_or(80);
                                         let pre_sid = state.session_id.clone();
                                         let pre_attachment_epoch = state.session_attachment_epoch;
-                                        let memory_notice = match crate::cli::slash::slash_session::restore_session_into_state(
+                                        if let Err(error) = crate::cli::slash::slash_session::restore_session_into_state(
                                             &name,
                                             profile,
                                             api,
@@ -14593,16 +14559,12 @@ pub(crate) async fn run_tui_session(
                                         )
                                         .await
                                         {
-                                            Ok(notice) => notice,
-                                            Err(error) => {
-                                                chat_widget.commit_system(
-                                                    history_cell::system::SystemCell::error(format!(
-                                                        "Could not resume session: {error}"
-                                                    )),
-                                                );
-                                                None
-                                            }
-                                        };
+                                            chat_widget.commit_system(
+                                                history_cell::system::SystemCell::error(format!(
+                                                    "Could not resume session: {error}"
+                                                )),
+                                            );
+                                        }
                                         bottom_pane.set_session_attachment(state.session_id.as_deref(), state.session_attachment_epoch);
                                         let session_rebound = state.session_id != pre_sid
                                             || state.session_attachment_epoch != pre_attachment_epoch;
@@ -14643,9 +14605,6 @@ pub(crate) async fn run_tui_session(
                                                 &plan_task_observer,
                                                 &mut board_user_pin,
                                             );
-                                        }
-                                        if let Some(notice) = memory_notice {
-                                            chat_widget.commit_system(history_cell::system::SystemCell::info(notice));
                                         }
                                         if restored_work_submissions > 0 {
                                             chat_widget.commit_system(
@@ -15433,7 +15392,6 @@ pub(crate) async fn run_tui_session(
         let _ = shutdown_monitor.await;
         None
     };
-    let signal_driven_shutdown = shutdown_signal.is_some();
     let exit_reason = match (result.is_err(), shutdown_signal) {
         (true, _) => crate::cli::session::session_cleanup::SessionExit::Error,
         (false, Some(signal)) => {
@@ -15453,8 +15411,7 @@ pub(crate) async fn run_tui_session(
     {
         chat_widget.commit_system(history_cell::system::SystemCell::info(notice));
     }
-    if let Err(error) =
-        retire_obsolete_browser_attachment(&mut state, login_retired_memory.as_ref())
+    if let Err(error) = retire_obsolete_browser_attachment(&mut state, login_retired_owner.as_ref())
     {
         chat_widget.commit_system(history_cell::system::SystemCell::error(error));
     }
@@ -15568,39 +15525,7 @@ pub(crate) async fn run_tui_session(
         exit_reason,
         state.session_id.as_deref(),
     );
-    let finalization_budget = if signal_driven_shutdown {
-        Duration::from_secs(2)
-    } else {
-        Duration::from_secs(8)
-    };
-    let started = std::time::Instant::now();
-    let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
-    let recover_memory = state.auto_memory_enabled
-        && state.session_id.is_some()
-        && state.session_memory_port.is_none()
-        && crate::cli::session::session_runtime::capture_presented_auth(profile, &owner).is_some();
-    if recover_memory {
-        state.session_memory_port = tokio::time::timeout(
-            Duration::from_secs(1),
-            crate::cli::session::session_startup::build_cli_session_memory_port(
-                api,
-                profile,
-                state.ingestion_user_id.as_deref(),
-            ),
-        )
-        .await
-        .ok()
-        .flatten();
-    }
-    let memory_binding_unavailable = state.auto_memory_enabled
-        && state.session_id.is_some()
-        && (state.ingestion_user_id.is_some() || recover_memory)
-        && state.session_memory_port.is_none();
-    let finalization = crate::cli::session::session_cleanup::finalize_session_with_budget(
-        &mut state,
-        finalization_budget.saturating_sub(started.elapsed()),
-    )
-    .await;
+    let finalization = crate::cli::session::session_cleanup::finalize_session(&mut state);
     if let Err(error) = &finalization {
         tracing::error!(%error, "session finalization failed");
     }
@@ -15612,15 +15537,6 @@ pub(crate) async fn run_tui_session(
     }
     drop(event_stream);
     drop(guard);
-    if let Ok(outcome) = &finalization
-        && let Err(error) = &outcome.memory_maintenance
-    {
-        eprintln!("Memory: {error}");
-    } else if memory_binding_unavailable {
-        eprintln!(
-            "Memory finalization was not attempted: the account could not be confirmed. Resume this session and exit to retry."
-        );
-    }
     if finalization.is_ok()
         && let Some((label, command)) = resume_hint
     {
@@ -16362,13 +16278,12 @@ mod tests {
                     .unwrap(),
                 );
                 let original_epoch = state.session_attachment_epoch;
-                let mut modules = auth_flow::build_identity_services(&api, None, "account-a")
+                let mut modules = auth_flow::build_identity_services(&api, None)
                     .await
                     .apply(&mut state);
-                let original_memory = state.session_memory_port.clone().unwrap();
                 let original_registry = state.unified_skill_registry.clone();
                 let original_mcp = state.mcp_manager.clone();
-                let mut retired = Some((original_owner.clone(), state.session_memory_port.clone()));
+                let mut retired = Some(original_owner.clone());
                 Mock::given(method("POST")).and(path("/auth/memoria"))
                     .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                         "user_id":browser_account,"access_token":"browser-access","refresh_token":"browser-refresh"
@@ -16515,10 +16430,6 @@ mod tests {
                     execution_api = replacement;
                     assert!(!original_owner.is_current());
                     assert!(!Arc::ptr_eq(
-                        &original_memory,
-                        state.session_memory_port.as_ref().unwrap()
-                    ));
-                    assert!(!Arc::ptr_eq(
                         &original_registry,
                         &state.unified_skill_registry
                     ));
@@ -16565,10 +16476,6 @@ mod tests {
                         &mut discovery_pending,
                     );
                     assert!(Arc::ptr_eq(
-                        &original_memory,
-                        state.session_memory_port.as_ref().unwrap()
-                    ));
-                    assert!(Arc::ptr_eq(
                         &original_registry,
                         &state.unified_skill_registry
                     ));
@@ -16613,18 +16520,6 @@ mod tests {
                     .load("private-a")
                     .await
                     .unwrap();
-                Mock::given(method("POST")).and(path("/memory/retrieve")).and(header("authorization","Bearer environment-access"))
-                    .and(body_partial_json(serde_json::json!({"user_id":"account-a"})))
-                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"memories":[{"memory_id":"account-a-memory","content":"Account A memory","memory_type":"semantic","user_id":"account-a"}]})))
-                    .expect(1).mount(&server).await;
-                let memories = state
-                    .session_memory_port
-                    .as_ref()
-                    .unwrap()
-                    .retrieve_ext("query", None, 1, false)
-                    .await
-                    .unwrap();
-                assert_eq!(memories[0].user_id.as_deref(), Some("account-a"));
                 for (route, value) in [
                     (
                         "/models",
@@ -16840,7 +16735,7 @@ mod tests {
 
     #[serial_test::serial]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn escape_browser_login_restores_memory_and_external_discovery() {
+    async fn escape_browser_login_restores_external_discovery() {
         use crate::cli::{auth_flow, session::session_runtime};
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use wiremock::matchers::header;
@@ -16861,7 +16756,7 @@ mod tests {
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"user_id": "old-owner"})),
             )
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
         Mock::given(path("/skills"))
@@ -16877,7 +16772,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(
                 serde_json::json!({"accepted":true,"session_id":"cancelled-login-session"}),
             ))
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
@@ -16907,18 +16802,10 @@ mod tests {
         let attachment_epoch = state.session_attachment_epoch;
         state.unified_skill_registry = modules.unified_skill_registry.clone();
         state.mcp_manager = modules.mcp_manager.clone();
-        state.session_memory_port =
-            crate::cli::session::session_startup::build_cli_session_memory_port(&api, None, None)
-                .await;
-        assert!(state.session_memory_port.is_some());
-        let mut retired = Some((
-            crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot(),
-            state.session_memory_port.clone(),
-        ));
+        let mut retired = Some(crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot());
         auth_flow::begin_browser_session_login(&mut state)
             .await
             .unwrap();
-        assert!(state.session_memory_port.is_none());
         let mut discovery = tokio::spawn(std::future::pending());
         discovery.abort();
         let _ = (&mut discovery).await;
@@ -17007,14 +16894,6 @@ mod tests {
                 .status,
             "active"
         );
-        let memory = state.session_memory_port.as_ref().unwrap();
-        astra_runtime::turn::cloud::session_end_governance::run_session_end_governance(
-            &Default::default(),
-            "cancelled-login-session",
-            memory.as_ref(),
-        )
-        .await
-        .unwrap();
         assert!(phase.begin_exchange().is_err());
     }
 
@@ -17028,10 +16907,7 @@ mod tests {
             Some("old-owner"),
         )
         .unwrap();
-        let retired = Some((
-            crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot(),
-            None,
-        ));
+        let retired = Some(crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot());
         let mut state = crate::SessionState::default();
         state.set_session_id("old-private-session");
         state.model = Some("old-private-model".into());
@@ -17045,7 +16921,6 @@ mod tests {
         .unwrap();
         assert!(retire_obsolete_browser_attachment(&mut state, retired.as_ref()).unwrap());
         assert!(state.session_id.is_none() && state.model.is_none() && state.history.is_empty());
-        assert!(state.session_memory_port.is_none());
     }
 
     #[serial_test::serial]
@@ -18872,47 +18747,20 @@ mod tests {
             .await;
 
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
-        let session_id = ensure_work_start_session(&api, "token", None, true)
+        let session_id = ensure_work_start_session(&api, "token", None)
             .await
             .expect("a pristine Work start should create its Session");
         assert_eq!(session_id, "session-created-for-work");
     }
 
     #[tokio::test]
-    async fn work_start_respects_local_memory_opt_out() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/sessions"))
-            .and(wiremock::matchers::body_partial_json(
-                serde_json::json!({"auto_memory_enabled":false}),
-            ))
-            .respond_with(
-                ResponseTemplate::new(201).set_body_json(serde_json::json!({"session_id":"work"})),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
-        assert_eq!(
-            ensure_work_start_session(&api, "token", None, false)
-                .await
-                .unwrap(),
-            "work"
-        );
-    }
-
-    #[tokio::test]
     async fn work_start_reuses_an_existing_session_without_creating_another() {
         let server = MockServer::start().await;
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
-        let session_id = ensure_work_start_session(
-            &api,
-            "token",
-            Some("session-already-bound".to_string()),
-            true,
-        )
-        .await
-        .expect("an existing Session should be reused");
+        let session_id =
+            ensure_work_start_session(&api, "token", Some("session-already-bound".to_string()))
+                .await
+                .expect("an existing Session should be reused");
         assert_eq!(session_id, "session-already-bound");
     }
 
@@ -32501,7 +32349,7 @@ mod tests {
                 .await
                 .unwrap();
             if switch_session {
-                crate::cli::slash::slash_state::start_fresh_session(&api, None, &token, &mut state)
+                crate::cli::slash::slash_state::start_fresh_session(&api, &token, &mut state)
                     .await
                     .unwrap();
             }
@@ -32543,42 +32391,6 @@ mod tests {
         })
         .await
         .expect("settle the canonical outbox before dropping its test home");
-    }
-
-    #[serial_test::serial]
-    #[tokio::test]
-    async fn cancelled_login_cannot_restore_another_credential_generations_memory() {
-        let _creds = crate::tests::isolate_credentials();
-        let _old = crate::cli::cli_config::cli_utils::install_cli_profile_identity_for_test(
-            "default",
-            Some("old-owner"),
-        )
-        .unwrap();
-        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap();
-        let mut retired = Some((
-            crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot(),
-            Some(
-                crate::cli::session::session_startup::session_memory_port_for_authenticated_user(
-                    &api,
-                    None,
-                    "old-owner",
-                )
-                .await,
-            ),
-        ));
-        let _new = crate::cli::cli_config::cli_utils::install_cli_profile_identity_for_test(
-            "default",
-            Some("new-owner"),
-        )
-        .unwrap();
-        let mut state = crate::SessionState::default();
-        let mut discovery = tokio::spawn(std::future::pending());
-        let mut pending = true;
-        restore_login_identity_services(&mut state, &mut retired, &mut discovery, &mut pending);
-        assert!(state.session_memory_port.is_none());
-        assert!(retired.is_none());
-        discovery.abort();
-        let _ = discovery.await;
     }
 
     #[serial_test::serial]
@@ -32702,7 +32514,6 @@ mod tests {
                         }
                         _ => panic!("unexpected completion"),
                     }
-                    assert!(state.session_memory_port.is_some());
                 }
                 assert_eq!(
                     crate::cli::cli_config::cli_utils::load_credentials().profiles["default"]
@@ -32717,129 +32528,7 @@ mod tests {
 
     #[serial_test::serial]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn password_login_retirement_keeps_the_workbench_polling_before_credential_publication() {
-        use crate::cli::auth_flow;
-        let (_sessions, _journal) = crate::tests::isolated_sessions_dir();
-        // Retirement runs on a Tokio worker, which cannot inherit the test
-        // thread's journal-directory override.
-        let _process_journal = astra_services::session_journal::ProcessJournalDirGuard::new(
-            _sessions.path().join("sessions"),
-        );
-        let _home = crate::test_utils::HomeGuard::temp();
-        let _credentials = crate::tests::isolate_credentials();
-        let _token = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
-        let _identity = crate::cli::cli_config::cli_utils::install_cli_profile_identity_for_test(
-            "default", None,
-        )
-        .unwrap();
-        auth_flow::save_profile_auth_tokens(
-            None,
-            "old",
-            &auth_flow::AuthTokenPayload {
-                user_id: "old".into(),
-                access_token: "saved-old".into(),
-                refresh_token: "refresh".into(),
-            },
-        )
-        .unwrap();
-        let (url, observed, release, peer) = held_json_response(
-            "/sessions/retirement-session/memory/finalize",
-            axum::http::StatusCode::OK,
-            serde_json::json!({"accepted":true,"session_id":"retirement-session"}),
-        )
-        .await;
-        let memory_api = astra_thin_client::ThinClient::new(&url, None).unwrap();
-        let mut state = crate::SessionState::default();
-        state.set_session_id("retirement-session");
-        state.journal = Some(
-            astra_services::session_journal::JournalWriter::new("retirement-session").unwrap(),
-        );
-        state.model = Some("retained-model".into());
-        state.session_memory_port = Some(
-            crate::cli::session::session_startup::session_memory_port_for_authenticated_user(
-                &memory_api,
-                None,
-                "old",
-            )
-            .await,
-        );
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/auth/login"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "user_id":"new","access_token":"saved-new","refresh_token":"refresh"
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
-        let authentication =
-            auth_flow::request_password_authentication(&api, "new", "synthetic-password", None)
-                .await
-                .unwrap();
-        let context = PasswordLoginContext {
-            username: "new".into(),
-            register: false,
-            session_id: state.session_id.clone(),
-            attachment_epoch: state.session_attachment_epoch,
-            allow_owner_change: true,
-        };
-        let mut tasks = tokio::task::JoinSet::new();
-        spawn_password_preparation(&mut tasks, None, context, authentication, &mut state).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::select! {
-                observed = observed => observed.unwrap(),
-                completion = tasks.join_next() => match completion {
-                    Some(Ok(Ok(LoginEffect::PasswordPrepared { result: Err(error), .. }))) => {
-                        panic!("preparation failed before memory maintenance: {error}");
-                    }
-                    _ => panic!("preparation completed before held memory maintenance"),
-                },
-            }
-        })
-        .await
-        .unwrap();
-        assert!(
-            tasks.try_join_next().is_none(),
-            "held maintenance belongs to the supervised task"
-        );
-        assert_eq!(
-            crate::cli::cli_config::cli_utils::cli_account_id().as_deref(),
-            Some("old")
-        );
-        assert_eq!(state.session_id.as_deref(), Some("retirement-session"));
-        assert_eq!(state.model.as_deref(), Some("retained-model"));
-        let (keys, mut events) = tokio::sync::mpsc::unbounded_channel();
-        keys.send("a key handled while maintenance waits").unwrap();
-        let mut pane = BottomPane::new();
-        tokio::select! {
-            Some(text) = events.recv() => pane.replace_composer_text(text),
-            _ = tasks.join_next() => panic!("retirement must remain pending until released"),
-        }
-        assert_eq!(
-            pane.composer.text(),
-            "a key handled while maintenance waits"
-        );
-        release.notify_one();
-        let LoginEffect::PasswordPrepared { context, result } =
-            tasks.join_next().await.unwrap().unwrap().unwrap()
-        else {
-            panic!("preparation completion")
-        };
-        apply_password_preparation(None, &context, result, &mut state).unwrap();
-        assert_eq!(
-            crate::cli::cli_config::cli_utils::cli_account_id().as_deref(),
-            Some("new")
-        );
-        assert!(state.session_id.is_none());
-        peer.abort();
-        let _ = peer.await;
-    }
-
-    #[serial_test::serial]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn password_publication_failure_recovers_retired_attachment_and_memory_failure_is_visible()
-     {
+    async fn password_publication_failure_recovers_retired_attachment() {
         use crate::cli::auth_flow;
         let (_sessions, _journal) = crate::tests::isolated_sessions_dir();
         let _process_journal = astra_services::session_journal::ProcessJournalDirGuard::new(
@@ -32858,14 +32547,12 @@ mod tests {
             JournalDirectory,
             JournalUnavailable,
             CredentialWrite,
-            Memory,
         }
         for (sid, fault) in [
             ("missing-password-journal", Fault::JournalMissing),
             ("directory-password-journal", Fault::JournalDirectory),
             ("unattached-password-journal", Fault::JournalUnavailable),
             ("failed-password-publication", Fault::CredentialWrite),
-            ("retired-password-session", Fault::Memory),
         ] {
             let before_end = matches!(
                 fault,
@@ -32888,12 +32575,6 @@ mod tests {
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "user_id":"new", "access_token":"synthetic-new", "refresh_token":"synthetic-refresh"
                 }))).expect(1).mount(&server).await;
-            Mock::given(method("POST"))
-                .and(path(format!("/sessions/{sid}/memory/finalize")))
-                .respond_with(ResponseTemplate::new(503))
-                .expect(if before_end { 0 } else { 1 })
-                .mount(&server)
-                .await;
             let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
             let mut state = crate::SessionState::default();
             state.set_session_id(sid);
@@ -32921,12 +32602,6 @@ mod tests {
             if !matches!(fault, Fault::JournalUnavailable) {
                 state.journal = Some(journal);
             }
-            state.session_memory_port = Some(
-                crate::cli::session::session_startup::session_memory_port_for_authenticated_user(
-                    &api, None, "old",
-                )
-                .await,
-            );
             let mut widget = chat_widget::ChatWidget::new(sid);
             commit_submission_projection(&mut widget, "old private prompt");
             let context = PasswordLoginContext {
@@ -33015,20 +32690,6 @@ mod tests {
                     Some("old")
                 );
                 std::fs::remove_dir(blocked).unwrap();
-            } else {
-                let prepared = prepared.unwrap();
-                assert!(prepared.owner_changed);
-                assert!(
-                    prepared
-                        .retirement_notice
-                        .as_deref()
-                        .unwrap()
-                        .contains("previous session")
-                );
-                assert_eq!(
-                    crate::cli::cli_config::cli_utils::cli_account_id().as_deref(),
-                    Some("new")
-                );
             }
             server.verify().await;
         }
@@ -33143,7 +32804,7 @@ mod tests {
                 result.is_err(),
                 "execution registration remains explicitly failed"
             );
-            assert!(replacement.is_some() && state.session_memory_port.is_some());
+            assert!(replacement.is_some());
             modules = replacement;
             if index == 1 {
                 assert!(Arc::ptr_eq(
@@ -33197,7 +32858,6 @@ mod tests {
         let server = MockServer::start().await;
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
         let mut state = crate::cli::session::session_state::SessionState::default();
-        assert!(state.session_memory_port.is_none());
         let mut old_registry = None;
         let mut modules = None;
         for username in ["alice", "bob"] {
@@ -33251,7 +32911,6 @@ mod tests {
             let prepared = settle_password_authentication(None, &context, result, &mut state)
                 .await
                 .unwrap();
-            assert!(state.session_memory_port.is_none());
             assert!(
                 state
                     .unified_skill_registry
@@ -33297,42 +32956,6 @@ mod tests {
                     "cached private instructions crossed accounts"
                 );
             }
-            let memory = state
-                .session_memory_port
-                .as_ref()
-                .expect("first login installs session memory");
-            Mock::given(method("POST"))
-                .and(path("/memory/retrieve"))
-                .and(header("authorization", bearer.as_str()))
-                .and(wiremock::matchers::body_partial_json(
-                    serde_json::json!({"user_id":username}),
-                ))
-                .respond_with(
-                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"memories":[]})),
-                )
-                .expect(1)
-                .mount(&server)
-                .await;
-            memory
-                .retrieve_ext("identity probe", None, 1, false)
-                .await
-                .unwrap();
-            Mock::given(method("POST"))
-                .and(path("/sessions/identity-completion/memory/finalize"))
-                .and(header("authorization", bearer.as_str()))
-                .respond_with(ResponseTemplate::new(200).set_body_json(
-                    serde_json::json!({"accepted":true,"session_id":"identity-completion"}),
-                ))
-                .expect(1)
-                .mount(&server)
-                .await;
-            astra_runtime::turn::cloud::session_end_governance::run_session_end_governance(
-                &Default::default(),
-                "identity-completion",
-                memory.as_ref(),
-            )
-            .await
-            .unwrap();
             old_registry = Some(registry);
         }
         drop(modules);
@@ -33416,7 +33039,7 @@ mod tests {
                 let token = format!("access-{user}");
                 let registration =
                     crate::cli::edge_lifecycle::register_after_login(&api, &token).await;
-                let services = auth_flow::build_identity_services(&api, None, user).await;
+                let services = auth_flow::build_identity_services(&api, None).await;
                 services.apply(&mut state);
                 (token, registration)
             };

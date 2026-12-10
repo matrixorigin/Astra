@@ -4171,7 +4171,7 @@ fn build_server_skill_executor(
     edge_registry_service: Option<&Arc<dyn astra_services::multi_agent::EdgeRegistryService>>,
     cancel_token: Option<Arc<tokio_util::sync::CancellationToken>>,
     execution_lease_lost: Option<Arc<AtomicBool>>,
-    memory_extraction_service: Option<&Arc<crate::session_memory::MemoryExtractionService>>,
+    memoria_client: Option<&Arc<dyn astra_memoria::MemoriaPort>>,
     interaction_sink: Option<Arc<dyn server_loop_host::HostInteractionSink>>,
     #[cfg(any(test, feature = "e2e-hooks"))] provider_observations: Option<
         &crate::server::provider_test_support::ProviderObservationsFixture,
@@ -4231,8 +4231,8 @@ fn build_server_skill_executor(
     if let Some(snapshot) = execution_bindings {
         subrun_executor = subrun_executor.with_execution_binding_snapshot(snapshot.clone());
     }
-    if let Some(svc) = memory_extraction_service {
-        subrun_executor = subrun_executor.with_memory_extraction_service(Arc::clone(svc));
+    if let Some(svc) = memoria_client {
+        subrun_executor = subrun_executor.with_memoria_client(Arc::clone(svc));
     }
     if let Some(pool) = edge_connection_pool {
         subrun_executor = subrun_executor.with_edge_connection_pool(pool.clone());
@@ -5367,7 +5367,6 @@ struct LoopEnvironment {
     skill_resolver: Option<Arc<dyn crate::turn::skill_tool::SkillResolver>>,
     skill_executor: Option<Arc<dyn crate::skills::traits::SkillExecutor>>,
     permission_context: Option<Arc<tokio::sync::RwLock<PermissionSyncContext>>>,
-    memory_extraction_service: Option<Arc<crate::session_memory::MemoryExtractionService>>,
     harness: crate::turn::harness_adapter::HarnessSlot,
 }
 
@@ -6341,11 +6340,8 @@ pub struct AgenticRunLifecycleService {
     /// Enable the existing verifier kernel with a bounded per-Run observation sink.
     #[cfg(feature = "harness")]
     harness_observation_enabled: bool,
-    /// Shared background session-memory extraction coordinator. Cloned
-    /// into every `AgenticLoopState` the service builds, so all turns
-    /// share selector cooldown, in-flight dedup, event sink, and
-    /// broker. `None` → extraction disabled (e.g. minimal test service).
-    memory_extraction_service: Option<Arc<crate::session_memory::MemoryExtractionService>>,
+    /// Owner-neutral memory transport, bound to the authenticated Session on use.
+    memoria_client: Option<Arc<dyn astra_memoria::MemoriaPort>>,
     /// Shared ToolExecutionService so executors share the same disabled_tool_offers set.
     tool_execution_service: Option<ToolExecutionService>,
     /// Shared persisted-reflection service used by the visible `reflect` tool.
@@ -6477,7 +6473,7 @@ impl AgenticRunLifecycleService {
             metrics_registry: None,
             #[cfg(feature = "harness")]
             harness_observation_enabled: false,
-            memory_extraction_service: None,
+            memoria_client: None,
             tool_execution_service: None,
             reflect_service: Arc::new(astra_services::UnconfiguredReflectService),
         }
@@ -6696,11 +6692,8 @@ impl AgenticRunLifecycleService {
         self
     }
 
-    pub fn with_memory_extraction_service(
-        mut self,
-        svc: Arc<crate::session_memory::MemoryExtractionService>,
-    ) -> Self {
-        self.memory_extraction_service = Some(svc);
+    pub fn with_memoria_client(mut self, svc: Arc<dyn astra_memoria::MemoriaPort>) -> Self {
+        self.memoria_client = Some(svc);
         self
     }
 
@@ -7201,7 +7194,7 @@ impl AgenticRunLifecycleService {
         .with_model_service(Some(self.model_service.clone()))
         .with_edge_connection_pool(self.edge_connection_pool.clone())
         .with_skill_service(self.skill_service.clone())
-        .with_memory_extraction_service(self.memory_extraction_service.clone())
+        .with_memoria_client(self.memoria_client.clone())
         .with_reflect_service(Arc::clone(&self.reflect_service))
         .with_auxiliary_event_writer(self.auxiliary_event_writer.clone())
         .with_trace_ingestion(self.trace_ingestion.clone());
@@ -12370,11 +12363,9 @@ impl AgenticRunLifecycleService {
             builder = builder.with_provider_observations(ledger.clone());
         }
 
-        builder = builder.with_memoria_client(
-            self.memory_extraction_service
-                .as_ref()
-                .and_then(|svc| svc.memoria_client_for_session(user_id, session_id).ok()),
-        );
+        builder = builder.with_memoria_client(self.memoria_client.as_ref().and_then(|svc| {
+            crate::turn::cloud::memoria_compact::bind_session_memory(svc, user_id, session_id)
+        }));
 
         if let Some(pool) = &self.shared_pool {
             builder = builder.with_pool(pool.clone());
@@ -12524,20 +12515,6 @@ impl AgenticRunLifecycleService {
         let edge_profile = edge_profile_override.cloned().unwrap_or_else(|| {
             Self::edge_profile_with_skill_listing(edge_context, request_constraints)
         });
-        let memory_extraction_service = self.memory_extraction_service.as_ref().and_then(|svc| {
-            match svc.scoped_to_session(user_id, session_id) {
-                Ok(scoped) => Some(scoped),
-                Err(error) => {
-                    tracing::error!(
-                        user_id,
-                        session_id,
-                        error = %error,
-                        "session-memory extraction disabled because the transport could not bind the authenticated owner"
-                    );
-                    None
-                }
-            }
-        });
         let skill_executor = build_server_skill_executor(
             &self.run_engine,
             astra_turn_types::StopHookObligations {
@@ -12574,7 +12551,7 @@ impl AgenticRunLifecycleService {
             self.edge_registry_service.as_ref(),
             cancel_token,
             execution_lease_lost.clone(),
-            memory_extraction_service.as_ref(),
+            self.memoria_client.as_ref(),
             interaction_sink,
             #[cfg(any(test, feature = "e2e-hooks"))]
             self.provider_observations.as_ref(),
@@ -12607,7 +12584,6 @@ impl AgenticRunLifecycleService {
             skill_resolver,
             skill_executor,
             permission_context: root_permission_context,
-            memory_extraction_service,
             harness: {
                 #[cfg(feature = "harness")]
                 {
@@ -12878,7 +12854,6 @@ impl AgenticRunLifecycleService {
             skill_resolver,
             skill_executor,
             permission_context: root_permission_context,
-            memory_extraction_service,
             harness,
         } = environment;
         request_constraints.restrict_to(facts.request_constraints);
@@ -12984,7 +12959,6 @@ impl AgenticRunLifecycleService {
             skill_produced_output: facts.original.skill_produced_output,
             thinking,
             permission_context: root_permission_context,
-            memory_extraction_service,
             session_turn: facts.original.session_turn,
             canonical_turn_chain_id: facts.original.canonical_turn_chain_id,
             root_user_query_event_id: facts.original.root_user_query_event_id,
@@ -13033,11 +13007,9 @@ impl AgenticRunLifecycleService {
         .with_runtime_process_authorization(process_authorization)
         .with_runtime_edge_dispatch_authorization(edge_dispatch_authorization)
         .with_admitted_execution_deadline(execution_deadline);
-        if let Some(memoria_port) = self
-            .memory_extraction_service
-            .as_ref()
-            .and_then(|service| service.memoria_client_for_session(user_id, session_id).ok())
-        {
+        if let Some(memoria_port) = self.memoria_client.as_ref().and_then(|service| {
+            crate::turn::cloud::memoria_compact::bind_session_memory(service, user_id, session_id)
+        }) {
             executor = executor.with_memoria_port(memoria_port);
         }
         executor = wire_reflect_service_into_executor(executor, &self.reflect_service)
@@ -13853,8 +13825,6 @@ fn should_allow_empty_delta(
         )
 }
 
-/// Build an [`ExtractionRequest`] from the current loop state for shutdown-time
-/// memory extraction. Returns `None` when no session id is set.
 fn exact_runtime_string(
     field: &'static str,
     value: &str,
@@ -19766,7 +19736,7 @@ pub struct ServerSpawnAgentExecutor {
     edge_dispatch_service: Option<Arc<dyn astra_services::multi_agent::EdgeDispatchService>>,
     edge_registry_service: Option<Arc<dyn astra_services::multi_agent::EdgeRegistryService>>,
     skill_service: Option<Arc<dyn SkillService>>,
-    memory_extraction_service: Option<Arc<crate::session_memory::MemoryExtractionService>>,
+    memoria_client: Option<Arc<dyn astra_memoria::MemoriaPort>>,
     reflect_service: Arc<dyn astra_services::ReflectService>,
     auxiliary_event_writer: Option<Arc<dyn crate::TurnAuxiliaryEventWriter>>,
     trace_ingestion: Option<astra_services::event_ingestion::IngestionSender>,
@@ -20046,7 +20016,7 @@ impl ServerSpawnAgentExecutor {
             edge_dispatch_service: None,
             edge_registry_service: None,
             skill_service: None,
-            memory_extraction_service: None,
+            memoria_client: None,
             reflect_service: Arc::new(astra_services::UnconfiguredReflectService),
             auxiliary_event_writer: None,
             trace_ingestion: None,
@@ -20104,11 +20074,8 @@ impl ServerSpawnAgentExecutor {
         self
     }
 
-    pub fn with_memory_extraction_service(
-        mut self,
-        svc: Option<Arc<crate::session_memory::MemoryExtractionService>>,
-    ) -> Self {
-        self.memory_extraction_service = svc;
+    pub fn with_memoria_client(mut self, svc: Option<Arc<dyn astra_memoria::MemoriaPort>>) -> Self {
+        self.memoria_client = svc;
         self
     }
 
@@ -20726,8 +20693,8 @@ impl ServerSpawnAgentExecutor {
         if let Some(service) = self.skill_service.clone() {
             executor = executor.with_skill_service(service);
         }
-        if let Some(svc) = self.memory_extraction_service.clone() {
-            executor = executor.with_memory_extraction_service(svc);
+        if let Some(svc) = self.memoria_client.clone() {
+            executor = executor.with_memoria_client(svc);
         }
         executor = executor
             .with_model_service(self.model_service.clone())
@@ -23224,7 +23191,7 @@ pub struct ServerSubRunExecutor {
     edge_dispatch_service: Option<Arc<dyn astra_services::multi_agent::EdgeDispatchService>>,
     edge_registry_service: Option<Arc<dyn astra_services::multi_agent::EdgeRegistryService>>,
     skill_service: Option<Arc<dyn SkillService>>,
-    memory_extraction_service: Option<Arc<crate::session_memory::MemoryExtractionService>>,
+    memoria_client: Option<Arc<dyn astra_memoria::MemoriaPort>>,
     reflect_service: Arc<dyn astra_services::ReflectService>,
     auxiliary_event_writer: Option<Arc<dyn crate::TurnAuxiliaryEventWriter>>,
     trace_ingestion: Option<astra_services::event_ingestion::IngestionSender>,
@@ -23322,7 +23289,7 @@ impl ServerSubRunExecutor {
             edge_dispatch_service: None,
             edge_registry_service: None,
             skill_service: None,
-            memory_extraction_service: None,
+            memoria_client: None,
             reflect_service: Arc::new(astra_services::UnconfiguredReflectService),
             auxiliary_event_writer: None,
             trace_ingestion: None,
@@ -23359,11 +23326,8 @@ impl ServerSubRunExecutor {
         self
     }
 
-    pub fn with_memory_extraction_service(
-        mut self,
-        svc: Arc<crate::session_memory::MemoryExtractionService>,
-    ) -> Self {
-        self.memory_extraction_service = Some(svc);
+    pub fn with_memoria_client(mut self, svc: Arc<dyn astra_memoria::MemoriaPort>) -> Self {
+        self.memoria_client = Some(svc);
         self
     }
 
@@ -25757,21 +25721,6 @@ impl SubRunExecutor for ServerSubRunExecutor {
         // Keep the child lease alive for the entire executable section.  This
         // makes direct pause/resume admission truthful even when the parent
         // lives in a different process-local run map.
-        let memory_extraction_service = self.memory_extraction_service.as_ref().and_then(|svc| {
-            match svc.scoped_to_session(&config.user_id, &config.session_id) {
-                Ok(scoped) => Some(scoped),
-                Err(error) => {
-                    tracing::error!(
-                        user_id = %config.user_id,
-                        session_id = %config.session_id,
-                        error = %error,
-                        "sub-run session-memory extraction disabled because owner binding failed"
-                    );
-                    None
-                }
-            }
-        });
-
         // Build edge profile from agent's system prompt and metadata.
         let mut edge_profile = Map::new();
         if let Some(prompt) = &config.agent_profile.system_prompt {
@@ -25889,8 +25838,8 @@ impl SubRunExecutor for ServerSubRunExecutor {
         .with_edge_callback_ledger(self.edge_callback_ledger.clone())
         .with_interaction_mode(Some(config.interaction_mode));
 
-        builder = builder.with_memoria_client(self.memory_extraction_service.as_ref()
-            .and_then(|svc| svc.memoria_client_for_session(&config.user_id, &config.session_id).ok()));
+        builder = builder.with_memoria_client(self.memoria_client.as_ref()
+            .and_then(|svc| crate::turn::cloud::memoria_compact::bind_session_memory(svc, &config.user_id, &config.session_id)));
 
         if let Some(pool) = &self.shared_pool {
             builder = builder.with_pool(pool.clone());
@@ -26059,7 +26008,6 @@ impl SubRunExecutor for ServerSubRunExecutor {
             skill_resolver,
             skill_executor: None,
             permission_context: Some(permission_context),
-            memory_extraction_service,
             harness: {
                 #[cfg(feature = "harness")]
                 {
@@ -26133,9 +26081,9 @@ impl SubRunExecutor for ServerSubRunExecutor {
                 executor = executor.with_explain_root(engine.clone(), admission.root_run_id.clone());
             }
             if let Some(memoria_port) = self
-                .memory_extraction_service
+                .memoria_client
                 .as_ref()
-                .and_then(|service| service.memoria_client_for_session(&config.user_id, &config.session_id).ok())
+                .and_then(|service| crate::turn::cloud::memoria_compact::bind_session_memory(service, &config.user_id, &config.session_id))
             {
                 executor = executor.with_memoria_port(memoria_port);
             }

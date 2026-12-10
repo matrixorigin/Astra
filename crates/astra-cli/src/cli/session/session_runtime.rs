@@ -4401,14 +4401,9 @@ mod tests {
             .mount(&server)
             .await;
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
-        crate::cli::slash::slash_state::start_fresh_session(
-            &api,
-            None,
-            "fixture-token",
-            &mut state,
-        )
-        .await
-        .unwrap();
+        crate::cli::slash::slash_state::start_fresh_session(&api, "fixture-token", &mut state)
+            .await
+            .unwrap();
         server.verify().await;
         assert_eq!(
             state

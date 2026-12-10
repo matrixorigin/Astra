@@ -62,14 +62,6 @@ pub(super) fn add_routes(router: Router<AppState>) -> Router<AppState> {
             post(session::session_handlers::trust_session_device_handler),
         )
         .route(
-            "/sessions/{session_id}/memory/status",
-            get(session::session_handlers::session_memory_status_handler),
-        )
-        .route(
-            "/sessions/{session_id}/memory/finalize",
-            post(session::session_handlers::finalize_session_memory_handler),
-        )
-        .route(
             "/sessions/{session_id}/close",
             post(session::session_handlers::close_session_handler),
         )

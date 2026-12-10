@@ -9,12 +9,8 @@ use crate::cli::{
 pub(crate) async fn create_server_session_identity(
     api: &astra_thin_client::ThinClient,
     token: &str,
-    auto_memory_enabled: Option<bool>,
 ) -> Result<String, String> {
-    let request = astra_thin_client::SessionCreateRequest {
-        auto_memory_enabled: auto_memory_enabled.filter(|enabled| !enabled),
-        ..Default::default()
-    };
+    let request = astra_thin_client::SessionCreateRequest::default();
     let body = api
         .post_sessions_json(
             token,
@@ -56,8 +52,7 @@ pub(crate) async fn bind_initial_session(
     }
     let (config, version) =
         crate::cli::session::session_startup::prepare_session_runtime_config(state, None)?;
-    let session_id =
-        create_server_session_identity(api, token, Some(state.auto_memory_enabled)).await?;
+    let session_id = create_server_session_identity(api, token).await?;
     state.set_session_id(session_id.clone());
     crate::cli::session::session_startup::apply_session_runtime_config(state, config, version);
     crate::cli::session::session_startup::initialize_journal_pub(state, &session_id);
@@ -67,21 +62,13 @@ pub(crate) async fn bind_initial_session(
 
 pub(crate) async fn start_fresh_session(
     api: &astra_thin_client::ThinClient,
-    profile: Option<&str>,
     token: &str,
     state: &mut SessionState,
-) -> Result<(String, Option<String>), String> {
+) -> Result<String, String> {
     let (config, version) =
         crate::cli::session::session_startup::prepare_session_runtime_config(state, None)?;
     let preferred = state.model_preference_for_rebind(None).await;
-    let session_id =
-        create_server_session_identity(api, token, Some(state.auto_memory_enabled)).await?;
-    let memory_notice = crate::cli::session::session_cleanup::handoff_memory_before_session_switch(
-        state,
-        api,
-        profile,
-        &session_id,
-    );
+    let session_id = create_server_session_identity(api, token).await?;
     state.prepare_for_session_rebind().await;
     state.reset_for_new_session();
     if let Some(choice) = preferred {
@@ -93,7 +80,7 @@ pub(crate) async fn start_fresh_session(
     crate::cli::session::session_startup::apply_session_runtime_config(state, config, version);
     crate::cli::session::session_startup::initialize_journal_pub(state, &session_id);
     state.remember_bound_session_model(&session_id);
-    Ok((session_id, memory_notice))
+    Ok(session_id)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -450,17 +437,15 @@ mod tests {
     use super::{parse_reflect_args, parse_reflection_report, render_reflect_diff};
 
     #[tokio::test]
-    async fn session_creation_forwards_local_memory_opt_out() {
+    async fn session_creation_uses_a_plain_request() {
         use wiremock::{
             Mock, MockServer, ResponseTemplate,
-            matchers::{body_partial_json, method, path},
+            matchers::{body_json, method, path},
         };
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/sessions"))
-            .and(body_partial_json(
-                serde_json::json!({"auto_memory_enabled":false}),
-            ))
+            .and(body_json(serde_json::json!({})))
             .respond_with(
                 ResponseTemplate::new(201).set_body_json(serde_json::json!({"session_id":"new"})),
             )
@@ -469,7 +454,7 @@ mod tests {
             .await;
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
         assert_eq!(
-            super::create_server_session_identity(&api, "token", Some(false))
+            super::create_server_session_identity(&api, "token")
                 .await
                 .unwrap(),
             "new"

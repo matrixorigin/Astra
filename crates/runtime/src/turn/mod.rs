@@ -24,7 +24,6 @@ pub mod providers;
 pub mod run_control;
 pub mod runtime_policy;
 pub mod session_current_date;
-pub mod session_end_debounce;
 /// Re-exported from astra-turn-types
 pub mod result_quality {
     pub use astra_turn_types::{ResultQuality, classify_result, quality_feedback};

@@ -1031,7 +1031,9 @@ mod tests {
     #[cfg(feature = "e2e-hooks")]
     #[tokio::test]
     async fn execute_turn_refreshes_memory_only_during_real_compaction() {
-        use crate::session_memory::runner::{SESSION_MEMORY_PREFIX, encode_session_memory_entry};
+        use crate::session_memory::snapshot::{
+            SESSION_MEMORY_PREFIX, fixture_session_memory_entry,
+        };
         use crate::turn::agentic_loop::host::AgenticLoopHost;
         use astra_memoria::{MemoriaMemory, MemoriaOperationError, MemoriaPort};
         use astra_turn_core::cloud::compact_prompt::COMPACT_SYSTEM_PROMPT;
@@ -1079,20 +1081,6 @@ mod tests {
                     ..Default::default()
                 }])
             }
-
-            async fn store(
-                &self,
-                _: &str,
-                _: &str,
-                _: Option<&str>,
-                _: Option<&str>,
-            ) -> Result<String, String> {
-                panic!("context assembly must not write memory")
-            }
-
-            async fn purge_working(&self, _: &str) -> Result<u64, String> {
-                panic!("context assembly must not purge memory")
-            }
         }
 
         let gateway = ProviderGateway::start(vec![
@@ -1126,7 +1114,7 @@ mod tests {
         let session = format!("memory-refresh-{}", uuid::Uuid::new_v4());
         let memory = Arc::new(RefreshingSessionMemory {
             session_id: session.clone(),
-            refreshed: encode_session_memory_entry(
+            refreshed: fixture_session_memory_entry(
                 &session,
                 "## Current State\n- Refreshed snapshot: review remains active.",
             ),

@@ -31,7 +31,6 @@ pub enum HistoryWorkSite {
     CliContextDumpJournalHistoryMaterialization,
     CliContextDumpSerialization,
     CliDisplayHistoryProjectionClone,
-    CliMemoryInferenceRequestClone,
     CliPostCommitQueue,
     CliPromptContinuationSanitization,
     CliPromptNormalizationClone,
@@ -83,8 +82,6 @@ pub enum HistoryWorkSite {
     DelegationParentMessagesClone,
     ObservabilityRollbackSnapshotClone,
     ObservabilityRollbackRestoreClone,
-    MemoryExtractionHistoryClone,
-    MemoryExtractionPromptSanitization,
     ForkPrefixMaterialization,
     ForkPrefixHash,
     ForkToolSchemaHash,
@@ -120,7 +117,7 @@ pub enum HistoryWorkSite {
 }
 
 impl HistoryWorkSite {
-    const COUNT: usize = 100;
+    const COUNT: usize = 97;
 
     /// Current instrumented sites; retired producers do not retain zero-only entries.
     pub const ALL: [Self; Self::COUNT] = [
@@ -138,7 +135,6 @@ impl HistoryWorkSite {
         Self::CliContextDumpJournalHistoryMaterialization,
         Self::CliContextDumpSerialization,
         Self::CliDisplayHistoryProjectionClone,
-        Self::CliMemoryInferenceRequestClone,
         Self::CliPostCommitQueue,
         Self::CliPromptContinuationSanitization,
         Self::CliPromptNormalizationClone,
@@ -190,8 +186,6 @@ impl HistoryWorkSite {
         Self::DelegationParentMessagesClone,
         Self::ObservabilityRollbackSnapshotClone,
         Self::ObservabilityRollbackRestoreClone,
-        Self::MemoryExtractionHistoryClone,
-        Self::MemoryExtractionPromptSanitization,
         Self::ForkPrefixMaterialization,
         Self::ForkPrefixHash,
         Self::ForkToolSchemaHash,
@@ -246,7 +240,6 @@ impl HistoryWorkSite {
             }
             Self::CliContextDumpSerialization => "cli_context_dump_serialization",
             Self::CliDisplayHistoryProjectionClone => "cli_display_history_projection_clone",
-            Self::CliMemoryInferenceRequestClone => "cli_memory_inference_request_clone",
             Self::CliPostCommitQueue => "cli_post_commit_queue",
             Self::CliPromptContinuationSanitization => "cli_prompt_continuation_sanitization",
             Self::CliPromptNormalizationClone => "cli_prompt_normalization_clone",
@@ -300,8 +293,6 @@ impl HistoryWorkSite {
             Self::DelegationParentMessagesClone => "delegation_parent_messages_clone",
             Self::ObservabilityRollbackSnapshotClone => "observability_rollback_snapshot_clone",
             Self::ObservabilityRollbackRestoreClone => "observability_rollback_restore_clone",
-            Self::MemoryExtractionHistoryClone => "memory_extraction_history_clone",
-            Self::MemoryExtractionPromptSanitization => "memory_extraction_prompt_sanitization",
             Self::ForkPrefixMaterialization => "fork_prefix_materialization",
             Self::ForkPrefixHash => "fork_prefix_hash",
             Self::ForkToolSchemaHash => "fork_tool_schema_hash",
@@ -362,7 +353,6 @@ impl HistoryWorkSite {
             Self::CliDisplayHistoryProjectionClone | Self::CliSessionRestoreHydration => {
                 "cli.session_continuation"
             }
-            Self::CliMemoryInferenceRequestClone => "cli.session.memory_inference",
             Self::CliPromptContinuationSanitization => "cli.chat_stream.load_turn_messages",
             Self::CliPromptNormalizationClone | Self::CliPromptPayloadClone => {
                 "cli.chat_stream.prepare_payload"
@@ -417,8 +407,6 @@ impl HistoryWorkSite {
             Self::ObservabilityRollbackSnapshotClone | Self::ObservabilityRollbackRestoreClone => {
                 "runtime.observability.rollback"
             }
-            Self::MemoryExtractionHistoryClone => "runtime.services.memory",
-            Self::MemoryExtractionPromptSanitization => "runtime.session_memory.runner",
             Self::ForkPrefixMaterialization => "turn_core.csl_fork",
             Self::ForkPrefixHash | Self::ForkToolSchemaHash => "turn_core.fork_prefix",
             Self::ForkPrefixReconstruction => "runtime.orchestration.fork_reconstruct",
@@ -499,7 +487,6 @@ impl HistoryWorkSite {
             | Self::CliPromptPayloadClone
             | Self::ServerCompactionFixedContextClone
             | Self::ServerToolPolicySchemaClone
-            | Self::MemoryExtractionPromptSanitization
             | Self::ToolSchemaCacheStabilizationClone
             | Self::ToolSchemaWireSortSerialization => 6,
             Self::LlmWireTraceClone

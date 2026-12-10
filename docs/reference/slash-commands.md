@@ -176,12 +176,11 @@ token usage, and failure reasons appear as gaps in the record.
 `/memory health`, and `/memory session`. `/memory stats` shows the same
 per-type inventory as `/memory health`; counts include inactive and
 superseded records. `/memory list` and `/memory ls` are aliases for the list.
-`/memory session` reads the current snapshot from the selected Server account;
-if that snapshot was cleaned up, use `/memory search` for saved memories.
+`/memory session` reads a previously stored session snapshot from the selected Server account.
+Sessions no longer create these snapshots automatically; use `/memory search` for model-saved memories.
 Deletion is acknowledged only when the server confirms the exact request;
 if its outcome is unknown, inspect the memory before trying again. Deleting a
-memory removes that record, not conversation history; later extraction may
-recreate a similar fact if the source remains in the history.
+memory removes that record, not conversation history; a later explicit memory write can create a similar fact.
 
 `/skill` opens the skill browser; `$` opens the same browser from the composer.
 `/skill browse` and `/skill list` remain accepted aliases. Marketplace

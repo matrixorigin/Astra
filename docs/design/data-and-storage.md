@@ -290,37 +290,13 @@ result on the branch row and updates its branch revision in the same write.
 The existing Work event records the change. Fresh bootstrap declares
 101 tables, including 24 Work tables.
 
-## Session-memory recovery journal
+## Retired session-memory work records
 
-Fresh schema contract `2026-10-16-v104` includes `agent_session_memory_work`, keyed
-by canonical Astra owner and Session. It checkpoints the existing extraction
-and governance algorithms: frozen request/write inputs, stage receipts, a
-worker lease and bounded retry timing. Canonical Session status, execution
-settlement and context heads remain authoritative; the journal does not grant
-memory access or create another context lifecycle. Session deletion removes
-its queued inputs through the existing deletion catalog.
-Ordinary turns create no memory-journal row or input snapshot. Explicit Session
-close/finalize enqueues maintenance; its worker materializes the latest canonical
-Context through the existing coordinator before freezing extraction input.
-A committed HTTP close or finalize can advance that pod's next scan. Scans
-start at least two seconds apart, even with repeated close requests. The same
-bounded query finds due work and the next eligible retry within 30 seconds.
-The worker scans in two seconds after a scan error or when it finds due work.
-An otherwise idle worker scans every 30 seconds to cover other pods and missed
-hints.
-
-Completed extraction drops its input transcript; publication coordinates and
-facts survive independently. Only fully successful governance retires replay
-inventories and receipts. Fenced inspections do not persist state, and finishing
-commits state and lease release together. Uncertain/failed work keeps its exact
-replay data. There remains one row per retained Session, not a global byte bound.
-
-The startup shape guard requires all journal columns. An existing v102 database
-is rejected under the repository's fresh-schema policy; deployment requires a
-new/current-contract database rather than only changing the image. Bootstrap
-does not silently add the journal to an old completion marker. Database
-replacement and preservation of existing data require an operator-owned rollout;
-this memory change performs no automatic reset or migration.
+The existing schema still includes `agent_session_memory_work`. Astra no longer
+schedules, scans or executes these records; model-directed memory uses the
+ordinary authorized memory tool. Existing records are retained and are removed
+by the normal owner-scoped Session deletion path. This change does not drop or
+rewrite a deployed database table.
 
 The CLI's composite checkpoint index is committed atomically with its local
 checkpoint. It is not mirrored into `session_artifacts`: Server recovery uses

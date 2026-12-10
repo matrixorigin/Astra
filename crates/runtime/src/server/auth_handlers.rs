@@ -366,6 +366,34 @@ async fn memory_proxy_call_for_user(
         .as_ref()
         .map(|_| strict_session_recall_limit(&body));
 
+    if let Some(scope) = strict_validation_scope.as_ref()
+        && is_session_snapshot_recall(&body)
+    {
+        // Session snapshots are selected by their committed turn, not vector
+        // relevance. Use the same scoped list already required for strict
+        // reconciliation and avoid the semantic query altogether.
+        let request = serde_json::json!({
+            "session_id": scope.session_id,
+            "memory_type": "working",
+            "limit": 500,
+            "branch": "main",
+        });
+        let (_, working) = forward_memoria_with_authority(
+            state,
+            &authority,
+            reqwest::Method::GET,
+            "/v1/memories",
+            request,
+        )
+        .await
+        .map_err(|error| map_memoria_forward_error(MemoriaForwardError::Backend(error)))?;
+        let mut response = session_snapshot_from_working_list(&working, scope)
+            .map_err(|error| error_response(StatusCode::BAD_GATEWAY, error))?;
+        astra_memoria::attest_strict_recall_payload(&mut response, user_id, scope)
+            .map_err(|error| error_response(StatusCode::BAD_GATEWAY, error))?;
+        return Ok(Json(response));
+    }
+
     let write_only = authority.write_only();
     let receipt_args = write_only.then(|| body.clone());
     let (status, mut response) =
@@ -782,6 +810,65 @@ fn is_strict_session_recall(endpoint: &str, body: &serde_json::Value) -> bool {
             .get("session_scope")
             .and_then(serde_json::Value::as_str)
             == Some("only")
+}
+
+fn is_session_snapshot_recall(body: &serde_json::Value) -> bool {
+    body.get("query").and_then(Value::as_str)
+        == Some(crate::session_memory::snapshot::SESSION_MEMORY_PREFIX)
+        && body
+            .get("memory_types")
+            .and_then(Value::as_array)
+            .is_some_and(|types| {
+                types.len() == 1
+                    && types[0] == crate::session_memory::snapshot::SESSION_MEMORY_MEMORIA_TYPE
+            })
+}
+
+fn session_snapshot_from_working_list(
+    payload: &Value,
+    scope: &astra_memoria::MemoryScope,
+) -> Result<Value, String> {
+    astra_memoria::validate_strict_recall_payload(payload, scope)
+        .map_err(|_| "memory backend violated the requested session scope".to_string())?;
+    if payload.get("next_cursor") != Some(&Value::Null) {
+        return Err("session memory inventory is incomplete".into());
+    }
+    let items = payload
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or("session memory inventory has no items")?;
+    if items.len() > 500 {
+        return Err("session memory inventory exceeded its bound".into());
+    }
+    let memories = items
+        .iter()
+        .cloned()
+        .map(serde_json::from_value::<astra_memoria::MemoriaMemory>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "invalid session memory inventory".to_string())?;
+    if memories
+        .iter()
+        .any(|memory| memory.memory_type != "working")
+    {
+        return Err("session memory inventory contains a different memory type".into());
+    }
+    let mut ids = std::collections::HashSet::with_capacity(memories.len());
+    if memories.iter().any(|memory| {
+        astra_memoria::validate_memory_id(&memory.memory_id).is_err()
+            || !ids.insert(&memory.memory_id)
+    }) {
+        return Err("session memory inventory contains invalid or duplicate identities".into());
+    }
+    let selected = crate::session_memory::snapshot::select_latest_session_memory_snapshot(
+        &memories,
+        &scope.session_id,
+    )?
+    .and_then(|(memory, _)| {
+        items
+            .iter()
+            .find(|item| item["memory_id"] == memory.memory_id)
+    });
+    Ok(serde_json::json!({"memories":selected.into_iter().collect::<Vec<_>>() }))
 }
 
 fn memory_proxy_scope(
@@ -1597,6 +1684,24 @@ mod tests {
             "/v1/memories",
             &json!({"session_id": "session-7", "session_scope": "only"})
         ));
+    }
+
+    #[test]
+    fn session_snapshot_requires_a_complete_owned_working_list() {
+        let scope = astra_memoria::MemoryScope::new("user-3", "session-7").unwrap();
+        let mut page = json!({"items":[], "next_cursor":null});
+        assert_eq!(
+            super::session_snapshot_from_working_list(&page, &scope).unwrap()["memories"],
+            json!([])
+        );
+        page["next_cursor"] = json!("0123456789abcdef0123456789abcdef");
+        assert!(super::session_snapshot_from_working_list(&page, &scope).is_err());
+        page["next_cursor"] = serde_json::Value::Null;
+        page["items"] = json!([{"memory_id":"m", "content":"x", "memory_type":"working", "user_id":"other", "session_id":"session-7"}]);
+        assert!(super::session_snapshot_from_working_list(&page, &scope).is_err());
+        let row = json!({"memory_id":"m", "content":"x", "memory_type":"working", "user_id":"user-3", "session_id":"session-7"});
+        page["items"] = json!([row, row]);
+        assert!(super::session_snapshot_from_working_list(&page, &scope).is_err());
     }
 
     #[test]

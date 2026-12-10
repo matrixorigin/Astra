@@ -290,7 +290,6 @@ pub(super) async fn run(
             Some(token),
             &astra_thin_client::SessionCreateRequest {
                 title: Some("Model judgment comparison".into()),
-                auto_memory_enabled: Some(false),
                 ..Default::default()
             },
         )

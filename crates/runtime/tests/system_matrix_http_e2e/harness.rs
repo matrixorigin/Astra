@@ -720,22 +720,7 @@ impl MatrixE2eCtx {
 
     /// Configure the fixture Offering through the public model API. Scripts
     /// respond at the provider boundary; they never enter request context.
-    /// Background extraction may skip or resolve another deployment Offering.
-    /// This primary fixture does not own extraction cardinality. Strictly
-    /// matched background snapshots receive empty updates; owner tests need
-    /// their own extraction oracle.
-    pub async fn install_native_provider(&self, auth: &str, mut scripts: Vec<ProviderScript>) {
-        let fixture_model = format!("mock-{}", self.suffix);
-        let extraction_system=astra_turn_core::cloud::session_memory_extract::build_extraction_prompt("",&[])[0]["content"].clone();
-        scripts.push(ProviderScript::optional_background_json("sparse memory extraction for the live session",move |request|
-            request.path=="/v1/chat/completions" && request.body["model"]==fixture_model
-            && request.body["stream"]==false && request.body["temperature"]==0.0
-            && request.body["max_completion_tokens"]==2048 && request.body.get("tools").is_none()
-            && request.body["messages"].as_array().is_some_and(|messages| messages.len()==2
-                && messages[0]["role"]=="system" && messages[0]["content"]==extraction_system
-                && messages[1]["role"]=="user" && messages[1]["content"].as_str().is_some_and(|text|
-                    text.starts_with("## Current session memory:") && text.contains("## Recent conversation:") && text.ends_with("Output the sparse JSON update:"))),
-            json!({"choices":[{"index":0,"message":{"role":"assistant","content":"{}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":13,"completion_tokens":2,"total_tokens":15}})));
+    pub async fn install_native_provider(&self, auth: &str, scripts: Vec<ProviderScript>) {
         let gateway = ProviderGateway::start(scripts).await;
         let (status, body) = put_json(
             &self.app,
@@ -828,8 +813,8 @@ impl MatrixE2eCtx {
         phase("delete_edge");
         cleanup_edge_registry(&self.pool, &self.user_id, &self.edge_agent_id).await;
         // Each bootstrap creates an isolated mock Offering. Remove it before
-        // closing the pool so later memory-extraction/model-resolution paths
-        // do not fan out across every stale E2E fixture left in MatrixOne.
+        // closing the pool so later model resolution does not fan out across
+        // stale E2E fixtures left in MatrixOne.
         phase("delete_offering");
         let offering_cleanup = sqlx::query("DELETE FROM infra_llm_models WHERE model_id = ?")
             .bind(&self.model_offering_id)

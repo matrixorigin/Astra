@@ -45,7 +45,6 @@ pub(crate) struct WorkStartRequest {
     /// is itself a durable action, so the worker creates and binds one rather
     /// than asking the user to send a meaningless message first.
     pub session_id: Option<String>,
-    pub auto_memory_enabled: bool,
     /// Attachment generation at the moment the user asked to start Work.
     /// A completion from an earlier conversation must never adopt a Session
     /// after the user has explicitly switched elsewhere.
@@ -556,7 +555,6 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                         .as_deref()
                         .filter(|session_id| !session_id.is_empty())
                         .map(str::to_owned),
-                    auto_memory_enabled: ctx.state.auto_memory_enabled,
                     attachment_epoch: ctx.state.session_attachment_epoch,
                     goal,
                 }))
@@ -847,19 +845,11 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                 ctx.show_error("Not logged in. Use /login.".into());
                 return SlashResult::Handled;
             };
-            match crate::cli::slash::slash_state::start_fresh_session(
-                ctx.api,
-                ctx.profile,
-                &token,
-                ctx.state,
-            )
-            .await
+            match crate::cli::slash::slash_state::start_fresh_session(ctx.api, &token, ctx.state)
+                .await
             {
-                Ok((session_id, memory_notice)) => {
+                Ok(session_id) => {
                     ctx.show_response(format!("Started new session {session_id}"));
-                    if let Some(notice) = memory_notice {
-                        ctx.show_info(notice);
-                    }
                     SlashResult::Handled
                 }
                 Err(error) => {
@@ -1115,11 +1105,8 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                 )
                 .await
                 {
-                    Ok(memory_notice) => {
+                    Ok(()) => {
                         ctx.show_response(format!("Resumed session {session_id}"));
-                        if let Some(notice) = memory_notice {
-                            ctx.show_info(notice);
-                        }
                     }
                     Err(error) => ctx.show_error(format!("Could not resume session: {error}")),
                 }

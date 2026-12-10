@@ -2534,20 +2534,6 @@ mod tests {
         {
             unreachable!("the prompt-facing gateway resolves raw tool transport")
         }
-
-        async fn store(
-            &self,
-            _content: &str,
-            _memory_type: &str,
-            _session_id: Option<&str>,
-            _trust_tier: Option<&str>,
-        ) -> Result<String, String> {
-            unreachable!("the prompt-facing gateway resolves raw tool transport")
-        }
-
-        async fn purge_working(&self, _session_id: &str) -> Result<u64, String> {
-            unreachable!("the prompt-facing gateway resolves raw tool transport")
-        }
     }
 
     #[tokio::test]

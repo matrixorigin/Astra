@@ -1875,7 +1875,7 @@ async fn assert_dependent_run_scope_reads(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real disposable MatrixOne; signed Session memory lifecycle"]
-async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
+async fn provider_session_memory_preserves_owner_scope_and_grant() {
     use astra_core::{EdgeTokenAuthConfig, MemoriaSettings, config::UcNativeSettings};
     use astra_memoria::MemoriaPort;
     use astra_runtime::turn::cloud::memoria_compact::UserScopedMemoriaPort;
@@ -2089,7 +2089,18 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
         assert_eq!(identity_calls.load(Ordering::SeqCst), before + 1);
     }
     assert!(port.resolve_tool_transport(true).await.unwrap().is_some());
-    assert!(port.reflect_session(&fixture.parent, false).await.is_err());
+    let tool = astra_tools::memoria::MemoriaToolGateway::new(None, None)
+        .require_composition_port()
+        .with_memoria_port(Arc::new(port.clone()));
+    let reflection = tool
+        .call("reflect", &json!({"session_id":fixture.parent}))
+        .await;
+    assert!(
+        serde_json::from_str::<Value>(&reflection)
+            .unwrap()
+            .get("error")
+            .is_some()
+    );
     assert_eq!(reflection_calls.load(Ordering::SeqCst), 0);
     write_only.store(false, Ordering::SeqCst);
     read_only.store(false, Ordering::SeqCst);
@@ -2333,38 +2344,14 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
         2,
         "a different durable Session needs independent verification"
     );
-    let edge_status_path = format!("/sessions/{edge_session_id}/memory/status");
-    let (status, result) = response(
-        &app,
-        edge_request("GET", &edge_status_path, "", "moi-contract-workspace"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{result}");
     for (method, suffix) in [("GET", "status"), ("POST", "finalize")] {
-        let path = format!("/sessions/{}/memory/{suffix}", Uuid::new_v4());
-        let (status, _) = response(
-            &app,
-            edge_request(method, &path, "", "moi-contract-workspace"),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
         let path = format!("/sessions/{edge_session_id}/memory/{suffix}");
-        let ((status, _), sql) = request_sql(
-            &capture,
-            response(&app, edge_request(method, &path, "", "other-workspace")),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        let session_reads = sql
-            .iter()
-            .filter(|s| s.sql.contains("FROM agent_sessions"))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            session_reads.len(),
-            1,
-            "{method} {suffix} must check ownership and scope in one read"
-        );
-        assert!(session_reads[0].sql.contains("AS scope_manifest"));
+        let response = app
+            .clone()
+            .oneshot(edge_request(method, &path, "", "moi-contract-workspace"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
     let edit_path = format!("/sessions/{edge_session_id}");
     let mut metadata = edge_session["metadata"].clone();
@@ -2803,7 +2790,7 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     );
     let unbound = UserScopedMemoriaPort::new(auth.memoria_credentials().unwrap(), owner.into());
     assert!(
-        !unbound.admits_operation(false).await.unwrap(),
+        unbound.resolve_tool_transport(false).await.is_err(),
         "an account-only binding must not select workspace memory"
     );
 
@@ -2816,14 +2803,6 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     .fetch_one(fixture.state.shared_pool.as_ref().unwrap().get())
     .await
     .unwrap();
-    let finalize_path = format!("/sessions/{}/memory/finalize", fixture.parent);
-    let finalize_route = "/sessions/{session_id}/memory/finalize";
-    let assert_unbound_finalize_denied = || async {
-        let before = identity_calls.load(Ordering::SeqCst);
-        let (status, _) = control(&app, "POST", &finalize_path, finalize_route, "").await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(identity_calls.load(Ordering::SeqCst), before);
-    };
     let mut invalid_conversation: Value = serde_json::from_str(&original_metadata).unwrap();
     invalid_conversation["__astra_provider_scope_proof_v1"] = json!("x".repeat(43));
     sqlx::query("UPDATE agent_sessions SET metadata = ? WHERE user_id = ? AND session_id = ?")
@@ -2833,7 +2812,15 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
         .execute(fixture.state.shared_pool.as_ref().unwrap().get())
         .await
         .unwrap();
-    assert_unbound_finalize_denied().await;
+    let (status, _) = control(
+        &app,
+        "POST",
+        &format!("/sessions/{}/close", fixture.parent),
+        "/sessions/{session_id}/close",
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "invalid conversation proof");
     let mut legacy_metadata: Value = serde_json::from_str(&original_metadata).unwrap();
     legacy_metadata
         .as_object_mut()
@@ -2846,8 +2833,7 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
         .execute(fixture.state.shared_pool.as_ref().unwrap().get())
         .await
         .unwrap();
-    assert!(!port.admits_operation(false).await.unwrap());
-    assert_unbound_finalize_denied().await;
+    assert!(port.resolve_tool_transport(false).await.is_err());
     let (_, legacy_child) = fork(
         &app,
         &fixture.parent,
@@ -2858,7 +2844,12 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     let legacy_child_port =
         UserScopedMemoriaPort::new(auth.memoria_credentials().unwrap(), owner.into())
             .with_session(&legacy_child);
-    assert!(!legacy_child_port.admits_operation(false).await.unwrap());
+    assert!(
+        legacy_child_port
+            .resolve_tool_transport(false)
+            .await
+            .is_err()
+    );
     sqlx::query("UPDATE agent_sessions SET metadata = ? WHERE user_id = ? AND session_id = ?")
         .bind(original_metadata)
         .bind(owner)
@@ -2885,16 +2876,6 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
             .owner_user_id,
         "a new fork retains the proved workspace identity, never a cached grant"
     );
-    // Actual explicit-port failure, before contacting Memoria, not just an enum assertion.
-    let denied = port
-        .store("test memory", "semantic", None, None)
-        .await
-        .unwrap_err();
-    assert!(
-        denied.contains("read-only") && denied.contains("administrator"),
-        "{denied}"
-    );
-    assert!(!denied.contains("Connected apps") && !denied.contains("Memoria Settings"));
     let gateway = astra_tools::memoria::MemoriaToolGateway::new(None, None)
         .require_composition_port()
         .with_memoria_port(Arc::new(port.clone()));
@@ -2909,37 +2890,13 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
         "{tool_error}"
     );
     assert!(!tool_error.contains("Connected apps") && !tool_error.contains("Memoria Settings"));
-    let (status, _) = control(&app, "POST", &finalize_path, finalize_route, "").await;
-    assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "read-only must not authorize maintenance"
-    );
     read_only.store(false, Ordering::SeqCst);
-    for write_only_grant in [true, false] {
-        write_only.store(write_only_grant, Ordering::SeqCst);
-        let before = identity_calls.load(Ordering::SeqCst);
-        let ((status, receipt), statements) = request_sql(
-            &capture,
-            control(&app, "POST", &finalize_path, finalize_route, ""),
-        )
-        .await;
-        assert_eq!(identity_calls.load(Ordering::SeqCst), before + 1);
-        assert_eq!(
-            statements
-                .iter()
-                .filter(|s| s.sql.contains("AS scope_manifest"))
-                .count(),
-            1
-        );
-        if write_only_grant {
-            assert_eq!(status, StatusCode::FORBIDDEN);
-            assert!(receipt.get("accepted").is_none());
-        } else {
-            assert_eq!(status, StatusCode::OK, "{receipt}");
-            assert_eq!(receipt["accepted"], true);
-        }
-    }
+    write_only.store(true, Ordering::SeqCst);
+    assert!(port.resolve_tool_transport(true).await.is_ok());
+    assert!(port.resolve_tool_transport(false).await.is_err());
+    write_only.store(false, Ordering::SeqCst);
+    assert!(port.resolve_tool_transport(true).await.is_ok());
+    assert!(port.resolve_tool_transport(false).await.is_ok());
     read_only.store(true, Ordering::SeqCst);
     assert!(
         port.resolve_tool_transport(true).await.is_err(),
@@ -2947,36 +2904,34 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     );
     let close_path = format!("/sessions/{}/close", fixture.parent);
     let close_route = "/sessions/{session_id}/close";
-    for (path, route) in [(&finalize_path, finalize_route), (&close_path, close_route)] {
-        let (status, _) = response(
-            &app,
-            signed_in_scope("POST", path, route, "", "other-workspace"),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::FORBIDDEN,
-            "another workspace cannot finalize or close this Session"
-        );
-        let now = chrono::Utc::now().timestamp();
-        let subject = owner.strip_prefix("provider_authorized:moi:").unwrap();
-        let token = super::fork_auth_compat::token(
-            json!({"sub":subject,"workspace_id":"moi-contract-workspace", "iss":"moi-backend", "iat":now,"exp":now+300,
-            "purpose":"edge_registration","edge_agent_id":"lifecycle-edge","jti":Uuid::new_v4().to_string()}),
-        );
-        let request = Request::builder()
-            .method("POST")
-            .uri(path)
-            .header("authorization", format!("Bearer {token}"))
-            .body(Body::empty())
-            .unwrap();
-        let (status, _) = response(&app, request).await;
-        assert_eq!(
-            status,
-            StatusCode::NOT_FOUND,
-            "same IAM subject is a different Session owner namespace"
-        );
-    }
+    let (status, _) = response(
+        &app,
+        signed_in_scope("POST", &close_path, close_route, "", "other-workspace"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "another workspace cannot close this Session"
+    );
+    let now = chrono::Utc::now().timestamp();
+    let subject = owner.strip_prefix("provider_authorized:moi:").unwrap();
+    let token = super::fork_auth_compat::token(
+        json!({"sub":subject,"workspace_id":"moi-contract-workspace", "iss":"moi-backend", "iat":now,"exp":now+300,
+        "purpose":"edge_registration","edge_agent_id":"lifecycle-edge","jti":Uuid::new_v4().to_string()}),
+    );
+    let request = Request::builder()
+        .method("POST")
+        .uri(&close_path)
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _) = response(&app, request).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "same IAM subject is a different Session owner namespace"
+    );
     let mut tampered = signed_http_request("POST", &close_path, close_route, "".into());
     *tampered.body_mut() = Body::from("{}");
     let (status, _) = response(&app, tampered).await;
@@ -2988,7 +2943,19 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
     let (status, closed) = control(&app, "POST", &close_path, close_route, "").await;
     assert_eq!(status, StatusCode::OK, "{closed}");
     assert_eq!(closed["status"], "closed");
-    assert!(port.admits_operation(false).await.unwrap());
+    let work_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_session_memory_work WHERE user_id = ? AND session_id = ?",
+    )
+    .bind(owner)
+    .bind(&fixture.parent)
+    .fetch_one(fixture.state.shared_pool.as_ref().unwrap().get())
+    .await
+    .unwrap();
+    assert_eq!(
+        work_count, 0,
+        "closing a Session must not enqueue memory work"
+    );
+    assert!(port.resolve_tool_transport(false).await.is_ok());
     sqlx::query("UPDATE agent_sessions SET delete_requested_at = NOW(6) WHERE user_id = ? AND session_id = ?")
         .bind(owner)
         .bind(&child)
@@ -2996,7 +2963,7 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
         .await
         .unwrap();
     let calls = identity_calls.load(Ordering::SeqCst);
-    assert!(!child_port.admits_operation(false).await.unwrap());
+    assert!(child_port.resolve_tool_transport(false).await.is_err());
     assert_eq!(identity_calls.load(Ordering::SeqCst), calls);
     bridge.abort();
     fixture.close().await;

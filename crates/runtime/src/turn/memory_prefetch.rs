@@ -403,9 +403,6 @@ mod tests {
 
     #[async_trait::async_trait]
     impl MemoriaPort for NeverRespondingClient {
-        async fn admits_operation(&self, _write: bool) -> Result<bool, String> {
-            panic!("read admission belongs to the operation")
-        }
         async fn retrieve_for_prompt(
             &self,
             query: &str,
@@ -438,27 +435,10 @@ mod tests {
         ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
             panic!("prompt recall must use retrieve_for_prompt")
         }
-
-        async fn store(
-            &self,
-            _content: &str,
-            _memory_type: &str,
-            _session_id: Option<&str>,
-            _trust_tier: Option<&str>,
-        ) -> Result<String, String> {
-            Ok(String::new())
-        }
-
-        async fn purge_working(&self, _session_id: &str) -> Result<u64, String> {
-            Ok(0)
-        }
     }
 
     #[async_trait::async_trait]
     impl MemoriaPort for ScriptedClient {
-        async fn admits_operation(&self, _: bool) -> Result<bool, String> {
-            panic!("read admission belongs to the operation")
-        }
         async fn retrieve_for_prompt(
             &self,
             query: &str,
@@ -487,20 +467,6 @@ mod tests {
             _filter_session: bool,
         ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
             panic!("prompt recall must use retrieve_for_prompt")
-        }
-
-        async fn store(
-            &self,
-            _content: &str,
-            _memory_type: &str,
-            _session_id: Option<&str>,
-            _trust_tier: Option<&str>,
-        ) -> Result<String, String> {
-            Ok(String::new())
-        }
-
-        async fn purge_working(&self, _session_id: &str) -> Result<u64, String> {
-            Ok(0)
         }
     }
 

@@ -65,7 +65,6 @@ pub(crate) mod server_bash_execution;
 pub mod server_loop_host;
 pub mod server_skill_subrun;
 pub(crate) mod session;
-pub(crate) mod session_memory_runtime;
 pub(crate) mod session_turn;
 mod state_builder;
 pub mod sweeper_lease;
@@ -186,10 +185,6 @@ pub fn build_app(state: AppState) -> Router {
 async fn finish_server_shutdown(
     bg_cancel: tokio_util::sync::CancellationToken,
     bg_handles: Vec<tokio::task::JoinHandle<()>>,
-    memory_recovery: Option<(
-        tokio_util::sync::CancellationToken,
-        tokio::task::JoinHandle<()>,
-    )>,
     run_lifecycle: Arc<dyn astra_services::RunLifecycleService>,
     matrix_runtime: Option<Arc<crate::matrix_cloud_runtime::MatrixCloudRuntime>>,
     edge_pool: astra_server_types::edge_connection_pool::EdgeConnectionPool,
@@ -222,19 +217,6 @@ async fn finish_server_shutdown(
                 target: "astra_runtime::serve",
                 "graceful shutdown: background tasks did not stop after checkpointed local abort"
             );
-        }
-    }
-    // Stop the memory producer before draining provider settlements. The
-    // remaining background sweepers stay alive to finish durable handoff.
-    if let Some((cancel, mut handle)) = memory_recovery {
-        cancel.cancel();
-        if tokio::time::timeout(std::time::Duration::from_secs(10), &mut handle)
-            .await
-            .is_err()
-        {
-            tracing::warn!(target: "astra_runtime::serve", "session memory recovery did not stop within 10s");
-            handle.abort();
-            let _ = handle.await;
         }
     }
     // 2. Stop new provider admissions and let the fixed settlement workers
@@ -305,7 +287,6 @@ pub async fn serve(addr: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
     // the runtime / pool / OTLP exporter.
     let bg_cancel = tokio_util::sync::CancellationToken::new();
     let mut bg_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-    let mut memory_recovery = None;
     bg_handles.push(session::run_observation::spawn_local_delivery(
         &state,
         bg_cancel.clone(),
@@ -319,12 +300,6 @@ pub async fn serve(addr: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
         bg_cancel.clone(),
     ));
     if let Some(ref pool) = state.shared_pool {
-        let memory_cancel = bg_cancel.child_token();
-        memory_recovery = session_memory_runtime::spawn_session_memory_recovery(
-            state.clone(),
-            memory_cancel.clone(),
-        )
-        .map(|handle| (memory_cancel, handle));
         bg_handles.push(spawn_data_cleanup(pool.clone(), bg_cancel.clone()));
         bg_handles.push(spawn_edge_dispatch_cleanup(
             state.execution.edge_dispatch_service.clone(),
@@ -385,7 +360,6 @@ pub async fn serve(addr: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
     finish_server_shutdown(
         bg_cancel,
         bg_handles,
-        memory_recovery,
         run_lifecycle,
         matrix_runtime,
         edge_pool,
@@ -917,17 +891,6 @@ mod tests {
     #[tokio::test]
     async fn shutdown_drains_background_tasks() {
         let bg_cancel = tokio_util::sync::CancellationToken::new();
-        let memory_cancel = bg_cancel.child_token();
-        let memory_probe = memory_cancel.clone();
-        let bg_probe = bg_cancel.clone();
-        let memory_stopped_before_sweepers = Arc::new(AtomicUsize::new(0));
-        let stopped_probe = memory_stopped_before_sweepers.clone();
-        let memory_handle = tokio::spawn(async move {
-            memory_probe.cancelled().await;
-            if !bg_probe.is_cancelled() {
-                stopped_probe.fetch_add(1, Ordering::SeqCst);
-            }
-        });
         let cancel_probe = bg_cancel.clone();
         let completed = Arc::new(AtomicUsize::new(0));
         let completed_probe = completed.clone();
@@ -943,7 +906,6 @@ mod tests {
         super::finish_server_shutdown(
             bg_cancel,
             vec![bg_handle],
-            Some((memory_cancel, memory_handle)),
             run_lifecycle.clone(),
             None,
             astra_server_types::edge_connection_pool::EdgeConnectionPool::new(),
@@ -951,7 +913,6 @@ mod tests {
         .await;
 
         assert_eq!(completed.load(Ordering::SeqCst), 1);
-        assert_eq!(memory_stopped_before_sweepers.load(Ordering::SeqCst), 1);
         assert_eq!(run_lifecycle.drain_calls.load(Ordering::SeqCst), 1);
         assert_eq!(run_lifecycle.stop_calls.load(Ordering::SeqCst), 0);
     }
@@ -964,7 +925,6 @@ mod tests {
         super::finish_server_shutdown(
             bg_cancel,
             Vec::new(),
-            None,
             run_lifecycle.clone(),
             None,
             astra_server_types::edge_connection_pool::EdgeConnectionPool::new(),

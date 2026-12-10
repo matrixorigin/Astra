@@ -1,4 +1,4 @@
-//! Auditable inventory for the session-memory projection lifecycle.
+//! Auditable inventory of historical session-memory extraction events.
 //!
 //! Recall is a relevance-ranked content operation, not a counting API. This
 //! module derives exact extraction/version counts from authoritative journal
@@ -12,7 +12,7 @@ use sqlx::Row;
 use crate::session_artifact_store::SessionArtifactStore;
 use crate::session_journal::{JournalEvent, JournalEventType};
 
-pub const SESSION_MEMORY_INVENTORY_SCHEMA_VERSION: u16 = 2;
+pub const SESSION_MEMORY_INVENTORY_SCHEMA_VERSION: u16 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionMemoryInventory {
@@ -43,8 +43,6 @@ pub struct SessionMemoryInventory {
     /// current snapshot store authoritatively.
     pub logical_current_snapshot_count: Option<u64>,
     pub inventory_source: String,
-    /// Current durable work status, when the authoritative Server is available.
-    pub lifecycle: Option<serde_json::Value>,
     #[serde(skip)]
     successful_turn_counts: BTreeMap<u32, u64>,
 }
@@ -71,7 +69,6 @@ impl SessionMemoryInventory {
             last_source: None,
             logical_current_snapshot_count: None,
             inventory_source: source.into(),
-            lifecycle: None,
             successful_turn_counts: BTreeMap::new(),
         }
     }
@@ -187,13 +184,8 @@ pub async fn load_database_session_memory_inventory(
     user_id: &str,
     session_id: &str,
 ) -> Result<SessionMemoryInventory, String> {
-    // Combine ownership and current work status in the existing ownership
-    // query; audit calls do not add another round trip or background polling.
-    let session = sqlx::query(
-        "SELECT w.state_json, w.attempts, CAST(w.next_attempt_at AS CHAR) AS next_attempt_at \
-         FROM agent_sessions s LEFT JOIN agent_session_memory_work w \
-         ON w.user_id = s.user_id AND w.session_id = s.session_id \
-         WHERE s.session_id = ? AND s.user_id = ? LIMIT 1",
+    sqlx::query(
+        "SELECT session_id FROM agent_sessions WHERE session_id = ? AND user_id = ? LIMIT 1",
     )
     .bind(session_id)
     .bind(user_id)
@@ -201,8 +193,6 @@ pub async fn load_database_session_memory_inventory(
     .await
     .map_err(|error| format!("session memory inventory ownership check failed: {error}"))?
     .ok_or_else(|| "session memory inventory session is not owned by the user".to_string())?;
-    let lifecycle =
-        crate::session_memory_lifecycle::lifecycle_status_from_row(session_id, Some(&session))?;
     let rows = sqlx::query(
         "SELECT turn_seq, CAST(metadata AS CHAR) AS metadata_json \
          FROM agent_events \
@@ -216,7 +206,6 @@ pub async fn load_database_session_memory_inventory(
     .map_err(|error| format!("load session memory inventory: {error}"))?;
 
     let mut inventory = SessionMemoryInventory::empty(session_id, "cloud_events");
-    inventory.lifecycle = Some(lifecycle);
     for row in rows {
         let turn = row
             .try_get::<Option<i64>, _>("turn_seq")

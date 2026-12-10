@@ -24095,9 +24095,6 @@ mod tests {
         struct UnexpectedMemory;
         #[async_trait::async_trait]
         impl astra_memoria::MemoriaPort for UnexpectedMemory {
-            async fn admits_operation(&self, _: bool) -> Result<bool, String> {
-                panic!("ordinary rounds must not resolve memory credentials")
-            }
             async fn retrieve_ext(
                 &self,
                 _: &str,
@@ -24107,18 +24104,6 @@ mod tests {
             ) -> Result<Vec<astra_memoria::MemoriaMemory>, astra_memoria::MemoriaOperationError>
             {
                 panic!("ordinary rounds must not retrieve implicit memory")
-            }
-            async fn store(
-                &self,
-                _: &str,
-                _: &str,
-                _: Option<&str>,
-                _: Option<&str>,
-            ) -> Result<String, String> {
-                panic!("ordinary rounds must not extract memory")
-            }
-            async fn purge_working(&self, _: &str) -> Result<u64, String> {
-                panic!("ordinary rounds must not purge memory")
             }
         }
         let gateway = ProviderGateway::start(vec![ProviderScript::new(
@@ -39760,20 +39745,6 @@ mod tests {
                 .unwrap()
                 .push(session_id.unwrap().into());
             Ok(Vec::new())
-        }
-
-        async fn store(
-            &self,
-            _: &str,
-            _: &str,
-            _: Option<&str>,
-            _: Option<&str>,
-        ) -> Result<String, String> {
-            panic!("request compaction must not create a memory write")
-        }
-
-        async fn purge_working(&self, _: &str) -> Result<u64, String> {
-            panic!("request compaction must not purge memory")
         }
     }
 
