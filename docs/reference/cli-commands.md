@@ -584,7 +584,9 @@ using an API-key Responses Offering.
 If the interactive terminal loses its network connection after the Server has
 accepted a turn, keep the terminal open. Astra reconnects to the same run and
 checks its recorded result. Tool calls already dispatched are not resubmitted.
-Ctrl+C during reconnection requests a stop for that run.
+If the credential service is temporarily unreachable, Astra keeps retrying.
+Ctrl+C requests a stop for that run. If it already finished, Astra retrieves
+its recorded outcome and shows the reply when available.
 
 If the run was paused or requires an executor that disconnected, use
 `/session status` to inspect it. If the Server confirms completion but cannot

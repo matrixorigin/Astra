@@ -61,6 +61,23 @@ pub(crate) async fn cancel_exact_run_until_settled_with_deadline(
     owner: Option<&crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
     deadline: tokio::time::Instant,
 ) -> Result<Option<bool>, String> {
+    cancel_exact_run_settlement(api, token, run_id, owner, deadline)
+        .await
+        .map(|receipt| receipt.context_not_saved)
+}
+
+pub(super) struct CancelSettlement {
+    pub(super) status: Option<astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus>,
+    pub(super) context_not_saved: Option<bool>,
+}
+
+pub(super) async fn cancel_exact_run_settlement(
+    api: &astra_thin_client::ThinClient,
+    token: &str,
+    run_id: &str,
+    owner: Option<&crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
+    deadline: tokio::time::Instant,
+) -> Result<CancelSettlement, String> {
     // The captured owner, when present, supplies every bearer for the exact
     // cancellation request; an inherited transport provider must not replace
     // it with another binding at dispatch. A `None` owner keeps the original
@@ -115,9 +132,10 @@ pub(crate) async fn cancel_exact_run_until_settled_with_deadline(
                     .and_then(serde_json::Value::as_bool)
                 {
                     Some(true) => {
-                        return Ok(response
-                            .get("context_not_saved")
-                            .and_then(serde_json::Value::as_bool));
+                        return Ok(CancelSettlement {
+                            status: response["status"].as_str().and_then(astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus::from_wire),
+                            context_not_saved: response["context_not_saved"].as_bool(),
+                        });
                     }
                     Some(false) => cancellation_accepted = true,
                     None => {

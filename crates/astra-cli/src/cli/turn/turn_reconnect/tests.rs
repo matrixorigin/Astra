@@ -45,7 +45,7 @@ async fn explicit_stop_during_reconnect_targets_only_the_original_run() {
     Mock::given(method("DELETE"))
         .and(path("/chat/runs/original"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "run_id":"original", "execution_settled":true,"context_not_saved":false
+            "run_id":"original", "status":"cancelled", "execution_settled":true,"context_not_saved":false
         })))
         .expect(1)
         .mount(&server)
@@ -58,6 +58,7 @@ async fn explicit_stop_during_reconnect_targets_only_the_original_run() {
         api: &api,
         profile: None,
         admission: None,
+        run_observer: None,
         post_commit_tx: None,
         explain_analyze_terminal_degraded: None,
     };
@@ -103,6 +104,16 @@ async fn explicit_stop_during_reconnect_targets_only_the_original_run() {
 #[tokio::test]
 #[serial_test::serial]
 async fn interactive_detach_recovers_same_run_and_commits_the_reply_once() {
+    check_recovered_turn(false).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn stop_after_server_completion_recovers_the_answer() {
+    check_recovered_turn(true).await;
+}
+
+async fn check_recovered_turn(stop_after_completion: bool) {
     use astra_turn_core::active_conversation::ActiveConversation;
     use serde_json::json;
     use wiremock::{
@@ -133,10 +144,20 @@ async fn interactive_detach_recovers_same_run_and_commits_the_reply_once() {
         json!({"type":"tool_call_start","run_id":run_id,"index":0,"tool":"bash"}),
         json!({"type":"text_done","run_id":run_id,"index":1,"full_text":"Checks finished"}),
     ];
+    let usage =
+        astra_turn_types::CanonicalTokenUsage::new(Some(17), Some(3), Some(0), Some(7)).unwrap();
+    let mut usage_frame = usage.to_json();
+    usage_frame["type"] = json!("usage");
+    usage_frame["usage_scope"] = json!("run_total");
+    usage_frame["qualified_usage"] = usage.to_json();
     let rest = [
         binding,
         json!({"type":"run_finished","index":20,"run_id":"child","status":"failed","owner_generation":1}),
-        json!({"type":"run_finished","index":3,"run_id":run_id,"status":"completed","owner_generation":1,
+        json!({"type":"run_finished","index":2,"run_id":run_id,"status":"paused","owner_generation":1}),
+        json!({"type":"run_resumed","index":3,"run_id":run_id}),
+        json!({"type":"text_done","index":4,"run_id":run_id,"full_text":"Checks finished"}),
+        usage_frame,
+        json!({"type":"run_finished","index":5,"run_id":run_id,"status":"completed","owner_generation":1,
                 "canonical_context_cursor":conversation.cursor()}),
     ];
     for (cursor, events) in [("0", &first[..]), ("2", &rest[..])] {
@@ -166,11 +187,23 @@ async fn interactive_detach_recovers_same_run_and_commits_the_reply_once() {
     let mut state = SessionState::default();
     state.set_session_id(session_id);
     state.journal = Some(astra_services::session_journal::JournalWriter::new(session_id).unwrap());
-    state.reset_tui_turn_cancel_token();
+    let stop = state.reset_tui_turn_cancel_token();
+    if stop_after_completion {
+        Mock::given(method("DELETE"))
+            .and(path(format!("/chat/runs/{run_id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"run_id":run_id,"status":"completed","execution_settled":true}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        stop.cancel();
+    }
     let ctx = TurnContext {
         api: &api,
         profile: None,
         admission: None,
+        run_observer: None,
         post_commit_tx: None,
         explain_analyze_terminal_degraded: None,
     };
@@ -225,6 +258,15 @@ async fn interactive_detach_recovers_same_run_and_commits_the_reply_once() {
         state.active_conversation.unwrap().messages(),
         conversation.messages()
     );
+    assert_eq!(state.total_prompt_tokens, usage.input_tokens().unwrap());
+    assert_eq!(
+        state.total_completion_tokens,
+        usage.output_tokens().unwrap()
+    );
+    assert_eq!(
+        state.total_cache_read_tokens,
+        usage.cached_input_tokens().unwrap()
+    );
     let journal =
         astra_services::session_journal::read_complete_journal_append_order(session_id).unwrap();
     assert!(
@@ -240,6 +282,121 @@ async fn interactive_detach_recovers_same_run_and_commits_the_reply_once() {
             .unwrap()
             .iter()
             .all(|r| r.url.path() == "/chat/runs/admitted-run/stream"
-                || r.url.path() == "/sessions/sleep-reconnect/resume")
+                || r.url.path() == "/sessions/sleep-reconnect/resume"
+                || (stop_after_completion
+                    && r.method.as_str() == "DELETE"
+                    && r.url.path() == "/chat/runs/admitted-run"))
     );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn reconnect_refreshes_only_after_recoverable_observation_errors() {
+    check_reconnect_refresh(false).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn reconnect_does_not_repeat_an_unconfirmed_token_rotation() {
+    check_reconnect_refresh(true).await;
+}
+
+async fn check_reconnect_refresh(uncertain_rotation: bool) {
+    use crate::cli::cli_config::cli_utils::{
+        CredentialsFile, Profile, install_cli_profile_identity_for_test, save_credentials,
+    };
+    use crate::cli::session::session_runtime::capture_admitted_auth_owner;
+    use wiremock::matchers::header;
+    let _store = crate::tests::isolate_credentials();
+    let _identity = install_cli_profile_identity_for_test("default", Some("owner")).unwrap();
+    let mut credentials = CredentialsFile::default();
+    credentials.profiles.insert(
+        "default".into(),
+        Profile {
+            account_id: Some("owner".into()),
+            access_token: Some("old".into()),
+            refresh_token: Some("refresh".into()),
+            ..Default::default()
+        },
+    );
+    save_credentials(&credentials).unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/r/stream"))
+        .and(header("authorization", "Bearer old"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/r/stream"))
+        .and(header("authorization", "Bearer old"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let refresh_response = if uncertain_rotation {
+        ResponseTemplate::new(503)
+    } else {
+        ResponseTemplate::new(200).set_body_json(
+            json!({"user_id":"owner","access_token":"new","refresh_token":"new-refresh"}),
+        )
+    };
+    Mock::given(method("POST"))
+        .and(path("/auth/refresh"))
+        .respond_with(refresh_response)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let binding = json!({"type":"session_info","session_id":"s","run_id":"r"});
+    let terminal = json!({"type":"run_finished","run_id":"r","status":"completed","index":0,"owner_generation":1});
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/r/stream"))
+        .and(header("authorization", "Bearer new"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {binding}\n\ndata: {terminal}\n\n"),
+            "text/event-stream",
+        ))
+        .expect(if uncertain_rotation { 0 } else { 1 })
+        .mount(&server)
+        .await;
+    let api = ThinClient::new(&server.uri(), None).unwrap();
+    let owner = capture_admitted_auth_owner(&api, Some("default"), "old")
+        .await
+        .unwrap();
+    let res = observe(&api, "s", "r", &AdmittedAuth::Owner(owner)).await;
+    if uncertain_rotation {
+        assert!(matches!(res, Err(reason) if reason.contains("/login")));
+    } else {
+        assert_eq!(
+            res.unwrap().terminal.status,
+            DurableRunTerminalStatus::Completed
+        );
+    }
+}
+
+#[tokio::test]
+async fn confirmed_replay_end_with_no_resume_reports_waiting() {
+    let server = MockServer::start().await;
+    let binding = json!({"type":"session_info","session_id":"s","run_id":"r"});
+    let paused = json!({"type":"run_finished","run_id":"r","status":"paused","index":0});
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/r/stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {binding}\n\ndata: {paused}\n\nid: 1\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let result = observe(
+        &ThinClient::new(&server.uri(), None).unwrap(),
+        "s",
+        "r",
+        &AdmittedAuth::new("test", None),
+    )
+    .await;
+    assert!(matches!(result, Err(reason) if reason.contains("waiting")));
 }

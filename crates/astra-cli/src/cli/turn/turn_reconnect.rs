@@ -14,12 +14,19 @@ use crate::cli::session::{
     session_state::SessionState,
 };
 
+use astra_turn_types::CanonicalTokenUsage;
+
+struct ReplayedUsage {
+    counts: CanonicalTokenUsage,
+    qualified: Option<CanonicalTokenUsage>,
+}
+
 struct RecoveredRun {
     terminal: DurableRunTerminal,
     answer: Option<String>,
     model_item_id: Option<String>,
     ledger: Option<astra_turn_types::tool_ledger_receipt::ToolLedgerReceipt>,
-    usage: Option<astra_turn_types::CanonicalTokenUsage>,
+    usage: Option<ReplayedUsage>,
 }
 
 fn check_http_status(
@@ -39,6 +46,11 @@ fn check_http_status(
     }
 }
 
+async fn retry_after_disconnect(delay: &mut Duration) {
+    tokio::time::sleep(crate::cli::edge_lifecycle::jitter(*delay)).await;
+    *delay = (*delay * 2).min(Duration::from_secs(5));
+}
+
 async fn observe(
     api: &ThinClient,
     session_id: &str,
@@ -52,10 +64,26 @@ async fn observe(
     let mut rejected = None;
     let mut delay = Duration::from_millis(250);
     let mut paused = false;
+    let mut usage = None;
     loop {
-        let token = tokio::time::timeout(Duration::from_secs(30), auth.access_token(&api, rejected.as_deref())).await
-            .map_err(|_| "Could not refresh access to the original task. Open /session status when connected.")?
-            .ok_or("The account that started this task is unavailable. Use /session status after signing in.")?;
+        let token = match tokio::time::timeout(
+            Duration::from_secs(30),
+            auth.access_token_result(&api, rejected.as_deref()),
+        )
+        .await
+        {
+            Ok(Ok(token)) => token,
+            Ok(Err(error)) if error.is_transient() => {
+                retry_after_disconnect(&mut delay).await;
+                continue;
+            }
+            Err(_) if matches!(tokio::time::timeout(Duration::from_secs(1), auth.can_retry_after_timeout()).await, Ok(true)) => {
+                retry_after_disconnect(&mut delay).await;
+                continue;
+            }
+            Err(_) => return Err("Could not confirm sign-in for the original task. Use /session status after checking your connection.".into()),
+            Ok(Err(error)) => return Err(error.user_warning().trim().to_owned()),
+        };
         let starting_cursor = cursor;
         let mut stream = Box::pin(api.observe_run(run_id, cursor, &token));
         let mut connected = false;
@@ -106,6 +134,22 @@ async fn observe(
             if event["run_id"].as_str().is_some_and(|id| id != run_id) {
                 continue;
             }
+            // The server projects the final run total just before the indexed receipt.
+            // It shares the receipt's replay position and can be delivered again.
+            if kind == Some("usage") && event["usage_scope"] == "run_total" {
+                let counts = if event.get("qualified_usage").is_some_and(|v| v.is_null()) {
+                    CanonicalTokenUsage::new(None, None, None, None)?
+                } else {
+                    CanonicalTokenUsage::from_json(&event)?
+                };
+                let qualified = event
+                    .get("qualified_usage")
+                    .filter(|v| !v.is_null())
+                    .map(CanonicalTokenUsage::from_json)
+                    .transpose()?;
+                usage = Some(ReplayedUsage { counts, qualified });
+                continue;
+            }
             let Some(index) = event["index"].as_u64().and_then(|i| u32::try_from(i).ok()) else {
                 continue;
             };
@@ -125,6 +169,7 @@ async fn observe(
                     answer = None;
                     model_item_id = None;
                     paused = false;
+                    usage = None;
                 }
                 Some("text_done") => {
                     answer = event["full_text"].as_str().map(str::to_owned);
@@ -132,10 +177,15 @@ async fn observe(
                 }
                 Some("run_finished") => {
                     let terminal = durable_run_terminal_from_event(&event)?
-                        .filter(|t| t.owner_generation.is_some())
-                        .ok_or("The Server did not confirm the task owner.")?;
+                        .ok_or("The Server did not confirm the task outcome.")?;
+                    if terminal.status == DurableRunTerminalStatus::Paused {
+                        paused = true;
+                        continue;
+                    }
+                    if terminal.owner_generation.is_none() {
+                        return Err("The Server did not confirm the task owner.".into());
+                    }
                     let ledger = serde_json::from_value(event["tool_ledger_receipt"].clone()).ok();
-                    let usage = serde_json::from_value(event["qualified_usage"].clone()).ok();
                     return Ok(RecoveredRun {
                         terminal,
                         answer,
@@ -152,8 +202,7 @@ async fn observe(
         if cursor > starting_cursor {
             continue;
         }
-        tokio::time::sleep(crate::cli::edge_lifecycle::jitter(delay)).await;
-        delay = (delay * 2).min(Duration::from_secs(5));
+        retry_after_disconnect(&mut delay).await;
     }
 }
 
@@ -199,13 +248,22 @@ pub(super) async fn recover_interactive_attempt(
         biased;
         _ = stop.cancelled() => {
             let deadline = tokio::time::Instant::now() + crate::cli::stream::streaming_types::INTERACTIVE_CANCEL_TIMEOUT;
-            match super::turn_facade::cancel_exact_run_until_settled_with_deadline(api, dispatch.token, run_id, dispatch.auth_owner, deadline).await {
-                Ok(observation) => {
+            match super::turn_facade::cancel_exact_run_settlement(api, dispatch.token, run_id, dispatch.auth_owner, deadline).await {
+                Ok(receipt) if receipt.status == Some(DurableRunTerminalStatus::Cancelled) => {
                     failure.partial.remote_cancel_required = false;
-                    failure.partial.cancel_context_not_saved = Some(observation);
+                    failure.partial.cancel_context_not_saved = Some(receipt.context_not_saved);
                     failure.partial.failure_kind = Some(astra_core::ErrorKind::Cancelled);
                     failure.error = "Stop requested; the original task has settled.".into();
                     return TurnAttempt::Interrupted(result);
+                }
+                Ok(_) => {
+                    // Completion can win the race with Stop. Read the durable outcome even
+                    // when an older settlement endpoint omits the status.
+                    failure.partial.remote_cancel_required = false;
+                    match tokio::time::timeout(super::turn_retry::ATTACHMENT_RECOVERY_TIMEOUT, observe(api, dispatch.session_id, run_id, &auth)).await {
+                        Ok(outcome) => outcome,
+                        Err(_) => Err("The original task settled, but its result could not be read. Use /resume to inspect its history.".into()),
+                    }
                 }
                 Err(error) => Err(format!("Stop could not be confirmed for the original task: {error}")),
             }
@@ -277,11 +335,12 @@ pub(super) async fn recover_interactive_attempt(
         (expected == &continuation.resume.cursor && expected.session_id == dispatch.session_id)
             .then_some(continuation)
     };
-    let continuation = tokio::select! {
-        biased;
-        _ = stop.cancelled() => None,
-        result = tokio::time::timeout(super::turn_retry::ATTACHMENT_RECOVERY_TIMEOUT, continuation) => result.ok().flatten(),
-    };
+    // Once completion is confirmed, Stop cannot change it. Finish the bounded history read.
+    let continuation =
+        tokio::time::timeout(super::turn_retry::ATTACHMENT_RECOVERY_TIMEOUT, continuation)
+            .await
+            .ok()
+            .flatten();
     let Some(continuation) = continuation.filter(|_| {
         dispatch.ctx.permits_admission(state)
             && dispatch.auth_owner.is_none_or(|owner| owner.is_current())
@@ -303,7 +362,7 @@ pub(super) async fn recover_interactive_attempt(
         }
         *current = next.clone();
     }
-    let partial = std::mem::take(&mut failure.partial);
+    let mut partial = std::mem::take(&mut failure.partial);
     let mut aggregate = ledger
         .as_ref()
         .map(|receipt| receipt.canonical_aggregate())
@@ -321,24 +380,22 @@ pub(super) async fn recover_interactive_attempt(
     {
         transcript.push(message);
     }
-    let usage = recovered.usage;
+    if let Some(usage) = recovered.usage {
+        partial.qualified_usage = usage.qualified;
+        partial.prompt_tokens = usage.counts.input_tokens().unwrap_or(0);
+        partial.completion_tokens = usage.counts.output_tokens().unwrap_or(0);
+        partial.cache_read_tokens = usage.counts.cached_input_tokens().unwrap_or(0);
+        partial.cache_creation_tokens = usage.counts.cache_creation_tokens().unwrap_or(0);
+    }
     *result = Ok(crate::StreamResult {
         session_id: partial.session_id,
         run_id: partial.run_id,
         full_text: answer,
-        qualified_usage: usage.or(partial.qualified_usage),
-        prompt_tokens: usage
-            .and_then(|u| u.input_tokens())
-            .unwrap_or(partial.prompt_tokens),
-        completion_tokens: usage
-            .and_then(|u| u.output_tokens())
-            .unwrap_or(partial.completion_tokens),
-        cache_read_tokens: usage
-            .and_then(|u| u.cached_input_tokens())
-            .unwrap_or(partial.cache_read_tokens),
-        cache_creation_tokens: usage
-            .and_then(|u| u.cache_creation_tokens())
-            .unwrap_or(partial.cache_creation_tokens),
+        qualified_usage: partial.qualified_usage,
+        prompt_tokens: partial.prompt_tokens,
+        completion_tokens: partial.completion_tokens,
+        cache_read_tokens: partial.cache_read_tokens,
+        cache_creation_tokens: partial.cache_creation_tokens,
         tool_calls_count: ledger
             .as_ref()
             .map_or(partial.tool_calls_count, |receipt| receipt.attempted),
