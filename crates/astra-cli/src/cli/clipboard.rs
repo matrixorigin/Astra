@@ -385,17 +385,8 @@ fn decode_supported_image_with_limit(
             bytes.len()
         ));
     }
-    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "image/png"
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        "image/jpeg"
-    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        "image/webp"
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        "image/gif"
-    } else {
-        return Err("clipboard data is not a PNG, JPEG, WebP, or GIF image".to_string());
-    };
+    let mime = astra_services::image_input::detect_image_mime(&bytes)
+        .ok_or_else(|| "clipboard data is not a PNG, JPEG, WebP, or GIF image".to_string())?;
     Ok(ClipboardImage { mime, bytes })
 }
 

@@ -48,6 +48,22 @@ fn parse_max_image_bytes(raw: Option<&str>) -> Result<usize, String> {
         })
 }
 
+/// Identify the supported image format from its bytes, independently of the
+/// caller-declared MIME type.
+pub fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,5 +101,23 @@ mod body_budget_tests {
         assert_eq!(MAX_IMAGE_PARTS, 4);
         assert!(budget >= BASE_CHAT_BODY_BYTES + one_encoded + IMAGE_JSON_OVERHEAD_BYTES);
         assert!(budget >= BASE_CHAT_BODY_BYTES + four_encoded + IMAGE_JSON_OVERHEAD_BYTES);
+    }
+}
+
+#[cfg(test)]
+mod image_format_tests {
+    use super::*;
+
+    #[test]
+    fn detects_all_supported_formats_and_rejects_other_bytes() {
+        for (bytes, expected) in [
+            (&b"\x89PNG\r\n\x1a\n"[..], "image/png"),
+            (&b"\xff\xd8\xff\xe0"[..], "image/jpeg"),
+            (&b"RIFF\x04\x00\x00\x00WEBP"[..], "image/webp"),
+            (&b"GIF89a"[..], "image/gif"),
+        ] {
+            assert_eq!(detect_image_mime(bytes), Some(expected));
+        }
+        assert_eq!(detect_image_mime(b"plain text"), None);
     }
 }

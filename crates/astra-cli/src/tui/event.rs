@@ -14,7 +14,35 @@ use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 
 #[derive(Debug)]
+pub(crate) struct ClipboardImageReadEvent {
+    pub(crate) request_id: String,
+    pub(crate) session_id: Option<String>,
+    pub(crate) attachment_epoch: u64,
+    pub(crate) draft_text: String,
+    pub(crate) original_parts: Vec<serde_json::Value>,
+    pub(crate) result: Result<(Vec<serde_json::Value>, String), String>,
+}
+
+impl ClipboardImageReadEvent {
+    pub(crate) fn is_current(
+        &self,
+        session_id: Option<&str>,
+        attachment_epoch: u64,
+        draft_text: &str,
+        pending_parts: &[serde_json::Value],
+        active_request_id: Option<&str>,
+    ) -> bool {
+        active_request_id == Some(self.request_id.as_str())
+            && self.session_id.as_deref() == session_id
+            && self.attachment_epoch == attachment_epoch
+            && self.draft_text == draft_text
+            && self.original_parts == pending_parts
+    }
+}
+
+#[derive(Debug)]
 pub(crate) enum TuiEvent {
+    ClipboardImageRead(ClipboardImageReadEvent),
     Key(KeyEvent, Instant),
     Paste(String),
     Resize {
@@ -42,6 +70,8 @@ pub(crate) struct TuiEventStream {
     resize_pending: Arc<AtomicBool>,
     alternate_screen: Arc<AtomicBool>,
     draw_stream: ReceiverStream<()>,
+    clipboard_image_tx: mpsc::Sender<ClipboardImageReadEvent>,
+    clipboard_image_rx: ReceiverStream<ClipboardImageReadEvent>,
     poll_draw_first: bool,
 }
 
@@ -51,6 +81,7 @@ impl TuiEventStream {
         resize_pending: Arc<AtomicBool>,
         alternate_screen: Arc<AtomicBool>,
     ) -> Self {
+        let (clipboard_image_tx, clipboard_image_rx) = mpsc::channel(8);
         Self {
             pending: VecDeque::new(),
             crossterm_stream: Some(EventStream::new()),
@@ -60,8 +91,14 @@ impl TuiEventStream {
             resize_pending,
             alternate_screen,
             draw_stream: ReceiverStream::new(draw_rx),
+            clipboard_image_tx,
+            clipboard_image_rx: ReceiverStream::new(clipboard_image_rx),
             poll_draw_first: false,
         }
+    }
+
+    pub(crate) fn clipboard_image_sender(&self) -> mpsc::Sender<ClipboardImageReadEvent> {
+        self.clipboard_image_tx.clone()
     }
 
     pub(crate) fn push_front(&mut self, event: TuiEvent) {
@@ -69,6 +106,9 @@ impl TuiEventStream {
     }
 
     fn poll_crossterm_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<TuiEvent>> {
+        if let Poll::Ready(Some(event)) = Pin::new(&mut self.clipboard_image_rx).poll_next(cx) {
+            return Poll::Ready(Some(TuiEvent::ClipboardImageRead(event)));
+        }
         loop {
             if let Some(query) = self.resize_query.as_mut() {
                 match Pin::new(query).poll(cx) {
@@ -330,5 +370,71 @@ mod tests {
         };
 
         assert_eq!(mapped.code, KeyCode::Esc);
+    }
+}
+
+#[cfg(test)]
+mod clipboard_image_event_tests {
+    use super::*;
+    use tokio_stream::StreamExt;
+
+    fn event() -> ClipboardImageReadEvent {
+        ClipboardImageReadEvent {
+            request_id: "request-a".into(),
+            session_id: Some("session-a".into()),
+            attachment_epoch: 1,
+            draft_text: "describe this".into(),
+            original_parts: Vec::new(),
+            result: Ok((Vec::new(), "attached".into())),
+        }
+    }
+
+    #[tokio::test]
+    async fn clipboard_completion_is_delivered_through_the_tui_stream() {
+        let (_draw_tx, draw_rx) = mpsc::channel(1);
+        let (clipboard_image_tx, clipboard_image_rx) = mpsc::channel(8);
+        let mut stream = TuiEventStream {
+            pending: VecDeque::new(),
+            crossterm_stream: None,
+            resize_query: None,
+            size_check: tokio::time::interval(Duration::from_millis(100)),
+            observed_size: None,
+            resize_pending: Arc::new(AtomicBool::new(false)),
+            alternate_screen: Arc::new(AtomicBool::new(false)),
+            draw_stream: ReceiverStream::new(draw_rx),
+            clipboard_image_tx,
+            clipboard_image_rx: ReceiverStream::new(clipboard_image_rx),
+            poll_draw_first: false,
+        };
+        stream.clipboard_image_sender().send(event()).await.unwrap();
+        let received = stream.next().await;
+        assert!(matches!(received, Some(TuiEvent::ClipboardImageRead(_))));
+    }
+
+    #[test]
+    fn stale_clipboard_completion_does_not_match_a_changed_draft_or_session() {
+        let event = event();
+        assert!(event.is_current(
+            Some("session-a"),
+            1,
+            "describe this",
+            &[],
+            Some("request-a")
+        ));
+        assert!(!event.is_current(Some("session-a"), 1, "changed", &[], Some("request-a")));
+        assert!(!event.is_current(
+            Some("session-b"),
+            1,
+            "describe this",
+            &[],
+            Some("request-a")
+        ));
+        assert!(!event.is_current(
+            Some("session-a"),
+            1,
+            "describe this",
+            &[],
+            Some("request-b")
+        ));
     }
 }

@@ -3,6 +3,8 @@ use axum::routing::{delete, put};
 use super::*;
 
 pub(super) fn add_routes(router: Router<AppState>) -> Router<AppState> {
+    let chat_body_limit = astra_services::image_input::max_chat_body_bytes()
+        .unwrap_or_else(|error| panic!("invalid image body limit configuration: {error}"));
     router
         .route("/", get(meta_handlers::root_handler))
         .route("/live", get(meta_handlers::live_handler))
@@ -123,8 +125,16 @@ pub(super) fn add_routes(router: Router<AppState>) -> Router<AppState> {
             "/memory/consolidate",
             post(auth_handlers::memoria_proxy_consolidate_handler),
         )
-        .route("/chat", post(chat_handlers::chat_handler))
-        .route("/chat/stream", post(chat_handlers::chat_stream_handler))
+        .route(
+            "/chat",
+            post(chat_handlers::chat_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(chat_body_limit)),
+        )
+        .route(
+            "/chat/stream",
+            post(chat_handlers::chat_stream_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(chat_body_limit)),
+        )
         .route(
             "/runtime/capabilities",
             get(capability_handlers::runtime_capabilities_handler),

@@ -9911,6 +9911,8 @@ pub(crate) async fn run_tui_session(
         guard.resize_pending.clone(),
         guard.alternate_screen.clone(),
     );
+    let clipboard_image_tx = event_stream.clipboard_image_sender();
+    let mut deferred_clipboard_image_events = std::collections::VecDeque::new();
     let (startup_effect_tx, mut startup_effect_rx) = tokio::sync::mpsc::channel(4);
     let mut startup_observation_tasks = Vec::with_capacity(3);
     {
@@ -11088,7 +11090,34 @@ pub(crate) async fn run_tui_session(
                         )
                         .await;
                 }
+                let mut deferred_clipboard_image_applied = false;
+                while let Some(event) = deferred_clipboard_image_events.pop_front() {
+                    let cell = crate::tui::multimodal::apply_clipboard_image_read(
+                        &mut state,
+                        bottom_pane.composer.text().as_str(),
+                        event,
+                    );
+                    chat_widget.commit_system(cell);
+                    deferred_clipboard_image_applied = true;
+                }
+                if deferred_clipboard_image_applied {
+                    let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
+                    flush_chat_widget(&mut guard, &mut chat_widget, width);
+                    frame_requester.schedule_frame();
+                }
                 match ev {
+                    TuiEvent::ClipboardImageRead(event) => {
+                        let cell = crate::tui::multimodal::apply_clipboard_image_read(
+                            &mut state,
+                            bottom_pane.composer.text().as_str(),
+                            event,
+                        );
+                        chat_widget.commit_system(cell);
+                        let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
+                        flush_chat_widget(&mut guard, &mut chat_widget, width);
+                        frame_requester.schedule_frame();
+                        continue;
+                    }
                     event @ (TuiEvent::Key(..) | TuiEvent::QueuedSubmission(_)) => {
                         let runtime_notification_submission =
                             runtime_notification_event && runtime_notification_turn_pending;
@@ -11146,6 +11175,13 @@ pub(crate) async fn run_tui_session(
                                     | crossterm::event::KeyModifiers::SUPER,
                             )
                         {
+                            let request_id = uuid::Uuid::now_v7().to_string();
+                            state.clipboard_image_request_id = Some(request_id.clone());
+                            let session_id = state.session_id.clone();
+                            let attachment_epoch = state.session_attachment_epoch;
+                            let draft_text = bottom_pane.composer.text().to_string();
+                            let original_parts = state.pending_image_parts.clone();
+                            let mut parts = original_parts.clone();
                             let model_name = astra_core::model_override::normalize_model_override(
                                 state.model.as_deref(),
                             )
@@ -11155,18 +11191,31 @@ pub(crate) async fn run_tui_session(
                                 .as_ref()
                                 .and_then(|model| model.offering_id())
                                 .map(str::to_owned);
-                            let result = crate::tui::multimodal::attach_clipboard_image(
-                                &mut state.pending_image_parts,
-                                model_name.as_deref(),
-                                offering_id.as_deref(),
-                                bottom_pane.current_model_catalog(),
-                            )
-                            .await;
-                            let cell = match result {
-                                Ok(message) => history_cell::system::SystemCell::info(message),
-                                Err(message) => history_cell::system::SystemCell::error(message),
-                            };
-                            chat_widget.commit_system(cell);
+                            let catalog = bottom_pane.current_model_catalog().to_vec();
+                            let tx = clipboard_image_tx.clone();
+                            let frame = frame_requester.clone();
+                            tokio::spawn(async move {
+                                let result = crate::tui::multimodal::attach_clipboard_image(
+                                    &mut parts,
+                                    model_name.as_deref(),
+                                    offering_id.as_deref(),
+                                    &catalog,
+                                )
+                                .await;
+                                let event = crate::tui::event::ClipboardImageReadEvent {
+                                    request_id,
+                                    session_id,
+                                    attachment_epoch,
+                                    draft_text,
+                                    original_parts,
+                                    result: result.map(|message| (parts, message)),
+                                };
+                                let _ = tx.send(event).await;
+                                frame.schedule_frame();
+                            });
+                            chat_widget.commit_system(history_cell::system::SystemCell::info(
+                                "Reading clipboard image in the background…",
+                            ));
                             let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
                             flush_chat_widget(&mut guard, &mut chat_widget, width);
                             frame_requester.schedule_frame();
@@ -11934,6 +11983,10 @@ pub(crate) async fn run_tui_session(
                                         None;
                                     let mut guidance_handoff_blocked = false;
                                     let turn_submission_id = uuid::Uuid::now_v7().to_string();
+                                    state.bind_image_submission_for_turn(
+                                        (!runtime_notification_submission)
+                                            .then_some(turn_submission_id.as_str()),
+                                    );
                                     let turn_model_choice = state.model.clone();
                                     let turn_model_session = state.session_id.clone();
                                     let turn_model_epoch = state.session_attachment_epoch;
@@ -12497,6 +12550,10 @@ pub(crate) async fn run_tui_session(
                                                 // single owner that resolves any queued input.
                                                 Some(tev) = event_stream.next() => {
                                                     match tev {
+                                                        TuiEvent::ClipboardImageRead(event) => {
+                                                            deferred_clipboard_image_events.push_back(event);
+                                                            frame_requester.schedule_frame();
+                                                        }
                                                         TuiEvent::Key(k, input_at) => {
                                                             match handle_global_key_action(
                                                                 k,

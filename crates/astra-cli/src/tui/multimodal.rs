@@ -87,6 +87,33 @@ pub(crate) async fn attach_clipboard_image(
     ))
 }
 
+pub(crate) fn apply_clipboard_image_read(
+    state: &mut crate::cli::session::session_state::SessionState,
+    draft_text: &str,
+    event: crate::tui::event::ClipboardImageReadEvent,
+) -> crate::tui::history_cell::system::SystemCell {
+    if !event.is_current(
+        state.session_id.as_deref(),
+        state.session_attachment_epoch,
+        draft_text,
+        &state.pending_image_parts,
+        state.clipboard_image_request_id.as_deref(),
+    ) {
+        return crate::tui::history_cell::system::SystemCell::info(
+            "Clipboard image result discarded because the session or draft changed.",
+        );
+    }
+
+    state.clipboard_image_request_id = None;
+    match event.result {
+        Ok((parts, message)) => {
+            state.pending_image_parts = parts;
+            crate::tui::history_cell::system::SystemCell::info(message)
+        }
+        Err(error) => crate::tui::history_cell::system::SystemCell::error(error),
+    }
+}
+
 pub(crate) fn image_label(index: usize, image: &ClipboardImage) -> String {
     format!(
         "[Image #{} · {} · {}]",

@@ -274,26 +274,8 @@ pub(crate) struct LocalContextAssemblyTrace {
 // instance to prevent cross-session data leakage (permissions, history, tokens).
 #[derive(Clone, Debug)]
 pub(crate) struct ImageSubmission {
-    pub(crate) message: String,
-    pub(crate) user_intent: String,
-    pub(crate) session_id: String,
-    pub(crate) attachment_epoch: u64,
+    pub(crate) submission_id: String,
     pub(crate) parts: Vec<serde_json::Value>,
-}
-
-impl ImageSubmission {
-    pub(crate) fn matches(
-        &self,
-        message: &str,
-        user_intent: &str,
-        session_id: &str,
-        attachment_epoch: u64,
-    ) -> bool {
-        self.message == message
-            && self.user_intent == user_intent
-            && self.session_id == session_id
-            && self.attachment_epoch == attachment_epoch
-    }
 }
 
 pub(crate) struct SessionState {
@@ -502,6 +484,8 @@ pub(crate) struct SessionState {
     pub pending_image_parts: Vec<serde_json::Value>,
     /// Attachments bound to one exact submission and its same-input retries.
     pub image_submission: Option<ImageSubmission>,
+    pub turn_image_submission_id: Option<String>,
+    pub clipboard_image_request_id: Option<String>,
     /// When set, `run_chat_turn` injects this channel into ChatTurnParams.
     pub tui_stream_event_tx: Option<crate::cli::chat_stream::StreamEventTx>,
     /// Live child-agent event lane; does not gate parent TurnComplete.
@@ -676,6 +660,8 @@ impl Default for SessionState {
             tui_render_policy: None,
             pending_image_parts: Vec::new(),
             image_submission: None,
+            turn_image_submission_id: None,
+            clipboard_image_request_id: None,
             tui_stream_event_tx: None,
             tui_agent_live_event_sink: None,
             tui_cancel_token: None,
@@ -832,6 +818,37 @@ impl SessionState {
         self.background_persistence_errors.clear();
     }
 
+    /// Bind draft images to one explicit user submission. Background wake turns
+    /// pass `None` and neither consume nor send the current draft attachments.
+    pub(crate) fn bind_image_submission_for_turn(&mut self, submission_id: Option<&str>) {
+        self.turn_image_submission_id = submission_id.map(str::to_owned);
+        let Some(submission_id) = submission_id else {
+            return;
+        };
+        if self
+            .image_submission
+            .as_ref()
+            .is_some_and(|submission| submission.submission_id == submission_id)
+        {
+            return;
+        }
+        let parts = std::mem::take(&mut self.pending_image_parts);
+        self.image_submission = Some(ImageSubmission {
+            submission_id: submission_id.to_string(),
+            parts,
+        });
+    }
+
+    pub(crate) fn image_parts_for_turn(&self) -> Vec<serde_json::Value> {
+        let Some(submission_id) = self.turn_image_submission_id.as_deref() else {
+            return Vec::new();
+        };
+        self.image_submission
+            .as_ref()
+            .filter(|submission| submission.submission_id == submission_id)
+            .map_or_else(Vec::new, |submission| submission.parts.clone())
+    }
+
     /// Reset session-scoped runtime state after starting a new session.
     ///
     /// Intentionally preserves user preferences, model selection, project
@@ -846,6 +863,8 @@ impl SessionState {
         self.session_name = None;
         self.pending_image_parts.clear();
         self.image_submission = None;
+        self.turn_image_submission_id = None;
+        self.clipboard_image_request_id = None;
         // A registry generation belongs to exactly one session. Old producers
         // may still be retiring after the bounded rebind deadline; replacing
         // the Arc keeps their late observations isolated from the new model
@@ -1399,15 +1418,16 @@ mod image_submission_reset_tests {
         let mut state = SessionState::default();
         state.pending_image_parts = vec![serde_json::json!({"type": "image_url"})];
         state.image_submission = Some(ImageSubmission {
-            message: "first".into(),
-            user_intent: "first".into(),
-            session_id: "session-a".into(),
-            attachment_epoch: state.session_attachment_epoch,
+            submission_id: "turn-a".into(),
             parts: vec![serde_json::json!({"type": "image_url"})],
         });
+        state.turn_image_submission_id = Some("turn-a".into());
+        state.clipboard_image_request_id = Some("request-a".into());
 
         state.reset_for_new_session();
         assert!(state.pending_image_parts.is_empty());
         assert!(state.image_submission.is_none());
+        assert!(state.turn_image_submission_id.is_none());
+        assert!(state.clipboard_image_request_id.is_none());
     }
 }

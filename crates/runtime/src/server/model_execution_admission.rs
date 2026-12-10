@@ -90,6 +90,19 @@ fn normalized_image_part(
             "image_too_large",
         ));
     }
+    let detected_mime =
+        astra_services::image_input::detect_image_mime(&bytes).ok_or_else(|| {
+            image_part_error(
+                "image bytes are not a supported image",
+                "invalid_image_part",
+            )
+        })?;
+    if detected_mime != mime {
+        return Err(image_part_error(
+            "image bytes do not match the declared media type",
+            "invalid_image_part",
+        ));
+    }
     Ok(serde_json::json!({
         "type": "image_url",
         "image_url": {"url": format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))}
@@ -145,6 +158,8 @@ mod image_part_tests {
     use base64::Engine as _;
     use serde_json::json;
 
+    const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
     fn execution(supports_image_input: bool) -> astra_services::AdmittedModelExecution {
         astra_services::AdmittedModelExecution {
             supports_image_input,
@@ -179,8 +194,7 @@ mod image_part_tests {
     }
 
     fn image() -> serde_json::Value {
-        let payload = base64::engine::general_purpose::STANDARD.encode([0x89, 0x50, 0x4e, 0x47]);
-        json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{payload}")}})
+        json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{TINY_PNG}")}})
     }
 
     #[test]
@@ -208,17 +222,13 @@ mod image_part_tests {
 
     #[test]
     fn configured_image_size_limit_is_enforced() {
-        let part = json!({
-            "type": "image_url",
-            "image_url": {
-                "url": format!(
-                    "data:image/png;base64,{}",
-                    base64::engine::general_purpose::STANDARD.encode([1, 2, 3])
-                )
-            }
-        });
-        assert!(normalized_image_part(&part, 3).is_ok());
-        let error = normalized_image_part(&part, 2).unwrap_err();
+        let part = image();
+        let decoded_len = base64::engine::general_purpose::STANDARD
+            .decode(TINY_PNG)
+            .unwrap()
+            .len();
+        assert!(normalized_image_part(&part, decoded_len).is_ok());
+        let error = normalized_image_part(&part, decoded_len - 1).unwrap_err();
         assert_eq!(error.1.0.error_code.as_deref(), Some("image_too_large"));
     }
 
@@ -1445,3 +1455,30 @@ where
 #[cfg(test)]
 #[path = "model_execution_admission_test_support.rs"]
 pub(crate) mod inheritance_test_support;
+
+#[cfg(test)]
+mod image_byte_validation_tests {
+    use super::*;
+
+    const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    fn part(mime: &str, payload: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "image_url",
+            "image_url": {"url": format!("data:{mime};base64,{payload}")}
+        })
+    }
+
+    #[test]
+    fn accepts_a_real_png_and_rejects_non_image_bytes() {
+        assert!(normalized_image_part(&part("image/png", TINY_PNG), 1024 * 1024).is_ok());
+        let error = normalized_image_part(&part("image/png", "AQID"), 1024 * 1024).unwrap_err();
+        assert_eq!(error.1.0.error_code.as_deref(), Some("invalid_image_part"));
+    }
+
+    #[test]
+    fn rejects_bytes_that_do_not_match_the_declared_mime() {
+        let error = normalized_image_part(&part("image/jpeg", TINY_PNG), 1024 * 1024).unwrap_err();
+        assert_eq!(error.1.0.error_code.as_deref(), Some("invalid_image_part"));
+    }
+}
