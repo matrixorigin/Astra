@@ -15645,7 +15645,10 @@ pub(crate) async fn run_tui_session(
         .ok()
         .flatten();
     }
-    let memory_binding_unavailable = recover_memory && state.session_memory_port.is_none();
+    let memory_binding_unavailable = state.auto_memory_enabled
+        && state.session_id.is_some()
+        && state.ingestion_user_id.is_some()
+        && state.session_memory_port.is_none();
     let finalization = crate::cli::session::session_cleanup::finalize_session_with_budget(
         &mut state,
         finalization_budget.saturating_sub(started.elapsed()),

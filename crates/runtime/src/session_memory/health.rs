@@ -1,7 +1,7 @@
 //! Lightweight health cooldowns for background session-memory I/O.
 //!
 //! These signals suppress repeated best-effort work; they are not safety or
-//! permission boundaries. Selector failures are keyed by model. Memoria uses
+//! permission boundaries. Selector failures are keyed by owner and model. Memoria uses
 //! an owner-scoped exponential cooldown with one time-bounded recovery probe.
 
 use std::collections::HashMap;
@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const FAILURE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+const MAX_SELECTOR_FAILURES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct FailureRecord {
@@ -42,17 +43,34 @@ impl SelectorHealth {
     pub fn is_healthy(&self, model_name: &str) -> bool {
         self.map
             .lock()
-            .map(|map| {
-                !map.get(model_name)
+            .map(|mut map| {
+                let unhealthy = map
+                    .get(model_name)
                     .copied()
                     .unwrap_or_default()
-                    .is_unhealthy(Instant::now(), self.ttl)
+                    .is_unhealthy(Instant::now(), self.ttl);
+                if !unhealthy {
+                    map.remove(model_name);
+                }
+                !unhealthy
             })
             .unwrap_or(true)
     }
 
     pub fn mark_failed(&self, model_name: &str) {
         if let Ok(mut map) = self.map.lock() {
+            if map.len() >= MAX_SELECTOR_FAILURES && !map.contains_key(model_name) {
+                let now = Instant::now();
+                map.retain(|_, failure| failure.is_unhealthy(now, self.ttl));
+                if map.len() >= MAX_SELECTOR_FAILURES
+                    && let Some(oldest) = map
+                        .iter()
+                        .min_by_key(|(_, failure)| failure.at)
+                        .map(|(key, _)| key.clone())
+                {
+                    map.remove(&oldest);
+                }
+            }
             map.insert(
                 model_name.to_string(),
                 FailureRecord {

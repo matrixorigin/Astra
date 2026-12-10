@@ -73,6 +73,39 @@ async fn store_memory(
     }
     (StatusCode::CREATED, Json(memory))
 }
+
+async fn extract_memory(Json(body): Json<Value>) -> Json<Value> {
+    let input = body["messages"].to_string();
+    let preference = if input.contains("use detailed answers") {
+        "For future reviews, use detailed answers."
+    } else {
+        "For future reviews, prefer concise answers."
+    };
+    Json(json!({"choices":[{"index":0,"message":{"role":"assistant",
+        "content":json!({"learnings":[preference]}).to_string()},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}))
+}
+
+#[derive(Debug)]
+struct TestMemoryInference;
+
+#[async_trait::async_trait]
+impl crate::memory_hooks::MemoryInferencePort for TestMemoryInference {
+    fn model_name(&self) -> &str {
+        "test-memory-model"
+    }
+
+    async fn complete(
+        &self,
+        _request: crate::memory_hooks::MemoryInferenceRequest<'_>,
+    ) -> Result<crate::memory_hooks::MemoryInferenceResponse, astra_core::ClassifiedError> {
+        Ok(crate::memory_hooks::MemoryInferenceResponse {
+            text: r#"{"current_state":["Complete the final turn"]}"#.into(),
+            model_used: "test-memory-model".into(),
+            judgment_provenance: None,
+        })
+    }
+}
 async fn list_memory(
     State(state): State<Arc<Mutex<Backend>>>,
     Query(query): Query<BTreeMap<String, String>>,
@@ -239,6 +272,7 @@ async fn fixture() -> Fixture {
         .route("/v1/memories", get(list_memory))
         .route("/v1/memories/{id}", delete(delete_memory))
         .route("/v1/reflect", post(reflect))
+        .route("/v1/chat/completions", post(extract_memory))
         .with_state(backend.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -617,6 +651,12 @@ async fn new_session_refreshes_recent_open_session_without_finalizing_it() {
     let settings = MatrixOneSettings::from_env();
     let encryptor =
         Arc::new(astra_services::FernetTokenEncryptor::new("fixture-token-encryption").unwrap());
+    let model_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO infra_llm_models (model_id,model_name,provider,base_url,is_active,context_window,api_key_encrypted,input_modalities,output_modalities,supported_parameters,pricing,tags,quirks) VALUES (?, ?, 'openai', ?, 0, 128000, ?, '[\"text\"]', '[\"text\"]', '[]', '{}', '[\"selector\"]', '{}')")
+        .bind(&model_id).bind(format!("memory-test-{model_id}"))
+        .bind(format!("{}/v1", transport.base_url))
+        .bind(encryptor.encrypt("fixture-model-key").unwrap())
+        .execute(f.pool.get()).await.unwrap();
     let auth = Arc::new(
         DatabaseAuthService::new(
             settings.clone(),
@@ -707,6 +747,61 @@ async fn new_session_refreshes_recent_open_session_without_finalizing_it() {
     }, "commit").await.unwrap();
     coordinator.release_writer(&lease).await.unwrap();
 
+    // A separate branch must neither become the memory input nor advance the
+    // canonical watermark used to admit and settle the main Session.
+    sqlx::query("INSERT INTO session_context_heads (isolation_domain, owner_user_id, session_id, branch_id, completed_turn, head_json) SELECT isolation_domain, owner_user_id, session_id, 'other', 100, head_json FROM session_context_heads WHERE isolation_domain = 'server' AND owner_user_id = ? AND session_id = ? AND branch_id = 'main'")
+        .bind(&user.user_id)
+        .bind(&source)
+        .execute(f.pool.get())
+        .await
+        .unwrap();
+
+    // Completed newer Sessions must not consume the discovery window and
+    // permanently hide the older unextracted source.
+    let newer: Vec<String> = (0..33).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    let mut sessions_insert = sqlx::QueryBuilder::<sqlx::MySql>::new(
+        "INSERT INTO agent_sessions (user_id,session_id,status,last_active_at) ",
+    );
+    sessions_insert.push_values(&newer, |mut row, id| {
+        row.push_bind(&user.user_id)
+            .push_bind(id)
+            .push_bind("active")
+            .push("DATE_ADD(NOW(6), INTERVAL 1 SECOND)");
+    });
+    sessions_insert.build().execute(f.pool.get()).await.unwrap();
+    let mut heads_insert = sqlx::QueryBuilder::<sqlx::MySql>::new(
+        "INSERT INTO session_context_heads (isolation_domain,owner_user_id,session_id,branch_id,completed_turn) ",
+    );
+    heads_insert.push_values(&newer, |mut row, id| {
+        row.push_bind("server")
+            .push_bind(&user.user_id)
+            .push_bind(id)
+            .push_bind("main")
+            .push_bind(1_i64);
+    });
+    heads_insert.build().execute(f.pool.get()).await.unwrap();
+    let mut work_insert = sqlx::QueryBuilder::<sqlx::MySql>::new(
+        "INSERT INTO agent_session_memory_work (user_id,session_id,state_json,complete) ",
+    );
+    work_insert.push_values(&newer, |mut row, id| {
+        row.push_bind(&user.user_id)
+            .push_bind(id)
+            .push_bind(sqlx::types::Json(json!({"completed_turn":1})))
+            .push_bind(true);
+    });
+    work_insert.build().execute(f.pool.get()).await.unwrap();
+    // A valid work record with no completed turn serializes this field as
+    // JSON null. MatrixOne must not be asked to cast the text "null".
+    sqlx::query(
+        "UPDATE agent_session_memory_work SET state_json = ? WHERE user_id = ? AND session_id = ?",
+    )
+    .bind(sqlx::types::Json(json!({"completed_turn":null})))
+    .bind(&user.user_id)
+    .bind(newer.last().unwrap())
+    .execute(f.pool.get())
+    .await
+    .unwrap();
+
     let template = crate::turn::cloud::memoria_compact::UserScopedMemoriaPort::template(
         auth.memoria_credentials().unwrap(),
     )
@@ -753,6 +848,25 @@ async fn new_session_refreshes_recent_open_session_without_finalizing_it() {
     )
     .await
     .expect("new session should schedule the previous canonical head");
+    crate::server::session_memory_runtime::drive_session_memory_work(
+        &state,
+        &f.store,
+        &user.user_id,
+        &source,
+    )
+    .await
+    .unwrap();
+    let pending = f.store.status(&user.user_id, &source).await.unwrap();
+    assert_eq!(pending["extraction_pending"], true);
+    assert!(pending["completed_turn"].is_null());
+    assert!(f.backend.lock().unwrap().writes.is_empty());
+    sqlx::query("UPDATE infra_llm_models SET is_active=1 WHERE model_id=?")
+        .bind(&model_id)
+        .execute(f.pool.get())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE agent_session_memory_work SET next_attempt_at=NOW(6) WHERE user_id=? AND session_id=?")
+        .bind(&user.user_id).bind(&source).execute(f.pool.get()).await.unwrap();
     crate::server::session_memory_runtime::drive_session_memory_work(
         &state,
         &f.store,
@@ -885,7 +999,7 @@ async fn new_session_refreshes_recent_open_session_without_finalizing_it() {
     );
     sqlx::query("INSERT INTO user_preferences (pref_id, user_id, pref_key, pref_value) VALUES (?, ?, 'auto_memory_enabled', 'false')")
         .bind(uuid::Uuid::new_v4().to_string()).bind(&user.user_id).execute(f.pool.get()).await.unwrap();
-    crate::server::session_memory_runtime::discover_recent_session_extractions(
+    crate::server::session_memory_runtime::discover_stale_session_extractions(
         &state,
         &user.user_id,
         "another",
@@ -902,7 +1016,7 @@ async fn new_session_refreshes_recent_open_session_without_finalizing_it() {
     );
     sqlx::query("UPDATE user_preferences SET pref_value = 'true' WHERE user_id = ? AND pref_key = 'auto_memory_enabled'")
         .bind(&user.user_id).execute(f.pool.get()).await.unwrap();
-    crate::server::session_memory_runtime::discover_recent_session_extractions(
+    crate::server::session_memory_runtime::discover_stale_session_extractions(
         &state,
         &user.user_id,
         "another",
@@ -926,13 +1040,20 @@ async fn new_session_refreshes_recent_open_session_without_finalizing_it() {
     )
     .await
     .unwrap();
-    // This fixture has no selector model: the fallback keeps the original task
-    // without interpreting the later correction as a preference.
+    // The second extraction must incorporate the correction, not merely
+    // advance its turn watermark.
     assert!(f.backend.lock().unwrap().writes.values().any(|value| {
         value["memory_type"] == "working"
             && value["content"].as_str().is_some_and(|content| {
                 crate::session_memory::runner::decode_session_memory_snapshot(content, &source)
-                    .is_some_and(|snapshot| snapshot.updated_turn == 2)
+                    .is_some_and(|snapshot| {
+                        snapshot.updated_turn == 2
+                            && snapshot
+                                .narrative
+                                .learnings
+                                .iter()
+                                .any(|item| item.contains("detailed answers"))
+                    })
             })
     }));
 }
@@ -1269,8 +1390,8 @@ async fn stale_cleanup_preserves_receipt_through_close_and_restart(lose_response
         operation_id: "memory_extraction".into(),
         logical_attempt: 0,
     };
-    // Execute the real canonical writer and its best-effort cleanup, using
-    // the supported rule fallback rather than a paid inference provider.
+    // Exercise the real canonical writer and best-effort cleanup without a
+    // paid inference provider.
     let result = run_extraction(
         &memoria,
         &scope,
@@ -1278,7 +1399,7 @@ async fn stale_cleanup_preserves_receipt_through_close_and_restart(lose_response
         17,
         "",
         &facts,
-        &[] as &[crate::memory_hooks::DirectMemoryInferenceClient],
+        &[TestMemoryInference],
         Duration::from_secs(1),
         1024,
     )

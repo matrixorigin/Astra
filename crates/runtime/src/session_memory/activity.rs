@@ -21,9 +21,7 @@ use astra_services::session_journal::{
 /// journal event.
 #[derive(Debug, Clone)]
 pub enum BackgroundActivity {
-    /// LLM extraction starting. Emitted only when an LLM is actually
-    /// attempted — not for the rule-based fallback, which is fast enough
-    /// to not warrant a UI signal.
+    /// LLM extraction starting, emitted only when inference is attempted.
     Started { session_id: String, turn: u32 },
     /// The selector completed successfully and confirmed that the canonical
     /// sparse memory patch is empty, so no persistence was necessary.
@@ -32,8 +30,8 @@ pub enum BackgroundActivity {
         turn: u32,
         duration_ms: u64,
     },
-    /// Extraction finished (success or fallback). `source` says which
-    /// path produced the written content; `duration_ms` is the full
+    /// Extraction finished. `source` identifies the recorded extraction;
+    /// `duration_ms` is the full
     /// wall-clock time from `maybe_spawn` to write.
     Finished {
         session_id: String,

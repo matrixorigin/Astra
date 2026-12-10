@@ -14,22 +14,15 @@ use astra_turn_types::is_runtime_owned_message;
 
 #[derive(Debug, Clone, Default)]
 pub struct SessionMemoryState {
-    pub initialized: bool,
     pub content_fingerprint: Option<u64>,
-    pub turn_at_last_extraction: u32,
     pub last_extraction_time: Option<Instant>,
 }
 
 impl SessionMemoryState {
-    /// Advance state after a successful extraction (LLM or rule-based
-    /// fallback produced content that was written to disk). Call this
-    /// *only* when a write actually landed — otherwise the next
-    /// `should_extract` check will be debounced against a point that
-    /// never ran, and the session will look "caught up" when it isn't.
-    pub fn mark_extracted(&mut self, content_fingerprint: u64, turn: u32) {
-        self.initialized = true;
+    /// Advance only after a confirmed snapshot or a model-confirmed no-op.
+    /// Failed attempts must remain eligible for retry.
+    pub fn mark_extracted(&mut self, content_fingerprint: u64) {
         self.content_fingerprint = Some(content_fingerprint);
-        self.turn_at_last_extraction = turn;
         self.last_extraction_time = Some(Instant::now());
     }
 }
@@ -38,7 +31,7 @@ impl SessionMemoryState {
 /// input changes. Token counts and tool-call counts are deliberately excluded:
 /// they are indirect cost signals, not evidence that memory became stale.
 pub fn should_extract(state: &SessionMemoryState, content_fingerprint: u64) -> bool {
-    !state.initialized || state.content_fingerprint != Some(content_fingerprint)
+    state.content_fingerprint != Some(content_fingerprint)
 }
 
 // ---------------------------------------------------------------------------
@@ -126,41 +119,44 @@ pub fn bounded_extraction_messages(messages: &[Value]) -> Vec<Value> {
     let mut total_chars = summary.as_ref().map_or(0, |text| {
         "[HISTORICAL SUMMARY]: \n".len() + text.chars().count()
     });
-    let recent: Vec<_> = messages
-        .iter()
-        .rev()
-        .filter(|msg| !is_ephemeral_for_memory_extraction(msg))
-        .filter(|msg| {
-            matches!(
-                msg.get("role").and_then(Value::as_str),
-                Some("user" | "assistant" | "tool")
-            )
-        })
-        .take(MAX_MESSAGES)
-        .collect();
     let mut rendered = Vec::new();
-    for msg in recent {
-        let role = msg.get("role").and_then(Value::as_str).unwrap_or("?");
-        let Some(content) = extraction_message_content(msg, role) else {
-            continue;
-        };
-        let per_message_cap = if role == "tool" { 2_400 } else { 1_600 };
-        let content = clip_extraction_message(&content, per_message_cap);
-        let label = match role {
-            "user" => "USER",
-            "assistant" => "ASSISTANT",
-            "tool" => "TOOL",
-            _ => continue,
-        };
-        let line = format!("[{label}]: {content}\n");
-        let line_chars = line.chars().count();
-        if total_chars.saturating_add(line_chars) > MAX_TOTAL_CHARS {
-            continue;
+    // Human input carries the authoritative requirements and corrections.
+    // Spend the same bounded budget on recent human evidence first, then use
+    // any remaining space for assistant and tool evidence. Preserve chronology
+    // after selection rather than letting verbose tool activity evict all users.
+    for human in [true, false] {
+        for (index, msg) in messages.iter().enumerate().rev() {
+            if rendered.len() == MAX_MESSAGES {
+                break;
+            }
+            if is_ephemeral_for_memory_extraction(msg) {
+                continue;
+            }
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("?");
+            if (role == "user") != human {
+                continue;
+            }
+            let label = match role {
+                "user" => "USER",
+                "assistant" => "ASSISTANT",
+                "tool" => "TOOL",
+                _ => continue,
+            };
+            let Some(content) = extraction_message_content(msg, role) else {
+                continue;
+            };
+            let per_message_cap = if role == "tool" { 2_400 } else { 1_600 };
+            let content = clip_extraction_message(&content, per_message_cap);
+            let line_chars = format!("[{label}]: {content}\n").chars().count();
+            if total_chars.saturating_add(line_chars) > MAX_TOTAL_CHARS {
+                continue;
+            }
+            total_chars += line_chars;
+            rendered.push((index, serde_json::json!({"role": role, "content": content})));
         }
-        total_chars += line_chars;
-        rendered.push(serde_json::json!({"role": role, "content": content}));
     }
-    rendered.reverse();
+    rendered.sort_unstable_by_key(|(index, _)| *index);
+    let mut rendered: Vec<_> = rendered.into_iter().map(|(_, message)| message).collect();
     // Recovery applies the same conversation projection again. Keep its user
     // boundary so an assistant message cannot disappear on the second pass.
     let mut has_user = false;
@@ -316,15 +312,39 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn bounded_extraction_prioritizes_user_evidence_and_preserves_order() {
+        let mut messages = vec![
+            json!({"role":"user", "content":"Prefer concise reviews."}),
+            json!({"role":"assistant", "content":"Understood."}),
+        ];
+        for index in 0..40 {
+            messages.push(json!({"role":"user", "content":format!("Continue task {index}")}));
+            messages.push(json!({"role":"assistant", "content":"Done."}));
+        }
+        let result = bounded_extraction_messages(&messages);
+        assert_eq!(result.len(), 64);
+        assert_eq!(result[0]["content"], "Prefer concise reviews.");
+        assert!(
+            result
+                .iter()
+                .any(|message| message["content"] == "Continue task 39")
+        );
+        let user_count = result
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .count();
+        assert_eq!(user_count, 41);
+    }
+
+    #[test]
     fn extraction_freshness_follows_semantic_fingerprint() {
         let mut state = SessionMemoryState::default();
         assert!(should_extract(&state, 41));
 
-        state.mark_extracted(41, 3);
+        state.mark_extracted(41);
 
         assert!(!should_extract(&state, 41));
         assert!(should_extract(&state, 42));
-        assert_eq!(state.turn_at_last_extraction, 3);
         assert!(state.last_extraction_time.is_some());
     }
 

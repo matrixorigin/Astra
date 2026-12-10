@@ -29,7 +29,6 @@ pub fn evaluate(
     tracing::debug!(
         target: "astra_runtime::session_memory::gate",
         session_id = %truncate_sid(session_id),
-        initialized = state.initialized,
         previous_fingerprint = ?state.content_fingerprint,
         content_fingerprint,
         decision = ?decision,
@@ -69,9 +68,7 @@ mod tests {
     #[test]
     fn unchanged_snapshot_is_debounced() {
         let state = SessionMemoryState {
-            initialized: true,
             content_fingerprint: Some(42),
-            turn_at_last_extraction: 3,
             last_extraction_time: None,
         };
         assert_eq!(
@@ -83,9 +80,7 @@ mod tests {
     #[test]
     fn changed_snapshot_runs_even_without_token_or_tool_growth() {
         let state = SessionMemoryState {
-            initialized: true,
             content_fingerprint: Some(41),
-            turn_at_last_extraction: 3,
             last_extraction_time: None,
         };
         assert_eq!(evaluate(&state, "sess-1", 42), GateDecision::Run);

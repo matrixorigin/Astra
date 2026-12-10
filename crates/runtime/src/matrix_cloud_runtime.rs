@@ -69,6 +69,37 @@ impl crate::session_memory::MemoryInferenceResolver for PoolMemoryInferenceResol
                 return Vec::new();
             }
         };
+        if offerings.is_empty() {
+            // A personal default is an explicit, owner-bound model selection.
+            // Admission is revalidated by DurableMemoryInferenceClient before
+            // every request; a memory grant never selects deployment credentials.
+            let personal = sqlx::query_as::<_, (String, String)>(
+                "SELECT model_id, model_name FROM user_llm_models \
+                 WHERE user_id = ? AND is_default = 1 AND is_active = 1 \
+                   AND connection_id IS NULL ORDER BY updated_at DESC, model_id ASC LIMIT 1",
+            )
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await;
+            return match personal {
+                Ok(Some((offering_id, model_name))) => {
+                    vec![
+                        Arc::new(crate::memory_hooks::DurableMemoryInferenceClient::new(
+                            offering_id,
+                            model_name,
+                            self.pool.clone(),
+                            self.encryptor.clone(),
+                            user_id,
+                        )) as crate::memory_hooks::MemoryInferenceClient,
+                    ]
+                }
+                Ok(None) => Vec::new(),
+                Err(error) => {
+                    tracing::warn!(target: "astra_runtime::memory_model", %error, "personal memory model resolution failed");
+                    Vec::new()
+                }
+            };
+        }
         offerings
             .into_iter()
             .map(|offering| {

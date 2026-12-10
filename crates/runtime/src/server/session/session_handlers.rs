@@ -433,7 +433,7 @@ pub(crate) async fn create_session_handler(
             .await?;
         let status = if result.created {
             if discover_memory {
-                crate::server::session_memory_runtime::schedule_recent_session_extractions(
+                crate::server::session_memory_runtime::schedule_stale_session_extractions(
                     &state,
                     principal.user.user_id.clone(),
                     result.session.session_id.clone(),
@@ -453,7 +453,7 @@ pub(crate) async fn create_session_handler(
     )
     .await?;
     if discover_memory {
-        crate::server::session_memory_runtime::schedule_recent_session_extractions(
+        crate::server::session_memory_runtime::schedule_stale_session_extractions(
             &state,
             principal.user.user_id,
             session.session_id.clone(),

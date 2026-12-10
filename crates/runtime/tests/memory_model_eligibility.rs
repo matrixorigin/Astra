@@ -179,6 +179,39 @@ async fn check_memory_owner(
         "memory consent must not authorize deployment inference"
     );
 
+    let personal_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO user_llm_models (user_id,model_id,model_alias,model_name,provider,base_url,context_window,api_key_encrypted,is_default,is_active) VALUES (?,?,'personal-memory','personal-memory','openai',?,128000,?,1,1)")
+        .bind(&user).bind(&personal_id).bind(format!("{base}/v1"))
+        .bind(encryptor.encrypt("personal-only-key").unwrap())
+        .execute(pool.get()).await.unwrap();
+    let personal = resolver.resolve_candidates(&user).await;
+    assert_eq!(personal.len(), 1);
+    assert_eq!(personal[0].model_name(), "personal-memory");
+    let personal_scope = scope(&memory_session);
+    let request = MemoryInferenceRequest {
+        purpose: InferencePurpose::MemoryExtraction,
+        invocation_scope: &personal_scope,
+        messages: &messages,
+        max_output_tokens: 128,
+        preferred_temperature: 0.0,
+        deadline: Duration::from_secs(5),
+    };
+    personal[0].complete(request).await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    sqlx::query("UPDATE user_llm_models SET is_active=0 WHERE user_id=? AND model_id=?")
+        .bind(&user)
+        .bind(&personal_id)
+        .execute(pool.get())
+        .await
+        .unwrap();
+    assert!(personal[0].complete(request).await.is_err());
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "revoked personal model must not be called"
+    );
+    hits.store(0, Ordering::SeqCst);
+
     let control = format!("local-{}", uuid::Uuid::new_v4());
     sqlx::query("INSERT INTO auth_users (user_id, username, email, password_hash, is_active) VALUES (?, ?, ?, '', 1)")
         .bind(&control).bind(&control).bind(format!("{control}@test.invalid")).execute(pool.get()).await.unwrap();
@@ -244,6 +277,16 @@ async fn check_memory_owner(
             1,
             "revoked model received another request"
         );
+        let control_personal_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO user_llm_models (user_id,model_id,model_alias,model_name,provider,base_url,context_window,api_key_encrypted,is_default,is_active) VALUES (?,?,'control-personal','control-personal','openai',?,128000,?,1,1)")
+            .bind(&control).bind(&control_personal_id).bind(format!("{base}/v1"))
+            .bind(encryptor.encrypt("control-personal-key").unwrap())
+            .execute(pool.get()).await.unwrap();
+        let fallback = resolver.resolve_candidates(&control).await;
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].model_name(), "control-personal");
+        fallback[0].complete(request).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
     sqlx::query("DELETE FROM infra_llm_models WHERE model_id=?")
         .bind(&model_id)

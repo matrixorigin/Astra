@@ -101,7 +101,14 @@ pub(crate) async fn handoff_memory_before_session_switch(
             Some(port) => port.clone(),
             None => {
                 let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
-                crate::cli::session::session_runtime::capture_presented_auth(profile, &owner)?;
+                if crate::cli::session::session_runtime::capture_presented_auth(profile, &owner)
+                    .is_none()
+                {
+                    return state
+                        .ingestion_user_id
+                        .as_ref()
+                        .map(|_| Err("the selected account could not be confirmed".into()));
+                }
                 match crate::cli::session::session_startup::build_cli_session_memory_port(
                     api,
                     profile,
@@ -500,6 +507,47 @@ mod tests {
 
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn switching_a_bound_session_reports_missing_auth_without_using_another_account() {
+        let _token = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap();
+        let mut state = SessionState {
+            session_id: Some("old-session".into()),
+            ingestion_user_id: Some("original-account".into()),
+            auto_memory_enabled: true,
+            turn: 1,
+            ..Default::default()
+        };
+        let notice = super::handoff_memory_before_session_switch(
+            &state,
+            &api,
+            Some("unavailable-profile"),
+            "new-session",
+        )
+        .await
+        .expect("a bound session must report an unconfirmed handoff");
+        assert!(
+            notice.contains("account could not be confirmed"),
+            "{notice}"
+        );
+        assert!(notice.contains("Resume that session"), "{notice}");
+
+        state.ingestion_user_id = None;
+        assert!(
+            super::handoff_memory_before_session_switch(
+                &state,
+                &api,
+                Some("unavailable-profile"),
+                "new-session",
+            )
+            .await
+            .is_none(),
+            "an unbound local session has no remote memory handoff"
+        );
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn finalization_without_attached_memory_authority_does_not_use_global_credentials() {

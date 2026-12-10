@@ -57,13 +57,20 @@ The design does not require one physical backend. Vector, fulltext, graph, tabul
 
 ## Credential authority and admission
 
-Astra owns memory extraction using its configured models, with a bounded
-rule-based session snapshot as fallback when inference is unavailable. Creating
-a root Session also schedules a best-effort background check of the owner's 32
-most recent active Sessions, submitting at most two stale snapshots to the
+Astra owns memory extraction using an eligible configured model. If inference is
+unavailable, the canonical conversation remains available for a later retry;
+no incomplete rule-based snapshot is reported as a completed extraction. Creating
+a root Session also schedules a best-effort background check of the owner's
+stale active Sessions, considering at most 32 and submitting at most two to the
 existing work owner. Discovery respects the synchronized automatic-memory
-preference and each Session's current memory authority. Once submitted, work is
+preference and requires current read and write authority for each Session, since
+extraction merges the previous snapshot. Write-only grants still allow explicit
+memory saves. Once submitted, work is
 durable and retried; discovery itself is retried on a later Session creation.
+When no deployment Offering is eligible or configured, automatic extraction uses
+the owner's active personal default API-key model, revalidating that exact
+Offering before inference. A memory grant never authorizes deployment
+credentials for a BYOK owner.
 This does not delay the new Session, add a per-turn database query, or change
 the stable prompt prefix. A newly created Session may start before that work is
 visible. An open Session with no later Session creation is eligible for extraction

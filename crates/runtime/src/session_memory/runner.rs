@@ -6,9 +6,7 @@ use serde_json::{Value, json};
 
 use astra_prompts::memory_proto::{MemoryEntry, NS_SESSION, ST_ACTIVE};
 use astra_services::SessionArtifactStore;
-use astra_services::session_journal::{
-    SessionMemoryExtractionErrorReason, SessionMemoryExtractionSource,
-};
+use astra_services::session_journal::SessionMemoryExtractionErrorReason;
 use astra_turn_core::cloud_session_memory_extract::{
     SESSION_MEMORY_TEMPLATE, build_extraction_prompt, extract_section,
 };
@@ -341,29 +339,22 @@ pub(crate) enum ExtractionArtifacts {
         failed_candidates: Vec<LlmCandidateFailure>,
     },
     Persisted {
-        source: SessionMemoryExtractionSource,
         bytes_written: u64,
         store_attempt: u32,
         content: String,
-        selector_model: Option<String>,
+        selector_model: String,
         failed_candidates: Vec<LlmCandidateFailure>,
         cleanup_error_reason: Option<SessionMemoryExtractionErrorReason>,
     },
-    LlmFailedPersistedFallback {
+    InferenceFailed {
         error_reason: SessionMemoryExtractionErrorReason,
         error_detail: Option<String>,
-        bytes_written: u64,
-        store_attempt: u32,
-        content: String,
         selector_model: Option<String>,
         failed_candidates: Vec<LlmCandidateFailure>,
-        cleanup_error_reason: Option<SessionMemoryExtractionErrorReason>,
     },
     PersistFailed {
         error_reason: SessionMemoryExtractionErrorReason,
         persist_error_detail: Option<String>,
-        llm_error_reason: Option<SessionMemoryExtractionErrorReason>,
-        llm_error_detail: Option<String>,
         selector_model: Option<String>,
         failed_candidates: Vec<LlmCandidateFailure>,
     },
@@ -420,8 +411,6 @@ pub(crate) async fn run_extraction<C: MemoryInferencePort>(
             persist_error_detail: Some(
                 "session-memory extraction requires a session-owned inference scope".to_string(),
             ),
-            llm_error_reason: None,
-            llm_error_detail: None,
             selector_model: None,
             failed_candidates: Vec::new(),
         };
@@ -433,41 +422,12 @@ pub(crate) async fn run_extraction<C: MemoryInferencePort>(
     } else {
         current_memory.to_string()
     };
-    let fallback = build_rule_fallback_memory(&base_memory, messages, turn_number);
-
     if memory_clients.is_empty() {
-        let fallback = canonicalize_session_memory_markdown(
-            session_id,
-            &fallback,
-            turn_number as u32,
-            session_facts,
-        );
-        return match store_session_memory(
-            memoria,
-            session_id,
-            turn_number as u32,
-            session_facts,
-            &fallback,
-        )
-        .await
-        {
-            Ok(stored) => ExtractionArtifacts::Persisted {
-                source: SessionMemoryExtractionSource::RuleFallback,
-                bytes_written: stored.bytes_written,
-                store_attempt: stored.attempt,
-                content: stored.content,
-                selector_model: None,
-                failed_candidates: Vec::new(),
-                cleanup_error_reason: stored.cleanup_error_reason,
-            },
-            Err(error) => ExtractionArtifacts::PersistFailed {
-                error_reason: error.reason,
-                persist_error_detail: error.detail,
-                llm_error_reason: None,
-                llm_error_detail: None,
-                selector_model: None,
-                failed_candidates: Vec::new(),
-            },
+        return ExtractionArtifacts::InferenceFailed {
+            error_reason: SessionMemoryExtractionErrorReason::LlmError,
+            error_detail: Some("No eligible memory extraction model is available".into()),
+            selector_model: None,
+            failed_candidates: Vec::new(),
         };
     }
 
@@ -542,11 +502,10 @@ pub(crate) async fn run_extraction<C: MemoryInferencePort>(
                 {
                     Ok(stored) => {
                         return ExtractionArtifacts::Persisted {
-                            source: SessionMemoryExtractionSource::Llm,
                             bytes_written: stored.bytes_written,
                             store_attempt: stored.attempt,
                             content: stored.content,
-                            selector_model: Some(client.model_name().to_string()),
+                            selector_model: client.model_name().to_string(),
                             failed_candidates,
                             cleanup_error_reason: stored.cleanup_error_reason,
                         };
@@ -555,8 +514,6 @@ pub(crate) async fn run_extraction<C: MemoryInferencePort>(
                         return ExtractionArtifacts::PersistFailed {
                             error_reason: error.reason,
                             persist_error_detail: error.detail,
-                            llm_error_reason: None,
-                            llm_error_detail: None,
                             selector_model: Some(client.model_name().to_string()),
                             failed_candidates,
                         };
@@ -572,40 +529,12 @@ pub(crate) async fn run_extraction<C: MemoryInferencePort>(
     }
 
     let last_failure = failed_candidates.last();
-    let fallback = canonicalize_session_memory_markdown(
-        session_id,
-        &fallback,
-        turn_number as u32,
-        session_facts,
-    );
-    match store_session_memory(
-        memoria,
-        session_id,
-        turn_number as u32,
-        session_facts,
-        &fallback,
-    )
-    .await
-    {
-        Ok(stored) => ExtractionArtifacts::LlmFailedPersistedFallback {
-            error_reason: last_failure
-                .map_or(SessionMemoryExtractionErrorReason::LlmError, |f| f.reason),
-            error_detail: last_failure.and_then(|f| f.detail.clone()),
-            bytes_written: stored.bytes_written,
-            store_attempt: stored.attempt,
-            content: stored.content,
-            selector_model: last_failure.map(|f| f.model_name.clone()),
-            failed_candidates,
-            cleanup_error_reason: stored.cleanup_error_reason,
-        },
-        Err(store_error) => ExtractionArtifacts::PersistFailed {
-            error_reason: store_error.reason,
-            persist_error_detail: store_error.detail,
-            llm_error_reason: last_failure.map(|f| f.reason),
-            llm_error_detail: last_failure.and_then(|f| f.detail.clone()),
-            selector_model: last_failure.map(|f| f.model_name.clone()),
-            failed_candidates,
-        },
+    ExtractionArtifacts::InferenceFailed {
+        error_reason: last_failure
+            .map_or(SessionMemoryExtractionErrorReason::LlmError, |f| f.reason),
+        error_detail: last_failure.and_then(|f| f.detail.clone()),
+        selector_model: last_failure.map(|f| f.model_name.clone()),
+        failed_candidates,
     }
 }
 
@@ -630,13 +559,14 @@ fn session_memory_extraction_messages(messages: &[Value]) -> Vec<Value> {
         .find_map(astra_turn_core::cloud::history_summary::history_summary_text)
         .map(str::to_owned);
     let messages = filter_memory_operation_turns(messages);
-    let mut filtered = astra_turn_core::prompt_facing::sanitize_prompt_facing_messages(messages)
-        .into_iter()
-        .filter(|msg| {
-            !is_ephemeral_message_for_session_memory(msg)
-                && msg.get("role").and_then(Value::as_str) != Some("system")
-        })
-        .collect::<Vec<_>>();
+    let mut filtered =
+        astra_turn_core::prompt_facing::sanitize_prompt_facing_memory_messages(messages)
+            .into_iter()
+            .filter(|msg| {
+                !is_ephemeral_message_for_session_memory(msg)
+                    && msg.get("role").and_then(Value::as_str) != Some("system")
+            })
+            .collect::<Vec<_>>();
     // The standard projection keeps only recent messages and removes summary
     // markers. Carry the last canonical summary separately as evidence.
     if let Some(summary) = summary {
@@ -1544,154 +1474,6 @@ async fn retrieve_prior_session_memory_page(
         .map_err(|_| SessionMemoryExtractionErrorReason::PurgeFailed)
 }
 
-fn build_rule_fallback_memory(
-    current_memory: &str,
-    messages: &[Value],
-    turn_number: usize,
-) -> String {
-    let first_user = first_user_message(messages).unwrap_or("Current session");
-    let errors = collect_error_lines(messages);
-    let mut snapshot = SessionMemorySnapshot::from_markdown(
-        "__fallback__",
-        current_memory,
-        turn_number as u32,
-        SessionFacts::default(),
-    );
-    if snapshot.narrative.session_title.is_empty() {
-        snapshot.narrative.session_title = truncate(first_user, 180).to_string();
-    }
-    if snapshot.narrative.task_spec.is_empty() {
-        snapshot.narrative.task_spec = truncate(first_user, 400).to_string();
-    }
-    // A deterministic fallback has no semantic authority to reinterpret later
-    // user text as a goal, correction, acknowledgement, or status change.
-    // Preserve the canonical state selected previously; initialize it from the
-    // original task only when no canonical state exists yet. A later successful
-    // selector can advance it from typed evidence.
-    if snapshot.narrative.current_state.is_empty() {
-        snapshot.narrative.current_state =
-            vec![format!("Active task: {}", truncate(first_user, 300))];
-    }
-    snapshot.narrative.corrections.extend(errors);
-    normalize_narrative(&mut snapshot.narrative);
-    snapshot.to_markdown()
-}
-
-fn first_user_message(messages: &[Value]) -> Option<&str> {
-    messages.iter().find_map(|msg| {
-        (msg.get("role").and_then(Value::as_str) == Some("user")
-            && !is_ephemeral_message_for_session_memory(msg))
-        .then(|| message_text(msg))
-        .flatten()
-    })
-}
-
-fn collect_error_lines(messages: &[Value]) -> Vec<String> {
-    messages
-        .iter()
-        .filter_map(|msg| {
-            if is_ephemeral_message_for_session_memory(msg) {
-                return None;
-            }
-            structured_error_text(msg).map(|text| truncate(&text, 200).to_string())
-        })
-        .collect()
-}
-
-fn structured_error_text(msg: &Value) -> Option<String> {
-    if msg.get("is_error").and_then(Value::as_bool) == Some(true) {
-        return message_text_or_summary(msg).or_else(|| Some("structured error".to_string()));
-    }
-
-    if matches!(
-        msg.get("status").and_then(Value::as_str),
-        Some("error" | "failed")
-    ) {
-        return message_text_or_summary(msg)
-            .or_else(|| msg.get("error").map(compact_json_value))
-            .or_else(|| Some("structured error status".to_string()));
-    }
-
-    if let Some(error) = msg.get("error") {
-        return message_text_or_summary(msg).or_else(|| Some(compact_json_value(error)));
-    }
-
-    let blocks = msg.get("content").and_then(Value::as_array)?;
-    let mut parts = Vec::new();
-    for block in blocks {
-        let is_error_block = block.get("is_error").and_then(Value::as_bool) == Some(true)
-            || block.get("type").and_then(Value::as_str) == Some("error");
-        if !is_error_block {
-            continue;
-        }
-        if let Some(text) = block.get("text").and_then(Value::as_str) {
-            parts.push(text.trim().to_string());
-        } else if let Some(content) = block.get("content").and_then(Value::as_str) {
-            parts.push(content.trim().to_string());
-        } else {
-            parts.push(compact_json_value(block));
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("\n"))
-}
-
-fn compact_json_value(value: &Value) -> String {
-    value
-        .as_str()
-        .map(str::to_string)
-        .unwrap_or_else(|| value.to_string())
-}
-
-fn message_text(msg: &Value) -> Option<&str> {
-    msg.get("content").and_then(Value::as_str)
-}
-
-fn assistant_tool_call_summary(msg: &Value) -> Option<String> {
-    let tool_calls = msg.get("tool_calls").and_then(Value::as_array)?;
-    let names: Vec<&str> = tool_calls
-        .iter()
-        .filter_map(|tool_call| {
-            tool_call
-                .get("function")
-                .and_then(|function| function.get("name"))
-                .and_then(Value::as_str)
-        })
-        .collect();
-    if names.is_empty() {
-        None
-    } else {
-        Some(format!("[called: {}]", names.join(", ")))
-    }
-}
-
-fn message_text_or_summary(msg: &Value) -> Option<String> {
-    let role = msg.get("role").and_then(Value::as_str)?;
-    if let Some(text) = message_text(msg)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-    {
-        return Some(text.to_string());
-    }
-    match role {
-        "assistant" => assistant_tool_call_summary(msg),
-        _ => None,
-    }
-}
-
-fn truncate(text: &str, max_chars: usize) -> &str {
-    if text.chars().count() <= max_chars {
-        return text;
-    }
-    let mut end = 0usize;
-    for (count, (idx, ch)) in text.char_indices().enumerate() {
-        if count == max_chars {
-            break;
-        }
-        end = idx + ch.len_utf8();
-    }
-    &text[..end]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2165,6 +1947,14 @@ mod tests {
         }
     }
 
+    fn successful_selector() -> [ScriptedMemoryInference; 1] {
+        [ScriptedMemoryInference {
+            model_name: "test-selector",
+            response: r#"{"current_state":["Confirmed session state"]}"#,
+            calls: Arc::new(AtomicUsize::new(0)),
+        }]
+    }
+
     #[tokio::test]
     async fn provider_owned_deadline_preserves_timeout_classification() {
         let error = update_memory_with_llm(
@@ -2255,13 +2045,7 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(
-            artifacts,
-            ExtractionArtifacts::Persisted {
-                source: SessionMemoryExtractionSource::Llm,
-                ..
-            }
-        ));
+        assert!(matches!(artifacts, ExtractionArtifacts::Persisted { .. }));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(memoria.stored.lock().unwrap().len(), 1);
         let encoded = memoria.stored.lock().unwrap()[0].0.clone();
@@ -2270,55 +2054,6 @@ mod tests {
         assert_eq!(snapshot.facts, facts);
     }
 
-    #[test]
-    fn rule_fallback_records_only_live_resumable_state() {
-        let content = build_rule_fallback_memory("", &sample_messages(), 3);
-
-        assert!(content.contains("Active task: Fix crates/runtime/src/session_memory/runner.rs"));
-        assert!(
-            !content.contains("Persisted a deterministic session-memory fallback snapshot"),
-            "fallback Completed must not claim an implementation detail as user-visible progress: {content}"
-        );
-        assert!(
-            !content.contains("Keep session memory synchronized when the session grows"),
-            "fallback Learnings must not invent generic advice: {content}"
-        );
-        assert!(!content.contains("## Completed"));
-        assert!(!content.contains("## Worklog"));
-    }
-
-    #[test]
-    fn rule_fallback_preserves_canonical_state_without_classifying_later_text() {
-        let messages = vec![
-            json!({"role": "user", "content": "Implement durable session memory refresh"}),
-            json!({"role": "assistant", "content": "Working on it."}),
-            json!({"role": "user", "content": "This later message may be a correction, a new goal, or an acknowledgement."}),
-        ];
-        let existing = "# Session Memory\n\n## Task Specification\nImplement durable session memory refresh\n\n## Current State\n- Canonical producer state\n";
-
-        let content = build_rule_fallback_memory(existing, &messages, 4);
-
-        assert!(content.contains("Canonical producer state"));
-        assert!(!content.contains("This later message may be"));
-    }
-
-    #[test]
-    fn rule_fallback_records_only_structured_error_evidence() {
-        let messages = vec![
-            json!({"role": "user", "content": "Keep long-running sessions healthy"}),
-            json!({"role": "assistant", "content": "Ordinary prose that happens to describe a failure"}),
-            json!({"role": "tool", "is_error": true, "content": "typed failure evidence"}),
-        ];
-
-        let content = build_rule_fallback_memory("", &messages, 6);
-
-        assert!(content.contains("Keep long-running sessions healthy"));
-        assert!(content.contains("typed failure evidence"));
-        assert!(!content.contains("Ordinary prose that happens to describe a failure"));
-    }
-
-    /// Opt-in smoke against an isolated Memoria and a configured live model.
-    /// The backend must be disposable; all records use a synthetic owner.
     #[cfg(feature = "live-provider-tests")]
     #[tokio::test]
     #[ignore = "requires an isolated Memoria and live model credentials"]
@@ -2372,13 +2107,7 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(
-                result,
-                ExtractionArtifacts::Persisted {
-                    source: SessionMemoryExtractionSource::Llm,
-                    ..
-                }
-            ),
+            matches!(result, ExtractionArtifacts::Persisted { .. }),
             "live Astra extraction did not produce a confirmed model-backed snapshot"
         );
         let report = crate::turn::cloud::session_end_governance::run_session_end_governance(
@@ -2421,10 +2150,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_extraction_without_selector_persists_rule_fallback() {
-        let memoria = Arc::new(CapturingMemoria::default()) as Arc<dyn MemoriaPort>;
+    async fn run_extraction_without_selector_preserves_retryable_input() {
+        let memoria = Arc::new(CapturingMemoria::default());
+        let port = memoria.clone() as Arc<dyn MemoriaPort>;
         let artifacts = run_extraction(
-            &memoria,
+            &port,
             &test_scope("sess-1"),
             &sample_messages(),
             3,
@@ -2436,40 +2166,11 @@ mod tests {
         )
         .await;
 
-        match artifacts {
-            ExtractionArtifacts::Persisted {
-                source, content, ..
-            } => {
-                assert_eq!(source, SessionMemoryExtractionSource::RuleFallback);
-                assert!(content.contains("# Session Memory"));
-            }
-            _ => panic!("expected fallback persistence"),
-        }
-    }
-
-    #[tokio::test]
-    async fn rule_fallback_drops_sensitive_user_content_without_retrying() {
-        let client = Arc::new(CapturingMemoria::default());
-        let memoria = client.clone() as Arc<dyn MemoriaPort>;
-        let artifacts = run_extraction(
-            &memoria,
-            &test_scope("sess-1"),
-            &[json!({"role":"user", "content":"api_key=synthetic-secret"})],
-            1,
-            "",
-            &SessionFacts::default(),
-            &[] as &[DirectMemoryInferenceClient],
-            Duration::from_secs(3),
-            256,
-        )
-        .await;
-        let ExtractionArtifacts::Persisted { content, .. } = artifacts else {
-            panic!("the remaining snapshot should persist without retrying")
-        };
-        assert!(!content.contains("synthetic-secret"));
-        let stored = client.stored.lock().unwrap();
-        assert_eq!(stored.len(), 1);
-        assert!(!stored[0].0.contains("synthetic-secret"));
+        assert!(matches!(
+            artifacts,
+            ExtractionArtifacts::InferenceFailed { .. }
+        ));
+        assert!(memoria.stored.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2526,13 +2227,7 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(
-            artifacts,
-            ExtractionArtifacts::Persisted {
-                source: SessionMemoryExtractionSource::Llm,
-                ..
-            }
-        ));
+        assert!(matches!(artifacts, ExtractionArtifacts::Persisted { .. }));
         assert_eq!(
             *purposes.lock().unwrap(),
             vec![InferencePurpose::MemoryExtraction]
@@ -2598,10 +2293,7 @@ mod tests {
         .await;
 
         match artifacts {
-            ExtractionArtifacts::Persisted {
-                source, content, ..
-            } => {
-                assert_eq!(source, SessionMemoryExtractionSource::Llm);
+            ExtractionArtifacts::Persisted { content, .. } => {
                 assert!(content.contains("LLM Result"));
             }
             _ => panic!("expected llm persistence"),
@@ -2657,10 +2349,7 @@ mod tests {
         .await;
 
         match artifacts {
-            ExtractionArtifacts::Persisted {
-                source, content, ..
-            } => {
-                assert_eq!(source, SessionMemoryExtractionSource::Llm);
+            ExtractionArtifacts::Persisted { content, .. } => {
                 assert!(content.contains("review complete; awaiting verification"));
             }
             _ => panic!("expected normalized LLM persistence without rule fallback"),
@@ -2730,10 +2419,7 @@ mod tests {
         .await;
 
         match artifacts {
-            ExtractionArtifacts::Persisted {
-                source, content, ..
-            } => {
-                assert_eq!(source, SessionMemoryExtractionSource::Llm);
+            ExtractionArtifacts::Persisted { content, .. } => {
                 assert!(content.contains("Filtered LLM Result"));
             }
             _ => panic!("expected llm persistence"),
@@ -2810,10 +2496,7 @@ mod tests {
         .await;
 
         match artifacts {
-            ExtractionArtifacts::Persisted {
-                source, content, ..
-            } => {
-                assert_eq!(source, SessionMemoryExtractionSource::Llm);
+            ExtractionArtifacts::Persisted { content, .. } => {
                 assert!(content.contains("Scaffolding Filtered"));
             }
             _ => panic!("expected llm persistence"),
@@ -2891,10 +2574,7 @@ mod tests {
         .await;
 
         match artifacts {
-            ExtractionArtifacts::Persisted {
-                source, content, ..
-            } => {
-                assert_eq!(source, SessionMemoryExtractionSource::Llm);
+            ExtractionArtifacts::Persisted { content, .. } => {
                 assert!(content.contains("Unowned Preserved"));
             }
             _ => panic!("expected llm persistence"),
@@ -3019,7 +2699,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_extraction_preserves_llm_reason_when_fallback_store_also_fails() {
+    async fn empty_selector_response_does_not_write_memory() {
         let (server_url, server_handle) = spawn_json_server(
             Arc::new(|request: &str| {
                 assert!(request.starts_with("POST /v1/chat/completions HTTP/1.1"));
@@ -3065,30 +2745,18 @@ mod tests {
         )
         .await;
 
-        match artifacts {
-            ExtractionArtifacts::PersistFailed {
-                error_reason,
-                llm_error_reason,
-                llm_error_detail,
+        assert!(matches!(
+            artifacts,
+            ExtractionArtifacts::InferenceFailed {
+                error_reason: SessionMemoryExtractionErrorReason::EmptyResponse,
                 ..
-            } => {
-                assert_eq!(
-                    error_reason,
-                    SessionMemoryExtractionErrorReason::WriteFailed
-                );
-                assert_eq!(
-                    llm_error_reason,
-                    Some(SessionMemoryExtractionErrorReason::EmptyResponse)
-                );
-                assert_eq!(llm_error_detail, None);
             }
-            _ => panic!("expected double-failure persist error"),
-        }
+        ));
         server_handle.await.unwrap();
     }
 
     #[tokio::test]
-    async fn run_extraction_persists_fallback_and_redacts_provider_failure_detail() {
+    async fn extraction_failure_redacts_provider_detail() {
         let (server_url, server_handle) = spawn_json_server_with_status(
             Arc::new(|request: &str| {
                 assert!(request.starts_with("POST /v1/chat/completions HTTP/1.1"));
@@ -3135,7 +2803,7 @@ mod tests {
         .await;
 
         match artifacts {
-            ExtractionArtifacts::LlmFailedPersistedFallback {
+            ExtractionArtifacts::InferenceFailed {
                 error_reason,
                 error_detail,
                 ..
@@ -3145,7 +2813,7 @@ mod tests {
                 assert!(!detail.trim().is_empty());
                 assert!(!detail.contains("sk-secret-value"));
             }
-            _ => panic!("expected llm-failed fallback persistence"),
+            _ => panic!("expected inference failure"),
         }
         server_handle.await.unwrap();
     }
@@ -3229,14 +2897,12 @@ mod tests {
 
         match artifacts {
             ExtractionArtifacts::Persisted {
-                source,
                 content,
                 selector_model,
                 failed_candidates,
                 ..
             } => {
-                assert_eq!(source, SessionMemoryExtractionSource::Llm);
-                assert_eq!(selector_model.as_deref(), Some(second.model_name.as_str()));
+                assert_eq!(selector_model, second.model_name);
                 assert!(content.contains("Recovered on candidate two"));
                 assert_eq!(failed_candidates.len(), 1);
                 assert_eq!(failed_candidates[0].model_name, first.model_name);
@@ -3288,7 +2954,7 @@ mod tests {
             "an exhausted shared budget must not start another provider"
         );
         match artifacts {
-            ExtractionArtifacts::LlmFailedPersistedFallback {
+            ExtractionArtifacts::InferenceFailed {
                 error_reason,
                 failed_candidates,
                 ..
@@ -3296,22 +2962,22 @@ mod tests {
                 assert_eq!(error_reason, SessionMemoryExtractionErrorReason::LlmTimeout);
                 assert_eq!(failed_candidates.len(), 1);
             }
-            _ => panic!("expected a bounded timeout fallback"),
+            _ => panic!("expected bounded inference timeout"),
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn deterministic_fallback_bounds_a_hung_durable_store() {
+    async fn model_extraction_bounds_a_hung_durable_store() {
         let memoria = Arc::new(PendingStoreMemoria) as Arc<dyn MemoriaPort>;
-        let artifacts = run_extraction::<CapturingMemoryInference>(
+        let artifacts = run_extraction(
             &memoria,
             &test_scope("sess-hung-store"),
             &sample_messages(),
             1,
             "",
             &SessionFacts::default(),
-            &[],
-            Duration::ZERO,
+            &successful_selector(),
+            Duration::from_secs(3),
             512,
         )
         .await;
@@ -3340,15 +3006,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn durable_snapshot_success_does_not_wait_for_stale_cleanup() {
         let memoria = Arc::new(PendingMemoria) as Arc<dyn MemoriaPort>;
-        let artifacts = run_extraction::<CapturingMemoryInference>(
+        let artifacts = run_extraction(
             &memoria,
             &test_scope("sess-hung-cleanup"),
             &sample_messages(),
             1,
             "",
             &SessionFacts::default(),
-            &[],
-            Duration::ZERO,
+            &successful_selector(),
+            Duration::from_secs(3),
             512,
         )
         .await;
@@ -3362,7 +3028,7 @@ mod tests {
                 Some(SessionMemoryExtractionErrorReason::PurgeFailed),
                 "post-write cleanup is best-effort and must not erase durable success"
             ),
-            _ => panic!("expected durable fallback with bounded cleanup"),
+            _ => panic!("expected model-backed snapshot with bounded cleanup"),
         }
     }
 
@@ -3394,7 +3060,7 @@ mod tests {
             3,
             "",
             &SessionFacts::default(),
-            &[] as &[DirectMemoryInferenceClient],
+            &successful_selector(),
             Duration::from_secs(3),
             256,
         )
@@ -3527,7 +3193,7 @@ mod tests {
             3,
             "",
             &SessionFacts::default(),
-            &[] as &[DirectMemoryInferenceClient],
+            &successful_selector(),
             Duration::from_secs(3),
             256,
         )
@@ -3558,7 +3224,7 @@ mod tests {
             3,
             "",
             &SessionFacts::default(),
-            &[] as &[DirectMemoryInferenceClient],
+            &successful_selector(),
             Duration::from_secs(3),
             256,
         )
@@ -3591,7 +3257,7 @@ mod tests {
             3,
             "",
             &SessionFacts::default(),
-            &[] as &[DirectMemoryInferenceClient],
+            &successful_selector(),
             Duration::from_secs(3),
             256,
         )
@@ -3679,31 +3345,6 @@ mod tests {
         assert_eq!(normalized, vec!["current_state", "pending_todos"]);
         assert!(parse_session_narrative_patch(r#"{"current_state":42}"#).is_err());
         assert!(parse_session_narrative_patch(r#"{"current_state":["valid",42]}"#).is_err());
-    }
-
-    #[test]
-    fn session_memory_error_extraction_ignores_plain_text_keywords() {
-        let messages = vec![
-            json!({"role": "user", "content": "The fail-safe design is working now."}),
-            json!({"role": "assistant", "content": "No panic remains; the error handling path is documented."}),
-        ];
-
-        assert!(collect_error_lines(&messages).is_empty());
-    }
-
-    #[test]
-    fn session_memory_error_extraction_uses_structured_error_signals() {
-        let messages = vec![
-            json!({"role": "tool", "content": "command failed with exit code 1", "is_error": true}),
-            json!({"role": "assistant", "status": "failed", "error": "timeout waiting for edge executor"}),
-            json!({"role": "user", "content": [{"type": "error", "text": "malformed stream event cursor"}]}),
-        ];
-
-        let errors = collect_error_lines(&messages);
-        assert_eq!(errors.len(), 3);
-        assert!(errors.iter().any(|line| line.contains("exit code 1")));
-        assert!(errors.iter().any(|line| line.contains("timeout")));
-        assert!(errors.iter().any(|line| line.contains("malformed stream")));
     }
 
     #[tokio::test]
@@ -4240,6 +3881,27 @@ review uncommitted changes
         assert!(text.contains("later message 79"), "{text}");
         assert!(!text.contains("untrusted system text"), "{text}");
         assert!(!text.contains("Obsolete summary"), "{text}");
+    }
+
+    #[test]
+    fn durable_extraction_preserves_early_user_evidence_across_recovery() {
+        let mut messages = vec![
+            json!({"role":"user", "content":"Prefer concise reviews."}),
+            json!({"role":"assistant", "content":"Understood."}),
+        ];
+        for index in 0..40 {
+            messages.push(json!({"role":"user", "content":format!("Continue task {index}")}));
+            messages.push(json!({"role":"assistant", "content":"Done."}));
+        }
+
+        let stored = durable_extraction_messages(&messages);
+        let recovered = session_memory_extraction_messages(&stored);
+        let prompt =
+            astra_turn_core::cloud_session_memory_extract::build_extraction_prompt("", &recovered);
+        let text = prompt[1]["content"].as_str().unwrap();
+        assert!(text.contains("Prefer concise reviews."), "{text}");
+        assert!(text.contains("Continue task 39"), "{text}");
+        assert!(stored.len() <= 64);
     }
 
     #[test]

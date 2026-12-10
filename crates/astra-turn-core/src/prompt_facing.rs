@@ -49,7 +49,14 @@ pub fn extract_text_content(msg: &Value) -> Option<String> {
 }
 
 pub fn sanitize_prompt_facing_messages(messages: Vec<Value>) -> Vec<Value> {
-    sanitize_prompt_facing_messages_impl(messages, false)
+    sanitize_prompt_facing_messages_impl(messages, false, true)
+}
+
+/// Memory extraction applies its own evidence and size budget after sanitation.
+/// Applying the display-oriented recent-message limit here would discard user
+/// requirements before that budget can select them.
+pub fn sanitize_prompt_facing_memory_messages(messages: Vec<Value>) -> Vec<Value> {
+    sanitize_prompt_facing_messages_impl(messages, false, false)
 }
 
 /// Canonical continuation/resume projection that retains validated user-turn
@@ -57,7 +64,7 @@ pub fn sanitize_prompt_facing_messages(messages: Vec<Value>) -> Vec<Value> {
 /// use [`sanitize_prompt_facing_messages`] and therefore never receive this
 /// internal metadata.
 pub fn sanitize_prompt_facing_messages_with_turn_semantics(messages: Vec<Value>) -> Vec<Value> {
-    sanitize_prompt_facing_messages_impl(messages, true)
+    sanitize_prompt_facing_messages_impl(messages, true, true)
 }
 
 /// Strict canonical continuation projection. Invalid producer-owned metadata
@@ -81,6 +88,7 @@ pub fn try_sanitize_prompt_facing_messages_with_turn_semantics(
 fn sanitize_prompt_facing_messages_impl(
     messages: Vec<Value>,
     preserve_turn_semantics: bool,
+    trim_recent: bool,
 ) -> Vec<Value> {
     let mut out = Vec::new();
     let start = latest_compaction_boundary_start(&messages).unwrap_or(0);
@@ -152,7 +160,11 @@ fn sanitize_prompt_facing_messages_impl(
         }
     }
 
-    trim_to_recent_messages(out)
+    if trim_recent {
+        trim_to_recent_messages(out)
+    } else {
+        out
+    }
 }
 
 pub fn sanitize_prompt_facing_messages_with_state(

@@ -217,7 +217,7 @@ impl SessionMemoryLifecycleStore {
         user: &str,
         session: &str,
     ) -> Result<Option<astra_turn_types::SessionContextHeadV1>, String> {
-        let row = sqlx::query("SELECT w.state_json, h.head_json FROM agent_session_memory_work w JOIN session_context_heads h ON h.owner_user_id = w.user_id AND h.session_id = w.session_id WHERE w.user_id = ? AND w.session_id = ? AND h.head_json IS NOT NULL ORDER BY h.completed_turn DESC, h.updated_at DESC LIMIT 1")
+        let row = sqlx::query("SELECT w.state_json, h.head_json FROM agent_session_memory_work w JOIN session_context_heads h ON h.isolation_domain = 'server' AND h.owner_user_id = w.user_id AND h.session_id = w.session_id AND h.branch_id = 'main' WHERE w.user_id = ? AND w.session_id = ? AND h.head_json IS NOT NULL LIMIT 1")
             .bind(user).bind(session).fetch_optional(self.pool.get()).await.map_err(|error| error.to_string())?;
         let Some(row) = row else {
             return Ok(None);
@@ -684,7 +684,7 @@ async fn canonical_turn_tx(
     user: &str,
     session: &str,
 ) -> Result<u32, String> {
-    let turn:i64=sqlx::query_scalar("SELECT COALESCE(MAX(completed_turn), 0) FROM session_context_heads WHERE owner_user_id = ? AND session_id = ?")
-        .bind(user).bind(session).fetch_one(&mut **tx).await.map_err(|error|error.to_string())?;
+    let turn:i64=sqlx::query_scalar("SELECT completed_turn FROM session_context_heads WHERE isolation_domain = 'server' AND owner_user_id = ? AND session_id = ? AND branch_id = 'main'")
+        .bind(user).bind(session).fetch_optional(&mut **tx).await.map_err(|error|error.to_string())?.unwrap_or(0);
     u32::try_from(turn).map_err(|_| "canonical turn exceeds supported memory coordinate".into())
 }

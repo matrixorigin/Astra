@@ -99,8 +99,7 @@ pub const EXTRACTION_WORK_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Hard upper bound on one LLM call. Memory extraction is background
 /// work; a hung selector must not leave a visible thirty-second post-turn
-/// tail. The rule-based fallback remains authoritative when this budget is
-/// exhausted.
+/// tail. An exhausted budget leaves extraction pending for a later retry.
 pub const LLM_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Remote freshness is an optimization before extraction, not permission to
@@ -108,9 +107,8 @@ pub const LLM_TIMEOUT: Duration = Duration::from_secs(12);
 /// or an empty base remains a safe input when the remote read is slow.
 pub const CURRENT_SNAPSHOT_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Keep enough of the end-to-end worker budget for the deterministic fallback
-/// and its durable write. Selector inference may use only the budget left
-/// after this reserve.
+/// Keep enough of the end-to-end worker budget for a durable write after
+/// selector inference.
 pub const EXTRACTION_PERSIST_RESERVE: Duration = Duration::from_secs(7);
 
 /// Output token budget for the sparse JSON update. The canonical narrative is
@@ -377,11 +375,7 @@ impl MemoryExtractionService {
         let result = tokio::time::timeout(self.extraction_work_timeout, async {
             if let Some(prepared) = claim.work.prepared_working.as_ref() {
                 port.replay_prepared_working(prepared).await?;
-                attempt.mark_session_extracted(
-                    &claim.session_id,
-                    fingerprint,
-                    req.turn_number().ok_or("missing extraction turn")?,
-                );
+                attempt.mark_session_extracted(&claim.session_id, fingerprint);
             } else {
                 Arc::clone(&attempt)
                     .run_one_attempt(req.clone(), fingerprint)
@@ -498,13 +492,7 @@ impl MemoryExtractionService {
         persist_local_session_memory_artifact(session_id, content)
     }
 
-    fn persist_success_metadata(
-        &self,
-        session_id: &str,
-        turn: u32,
-        source: SessionMemoryExtractionSource,
-        selector_model: Option<&str>,
-    ) {
+    fn persist_success_metadata(&self, session_id: &str, turn: u32, selector_model: &str) {
         if !self.require_local_current_snapshot {
             return;
         }
@@ -513,17 +501,11 @@ impl MemoryExtractionService {
         metadata.session_id = session_id.to_string();
         metadata.current_snapshot_source = Some("background_extraction".to_string());
         metadata.last_extracted_turn = Some(turn);
-        metadata.last_extraction_source = Some(
-            match source {
-                SessionMemoryExtractionSource::Llm => "llm",
-                SessionMemoryExtractionSource::RuleFallback => "rule_fallback",
-            }
-            .to_string(),
-        );
+        metadata.last_extraction_source = Some("llm".to_string());
         metadata.last_remote_sync_status = Some("memoria_synced".to_string());
         metadata.last_remote_sync_at = Some(chrono::Utc::now().to_rfc3339());
         metadata.last_remote_sync_detail = None;
-        metadata.last_selector_model = selector_model.map(str::to_string);
+        metadata.last_selector_model = Some(selector_model.to_string());
         if let Err(error) = persist_local_session_memory_metadata(session_id, &metadata) {
             tracing::warn!(
                 session_id = %session_id,
@@ -1087,7 +1069,7 @@ impl MemoryExtractionService {
             .is_some_and(|updated_turn| updated_turn >= turn)
             && !req.reanchors_current_objective
         {
-            self.mark_session_extracted(&session_id, content_fingerprint, turn);
+            self.mark_session_extracted(&session_id, content_fingerprint);
             let breadcrumbs = SessionMemoryExtractionBreadcrumbs {
                 messages_count: Some(messages_count),
                 selector_model: None,
@@ -1112,7 +1094,10 @@ impl MemoryExtractionService {
             .map(|candidate| candidate.model_name().to_string());
         let effective_selectors: Vec<MemoryInferenceClient> = selector_candidates
             .into_iter()
-            .filter(|candidate| self.health.is_healthy(candidate.model_name()))
+            .filter(|candidate| {
+                self.health
+                    .is_healthy(&self.selector_health_key(candidate.model_name()))
+            })
             .collect();
         if resolved_selector_model.is_some() && effective_selectors.is_empty() {
             let cooldown_breadcrumbs = SessionMemoryExtractionBreadcrumbs {
@@ -1163,8 +1148,9 @@ impl MemoryExtractionService {
                 failed_candidates,
             } => {
                 self.record_selector_failures(&failed_candidates);
-                self.health.clear(&selector_model);
-                self.mark_session_extracted(&session_id, content_fingerprint, turn);
+                self.health
+                    .clear(&self.selector_health_key(&selector_model));
+                self.mark_session_extracted(&session_id, content_fingerprint);
                 let breadcrumbs = SessionMemoryExtractionBreadcrumbs {
                     messages_count: Some(messages_count),
                     selector_model: Some(selector_model),
@@ -1187,7 +1173,6 @@ impl MemoryExtractionService {
                 });
             }
             ExtractionArtifacts::Persisted {
-                source,
                 bytes_written,
                 store_attempt,
                 content,
@@ -1199,19 +1184,9 @@ impl MemoryExtractionService {
                 // Memoria accepted a write → breaker closes (or stays
                 // closed) and the consecutive-failure counter resets.
                 self.memoria_health.record_success();
-                // LLM source proved this selector model is reachable; lift
-                // any recent failure cooldown after a proven successful call.
-                if matches!(source, SessionMemoryExtractionSource::Llm)
-                    && let Some(name) = selector_model.as_deref()
-                {
-                    self.health.clear(name);
-                }
-                let selector_model_for_event = match source {
-                    SessionMemoryExtractionSource::Llm => selector_model.clone(),
-                    SessionMemoryExtractionSource::RuleFallback => selector_model
-                        .clone()
-                        .or_else(|| resolved_selector_model.clone()),
-                };
+                self.health
+                    .clear(&self.selector_health_key(&selector_model));
+                let source = SessionMemoryExtractionSource::Llm;
                 if let Err(error) = self.write_required_local_snapshot(&session_id, &content) {
                     tracing::warn!(
                         session_id = %session_id,
@@ -1220,7 +1195,7 @@ impl MemoryExtractionService {
                     );
                     let bc = SessionMemoryExtractionBreadcrumbs {
                         messages_count: Some(messages_count),
-                        selector_model: selector_model_for_event.clone(),
+                        selector_model: Some(selector_model.clone()),
                         attempt: Some(store_attempt),
                         llm_reason: None,
                         llm_detail: None,
@@ -1243,7 +1218,7 @@ impl MemoryExtractionService {
                     });
                     return;
                 }
-                self.mark_session_extracted(&session_id, content_fingerprint, turn);
+                self.mark_session_extracted(&session_id, content_fingerprint);
                 self.broker.emit(BackgroundActivity::Finished {
                     session_id: session_id.clone(),
                     turn,
@@ -1252,7 +1227,7 @@ impl MemoryExtractionService {
                 });
                 let bc = SessionMemoryExtractionBreadcrumbs {
                     messages_count: Some(messages_count),
-                    selector_model: selector_model_for_event.clone(),
+                    selector_model: Some(selector_model.clone()),
                     attempt: Some(store_attempt),
                     llm_reason: None,
                     llm_detail: None,
@@ -1273,112 +1248,42 @@ impl MemoryExtractionService {
                     turn,
                     cleanup_error_reason,
                 );
-                self.persist_success_metadata(
-                    &session_id,
-                    turn,
-                    source,
-                    selector_model_for_event.as_deref(),
-                );
+                self.persist_success_metadata(&session_id, turn, &selector_model);
             }
-            ExtractionArtifacts::LlmFailedPersistedFallback {
+            ExtractionArtifacts::InferenceFailed {
                 error_reason,
                 error_detail,
-                bytes_written,
-                store_attempt,
-                content,
                 selector_model,
                 failed_candidates,
-                cleanup_error_reason,
             } => {
                 self.record_selector_failures(&failed_candidates);
-                // Memoria persist still succeeded on this branch, so
-                // the circuit breaker resets. Only the LLM selector
-                // model is marked unhealthy.
-                self.memoria_health.record_success();
-                if let Err(error) = self.write_required_local_snapshot(&session_id, &content) {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        error = %error,
-                        "session_memory fallback persisted remotely but could not refresh the required local current-session snapshot"
-                    );
-                    let bc = SessionMemoryExtractionBreadcrumbs {
-                        messages_count: Some(messages_count),
-                        selector_model: selector_model.clone(),
-                        attempt: Some(store_attempt),
-                        llm_reason: Some(error_reason),
-                        llm_detail: error_detail.clone(),
-                        persist_detail: Some(error.clone()),
-                    };
-                    self.emit_error_event(
-                        &user_id,
-                        Some(&session_id),
-                        turn,
-                        SessionMemoryExtractionErrorReason::WriteFailed,
-                        duration_ms,
-                        &bc,
-                    );
-                    self.broker.emit(BackgroundActivity::Errored {
-                        session_id: session_id.clone(),
-                        turn,
-                        reason: SessionMemoryExtractionErrorReason::WriteFailed,
-                        detail: Some(error),
-                        duration_ms,
-                    });
-                    return;
-                }
-                self.mark_session_extracted(&session_id, content_fingerprint, turn);
-                // LLM failed but rule-based content did land. Surface
-                // the error live, but record the journal outcome as a
-                // successful fallback write so postmortems stop reading
-                // this branch as "nothing was persisted".
-                let bc = SessionMemoryExtractionBreadcrumbs {
+                let breadcrumbs = SessionMemoryExtractionBreadcrumbs {
                     messages_count: Some(messages_count),
-                    selector_model: selector_model.clone(),
-                    attempt: Some(store_attempt),
+                    selector_model: selector_model.or(resolved_selector_model),
+                    attempt: None,
                     llm_reason: Some(error_reason),
                     llm_detail: error_detail.clone(),
                     persist_detail: None,
                 };
-                self.emit_success_event(
+                self.emit_error_event(
                     &user_id,
                     Some(&session_id),
                     turn,
-                    SessionMemoryExtractionSource::RuleFallback,
-                    bytes_written,
+                    error_reason,
                     duration_ms,
-                    &bc,
-                );
-                self.emit_cleanup_diagnostic(
-                    &user_id,
-                    Some(&session_id),
-                    turn,
-                    cleanup_error_reason,
-                );
-                self.persist_success_metadata(
-                    &session_id,
-                    turn,
-                    SessionMemoryExtractionSource::RuleFallback,
-                    selector_model.as_deref(),
+                    &breadcrumbs,
                 );
                 self.broker.emit(BackgroundActivity::Errored {
-                    session_id: session_id.clone(),
+                    session_id,
                     turn,
                     reason: error_reason,
-                    detail: error_detail.clone(),
-                    duration_ms,
-                });
-                self.broker.emit(BackgroundActivity::Finished {
-                    session_id: session_id.clone(),
-                    turn,
-                    source: SessionMemoryExtractionSource::RuleFallback,
+                    detail: error_detail,
                     duration_ms,
                 });
             }
             ExtractionArtifacts::PersistFailed {
                 error_reason,
                 persist_error_detail,
-                llm_error_reason,
-                llm_error_detail,
                 selector_model,
                 failed_candidates,
             } => {
@@ -1395,8 +1300,8 @@ impl MemoryExtractionService {
                     // counts when nothing landed; use None so the
                     // field is omitted rather than misleadingly 0.
                     attempt: None,
-                    llm_reason: llm_error_reason,
-                    llm_detail: llm_error_detail.clone(),
+                    llm_reason: None,
+                    llm_detail: None,
                     persist_detail: persist_error_detail.clone(),
                 };
                 self.emit_error_event(
@@ -1411,9 +1316,7 @@ impl MemoryExtractionService {
                     session_id: session_id.clone(),
                     turn,
                     reason: error_reason,
-                    detail: persist_error_detail
-                        .clone()
-                        .or_else(|| llm_error_detail.clone()),
+                    detail: persist_error_detail,
                     duration_ms,
                 });
             }
@@ -1575,8 +1478,14 @@ impl MemoryExtractionService {
         )
     }
 
+    fn selector_health_key(&self, model_name: &str) -> String {
+        let user = self.user_id.as_deref().unwrap_or_default();
+        format!("{}:{user}{model_name}", user.len())
+    }
+
     fn record_selector_failure(&self, model_name: &str, _detail: Option<&str>) {
-        self.health.mark_failed(model_name);
+        self.health
+            .mark_failed(&self.selector_health_key(model_name));
     }
 
     fn record_selector_failures(&self, failures: &[super::runner::LlmCandidateFailure]) {
@@ -1585,12 +1494,7 @@ impl MemoryExtractionService {
         }
     }
 
-    fn mark_session_extracted(
-        &self,
-        session_id: &str,
-        content_fingerprint: u64,
-        current_turn: u32,
-    ) {
+    fn mark_session_extracted(&self, session_id: &str, content_fingerprint: u64) {
         let mut map = self
             .session_states
             .lock()
@@ -1615,7 +1519,7 @@ impl MemoryExtractionService {
         }
         map.entry(session_id.to_string())
             .or_default()
-            .mark_extracted(content_fingerprint, current_turn);
+            .mark_extracted(content_fingerprint);
     }
 
     /// Whether the exact request snapshot is known current for this service
@@ -1632,9 +1536,7 @@ impl MemoryExtractionService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(session_id)
-            .is_some_and(|state| {
-                state.initialized && state.content_fingerprint == Some(fingerprint)
-            })
+            .is_some_and(|state| state.content_fingerprint == Some(fingerprint))
     }
 
     async fn load_current_memory_with_freshness(
@@ -1998,7 +1900,7 @@ mod tests {
             SpawnDecision::Skipped
         );
 
-        alice_a.mark_session_extracted("same-session", 11, 2);
+        alice_a.mark_session_extracted("same-session", 11);
         assert!(alice_a.peek_state("same-session").is_some());
         assert!(bob.peek_state("same-session").is_none());
         assert!(Arc::ptr_eq(&alice_a.pending, &bob.pending));
@@ -2011,6 +1913,18 @@ mod tests {
             bob.memoria_health.admit(),
             MemoriaAdmit::Ready,
             "one owner's request failures must not suppress another owner"
+        );
+        alice_a
+            .health
+            .mark_failed(&alice_a.selector_health_key("personal-model"));
+        assert!(
+            !alice_a
+                .health
+                .is_healthy(&alice_a.selector_health_key("personal-model"))
+        );
+        assert!(
+            bob.health
+                .is_healthy(&bob.selector_health_key("personal-model"))
         );
     }
 
@@ -2191,7 +2105,32 @@ mod tests {
     fn boxed_inference_client(
         selector: Option<DirectMemoryInferenceClient>,
     ) -> Option<MemoryInferenceClient> {
-        selector.map(|client| Arc::new(client) as MemoryInferenceClient)
+        Some(selector.map_or_else(
+            || Arc::new(TestMemoryInference) as MemoryInferenceClient,
+            |client| Arc::new(client) as MemoryInferenceClient,
+        ))
+    }
+
+    #[derive(Debug)]
+    struct TestMemoryInference;
+
+    #[async_trait]
+    impl crate::memory_hooks::MemoryInferencePort for TestMemoryInference {
+        fn model_name(&self) -> &str {
+            "test-memory-model"
+        }
+
+        async fn complete(
+            &self,
+            _request: crate::memory_hooks::MemoryInferenceRequest<'_>,
+        ) -> Result<crate::memory_hooks::MemoryInferenceResponse, astra_core::ClassifiedError>
+        {
+            Ok(crate::memory_hooks::MemoryInferenceResponse {
+                text: r#"{"current_state":["Confirmed session state"]}"#.into(),
+                model_used: self.model_name().into(),
+                judgment_provenance: None,
+            })
+        }
     }
 
     fn build_ctx(selector: Option<DirectMemoryInferenceClient>) -> TestCtx {
@@ -2456,7 +2395,9 @@ mod tests {
         let memoria = Arc::new(CapturingMemoria::default());
         let (ingestion_a, _rx_a) = IngestionSender::for_tests(16);
         let service_a = Arc::new(MemoryExtractionService::new(
-            Arc::new(ConstMemoryInferenceResolver(None)),
+            Arc::new(ConstMemoryInferenceResolver(Some(Arc::new(
+                TestMemoryInference,
+            )))),
             Arc::clone(&memoria) as Arc<dyn MemoriaPort>,
             ingestion_a,
             "test-user",
@@ -2472,7 +2413,9 @@ mod tests {
         // still observe the durable snapshot and avoid a second selector/store.
         let (ingestion_b, mut rx_b) = IngestionSender::for_tests(16);
         let service_b = Arc::new(MemoryExtractionService::new(
-            Arc::new(ConstMemoryInferenceResolver(None)),
+            Arc::new(ConstMemoryInferenceResolver(Some(Arc::new(
+                TestMemoryInference,
+            )))),
             Arc::clone(&memoria) as Arc<dyn MemoriaPort>,
             ingestion_b,
             "test-user",
@@ -2743,11 +2686,10 @@ mod tests {
             reanchors_current_objective: false,
         };
         let fingerprint = extraction_input_fingerprint(&req);
-        let (session_id, turn) = req
+        let (session_id, _) = req
             .session_coordinates()
             .expect("test request has session coordinates");
-        ctx.svc
-            .mark_session_extracted(session_id, fingerprint, turn);
+        ctx.svc.mark_session_extracted(session_id, fingerprint);
         assert_eq!(
             ctx.svc.maybe_spawn_shutdown_flush(req),
             SpawnDecision::Skipped
@@ -3511,10 +3453,10 @@ mod tests {
             None,
             Arc::new(CapturingMemoria::default()) as Arc<dyn MemoriaPort>,
         );
-        svc.mark_session_extracted("session-0", 0, 0);
+        svc.mark_session_extracted("session-0", 0);
         std::thread::sleep(Duration::from_millis(1));
         for index in 1..=MAX_SESSION_STATES_PER_OWNER {
-            svc.mark_session_extracted(&format!("session-{index}"), index as u64, index as u32);
+            svc.mark_session_extracted(&format!("session-{index}"), index as u64);
         }
 
         let states = svc.session_states.lock().unwrap();
@@ -3528,9 +3470,6 @@ mod tests {
 
     #[tokio::test]
     async fn selector_cooldown_fires_after_llm_failure() {
-        // An unhealthy selector should no longer leave session memory
-        // empty. We degrade to the deterministic rule-fallback path and
-        // persist a session-memory snapshot instead of skipping the whole run.
         let selector_params = DirectMemoryInferenceClient {
             usage_attestation: None,
             inference_protocol: None,
@@ -3556,7 +3495,8 @@ mod tests {
         // Pre-populate the health map with a recent failure so the
         // next attempt finds the selector unhealthy without us having
         // to actually hit the network.
-        svc.health.mark_failed(&selector_params.model_name);
+        svc.health
+            .mark_failed(&svc.selector_health_key(&selector_params.model_name));
 
         let sid = format!("cooldown-{}", nanos());
         let req = sample_req(&sid, 50_000, false);
@@ -3564,8 +3504,8 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut saw_cooldown_skip = false;
-        let mut saw_fallback_extract = false;
-        while Instant::now() < deadline && !(saw_cooldown_skip && saw_fallback_extract) {
+        let mut saw_inference_failure = false;
+        while Instant::now() < deadline && !(saw_cooldown_skip && saw_inference_failure) {
             while let Ok(evt) = rx.try_recv() {
                 if evt.event_type != "session_memory_extraction" {
                     continue;
@@ -3577,14 +3517,11 @@ mod tests {
                 {
                     saw_cooldown_skip = true;
                 }
-                if m["outcome"] == "extracted"
-                    && m["source"] == "rule_fallback"
-                    && m["selector_model"] == selector_params.model_name
-                {
-                    saw_fallback_extract = true;
+                if m["outcome"] == "errored" && m["selector_model"] == selector_params.model_name {
+                    saw_inference_failure = true;
                 }
             }
-            if !(saw_cooldown_skip && saw_fallback_extract) {
+            if !(saw_cooldown_skip && saw_inference_failure) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
@@ -3593,12 +3530,12 @@ mod tests {
             "unhealthy selector must still emit skipped{{reason=selector_cooldown}}"
         );
         assert!(
-            saw_fallback_extract,
-            "unhealthy selector must degrade to extracted{{source=rule_fallback}}"
+            saw_inference_failure,
+            "unhealthy selector must report inference failure"
         );
         assert!(
-            !memoria.stored.lock().unwrap().is_empty(),
-            "cooldown must still persist fallback memory"
+            memoria.stored.lock().unwrap().is_empty(),
+            "cooldown must not write a misleading complete snapshot"
         );
     }
 
@@ -3653,7 +3590,8 @@ mod tests {
             ])),
             Arc::clone(&memoria) as Arc<dyn MemoriaPort>,
         );
-        svc.health.mark_failed(&first.model_name);
+        svc.health
+            .mark_failed(&svc.selector_health_key(&first.model_name));
 
         let sid = format!("next-candidate-{}", nanos());
         let req = sample_req(&sid, 50_000, false);
@@ -3667,8 +3605,7 @@ mod tests {
                     continue;
                 }
                 let metadata = evt.metadata.as_ref().unwrap();
-                if metadata["outcome"] == "extracted"
-                    && metadata["source"] == "rule_fallback"
+                if metadata["outcome"] == "errored"
                     && metadata["selector_model"] == second.model_name
                 {
                     attempted_second = true;
@@ -3714,10 +3651,8 @@ mod tests {
 
         let a_state = svc.peek_state(&sid_a).unwrap();
         let b_state = svc.peek_state(&sid_b).unwrap();
-        assert!(a_state.initialized);
-        assert!(b_state.initialized);
-        assert_eq!(a_state.turn_at_last_extraction, 1);
-        assert_eq!(b_state.turn_at_last_extraction, 1);
+        assert!(a_state.content_fingerprint.is_some());
+        assert!(b_state.content_fingerprint.is_some());
     }
 
     /// `forget_session` must clear the entry so a second extraction for
@@ -3792,7 +3727,9 @@ mod tests {
         // Override: low threshold (2 failures) + short cooldown so the
         // test can exercise the Open → HalfOpen transition.
         let mut svc = MemoryExtractionService::new(
-            Arc::new(ConstMemoryInferenceResolver(None)),
+            Arc::new(ConstMemoryInferenceResolver(Some(Arc::new(
+                TestMemoryInference,
+            )))),
             Arc::new(FailingMemoria) as Arc<dyn MemoriaPort>,
             ingestion,
             "breaker-test",
@@ -3890,10 +3827,8 @@ mod tests {
         svc.wait_for_pending(Duration::from_secs(2)).await;
     }
 
-    /// A successful rule fallback is a successful Memoria write and must reset
-    /// endpoint cooldown even when every selector model is cooling down.
     #[tokio::test]
-    async fn successful_rule_fallback_resets_memoria_cooldown() {
+    async fn unavailable_selector_does_not_report_a_successful_memoria_write() {
         // A successful-Memoria client so the trip below is exclusively
         // driven by `record_failure` we call directly (no network in
         // the test).
@@ -3940,25 +3875,24 @@ mod tests {
             "fixture pre-condition: endpoint must be cooling down"
         );
 
-        // 2. Mark the selector unhealthy so `run_one` will degrade to
-        //    the rule-fallback path instead of attempting the LLM.
-        svc.health.mark_failed(&selector_params.model_name);
+        // The selector is unavailable even after the Memoria probe is due.
+        svc.health
+            .mark_failed(&svc.selector_health_key(&selector_params.model_name));
 
         // Wait until normal attempts are admitted again.
         tokio::time::sleep(Duration::from_millis(70)).await;
 
-        // The worker stores fallback memory and records endpoint success.
         let sid = format!("probe-leak-{}", nanos());
         let req = sample_req(&sid, 20_000, false);
         assert_eq!(svc.maybe_spawn(req), SpawnDecision::Spawned);
         svc.wait_for_pending(Duration::from_secs(2)).await;
 
-        // Cooldown and failure count reset after the successful write.
+        // No write occurred, so the endpoint's recovery probe is not confirmed.
         let admit_after = svc.memoria_health.admit();
         assert_eq!(
             admit_after,
-            crate::session_memory::health::MemoriaAdmit::Ready,
-            "successful fallback during selector cooldown should reset endpoint health; got {admit_after:?}"
+            crate::session_memory::health::MemoriaAdmit::CoolingDown,
+            "an unavailable selector must not claim a successful write; got {admit_after:?}"
         );
     }
 
@@ -4034,10 +3968,10 @@ mod tests {
             reanchors_current_objective: false,
         };
         let fingerprint = extraction_input_fingerprint(&req);
-        let (session_id, turn) = req
+        let (session_id, _) = req
             .session_coordinates()
             .expect("test request has session coordinates");
-        svc.mark_session_extracted(session_id, fingerprint, turn);
+        svc.mark_session_extracted(session_id, fingerprint);
         assert_eq!(svc.maybe_spawn(req), SpawnDecision::Skipped);
 
         let events = collect_extraction_events(&mut rx);
