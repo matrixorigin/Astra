@@ -272,6 +272,30 @@ pub(crate) struct LocalContextAssemblyTrace {
 // NOTE: SessionState is per-session and NOT shared across sessions. In future
 // server/multi-session mode, ensure each session gets its own SessionState
 // instance to prevent cross-session data leakage (permissions, history, tokens).
+#[derive(Clone, Debug)]
+pub(crate) struct ImageSubmission {
+    pub(crate) message: String,
+    pub(crate) user_intent: String,
+    pub(crate) session_id: String,
+    pub(crate) attachment_epoch: u64,
+    pub(crate) parts: Vec<serde_json::Value>,
+}
+
+impl ImageSubmission {
+    pub(crate) fn matches(
+        &self,
+        message: &str,
+        user_intent: &str,
+        session_id: &str,
+        attachment_epoch: u64,
+    ) -> bool {
+        self.message == message
+            && self.user_intent == user_intent
+            && self.session_id == session_id
+            && self.attachment_epoch == attachment_epoch
+    }
+}
+
 pub(crate) struct SessionState {
     pub session_id: Option<String>,
     /// Project-scoped recoverable session detected at startup.
@@ -476,6 +500,8 @@ pub(crate) struct SessionState {
     pub tui_render_policy: Option<crate::cli::stream::stream_render::RenderPolicy>,
     /// Image content parts attached to the next interactive user turn.
     pub pending_image_parts: Vec<serde_json::Value>,
+    /// Attachments bound to one exact submission and its same-input retries.
+    pub image_submission: Option<ImageSubmission>,
     /// When set, `run_chat_turn` injects this channel into ChatTurnParams.
     pub tui_stream_event_tx: Option<crate::cli::chat_stream::StreamEventTx>,
     /// Live child-agent event lane; does not gate parent TurnComplete.
@@ -649,6 +675,7 @@ impl Default for SessionState {
             csl_manager: None,
             tui_render_policy: None,
             pending_image_parts: Vec::new(),
+            image_submission: None,
             tui_stream_event_tx: None,
             tui_agent_live_event_sink: None,
             tui_cancel_token: None,
@@ -817,6 +844,8 @@ impl SessionState {
     pub fn reset_for_new_session(&mut self) {
         self.advance_session_attachment();
         self.session_name = None;
+        self.pending_image_parts.clear();
+        self.image_submission = None;
         // A registry generation belongs to exactly one session. Old producers
         // may still be retiring after the bounded rebind deadline; replacing
         // the Arc keeps their late observations isolated from the new model
@@ -1358,5 +1387,27 @@ mod plan_mode_invariant_tests {
             !state.plan_mode_active(),
             "switching back must clear plan_mode_active without any other state change"
         );
+    }
+}
+
+#[cfg(test)]
+mod image_submission_reset_tests {
+    use super::*;
+
+    #[test]
+    fn session_reset_clears_image_drafts_and_submissions() {
+        let mut state = SessionState::default();
+        state.pending_image_parts = vec![serde_json::json!({"type": "image_url"})];
+        state.image_submission = Some(ImageSubmission {
+            message: "first".into(),
+            user_intent: "first".into(),
+            session_id: "session-a".into(),
+            attachment_epoch: state.session_attachment_epoch,
+            parts: vec![serde_json::json!({"type": "image_url"})],
+        });
+
+        state.reset_for_new_session();
+        assert!(state.pending_image_parts.is_empty());
+        assert!(state.image_submission.is_none());
     }
 }

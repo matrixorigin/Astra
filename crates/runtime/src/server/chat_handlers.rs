@@ -2427,4 +2427,56 @@ mod chat_stream_lifecycle_tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn image_only_chat_input_is_not_rejected_as_empty() {
+        use super::session_resolution_tests::RecordingSessionService;
+        use crate::server::model_execution_admission::inheritance_test_support::{
+            ServiceBackedOffering, genesis_execution,
+        };
+
+        let mut execution = genesis_execution();
+        execution.supports_image_input = true;
+        for route in ["/chat", "/chat/stream"] {
+            let sessions = RecordingSessionService::default();
+            let lifecycle = crate::server::run::lifecycle::tests::test_service()
+                .with_model_service(Arc::new(ServiceBackedOffering::new(execution.clone())));
+            let app = build_app(
+                AppState::new(ServiceInfo::default(), Arc::new(StubHealthChecker))
+                    .with_auth_service(Arc::new(StubAuthService))
+                    .with_session_service(Arc::new(sessions))
+                    .with_run_lifecycle_service(Arc::new(lifecycle)),
+            );
+            let payload = serde_json::json!({
+                "message": "",
+                "parts": [{
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,AQID"}
+                }],
+                "model_selection": {"offering_id": "genesis-strong"},
+                "capability_descriptors": {}
+            });
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(route)
+                        .header("authorization", "Bearer good-token")
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            assert!(!text.contains("chat_input_empty"), "{route}: {text}");
+            assert!(
+                !text.contains("model_input_modality_unsupported"),
+                "{route}: {text}"
+            );
+        }
+    }
 }

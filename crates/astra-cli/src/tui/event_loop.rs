@@ -11150,9 +11150,15 @@ pub(crate) async fn run_tui_session(
                                 state.model.as_deref(),
                             )
                             .map(str::to_owned);
+                            let offering_id = state
+                                .model
+                                .as_ref()
+                                .and_then(|model| model.offering_id())
+                                .map(str::to_owned);
                             let result = crate::tui::multimodal::attach_clipboard_image(
                                 &mut state.pending_image_parts,
                                 model_name.as_deref(),
+                                offering_id.as_deref(),
                                 bottom_pane.current_model_catalog(),
                             )
                             .await;
@@ -11273,11 +11279,13 @@ pub(crate) async fn run_tui_session(
                         ) {
                             continue;
                         }
-                        let bottom_pane_action = if runtime_notification_submission {
-                            BottomPaneAction::SubmitInput(String::new())
-                        } else if key.code == crossterm::event::KeyCode::Enter
-                            && bottom_pane.composer.text().trim().is_empty()
-                            && !state.pending_image_parts.is_empty()
+                        let bottom_pane_action = if runtime_notification_submission
+                            || crate::tui::multimodal::should_submit_image_only(
+                                key,
+                                bottom_pane.composer.text().trim().is_empty(),
+                                !state.pending_image_parts.is_empty(),
+                                bottom_pane.has_active_view(),
+                            )
                         {
                             BottomPaneAction::SubmitInput(String::new())
                         } else {

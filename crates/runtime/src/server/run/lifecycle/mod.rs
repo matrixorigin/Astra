@@ -10597,6 +10597,13 @@ impl AgenticRunLifecycleService {
             request.message = intent.to_string();
             return Ok(());
         }
+        if request
+            .parts
+            .iter()
+            .any(|part| part.get("type").and_then(serde_json::Value::as_str) == Some("image_url"))
+        {
+            return Ok(());
+        }
         Err(error_response_coded(
             StatusCode::BAD_REQUEST,
             "message or user_intent must contain the user's current request",

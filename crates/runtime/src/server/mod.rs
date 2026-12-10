@@ -175,7 +175,10 @@ pub fn build_app(state: AppState) -> Router {
         .expose_headers([HeaderName::from_static("x-request-id")]);
 
     router_builder::build_router(state)
-        .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)) // 4 MB
+        .layer(axum::extract::DefaultBodyLimit::max(
+            astra_services::image_input::max_chat_body_bytes()
+                .unwrap_or_else(|error| panic!("invalid image body limit configuration: {error}")),
+        ))
         .layer(axum::middleware::from_fn(
             request_trace::request_trace_middleware,
         ))

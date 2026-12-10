@@ -2,6 +2,26 @@
 
 pub const DEFAULT_MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES_ENV: &str = "ASTRA_IMAGE_MAX_BYTES";
+pub const MAX_IMAGE_PARTS: usize = 4;
+pub const BASE_CHAT_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub const IMAGE_JSON_OVERHEAD_BYTES: usize = 64 * 1024;
+
+/// HTTP budget for the existing text body plus Base64-encoded images and
+/// their JSON envelope. Four maximum-size images are therefore admissible.
+pub fn chat_body_bytes_for_limit(max_image_bytes: usize) -> usize {
+    let encoded_image = max_image_bytes
+        .div_ceil(3)
+        .saturating_mul(4)
+        .saturating_add(4);
+    let encoded_images = encoded_image.saturating_mul(MAX_IMAGE_PARTS);
+    BASE_CHAT_BODY_BYTES
+        .saturating_add(encoded_images)
+        .saturating_add(IMAGE_JSON_OVERHEAD_BYTES)
+}
+
+pub fn max_chat_body_bytes() -> Result<usize, String> {
+    Ok(chat_body_bytes_for_limit(max_image_bytes()?))
+}
 
 /// Return the configured decoded-image limit. Invalid configuration is
 /// reported instead of silently weakening or changing the intended limit.
@@ -48,5 +68,22 @@ mod tests {
         for invalid in ["", "0", "-1", "10MB", "1.5"] {
             assert!(parse_max_image_bytes(Some(invalid)).is_err(), "{invalid}");
         }
+    }
+}
+
+#[cfg(test)]
+mod body_budget_tests {
+    use super::*;
+
+    #[test]
+    fn route_budget_covers_default_single_and_multi_image_requests() {
+        let per_image = DEFAULT_MAX_IMAGE_BYTES;
+        let one_encoded = per_image.div_ceil(3) * 4 + 4;
+        let four_encoded = MAX_IMAGE_PARTS * one_encoded;
+        let budget = chat_body_bytes_for_limit(per_image);
+
+        assert_eq!(MAX_IMAGE_PARTS, 4);
+        assert!(budget >= BASE_CHAT_BODY_BYTES + one_encoded + IMAGE_JSON_OVERHEAD_BYTES);
+        assert!(budget >= BASE_CHAT_BODY_BYTES + four_encoded + IMAGE_JSON_OVERHEAD_BYTES);
     }
 }

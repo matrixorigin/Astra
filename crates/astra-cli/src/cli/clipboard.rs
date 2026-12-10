@@ -336,7 +336,7 @@ fn parse_macos_image_output(output: &[u8]) -> Result<ClipboardImage, String> {
         .chars()
         .filter(|character| !character.is_whitespace())
         .collect();
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err("osascript returned truncated hexadecimal image data".to_string());
     }
     let mut bytes = Vec::with_capacity(hex.len() / 2);

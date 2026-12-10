@@ -140,7 +140,7 @@ pub(crate) async fn execute_stream_turn(request: TurnExecutionRequest<'_>) -> Tu
         }
     }
     if result.is_ok() {
-        state.pending_image_parts.clear();
+        state.image_submission = None;
     }
 
     match result {
@@ -155,6 +155,43 @@ pub(crate) async fn execute_stream_turn(request: TurnExecutionRequest<'_>) -> Tu
 pub(super) fn failure_before_turn_start(failure: &crate::TurnFailure) -> bool {
     failure.partial.server_admission_not_dispatched
         || super::turn_retry::is_rejected_server_admission(failure)
+}
+
+fn prepare_image_submission(
+    state: &mut SessionState,
+    message: &str,
+    user_intent: &str,
+    session_id: &str,
+) {
+    let attachment_epoch = state.session_attachment_epoch;
+    if state.image_submission.as_ref().is_some_and(|submission| {
+        submission.matches(message, user_intent, session_id, attachment_epoch)
+    }) {
+        return;
+    }
+
+    let parts = std::mem::take(&mut state.pending_image_parts);
+    state.image_submission = Some(crate::cli::session::session_state::ImageSubmission {
+        message: message.to_string(),
+        user_intent: user_intent.to_string(),
+        session_id: session_id.to_string(),
+        attachment_epoch,
+        parts,
+    });
+}
+
+fn image_parts_for_submission(
+    state: &SessionState,
+    message: &str,
+    user_intent: &str,
+    session_id: &str,
+) -> Vec<serde_json::Value> {
+    let attachment_epoch = state.session_attachment_epoch;
+    state
+        .image_submission
+        .as_ref()
+        .filter(|submission| submission.matches(message, user_intent, session_id, attachment_epoch))
+        .map_or_else(Vec::new, |submission| submission.parts.clone())
 }
 
 async fn prepare_turn_stream_state(state: &SessionState) -> PreparedTurnStreamState {
@@ -189,6 +226,7 @@ fn build_turn_stream_params<'a>(
     input: TurnExecutionInput<'a>,
     prepared: &'a PreparedTurnStreamState,
 ) -> ChatTurnParams<'a> {
+    prepare_image_submission(state, input.message, input.user_intent, input.session_id);
     if state.active_conversation.is_none()
         && let Some(session_id) = state
             .session_id
@@ -215,7 +253,12 @@ fn build_turn_stream_params<'a>(
         token: input.token,
         auth_owner: None,
         message: input.message,
-        parts: &state.pending_image_parts,
+        parts: image_parts_for_submission(
+            state,
+            input.message,
+            input.user_intent,
+            input.session_id,
+        ),
         user_intent: input.user_intent,
         input_runtime_required_texts: input.input_runtime_required_texts,
         input_runtime_volatile_texts: input.input_runtime_volatile_texts,
@@ -1731,5 +1774,53 @@ mod tests {
             Some(canonical_messages),
             "the model boundary must consume canonical typed history, never the display pairs"
         );
+    }
+}
+
+#[cfg(test)]
+mod image_submission_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn image_part() -> serde_json::Value {
+        json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AQID"}})
+    }
+
+    #[test]
+    fn same_submission_retry_reuses_images_but_an_independent_message_does_not() {
+        let mut state = SessionState::default();
+        state.pending_image_parts = vec![image_part()];
+
+        prepare_image_submission(&mut state, "first", "first", "session-a");
+        assert_eq!(
+            image_parts_for_submission(&state, "first", "first", "session-a").len(),
+            1
+        );
+        assert!(state.pending_image_parts.is_empty());
+
+        prepare_image_submission(&mut state, "first", "first", "session-a");
+        assert_eq!(
+            image_parts_for_submission(&state, "first", "first", "session-a").len(),
+            1
+        );
+
+        prepare_image_submission(&mut state, "unrelated", "unrelated", "session-a");
+        assert!(
+            image_parts_for_submission(&state, "unrelated", "unrelated", "session-a").is_empty()
+        );
+    }
+
+    #[test]
+    fn another_session_does_not_inherit_images() {
+        let mut state = SessionState::default();
+        state.pending_image_parts = vec![image_part()];
+        prepare_image_submission(&mut state, "first", "first", "session-a");
+        assert_eq!(
+            image_parts_for_submission(&state, "first", "first", "session-a").len(),
+            1
+        );
+
+        prepare_image_submission(&mut state, "first", "first", "session-b");
+        assert!(image_parts_for_submission(&state, "first", "first", "session-b").is_empty());
     }
 }

@@ -11,7 +11,7 @@ use axum::{Json, http::StatusCode};
 
 use crate::error_response_coded;
 
-const MAX_IMAGE_PARTS: usize = 4;
+const MAX_IMAGE_PARTS: usize = astra_services::image_input::MAX_IMAGE_PARTS;
 
 fn image_part_error(
     message: &'static str,

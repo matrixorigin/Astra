@@ -3,7 +3,20 @@ use serde_json::{Value, json};
 
 use crate::cli::clipboard::ClipboardImage;
 
-pub(crate) const MAX_DRAFT_IMAGES: usize = 4;
+pub(crate) const MAX_DRAFT_IMAGES: usize = astra_services::image_input::MAX_IMAGE_PARTS;
+
+pub(crate) fn should_submit_image_only(
+    key: crossterm::event::KeyEvent,
+    composer_is_empty: bool,
+    has_pending_images: bool,
+    has_active_view: bool,
+) -> bool {
+    key.code == crossterm::event::KeyCode::Enter
+        && key.modifiers.is_empty()
+        && composer_is_empty
+        && has_pending_images
+        && !has_active_view
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct InteractiveSubmission {
@@ -34,22 +47,28 @@ pub(crate) fn image_part(image: &ClipboardImage) -> Value {
     })
 }
 
+fn model_supports_image_input(
+    current_model: Option<&str>,
+    current_offering_id: Option<&str>,
+    catalog: &[astra_services::ModelListItemResponse],
+) -> bool {
+    let selected_model = match current_offering_id {
+        Some(offering_id) => catalog
+            .iter()
+            .find(|model| model.offering_id == offering_id),
+        None => current_model.and_then(|name| catalog.iter().find(|model| model.name == name)),
+    };
+    selected_model.is_some_and(|model| model.supports_image_input)
+}
+
 pub(crate) async fn attach_clipboard_image(
     pending_parts: &mut Vec<Value>,
     current_model: Option<&str>,
+    current_offering_id: Option<&str>,
     catalog: &[astra_services::ModelListItemResponse],
 ) -> Result<String, String> {
     let model_name = current_model.unwrap_or("default");
-    let supports_images = match current_model {
-        Some(name) => catalog
-            .iter()
-            .find(|model| model.name == name)
-            .is_some_and(|model| model.supports_image_input),
-        None => catalog
-            .iter()
-            .find(|model| model.is_active)
-            .is_some_and(|model| model.supports_image_input),
-    };
+    let supports_images = model_supports_image_input(current_model, current_offering_id, catalog);
     if !supports_images {
         return Err(unsupported_image_model_message(model_name, catalog));
     }
@@ -171,5 +190,65 @@ mod tests {
         let label = image_label(0, &image(0));
         assert_eq!(label, "[Image #1 · image/png · 3 B]");
         assert!(!label.contains("base64"), "{label}");
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    fn catalog_model(
+        name: &str,
+        offering_id: &str,
+        supports_image_input: bool,
+    ) -> astra_services::ModelListItemResponse {
+        astra_services::ModelListItemResponse {
+            supports_image_input,
+            supported_reasoning_efforts: None,
+            thinking_protocol: None,
+            offering_id: offering_id.into(),
+            access_id: "genesis".into(),
+            access_kind: astra_services::ModelAccessKind::AstraCloud,
+            access_label: "Genesis".into(),
+            execution_placement: astra_services::ModelExecutionPlacement::Server,
+            name: name.into(),
+            provider: "openai".into(),
+            description: None,
+            is_active: true,
+            context_window: 128_000,
+            max_completion_tokens: None,
+            architecture: None,
+            thinking_capability: None,
+            pricing: None,
+        }
+    }
+
+    #[test]
+    fn offering_id_controls_default_and_effort_image_capability() {
+        let catalog = vec![
+            catalog_model("text-first", "offer-text", false),
+            catalog_model("vision-second", "offer-vision", true),
+        ];
+        assert!(model_supports_image_input(
+            Some("vision-second:max"),
+            Some("offer-vision"),
+            &catalog
+        ));
+        assert!(model_supports_image_input(
+            Some("default"),
+            Some("offer-vision"),
+            &catalog
+        ));
+        assert!(!model_supports_image_input(None, None, &catalog));
+    }
+
+    #[test]
+    fn image_only_enter_yields_to_an_active_picker() {
+        let enter = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        assert!(!should_submit_image_only(enter, true, true, true));
+        assert!(should_submit_image_only(enter, true, true, false));
     }
 }

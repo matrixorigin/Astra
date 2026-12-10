@@ -558,7 +558,7 @@ pub(crate) struct ChatTurnParams<'a> {
     pub(crate) auth_owner: Option<crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
     pub(crate) message: &'a str,
     /// Optional provider-compatible image content parts for this user turn.
-    pub(crate) parts: &'a [serde_json::Value],
+    pub(crate) parts: Vec<serde_json::Value>,
     /// Raw user intent captured before CLI prompt wrapping/runtime scaffolding.
     /// Runtime decision judges read this, not the prompt-facing `message`.
     pub(crate) user_intent: &'a str,
@@ -809,7 +809,7 @@ impl<'a> ChatTurnParams<'a> {
             token,
             auth_owner: ctx.auth_owner.clone(),
             message: ctx.message,
-            parts: &[],
+            parts: Vec::new(),
             user_intent: ctx.message,
             input_runtime_required_texts: &[],
             input_runtime_volatile_texts: &[],
