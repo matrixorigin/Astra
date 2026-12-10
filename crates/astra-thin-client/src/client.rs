@@ -741,6 +741,7 @@ impl ThinClient {
         let resp = self
             .http
             .post(url)
+            .timeout(authed_text_request_timeout())
             .header(header::CONTENT_TYPE, "application/json")
             .json(body)
             .send()
@@ -2053,6 +2054,7 @@ impl ThinClient {
         &self,
         token: &str,
         session_id: &str,
+        include_capacity: bool,
     ) -> Result<
         impl Stream<Item = Result<StreamEvent, ThinClientError>> + Send + 'static,
         ThinClientError,
@@ -2062,6 +2064,7 @@ impl ThinClient {
             .http_stream
             .get(url)
             .headers(self.auth_headers_for(Some(token)).await?)
+            .query(&[("include_capacity", include_capacity)])
             .send()
             .await?;
         if !response.status().is_success() {

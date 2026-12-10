@@ -70,6 +70,12 @@ impl Binding {
         session_profile_name(&self.session)
     }
 
+    /// Identity already captured when this process bound the native session.
+    /// Sending a request still validates the generation against the store.
+    pub(crate) fn bound_account_id(&self) -> &str {
+        &self.session.astra_user_id
+    }
+
     fn check_identity(
         &self,
         current: native::NativeSession,
@@ -86,6 +92,12 @@ impl Binding {
     /// Local identity binding does not require a usable access token.
     pub(crate) fn account_id(&self) -> Result<String, String> {
         Ok(self.check_identity(self.store.current()?)?.astra_user_id)
+    }
+
+    pub(crate) fn try_account_id(&self) -> Result<String, native::CredentialFailure> {
+        self.check_identity(self.store.try_current()?)
+            .map(|session| session.astra_user_id)
+            .map_err(|_| native::CredentialFailure::AccountChanged)
     }
 
     pub(crate) fn snapshot(&self) -> Result<native::NativeSession, String> {
@@ -121,10 +133,34 @@ impl Binding {
         &self,
         rejected: Option<&str>,
     ) -> Result<String, native::CredentialFailure> {
-        let credential = self
-            .store
-            .credential_with_rejected_token("astra", Some(&self.session.generation), rejected)
-            .await?;
+        self.access_token_with_rotation_wait(rejected, true).await
+    }
+
+    pub(crate) async fn try_access_token_with_rejected(
+        &self,
+        rejected: Option<&str>,
+    ) -> Result<String, native::CredentialFailure> {
+        self.access_token_with_rotation_wait(rejected, false).await
+    }
+
+    async fn access_token_with_rotation_wait(
+        &self,
+        rejected: Option<&str>,
+        wait: bool,
+    ) -> Result<String, native::CredentialFailure> {
+        let credential = if wait {
+            self.store
+                .credential_with_rejected_token("astra", Some(&self.session.generation), rejected)
+                .await?
+        } else {
+            self.store
+                .try_credential_with_rejected_token(
+                    "astra",
+                    Some(&self.session.generation),
+                    rejected,
+                )
+                .await?
+        };
         if credential.endpoint != self.session.environment.astra_url
             || credential.subject != self.session.subject
             || credential.environment != self.session.environment.key()

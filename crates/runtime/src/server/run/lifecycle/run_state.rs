@@ -253,6 +253,16 @@ pub fn durable_run_owner_lease_is_live(run: &DurableRunRecord) -> bool {
     )
 }
 
+/// Match the Run-side admission fence, including a terminal Run whose
+/// executor still owns a live lease. Admission remains authoritative.
+pub(crate) fn durable_run_occupies_session(run: &DurableRunRecord) -> bool {
+    durable_run_status_blocks_session(&run.status, run.waiting_for.as_deref())
+        || owner_lease_fields_are_live(
+            run.owner_pod_id.as_deref(),
+            run.owner_lease_expires_at.as_deref(),
+        )
+}
+
 fn durable_execution_fields_are_live(
     status: &str,
     waiting_for: Option<&str>,

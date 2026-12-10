@@ -31,29 +31,22 @@ pub(crate) fn should_retry_after_auth_refresh(failure: &crate::TurnFailure) -> b
             })
 }
 
-pub(crate) async fn prepare_auth_refresh_retry(
-    api: &astra_thin_client::ThinClient,
+pub(crate) fn prepare_auth_refresh_retry(
     owner: Option<&crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
-    admitted_token: &str,
     failure: &crate::TurnFailure,
-    ui: &mut dyn crate::cli::ui_adapter::ReplUiAdapter,
-) -> Option<String> {
-    if !should_retry_after_auth_refresh(failure) {
+) -> Option<session_runtime::AdmittedAuth> {
+    if !(should_retry_after_auth_refresh(failure)
+        || super::turn_retry::can_refresh_rejected_server_auth(failure))
+    {
         return None;
     }
 
     // Only the credential that entered this turn may authorize a refresh.
     // In particular, an environment bearer must never refresh a saved profile.
-    let owner = owner.filter(|owner| owner.is_current())?;
-    ui.show_warning("  Token expired, attempting refresh…");
-    let new_token = session_runtime::AdmittedAuth::Owner(owner.clone())
-        .access_token(api, Some(admitted_token))
-        .await?;
-    ui.show_info(&format!(
-        "  {} Token refreshed, retrying…",
-        crate::cli::theme::icon_ok()
-    ));
-    Some(new_token)
+    owner
+        .filter(|owner| owner.is_current())
+        .cloned()
+        .map(session_runtime::AdmittedAuth::Owner)
 }
 
 #[cfg(test)]
@@ -120,22 +113,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn prepare_auth_refresh_retry_returns_none_for_non_auth_failure() {
-        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
-        let failure = crate::TurnFailure {
-            error: "rate limited".into(),
-            partial: crate::PartialTurnData::default(),
-        };
-        let mut ui = crate::tests::TestUi::default();
-
-        let token = prepare_auth_refresh_retry(&api, None, "old-access", &failure, &mut ui).await;
-
-        assert!(token.is_none());
-        assert!(ui.warnings.is_empty());
-        assert!(ui.infos.is_empty());
-    }
-
     #[serial_test::serial]
     #[tokio::test]
     async fn environment_bearer_preflight_401_never_refreshes_a_profile() {
@@ -182,13 +159,9 @@ mod tests {
                 ..Default::default()
             },
         };
-        let mut ui = crate::tests::TestUi::default();
-        assert!(
-            prepare_auth_refresh_retry(&api, None, "environment-token", &failure, &mut ui)
-                .await
-                .is_none()
-        );
-        assert!(ui.warnings.is_empty());
+        let owner =
+            session_runtime::capture_admitted_auth_owner(&api, None, "environment-token").await;
+        assert!(prepare_auth_refresh_retry(owner.as_ref(), &failure).is_none());
         server.verify().await;
     }
 
@@ -244,10 +217,10 @@ mod tests {
             let mut failure = super::session_runtime::model_catalog_turn_failure(error, None);
             // Recovery follows source-authored metadata, not the display wording.
             failure.error = "translated authentication message".into();
-            let mut ui = crate::tests::TestUi::default();
-            let token =
-                prepare_auth_refresh_retry(&api, owner.as_ref(), "old-access", &failure, &mut ui)
-                    .await;
+            let token = match prepare_auth_refresh_retry(owner.as_ref(), &failure) {
+                Some(auth) => auth.access_token(&api, Some("old-access")).await,
+                None => None,
+            };
             assert_eq!(
                 token.as_deref(),
                 if status == 401 {
@@ -256,7 +229,6 @@ mod tests {
                     None
                 }
             );
-            assert_eq!(ui.warnings.is_empty(), status != 401);
         }
     }
 }

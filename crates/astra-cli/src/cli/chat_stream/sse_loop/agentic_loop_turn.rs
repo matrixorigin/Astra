@@ -1582,11 +1582,12 @@ async fn chat_turn_post_payload_after_prepare(
                     "turn cancelled before Server admission dispatch".into(),
                 ));
             }
-            if attached_session_cursor.is_some_and(|(_, owner)| !owner.is_current())
-                || client_action_id.is_some() && auth_owner.is_none_or(|owner| !owner.is_current())
+            if auth_owner.is_some_and(|owner| !owner.is_current())
+                || attached_session_cursor.is_some_and(|(_, owner)| !owner.is_current())
+                || client_action_id.is_some() && auth_owner.is_none()
             {
                 return Err(astra_thin_client::ThinClientError::InvalidInput(
-                    "Server attachment account changed before dispatch; restore the session again"
+                    "Account or session attachment changed before dispatch; message was not sent"
                         .into(),
                 ));
             }

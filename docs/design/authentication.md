@@ -568,6 +568,15 @@ Confirmed refresh rotations within that binding remain usable. Changing the
 ambient default profile does not change an in-flight owner. Logout, account or
 native generation changes, and unrecognized credential replacement fail closed;
 an environment bearer cannot borrow a stored profile's refresh authority.
+The legacy credential profile also binds a login to a local generation: login
+creates a new value, refresh preserves it, and logout removes it. Processes
+sharing the credential file can therefore follow a completed rotation without
+following a replacement login for the same account. For an existing profile
+without a generation, the initial credential pair supplies its identity until
+the first successful refresh saves the generation; no separate migration write
+is needed. The credential file remains trusted local authentication state;
+writers must use the login, refresh and logout operations to maintain this
+invariant. The generation is not an independently verified server identity.
 Bearer resolution and exact cancellation share one absolute cleanup deadline.
 Only `execution_settled: true` confirms execution settlement; a terminal status
 alone does not release an uncertain local execution lease. Internal transport
