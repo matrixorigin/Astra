@@ -136,8 +136,6 @@ async fn run_clipboard_candidate(
     }
 }
 
-pub(crate) const MAX_CLIPBOARD_IMAGE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_CLIPBOARD_OUTPUT_BYTES: usize = MAX_CLIPBOARD_IMAGE_BYTES * 2 + 64 * 1024;
 const IMAGE_CLIPBOARD_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,13 +161,15 @@ struct ClipboardImageCommand {
 /// bounded stdout and a hard deadline, and is killed/reaped on every early
 /// return that can leave a live child behind.
 pub(crate) async fn read_clipboard_image_async() -> Result<ClipboardImage, String> {
+    let max_image_bytes = astra_services::image_input::max_image_bytes()?;
+    let max_output_bytes = max_image_bytes.saturating_mul(2).saturating_add(64 * 1024);
     let mut attempts = Vec::new();
     for candidate in clipboard_image_commands() {
         let result = run_clipboard_output_candidate(
             candidate.program,
             &candidate.args,
             IMAGE_CLIPBOARD_ATTEMPT_TIMEOUT,
-            MAX_CLIPBOARD_OUTPUT_BYTES,
+            max_output_bytes,
         )
         .await
         .and_then(|output| match candidate.output_kind {
@@ -372,9 +372,16 @@ fn parse_base64_image_output(output: &[u8]) -> Result<ClipboardImage, String> {
 }
 
 fn decode_supported_image(bytes: Vec<u8>) -> Result<ClipboardImage, String> {
-    if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+    decode_supported_image_with_limit(bytes, astra_services::image_input::max_image_bytes()?)
+}
+
+fn decode_supported_image_with_limit(
+    bytes: Vec<u8>,
+    max_image_bytes: usize,
+) -> Result<ClipboardImage, String> {
+    if bytes.len() > max_image_bytes {
         return Err(format!(
-            "image is {} bytes; maximum is {MAX_CLIPBOARD_IMAGE_BYTES} bytes",
+            "image is {} bytes; maximum is {max_image_bytes} bytes",
             bytes.len()
         ));
     }
@@ -395,7 +402,7 @@ fn decode_supported_image(bytes: Vec<u8>) -> Result<ClipboardImage, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_CLIPBOARD_IMAGE_BYTES, decode_supported_image, parse_base64_image_output,
+        decode_supported_image, decode_supported_image_with_limit, parse_base64_image_output,
         parse_macos_image_output, run_clipboard_candidate, run_clipboard_output_candidate,
     };
 
@@ -460,13 +467,15 @@ mod tests {
 
     #[test]
     fn decoded_image_size_limit_is_exact() {
+        const TEST_LIMIT: usize = 1024;
+
         let mut at_limit = b"\x89PNG\r\n\x1a\n".to_vec();
-        at_limit.resize(MAX_CLIPBOARD_IMAGE_BYTES, 0);
-        assert!(decode_supported_image(at_limit).is_ok());
+        at_limit.resize(TEST_LIMIT, 0);
+        assert!(decode_supported_image_with_limit(at_limit, TEST_LIMIT).is_ok());
 
         let mut over_limit = b"\x89PNG\r\n\x1a\n".to_vec();
-        over_limit.resize(MAX_CLIPBOARD_IMAGE_BYTES + 1, 0);
-        let error = decode_supported_image(over_limit).unwrap_err();
+        over_limit.resize(TEST_LIMIT + 1, 0);
+        let error = decode_supported_image_with_limit(over_limit, TEST_LIMIT).unwrap_err();
         assert!(error.contains("maximum"), "{error}");
     }
 

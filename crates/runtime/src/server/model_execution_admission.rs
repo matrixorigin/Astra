@@ -12,7 +12,6 @@ use axum::{Json, http::StatusCode};
 use crate::error_response_coded;
 
 const MAX_IMAGE_PARTS: usize = 4;
-const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
 fn image_part_error(
     message: &'static str,
@@ -23,6 +22,7 @@ fn image_part_error(
 
 fn normalized_image_part(
     part: &serde_json::Value,
+    max_image_bytes: usize,
 ) -> Result<serde_json::Value, (StatusCode, Json<ErrorResponse>)> {
     use base64::Engine as _;
 
@@ -65,9 +65,13 @@ fn normalized_image_part(
         })
         .ok_or_else(|| image_part_error("unsupported image media type", "invalid_image_part"))?;
     // Bound the encoded input before allocating a decoded image buffer.
-    if payload.is_empty() || payload.len() > (MAX_IMAGE_BYTES.div_ceil(3) * 4) + 4 {
+    let max_encoded_bytes = max_image_bytes
+        .div_ceil(3)
+        .saturating_mul(4)
+        .saturating_add(4);
+    if payload.is_empty() || payload.len() > max_encoded_bytes {
         return Err(image_part_error(
-            "image exceeds the 4 MiB limit",
+            "image exceeds the configured size limit",
             "image_too_large",
         ));
     }
@@ -80,9 +84,9 @@ fn normalized_image_part(
             "invalid_image_part",
         ));
     }
-    if bytes.len() > MAX_IMAGE_BYTES {
+    if bytes.len() > max_image_bytes {
         return Err(image_part_error(
-            "image exceeds the 4 MiB limit",
+            "image exceeds the configured size limit",
             "image_too_large",
         ));
     }
@@ -102,7 +106,15 @@ pub(crate) fn initial_user_content(
     let mut images = parts
         .iter()
         .filter(|part| part.get("type").and_then(serde_json::Value::as_str) == Some("image_url"))
-        .map(normalized_image_part)
+        .map(|part| {
+            let max_image_bytes = astra_services::image_input::max_image_bytes().map_err(|_| {
+                image_part_error(
+                    "ASTRA_IMAGE_MAX_BYTES must be a positive integer number of bytes",
+                    "invalid_image_limit",
+                )
+            })?;
+            normalized_image_part(part, max_image_bytes)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     if images.is_empty() {
         return Ok(serde_json::Value::String(message.to_owned()));
@@ -129,7 +141,7 @@ pub(crate) fn initial_user_content(
 
 #[cfg(test)]
 mod image_part_tests {
-    use super::initial_user_content;
+    use super::{initial_user_content, normalized_image_part};
     use base64::Engine as _;
     use serde_json::json;
 
@@ -192,6 +204,22 @@ mod image_part_tests {
         let content = initial_user_content("", &[image()], Some(&execution(true))).unwrap();
         assert_eq!(content.as_array().unwrap().len(), 1);
         assert_eq!(content[0]["type"], "image_url");
+    }
+
+    #[test]
+    fn configured_image_size_limit_is_enforced() {
+        let part = json!({
+            "type": "image_url",
+            "image_url": {
+                "url": format!(
+                    "data:image/png;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode([1, 2, 3])
+                )
+            }
+        });
+        assert!(normalized_image_part(&part, 3).is_ok());
+        let error = normalized_image_part(&part, 2).unwrap_err();
+        assert_eq!(error.1.0.error_code.as_deref(), Some("image_too_large"));
     }
 
     #[test]
