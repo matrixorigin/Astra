@@ -35,7 +35,11 @@ pub(super) async fn build_runtime_wiring(
     ));
     let matrix_rt = Arc::new(
         crate::matrix_cloud_runtime::MatrixCloudRuntime::attach(shared_pool.clone(), "default")
-            .with_encryptor(Arc::clone(run_encryptor), memoria_port),
+            .with_encryptor(
+                Arc::clone(run_encryptor),
+                memoria_port,
+                state.model_service.clone(),
+            ),
     );
     let memory_extraction_service = matrix_rt.clone_memory_extraction_service();
     let workspace_record_store = Arc::new(astra_services::DatabaseWorkspaceRecordStore::new(

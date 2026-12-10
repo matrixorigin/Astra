@@ -255,6 +255,18 @@ fn detached_reconciliation_timeout() -> std::time::Duration {
     }
 }
 const MAX_FOREGROUND_ADMISSION_RECOVERIES: u32 = 1;
+
+/// Reserve the attempts admission recovery may consume for each candidate.
+pub(crate) fn scope_for_background_candidate(
+    scope: &astra_turn_types::InferenceInvocationScope,
+    candidate: u32,
+) -> Result<astra_turn_types::InferenceInvocationScope, String> {
+    let attempt = candidate
+        .checked_mul(MAX_FOREGROUND_ADMISSION_RECOVERIES + 1)
+        .and_then(|offset| scope.logical_attempt().checked_add(offset))
+        .ok_or("background inference candidate count exceeds the supported range")?;
+    Ok(scope.with_logical_attempt(attempt))
+}
 #[cfg(not(test))]
 const PROVIDER_SETTLEMENT_RETRY_BASE: std::time::Duration = std::time::Duration::from_secs(1);
 #[cfg(not(test))]

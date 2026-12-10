@@ -53,6 +53,27 @@ pub(crate) struct SessionMemorySurfaceStatus {
     pub(crate) stable_memory_epoch: Option<u32>,
 }
 
+impl SessionMemorySurfaceStatus {
+    pub(crate) fn remote(record: Option<&SessionMemoryRecord>) -> Self {
+        Self {
+            snapshot: if record.is_some() {
+                "remote Memoria session memory"
+            } else {
+                "not available"
+            }
+            .into(),
+            snapshot_provenance: None,
+            extraction: None,
+            prompt_injection: None,
+            repository_prompt_memories: None,
+            user_preferences: None,
+            remote_sync: None,
+            last_local_refresh_at: None,
+            stable_memory_epoch: None,
+        }
+    }
+}
+
 fn confirmed_memory_purge_notice(body: &str, memory_id: &str) -> Result<String, String> {
     let receipt: serde_json::Value = serde_json::from_str(body)
         .map_err(|error| format!("Purge returned an invalid receipt: {error}"))?;
@@ -236,7 +257,7 @@ pub(crate) fn format_session_memory_response(
         if let Some(hint) = status_hint.filter(|hint| !hint.trim().is_empty()) {
             out.push_str(&format!("\n\n{hint}"));
         } else {
-            out.push_str("\n\nNo session memory yet. Astra extracts it when the session is finalized; ask Astra to save important details earlier.");
+            out.push_str("\n\nNo current-session snapshot is available. It may not have been created or may have been cleaned up; use /memory search to find saved memories.");
         }
         return out;
     }
@@ -468,7 +489,7 @@ fn select_session_memory_record(
     payload: &serde_json::Value,
     session_id: &str,
 ) -> Option<SessionMemoryRecord> {
-    payload
+    let memories = payload
         .get("memories")
         .and_then(serde_json::Value::as_array)
         .or_else(|| payload.as_array())
@@ -480,20 +501,19 @@ fn select_session_memory_record(
             )
             .ok()
         })
-        .find_map(|memory| {
-            let summary = prompts::memory_proto::MemoryEntry::parse(&memory.content)
-                .map(|entry| entry.compact_view().trim().to_string())
-                .filter(|summary| !summary.is_empty());
-            astra_runtime::session_memory::runner::decode_session_memory_entry(
-                &memory.content,
-                session_id,
-            )
-            .map(|body| SessionMemoryRecord {
-                memory_id: memory.memory_id,
-                summary,
-                body,
-            })
-        })
+        .collect::<Vec<_>>();
+    let (memory, snapshot) =
+        astra_runtime::session_memory::runner::select_latest_session_memory_snapshot(
+            &memories, session_id,
+        )?;
+    let summary = prompts::memory_proto::MemoryEntry::parse(&memory.content)
+        .map(|entry| entry.compact_view().trim().to_string())
+        .filter(|summary| !summary.is_empty());
+    Some(SessionMemoryRecord {
+        memory_id: memory.memory_id.clone(),
+        summary,
+        body: snapshot.to_markdown(),
+    })
 }
 
 fn parse_session_memory_status_hint_from_journal_text(
@@ -629,31 +649,14 @@ pub(crate) fn latest_session_memory_status_hint(
     parse_session_memory_status_hint_from_journal_text(&journal)
 }
 
-pub(crate) async fn load_current_session_memory(
-    api: &astra_thin_client::ThinClient,
-    token: &str,
-    session_id: &str,
-) -> Result<Option<SessionMemoryRecord>, String> {
-    if let Some(record) = load_local_session_memory(session_id) {
-        return Ok(Some(record));
-    }
-
-    match load_remote_session_memory(api, token, session_id).await {
-        Ok(record) => Ok(record.or_else(|| load_local_session_memory(session_id))),
-        Err(error) => load_local_session_memory(session_id).map(Some).ok_or(error),
-    }
-}
-
-/// Load only the remote session snapshot. Callers that can use a local
-/// artifact without authentication should check it before entering this
-/// network path; the CLI wrapper above still reconciles a concurrent local
-/// write after a remote attempt.
+/// Load the selected account's authoritative remote Session snapshot.
 pub(crate) async fn load_remote_session_memory(
     api: &astra_thin_client::ThinClient,
     token: &str,
     session_id: &str,
 ) -> Result<Option<SessionMemoryRecord>, String> {
     const SESSION_MEMORY_TOP_K: usize = 64;
+    const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
     let typed_payload = serde_json::json!({
         "query": astra_runtime::session_memory::runner::SESSION_MEMORY_PREFIX,
         "top_k": SESSION_MEMORY_TOP_K,
@@ -661,24 +664,38 @@ pub(crate) async fn load_remote_session_memory(
         "session_scope": "only",
         "memory_types": [astra_runtime::session_memory::runner::SESSION_MEMORY_MEMORIA_TYPE],
     });
-    let response = api
-        .post_memory_retrieve_json(token, &typed_payload)
-        .await
-        .map_err(|error| format!("memory retrieve failed: {}", map_thin_err(error)))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|error| format!("memory retrieve read failed: {error}"))?;
-    if !status.is_success() {
-        return Err(format!(
-            "memory retrieve failed: {}",
-            crate::cli::cli_config::cli_utils::read_api_error(status.as_u16(), &body)
-        ));
-    }
-    let payload = serde_json::from_str(&body)
-        .map_err(|error| format!("memory retrieve parse failed: {error}"))?;
-    Ok(select_session_memory_record(&payload, session_id))
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut response = api
+            .post_memory_retrieve_json(token, &typed_payload)
+            .await
+            .map_err(|error| format!("memory retrieve failed: {}", map_thin_err(error)))?;
+        let status = response.status();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| format!("memory retrieve read failed: {error}"))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                return Err("Session memory response exceeds 4 MiB.".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if !status.is_success() {
+            return Err(format!(
+                "memory retrieve failed: {}",
+                crate::cli::cli_config::cli_utils::read_api_error(
+                    status.as_u16(),
+                    &String::from_utf8_lossy(&bytes),
+                )
+            ));
+        }
+        let payload = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("memory retrieve parse failed: {error}"))?;
+        Ok(select_session_memory_record(&payload, session_id))
+    })
+    .await
+    .map_err(|_| "Session memory retrieval timed out.".to_string())?
 }
 
 pub(crate) fn load_local_session_memory(session_id: &str) -> Option<SessionMemoryRecord> {
@@ -756,15 +773,17 @@ pub(crate) async fn load_current_session_memory_body_with_profile(
     profile: Option<&str>,
     session_id: &str,
 ) -> Option<String> {
-    if let Some(record) = load_local_session_memory(session_id) {
-        return Some(record.body);
-    }
-    let token = session_runtime::fresh_access_token(api, profile).await?;
-    load_current_session_memory(api, &token, session_id)
-        .await
-        .ok()
-        .flatten()
-        .map(|record| record.body)
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let token = session_runtime::fresh_access_token(api, profile).await?;
+        load_remote_session_memory(api, &token, session_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|record| record.body)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Extract a `## SectionName` block from a markdown string.
@@ -1044,8 +1063,8 @@ pub(crate) fn memory_health_lines(body: &str) -> Result<Vec<String>, String> {
 mod tests {
     use super::{
         SessionMemorySurfaceStatus, confirmed_memory_purge_notice, extract_md_section,
-        format_session_memory_response, load_current_session_memory, load_local_session_memory,
-        memory_health_lines, memory_result_id, parse_session_memory_status_hint_from_journal_text,
+        format_session_memory_response, load_local_session_memory, memory_health_lines,
+        memory_result_id, parse_session_memory_status_hint_from_journal_text,
         sanitize_md_section_content, select_session_memory_record,
         session_memory_headline_from_body,
     };
@@ -1104,6 +1123,27 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn remote_session_memory_rejects_oversized_response() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/memory/retrieve"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 4 * 1024 * 1024 + 1]),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let error = super::load_remote_session_memory(&api, "token", "session")
+            .await
+            .unwrap_err();
+        assert!(error.contains("exceeds 4 MiB"));
+    }
+
     #[test]
     fn visible_memory_output_hides_session_records_and_preserves_full_ids() {
         use serde_json::json;
@@ -1147,7 +1187,11 @@ mod tests {
     #[test]
     fn session_memory_response_preserves_populated_sections_and_hides_templates() {
         let cases = [
-            ("", vec!["No session memory yet."], vec![]),
+            (
+                "",
+                vec!["No current-session snapshot is available."],
+                vec![],
+            ),
             (
                 "## L0 Critical\n- Goal: fix auth module\n",
                 vec!["fix auth module"],
@@ -1317,6 +1361,40 @@ mod tests {
     }
 
     #[test]
+    fn session_memory_selects_newest_matching_snapshot_regardless_of_order() {
+        use astra_runtime::session_memory::runner::{SessionMemorySnapshot, SessionNarrative};
+        let memory = |id: &str, row_session: &str, turn: u32, state: &str| {
+            let snapshot = SessionMemorySnapshot {
+                schema_version: 2,
+                session_id: "sess-1".into(),
+                updated_turn: turn,
+                facts: Default::default(),
+                narrative: SessionNarrative {
+                    current_state: vec![state.into()],
+                    ..Default::default()
+                },
+            };
+            let detail = serde_json::to_string(&snapshot).unwrap();
+            serde_json::json!({
+                "memory_id": id,
+                "memory_type": "working",
+                "session_id": row_session,
+                "content": astra_prompts::memory_proto::MemoryEntry::new_layered(
+                    "session", "active", state, None, Some(&detail)
+                ).encode(),
+            })
+        };
+        let payload = serde_json::json!({"memories":[
+            memory("older", "sess-1", 2, "old state"),
+            memory("foreign", "sess-other", 99, "wrong session"),
+            memory("latest", "sess-1", 3, "current state")
+        ]});
+        let record = select_session_memory_record(&payload, "sess-1").unwrap();
+        assert_eq!(record.memory_id, "latest");
+        assert!(record.body.contains("current state"));
+    }
+
+    #[test]
     fn parse_session_memory_status_hint_prefers_error_detail() {
         let journal = r#"
 {"type":"session_memory_extraction","turn":7,"metadata":{"outcome":"skipped","reason":"in_flight"}}
@@ -1369,14 +1447,14 @@ mod tests {
                 .expect("clock")
                 .as_nanos()
         );
-        let path = astra_services::local_session_artifact_store()
+        let artifact_path = astra_services::local_session_artifact_store()
             .session_path(&session_id, "session-memory.md")
             .expect("session path");
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = artifact_path.parent() {
             std::fs::create_dir_all(parent).expect("create session dir");
         }
         std::fs::write(
-            &path,
+            &artifact_path,
             "# Session Memory\n\n## Current State\nSummarized locally before remote persistence.\n",
         )
         .expect("write session memory");
@@ -1388,11 +1466,13 @@ mod tests {
         }));
         assert!(record.body.contains("# Session Memory"));
 
-        std::fs::remove_file(&path).expect("remove session memory");
+        std::fs::remove_file(&artifact_path).expect("remove session memory");
     }
 
     #[tokio::test]
-    async fn load_current_session_memory_prefers_local_artifact() {
+    async fn remote_session_memory_ignores_a_stale_local_artifact() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
         let session_id = format!(
             "sess-local-first-{}",
             std::time::SystemTime::now()
@@ -1400,42 +1480,45 @@ mod tests {
                 .expect("clock")
                 .as_nanos()
         );
-        let path = astra_services::local_session_artifact_store()
+        let artifact_path = astra_services::local_session_artifact_store()
             .session_path(&session_id, "session-memory.md")
             .expect("session path");
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = artifact_path.parent() {
             std::fs::create_dir_all(parent).expect("create session dir");
         }
         std::fs::write(
-            &path,
-            "# Session Memory\n\n## Current State\nPrefer the local session-memory artifact for the current session.\n",
+            &artifact_path,
+            "# Session Memory\n\n## Current State\nOld local state.\n",
         )
         .expect("write session memory");
 
-        let api =
-            astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).expect("thin client");
-        let record = load_current_session_memory(&api, "", &session_id)
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/memory/retrieve"))
+            .and(header("authorization", "Bearer selected-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "memories": [{
+                    "memory_id": "remote-current",
+                    "memory_type": "working",
+                    "session_id": session_id,
+                    "content": astra_runtime::session_memory::runner::encode_session_memory_entry(
+                        &session_id, "## Current State\n- Current remote state\n"
+                    )
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let record = super::load_remote_session_memory(&api, "selected-token", &session_id)
             .await
             .expect("load session memory")
             .expect("record");
-        assert_eq!(record.memory_id, "local-session-memory");
-        assert!(
-            record
-                .body
-                .contains("Prefer the local session-memory artifact")
-        );
-        assert!(
-            super::load_current_session_memory_body_with_profile(
-                &api,
-                Some("profile-without-credentials"),
-                &session_id,
-            )
-            .await
-            .unwrap()
-            .contains("Prefer the local session-memory artifact")
-        );
+        assert_eq!(record.memory_id, "remote-current");
+        assert!(record.body.contains("Current remote state"));
+        assert!(!record.body.contains("Old local state"));
 
-        std::fs::remove_file(&path).expect("remove session memory");
+        std::fs::remove_file(&artifact_path).expect("remove session memory");
     }
 
     // ── /memory subcommand contracts ──

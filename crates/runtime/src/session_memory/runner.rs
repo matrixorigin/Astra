@@ -114,16 +114,6 @@ pub struct SessionMemorySnapshot {
     pub narrative: SessionNarrative,
 }
 
-/// Prompt-facing current-session snapshot with its real freshness boundary.
-/// `updated_turn` is optional only for a local artifact whose metadata is
-/// missing; callers must not replace an unknown snapshot turn with the current
-/// turn, because that would make stale state appear freshly verified.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoadedSessionMemory {
-    pub content: String,
-    pub updated_turn: Option<u32>,
-}
-
 fn default_stable_memory_epoch() -> u32 {
     1
 }
@@ -282,7 +272,7 @@ impl SessionMemorySnapshot {
         )
     }
 
-    fn to_markdown(&self) -> String {
+    pub fn to_markdown(&self) -> String {
         let files_from_facts = self
             .facts
             .active_files
@@ -341,7 +331,6 @@ pub(crate) enum ExtractionArtifacts {
     Persisted {
         bytes_written: u64,
         store_attempt: u32,
-        content: String,
         selector_model: String,
         failed_candidates: Vec<LlmCandidateFailure>,
         cleanup_error_reason: Option<SessionMemoryExtractionErrorReason>,
@@ -382,7 +371,6 @@ struct StoreSessionMemoryFailure {
 struct StoredSessionMemory {
     bytes_written: u64,
     attempt: u32,
-    content: String,
     cleanup_error_reason: Option<SessionMemoryExtractionErrorReason>,
 }
 
@@ -446,7 +434,12 @@ pub(crate) async fn run_extraction<C: MemoryInferencePort>(
         if remaining.is_zero() {
             break;
         }
-        let candidate_scope = inference_scope.with_logical_attempt(logical_attempt);
+        let Ok(candidate_scope) = crate::turn::llm::durable::scope_for_background_candidate(
+            inference_scope,
+            logical_attempt,
+        ) else {
+            break;
+        };
         let attempt = tokio::time::timeout(
             remaining,
             update_memory_with_llm(
@@ -504,7 +497,6 @@ pub(crate) async fn run_extraction<C: MemoryInferencePort>(
                         return ExtractionArtifacts::Persisted {
                             bytes_written: stored.bytes_written,
                             store_attempt: stored.attempt,
-                            content: stored.content,
                             selector_model: client.model_name().to_string(),
                             failed_candidates,
                             cleanup_error_reason: stored.cleanup_error_reason,
@@ -567,8 +559,8 @@ fn session_memory_extraction_messages(messages: &[Value]) -> Vec<Value> {
                     && msg.get("role").and_then(Value::as_str) != Some("system")
             })
             .collect::<Vec<_>>();
-    // The standard projection keeps only recent messages and removes summary
-    // markers. Carry the last canonical summary separately as evidence.
+    // Prompt sanitation removes summary markers. Keep the last canonical
+    // summary separately as historical evidence.
     if let Some(summary) = summary {
         filtered.insert(
             0,
@@ -578,10 +570,10 @@ fn session_memory_extraction_messages(messages: &[Value]) -> Vec<Value> {
     filtered
 }
 
-/// Store only the prompt-facing evidence needed to reconstruct this extraction
-/// after a restart, not another copy of the canonical conversation.
-pub(crate) fn durable_extraction_messages(messages: &[Value]) -> Vec<Value> {
-    astra_turn_core::cloud_session_memory_extract::bounded_extraction_messages(
+/// Read bounded batches from the canonical conversation without copying it
+/// into the durable work record.
+pub(crate) fn durable_extraction_batches(messages: &[Value]) -> Vec<Vec<Value>> {
+    astra_turn_core::cloud_session_memory_extract::extraction_batches(
         &session_memory_extraction_messages(messages),
     )
 }
@@ -610,35 +602,16 @@ pub fn canonicalize_session_memory_markdown(
         .to_markdown()
 }
 
-pub async fn load_current_session_memory(
+#[cfg(test)]
+async fn load_current_session_memory(
     memoria: &dyn MemoriaPort,
     session_id: &str,
 ) -> Option<String> {
-    load_current_session_memory_with_freshness(memoria, session_id)
-        .await
-        .map(|loaded| loaded.content)
-}
-
-pub async fn load_current_session_memory_with_freshness(
-    memoria: &dyn MemoriaPort,
-    session_id: &str,
-) -> Option<LoadedSessionMemory> {
-    load_current_session_memory_checked(memoria, session_id)
+    load_current_session_memory_snapshot(memoria, session_id)
         .await
         .ok()
         .flatten()
-}
-
-pub(crate) async fn load_current_session_memory_checked(
-    memoria: &dyn MemoriaPort,
-    session_id: &str,
-) -> Result<Option<LoadedSessionMemory>, astra_memoria::MemoriaOperationError> {
-    Ok(load_current_session_memory_snapshot(memoria, session_id)
-        .await?
-        .map(|snapshot| LoadedSessionMemory {
-            content: snapshot.to_markdown(),
-            updated_turn: Some(snapshot.updated_turn),
-        }))
+        .map(|snapshot| snapshot.to_markdown())
 }
 
 /// Preserve read failures for destructive consumers. Optional context callers
@@ -663,7 +636,8 @@ pub(crate) async fn load_current_session_memory_snapshot(
         )
         .await
     {
-        Ok(memories) => Ok(select_latest_session_memory_snapshot(&memories, session_id)),
+        Ok(memories) => Ok(select_latest_session_memory_snapshot(&memories, session_id)
+            .map(|(_, snapshot)| snapshot)),
         Err(error @ astra_memoria::MemoriaOperationError::Disabled(_)) => Err(error),
         Err(error @ astra_memoria::MemoriaOperationError::AuthorityUnavailable(_)) => {
             tracing::warn!(session_id, error = %error, "session memory admission check unavailable");
@@ -678,22 +652,6 @@ pub(crate) async fn load_current_session_memory_snapshot(
             Err(e)
         }
     }
-}
-
-pub fn load_local_session_memory_artifact(session_id: &str) -> Option<String> {
-    let session_id = session_id.trim();
-    if session_id.is_empty() {
-        return None;
-    }
-    let path = astra_services::local_session_artifact_store()
-        .session_path(session_id, "session-memory.md")
-        .ok()?;
-    let body = std::fs::read_to_string(path).ok()?;
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(trimmed.to_string())
 }
 
 pub fn load_local_session_memory_metadata(
@@ -720,122 +678,19 @@ pub fn load_local_session_memory_metadata(
     Some(metadata)
 }
 
-pub async fn load_current_session_memory_preferring_local(
-    memoria: &dyn MemoriaPort,
+pub fn select_latest_session_memory_snapshot<'a>(
+    memories: &'a [MemoriaMemory],
     session_id: &str,
-) -> Option<String> {
-    load_current_session_memory_preferring_local_with_freshness(memoria, session_id)
-        .await
-        .map(|loaded| loaded.content)
-}
-
-pub async fn load_current_session_memory_preferring_local_with_freshness(
-    memoria: &dyn MemoriaPort,
-    session_id: &str,
-) -> Option<LoadedSessionMemory> {
-    let local = load_local_session_memory_artifact(session_id);
-    let local_turn = load_local_session_memory_metadata(session_id)
-        .and_then(|metadata| metadata.last_extracted_turn);
-    let remote = load_current_session_memory_snapshot(memoria, session_id)
-        .await
-        .ok()
-        .flatten();
-
-    select_current_session_memory(local, local_turn, remote)
-}
-
-/// Interactive variant of the local-first session-memory read.
-///
-/// The local artifact is already owner/session scoped and can safely preserve
-/// continuity when the optional remote freshness check misses its interactive
-/// deadline. Background extraction and governance continue to use the
-/// unbounded-by-interactive-policy loader above.
-pub async fn load_current_session_memory_preferring_local_with_deadline(
-    memoria: &dyn MemoriaPort,
-    session_id: &str,
-    deadline: Duration,
-) -> Option<LoadedSessionMemory> {
-    let local = load_local_session_memory_artifact(session_id);
-    let local_turn = load_local_session_memory_metadata(session_id)
-        .and_then(|metadata| metadata.last_extracted_turn);
-    let remote = match tokio::time::timeout(
-        deadline,
-        load_current_session_memory_snapshot(memoria, session_id),
-    )
-    .await
-    {
-        Ok(remote) => remote.ok().flatten(),
-        Err(_) => {
-            tracing::warn!(
-                session_id = %session_id,
-                deadline_ms = deadline.as_millis(),
-                has_local_snapshot = local.is_some(),
-                "session memory freshness check exceeded its interactive budget; continuing with local context when available"
-            );
-            None
-        }
-    };
-
-    select_current_session_memory(local, local_turn, remote)
-}
-
-/// Interactive remote-only session-memory read. A missed deadline means that
-/// optional context is absent for this request; canonical conversation state
-/// remains the continuity authority.
-pub async fn load_current_session_memory_with_deadline(
-    memoria: &dyn MemoriaPort,
-    session_id: &str,
-    deadline: Duration,
-) -> Option<LoadedSessionMemory> {
-    match tokio::time::timeout(
-        deadline,
-        load_current_session_memory_with_freshness(memoria, session_id),
-    )
-    .await
-    {
-        Ok(memory) => memory,
-        Err(_) => {
-            tracing::warn!(
-                session_id = %session_id,
-                deadline_ms = deadline.as_millis(),
-                "session memory read exceeded its interactive budget; continuing without optional session context"
-            );
-            None
-        }
-    }
-}
-
-fn select_current_session_memory(
-    local: Option<String>,
-    local_turn: Option<u32>,
-    remote: Option<SessionMemorySnapshot>,
-) -> Option<LoadedSessionMemory> {
-    match (local, local_turn, remote) {
-        (Some(local), Some(local_turn), Some(remote)) if local_turn >= remote.updated_turn => {
-            Some(LoadedSessionMemory {
-                content: local,
-                updated_turn: Some(local_turn),
-            })
-        }
-        (_, _, Some(remote)) => Some(LoadedSessionMemory {
-            content: remote.to_markdown(),
-            updated_turn: Some(remote.updated_turn),
-        }),
-        (Some(local), local_turn, None) => Some(LoadedSessionMemory {
-            content: local,
-            updated_turn: local_turn,
-        }),
-        (None, _, None) => None,
-    }
-}
-
-fn select_latest_session_memory_snapshot(
-    memories: &[MemoriaMemory],
-    session_id: &str,
-) -> Option<SessionMemorySnapshot> {
-    let mut latest_active: Option<SessionMemorySnapshot> = None;
+) -> Option<(&'a MemoriaMemory, SessionMemorySnapshot)> {
+    let mut latest_active = None;
     let mut latest_key: Option<(u32, &str, &str)> = None;
     for memory in memories {
+        if memory.memory_type != SESSION_MEMORY_MEMORIA_TYPE
+            || memory.session_id.as_deref() != Some(session_id)
+            || astra_memoria::validate_memory_id(&memory.memory_id).is_err()
+        {
+            continue;
+        }
         if let Some(snapshot) = decode_session_memory_snapshot(&memory.content, session_id) {
             // Multiple pods may legitimately persist the same turn before a
             // distributed claim is available. Use a stable total order so all
@@ -847,7 +702,7 @@ fn select_latest_session_memory_snapshot(
             );
             if latest_key.is_none_or(|best| key > best) {
                 latest_key = Some(key);
-                latest_active = Some(snapshot);
+                latest_active = Some((memory, snapshot));
             }
         }
     }
@@ -1212,7 +1067,6 @@ async fn store_session_memory(
         snapshot.facts.error_state.last_error = None;
         snapshot.facts.error_state.last_error_turn = None;
     }
-    let content = snapshot.to_markdown();
     let encoded = snapshot.to_memory_entry().encode();
     let mut last_detail = None;
 
@@ -1260,7 +1114,6 @@ async fn store_session_memory(
                 return Ok(StoredSessionMemory {
                     bytes_written: encoded.len() as u64,
                     attempt,
-                    content,
                     cleanup_error_reason,
                 });
             }
@@ -1280,93 +1133,6 @@ async fn store_session_memory(
         reason: SessionMemoryExtractionErrorReason::WriteFailed,
         detail: last_detail,
     })
-}
-
-pub fn persist_local_session_memory_artifact(
-    session_id: &str,
-    content: &str,
-) -> Result<(), String> {
-    let path = astra_services::local_session_artifact_store()
-        .session_path(session_id, "session-memory.md")?;
-    let Some(parent) = path.parent() else {
-        return Err(format!(
-            "session-memory path has no parent: {}",
-            path.display()
-        ));
-    };
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("create session-memory dir {}: {error}", parent.display()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("invalid session-memory file name: {}", path.display()))?;
-    let tmp_path = path.with_file_name(format!("{file_name}.tmp"));
-    std::fs::write(&tmp_path, content)
-        .map_err(|error| format!("write session-memory tmp {}: {error}", tmp_path.display()))?;
-    if let Err(error) = std::fs::rename(&tmp_path, &path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "rename session-memory tmp {} -> {}: {error}",
-            tmp_path.display(),
-            path.display()
-        ));
-    }
-    let mut metadata = load_local_session_memory_metadata(session_id).unwrap_or_default();
-    metadata.session_id = session_id.to_string();
-    metadata.last_local_refresh_at = Some(chrono::Utc::now().to_rfc3339());
-    persist_local_session_memory_metadata(session_id, &metadata)?;
-    Ok(())
-}
-
-pub fn persist_local_session_memory_metadata(
-    session_id: &str,
-    metadata: &SessionMemoryArtifactMetadata,
-) -> Result<(), String> {
-    let path = astra_services::local_session_artifact_store()
-        .session_path(session_id, LOCAL_SESSION_MEMORY_METADATA_FILE)?;
-    let Some(parent) = path.parent() else {
-        return Err(format!(
-            "session-memory metadata path has no parent: {}",
-            path.display()
-        ));
-    };
-    std::fs::create_dir_all(parent).map_err(|error| {
-        format!(
-            "create session-memory metadata dir {}: {error}",
-            parent.display()
-        )
-    })?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            format!(
-                "invalid session-memory metadata file name: {}",
-                path.display()
-            )
-        })?;
-    let tmp_path = path.with_file_name(format!("{file_name}.tmp"));
-    let raw = serde_json::to_string_pretty(metadata).map_err(|error| {
-        format!(
-            "serialize session-memory metadata {}: {error}",
-            path.display()
-        )
-    })?;
-    std::fs::write(&tmp_path, raw).map_err(|error| {
-        format!(
-            "write session-memory metadata tmp {}: {error}",
-            tmp_path.display()
-        )
-    })?;
-    if let Err(error) = std::fs::rename(&tmp_path, &path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "rename session-memory metadata tmp {} -> {}: {error}",
-            tmp_path.display(),
-            path.display()
-        ));
-    }
-    Ok(())
 }
 
 async fn cleanup_prior_session_memory_entries(
@@ -1972,6 +1738,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fallback_candidate_has_a_separate_inference_identity() {
+        let scopes = Arc::new(Mutex::new(Vec::new()));
+        let candidates: Vec<crate::memory_hooks::MemoryInferenceClient> = vec![
+            Arc::new(DeadlineExpiredMemoryInference),
+            Arc::new(CapturingMemoryInference {
+                purposes: Arc::new(Mutex::new(Vec::new())),
+                scopes: Arc::clone(&scopes),
+                deadlines: Arc::new(Mutex::new(Vec::new())),
+            }),
+        ];
+        let memoria = Arc::new(CapturingMemoria::default()) as Arc<dyn MemoriaPort>;
+        let result = run_extraction(
+            &memoria,
+            &test_scope("fallback-identity"),
+            &sample_messages(),
+            1,
+            "",
+            &SessionFacts::default(),
+            &candidates,
+            Duration::from_secs(1),
+            512,
+        )
+        .await;
+        assert!(matches!(result, ExtractionArtifacts::Persisted { .. }));
+        assert_eq!(scopes.lock().unwrap()[0].logical_attempt(), 2);
+    }
+
+    #[tokio::test]
     async fn valid_empty_sparse_patch_is_success_and_stops_candidate_fanout() {
         let first_calls = Arc::new(AtomicUsize::new(0));
         let second_calls = Arc::new(AtomicUsize::new(0));
@@ -2182,11 +1976,9 @@ mod tests {
         facts.error_state.last_error_turn = Some(1);
         facts.blocked_tools = vec!["safe-tool".into(), "Bearer synthetic-secret".into()];
         let content = "# Session Memory\n\n## Current State\n- Prefer concise replies\n- api_key=synthetic-secret";
-        let result = store_session_memory(&memoria, "sess-1", 1, &facts, content)
+        store_session_memory(&memoria, "sess-1", 1, &facts, content)
             .await
             .unwrap();
-        assert!(result.content.contains("Prefer concise replies"));
-        assert!(!result.content.contains("synthetic-secret"));
         let stored = client.stored.lock().unwrap();
         assert_eq!(stored.len(), 1);
         let snapshot = decode_session_memory_snapshot(&stored[0].0, "sess-1").unwrap();
@@ -2261,7 +2053,8 @@ mod tests {
         )
         .await;
 
-        let memoria = Arc::new(CapturingMemoria::default()) as Arc<dyn MemoriaPort>;
+        let captured = Arc::new(CapturingMemoria::default());
+        let memoria = Arc::clone(&captured) as Arc<dyn MemoriaPort>;
         let params = DirectMemoryInferenceClient {
             usage_attestation: None,
             inference_protocol: None,
@@ -2293,7 +2086,8 @@ mod tests {
         .await;
 
         match artifacts {
-            ExtractionArtifacts::Persisted { content, .. } => {
+            ExtractionArtifacts::Persisted { .. } => {
+                let content = captured.stored.lock().unwrap()[0].0.clone();
                 assert!(content.contains("LLM Result"));
             }
             _ => panic!("expected llm persistence"),
@@ -2317,7 +2111,8 @@ mod tests {
         )
         .await;
 
-        let memoria = Arc::new(CapturingMemoria::default()) as Arc<dyn MemoriaPort>;
+        let captured = Arc::new(CapturingMemoria::default());
+        let memoria = Arc::clone(&captured) as Arc<dyn MemoriaPort>;
         let params = DirectMemoryInferenceClient {
             usage_attestation: None,
             inference_protocol: None,
@@ -2349,7 +2144,8 @@ mod tests {
         .await;
 
         match artifacts {
-            ExtractionArtifacts::Persisted { content, .. } => {
+            ExtractionArtifacts::Persisted { .. } => {
+                let content = captured.stored.lock().unwrap()[0].0.clone();
                 assert!(content.contains("review complete; awaiting verification"));
             }
             _ => panic!("expected normalized LLM persistence without rule fallback"),
@@ -2386,7 +2182,8 @@ mod tests {
             json!({"role": "user", "content": "What I asked for is a durable fix, not a workaround"}),
             json!({"role": "user", "content": "wrong, never use mocks in integration tests"}),
         ];
-        let memoria = Arc::new(CapturingMemoria::default()) as Arc<dyn MemoriaPort>;
+        let captured = Arc::new(CapturingMemoria::default());
+        let memoria = Arc::clone(&captured) as Arc<dyn MemoriaPort>;
         let params = DirectMemoryInferenceClient {
             usage_attestation: None,
             inference_protocol: None,
@@ -2419,7 +2216,8 @@ mod tests {
         .await;
 
         match artifacts {
-            ExtractionArtifacts::Persisted { content, .. } => {
+            ExtractionArtifacts::Persisted { .. } => {
+                let content = captured.stored.lock().unwrap()[0].0.clone();
                 assert!(content.contains("Filtered LLM Result"));
             }
             _ => panic!("expected llm persistence"),
@@ -2463,7 +2261,8 @@ mod tests {
                 astra_turn_types::RuntimeMessageDelivery::RequiredContext,
             ),
         ];
-        let memoria = Arc::new(CapturingMemoria::default()) as Arc<dyn MemoriaPort>;
+        let captured = Arc::new(CapturingMemoria::default());
+        let memoria = Arc::clone(&captured) as Arc<dyn MemoriaPort>;
         let params = DirectMemoryInferenceClient {
             usage_attestation: None,
             inference_protocol: None,
@@ -2496,7 +2295,8 @@ mod tests {
         .await;
 
         match artifacts {
-            ExtractionArtifacts::Persisted { content, .. } => {
+            ExtractionArtifacts::Persisted { .. } => {
+                let content = captured.stored.lock().unwrap()[0].0.clone();
                 assert!(content.contains("Scaffolding Filtered"));
             }
             _ => panic!("expected llm persistence"),
@@ -2541,7 +2341,8 @@ mod tests {
             json!({"role": "assistant", "content": "Tool web_search timed out while waiting for the server"}),
             json!({"role": "assistant", "content": "Sensitive path requires explicit opt-in in Auto mode"}),
         ];
-        let memoria = Arc::new(CapturingMemoria::default()) as Arc<dyn MemoriaPort>;
+        let captured = Arc::new(CapturingMemoria::default());
+        let memoria = Arc::clone(&captured) as Arc<dyn MemoriaPort>;
         let params = DirectMemoryInferenceClient {
             usage_attestation: None,
             inference_protocol: None,
@@ -2574,7 +2375,8 @@ mod tests {
         .await;
 
         match artifacts {
-            ExtractionArtifacts::Persisted { content, .. } => {
+            ExtractionArtifacts::Persisted { .. } => {
+                let content = captured.stored.lock().unwrap()[0].0.clone();
                 assert!(content.contains("Unowned Preserved"));
             }
             _ => panic!("expected llm persistence"),
@@ -2599,7 +2401,8 @@ mod tests {
         )
         .await;
 
-        let memoria = Arc::new(CapturingMemoria::default()) as Arc<dyn MemoriaPort>;
+        let captured = Arc::new(CapturingMemoria::default());
+        let memoria = Arc::clone(&captured) as Arc<dyn MemoriaPort>;
         let params = DirectMemoryInferenceClient {
             usage_attestation: None,
             inference_protocol: None,
@@ -2631,7 +2434,8 @@ mod tests {
         .await;
 
         match artifacts {
-            ExtractionArtifacts::Persisted { content, .. } => {
+            ExtractionArtifacts::Persisted { .. } => {
+                let content = captured.stored.lock().unwrap()[0].0.clone();
                 assert!(content.contains("Anthropic Result"));
             }
             _ => panic!("expected anthropic llm persistence"),
@@ -2658,7 +2462,8 @@ mod tests {
         )
         .await;
 
-        let memoria = Arc::new(CapturingMemoria::default()) as Arc<dyn MemoriaPort>;
+        let captured = Arc::new(CapturingMemoria::default());
+        let memoria = Arc::clone(&captured) as Arc<dyn MemoriaPort>;
         let params = DirectMemoryInferenceClient {
             usage_attestation: None,
             inference_protocol: None,
@@ -2690,7 +2495,8 @@ mod tests {
         .await;
 
         match artifacts {
-            ExtractionArtifacts::Persisted { content, .. } => {
+            ExtractionArtifacts::Persisted { .. } => {
+                let content = captured.stored.lock().unwrap()[0].0.clone();
                 assert!(content.contains("Bedrock Result"));
             }
             _ => panic!("expected bedrock llm persistence"),
@@ -2847,7 +2653,8 @@ mod tests {
         )
         .await;
 
-        let memoria = Arc::new(CapturingMemoria::default()) as Arc<dyn MemoriaPort>;
+        let captured = Arc::new(CapturingMemoria::default());
+        let memoria = Arc::clone(&captured) as Arc<dyn MemoriaPort>;
         let first = DirectMemoryInferenceClient {
             usage_attestation: None,
             inference_protocol: None,
@@ -2897,11 +2704,11 @@ mod tests {
 
         match artifacts {
             ExtractionArtifacts::Persisted {
-                content,
                 selector_model,
                 failed_candidates,
                 ..
             } => {
+                let content = captured.stored.lock().unwrap()[0].0.clone();
                 assert_eq!(selector_model, second.model_name);
                 assert!(content.contains("Recovered on candidate two"));
                 assert_eq!(failed_candidates.len(), 1);
@@ -3167,8 +2974,11 @@ mod tests {
 
         let forward =
             select_latest_session_memory_snapshot(&[lower.clone(), higher.clone()], "sess-tie")
-                .unwrap();
-        let reverse = select_latest_session_memory_snapshot(&[higher, lower], "sess-tie").unwrap();
+                .unwrap()
+                .1;
+        let reverse = select_latest_session_memory_snapshot(&[higher, lower], "sess-tie")
+            .unwrap()
+            .1;
 
         assert_eq!(forward, reverse);
         assert_eq!(forward.updated_turn, 5);
@@ -3352,12 +3162,14 @@ mod tests {
         let memoria = CapturingMemoria {
             retrieve_results: Mutex::new(vec![
                 MemoriaMemory {
+                    memory_id: "other-id".into(),
                     content: encode_session_memory_entry("other", "# Session Memory\n\nignore me"),
                     memory_type: SESSION_MEMORY_MEMORIA_TYPE.to_string(),
                     session_id: Some("other".to_string()),
                     ..Default::default()
                 },
                 MemoriaMemory {
+                    memory_id: "target-id".into(),
                     content: encode_session_memory_entry("sess-42", "# Session Memory\n\nhello"),
                     memory_type: SESSION_MEMORY_MEMORIA_TYPE.to_string(),
                     session_id: Some("sess-42".to_string()),
@@ -3430,6 +3242,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         retrieve_results.push(MemoriaMemory {
+            memory_id: "needle".into(),
             content: encode_session_memory_entry("sess-42", "# Session Memory\n\nneedle"),
             memory_type: SESSION_MEMORY_MEMORIA_TYPE.to_string(),
             session_id: Some("sess-42".to_string()),
@@ -3449,28 +3262,6 @@ mod tests {
             memoria.requested_top_k.lock().unwrap().as_slice(),
             &[CURRENT_SESSION_MEMORY_RETRIEVE_TOP_K]
         );
-    }
-
-    #[test]
-    fn persist_local_session_memory_artifact_refreshes_metadata_sidecar() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let _guard = astra_services::session_journal::JournalDirGuard::new(tmp.path());
-        let session_id = format!(
-            "sess-meta-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        );
-        persist_local_session_memory_artifact(
-            &session_id,
-            "# Session Memory\n\n## Current State\nmetadata sidecar should refresh\n",
-        )
-        .expect("persist local artifact");
-        let metadata = load_local_session_memory_metadata(&session_id).expect("metadata");
-        assert_eq!(metadata.session_id, session_id);
-        assert!(metadata.last_local_refresh_at.is_some());
-        assert_eq!(metadata.stable_memory_epoch, 1);
     }
 
     #[tokio::test]
@@ -3494,12 +3285,14 @@ mod tests {
         let memoria = CapturingMemoria {
             retrieve_results: Mutex::new(vec![
                 MemoriaMemory {
+                    memory_id: "older".into(),
                     content: older,
                     memory_type: SESSION_MEMORY_MEMORIA_TYPE.to_string(),
                     session_id: Some("sess-42".to_string()),
                     ..Default::default()
                 },
                 MemoriaMemory {
+                    memory_id: "newer".into(),
                     content: newer,
                     memory_type: SESSION_MEMORY_MEMORIA_TYPE.to_string(),
                     session_id: Some("sess-42".to_string()),
@@ -3557,75 +3350,6 @@ mod tests {
         assert!(!canonical.contains("System observed"));
         assert!(!canonical.contains("7 errors"));
         assert!(!canonical.contains("## Errors & Corrections"));
-    }
-
-    #[tokio::test]
-    async fn load_current_session_memory_preferring_local_chooses_the_newest_snapshot() {
-        use astra_services::SessionArtifactStore;
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let _dir_guard = astra_services::session_journal::JournalDirGuard::new(tmp.path());
-        let session_id = "sess-local-first";
-        let path = astra_services::local_session_artifact_store()
-            .session_path(session_id, "session-memory.md")
-            .unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &path,
-            "# Session Memory\n\n## Current State\n- local snapshot wins\n",
-        )
-        .unwrap();
-        persist_local_session_memory_metadata(
-            session_id,
-            &SessionMemoryArtifactMetadata {
-                session_id: session_id.to_string(),
-                last_extracted_turn: Some(2),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        let memoria = CapturingMemoria {
-            retrieve_results: Mutex::new(vec![MemoriaMemory {
-                memory_type: SESSION_MEMORY_MEMORIA_TYPE.to_string(),
-                session_id: Some(session_id.to_string()),
-                content: SessionMemorySnapshot::from_markdown(
-                    session_id,
-                    "# Session Memory\n\n## Current State\n- remote snapshot",
-                    1,
-                    SessionFacts::default(),
-                )
-                .to_memory_entry()
-                .encode(),
-                ..Default::default()
-            }]),
-            ..Default::default()
-        };
-
-        let loaded =
-            load_current_session_memory_preferring_local_with_freshness(&memoria, session_id)
-                .await
-                .expect("local session-memory artifact should load");
-
-        assert!(loaded.content.contains("- local snapshot wins"));
-        assert!(!loaded.content.contains("- remote snapshot"));
-        assert_eq!(loaded.updated_turn, Some(2));
-
-        memoria.retrieve_results.lock().unwrap()[0].content = SessionMemorySnapshot::from_markdown(
-            session_id,
-            "# Session Memory\n\n## Current State\n- newer remote snapshot wins",
-            3,
-            SessionFacts::default(),
-        )
-        .to_memory_entry()
-        .encode();
-        let loaded =
-            load_current_session_memory_preferring_local_with_freshness(&memoria, session_id)
-                .await
-                .expect("newer remote snapshot");
-        assert!(loaded.content.contains("- newer remote snapshot wins"));
-        assert!(!loaded.content.contains("- local snapshot wins"));
-        assert_eq!(loaded.updated_turn, Some(3));
     }
 
     #[tokio::test]
@@ -3704,54 +3428,6 @@ mod tests {
                 SessionMemoryExtractionErrorReason::PurgeFailed
             );
         }
-    }
-
-    #[tokio::test]
-    async fn interactive_session_memory_deadline_preserves_local_continuity() {
-        use astra_services::SessionArtifactStore;
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let _dir_guard = astra_services::session_journal::JournalDirGuard::new(tmp.path());
-        let session_id = "sess-interactive-memory-deadline";
-        let path = astra_services::local_session_artifact_store()
-            .session_path(session_id, "session-memory.md")
-            .unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(
-            path,
-            "# Session Memory\n\n## Current State\n- preserve local continuity\n",
-        )
-        .unwrap();
-        persist_local_session_memory_metadata(
-            session_id,
-            &SessionMemoryArtifactMetadata {
-                session_id: session_id.to_string(),
-                last_extracted_turn: Some(7),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        let loaded = load_current_session_memory_preferring_local_with_deadline(
-            &PendingMemoria,
-            session_id,
-            Duration::from_millis(20),
-        )
-        .await
-        .expect("local context should survive a stalled remote freshness check");
-        assert!(loaded.content.contains("preserve local continuity"));
-        assert_eq!(loaded.updated_turn, Some(7));
-
-        assert!(
-            load_current_session_memory_with_deadline(
-                &PendingMemoria,
-                "remote-only-session",
-                Duration::from_millis(20),
-            )
-            .await
-            .is_none(),
-            "remote-only optional context should fail soft at the interactive deadline"
-        );
     }
 
     #[test]
@@ -3894,14 +3570,15 @@ review uncommitted changes
             messages.push(json!({"role":"assistant", "content":"Done."}));
         }
 
-        let stored = durable_extraction_messages(&messages);
-        let recovered = session_memory_extraction_messages(&stored);
+        let batches = durable_extraction_batches(&messages);
+        assert_eq!(batches.len(), 1);
+        let recovered = session_memory_extraction_messages(&batches[0]);
         let prompt =
             astra_turn_core::cloud_session_memory_extract::build_extraction_prompt("", &recovered);
         let text = prompt[1]["content"].as_str().unwrap();
         assert!(text.contains("Prefer concise reviews."), "{text}");
         assert!(text.contains("Continue task 39"), "{text}");
-        assert!(stored.len() <= 64);
+        assert!(serde_json::to_vec(&batches[0]).unwrap().len() < 90_000);
     }
 
     #[test]
@@ -3918,23 +3595,20 @@ review uncommitted changes
         }));
         messages.push(json!({"role":"user", "content":"Correction: keep the new behavior"}));
 
-        let expected = astra_turn_core::cloud_session_memory_extract::build_extraction_prompt(
+        let batches = durable_extraction_batches(&messages);
+        assert!(batches.len() > 1);
+        let last = astra_turn_core::cloud_session_memory_extract::build_extraction_prompt(
             "",
-            &session_memory_extraction_messages(&messages),
+            &session_memory_extraction_messages(batches.last().unwrap()),
         );
-        let stored = durable_extraction_messages(&messages);
-        let actual = astra_turn_core::cloud_session_memory_extract::build_extraction_prompt(
-            "",
-            &session_memory_extraction_messages(&stored),
-        );
-        assert!(
-            actual == expected,
-            "recovery changed the bounded extraction input"
-        );
-        let text = actual[1]["content"].as_str().unwrap();
+        let text = last[1]["content"].as_str().unwrap();
         assert!(text.contains("The user prefers concise reviews."));
         assert!(text.contains("Correction: keep the new behavior"));
-        assert!(serde_json::to_vec(&stored).unwrap().len() < 90_000);
+        assert!(
+            batches
+                .iter()
+                .all(|batch| serde_json::to_vec(batch).unwrap().len() < 90_000)
+        );
     }
 
     #[test]

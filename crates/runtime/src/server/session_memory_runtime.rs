@@ -66,45 +66,6 @@ pub(crate) async fn discover_stale_session_extractions(
         .auth_service
         .memoria_credentials()
         .ok_or("memory authority unavailable")?;
-    // Exclude completed and already queued work before applying the limit:
-    // completed recent Sessions must not hide older unprocessed ones. Provider
-    // metadata is only a prefilter; the canonical proof is verified below.
-    let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
-        "SELECT s.session_id, h.completed_turn, p.pref_value
-         FROM agent_sessions s
-         JOIN session_context_heads h ON h.isolation_domain = 'server'
-             AND h.owner_user_id = s.user_id AND h.session_id = s.session_id
-             AND h.branch_id = 'main' AND h.completed_turn > 0
-         LEFT JOIN agent_session_memory_work w ON w.user_id = s.user_id AND w.session_id = s.session_id
-         LEFT JOIN user_preferences p ON p.user_id = s.user_id AND p.pref_key = 'auto_memory_enabled'
-         WHERE s.user_id = ",
-    );
-    query
-        .push_bind(user)
-        .push(" AND s.session_id <> ")
-        .push_bind(current_session);
-    // JSON null unquotes to the text "null", which MatrixOne cannot cast to
-    // an integer. Treat it as the same missing watermark as an absent field.
-    query.push(
-        " AND s.status = 'active' AND s.delete_requested_at IS NULL
-          AND (w.session_id IS NULL OR (w.complete <> 0 AND h.completed_turn >
-            COALESCE(CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(w.state_json, '$.completed_turn')), 'null') AS UNSIGNED), 0)))",
-    );
-    if let Some(owner) = provider {
-        query
-            .push(" AND JSON_UNQUOTE(JSON_EXTRACT(s.metadata, '$.__astra_provider_scope_owner_v1.provider_id')) = ")
-            .push_bind(&owner.provider_id)
-            .push(" AND JSON_UNQUOTE(JSON_EXTRACT(s.metadata, '$.__astra_provider_scope_owner_v1.provider_scope_id')) = ")
-            .push_bind(&owner.provider_scope_id);
-    }
-    query
-        .push(" ORDER BY s.last_active_at ASC, s.session_id ASC LIMIT ")
-        .push_bind(DISCOVERY_CANDIDATE_LIMIT);
-    let candidates = query
-        .build_query_as::<(String, i64, Option<String>)>()
-        .fetch_all(pool.get())
-        .await
-        .map_err(|error| error.to_string())?;
     let store = SessionMemoryLifecycleStore::new(pool.clone());
     let mut scheduled = 0;
     let mut client = UserScopedMemoriaPort::new(resolver, user.into());
@@ -114,68 +75,132 @@ pub(crate) async fn discover_stale_session_extractions(
         client = client.with_self_hosted_fallback(state.memoria_base_url.clone(), key);
     }
     let mut local_authority_checked = false;
-    for (session, turn, preference) in candidates {
-        if preference.as_deref().is_some_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "false" | "0" | "no" | "off"
-            )
-        }) {
-            break;
-        }
-        let Ok(turn) = u32::try_from(turn) else {
-            continue;
-        };
+    let mut after: Option<(chrono::NaiveDateTime, String)> = None;
+    loop {
+        // Exclude completed and already queued work before applying the limit.
+        // Metadata is only a prefilter; authority is verified below. Continue
+        // past rejected candidates using the existing session ordering.
+        let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
+        "SELECT s.session_id, h.completed_turn, p.pref_value, s.last_active_at
+         FROM agent_sessions s
+         JOIN session_context_heads h ON h.isolation_domain = 'server'
+             AND h.owner_user_id = s.user_id AND h.session_id = s.session_id
+             AND h.branch_id = 'main' AND h.completed_turn > 0
+         LEFT JOIN agent_session_memory_work w ON w.user_id = s.user_id AND w.session_id = s.session_id
+         LEFT JOIN user_preferences p ON p.user_id = s.user_id AND p.pref_key = 'auto_memory_enabled'
+         WHERE s.user_id = ",
+        );
+        query
+            .push_bind(user)
+            .push(" AND s.session_id <> ")
+            .push_bind(current_session);
+        // JSON null unquotes to the text "null", which MatrixOne cannot cast to
+        // an integer. Treat it as the same missing watermark as an absent field.
+        query.push(
+        " AND s.status = 'active' AND s.delete_requested_at IS NULL
+          AND (w.session_id IS NULL OR (w.complete <> 0 AND h.completed_turn >
+            COALESCE(CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(w.state_json, '$.completed_turn')), 'null') AS UNSIGNED), 0)))",
+        );
         if let Some(owner) = provider {
-            let authorized = if owner.provider_id == "moi" {
-                astra_services::session_fork_coordinator::authorize_existing_provider_memory_session(
+            query
+            .push(" AND JSON_UNQUOTE(JSON_EXTRACT(s.metadata, '$.__astra_provider_scope_owner_v1.provider_id')) = ")
+            .push_bind(&owner.provider_id)
+            .push(" AND JSON_UNQUOTE(JSON_EXTRACT(s.metadata, '$.__astra_provider_scope_owner_v1.provider_scope_id')) = ")
+            .push_bind(&owner.provider_scope_id);
+            if owner.provider_id == "moi" {
+                // This proof is required even when a fork manifest supplies
+                // the conversation binding. Verify its signature below.
+                query.push(" AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(s.metadata, '$.__astra_provider_memory_scope_proof_v1')), 'null') IS NOT NULL");
+            }
+        }
+        if let Some((last_active, session)) = &after {
+            query
+                .push(" AND (s.last_active_at > ")
+                .push_bind(*last_active)
+                .push(" OR (s.last_active_at = ")
+                .push_bind(*last_active)
+                .push(" AND s.session_id > ")
+                .push_bind(session.clone())
+                .push("))");
+        }
+        query
+            .push(" ORDER BY s.last_active_at ASC, s.session_id ASC LIMIT ")
+            .push_bind(DISCOVERY_CANDIDATE_LIMIT);
+        let candidates = query
+            .build_query_as::<(String, i64, Option<String>, chrono::NaiveDateTime)>()
+            .fetch_all(pool.get())
+            .await
+            .map_err(|error| error.to_string())?;
+        let more = candidates.len() == DISCOVERY_CANDIDATE_LIMIT as usize;
+        after = candidates
+            .last()
+            .map(|(session, _, _, last_active)| (*last_active, session.clone()));
+        for (session, turn, preference, _) in candidates {
+            if preference.as_deref().is_some_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "false" | "0" | "no" | "off"
+                )
+            }) {
+                return Ok(());
+            }
+            let Ok(turn) = u32::try_from(turn) else {
+                continue;
+            };
+            if let Some(owner) = provider {
+                let authorized = if owner.provider_id == "moi" {
+                    astra_services::session_fork_coordinator::authorize_existing_provider_memory_session(
                     pool.get(), user, &session, owner, &state.fernet_encryptor,
                 ).await
-            } else {
-                astra_services::session_fork_coordinator::authorize_existing_provider_session(
-                    pool.get(),
-                    user,
-                    &session,
-                    owner,
-                    Some(&state.fernet_encryptor),
-                )
-                .await
-            };
-            if authorized.is_err() {
-                continue;
+                } else {
+                    astra_services::session_fork_coordinator::authorize_existing_provider_session(
+                        pool.get(),
+                        user,
+                        &session,
+                        owner,
+                        Some(&state.fernet_encryptor),
+                    )
+                    .await
+                };
+                if authorized.is_err() {
+                    continue;
+                }
             }
-        }
-        // Local memory authority is owner-scoped. Provider Sessions can be
-        // workspace-scoped and must each be checked. The worker rechecks all
-        // authority before every actual memory operation.
-        if provider.is_some() || !local_authority_checked {
-            let candidate_client = if provider.is_some() {
-                client.clone().with_session(&session)
-            } else {
-                client.clone()
-            };
-            if candidate_client
-                .resolve_read_write_transport()
-                .await
-                .ok()
-                .flatten()
-                .is_none()
+            // Local memory authority is owner-scoped. Provider Sessions can be
+            // workspace-scoped and must each be checked. The worker rechecks all
+            // authority before every actual memory operation.
+            if provider.is_some() || !local_authority_checked {
+                let candidate_client = if provider.is_some() {
+                    client.clone().with_session(&session)
+                } else {
+                    client.clone()
+                };
+                if candidate_client
+                    .resolve_read_write_transport()
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    if provider.is_none() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                local_authority_checked = true;
+            }
+            if store
+                .request_canonical_extraction(user, &session, turn)
+                .await?
             {
-                if provider.is_none() {
+                scheduled += 1;
+                if scheduled == EXTRACTIONS_PER_SESSION_START {
                     break;
                 }
-                continue;
             }
-            local_authority_checked = true;
         }
-        if store
-            .request_canonical_extraction(user, &session, turn)
-            .await?
-        {
-            scheduled += 1;
-            if scheduled == EXTRACTIONS_PER_SESSION_START {
-                break;
-            }
+        if scheduled == EXTRACTIONS_PER_SESSION_START || !more {
+            break;
         }
     }
     if scheduled > 0 {
@@ -288,19 +313,6 @@ pub(crate) async fn drive_session_memory_work(
         }
         let mut current_claim = claim.clone();
         if let Some(head) = store.missing_input_head(user, session).await? {
-            use astra_services::session_context_coordinator::{
-                DatabaseSessionContextCoordinator, SessionContextCoordinator,
-            };
-            let coordinator = DatabaseSessionContextCoordinator::new(
-                state
-                    .shared_pool
-                    .clone()
-                    .ok_or("missing canonical context pool")?,
-            );
-            let materialized = coordinator
-                .materialize(&head)
-                .await
-                .map_err(|error| error.to_string())?;
             let mut facts: astra_turn_types::session_facts::SessionFacts = claim
                 .work
                 .latest_facts
@@ -318,12 +330,11 @@ pub(crate) async fn drive_session_memory_work(
                     operation_id: "memory_extraction".into(),
                     logical_attempt: 0,
                 },
-                messages: crate::session_memory::runner::durable_extraction_messages(
-                    &materialized.messages,
-                ),
+                canonical: crate::session_memory::CanonicalExtraction {
+                    head: head.clone(),
+                    next_batch: 0,
+                },
                 session_facts: facts,
-                had_error: false,
-                reanchors_current_objective: false,
             };
             use sha2::{Digest, Sha256};
             let value = serde_json::to_value(&request).map_err(|error| error.to_string())?;
@@ -336,7 +347,33 @@ pub(crate) async fn drive_session_memory_work(
                 .await?;
             current_claim.work = store.load_claim_work(&claim).await?;
         }
-        if current_claim.work.active_request.is_some() {
+        if let Some(value) = current_claim.work.active_request.as_ref() {
+            let request: crate::session_memory::ExtractionRequest =
+                serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
+            use astra_services::session_context_coordinator::{
+                DatabaseSessionContextCoordinator, SessionContextCoordinator,
+            };
+            let source = &request.canonical;
+            if source.head.key.isolation_domain != "server"
+                || source.head.key.branch_id != "main"
+                || source.head.key.owner_user_id != user
+                || source.head.key.session_id != session
+                || request.session_id() != Some(session)
+                || Some(source.head.cursor.completed_turn) != request.turn_number()
+            {
+                return Err("canonical memory input scope mismatch".into());
+            }
+            let coordinator = DatabaseSessionContextCoordinator::new(
+                state
+                    .shared_pool
+                    .clone()
+                    .ok_or("missing canonical context pool")?,
+            );
+            let messages = coordinator
+                .materialize(&source.head)
+                .await
+                .map_err(|error| error.to_string())?
+                .messages;
             let service = state
                 .matrix_cloud_runtime
                 .as_ref()
@@ -344,7 +381,7 @@ pub(crate) async fn drive_session_memory_work(
                 .ok_or("memory extraction owner is unavailable")?;
             return service
                 .scoped_to_session(user, session)?
-                .run_durable_claim(current_claim)
+                .run_durable_claim(current_claim, messages)
                 .await;
         }
         if !current_claim.work.finalize_requested {

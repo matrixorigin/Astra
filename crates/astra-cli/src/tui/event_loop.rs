@@ -1821,49 +1821,19 @@ async fn load_memory_session_surface(
     api: astra_thin_client::ThinClient,
     profile: Option<String>,
 ) -> Result<MemorySessionSurface, String> {
-    let local_session_id = session_id.clone();
-    let local_record = tokio::task::spawn_blocking(move || {
-        crate::cli::slash::slash_memory::load_local_session_memory(&local_session_id)
+    let token = crate::cli::session::session_runtime::fresh_access_token(&api, profile.as_deref())
+        .await
+        .ok_or_else(|| "Not logged in. Use /login.".to_string())?;
+    let record =
+        crate::cli::slash::slash_memory::load_remote_session_memory(&api, &token, &session_id)
+            .await?;
+    let status =
+        crate::cli::slash::slash_memory::SessionMemorySurfaceStatus::remote(record.as_ref());
+    Ok(MemorySessionSurface {
+        record,
+        status_hint: None,
+        status,
     })
-    .await
-    .map_err(|error| format!("local session memory read failed: {error}"))?;
-
-    let record = match local_record {
-        Some(record) => Some(record),
-        None => {
-            let token =
-                crate::cli::session::session_runtime::fresh_access_token(&api, profile.as_deref())
-                    .await
-                    .ok_or_else(|| "Not logged in. Use /login.".to_string())?;
-            crate::cli::slash::slash_memory::load_remote_session_memory(&api, &token, &session_id)
-                .await?
-        }
-    };
-
-    let status_session_id = session_id.clone();
-    tokio::task::spawn_blocking(move || {
-        let body_is_empty = record
-            .as_ref()
-            .is_none_or(|memory| memory.body.trim().is_empty());
-        let status_hint = body_is_empty
-            .then(|| {
-                crate::cli::slash::slash_memory::latest_session_memory_status_hint(
-                    &status_session_id,
-                )
-            })
-            .flatten();
-        let status = crate::cli::slash::slash_memory::session_memory_surface_status(
-            &status_session_id,
-            record.as_ref(),
-        );
-        MemorySessionSurface {
-            record,
-            status_hint,
-            status,
-        }
-    })
-    .await
-    .map_err(|error| format!("session memory status read failed: {error}"))
 }
 
 async fn load_memory_search(

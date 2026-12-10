@@ -61,15 +61,21 @@ Astra owns memory extraction using an eligible configured model. If inference is
 unavailable, the canonical conversation remains available for a later retry;
 no incomplete rule-based snapshot is reported as a completed extraction. Creating
 a root Session also schedules a best-effort background check of the owner's
-stale active Sessions, considering at most 32 and submitting at most two to the
-existing work owner. Discovery respects the synchronized automatic-memory
+stale active Sessions, scanning in pages of at most 32 and submitting at most
+two to the existing work owner. Discovery respects the synchronized automatic-memory
 preference and requires current read and write authority for each Session, since
-extraction merges the previous snapshot. Write-only grants still allow explicit
-memory saves. Once submitted, work is
-durable and retried; discovery itself is retried on a later Session creation.
+extraction merges the previous snapshot. Discovered sessions use the same
+consolidation path as handoff; once consolidation succeeds, its episode remains
+available independently of temporary working memory. Discovery retains the
+current snapshot of a resumable Session; an explicit handoff or close can clean
+it up, even if the backend has already expired it. Write-only grants still
+allow explicit memory saves. Once submitted, work is durable and retried;
+discovery itself is bounded to 30 seconds and restarts on a later Session
+creation. A large backlog of rejected provider Sessions can therefore delay
+an eligible Session beyond that bound.
 When no deployment Offering is eligible or configured, automatic extraction uses
-the owner's active personal default API-key model, revalidating that exact
-Offering before inference. A memory grant never authorizes deployment
+the owner's personal default model, revalidating that exact Offering through
+the normal model service before inference. A memory grant never authorizes deployment
 credentials for a BYOK owner.
 This does not delay the new Session, add a per-turn database query, or change
 the stable prompt prefix. A newly created Session may start before that work is
@@ -179,7 +185,12 @@ stores conversation input only through the canonical Context coordinator: it
 does not clone the transcript into a memory job, run extraction, or create a
 second post-loop settlement worker. Close/finalize enqueues one durable task;
 the existing recovery driver materializes the latest committed Context head
-and freezes input only when that task executes. This intentionally trades
+and freezes the canonical head and bounded batch progress, not another copy of
+the conversation. Long user input is processed in bounded chronological batches;
+the completed-turn watermark advances only after all batches succeed. A retry
+continues from the last confirmed batch. If a confirmed working checkpoint is
+no longer in the complete scoped inventory, the next retry rebuilds it from the
+same canonical head. This intentionally trades
 per-turn long-term-memory freshness for fewer writes and model calls. Runtime-only
 per-turn facts are not checkpointed separately for memory; extraction derives
 content from the committed conversation and turn coordinate. No in-process
@@ -197,7 +208,7 @@ backend. Before cleanup, the fence rechecks execution settlement, the canonical
 watermark and the exact frozen plan. The lease does not grant memory authority:
 every read/write resolves current owner and consent. Extraction retains its 20-second attempt
 budget; finalization retains a 60-second attempt budget. Restart and lease expiry
-recover unfinished work. Failed attempts back off from 5 seconds to 16 minutes;
+recover unfinished work. Failed attempts back off from 5 seconds to one hour;
 the managed recovery worker polls every two seconds with concurrency two.
 
 The journal freezes an uncertain working-write payload before HTTP dispatch,
@@ -376,11 +387,9 @@ uc_subject]`. The 47-byte owner is stable, bounded and distinct from native UC's
 transport is reused; the callback returns no long-lived user credential.
 
 Observation, explicit memory tools and session-end maintenance use the same
-Session-bound resolver. Per-process extraction services are cached by both
-user and Session, retaining separate bound transports and rejecting extraction
-requests for another Session. A new operation or recovery attempt rechecks the
-current grant. Native UC, local-account and scoped-key login paths retain their
-existing selection contracts.
+Session-bound resolver. Each background attempt binds its owner and Session and
+rechecks the current grant. Native UC, local-account and scoped-key login paths
+retain their existing selection contracts.
 
 The companion MOI callback must be deployed before this path is used. An older
 MOI endpoint does not implement `resolve_memory_identity` and rejects it with

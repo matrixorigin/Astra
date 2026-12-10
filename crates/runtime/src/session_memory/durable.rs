@@ -266,6 +266,16 @@ impl MemoriaPort for DurableMemoriaPort {
                 return Err("memory_scope_violation: invalid frozen finalization scope".into());
             }
             let mut memories = plan.memories;
+            if let Some(receipt) = self.claim.work.working_memory_id.as_deref() {
+                memories.retain(|memory| {
+                    super::runner::decode_session_memory_snapshot(
+                        &memory.content,
+                        &self.claim.session_id,
+                    )
+                    .is_none()
+                        || memory.memory_id == receipt
+                });
+            }
             memories.sort_by_key(|memory| {
                 std::cmp::Reverse(
                     super::runner::decode_session_memory_snapshot(
@@ -295,21 +305,41 @@ impl MemoriaPort for DurableMemoriaPort {
             memories.retain(|memory| memory_types.contains(&memory.memory_type.as_str()));
             return Ok(memories);
         }
-        let memories = self
-            .transport(false)
-            .await?
-            .0
-            .retrieve_scoped_typed(query, session_id, top_k, memory_types)
-            .await?;
-        let snapshot = memories
-            .iter()
-            .filter_map(|memory| {
-                super::runner::decode_session_memory_snapshot(&memory.content, session_id)
-                    .map(|snapshot| (snapshot.updated_turn, memory.memory_id.clone()))
-            })
-            .max_by_key(|(turn, _)| *turn)
-            .map(|(_, id)| id);
-        self.store
+        let subsequent_batch = self
+            .claim
+            .work
+            .active_request
+            .as_ref()
+            .and_then(|request| request.pointer("/canonical/next_batch"))
+            .and_then(Value::as_u64)
+            .is_some_and(|batch| batch > 0);
+        let client = self.transport(false).await?.0;
+        let mut memories = if subsequent_batch {
+            client
+                .retrieve_scoped_inventory(session_id, 4096, memory_types)
+                .await?
+        } else {
+            client
+                .retrieve_scoped_typed(query, session_id, top_k, memory_types)
+                .await?
+        };
+        let snapshot = super::runner::select_latest_session_memory_snapshot(&memories, session_id)
+            .map(|(memory, _)| memory.memory_id.clone());
+        let expected_receipt = self.claim.work.working_memory_id.clone();
+        let missing_receipt = subsequent_batch
+            && expected_receipt
+                .as_ref()
+                .is_some_and(|id| !memories.iter().any(|memory| &memory.memory_id == id));
+        let expected_generation = self.claim.work.active_fingerprint.clone();
+        let expected_batch = self
+            .claim
+            .work
+            .active_request
+            .as_ref()
+            .and_then(|request| request.pointer("/canonical/next_batch"))
+            .and_then(Value::as_u64);
+        let (receipt, restarted) = self
+            .store
             .with_fenced_state(
                 &self.claim.user_id,
                 &self.claim.session_id,
@@ -317,18 +347,58 @@ impl MemoriaPort for DurableMemoriaPort {
                 false,
                 move |work| {
                     Box::pin(async move {
-                        // Reads before this generation writes may establish the
-                        // observed snapshot identity. Once its write is prepared,
-                        // the frozen payload/confirmed receipt owns that identity:
-                        // best-effort cleanup can read a page of only stale rows.
-                        if work.prepared_working.is_none() {
+                        if subsequent_batch
+                            && (work.active_fingerprint != expected_generation
+                                || work
+                                    .active_request
+                                    .as_ref()
+                                    .and_then(|request| request.pointer("/canonical/next_batch"))
+                                    .and_then(Value::as_u64)
+                                    != expected_batch)
+                        {
+                            return Err("memory extraction batch was superseded".into());
+                        }
+                        // Cleanup may read again after this attempt has already
+                        // prepared its replacement; that receipt is authoritative.
+                        if work.prepared_working.is_some() {
+                            return Ok((work.working_memory_id.clone(), false));
+                        }
+                        if subsequent_batch && work.working_memory_id != expected_receipt {
+                            return Err("memory extraction receipt was superseded".into());
+                        }
+                        if missing_receipt {
+                            let source = work
+                                .active_request
+                                .as_mut()
+                                .and_then(|request| request.get_mut("canonical"))
+                                .and_then(Value::as_object_mut)
+                                .ok_or("missing canonical extraction source")?;
+                            // The complete scoped inventory confirms that the
+                            // prior checkpoint expired or was deleted. Rebuild
+                            // it from the pinned canonical head on the next try.
+                            source.insert("next_batch".into(), Value::from(0));
+                            work.working_memory_id = None;
+                            return Ok((None, true));
+                        }
+                        // Before this generation writes, the read can establish
+                        // which existing snapshot it is merging.
+                        if !subsequent_batch || work.working_memory_id.is_none() {
                             work.working_memory_id = snapshot;
                         }
-                        Ok(())
+                        Ok((work.working_memory_id.clone(), false))
                     })
                 },
             )
             .await?;
+        if restarted {
+            return Err("working memory checkpoint is absent; extraction will restart".into());
+        }
+        if subsequent_batch && let Some(receipt) = receipt {
+            memories.retain(|memory| {
+                super::runner::decode_session_memory_snapshot(&memory.content, session_id).is_none()
+                    || memory.memory_id == receipt
+            });
+        }
         Ok(memories)
     }
 
@@ -345,12 +415,65 @@ impl MemoriaPort for DurableMemoriaPort {
         {
             return Err("durable extraction requires its exact working-memory scope".into());
         }
-        self.write("working", content, memory_type, "T3").await
+        let previous = self
+            .claim
+            .work
+            .active_request
+            .as_ref()
+            .and_then(|request| request.pointer("/canonical/next_batch"))
+            .and_then(Value::as_u64)
+            .filter(|batch| *batch > 0)
+            .and(self.claim.work.working_memory_id.as_deref());
+        let id = self.write("working", content, memory_type, "T3").await?;
+        if let Some(previous) = previous.filter(|previous| *previous != id)
+            && let Err(error) = self.delete(previous).await
+        {
+            tracing::warn!(%error, "prior memory batch cleanup failed");
+        }
+        Ok(id)
     }
 
     async fn store_episode(&self, session_id: &str, overview: &str) -> Result<String, String> {
         if session_id != self.claim.session_id {
             return Err("episode session scope mismatch".into());
+        }
+        if self.claim.work.consolidation_complete
+            && let Some(id) = self
+                .claim
+                .work
+                .last_report
+                .as_ref()
+                .and_then(|report| report.get("episode_memory_id"))
+                .and_then(Value::as_str)
+        {
+            let id = id.to_owned();
+            let (_, owner) = self.transport(true).await?;
+            return self
+                .store
+                .inspect_fenced_state(
+                    &self.claim.user_id,
+                    session_id,
+                    &self.claim.token,
+                    true,
+                    move |work| {
+                        Box::pin(async move {
+                            ensure_current_plan(work, &owner)?;
+                            if !work.consolidation_complete
+                                || work
+                                    .last_report
+                                    .as_ref()
+                                    .and_then(|report| report.get("episode_memory_id"))
+                                    .and_then(Value::as_str)
+                                    != Some(id.as_str())
+                            {
+                                return Err("completed episode was superseded".into());
+                            }
+                            astra_memoria::validate_memory_id(&id)?;
+                            Ok(id)
+                        })
+                    },
+                )
+                .await;
         }
         self.write(
             "episode",
@@ -390,6 +513,9 @@ impl MemoriaPort for DurableMemoriaPort {
         for memory in &plan.memories {
             let (client, owner) = self.transport(true).await?;
             let id = memory.memory_id.clone();
+            let session_snapshot =
+                super::runner::decode_session_memory_snapshot(&memory.content, session_id)
+                    .is_some();
             let purged = self
                 .store
                 .with_fenced_state(
@@ -400,6 +526,15 @@ impl MemoriaPort for DurableMemoriaPort {
                     move |work| {
                         Box::pin(async move {
                             ensure_current_plan(work, &owner)?;
+                            if !work.session_closed
+                                && work.finalize_turn.is_none()
+                                && (!session_snapshot
+                                    || work.working_memory_id.as_deref() == Some(id.as_str()))
+                            {
+                                // Background discovery keeps the current Session
+                                // snapshot and unrelated working entries available.
+                                return Ok(false);
+                            }
                             if work.purged_ids.contains(&id) {
                                 return Ok(false);
                             }
@@ -428,6 +563,11 @@ impl MemoriaPort for DurableMemoriaPort {
                     Box::pin(async move {
                         ensure_current_plan(work, &owner)?;
                         work.consolidation_complete = true;
+                        if !work.session_closed && work.finalize_turn.is_none() {
+                            // Once the episode is durable, later handoff can
+                            // tolerate the working snapshot expiring meanwhile.
+                            work.working_memory_id = None;
+                        }
                         Ok(())
                     })
                 },

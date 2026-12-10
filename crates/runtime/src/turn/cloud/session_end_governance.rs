@@ -253,7 +253,7 @@ pub async fn run_session_end_governance(
                 tracing::debug!(
                     session_id,
                     working_memories_purged = n,
-                    "session-end working memory purged"
+                    "session-end working memory processed"
                 );
             }
             Err(e) => {

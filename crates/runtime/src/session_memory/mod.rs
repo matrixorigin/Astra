@@ -1,9 +1,8 @@
 //! Background session-memory (`session-memory.md`) extraction.
 //!
-//! Explicit session close or CLI handoff schedules asynchronous extraction.
-//! [`service::MemoryExtractionService`] owns coordination and
-//! [`runner::run_extraction`] owns the worker body. Ordinary turns do not
-//! schedule extraction.
+//! Session discovery, close and handoff schedule asynchronous extraction.
+//! The durable Session lifecycle owns coordination and [`runner::run_extraction`]
+//! owns the worker body. Ordinary turns do not schedule extraction.
 //!
 //! Observability: every attempt emits exactly one
 //! [`astra_services::session_journal::JournalEvent::session_memory_extraction`]
@@ -13,15 +12,16 @@
 
 pub mod activity;
 pub(crate) mod durable;
-pub mod gate;
 pub mod health;
 pub mod request;
 pub mod runner;
 pub mod service;
 
 pub use activity::{BackgroundActivity, BackgroundActivityBroker};
-pub use request::{ExtractionRequest, SpawnDecision};
+pub use request::{CanonicalExtraction, ExtractionRequest};
+#[cfg(test)]
+pub use service::ConstMemoryInferenceResolver;
 pub use service::{
-    ConstMemoryInferenceResolver, EXTRACTION_MAX_OUTPUT_TOKENS, EXTRACTION_WORK_TIMEOUT,
-    LLM_TIMEOUT, MemoryExtractionService, MemoryInferenceResolver,
+    EXTRACTION_MAX_OUTPUT_TOKENS, EXTRACTION_WORK_TIMEOUT, LLM_TIMEOUT, MemoryExtractionService,
+    MemoryInferenceResolver,
 };

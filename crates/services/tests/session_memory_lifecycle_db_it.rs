@@ -699,7 +699,7 @@ async fn concurrent_background_discovery_recovers_canonical_input_once() {
     assert_ne!(first.unwrap(), second.unwrap());
     let claim = store.claim(&user, &session).await.unwrap().unwrap();
     assert!(claim.work.extraction_pending());
-    assert!(!claim.work.finalize_requested);
+    assert!(claim.work.finalize_requested);
     assert_eq!(
         store
             .missing_input_head(&user, &session)
@@ -736,7 +736,9 @@ async fn concurrent_background_discovery_recovers_canonical_input_once() {
             .await
             .unwrap()
     );
-    assert!(store.claim(&user, &session).await.unwrap().is_none());
+    let claim = store.claim(&user, &session).await.unwrap().unwrap();
+    assert!(claim.work.finalize_requested);
+    assert!(!claim.work.extraction_pending());
 }
 
 #[tokio::test]

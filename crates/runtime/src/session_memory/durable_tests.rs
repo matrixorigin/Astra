@@ -24,6 +24,8 @@ struct Backend {
     lose_delete_receipt: bool,
     fail_reflection: bool,
     unsupported_idempotency: bool,
+    extraction_prompts: Vec<String>,
+    fail_extraction_at: Option<usize>,
 }
 fn assert_authority(headers: &HeaderMap, backend: &Backend) {
     assert_eq!(
@@ -74,16 +76,28 @@ async fn store_memory(
     (StatusCode::CREATED, Json(memory))
 }
 
-async fn extract_memory(Json(body): Json<Value>) -> Json<Value> {
+async fn extract_memory(
+    State(state): State<Arc<Mutex<Backend>>>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
     let input = body["messages"].to_string();
+    let mut backend = state.lock().unwrap();
+    backend.extraction_prompts.push(input.clone());
+    if backend.fail_extraction_at == Some(backend.extraction_prompts.len()) {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+    }
+    drop(backend);
     let preference = if input.contains("use detailed answers") {
         "For future reviews, use detailed answers."
     } else {
         "For future reviews, prefer concise answers."
     };
-    Json(json!({"choices":[{"index":0,"message":{"role":"assistant",
+    (
+        StatusCode::OK,
+        Json(json!({"choices":[{"index":0,"message":{"role":"assistant",
         "content":json!({"learnings":[preference]}).to_string()},"finish_reason":"stop"}],
-        "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}))
+        "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})),
+    )
 }
 
 #[derive(Debug)]
@@ -326,6 +340,136 @@ async fn attempt(f: &Fixture) -> crate::turn::cloud::session_end_governance::Ses
     .unwrap();
     port.finish_governance(&report).await.unwrap();
     report
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn expired_batch_checkpoint_restarts_from_canonical_head() {
+    let f = fixture().await;
+    f.store
+        .publish(
+            &f.user,
+            &f.session,
+            json!({"session_facts":{"turn":4}, "canonical":{"next_batch":1}}),
+            "generation-4".into(),
+        )
+        .await
+        .unwrap();
+    f.store
+        .request_extraction(&f.user, &f.session)
+        .await
+        .unwrap();
+    let mut claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
+    f.store
+        .with_fenced_state(&f.user, &f.session, Some(&claim.token), false, |work| {
+            Box::pin(async move {
+                work.working_memory_id = Some("expired-checkpoint".into());
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    claim.work = f.store.load_claim_work(&claim).await.unwrap();
+    f.backend.lock().unwrap().inventory = Some(Vec::new());
+    let port = DurableMemoriaPort {
+        inner: f.inner.clone(),
+        store: f.store.clone(),
+        claim: claim.clone(),
+    };
+    let error = port
+        .retrieve_scoped_typed("session memory", &f.session, 10, &["working"])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("extraction will restart"));
+    let work = f.store.load_claim_work(&claim).await.unwrap();
+    assert_eq!(work.completed_turn, Some(3));
+    assert_eq!(work.active_request.unwrap()["canonical"]["next_batch"], 0);
+    assert!(work.working_memory_id.is_none());
+    f.store.finish_extraction(&claim, false, 4).await.unwrap();
+    retry_now(&f).await;
+    let mut retry = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
+    assert_eq!(
+        retry.work.active_request.as_ref().unwrap()["canonical"]["next_batch"],
+        0
+    );
+    // A completed no-change batch may legitimately have no working record.
+    retry.work = f.store.advance_extraction_batch(&retry, 0).await.unwrap();
+    let port = DurableMemoriaPort {
+        inner: f.inner.clone(),
+        store: f.store.clone(),
+        claim: retry.clone(),
+    };
+    let empty = port
+        .retrieve_scoped_typed("session memory", &f.session, 10, &["working"])
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+
+    // Equal-turn snapshots use the same ordering for selection and the
+    // durable receipt, regardless of the backend's order.
+    {
+        let mut backend = f.backend.lock().unwrap();
+        let mut higher = snapshot_at_turn(&backend.owner, &f.session, 4);
+        higher["memory_id"] = json!("memory-b");
+        let mut lower = snapshot_at_turn(&backend.owner, &f.session, 4);
+        lower["memory_id"] = json!("memory-a");
+        backend.inventory = Some(vec![higher, lower]);
+    }
+    let selected = port
+        .retrieve_scoped_typed("session memory", &f.session, 10, &["working"])
+        .await
+        .unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].memory_id, "memory-b");
+    assert_eq!(
+        f.store
+            .load_claim_work(&retry)
+            .await
+            .unwrap()
+            .working_memory_id,
+        Some("memory-b".into())
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn finalized_discovery_survives_expired_working_snapshot_without_recreating_memory() {
+    let f = fixture().await;
+    let facts = astra_turn_types::session_facts::SessionFacts {
+        turn: 3,
+        active_files: vec![astra_turn_types::session_facts::FileEntry {
+            path: "src/lib.rs".into(),
+            last_action: "write".into(),
+            turn: 3,
+        }],
+        ..Default::default()
+    };
+    f.store
+        .with_fenced_state(&f.user, &f.session, None, true, move |work| {
+            Box::pin(async move {
+                work.latest_facts = Some(serde_json::to_value(facts).unwrap());
+                work.working_memory_id = Some("working-final".into());
+                work.finalize_requested = true;
+                work.finalize_turn = None;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    assert!(attempt(&f).await.consolidation_complete());
+    assert!(f.backend.lock().unwrap().working_active);
+    // The backend may archive or the user may delete this temporary entry.
+    f.backend.lock().unwrap().working_active = false;
+    f.store
+        .request_finalization(&f.user, &f.session)
+        .await
+        .unwrap();
+    assert!(attempt(&f).await.consolidation_complete());
+    assert_eq!(f.backend.lock().unwrap().calls.get("episodic"), Some(&1));
+    assert_eq!(
+        f.store.status(&f.user, &f.session).await.unwrap()["pending"],
+        false
+    );
 }
 
 #[tokio::test]
@@ -626,7 +770,7 @@ async fn public_exit_close_and_status_routes_preserve_ownership_and_durable_hand
 
 #[tokio::test]
 #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
-async fn new_session_refreshes_recent_open_session_without_finalizing_it() {
+async fn new_session_consolidates_recent_open_session_without_closing_it() {
     use astra_services::{
         AcquireWriterAndReserveTurnOutcome, AuthService, DatabaseAuthService,
         DatabaseSessionContextCoordinator, SessionContextCoordinator, SessionService,
@@ -712,7 +856,9 @@ async fn new_session_refreshes_recent_open_session_without_finalizing_it() {
         let mut backend = f.backend.lock().unwrap();
         backend.owner = user.user_id.clone();
         backend.session = source.clone();
-        backend.inventory = Some(Vec::new());
+        // A prior same-turn snapshot need not contain every piece of evidence.
+        // Recovery must still process the full committed canonical head.
+        backend.inventory = Some(vec![snapshot_at_turn(&user.user_id, &source, 1)]);
         backend.working_active = false;
     }
     let coordinator = DatabaseSessionContextCoordinator::new(f.pool.clone());
@@ -740,11 +886,31 @@ async fn new_session_refreshes_recent_open_session_without_finalizing_it() {
     else {
         panic!("writer unavailable")
     };
-    coordinator.commit_turn(&reservation, CanonicalTurnDeltaV1 {
-        schema_version: CANONICAL_TURN_DELTA_SCHEMA_VERSION, completed_turn: 1, journal_event_seq: 1,
-        conversation_seq: 1, compaction_generation: 0, config_version_id: None, mode: CanonicalDeltaModeV1::Append,
-        logical_segments: vec![vec![json!({"role":"user", "content":"Please prefer concise answers for future reviews."})]],
-    }, "commit").await.unwrap();
+    let mut initial_messages = vec![
+        json!({"role":"user", "content":"EARLY-PREFERENCE: Please prefer concise answers for future reviews."}),
+    ];
+    initial_messages.extend(
+        (0..65).map(|index| json!({"role":"user", "content":format!("Continue step {index}")})),
+    );
+    initial_messages
+        .push(json!({"role":"user", "content":format!("Background: {}", "x".repeat(45_000))}));
+    coordinator
+        .commit_turn(
+            &reservation,
+            CanonicalTurnDeltaV1 {
+                schema_version: CANONICAL_TURN_DELTA_SCHEMA_VERSION,
+                completed_turn: 1,
+                journal_event_seq: 1,
+                conversation_seq: 1,
+                compaction_generation: 0,
+                config_version_id: None,
+                mode: CanonicalDeltaModeV1::Append,
+                logical_segments: vec![initial_messages],
+            },
+            "commit",
+        )
+        .await
+        .unwrap();
     coordinator.release_writer(&lease).await.unwrap();
 
     // A separate branch must neither become the memory input nor advance the
@@ -807,18 +973,117 @@ async fn new_session_refreshes_recent_open_session_without_finalizing_it() {
     )
     .with_self_hosted_fallback(transport.base_url.clone(), "fixture-deployment-key".into());
     let runtime = Arc::new(
-        crate::MatrixCloudRuntime::attach(f.pool.clone(), "memory-test")
-            .with_encryptor(encryptor, Some(Arc::new(template))),
+        crate::MatrixCloudRuntime::attach(f.pool.clone(), "memory-test").with_encryptor(
+            encryptor.clone(),
+            Some(Arc::new(template.clone())),
+            Arc::new(
+                astra_services::DatabaseModelService::new(
+                    f.pool.settings().clone(),
+                    encryptor.clone(),
+                )
+                .with_pool(f.pool.clone()),
+            ),
+        ),
     );
     let journal = tempfile::TempDir::new().unwrap();
     let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
-    let state = crate::AppState::new(crate::ServiceInfo::default(), Arc::new(Healthy))
+    let mut state = crate::AppState::new(crate::ServiceInfo::default(), Arc::new(Healthy))
         .with_shared_pool(f.pool.clone())
         .with_auth_service(auth)
         .with_session_service(sessions.clone())
         .with_memoria_config(transport.base_url, Some("fixture-deployment-key".into()))
         .with_self_hosted_memoria_fallback(true)
         .with_matrix_cloud_runtime(Some(runtime));
+
+    // Rejected provider candidates must not permanently hide the first
+    // authorized session on the next discovery page.
+    let owner = astra_services::runs::ProviderRunOwner {
+        provider_id: "fixture-provider".into(),
+        provider_scope_id: "fixture-workspace".into(),
+    };
+    let provider_metadata = |proof: String| {
+        sqlx::types::Json(json!({
+            "__astra_provider_scope_owner_v1": owner,
+            "__astra_provider_scope_proof_v1": proof,
+        }))
+    };
+    let proof = state.fernet_encryptor.sign_provider_session_scope(
+        &user.user_id,
+        &source,
+        &owner.provider_id,
+        &owner.provider_scope_id,
+    );
+    sqlx::query("UPDATE agent_sessions SET metadata = ? WHERE user_id = ? AND session_id = ?")
+        .bind(provider_metadata(proof))
+        .bind(&user.user_id)
+        .bind(&source)
+        .execute(f.pool.get())
+        .await
+        .unwrap();
+    let rejected: Vec<String> = (0..33).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    let mut rejected_sessions = sqlx::QueryBuilder::<sqlx::MySql>::new(
+        "INSERT INTO agent_sessions (user_id,session_id,status,last_active_at,metadata) ",
+    );
+    rejected_sessions.push_values(&rejected, |mut row, id| {
+        row.push_bind(&user.user_id)
+            .push_bind(id)
+            .push_bind("active")
+            .push("DATE_SUB(NOW(6), INTERVAL 10 SECOND)")
+            .push_bind(provider_metadata("A".repeat(43)));
+    });
+    rejected_sessions
+        .build()
+        .execute(f.pool.get())
+        .await
+        .unwrap();
+    let mut rejected_heads = sqlx::QueryBuilder::<sqlx::MySql>::new(
+        "INSERT INTO session_context_heads (isolation_domain,owner_user_id,session_id,branch_id,completed_turn) ",
+    );
+    rejected_heads.push_values(&rejected, |mut row, id| {
+        row.push_bind("server")
+            .push_bind(&user.user_id)
+            .push_bind(id)
+            .push_bind("main")
+            .push_bind(1_i64);
+    });
+    rejected_heads.build().execute(f.pool.get()).await.unwrap();
+    crate::server::session_memory_runtime::discover_stale_session_extractions(
+        &state,
+        &user.user_id,
+        "another",
+        Some(&owner),
+    )
+    .await
+    .unwrap();
+    let claim = f.store.claim(&user.user_id, &source).await.unwrap();
+    assert!(
+        claim.is_some(),
+        "rejected candidates hid an authorized session"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        state.session_memory_wakeup.notified(),
+    )
+    .await
+    .expect("provider discovery should wake the worker");
+    sqlx::query("DELETE FROM agent_session_memory_work WHERE user_id = ? AND session_id = ?")
+        .bind(&user.user_id)
+        .bind(&source)
+        .execute(f.pool.get())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE agent_sessions SET status = 'closed' WHERE user_id = ? AND session_id <> ? AND JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.__astra_provider_scope_owner_v1.provider_id')) = 'fixture-provider'")
+        .bind(&user.user_id)
+        .bind(&source)
+        .execute(f.pool.get())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE agent_sessions SET metadata = NULL WHERE user_id = ? AND session_id = ?")
+        .bind(&user.user_id)
+        .bind(&source)
+        .execute(f.pool.get())
+        .await
+        .unwrap();
     let app = crate::build_app(state.clone());
     let response = app
         .oneshot(
@@ -867,6 +1132,7 @@ async fn new_session_refreshes_recent_open_session_without_finalizing_it() {
         .unwrap();
     sqlx::query("UPDATE agent_session_memory_work SET next_attempt_at=NOW(6) WHERE user_id=? AND session_id=?")
         .bind(&user.user_id).bind(&source).execute(f.pool.get()).await.unwrap();
+    f.backend.lock().unwrap().fail_extraction_at = Some(2);
     crate::server::session_memory_runtime::drive_session_memory_work(
         &state,
         &f.store,
@@ -875,18 +1141,92 @@ async fn new_session_refreshes_recent_open_session_without_finalizing_it() {
     )
     .await
     .unwrap();
+    let work: sqlx::types::Json<SessionMemoryWork> = sqlx::query_scalar(
+        "SELECT state_json FROM agent_session_memory_work WHERE user_id=? AND session_id=?",
+    )
+    .bind(&user.user_id)
+    .bind(&source)
+    .fetch_one(f.pool.get())
+    .await
+    .unwrap();
+    assert_eq!(
+        work.0.active_request.as_ref().unwrap()["canonical"]["next_batch"],
+        1
+    );
+    assert!(
+        work.0
+            .active_request
+            .as_ref()
+            .unwrap()
+            .get("messages")
+            .is_none()
+    );
+    assert!(work.0.completed_turn.is_none());
+    // Recover through a fresh process-local coordinator. The durable cursor,
+    // not an in-memory gate or a repeated first batch, owns retry progress.
+    state.matrix_cloud_runtime = Some(Arc::new(
+        crate::MatrixCloudRuntime::attach(f.pool.clone(), "memory-test-restart").with_encryptor(
+            encryptor.clone(),
+            Some(Arc::new(template)),
+            Arc::new(
+                astra_services::DatabaseModelService::new(f.pool.settings().clone(), encryptor)
+                    .with_pool(f.pool.clone()),
+            ),
+        ),
+    ));
+    sqlx::query("UPDATE agent_session_memory_work SET next_attempt_at=NOW(6) WHERE user_id=? AND session_id=?")
+        .bind(&user.user_id).bind(&source).execute(f.pool.get()).await.unwrap();
+    crate::server::session_memory_runtime::drive_session_memory_work(
+        &state,
+        &f.store,
+        &user.user_id,
+        &source,
+    )
+    .await
+    .unwrap();
+    let invocations: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT round_index, operation_id, status FROM inference_invocations WHERE user_id = ? AND session_id = ? AND purpose = 'memory_extraction' ORDER BY round_index, operation_id",
+    )
+    .bind(&user.user_id)
+    .bind(&source)
+    .fetch_all(f.pool.get())
+    .await
+    .unwrap();
     let backend = f.backend.lock().unwrap();
     let working: Vec<_> = backend
         .writes
         .values()
         .filter(|v| v["memory_type"] == "working")
         .collect();
-    assert_eq!(working.len(), 1);
+    assert!(!working.is_empty());
     assert!(
         working[0]["content"]
             .as_str()
             .unwrap()
             .contains("concise answers")
+    );
+    assert!(
+        backend.extraction_prompts.len() >= 4,
+        "provider requests: {}, recorded invocations: {invocations:?}",
+        backend.extraction_prompts.len()
+    );
+    assert!(invocations.iter().any(|(round, operation, status)| {
+        status == "failed"
+            && invocations
+                .iter()
+                .any(|(other_round, other_operation, other_status)| {
+                    round == other_round
+                        && operation != other_operation
+                        && other_status == "succeeded"
+                })
+    }));
+    assert_eq!(
+        backend
+            .extraction_prompts
+            .iter()
+            .filter(|prompt| prompt.contains("EARLY-PREFERENCE"))
+            .count(),
+        1
     );
     assert!(
         !backend
@@ -903,6 +1243,47 @@ async fn new_session_refreshes_recent_open_session_without_finalizing_it() {
             .status,
         "active"
     );
+    // Discovery preserves the extracted facts as durable memory before
+    // Memoria can expire the temporary working snapshot.
+    crate::server::session_memory_runtime::drive_session_memory_work(
+        &state,
+        &f.store,
+        &user.user_id,
+        &source,
+    )
+    .await
+    .unwrap();
+    assert!(f.backend.lock().unwrap().writes.values().any(|value| {
+        value["memory_type"] == "episodic"
+            && value["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("concise answers"))
+    }));
+    assert!(
+        f.backend
+            .lock()
+            .unwrap()
+            .inventory
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|value| {
+                value["memory_type"] == "working"
+                    && value["content"].as_str().is_some_and(|content| {
+                        crate::session_memory::runner::decode_session_memory_snapshot(
+                            content, &source,
+                        )
+                        .is_some_and(|snapshot| {
+                            snapshot
+                                .narrative
+                                .learnings
+                                .iter()
+                                .any(|item| item.contains("concise answers"))
+                        })
+                    })
+            }),
+        "an open Session must keep its current snapshot after background consolidation"
+    );
     assert!(
         f.store
             .claim(&user.user_id, &source)
@@ -911,8 +1292,7 @@ async fn new_session_refreshes_recent_open_session_without_finalizing_it() {
             .is_none()
     );
 
-    // A handoff finalizes the old generation but does not close the Session.
-    // New turns after resume must be eligible for background refresh again.
+    // A repeated handoff must not duplicate the already consolidated episode.
     f.store
         .request_finalization(&user.user_id, &source)
         .await
@@ -925,6 +1305,10 @@ async fn new_session_refreshes_recent_open_session_without_finalizing_it() {
     )
     .await
     .unwrap();
+    let backend = f.backend.lock().unwrap();
+    assert!(backend.inventory.as_ref().unwrap().is_empty());
+    assert_eq!(backend.calls.get("episodic"), Some(&1));
+    drop(backend);
     assert!(
         f.store
             .claim(&user.user_id, &source)

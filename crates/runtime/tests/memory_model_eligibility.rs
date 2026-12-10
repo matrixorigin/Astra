@@ -3,15 +3,10 @@ use astra_core::{JwtSettings, MatrixOneSettings, SharedPool};
 use astra_runtime::{
     matrix_cloud_runtime::PoolMemoryInferenceResolver,
     memory_hooks::MemoryInferenceRequest,
-    session_memory::{
-        BackgroundActivityBroker, ExtractionRequest, MemoryExtractionService,
-        MemoryInferenceResolver, SpawnDecision,
-    },
+    session_memory::MemoryInferenceResolver,
     turn::cloud::memoria_compact::{MemoriaPort, UserScopedMemoriaPort},
 };
-use astra_services::{
-    AuthService, DatabaseAuthService, FernetTokenEncryptor, event_ingestion::IngestionSender,
-};
+use astra_services::{AuthService, DatabaseAuthService, FernetTokenEncryptor, ModelService};
 use astra_turn_types::{InferenceInvocationScope, InferencePurpose};
 use axum::{
     Json, Router,
@@ -28,6 +23,15 @@ use std::time::Duration;
 
 #[path = "../../services/tests/common/isolated_database.rs"]
 mod isolated_database;
+
+#[allow(dead_code)]
+mod chatgpt_fixture {
+    use astra_services as services;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../services/tests/common/chatgpt_fixture.rs"
+    ));
+}
 
 #[tokio::test]
 #[ignore = "requires ASTRA_TEST_DB_IT=1 and explicitly isolated ASTRA_TEST_DATABASE"]
@@ -130,6 +134,10 @@ async fn check_memory_owner(
     let resolver = Arc::new(PoolMemoryInferenceResolver::new(
         pool.clone(),
         encryptor.clone(),
+        Arc::new(
+            astra_services::DatabaseModelService::new(settings.clone(), encryptor.clone())
+                .with_pool(pool.clone()),
+        ),
     ));
     assert!(resolver.resolve_candidates(&user).await.is_empty());
     let scope = |owner: &str| InferenceInvocationScope::Session {
@@ -143,14 +151,6 @@ async fn check_memory_owner(
         json!({"role":"user","content":"Remember that this project requires regression tests before release."}),
         json!({"role":"assistant","content":"I will add tests and verify the implementation."}),
     ];
-    let (ingestion, mut events) = IngestionSender::for_tests(64);
-    let service = Arc::new(MemoryExtractionService::new(
-        resolver.clone(),
-        memoria,
-        ingestion,
-        user.clone(),
-        Arc::new(BackgroundActivityBroker::new()),
-    ));
     let memory_session = uuid::Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO agent_sessions (session_id,user_id) VALUES (?, ?)")
         .bind(&memory_session)
@@ -158,21 +158,6 @@ async fn check_memory_owner(
         .execute(pool.get())
         .await
         .unwrap();
-    assert_eq!(
-        service.maybe_spawn(ExtractionRequest {
-            inference_scope: scope(&memory_session),
-            messages: messages.clone(),
-            session_facts: Default::default(),
-            had_error: false,
-            reanchors_current_objective: false,
-        }),
-        SpawnDecision::Spawned
-    );
-    assert_eq!(service.wait_for_pending(Duration::from_secs(10)).await, 0);
-    assert!(
-        events.try_recv().is_ok(),
-        "extraction must emit its deterministic/degraded outcome"
-    );
     assert_eq!(
         hits.load(Ordering::SeqCst),
         0,
@@ -211,6 +196,59 @@ async fn check_memory_owner(
         "revoked personal model must not be called"
     );
     hits.store(0, Ordering::SeqCst);
+
+    // The owner can use a subscription for ordinary chat; background memory
+    // must use the same admitted connection instead of deployment credentials.
+    let provider = chatgpt_fixture::ProviderFixture::start().await;
+    let models = Arc::new(
+        astra_services::DatabaseModelService::new(settings.clone(), encryptor.clone())
+            .with_pool(pool.clone())
+            .with_chatgpt_config(astra_services::chatgpt::ChatgptConfig::for_test(
+                &provider.base,
+            )),
+    );
+    let connection = provider.connect(models.as_ref(), &user).await;
+    models
+        .create_user_model(
+            user.clone(),
+            astra_services::UserModelCreateRequestData {
+                inference_protocol: None,
+                responses_reasoning_history: None,
+                connection_id: Some(connection),
+                name: "subscription-memory".into(),
+                provider: "chatgpt".into(),
+                model: "fixture-model".into(),
+                base_url: None,
+                api_key: String::new(),
+                context_window: 128000,
+                is_default: true,
+            },
+        )
+        .await
+        .unwrap();
+    let subscription_resolver =
+        PoolMemoryInferenceResolver::new(pool.clone(), encryptor.clone(), models);
+    let subscription = subscription_resolver.resolve_candidates(&user).await;
+    assert_eq!(subscription.len(), 1);
+    let invocation = scope(&memory_session);
+    let prior_requests = provider.state.requests.lock().unwrap().len();
+    let result = subscription[0]
+        .complete(MemoryInferenceRequest {
+            purpose: InferencePurpose::MemoryExtraction,
+            invocation_scope: &invocation,
+            messages: &messages,
+            max_output_tokens: 128,
+            preferred_temperature: 0.0,
+            deadline: Duration::from_secs(5),
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.text, "OK");
+    assert_eq!(
+        provider.state.requests.lock().unwrap().len(),
+        prior_requests + 1
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
 
     let control = format!("local-{}", uuid::Uuid::new_v4());
     sqlx::query("INSERT INTO auth_users (user_id, username, email, password_hash, is_active) VALUES (?, ?, ?, '', 1)")

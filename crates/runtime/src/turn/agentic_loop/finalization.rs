@@ -2882,16 +2882,13 @@ mod tests {
         use std::sync::Arc;
         let (ingestion, rx) = astra_services::event_ingestion::IngestionSender::for_tests(256);
         let memoria = Arc::new(CapturingMemoriaForFinalize::default());
-        let svc = Arc::new(
-            crate::session_memory::MemoryExtractionService::new(
-                Arc::new(crate::session_memory::ConstMemoryInferenceResolver(None)),
-                Arc::clone(&memoria) as Arc<dyn crate::turn::cloud::memoria_compact::MemoriaPort>,
-                ingestion,
-                state.owner_user_id.as_deref().unwrap_or("test-user"),
-                Arc::new(crate::session_memory::BackgroundActivityBroker::new()),
-            )
-            .with_local_current_snapshot(),
-        );
+        let svc = Arc::new(crate::session_memory::MemoryExtractionService::new(
+            Arc::new(crate::session_memory::ConstMemoryInferenceResolver(None)),
+            Arc::clone(&memoria) as Arc<dyn crate::turn::cloud::memoria_compact::MemoriaPort>,
+            ingestion,
+            state.owner_user_id.as_deref().unwrap_or("test-user"),
+            Arc::new(crate::session_memory::BackgroundActivityBroker::new()),
+        ));
         state.memory_extraction_service = Some(svc);
         (rx, memoria)
     }
@@ -2933,13 +2930,6 @@ mod tests {
 
         finalize_and_render(&mut host, &mut state).await;
 
-        let pending = state
-            .memory_extraction_service
-            .as_ref()
-            .expect("memory extraction service")
-            .wait_for_pending(std::time::Duration::from_secs(2))
-            .await;
-        assert_eq!(pending, 0);
         assert!(
             memoria.stored.lock().unwrap().is_empty(),
             "turn completion must not dispatch optional session-finalization work"
@@ -2994,15 +2984,6 @@ mod tests {
         assert_eq!(
             count, 0,
             "the Context owner already holds this turn's input"
-        );
-        assert_eq!(
-            state
-                .memory_extraction_service
-                .as_ref()
-                .unwrap()
-                .wait_for_pending(std::time::Duration::from_millis(20))
-                .await,
-            0
         );
         assert!(memoria.stored.lock().unwrap().is_empty());
     }

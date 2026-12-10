@@ -68,6 +68,12 @@ impl SessionMemoryWork {
         self.optional_complete = false;
         self.last_report = None;
     }
+
+    fn request_retained_cleanup(&mut self) {
+        if self.finalize_requested && self.finalize_turn.is_none() && self.consolidation_complete {
+            self.optional_complete = false;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -99,7 +105,7 @@ fn release_schedule(success: bool) -> (&'static str, &'static str) {
         ("NOW(6)", "0")
     } else {
         (
-            "DATE_ADD(NOW(6), INTERVAL LEAST(960, 5 * POW(2, LEAST(GREATEST(attempts - 1, 0), 8))) SECOND)",
+            "DATE_ADD(NOW(6), INTERVAL LEAST(3600, 5 * POW(2, LEAST(GREATEST(attempts - 1, 0), 10))) SECOND)",
             "attempts",
         )
     }
@@ -158,6 +164,7 @@ impl SessionMemoryLifecycleStore {
                 if work.canonical_turn > work.completed_turn.unwrap_or(0) {
                     work.reset_plan();
                 }
+                work.request_retained_cleanup();
                 work.finalize_requested = true;
                 let latest_turn = work.latest_turn.unwrap_or(0);
                 work.finalize_turn = Some(work.canonical_turn.max(latest_turn));
@@ -181,8 +188,8 @@ impl SessionMemoryLifecycleStore {
         .await
     }
 
-    /// Schedule an idle session's committed context without publishing another
-    /// copy of the conversation. The existing recovery worker loads that head.
+    /// Preserve an active session's committed context using the same durable
+    /// extraction and consolidation owner as an explicit handoff.
     pub async fn request_canonical_extraction(
         &self,
         user: &str,
@@ -198,12 +205,13 @@ impl SessionMemoryLifecycleStore {
                 {
                     return Ok(false);
                 }
-                if work.finalize_requested {
-                    work.finalize_requested = false;
-                    work.finalize_turn = None;
-                    work.reset_plan();
-                }
+                work.reset_plan();
                 work.extraction_requested = true;
+                work.finalize_requested = true;
+                // Unlike an explicit handoff, discovery may race an active
+                // turn. Consolidate its eventual committed head, not a stale
+                // turn observed while scheduling.
+                work.finalize_turn = None;
                 Ok(true)
             })
         })
@@ -284,6 +292,54 @@ impl SessionMemoryLifecycleStore {
             &claim.token,
             false,
             |work| Box::pin(async move { Ok(work.clone()) }),
+        )
+        .await
+    }
+
+    /// Advance only after the current batch is durably reflected in working
+    /// memory. The source head and cursor live in the existing active request.
+    pub async fn advance_extraction_batch(
+        &self,
+        claim: &SessionMemoryWorkClaim,
+        current: u32,
+    ) -> Result<SessionMemoryWork, String> {
+        let generation = claim.work.active_fingerprint.clone();
+        self.with_fenced_state(
+            &claim.user_id,
+            &claim.session_id,
+            Some(&claim.token),
+            false,
+            move |work| {
+                Box::pin(async move {
+                    if work.active_fingerprint != generation {
+                        return Err("memory extraction generation was superseded".into());
+                    }
+                    let source = work
+                        .active_request
+                        .as_mut()
+                        .and_then(|request| request.get_mut("canonical"))
+                        .and_then(Value::as_object_mut)
+                        .ok_or("missing canonical extraction source")?;
+                    if source.get("next_batch").and_then(Value::as_u64) != Some(u64::from(current))
+                    {
+                        return Err("memory extraction batch was superseded".into());
+                    }
+                    let next = current
+                        .checked_add(1)
+                        .ok_or("memory extraction batch overflow")?;
+                    source.insert("next_batch".into(), Value::from(next));
+                    if let Some(key) = work
+                        .prepared_working
+                        .as_ref()
+                        .and_then(|prepared| prepared.get("key"))
+                        .and_then(Value::as_str)
+                    {
+                        work.receipts.remove(key);
+                    }
+                    work.prepared_working = None;
+                    Ok(work.clone())
+                })
+            },
         )
         .await
     }
@@ -672,6 +728,7 @@ pub(crate) async fn request_finalization_tx(
     {
         work.reset_plan();
     }
+    work.request_retained_cleanup();
     work.finalize_requested = true;
     work.finalize_turn = None;
     sqlx::query("UPDATE agent_session_memory_work SET state_json = ?, complete = ?, next_attempt_at = NOW(6) WHERE user_id = ? AND session_id = ?")

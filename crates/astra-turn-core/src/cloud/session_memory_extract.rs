@@ -2,37 +2,9 @@
 //!
 //! Extracts changed session state into a canonical working-memory snapshot.
 
-use std::time::Instant;
-
 use serde_json::Value;
 
 use astra_turn_types::is_runtime_owned_message;
-
-// ---------------------------------------------------------------------------
-// State
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Default)]
-pub struct SessionMemoryState {
-    pub content_fingerprint: Option<u64>,
-    pub last_extraction_time: Option<Instant>,
-}
-
-impl SessionMemoryState {
-    /// Advance only after a confirmed snapshot or a model-confirmed no-op.
-    /// Failed attempts must remain eligible for retry.
-    pub fn mark_extracted(&mut self, content_fingerprint: u64) {
-        self.content_fingerprint = Some(content_fingerprint);
-        self.last_extraction_time = Some(Instant::now());
-    }
-}
-
-/// Run on the first meaningful snapshot and whenever the canonical extraction
-/// input changes. Token counts and tool-call counts are deliberately excluded:
-/// they are indirect cost signals, not evidence that memory became stale.
-pub fn should_extract(state: &SessionMemoryState, content_fingerprint: u64) -> bool {
-    state.content_fingerprint != Some(content_fingerprint)
-}
 
 // ---------------------------------------------------------------------------
 // Template
@@ -103,84 +75,103 @@ pub fn build_extraction_prompt(current_memory: &str, recent_messages: &[Value]) 
     ]
 }
 
-/// Keep only the evidence the extractor can consume, before it is handed to
-/// durable background work. This bounds persisted input as well as the prompt.
-pub fn bounded_extraction_messages(messages: &[Value]) -> Vec<Value> {
-    const MAX_MESSAGES: usize = 64;
-    const MAX_TOTAL_CHARS: usize = 20_000;
+const MAX_EXTRACTION_CHARS: usize = 20_000;
+const MAX_USER_PART_CHARS: usize = 15_000;
 
-    // Compaction may have replaced early user messages with one canonical
-    // summary. Keep that evidence even when more than 64 newer messages follow.
+/// Divide evidence into bounded chronological prompts. A long user message is
+/// split rather than silently losing its middle; the latest canonical summary
+/// remains available in each prompt as attributed historical context.
+pub fn extraction_batches(messages: &[Value]) -> Vec<Vec<Value>> {
     let summary = messages
         .iter()
         .rev()
         .find_map(crate::cloud::history_summary::history_summary_text)
         .map(|text| clip_extraction_message(text, 4_000));
-    let mut total_chars = summary.as_ref().map_or(0, |text| {
+    let summary_chars = summary.as_ref().map_or(0, |text| {
         "[HISTORICAL SUMMARY]: \n".len() + text.chars().count()
     });
-    let mut rendered = Vec::new();
-    // Human input carries the authoritative requirements and corrections.
-    // Spend the same bounded budget on recent human evidence first, then use
-    // any remaining space for assistant and tool evidence. Preserve chronology
-    // after selection rather than letting verbose tool activity evict all users.
-    for human in [true, false] {
-        for (index, msg) in messages.iter().enumerate().rev() {
-            if rendered.len() == MAX_MESSAGES {
-                break;
+    let new_batch = || {
+        summary
+            .as_ref()
+            .map(|text| crate::cloud::history_summary::history_summary_message(text.clone()))
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    let mut batches = Vec::new();
+    let mut batch = new_batch();
+    let mut used = summary_chars;
+    let mut last_user: Option<Value> = None;
+    for message in messages {
+        if crate::cloud::history_summary::history_summary_text(message).is_some()
+            || is_ephemeral_for_memory_extraction(message)
+        {
+            continue;
+        }
+        let Some(role) = message.get("role").and_then(Value::as_str) else {
+            continue;
+        };
+        if !matches!(role, "user" | "assistant" | "tool") {
+            continue;
+        }
+        let Some(content) = extraction_message_content(message, role) else {
+            continue;
+        };
+        let parts: Vec<String> = if role == "user" {
+            let mut parts = Vec::new();
+            let mut part = String::new();
+            let mut count = 0;
+            for ch in content.chars() {
+                part.push(ch);
+                count += 1;
+                if count == MAX_USER_PART_CHARS {
+                    parts.push(std::mem::take(&mut part));
+                    count = 0;
+                }
             }
-            if is_ephemeral_for_memory_extraction(msg) {
-                continue;
+            if !part.is_empty() {
+                parts.push(part);
             }
-            let role = msg.get("role").and_then(Value::as_str).unwrap_or("?");
-            if (role == "user") != human {
-                continue;
+            parts
+        } else {
+            vec![clip_extraction_message(
+                &content,
+                if role == "tool" { 2_400 } else { 1_600 },
+            )]
+        };
+        for part in parts {
+            let chars = role.len() + part.chars().count() + 5;
+            if used.saturating_add(chars) > MAX_EXTRACTION_CHARS {
+                batches.push(batch);
+                batch = new_batch();
+                used = summary_chars;
+                if role == "assistant"
+                    && let Some(anchor) = &last_user
+                {
+                    let content =
+                        clip_extraction_message(anchor["content"].as_str().unwrap_or(""), 1_000);
+                    used += "user".len() + content.chars().count() + 5;
+                    batch.push(serde_json::json!({"role":"user", "content":content}));
+                }
             }
-            let label = match role {
-                "user" => "USER",
-                "assistant" => "ASSISTANT",
-                "tool" => "TOOL",
-                _ => continue,
-            };
-            let Some(content) = extraction_message_content(msg, role) else {
-                continue;
-            };
-            let per_message_cap = if role == "tool" { 2_400 } else { 1_600 };
-            let content = clip_extraction_message(&content, per_message_cap);
-            let line_chars = format!("[{label}]: {content}\n").chars().count();
-            if total_chars.saturating_add(line_chars) > MAX_TOTAL_CHARS {
-                continue;
+            let projected = serde_json::json!({"role": role, "content": part});
+            if role == "user" {
+                last_user = Some(projected.clone());
             }
-            total_chars += line_chars;
-            rendered.push((index, serde_json::json!({"role": role, "content": content})));
+            batch.push(projected);
+            used += chars;
         }
     }
-    rendered.sort_unstable_by_key(|(index, _)| *index);
-    let mut rendered: Vec<_> = rendered.into_iter().map(|(_, message)| message).collect();
-    // Recovery applies the same conversation projection again. Keep its user
-    // boundary so an assistant message cannot disappear on the second pass.
-    let mut has_user = false;
-    rendered.retain(
-        |message| match message.get("role").and_then(Value::as_str) {
-            Some("user") => {
-                has_user = true;
-                true
-            }
-            Some("assistant") => has_user,
-            _ => true,
-        },
-    );
-    if let Some(summary) = summary {
-        rendered.insert(
-            0,
-            crate::cloud::history_summary::history_summary_message(summary),
-        );
+    if !batch.is_empty() || batches.is_empty() {
+        batches.push(batch);
     }
-    rendered
+    batches
 }
 
 fn render_recent(messages: &[Value]) -> String {
-    bounded_extraction_messages(messages)
+    extraction_batches(messages)
+        .into_iter()
+        .last()
+        .unwrap_or_default()
         .iter()
         .filter_map(|msg| {
             if let Some(summary) = crate::cloud::history_summary::history_summary_text(msg) {
@@ -312,7 +303,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn bounded_extraction_prioritizes_user_evidence_and_preserves_order() {
+    fn bounded_extraction_keeps_short_user_evidence_and_preserves_order() {
         let mut messages = vec![
             json!({"role":"user", "content":"Prefer concise reviews."}),
             json!({"role":"assistant", "content":"Understood."}),
@@ -321,8 +312,8 @@ mod tests {
             messages.push(json!({"role":"user", "content":format!("Continue task {index}")}));
             messages.push(json!({"role":"assistant", "content":"Done."}));
         }
-        let result = bounded_extraction_messages(&messages);
-        assert_eq!(result.len(), 64);
+        let result = extraction_batches(&messages).into_iter().next().unwrap();
+        assert_eq!(result.len(), 82);
         assert_eq!(result[0]["content"], "Prefer concise reviews.");
         assert!(
             result
@@ -337,15 +328,27 @@ mod tests {
     }
 
     #[test]
-    fn extraction_freshness_follows_semantic_fingerprint() {
-        let mut state = SessionMemoryState::default();
-        assert!(should_extract(&state, 41));
-
-        state.mark_extracted(41);
-
-        assert!(!should_extract(&state, 41));
-        assert!(should_extract(&state, 42));
-        assert!(state.last_extraction_time.is_some());
+    fn extraction_batches_cover_long_user_evidence_with_bounded_prompts() {
+        let original = format!("first {} last", "界".repeat(45_000));
+        let messages = vec![
+            json!({"role":"user", "content": original}),
+            json!({"role":"assistant", "content":"I will follow the request."}),
+            json!({"role":"user", "content":"Correction: use the latest setting."}),
+        ];
+        let batches = extraction_batches(&messages);
+        assert!(batches.len() > 1);
+        let user_text: String = batches
+            .iter()
+            .flatten()
+            .filter(|message| message["role"] == "user")
+            .filter_map(|message| message["content"].as_str())
+            .collect();
+        assert!(user_text.contains(&original));
+        assert!(user_text.contains("Correction: use the latest setting."));
+        for batch in &batches {
+            let prompt = build_extraction_prompt("", batch);
+            assert!(prompt[1]["content"].as_str().unwrap().chars().count() < 20_200);
+        }
     }
 
     #[test]

@@ -222,8 +222,7 @@ pub use astra_turn_core::{
         CacheBreakCause, CacheBreakDetector, CacheBreakEvent, CacheFingerprint, diff_fingerprints,
     },
     cloud_session_memory_extract::{
-        SESSION_MEMORY_TEMPLATE, SessionMemoryState, build_extraction_prompt, extract_section,
-        should_extract as should_extract_session_memory,
+        SESSION_MEMORY_TEMPLATE, build_extraction_prompt, extract_section,
     },
     cloud_summary::{SummaryLlmClient, SummaryResponse},
     complete::build_turn_complete_event,

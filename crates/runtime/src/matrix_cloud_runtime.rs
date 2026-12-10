@@ -29,11 +29,20 @@ pub fn matrix_settings_from_env() -> Result<MatrixOneSettings, String> {
 pub struct PoolMemoryInferenceResolver {
     pool: SharedPool,
     encryptor: Arc<astra_services::FernetTokenEncryptor>,
+    model_service: Arc<dyn astra_services::ModelService>,
 }
 
 impl PoolMemoryInferenceResolver {
-    pub fn new(pool: SharedPool, encryptor: Arc<astra_services::FernetTokenEncryptor>) -> Self {
-        Self { pool, encryptor }
+    pub fn new(
+        pool: SharedPool,
+        encryptor: Arc<astra_services::FernetTokenEncryptor>,
+        model_service: Arc<dyn astra_services::ModelService>,
+    ) -> Self {
+        Self {
+            pool,
+            encryptor,
+            model_service,
+        }
     }
 }
 
@@ -70,13 +79,13 @@ impl crate::session_memory::MemoryInferenceResolver for PoolMemoryInferenceResol
             }
         };
         if offerings.is_empty() {
-            // A personal default is an explicit, owner-bound model selection.
-            // Admission is revalidated by DurableMemoryInferenceClient before
-            // every request; a memory grant never selects deployment credentials.
+            // Use the same default eligibility as interactive model selection.
+            // The shared ModelService revalidates ownership and credentials
+            // before every background provider request.
             let personal = sqlx::query_as::<_, (String, String)>(
                 "SELECT model_id, model_name FROM user_llm_models \
-                 WHERE user_id = ? AND is_default = 1 AND is_active = 1 \
-                   AND connection_id IS NULL ORDER BY updated_at DESC, model_id ASC LIMIT 1",
+                 WHERE user_id = ? AND is_default = 1 AND (is_active = 1 OR connection_id IS NOT NULL) \
+                 ORDER BY updated_at DESC, model_id ASC LIMIT 1",
             )
             .bind(user_id)
             .fetch_optional(pool)
@@ -88,7 +97,7 @@ impl crate::session_memory::MemoryInferenceResolver for PoolMemoryInferenceResol
                             offering_id,
                             model_name,
                             self.pool.clone(),
-                            self.encryptor.clone(),
+                            self.model_service.clone(),
                             user_id,
                         )) as crate::memory_hooks::MemoryInferenceClient,
                     ]
@@ -107,7 +116,7 @@ impl crate::session_memory::MemoryInferenceResolver for PoolMemoryInferenceResol
                     offering.offering_id,
                     offering.model.model_name,
                     self.pool.clone(),
-                    self.encryptor.clone(),
+                    self.model_service.clone(),
                     user_id,
                 )) as crate::memory_hooks::MemoryInferenceClient
             })
@@ -182,6 +191,7 @@ impl MatrixCloudRuntime {
         mut self,
         enc: Arc<astra_services::FernetTokenEncryptor>,
         memoria_client: Option<Arc<dyn crate::turn::cloud::memoria_compact::MemoriaPort>>,
+        model_service: Arc<dyn astra_services::ModelService>,
     ) -> Self {
         self.encryptor = Some(Arc::clone(&enc));
         let ingestion = self.ingestion.lock().ok().and_then(|g| g.as_ref().cloned());
@@ -190,6 +200,7 @@ impl MatrixCloudRuntime {
                 Arc::new(PoolMemoryInferenceResolver {
                     pool: self.shared_pool.clone(),
                     encryptor: Arc::clone(&enc),
+                    model_service,
                 });
             let broker = Arc::new(crate::session_memory::BackgroundActivityBroker::new());
             let svc = Arc::new(

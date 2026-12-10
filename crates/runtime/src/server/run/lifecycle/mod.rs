@@ -7927,21 +7927,6 @@ impl AgenticRunLifecycleService {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
 
-        // Turn-owned background_task_count reached zero, but the
-        // session-memory extraction service has its own pending
-        // counter (see `MemoryExtractionService::wait_for_pending`).
-        // Fold it into the same shutdown deadline so we don't kill
-        // in-flight Memoria writes mid-HTTP.
-        if let Some(svc) = self.memory_extraction_service.as_ref() {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return false;
-            }
-            let leftover = svc.wait_for_pending(remaining).await;
-            if leftover > 0 {
-                return false;
-            }
-        }
         true
     }
 
@@ -8004,36 +7989,13 @@ impl AgenticRunLifecycleService {
             .values()
             .map(|entry| Arc::clone(&entry.spawner))
             .collect::<Vec<_>>();
-        let memory_service = self.memory_extraction_service.clone();
-        let stop_memory = async {
-            match memory_service {
-                Some(service) => {
-                    service
-                        .stop_for_process_shutdown(
-                            deadline.saturating_duration_since(tokio::time::Instant::now()),
-                        )
-                        .await
-                }
-                None => 0,
-            }
-        };
-        let stop_children = async {
-            futures_util::future::join_all(spawners.iter().map(|spawner| {
-                spawner.shutdown_and_wait_with_reason(
-                    deadline.saturating_duration_since(tokio::time::Instant::now()),
-                    "server shutdown stopped a process-local agent executor",
-                )
-            }))
-            .await;
-        };
-        let (leftover_memory, ()) = tokio::join!(stop_memory, stop_children);
-        if leftover_memory > 0 {
-            tracing::error!(
-                target: "astra_runtime::run_lifecycle",
-                leftover = leftover_memory,
-                "session-memory workers did not stop before the process shutdown deadline"
-            );
-        }
+        futures_util::future::join_all(spawners.iter().map(|spawner| {
+            spawner.shutdown_and_wait_with_reason(
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                "server shutdown stopped a process-local agent executor",
+            )
+        }))
+        .await;
         self.drain_background_tasks_with_checkpoint(
             deadline.saturating_duration_since(tokio::time::Instant::now()),
             false,
