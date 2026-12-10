@@ -1022,8 +1022,8 @@ pub struct SessionCreateRequest {
     pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_session_ref: Option<String>,
-    /// A client may suppress optional background memory discovery for this
-    /// creation. `true` never overrides the owner's server-side preference.
+    /// Set to `false` to disable automatic memory work for a newly created
+    /// Session. `true` never overrides the owner's server-side preference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_memory_enabled: Option<bool>,
 }

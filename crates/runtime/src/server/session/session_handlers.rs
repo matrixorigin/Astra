@@ -394,10 +394,20 @@ pub(crate) async fn create_session_handler(
         )
     })?;
     let discover_memory = request.auto_memory_enabled != Some(false);
+    let mut metadata = request.metadata;
+    if let Some(metadata) = metadata.as_mut() {
+        metadata.remove(astra_services::auth::session::SESSION_AUTO_MEMORY_DISABLED_KEY);
+    }
+    if !discover_memory {
+        metadata.get_or_insert_default().insert(
+            astra_services::auth::session::SESSION_AUTO_MEMORY_DISABLED_KEY.to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
     let data = SessionCreateRequestData {
         agent_id: request.agent_id,
         title: request.title,
-        metadata: request.metadata,
+        metadata,
     };
     let memory_provider = match &principal.origin {
         astra_services::AuthPrincipalOrigin::ProviderAuthorizedRequest(context) => {

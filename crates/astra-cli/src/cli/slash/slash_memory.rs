@@ -492,6 +492,7 @@ fn select_session_memory_record(
     let memories = payload
         .get("memories")
         .and_then(serde_json::Value::as_array)
+        .or_else(|| payload.get("items").and_then(serde_json::Value::as_array))
         .or_else(|| payload.as_array())
         .into_iter()
         .flatten()
@@ -1349,15 +1350,21 @@ mod tests {
                 }
             ]
         });
-        let record = select_session_memory_record(&payload, "sess-1").expect("session memory");
-        assert_eq!(record.memory_id, "mem-1");
-        assert!(
-            record
-                .summary
-                .as_deref()
-                .is_some_and(|summary| summary.contains("Fix memory"))
-        );
-        assert!(record.body.contains("Fix memory"));
+        for response in [
+            payload.clone(),
+            serde_json::json!({"items":payload["memories"]}),
+            payload["memories"].clone(),
+        ] {
+            let record = select_session_memory_record(&response, "sess-1").expect("session memory");
+            assert_eq!(record.memory_id, "mem-1");
+            assert!(
+                record
+                    .summary
+                    .as_deref()
+                    .is_some_and(|summary| summary.contains("Fix memory"))
+            );
+            assert!(record.body.contains("Fix memory"));
+        }
     }
 
     #[test]

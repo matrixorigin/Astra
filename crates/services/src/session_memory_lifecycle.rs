@@ -68,12 +68,6 @@ impl SessionMemoryWork {
         self.optional_complete = false;
         self.last_report = None;
     }
-
-    fn request_retained_cleanup(&mut self) {
-        if self.finalize_requested && self.finalize_turn.is_none() && self.consolidation_complete {
-            self.optional_complete = false;
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -164,7 +158,6 @@ impl SessionMemoryLifecycleStore {
                 if work.canonical_turn > work.completed_turn.unwrap_or(0) {
                     work.reset_plan();
                 }
-                work.request_retained_cleanup();
                 work.finalize_requested = true;
                 let latest_turn = work.latest_turn.unwrap_or(0);
                 work.finalize_turn = Some(work.canonical_turn.max(latest_turn));
@@ -302,6 +295,7 @@ impl SessionMemoryLifecycleStore {
         &self,
         claim: &SessionMemoryWorkClaim,
         current: u32,
+        snapshot: Option<String>,
     ) -> Result<SessionMemoryWork, String> {
         let generation = claim.work.active_fingerprint.clone();
         self.with_fenced_state(
@@ -328,6 +322,9 @@ impl SessionMemoryLifecycleStore {
                         .checked_add(1)
                         .ok_or("memory extraction batch overflow")?;
                     source.insert("next_batch".into(), Value::from(next));
+                    if let Some(snapshot) = snapshot {
+                        source.insert("partial_snapshot".into(), Value::from(snapshot));
+                    }
                     if let Some(key) = work
                         .prepared_working
                         .as_ref()
@@ -728,7 +725,12 @@ pub(crate) async fn request_finalization_tx(
     {
         work.reset_plan();
     }
-    work.request_retained_cleanup();
+    // This function is called only for the active-to-closed transition. An
+    // earlier handoff kept the resumable Session's working entries; close can
+    // now clean them up without recreating its already-consolidated episode.
+    if work.consolidation_complete {
+        work.optional_complete = false;
+    }
     work.finalize_requested = true;
     work.finalize_turn = None;
     sqlx::query("UPDATE agent_session_memory_work SET state_json = ?, complete = ?, next_attempt_at = NOW(6) WHERE user_id = ? AND session_id = ?")

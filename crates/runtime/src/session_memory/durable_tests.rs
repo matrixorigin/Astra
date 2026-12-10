@@ -26,6 +26,7 @@ struct Backend {
     unsupported_idempotency: bool,
     extraction_prompts: Vec<String>,
     fail_extraction_at: Option<usize>,
+    delete_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 fn assert_authority(headers: &HeaderMap, backend: &Backend) {
     assert_eq!(
@@ -161,6 +162,14 @@ async fn delete_memory(
     Path(id): Path<String>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> StatusCode {
+    let gate = {
+        let backend = state.lock().unwrap();
+        backend.delete_gate.clone()
+    };
+    if let Some((started, release)) = gate {
+        started.notify_one();
+        release.notified().await;
+    }
     let mut backend = state.lock().unwrap();
     assert_authority(&headers, &backend);
     assert_eq!(query.get("branch").map(String::as_str), Some("main"));
@@ -319,6 +328,106 @@ async fn fixture() -> Fixture {
 async fn retry_now(f: &Fixture) {
     sqlx::query("UPDATE agent_session_memory_work SET next_attempt_at = NOW(6) WHERE user_id = ? AND session_id = ?").bind(&f.user).bind(&f.session).execute(f.pool.get()).await.unwrap();
 }
+async fn close_session(f: &Fixture) {
+    use astra_services::auth::{DatabaseSessionService, SessionService, SessionUpdateRequestData};
+    DatabaseSessionService::new(MatrixOneSettings::from_env())
+        .with_pool(f.pool.clone())
+        .update_session(
+            f.session.clone(),
+            f.user.clone(),
+            SessionUpdateRequestData {
+                title: None,
+                metadata: None,
+                metadata_patch: None,
+                status: Some("closed".into()),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn slow_stale_snapshot_delete_does_not_hold_turn_admission() {
+    use astra_services::{
+        AcquireWriterAndReserveTurnOutcome, DatabaseSessionContextCoordinator,
+        SessionContextCoordinator,
+    };
+    use astra_turn_types::{
+        ActorContextV1, ActorKindV1, AuthorityEpochsV1, SessionKeyV1, SessionSurfaceV1,
+    };
+
+    let f = fixture().await;
+    f.store
+        .request_finalization(&f.user, &f.session)
+        .await
+        .unwrap();
+    let claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
+    f.store
+        .with_fenced_state(&f.user, &f.session, Some(&claim.token), false, |work| {
+            Box::pin(async move {
+                work.working_memory_id = Some("current".into());
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut backend = f.backend.lock().unwrap();
+        let mut stale = snapshot_at_turn(&backend.owner, &f.session, 2);
+        stale["memory_id"] = json!("stale");
+        let mut current = snapshot_at_turn(&backend.owner, &f.session, 3);
+        current["memory_id"] = json!("current");
+        backend.inventory = Some(vec![stale, current]);
+        backend.delete_gate = Some((started.clone(), release.clone()));
+    }
+    let port = DurableMemoriaPort {
+        inner: f.inner.clone(),
+        store: f.store.clone(),
+        claim,
+    };
+    let deletion = tokio::spawn(async move { port.delete("stale").await });
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+
+    let coordinator = DatabaseSessionContextCoordinator::new(f.pool.clone());
+    let key = SessionKeyV1::owner_session("server", &f.user, &f.session, "main");
+    let actor = ActorContextV1::owner_user(
+        &f.user,
+        "memory-cleanup-test",
+        ActorKindV1::Server,
+        SessionSurfaceV1::Server,
+        None,
+        AuthorityEpochsV1::default(),
+    );
+    let admission = tokio::time::timeout(
+        Duration::from_secs(5),
+        coordinator.acquire_writer_and_reserve_turn(
+            &key,
+            None,
+            &actor,
+            Duration::from_secs(30),
+            "writer",
+            "turn",
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    release.notify_one();
+    assert!(
+        deletion.await.unwrap().is_ok(),
+        "delete timed out waiting for turn admission"
+    );
+    let AcquireWriterAndReserveTurnOutcome::Ready { lease, .. } = admission else {
+        panic!("follow-up turn was not admitted: {admission:?}");
+    };
+    coordinator.release_writer(&lease).await.unwrap();
+}
 async fn attempt(f: &Fixture) -> crate::turn::cloud::session_end_governance::SessionEndReport {
     retry_now(f).await;
     // Each attempt constructs a fresh service and transport to model restart.
@@ -340,95 +449,6 @@ async fn attempt(f: &Fixture) -> crate::turn::cloud::session_end_governance::Ses
     .unwrap();
     port.finish_governance(&report).await.unwrap();
     report
-}
-
-#[tokio::test]
-#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
-async fn expired_batch_checkpoint_restarts_from_canonical_head() {
-    let f = fixture().await;
-    f.store
-        .publish(
-            &f.user,
-            &f.session,
-            json!({"session_facts":{"turn":4}, "canonical":{"next_batch":1}}),
-            "generation-4".into(),
-        )
-        .await
-        .unwrap();
-    f.store
-        .request_extraction(&f.user, &f.session)
-        .await
-        .unwrap();
-    let mut claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
-    f.store
-        .with_fenced_state(&f.user, &f.session, Some(&claim.token), false, |work| {
-            Box::pin(async move {
-                work.working_memory_id = Some("expired-checkpoint".into());
-                Ok(())
-            })
-        })
-        .await
-        .unwrap();
-    claim.work = f.store.load_claim_work(&claim).await.unwrap();
-    f.backend.lock().unwrap().inventory = Some(Vec::new());
-    let port = DurableMemoriaPort {
-        inner: f.inner.clone(),
-        store: f.store.clone(),
-        claim: claim.clone(),
-    };
-    let error = port
-        .retrieve_scoped_typed("session memory", &f.session, 10, &["working"])
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("extraction will restart"));
-    let work = f.store.load_claim_work(&claim).await.unwrap();
-    assert_eq!(work.completed_turn, Some(3));
-    assert_eq!(work.active_request.unwrap()["canonical"]["next_batch"], 0);
-    assert!(work.working_memory_id.is_none());
-    f.store.finish_extraction(&claim, false, 4).await.unwrap();
-    retry_now(&f).await;
-    let mut retry = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
-    assert_eq!(
-        retry.work.active_request.as_ref().unwrap()["canonical"]["next_batch"],
-        0
-    );
-    // A completed no-change batch may legitimately have no working record.
-    retry.work = f.store.advance_extraction_batch(&retry, 0).await.unwrap();
-    let port = DurableMemoriaPort {
-        inner: f.inner.clone(),
-        store: f.store.clone(),
-        claim: retry.clone(),
-    };
-    let empty = port
-        .retrieve_scoped_typed("session memory", &f.session, 10, &["working"])
-        .await
-        .unwrap();
-    assert!(empty.is_empty());
-
-    // Equal-turn snapshots use the same ordering for selection and the
-    // durable receipt, regardless of the backend's order.
-    {
-        let mut backend = f.backend.lock().unwrap();
-        let mut higher = snapshot_at_turn(&backend.owner, &f.session, 4);
-        higher["memory_id"] = json!("memory-b");
-        let mut lower = snapshot_at_turn(&backend.owner, &f.session, 4);
-        lower["memory_id"] = json!("memory-a");
-        backend.inventory = Some(vec![higher, lower]);
-    }
-    let selected = port
-        .retrieve_scoped_typed("session memory", &f.session, 10, &["working"])
-        .await
-        .unwrap();
-    assert_eq!(selected.len(), 1);
-    assert_eq!(selected[0].memory_id, "memory-b");
-    assert_eq!(
-        f.store
-            .load_claim_work(&retry)
-            .await
-            .unwrap()
-            .working_memory_id,
-        Some("memory-b".into())
-    );
 }
 
 #[tokio::test]
@@ -460,10 +480,7 @@ async fn finalized_discovery_survives_expired_working_snapshot_without_recreatin
     assert!(f.backend.lock().unwrap().working_active);
     // The backend may archive or the user may delete this temporary entry.
     f.backend.lock().unwrap().working_active = false;
-    f.store
-        .request_finalization(&f.user, &f.session)
-        .await
-        .unwrap();
+    close_session(&f).await;
     assert!(attempt(&f).await.consolidation_complete());
     assert_eq!(f.backend.lock().unwrap().calls.get("episodic"), Some(&1));
     assert_eq!(
@@ -483,10 +500,7 @@ async fn restart_retries_lost_write_and_purge_receipts_without_duplicate_episode
         backend.fail_reflection = true;
         backend.lose_scene_receipt = true;
     }
-    f.store
-        .request_finalization(&f.user, &f.session)
-        .await
-        .unwrap();
+    close_session(&f).await;
     let first = attempt(&f).await;
     assert!(first.working_retained_due_to_episode_failure);
     assert!(first.reflection_failed);
@@ -537,10 +551,7 @@ async fn restart_retries_lost_write_and_purge_receipts_without_duplicate_episode
 async fn optional_retry_preserves_consolidation_and_follow_up_invalidates_old_purge_plan() {
     let f = fixture().await;
     f.backend.lock().unwrap().fail_reflection = true;
-    f.store
-        .request_finalization(&f.user, &f.session)
-        .await
-        .unwrap();
+    close_session(&f).await;
     let report = attempt(&f).await;
     assert!(report.consolidation_complete());
     assert!(report.reflection_failed);
@@ -1154,6 +1165,20 @@ async fn new_session_consolidates_recent_open_session_without_closing_it() {
         1
     );
     assert!(
+        work.0.active_request.as_ref().unwrap()["canonical"]["partial_snapshot"]
+            .as_str()
+            .unwrap()
+            .contains("concise answers")
+    );
+    assert!(
+        !f.backend
+            .lock()
+            .unwrap()
+            .writes
+            .values()
+            .any(|memory| memory["memory_type"] == "working")
+    );
+    assert!(
         work.0
             .active_request
             .as_ref()
@@ -1198,7 +1223,11 @@ async fn new_session_consolidates_recent_open_session_without_closing_it() {
         .values()
         .filter(|v| v["memory_type"] == "working")
         .collect();
-    assert!(!working.is_empty());
+    assert_eq!(
+        working.len(),
+        1,
+        "only the completed extraction is published"
+    );
     assert!(
         working[0]["content"]
             .as_str()
@@ -1306,7 +1335,7 @@ async fn new_session_consolidates_recent_open_session_without_closing_it() {
     .await
     .unwrap();
     let backend = f.backend.lock().unwrap();
-    assert!(backend.inventory.as_ref().unwrap().is_empty());
+    assert!(!backend.inventory.as_ref().unwrap().is_empty());
     assert_eq!(backend.calls.get("episodic"), Some(&1));
     drop(backend);
     assert!(
@@ -1366,6 +1395,34 @@ async fn new_session_consolidates_recent_open_session_without_closing_it() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
+    let disabled_body = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let disabled_session = serde_json::from_slice::<Value>(&disabled_body).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let replace_metadata = Request::builder()
+        .method("PUT")
+        .uri(format!("/sessions/{disabled_session}"))
+        .header("authorization", format!("Bearer {}", tokens.access_token))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"metadata":{}}"#))
+        .unwrap();
+    assert_eq!(
+        crate::build_app(state.clone())
+            .oneshot(replace_metadata)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    sqlx::query("INSERT INTO session_context_heads (isolation_domain, owner_user_id, session_id, branch_id, completed_turn) VALUES ('server', ?, ?, 'main', 1)")
+        .bind(&user.user_id)
+        .bind(&disabled_session)
+        .execute(f.pool.get())
+        .await
+        .unwrap();
     assert!(
         tokio::time::timeout(
             Duration::from_millis(500),
@@ -1408,6 +1465,44 @@ async fn new_session_consolidates_recent_open_session_without_closing_it() {
     )
     .await
     .unwrap();
+    let disabled_work: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_session_memory_work WHERE user_id = ? AND session_id = ?",
+    )
+    .bind(&user.user_id)
+    .bind(&disabled_session)
+    .fetch_one(f.pool.get())
+    .await
+    .unwrap();
+    assert_eq!(
+        disabled_work, 0,
+        "discovery must respect the source Session opt-out"
+    );
+    let close = Request::builder()
+        .method("POST")
+        .uri(format!("/sessions/{disabled_session}/close"))
+        .header("authorization", format!("Bearer {}", tokens.access_token))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        crate::build_app(state.clone())
+            .oneshot(close)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let disabled_work: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_session_memory_work WHERE user_id = ? AND session_id = ?",
+    )
+    .bind(&user.user_id)
+    .bind(&disabled_session)
+    .fetch_one(f.pool.get())
+    .await
+    .unwrap();
+    assert_eq!(
+        disabled_work, 0,
+        "closing must not enqueue disabled auto memory"
+    );
     let claim = f
         .store
         .claim(&user.user_id, &source)
@@ -1440,6 +1535,43 @@ async fn new_session_consolidates_recent_open_session_without_closing_it() {
                     })
             })
     }));
+
+    // One discovery must make progress beyond its two-item scheduling slice.
+    let backlog: Vec<String> = (0..3).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    let mut sessions_insert = sqlx::QueryBuilder::<sqlx::MySql>::new(
+        "INSERT INTO agent_sessions (user_id, session_id, status) ",
+    );
+    sessions_insert.push_values(&backlog, |mut row, id| {
+        row.push_bind(&user.user_id)
+            .push_bind(id)
+            .push_bind("active");
+    });
+    sessions_insert.build().execute(f.pool.get()).await.unwrap();
+    let mut heads_insert = sqlx::QueryBuilder::<sqlx::MySql>::new(
+        "INSERT INTO session_context_heads (isolation_domain, owner_user_id, session_id, branch_id, completed_turn) ",
+    );
+    heads_insert.push_values(&backlog, |mut row, id| {
+        row.push_bind("server")
+            .push_bind(&user.user_id)
+            .push_bind(id)
+            .push_bind("main")
+            .push_bind(1_i64);
+    });
+    heads_insert.build().execute(f.pool.get()).await.unwrap();
+    crate::server::session_memory_runtime::discover_stale_session_extractions(
+        &state,
+        &user.user_id,
+        &source,
+        None,
+    )
+    .await
+    .unwrap();
+    for id in backlog {
+        assert!(
+            f.store.claim(&user.user_id, &id).await.unwrap().is_some(),
+            "unprocessed session {id}"
+        );
+    }
 }
 
 struct ReadGrantPort {
@@ -1691,7 +1823,7 @@ async fn inventory_overflow_keeps_plan_unfrozen_and_working_memory_pending() {
 }
 
 async fn stale_cleanup_preserves_receipt_through_close_and_restart(lose_response: bool) {
-    use crate::session_memory::runner::{ExtractionArtifacts, run_extraction};
+    use crate::session_memory::runner::{ExtractionArtifacts, ExtractionTarget, run_extraction};
     use astra_services::auth::{DatabaseSessionService, SessionService, SessionUpdateRequestData};
     let f = fixture().await;
     let stale_receipt = format!("{:032x}", u128::MAX);
@@ -1786,6 +1918,7 @@ async fn stale_cleanup_preserves_receipt_through_close_and_restart(lose_response
         &[TestMemoryInference],
         Duration::from_secs(1),
         1024,
+        ExtractionTarget::Publish,
     )
     .await;
     let ExtractionArtifacts::Persisted {

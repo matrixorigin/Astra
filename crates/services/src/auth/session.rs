@@ -22,6 +22,7 @@ use uuid::Uuid;
 pub const PROVIDER_SCOPE_PROOF_KEY: &str = "__astra_provider_scope_proof_v1";
 pub const PROVIDER_SCOPE_OWNER_KEY: &str = "__astra_provider_scope_owner_v1";
 pub const PROVIDER_MEMORY_SCOPE_PROOF_KEY: &str = "__astra_provider_memory_scope_proof_v1";
+pub const SESSION_AUTO_MEMORY_DISABLED_KEY: &str = "__astra_auto_memory_disabled_v1";
 pub const PROVIDER_SCOPE_METADATA_KEYS: [&str; 3] = [
     PROVIDER_SCOPE_PROOF_KEY,
     PROVIDER_SCOPE_OWNER_KEY,
@@ -1484,11 +1485,13 @@ impl SessionService for DatabaseSessionService {
             ));
         }
 
-        if metadata.as_ref().is_some_and(has_provider_scope_metadata)
-            || metadata_patch
-                .as_ref()
-                .is_some_and(has_provider_scope_metadata)
-        {
+        if metadata.as_ref().is_some_and(|value| {
+            has_provider_scope_metadata(value)
+                || value.contains_key(SESSION_AUTO_MEMORY_DISABLED_KEY)
+        }) || metadata_patch.as_ref().is_some_and(|value| {
+            has_provider_scope_metadata(value)
+                || value.contains_key(SESSION_AUTO_MEMORY_DISABLED_KEY)
+        }) {
             return Err(error_response_coded(
                 StatusCode::BAD_REQUEST,
                 "reserved session metadata key",
@@ -1525,7 +1528,7 @@ impl SessionService for DatabaseSessionService {
             }
         }
         let locked = query(
-            "SELECT IFNULL(CAST(`metadata` AS CHAR), '{}') AS metadata_json \
+            "SELECT status, IFNULL(CAST(`metadata` AS CHAR), '{}') AS metadata_json \
              FROM agent_sessions WHERE session_id = ? AND user_id = ? FOR UPDATE",
         )
         .bind(&session_id)
@@ -1548,6 +1551,10 @@ impl SessionService for DatabaseSessionService {
             .as_object()
             .cloned()
             .ok_or_else(|| internal_error("persisted session metadata must be a JSON object"))?;
+        let automatic_memory = locked_metadata
+            .get(SESSION_AUTO_MEMORY_DISABLED_KEY)
+            .and_then(serde_json::Value::as_bool)
+            != Some(true);
         let metadata_patch_for_audit = metadata_patch.clone();
         let metadata = match (metadata, metadata_patch) {
             (Some(mut metadata), None) => {
@@ -1555,6 +1562,9 @@ impl SessionService for DatabaseSessionService {
                     if let Some(value) = locked_metadata.get(key) {
                         metadata.insert(key.to_string(), value.clone());
                     }
+                }
+                if let Some(value) = locked_metadata.get(SESSION_AUTO_MEMORY_DISABLED_KEY) {
+                    metadata.insert(SESSION_AUTO_MEMORY_DISABLED_KEY.to_string(), value.clone());
                 }
                 Some(metadata)
             }
@@ -1627,7 +1637,13 @@ impl SessionService for DatabaseSessionService {
                 format!("Session {session_id} 不存在"),
             ));
         }
-        if status.as_deref() == Some("closed") {
+        if status.as_deref() == Some("closed")
+            && locked
+                .try_get::<String, _>("status")
+                .map_err(internal_error)?
+                != "closed"
+            && automatic_memory
+        {
             crate::session_memory_lifecycle::request_finalization_tx(
                 &mut tx,
                 &user_id,

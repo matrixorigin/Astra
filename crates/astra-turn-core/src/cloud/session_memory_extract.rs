@@ -77,6 +77,7 @@ pub fn build_extraction_prompt(current_memory: &str, recent_messages: &[Value]) 
 
 const MAX_EXTRACTION_CHARS: usize = 20_000;
 const MAX_USER_PART_CHARS: usize = 15_000;
+const USER_PART_OVERLAP: usize = 512;
 
 /// Divide evidence into bounded chronological prompts. A long user message is
 /// split rather than silently losing its middle; the latest canonical summary
@@ -120,12 +121,26 @@ pub fn extraction_batches(messages: &[Value]) -> Vec<Vec<Value>> {
             let mut parts = Vec::new();
             let mut part = String::new();
             let mut count = 0;
-            for ch in content.chars() {
+            let mut chars = content.chars().peekable();
+            while let Some(ch) = chars.next() {
                 part.push(ch);
                 count += 1;
-                if count == MAX_USER_PART_CHARS {
-                    parts.push(std::mem::take(&mut part));
-                    count = 0;
+                if count == MAX_USER_PART_CHARS && chars.peek().is_some() {
+                    // Repeated context keeps a negation, qualifier, or sentence
+                    // spanning the boundary together in the next model input.
+                    let overlap: String = part
+                        .chars()
+                        .rev()
+                        .take(USER_PART_OVERLAP)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    parts.push(part);
+                    part = format!(
+                        "[Continuation of the same user message; overlapping text follows]\n{overlap}"
+                    );
+                    count = part.chars().count();
                 }
             }
             if !part.is_empty() {
@@ -329,7 +344,11 @@ mod tests {
 
     #[test]
     fn extraction_batches_cover_long_user_evidence_with_bounded_prompts() {
-        let original = format!("first {} last", "界".repeat(45_000));
+        let original = format!(
+            "first {} middle {} last",
+            "界".repeat(23_000),
+            "界".repeat(22_000)
+        );
         let messages = vec![
             json!({"role":"user", "content": original}),
             json!({"role":"assistant", "content":"I will follow the request."}),
@@ -337,18 +356,57 @@ mod tests {
         ];
         let batches = extraction_batches(&messages);
         assert!(batches.len() > 1);
-        let user_text: String = batches
+        let prompts: Vec<_> = batches
             .iter()
-            .flatten()
-            .filter(|message| message["role"] == "user")
-            .filter_map(|message| message["content"].as_str())
+            .map(|batch| {
+                build_extraction_prompt("", batch)[1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
             .collect();
-        assert!(user_text.contains(&original));
-        assert!(user_text.contains("Correction: use the latest setting."));
+        for evidence in [
+            "first",
+            "middle",
+            "last",
+            "Correction: use the latest setting.",
+        ] {
+            assert!(prompts.iter().any(|prompt| prompt.contains(evidence)));
+        }
         for batch in &batches {
             let prompt = build_extraction_prompt("", batch);
             assert!(prompt[1]["content"].as_str().unwrap().chars().count() < 20_200);
         }
+    }
+
+    #[test]
+    fn extraction_batch_continuation_preserves_cross_boundary_negation() {
+        let messages = vec![
+            json!({"role":"user", "content":"context ".repeat(600)}),
+            json!({"role":"user", "content":format!("{}DO NOT enable telemetry {}", ".".repeat(14_994), ".".repeat(300))}),
+        ];
+        let batches = extraction_batches(&messages);
+        let prompts: Vec<_> = batches
+            .iter()
+            .map(|batch| {
+                build_extraction_prompt("", batch)[1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert!(prompts.len() > 1);
+        assert!(
+            prompts
+                .iter()
+                .any(|prompt| prompt.contains("DO NOT enable telemetry"))
+        );
+        assert!(
+            prompts
+                .iter()
+                .filter(|prompt| prompt.contains("enable telemetry"))
+                .all(|prompt| prompt.contains("DO NOT enable telemetry"))
+        );
     }
 
     #[test]

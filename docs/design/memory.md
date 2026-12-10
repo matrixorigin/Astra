@@ -62,17 +62,18 @@ unavailable, the canonical conversation remains available for a later retry;
 no incomplete rule-based snapshot is reported as a completed extraction. Creating
 a root Session also schedules a best-effort background check of the owner's
 stale active Sessions, scanning in pages of at most 32 and submitting at most
-two to the existing work owner. Discovery respects the synchronized automatic-memory
-preference and requires current read and write authority for each Session, since
+two per bounded slice to the existing work owner. Discovery continues from its
+last processed candidate, releasing its shared quota between slices. It respects
+the synchronized automatic-memory preference and a Session's explicit creation
+opt-out, and requires current read and write authority for each Session, since
 extraction merges the previous snapshot. Discovered sessions use the same
 consolidation path as handoff; once consolidation succeeds, its episode remains
 available independently of temporary working memory. Discovery retains the
-current snapshot of a resumable Session; an explicit handoff or close can clean
-it up, even if the backend has already expired it. Write-only grants still
-allow explicit memory saves. Once submitted, work is durable and retried;
-discovery itself is bounded to 30 seconds and restarts on a later Session
-creation. A large backlog of rejected provider Sessions can therefore delay
-an eligible Session beyond that bound.
+current snapshot of a resumable Session; an explicit close can clean it up,
+even if the backend has already expired it. Write-only grants still
+allow explicit memory saves. Once submitted, work is durable and retried.
+Discovery is process-local; after a server restart a later Session creation
+can discover any still-unsubmitted work from its canonical context.
 When no deployment Offering is eligible or configured, automatic extraction uses
 the owner's personal default model, revalidating that exact Offering through
 the normal model service before inference. A memory grant never authorizes deployment
@@ -186,11 +187,11 @@ does not clone the transcript into a memory job, run extraction, or create a
 second post-loop settlement worker. Close/finalize enqueues one durable task;
 the existing recovery driver materializes the latest committed Context head
 and freezes the canonical head and bounded batch progress, not another copy of
-the conversation. Long user input is processed in bounded chronological batches;
-the completed-turn watermark advances only after all batches succeed. A retry
-continues from the last confirmed batch. If a confirmed working checkpoint is
-no longer in the complete scoped inventory, the next retry rebuilds it from the
-same canonical head. This intentionally trades
+the conversation. Long user input is processed in bounded chronological batches
+with overlapping boundary context. Intermediate, sanitized narrative is kept in
+the existing work record; only a fully processed head is published to Memoria.
+The completed-turn watermark advances after all batches finish and any changed
+snapshot is published. A retry continues from the last confirmed batch. This intentionally trades
 per-turn long-term-memory freshness for fewer writes and model calls. Runtime-only
 per-turn facts are not checkpointed separately for memory; extraction derives
 content from the committed conversation and turn coordinate. No in-process
@@ -201,10 +202,11 @@ watermark and wait for execution settlement. If freshness cannot be verified or
 materialization fails, working memory is retained.
 
 Worker selection uses a database lease (90 seconds), with owner/session-specific
-fencing through the existing Session write fence. Short preparation/checkpoint transactions take that fence; only
-destructive working cleanup holds it across its bounded HTTP call. Optional reads, extraction
-writes and reflection do not hold Session admission open while waiting on the
-backend. Before cleanup, the fence rechecks execution settlement, the canonical
+fencing through the existing Session write fence. Short preparation/checkpoint
+transactions take that fence; stale snapshot deletion and extraction writes do
+not hold Session admission open while waiting on the backend. Resumable Sessions
+retain their working memory after handoff; explicit close can clean it up. Before
+closed-session cleanup, the fence rechecks execution settlement, the canonical
 watermark and the exact frozen plan. The lease does not grant memory authority:
 every read/write resolves current owner and consent. Extraction retains its 20-second attempt
 budget; finalization retains a 60-second attempt budget. Restart and lease expiry

@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 const ACTIVE_RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
 const IDLE_RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 const DISCOVERY_CANDIDATE_LIMIT: i64 = 32;
-const EXTRACTIONS_PER_SESSION_START: usize = 2;
+const EXTRACTIONS_PER_DISCOVERY_SLICE: usize = 2;
 static DISCOVERY_LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// A new root conversation is a low-frequency opportunity to refresh stale
@@ -32,21 +32,11 @@ pub(crate) fn schedule_stale_session_extractions(
     }
     let state = state.clone();
     tokio::spawn(async move {
-        match tokio::time::timeout(Duration::from_secs(30), async {
-            let _permit = DISCOVERY_LIMIT
-                .acquire()
-                .await
-                .map_err(|_| "memory discovery is shutting down")?;
+        if let Err(error) =
             discover_stale_session_extractions(&state, &user, &current_session, provider.as_ref())
                 .await
-        })
-        .await
         {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::debug!(%error, "optional stale session memory discovery failed")
-            }
-            Err(_) => tracing::debug!("optional stale session memory discovery timed out"),
+            tracing::debug!(%error, "optional stale session memory discovery failed");
         }
     });
 }
@@ -67,7 +57,6 @@ pub(crate) async fn discover_stale_session_extractions(
         .memoria_credentials()
         .ok_or("memory authority unavailable")?;
     let store = SessionMemoryLifecycleStore::new(pool.clone());
-    let mut scheduled = 0;
     let mut client = UserScopedMemoriaPort::new(resolver, user.into());
     if state.memoria_self_hosted_fallback_enabled
         && let Some(key) = state.memoria_master_key.clone()
@@ -77,11 +66,18 @@ pub(crate) async fn discover_stale_session_extractions(
     let mut local_authority_checked = false;
     let mut after: Option<(chrono::NaiveDateTime, String)> = None;
     loop {
-        // Exclude completed and already queued work before applying the limit.
-        // Metadata is only a prefilter; authority is verified below. Continue
-        // past rejected candidates using the existing session ordering.
-        let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
-        "SELECT s.session_id, h.completed_turn, p.pref_value, s.last_active_at
+        // Release the shared quota after each bounded slice so a large history
+        // cannot monopolize discovery or restart from its oldest candidate.
+        let permit = tokio::time::timeout(Duration::from_secs(30), DISCOVERY_LIMIT.acquire())
+            .await
+            .map_err(|_| "memory discovery capacity timed out")?
+            .map_err(|_| "memory discovery is shutting down")?;
+        let mut scheduled = 0;
+        let slice = tokio::time::timeout(Duration::from_secs(30), async {
+            // Exclude completed and already queued work before applying the limit.
+            // Metadata is only a prefilter; authority is verified below.
+            let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
+                "SELECT s.session_id, h.completed_turn, p.pref_value, s.last_active_at
          FROM agent_sessions s
          JOIN session_context_heads h ON h.isolation_domain = 'server'
              AND h.owner_user_id = s.user_id AND h.session_id = s.session_id
@@ -89,124 +85,124 @@ pub(crate) async fn discover_stale_session_extractions(
          LEFT JOIN agent_session_memory_work w ON w.user_id = s.user_id AND w.session_id = s.session_id
          LEFT JOIN user_preferences p ON p.user_id = s.user_id AND p.pref_key = 'auto_memory_enabled'
          WHERE s.user_id = ",
-        );
-        query
-            .push_bind(user)
-            .push(" AND s.session_id <> ")
-            .push_bind(current_session);
-        // JSON null unquotes to the text "null", which MatrixOne cannot cast to
-        // an integer. Treat it as the same missing watermark as an absent field.
-        query.push(
-        " AND s.status = 'active' AND s.delete_requested_at IS NULL
+            );
+            query
+                .push_bind(user)
+                .push(" AND s.session_id <> ")
+                .push_bind(current_session);
+            // JSON null unquotes to the text "null", which MatrixOne cannot cast to
+            // an integer. Treat it as the same missing watermark as an absent field.
+            query.push(
+                " AND s.status = 'active' AND s.delete_requested_at IS NULL
+          AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(s.metadata, '$.__astra_auto_memory_disabled_v1')), 'false') <> 'true'
           AND (w.session_id IS NULL OR (w.complete <> 0 AND h.completed_turn >
             COALESCE(CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(w.state_json, '$.completed_turn')), 'null') AS UNSIGNED), 0)))",
-        );
-        if let Some(owner) = provider {
-            query
+            );
+            if let Some(owner) = provider {
+                query
             .push(" AND JSON_UNQUOTE(JSON_EXTRACT(s.metadata, '$.__astra_provider_scope_owner_v1.provider_id')) = ")
             .push_bind(&owner.provider_id)
             .push(" AND JSON_UNQUOTE(JSON_EXTRACT(s.metadata, '$.__astra_provider_scope_owner_v1.provider_scope_id')) = ")
             .push_bind(&owner.provider_scope_id);
-            if owner.provider_id == "moi" {
-                // This proof is required even when a fork manifest supplies
-                // the conversation binding. Verify its signature below.
-                query.push(" AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(s.metadata, '$.__astra_provider_memory_scope_proof_v1')), 'null') IS NOT NULL");
+                if owner.provider_id == "moi" {
+                    // Verify the proof even when a fork supplies the conversation binding.
+                    query.push(" AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(s.metadata, '$.__astra_provider_memory_scope_proof_v1')), 'null') IS NOT NULL");
+                }
             }
-        }
-        if let Some((last_active, session)) = &after {
+            if let Some((last_active, session)) = &after {
+                query
+                    .push(" AND (s.last_active_at > ")
+                    .push_bind(*last_active)
+                    .push(" OR (s.last_active_at = ")
+                    .push_bind(*last_active)
+                    .push(" AND s.session_id > ")
+                    .push_bind(session.clone())
+                    .push("))");
+            }
             query
-                .push(" AND (s.last_active_at > ")
-                .push_bind(*last_active)
-                .push(" OR (s.last_active_at = ")
-                .push_bind(*last_active)
-                .push(" AND s.session_id > ")
-                .push_bind(session.clone())
-                .push("))");
-        }
-        query
-            .push(" ORDER BY s.last_active_at ASC, s.session_id ASC LIMIT ")
-            .push_bind(DISCOVERY_CANDIDATE_LIMIT);
-        let candidates = query
-            .build_query_as::<(String, i64, Option<String>, chrono::NaiveDateTime)>()
-            .fetch_all(pool.get())
-            .await
-            .map_err(|error| error.to_string())?;
-        let more = candidates.len() == DISCOVERY_CANDIDATE_LIMIT as usize;
-        after = candidates
-            .last()
-            .map(|(session, _, _, last_active)| (*last_active, session.clone()));
-        for (session, turn, preference, _) in candidates {
-            if preference.as_deref().is_some_and(|value| {
-                matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "false" | "0" | "no" | "off"
-                )
-            }) {
-                return Ok(());
-            }
-            let Ok(turn) = u32::try_from(turn) else {
-                continue;
-            };
-            if let Some(owner) = provider {
-                let authorized = if owner.provider_id == "moi" {
-                    astra_services::session_fork_coordinator::authorize_existing_provider_memory_session(
-                    pool.get(), user, &session, owner, &state.fernet_encryptor,
-                ).await
-                } else {
-                    astra_services::session_fork_coordinator::authorize_existing_provider_session(
-                        pool.get(),
-                        user,
-                        &session,
-                        owner,
-                        Some(&state.fernet_encryptor),
+                .push(" ORDER BY s.last_active_at ASC, s.session_id ASC LIMIT ")
+                .push_bind(DISCOVERY_CANDIDATE_LIMIT);
+            let candidates = query
+                .build_query_as::<(String, i64, Option<String>, chrono::NaiveDateTime)>()
+                .fetch_all(pool.get())
+                .await
+                .map_err(|error| error.to_string())?;
+            let candidate_count = candidates.len();
+            let more = candidate_count == DISCOVERY_CANDIDATE_LIMIT as usize;
+            let mut exhausted = true;
+            for (index, (session, turn, preference, last_active)) in candidates.into_iter().enumerate() {
+                if preference.as_deref().is_some_and(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "false" | "0" | "no" | "off"
                     )
-                    .await
-                };
-                if authorized.is_err() {
-                    continue;
+                }) {
+                    return Ok(true);
                 }
-            }
-            // Local memory authority is owner-scoped. Provider Sessions can be
-            // workspace-scoped and must each be checked. The worker rechecks all
-            // authority before every actual memory operation.
-            if provider.is_some() || !local_authority_checked {
-                let candidate_client = if provider.is_some() {
-                    client.clone().with_session(&session)
-                } else {
-                    client.clone()
-                };
-                if candidate_client
-                    .resolve_read_write_transport()
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_none()
-                {
-                    if provider.is_none() {
-                        return Ok(());
+                let accepted = tokio::time::timeout(Duration::from_secs(5), async {
+                    let Ok(turn) = u32::try_from(turn) else {
+                        return Ok(Some(false));
+                    };
+                    if let Some(owner) = provider {
+                        let authorized = if owner.provider_id == "moi" {
+                            astra_services::session_fork_coordinator::authorize_existing_provider_memory_session(
+                                pool.get(), user, &session, owner, &state.fernet_encryptor,
+                            ).await
+                        } else {
+                            astra_services::session_fork_coordinator::authorize_existing_provider_session(
+                                pool.get(), user, &session, owner, Some(&state.fernet_encryptor),
+                            ).await
+                        };
+                        if authorized.is_err() {
+                            return Ok(Some(false));
+                        }
                     }
-                    continue;
+                    // Local authority is owner-scoped; provider authority may be
+                    // workspace-scoped. The worker rechecks it before each operation.
+                    if provider.is_some() || !local_authority_checked {
+                        let candidate_client = if provider.is_some() {
+                            client.clone().with_session(&session)
+                        } else {
+                            client.clone()
+                        };
+                        if candidate_client.resolve_read_write_transport().await.ok().flatten().is_none() {
+                            return Ok(provider.map(|_| false));
+                        }
+                        local_authority_checked = true;
+                    }
+                    store.request_canonical_extraction(user, &session, turn).await.map(Some)
+                }).await;
+                let accepted = match accepted {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        tracing::debug!(session_id = %session, "memory discovery candidate timed out");
+                        Some(false)
+                    }
+                };
+                after = Some((last_active, session));
+                let Some(accepted) = accepted else { return Ok(true); };
+                if accepted {
+                    scheduled += 1;
+                    if scheduled == EXTRACTIONS_PER_DISCOVERY_SLICE {
+                        exhausted = index + 1 == candidate_count;
+                        break;
+                    }
                 }
-                local_authority_checked = true;
             }
-            if store
-                .request_canonical_extraction(user, &session, turn)
-                .await?
-            {
-                scheduled += 1;
-                if scheduled == EXTRACTIONS_PER_SESSION_START {
-                    break;
-                }
-            }
+            Ok::<bool, String>(exhausted && !more)
+        }).await;
+        drop(permit);
+        if scheduled > 0 {
+            state.session_memory_wakeup.notify_one();
         }
-        if scheduled == EXTRACTIONS_PER_SESSION_START || !more {
-            break;
+        match slice {
+            Ok(Ok(true)) => return Ok(()),
+            Ok(Ok(false)) => {}
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err("memory discovery slice timed out".into()),
         }
+        tokio::time::sleep(ACTIVE_RECOVERY_INTERVAL).await;
     }
-    if scheduled > 0 {
-        state.session_memory_wakeup.notify_one();
-    }
-    Ok(())
 }
 
 pub(crate) fn spawn_session_memory_recovery(
@@ -333,6 +329,7 @@ pub(crate) async fn drive_session_memory_work(
                 canonical: crate::session_memory::CanonicalExtraction {
                     head: head.clone(),
                     next_batch: 0,
+                    partial_snapshot: None,
                 },
                 session_facts: facts,
             };

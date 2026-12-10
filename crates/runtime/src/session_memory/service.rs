@@ -20,9 +20,15 @@ use crate::turn::cloud::memoria_compact::MemoriaPort;
 use super::activity::{BackgroundActivity, BackgroundActivityBroker};
 use super::health::SelectorHealth;
 use super::request::ExtractionRequest;
-use super::runner::{ExtractionArtifacts, run_extraction};
+use super::runner::{ExtractionArtifacts, ExtractionTarget, run_extraction};
 
 type LocalJournalEventSink = dyn Fn(&JournalEvent, &str) + Send + Sync + 'static;
+
+enum BatchOutcome {
+    Complete,
+    Checkpoint(String),
+    Failed,
+}
 
 /// Hard upper bound for one complete background extraction attempt. Memory is
 /// useful continuity, but it is not allowed to monopolize a session after the
@@ -203,6 +209,14 @@ impl MemoryExtractionService {
         let total = batches.len();
         for (index, messages) in batches.into_iter().enumerate().skip(start) {
             let batch = u32::try_from(index).map_err(|_| "memory batch overflow")?;
+            let final_batch = index + 1 == total;
+            let partial_snapshot = claim
+                .work
+                .active_request
+                .as_ref()
+                .and_then(|request| request.pointer("/canonical/partial_snapshot"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let scope = request
                 .inference_scope
                 .with_round(batch)
@@ -219,20 +233,29 @@ impl MemoryExtractionService {
             let started = Instant::now();
             let result = tokio::time::timeout(self.extraction_work_timeout, async {
                 if let Some(prepared) = claim.work.prepared_working.as_ref() {
+                    if !final_batch {
+                        return Err("prepared memory write before final batch".to_string());
+                    }
                     port.replay_prepared_working(prepared).await?;
-                    Ok::<bool, String>(true)
+                    Ok::<BatchOutcome, String>(BatchOutcome::Complete)
                 } else {
                     Ok(Arc::clone(&attempt)
-                        .run_one_attempt(scope, messages, request.session_facts.clone())
+                        .run_one_attempt(
+                            scope,
+                            messages,
+                            request.session_facts.clone(),
+                            partial_snapshot.as_deref(),
+                            !final_batch,
+                        )
                         .await)
                 }
             })
             .await;
-            let success = match result {
-                Ok(Ok(success)) => success,
+            let outcome = match result {
+                Ok(Ok(outcome)) => outcome,
                 Ok(Err(error)) => {
                     tracing::warn!(session_id = %claim.session_id, %error, "durable extraction failed");
-                    false
+                    BatchOutcome::Failed
                 }
                 Err(_) => {
                     attempt.record_extraction_deadline_exceeded(
@@ -241,13 +264,23 @@ impl MemoryExtractionService {
                         messages_count,
                         started.elapsed().as_millis() as u64,
                     );
-                    false
+                    BatchOutcome::Failed
                 }
             };
-            if !success || index + 1 == total {
-                return store.finish_extraction(&claim, success, turn).await;
+            let checkpoint = match outcome {
+                BatchOutcome::Complete => None,
+                BatchOutcome::Checkpoint(snapshot) if !final_batch => Some(snapshot),
+                BatchOutcome::Checkpoint(_) => {
+                    return Err("checkpoint from final memory batch".into());
+                }
+                BatchOutcome::Failed => return store.finish_extraction(&claim, false, turn).await,
+            };
+            if final_batch {
+                return store.finish_extraction(&claim, true, turn).await;
             }
-            claim.work = store.advance_extraction_batch(&claim, batch).await?;
+            claim.work = store
+                .advance_extraction_batch(&claim, batch, checkpoint)
+                .await?;
         }
         Err("canonical memory extraction has no remaining batch".into())
     }
@@ -288,7 +321,9 @@ impl MemoryExtractionService {
         scope: astra_turn_types::InferenceInvocationScope,
         messages: Vec<Value>,
         session_facts: astra_turn_types::session_facts::SessionFacts,
-    ) -> bool {
+        partial_snapshot: Option<&str>,
+        checkpoint_only: bool,
+    ) -> BatchOutcome {
         // This lightweight admission task must not load snapshots, resolve a
         // model, spend tokens or schedule writes when consent forbids them.
         let Some((session_id, turn)) = scope.session_id().zip(scope.turn()) else {
@@ -296,11 +331,11 @@ impl MemoryExtractionService {
                 scope_kind = scope.kind(),
                 "refusing session-memory worker without session coordinates"
             );
-            return false;
+            return BatchOutcome::Failed;
         };
         if self.session_id.as_deref() != Some(session_id) {
             tracing::error!("refusing memory extraction outside its bound Session");
-            return false;
+            return BatchOutcome::Failed;
         }
         let session_id = session_id.to_string();
         let Some(user_id) = self.user_id.as_deref().map(str::to_string) else {
@@ -308,7 +343,7 @@ impl MemoryExtractionService {
                 session_id = %session_id,
                 "refusing session-memory worker execution without an authenticated owner"
             );
-            return false;
+            return BatchOutcome::Failed;
         };
         let messages_count = messages.len() as u32;
         match self.memoria_client.admits_operation(true).await {
@@ -329,20 +364,29 @@ impl MemoryExtractionService {
                     SessionMemoryExtractionSkipReason::AccessDisabled,
                     &breadcrumbs,
                 );
-                return false;
+                return BatchOutcome::Failed;
             }
             Err(error) => {
                 tracing::warn!(%error, "memory extraction admission unavailable");
-                return false;
+                return BatchOutcome::Failed;
             }
         }
         let started = Instant::now();
         // Merge the latest owner-scoped snapshot; a turn number alone cannot
         // prove an earlier extraction saw every part of the canonical head.
-        let current = match self
-            .load_current_memory_with_freshness(&session_id, CURRENT_SNAPSHOT_READ_TIMEOUT)
-            .await
-        {
+        let current_result = if let Some(partial) = partial_snapshot {
+            match self.memoria_client.admits_operation(false).await {
+                Ok(true) => super::runner::decode_session_memory_snapshot(partial, &session_id)
+                    .map(Some)
+                    .ok_or_else(|| "invalid memory extraction checkpoint".to_string()),
+                Ok(false) => Err("memory read authority is unavailable".into()),
+                Err(error) => Err(error),
+            }
+        } else {
+            self.load_current_memory_with_freshness(&session_id, CURRENT_SNAPSHOT_READ_TIMEOUT)
+                .await
+        };
+        let current = match current_result {
             Ok(current) => current,
             Err(error) => {
                 tracing::warn!(session_id, %error, "session memory extraction deferred until its current snapshot is readable");
@@ -370,7 +414,7 @@ impl MemoryExtractionService {
                     detail: Some("Current session memory could not be read; retry later".into()),
                     duration_ms,
                 });
-                return false;
+                return BatchOutcome::Failed;
             }
         };
         let current_memory = current
@@ -404,7 +448,7 @@ impl MemoryExtractionService {
                 &cooldown_breadcrumbs,
             );
         }
-        if !effective_selectors.is_empty() {
+        if !checkpoint_only && !effective_selectors.is_empty() {
             self.broker.emit(BackgroundActivity::Started {
                 session_id: session_id.clone(),
                 turn,
@@ -426,11 +470,28 @@ impl MemoryExtractionService {
             &effective_selectors,
             selector_budget,
             EXTRACTION_MAX_OUTPUT_TOKENS,
+            if checkpoint_only {
+                ExtractionTarget::Checkpoint
+            } else if partial_snapshot.is_some() {
+                ExtractionTarget::PublishCheckpoint
+            } else {
+                ExtractionTarget::Publish
+            },
         )
         .await;
         let duration_ms = started.elapsed().as_millis() as u64;
 
         match artifacts {
+            ExtractionArtifacts::Checkpoint {
+                snapshot,
+                selector_model,
+                failed_candidates,
+            } => {
+                self.record_selector_failures(&failed_candidates);
+                self.health
+                    .clear(&self.selector_health_key(&selector_model));
+                BatchOutcome::Checkpoint(snapshot)
+            }
             ExtractionArtifacts::NoChange {
                 selector_model,
                 failed_candidates,
@@ -438,6 +499,9 @@ impl MemoryExtractionService {
                 self.record_selector_failures(&failed_candidates);
                 self.health
                     .clear(&self.selector_health_key(&selector_model));
+                if checkpoint_only {
+                    return BatchOutcome::Complete;
+                }
                 let breadcrumbs = SessionMemoryExtractionBreadcrumbs {
                     messages_count: Some(messages_count),
                     selector_model: Some(selector_model),
@@ -458,7 +522,7 @@ impl MemoryExtractionService {
                     turn,
                     duration_ms,
                 });
-                true
+                BatchOutcome::Complete
             }
             ExtractionArtifacts::Persisted {
                 bytes_written,
@@ -501,7 +565,7 @@ impl MemoryExtractionService {
                     turn,
                     cleanup_error_reason,
                 );
-                true
+                BatchOutcome::Complete
             }
             ExtractionArtifacts::InferenceFailed {
                 error_reason,
@@ -533,7 +597,7 @@ impl MemoryExtractionService {
                     detail: error_detail,
                     duration_ms,
                 });
-                false
+                BatchOutcome::Failed
             }
             ExtractionArtifacts::PersistFailed {
                 error_reason,
@@ -569,7 +633,7 @@ impl MemoryExtractionService {
                     detail: persist_error_detail,
                     duration_ms,
                 });
-                false
+                BatchOutcome::Failed
             }
         }
     }
@@ -857,17 +921,20 @@ mod tests {
                 operation_id: "memory_extraction".into(),
                 logical_attempt: 0,
             };
-            assert!(
-                !Arc::new(service)
+            assert!(matches!(
+                Arc::new(service)
                     .run_one_attempt(
                         scope,
                         vec![
                             serde_json::json!({"role":"user", "content":"Remember the correction"})
                         ],
                         Default::default(),
+                        None,
+                        false,
                     )
-                    .await
-            );
+                    .await,
+                BatchOutcome::Failed
+            ));
             assert_eq!(reads.load(Ordering::SeqCst), expected_reads);
             assert_eq!(writes.load(Ordering::SeqCst), 0);
             assert_eq!(
@@ -927,15 +994,18 @@ mod tests {
             operation_id: "memory_extraction".into(),
             logical_attempt: 0,
         };
-        assert!(
-            !Arc::new(service)
+        assert!(matches!(
+            Arc::new(service)
                 .run_one_attempt(
                     scope,
                     vec![serde_json::json!({"role":"user", "content":"Prefer concise responses"})],
                     Default::default(),
+                    None,
+                    false,
                 )
-                .await
-        );
+                .await,
+            BatchOutcome::Failed
+        ));
         assert_eq!(writes.load(Ordering::SeqCst), 2);
         let event = events.try_recv().expect("typed extraction failure");
         assert_eq!(event.metadata.as_ref().unwrap()["reason"], "write_failed");

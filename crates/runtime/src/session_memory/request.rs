@@ -17,6 +17,8 @@ pub struct ExtractionRequest {
 pub struct CanonicalExtraction {
     pub head: astra_turn_types::SessionContextHeadV1,
     pub next_batch: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_snapshot: Option<String>,
 }
 
 impl ExtractionRequest {

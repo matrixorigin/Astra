@@ -323,7 +323,19 @@ impl SessionMemorySnapshot {
 }
 
 /// What the worker produced.
+#[derive(Clone, Copy)]
+pub(crate) enum ExtractionTarget {
+    Checkpoint,
+    Publish,
+    PublishCheckpoint,
+}
+
 pub(crate) enum ExtractionArtifacts {
+    Checkpoint {
+        snapshot: String,
+        selector_model: String,
+        failed_candidates: Vec<LlmCandidateFailure>,
+    },
     NoChange {
         selector_model: String,
         failed_candidates: Vec<LlmCandidateFailure>,
@@ -392,6 +404,7 @@ pub(crate) async fn run_extraction<C: MemoryInferencePort>(
     memory_clients: &[C],
     llm_timeout: Duration,
     max_output_tokens: usize,
+    target: ExtractionTarget,
 ) -> ExtractionArtifacts {
     let Some(session_id) = inference_scope.session_id() else {
         return ExtractionArtifacts::PersistFailed {
@@ -463,7 +476,8 @@ pub(crate) async fn run_extraction<C: MemoryInferencePort>(
                 let updated = match update {
                     LlmMemoryUpdate::Changed(updated) => updated,
                     LlmMemoryUpdate::NoChange
-                        if session_facts_have_durable_content(session_facts) =>
+                        if session_facts_have_durable_content(session_facts)
+                            || matches!(target, ExtractionTarget::PublishCheckpoint) =>
                     {
                         // Narrative extraction is sparse, while facts are deterministic
                         // runtime state. A valid empty narrative patch must stop selector
@@ -484,6 +498,18 @@ pub(crate) async fn run_extraction<C: MemoryInferencePort>(
                     turn_number as u32,
                     session_facts,
                 );
+                if matches!(target, ExtractionTarget::Checkpoint) {
+                    return ExtractionArtifacts::Checkpoint {
+                        snapshot: encode_session_memory(
+                            session_id,
+                            turn_number as u32,
+                            session_facts,
+                            &updated,
+                        ),
+                        selector_model: client.model_name().to_string(),
+                        failed_candidates,
+                    };
+                }
                 match store_session_memory(
                     memoria,
                     session_id,
@@ -1017,13 +1043,12 @@ fn summarize_llm_detail(text: &str) -> String {
 const SESSION_MEMORY_STORE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
 const STALE_SNAPSHOT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 
-async fn store_session_memory(
-    memoria: &Arc<dyn MemoriaPort>,
+fn encode_session_memory(
     session_id: &str,
     turn_number: u32,
     session_facts: &SessionFacts,
     content: &str,
-) -> Result<StoredSessionMemory, StoreSessionMemoryFailure> {
+) -> String {
     let mut snapshot = SessionMemorySnapshot::from_markdown(
         session_id,
         content,
@@ -1067,7 +1092,17 @@ async fn store_session_memory(
         snapshot.facts.error_state.last_error = None;
         snapshot.facts.error_state.last_error_turn = None;
     }
-    let encoded = snapshot.to_memory_entry().encode();
+    snapshot.to_memory_entry().encode()
+}
+
+async fn store_session_memory(
+    memoria: &Arc<dyn MemoriaPort>,
+    session_id: &str,
+    turn_number: u32,
+    session_facts: &SessionFacts,
+    content: &str,
+) -> Result<StoredSessionMemory, StoreSessionMemoryFailure> {
+    let encoded = encode_session_memory(session_id, turn_number, session_facts, content);
     let mut last_detail = None;
 
     for attempt in 1..=2 {
@@ -1759,10 +1794,62 @@ mod tests {
             &candidates,
             Duration::from_secs(1),
             512,
+            ExtractionTarget::Publish,
         )
         .await;
         assert!(matches!(result, ExtractionArtifacts::Persisted { .. }));
         assert_eq!(scopes.lock().unwrap()[0].logical_attempt(), 2);
+    }
+
+    #[tokio::test]
+    async fn final_no_change_publishes_the_prior_batch_checkpoint_once() {
+        let memoria = Arc::new(CapturingMemoria::default());
+        let port = Arc::clone(&memoria) as Arc<dyn MemoriaPort>;
+        let first = run_extraction(
+            &port,
+            &test_scope("checkpoint-session"),
+            &sample_messages(),
+            1,
+            "",
+            &SessionFacts::default(),
+            &successful_selector(),
+            Duration::from_secs(1),
+            512,
+            ExtractionTarget::Checkpoint,
+        )
+        .await;
+        let ExtractionArtifacts::Checkpoint { snapshot, .. } = first else {
+            panic!("an intermediate update must be checkpointed");
+        };
+        assert!(memoria.stored.lock().unwrap().is_empty());
+        let current = decode_session_memory_snapshot(&snapshot, "checkpoint-session")
+            .unwrap()
+            .to_markdown();
+        let clients = [ScriptedMemoryInference {
+            model_name: "test-selector",
+            response: "{}",
+            calls: Arc::new(AtomicUsize::new(0)),
+        }];
+        let final_result = run_extraction(
+            &port,
+            &test_scope("checkpoint-session"),
+            &sample_messages(),
+            1,
+            &current,
+            &SessionFacts::default(),
+            &clients,
+            Duration::from_secs(1),
+            512,
+            ExtractionTarget::PublishCheckpoint,
+        )
+        .await;
+        assert!(matches!(
+            final_result,
+            ExtractionArtifacts::Persisted { .. }
+        ));
+        let stored = memoria.stored.lock().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].0.contains("Confirmed session state"));
     }
 
     #[tokio::test]
@@ -1794,6 +1881,7 @@ mod tests {
             &clients,
             Duration::from_secs(3),
             256,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -1836,6 +1924,7 @@ mod tests {
             &[client],
             Duration::from_secs(3),
             256,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -1898,6 +1987,7 @@ mod tests {
             &[client],
             Duration::from_secs(45),
             1024,
+            ExtractionTarget::Publish,
         )
         .await;
         assert!(
@@ -1957,6 +2047,7 @@ mod tests {
             &[] as &[DirectMemoryInferenceClient],
             Duration::from_secs(3),
             256,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -2016,6 +2107,7 @@ mod tests {
             &[client],
             Duration::from_secs(3),
             512,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -2082,6 +2174,7 @@ mod tests {
             std::slice::from_ref(&params),
             Duration::from_secs(3),
             512,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -2140,6 +2233,7 @@ mod tests {
             std::slice::from_ref(&params),
             Duration::from_secs(3),
             512,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -2212,6 +2306,7 @@ mod tests {
             std::slice::from_ref(&params),
             Duration::from_secs(3),
             512,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -2291,6 +2386,7 @@ mod tests {
             std::slice::from_ref(&params),
             Duration::from_secs(3),
             512,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -2371,6 +2467,7 @@ mod tests {
             std::slice::from_ref(&params),
             Duration::from_secs(3),
             512,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -2430,6 +2527,7 @@ mod tests {
             std::slice::from_ref(&params),
             Duration::from_secs(3),
             512,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -2491,6 +2589,7 @@ mod tests {
             std::slice::from_ref(&params),
             Duration::from_secs(3),
             512,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -2548,6 +2647,7 @@ mod tests {
             std::slice::from_ref(&params),
             Duration::from_secs(3),
             512,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -2605,6 +2705,7 @@ mod tests {
             std::slice::from_ref(&params),
             Duration::from_secs(3),
             512,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -2699,6 +2800,7 @@ mod tests {
             &[first.clone(), second.clone()],
             Duration::from_secs(3),
             512,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -2748,6 +2850,7 @@ mod tests {
             &clients,
             Duration::from_millis(25),
             512,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -2786,6 +2889,7 @@ mod tests {
             &successful_selector(),
             Duration::from_secs(3),
             512,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -2823,6 +2927,7 @@ mod tests {
             &successful_selector(),
             Duration::from_secs(3),
             512,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -2870,6 +2975,7 @@ mod tests {
             &successful_selector(),
             Duration::from_secs(3),
             256,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -3006,6 +3112,7 @@ mod tests {
             &successful_selector(),
             Duration::from_secs(3),
             256,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -3037,6 +3144,7 @@ mod tests {
             &successful_selector(),
             Duration::from_secs(3),
             256,
+            ExtractionTarget::Publish,
         )
         .await;
 
@@ -3070,6 +3178,7 @@ mod tests {
             &successful_selector(),
             Duration::from_secs(3),
             256,
+            ExtractionTarget::Publish,
         )
         .await;
 
