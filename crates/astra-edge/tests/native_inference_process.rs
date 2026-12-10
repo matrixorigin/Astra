@@ -228,7 +228,7 @@ async fn exercise_native_inference(replace_before_auth: bool) {
         .unwrap();
     let client = tokio::time::timeout(
         Duration::from_secs(5),
-        ManagedClient::connect_native(&installation, scope.clone(), replacement_reference.clone()),
+        ManagedClient::connect_native(&installation, scope.clone(), replacement_reference),
     )
     .await
     .unwrap()
@@ -244,15 +244,43 @@ async fn exercise_native_inference(replace_before_auth: bool) {
             "second launch must join the same installation"
         );
     }
+    // A second terminal has its own platform login to the same Astra account.
+    let other = NativeStore::with_directory(root.path().join("other-terminal"));
+    let other_session = other.publish(session.clone()).unwrap().0;
+    other
+        .select_workspace(&other_session, Some("synthetic-workspace"))
+        .unwrap();
+    let other_reference = NativeDeviceAttachment::new(&other, &other.current().unwrap()).unwrap();
     let second = tokio::time::timeout(
         Duration::from_secs(5),
-        ManagedClient::connect_native(&installation, scope, replacement_reference),
+        ManagedClient::connect_native(&installation, scope, other_reference),
     )
     .await
     .unwrap()
     .unwrap();
     assert!(second.is_alive());
-    drop(client);
+    let released = client.liveness();
+    if !replace_before_auth {
+        let mut next = session.clone();
+        next.subject = "other-uc-user".into();
+        next.astra_user_id = "other-astra-user".into();
+        next.moi_principal_id = "other-moi-user".into();
+        next.catalog_user_id = "other-catalog-user".into();
+        next.session_id = "other-uc-session".into();
+        let next = native.publish(next).unwrap().0;
+        native
+            .select_workspace(&next, Some("other-workspace"))
+            .unwrap();
+        let next = native.current().unwrap();
+        let next_scope = LocalModelScope::for_native_session(&next).unwrap();
+        let next_ref = NativeDeviceAttachment::new(&native, &next).unwrap();
+        assert!(matches!(
+            ManagedClient::connect_native(&installation, next_scope, next_ref).await,
+            Err(astra_edge::inference_host::InferenceHostError::OwnerMismatch)
+        ));
+    }
+    client.release().await;
+    assert!(!released.is_alive());
     drop(replacement_client);
     assert!(
         second.is_alive(),

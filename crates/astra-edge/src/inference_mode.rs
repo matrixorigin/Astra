@@ -131,9 +131,15 @@ pub(super) async fn run(args: Args) -> Result<(), &'static str> {
             if user_id != current.astra_user_id {
                 return Err("Server authenticated a different owner");
             }
-            control.report_status(HostStatus::Ready);
             bootstrapping = false;
-            astra_edge::inference_connection::serve(socket, host.clone()).await
+            astra_edge::inference_connection::serve(socket, host.clone(), |accepted| {
+                control.report_status(if accepted {
+                    HostStatus::Ready
+                } else {
+                    HostStatus::ConnectionUnavailable
+                });
+            })
+            .await
         };
         tokio::select! {
             _ = control.shutdown_requested() => return Ok(()),

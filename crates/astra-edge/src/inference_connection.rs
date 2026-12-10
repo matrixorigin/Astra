@@ -861,6 +861,7 @@ pub struct InferenceConnectionWorker {
     pub messages: tokio::sync::mpsc::Receiver<EdgeClientMessage>,
     task: tokio::task::JoinHandle<()>,
     ingress: tokio::task::JoinHandle<()>,
+    negotiated: tokio::sync::watch::Receiver<Option<bool>>,
 }
 
 impl InferenceConnectionWorker {
@@ -890,6 +891,7 @@ impl InferenceConnectionWorker {
             }
         });
         let (output, messages) = tokio::sync::mpsc::channel(16);
+        let (status, negotiated) = tokio::sync::watch::channel(None);
         let task = tokio::spawn(async move {
             let mut connection = InferenceConnection::new(host.clone());
             let mut preview_rx = host.subscribe_preview();
@@ -907,10 +909,14 @@ impl InferenceConnectionWorker {
                 let result = tokio::select! {
                     message = input.recv() => match message {
                         Some((message, _signal)) => {
+                            let negotiation = matches!(message, EdgeServerMessage::InferenceHelloAck { .. });
                             let refresh = matches!(message,
                                 EdgeServerMessage::InferenceHelloAck { .. }
                                 | EdgeServerMessage::InferenceBindingAck { .. });
                             let result = connection.handle(message).await;
+                            if negotiation && result.is_ok() {
+                                status.send_replace(Some(connection.generation.is_some()));
+                            }
                             if refresh {
                                 poll.reset_immediately();
                             }
@@ -988,6 +994,7 @@ impl InferenceConnectionWorker {
             messages,
             task,
             ingress,
+            negotiated,
         }
     }
 }
@@ -1003,15 +1010,31 @@ impl Drop for InferenceConnectionWorker {
 pub async fn serve(
     socket: crate::EdgeSocket,
     host: Arc<InferenceHost>,
+    mut report_negotiation: impl FnMut(bool),
 ) -> Result<(), &'static str> {
     let (mut write, mut read) = socket.websocket.split();
     let mut worker = InferenceConnectionWorker::spawn(host);
+    let mut awaiting_ack = true;
+    let negotiation_timeout = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(negotiation_timeout);
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            _ = &mut negotiation_timeout, if awaiting_ack => return Err("inference negotiation timed out"),
+            changed = worker.negotiated.changed() => {
+                changed.map_err(|_| "inference worker stopped")?;
+                if let Some(usable) = *worker.negotiated.borrow_and_update() {
+                    awaiting_ack = false;
+                    report_negotiation(usable);
+                }
+            }
             message = worker.messages.recv() => {
                 let message = message.ok_or("inference worker stopped")?;
+                if matches!(message, EdgeClientMessage::InferenceHello { .. }) {
+                    awaiting_ack = true;
+                    negotiation_timeout.as_mut().reset(Instant::now() + Duration::from_secs(10));
+                }
                 write.send(tokio_tungstenite::tungstenite::Message::Text(serde_json::to_string(&message)
                     .map_err(|_| "invalid inference frame")?.into())).await.map_err(|_| "Server connection ended")?;
             },

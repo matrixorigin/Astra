@@ -152,6 +152,11 @@ pub(crate) async fn connect_with_progress(
             .map_err(|_| "Cannot read callback port")?
             .port()
     );
+    use crate::cli::session::session_runtime::{AdmittedAuth, capture_admitted_auth_owner};
+    let auth = AdmittedAuth::new(
+        token,
+        capture_admitted_auth_owner(api, profile, token).await,
+    );
     let body = api
         .post_bearer_path_json_text(
             token,
@@ -166,42 +171,41 @@ pub(crate) async fn connect_with_progress(
         .as_str()
         .ok_or("Authorization ID missing")?;
     uuid::Uuid::parse_str(id).map_err(|_| "Invalid authorization ID")?;
-    let state = started["state"]
-        .as_str()
-        .ok_or("Authorization state missing")?
-        .to_owned();
-    let url = started["authorization_url"]
-        .as_str()
-        .ok_or("Authorization URL missing")?;
-    validate_authorization_url(url, &redirect, &state)?;
-    if let Err(error) = progress(ConnectProgress::Waiting(url.to_owned())) {
-        let _ = api
-            .delete_bearer_path_text(token, &format!("{AUTHORIZATIONS}/{id}"))
-            .await;
-        return Err(error);
+    let callback = async {
+        let state = started["state"]
+            .as_str()
+            .ok_or("Authorization state missing")?
+            .to_owned();
+        let url = started["authorization_url"]
+            .as_str()
+            .ok_or("Authorization URL missing")?;
+        validate_authorization_url(url, &redirect, &state)?;
+        progress(ConnectProgress::Waiting(url.to_owned()))?;
+        let value = wait_for_browser_callback(listener, state, url, cancel, &mut progress).await?;
+        progress(ConnectProgress::Completing)?;
+        Ok::<_, String>(value)
     }
-    let result = wait_for_browser_callback(listener, state, url, cancel, &mut progress).await;
-    let complete = match result {
+    .await;
+    let complete = match callback {
         Ok(value) => value,
         Err(error) => {
-            let _ = api
-                .delete_bearer_path_text(token, &format!("{AUTHORIZATIONS}/{id}"))
-                .await;
-            return Err(error);
+            if let Some(token) = auth.access_token(api, None).await
+                && api
+                    .delete_bearer_path_text(&token, &format!("{AUTHORIZATIONS}/{id}"))
+                    .await
+                    .is_ok()
+            {
+                return Err(error);
+            }
+            return Err(format!(
+                "{error}. Remote authorization cancellation could not be confirmed."
+            ));
         }
     };
-    if let Err(error) = progress(ConnectProgress::Completing) {
-        let _ = api
-            .delete_bearer_path_text(token, &format!("{AUTHORIZATIONS}/{id}"))
-            .await;
-        return Err(error);
-    }
-    // Browser consent can outlive an Astra access token. Refresh through the
-    // existing Astra session owner before submitting the one-time callback;
-    // provider errors never drive Astra login refresh.
-    let token = crate::cli::session::session_runtime::fresh_access_token(api, profile)
+    let token = auth
+        .access_token(api, None)
         .await
-        .ok_or("Astra session expired during authorization; log in and reconnect")?;
+        .ok_or("Astra session changed or expired during authorization; log in and reconnect")?;
     let body = api
         .post_bearer_path_json_text(&token, &format!("{AUTHORIZATIONS}/{id}/complete"), &complete)
         .await
@@ -358,6 +362,53 @@ mod tests {
         url.query_pairs_mut().append_pair("state", "secret-state");
         assert!(validate_authorization_url(url.as_str(), redirect, "secret-state").is_err());
     }
+    #[tokio::test]
+    async fn abandoned_authorization_reports_the_remote_cancellation_outcome() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, method, path},
+        };
+        for (status, confirmed) in [(204, true), (503, false)] {
+            let server = MockServer::start().await;
+            let id = uuid::Uuid::new_v4().to_string();
+            Mock::given(method("POST"))
+                .and(path(AUTHORIZATIONS))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({"authorization_id":id})),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("DELETE"))
+                .and(path(format!("{AUTHORIZATIONS}/{id}")))
+                .and(header("authorization", "Bearer synthetic-original"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let api = ThinClient::new(&server.uri(), None).unwrap();
+            let error = connect_with_progress(
+                &api,
+                "synthetic-original",
+                ModelConnectArgs {
+                    provider: "chatgpt".into(),
+                    label: None,
+                    connection: None,
+                    retry_authorization_id: None,
+                },
+                None,
+                CancellationToken::new(),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains("Authorization state missing"));
+            assert_eq!(
+                error.contains("cancellation could not be confirmed"),
+                !confirmed
+            );
+        }
+    }
+
     #[tokio::test]
     async fn invalid_callback_does_not_consume_the_pending_attempt() {
         let (sender, receiver) = oneshot::channel();

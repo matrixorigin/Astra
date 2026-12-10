@@ -395,7 +395,13 @@ ambiguous outcome. The refresh task owns the claim before taking the credential
 lock and continues if its waiter closes. Temporary store contention retries only
 the local write for a bounded period. After intent expiry only the same operation
 can settle a known outcome; otherwise refresh-unknown requires reauthorization.
-Disconnect or a newer authorization still fences that write.
+Disconnect or a newer authorization still fences that write. If disconnect
+overlaps a rotation, the CLI reports remote revocation as unconfirmed even
+when the old token was revoked. A late successful rotation attempts to revoke
+the replacement while the disconnected revision still owns cleanup.
+Reauthorization excludes remote cleanup during exchange and publication.
+The local socket accepts attachments during bootstrap. The host reports
+inference readiness only after Server accepts the inference protocol.
 One-use code settlement similarly continues after the view stops waiting;
 publication revalidates the initiating native login. Definitively abandoned
 grants report cleanup confirmation. Ambiguous file publication is never treated

@@ -614,38 +614,58 @@ impl Client {
                 Ok(Err((failure, error))) => (Err(failure), Err(error)),
                 Err(_) => (Err(RefreshFailure::Uncertain), Err(Error::Unavailable)),
             };
-            let succeeded = outcome.is_ok();
-            let refresh = Arc::new(refresh);
-            let outcome = Arc::new(outcome);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-            let settled = loop {
-                let store = store.clone();
-                let refresh = refresh.clone();
-                let outcome = outcome.clone();
-                let saved = tokio::task::spawn_blocking(move || match &*outcome {
-                    Ok(tokens) => store.finish_refresh(&refresh, tokens.clone()).map(|_| ()),
-                    Err(failure) => store.fail_refresh(&refresh, *failure),
-                })
-                .await
-                .map_err(|_| Error::Unavailable)?;
-                if saved != Err(chatgpt::Error::Busy) || tokio::time::Instant::now() >= deadline {
-                    break saved;
-                }
-                // Only local lock contention is retried. A blocking wait stays
-                // bounded, and shutdown never waits for the whole retry budget.
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            };
-            if succeeded && settled == Err(chatgpt::Error::Changed) {
-                tracing::warn!(
-                    category = "authorization_changed",
-                    "Uncommitted ChatGPT refresh retired locally; provider cleanup unconfirmed"
-                );
-            }
-            settled?;
+            client.settle_rotation(store, refresh, outcome).await?;
             result
         })
         .await
         .map_err(|_| Error::Unavailable)?
+    }
+
+    async fn settle_rotation(
+        &self,
+        store: Store,
+        refresh: chatgpt::Refresh,
+        outcome: Result<Tokens, RefreshFailure>,
+    ) -> Result<(), Error> {
+        let refresh = Arc::new(refresh);
+        let outcome = Arc::new(outcome);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let settled = loop {
+            let store = store.clone();
+            let refresh = refresh.clone();
+            let outcome = outcome.clone();
+            let saved = tokio::task::spawn_blocking(move || match &*outcome {
+                Ok(tokens) => store.finish_refresh(&refresh, tokens.clone()).map(|_| ()),
+                Err(failure) => store.fail_refresh(&refresh, *failure),
+            })
+            .await
+            .map_err(|_| Error::Unavailable)?;
+            if saved != Err(chatgpt::Error::Busy) || tokio::time::Instant::now() >= deadline {
+                break saved;
+            }
+            // Only local lock contention is retried. A blocking wait stays
+            // bounded, and shutdown never waits for the whole retry budget.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        if settled == Err(chatgpt::Error::Changed)
+            && let Ok(tokens) = &*outcome
+        {
+            let confirmed = self
+                .revoke_if_disconnected(
+                    store,
+                    &refresh.connection,
+                    refresh.connection.authorization_revision.saturating_add(1),
+                    tokens,
+                )
+                .await;
+            if !confirmed {
+                tracing::warn!(
+                    "Uncommitted ChatGPT rotation retired locally; remote cleanup unconfirmed"
+                );
+            }
+        }
+        settled?;
+        Ok(())
     }
 
     async fn refresh_exchange(
@@ -739,40 +759,49 @@ impl Client {
         matches!(result, Ok(Ok(true)))
     }
 
-    async fn disconnect_credentials(
+    async fn revoke_if_disconnected(
+        &self,
         store: Store,
-        id: Uuid,
-    ) -> Result<(Connection, Option<Tokens>), Error> {
-        tokio::task::spawn_blocking(move || store.disconnect(id))
+        connection: &Connection,
+        revision: u64,
+        tokens: &Tokens,
+    ) -> bool {
+        let id = connection.connection_ref;
+        let guard = tokio::task::spawn_blocking(move || store.revocation_guard(id, revision)).await;
+        let Ok(Ok(Some(_guard))) = guard else {
+            return false;
+        };
+        self.revoke_tokens(&connection.registration.client_id, tokens)
             .await
-            .map_err(|_| Error::Unavailable)?
-            .map_err(Into::into)
-    }
-
-    /// Clear renewable credentials even when device proxy configuration is invalid.
-    pub async fn disconnect_default(store: Store, id: Uuid) -> Result<bool, Error> {
-        let (connection, tokens) = Self::disconnect_credentials(store, id).await?;
-        let Some(tokens) = tokens else {
-            return Ok(false);
-        };
-        let Ok(client) = Self::new() else {
-            return Ok(false);
-        };
-        Ok(client
-            .revoke_tokens(&connection.registration.client_id, &tokens)
-            .await)
     }
 
     /// Local disconnect is final even when the provider cannot confirm revoke.
-    /// False must be shown as unconfirmed revocation, never as success.
+    async fn disconnect_with(client: Option<&Self>, store: Store, id: Uuid) -> Result<bool, Error> {
+        let local = store.clone();
+        let (connection, tokens, rotation_possible) =
+            tokio::task::spawn_blocking(move || local.disconnect(id))
+                .await
+                .map_err(|_| Error::Unavailable)??;
+        let (Some(client), Some(tokens)) = (client, tokens) else {
+            return Ok(false);
+        };
+        let revoked = client
+            .revoke_if_disconnected(
+                store,
+                &connection,
+                connection.authorization_revision,
+                &tokens,
+            )
+            .await;
+        Ok(revoked && !rotation_possible)
+    }
+
+    pub async fn disconnect_default(store: Store, id: Uuid) -> Result<bool, Error> {
+        Self::disconnect_with(Self::new().ok().as_deref(), store, id).await
+    }
+
     pub async fn disconnect(&self, store: Store, id: Uuid) -> Result<bool, Error> {
-        let (connection, tokens) = Self::disconnect_credentials(store, id).await?;
-        match tokens {
-            Some(tokens) => Ok(self
-                .revoke_tokens(&connection.registration.client_id, &tokens)
-                .await),
-            None => Ok(false),
-        }
+        Self::disconnect_with(Some(self), store, id).await
     }
 }
 
@@ -986,6 +1015,40 @@ mod tests {
         assert_eq!(form["refresh_token"], "synthetic-old-refresh");
         assert_eq!(form["resource"], chatgpt::API_BASE);
         assert!(!form.contains_key("scope"));
+    }
+
+    #[tokio::test]
+    async fn disconnect_after_exchange_revokes_the_rotated_token() {
+        let (_directory, _guard, store, id) = store();
+        let server = MockServer::start().await;
+        let client = client(&server, Duration::from_secs(2)).await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(rotated()))
+            .mount(&server)
+            .await;
+        for token in ["synthetic-old-refresh", "synthetic-new-refresh"] {
+            Mock::given(method("POST"))
+                .and(path("/revoke"))
+                .and(wiremock::matchers::body_string_contains(format!(
+                    "token={token}&"
+                )))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let refresh = store.begin_refresh(id, 1, 1, now().unwrap()).unwrap();
+        let metadata = client.metadata().await.unwrap();
+        let rotated = client.refresh_exchange(&refresh, &metadata).await.unwrap();
+        assert!(!client.disconnect(store.clone(), id).await.unwrap());
+        assert_eq!(
+            client
+                .settle_rotation(store.clone(), refresh, Ok(rotated))
+                .await,
+            Err(Error::Credentials(chatgpt::Error::Changed))
+        );
+        assert!(store.token_snapshot(id).is_err());
     }
 
     #[tokio::test]

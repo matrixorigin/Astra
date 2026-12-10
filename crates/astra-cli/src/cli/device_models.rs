@@ -24,6 +24,14 @@ pub(crate) struct DeviceRunner {
     client: ManagedClient,
 }
 
+impl DeviceRunner {
+    pub(crate) async fn release(slot: &mut Option<Self>) {
+        if let Some(runner) = slot.take() {
+            runner.client.release().await;
+        }
+    }
+}
+
 impl std::fmt::Debug for DeviceRunner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("DeviceRunner")
@@ -56,6 +64,10 @@ impl DeviceModels {
             scope,
             reference,
         })
+    }
+
+    pub(crate) fn has_workspace(&self) -> bool {
+        self.reference.is_some()
     }
 
     async fn admit_source(&self) -> Result<(), String> {
@@ -239,6 +251,19 @@ impl DeviceModels {
         // Consuming a one-use code owns settlement even if the view closes.
         let device = self.clone();
         tokio::spawn(async move {
+            let _provider_guard = if let Some(revision) =
+                previous.as_ref().map(|c| c.authorization_revision)
+            {
+                let store = Store::new(&device.scope);
+                Some(
+                    tokio::task::spawn_blocking(move || store.reauthorization_guard(id, revision))
+                        .await
+                        .map_err(|_| "Cannot lock ChatGPT registration")?
+                        .map_err(|error| error.to_string())?,
+                )
+            } else {
+                None
+            };
             let grant = client
                 .exchange(
                     &request,

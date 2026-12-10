@@ -427,6 +427,49 @@ impl Store {
         Ok(ExecutionLease { _lock: lock })
     }
 
+    /// Serialize remote cleanup with code exchange for the same registration.
+    /// Separate from the store lock so disconnect can always clear local access.
+    fn provider_change_guard(&self, id: Uuid, exclusive: bool) -> Result<std::fs::File, Error> {
+        // Fixed stripes bound on-disk lock files even as old connection IDs retire.
+        let path = self
+            .path
+            .with_extension(format!("provider-{}.lock", id.as_bytes()[0]));
+        let file = open_lock(&path).map_err(|_| Error::Storage)?;
+        lock_bounded(&file, exclusive).map_err(lock_error)?;
+        Ok(file)
+    }
+
+    pub fn reauthorization_guard(&self, id: Uuid, revision: u64) -> Result<std::fs::File, Error> {
+        let guard = self.provider_change_guard(id, true)?;
+        if self
+            .load()?
+            .connections
+            .get(&id)
+            .is_some_and(|record| record.connection.authorization_revision == revision)
+        {
+            Ok(guard)
+        } else {
+            Err(Error::Changed)
+        }
+    }
+
+    pub fn revocation_guard(
+        &self,
+        id: Uuid,
+        revision: u64,
+    ) -> Result<Option<std::fs::File>, Error> {
+        let guard = self.provider_change_guard(id, false)?;
+        Ok(self
+            .load()?
+            .connections
+            .get(&id)
+            .is_some_and(|record| {
+                record.connection.authorization_revision >= revision
+                    && record.connection.credential_state == CredentialState::Disconnected
+            })
+            .then_some(guard))
+    }
+
     pub fn begin_refresh(
         &self,
         id: Uuid,
@@ -558,9 +601,13 @@ impl Store {
 
     /// Clear tokens before remote revocation. A failed/unknown revoke cannot
     /// revive this connection, and a late refresh cannot recreate its tokens.
-    pub fn disconnect(&self, id: Uuid) -> Result<(Connection, Option<Tokens>), Error> {
+    pub fn disconnect(&self, id: Uuid) -> Result<(Connection, Option<Tokens>, bool), Error> {
         self.mutate(|state| {
             let record = state.connections.get_mut(&id).ok_or(Error::NotFound)?;
+            let rotation_possible = matches!(
+                record.connection.credential_state,
+                CredentialState::Refreshing { .. } | CredentialState::RefreshUnknown { .. }
+            );
             record.connection.authorization_revision = record
                 .connection
                 .authorization_revision
@@ -568,7 +615,11 @@ impl Store {
                 .ok_or(Error::Changed)?;
             record.connection.enabled = false;
             record.connection.credential_state = CredentialState::Disconnected;
-            Ok((record.connection.clone(), record.tokens.take()))
+            Ok((
+                record.connection.clone(),
+                record.tokens.take(),
+                rotation_possible,
+            ))
         })
     }
 }
@@ -816,7 +867,8 @@ mod tests {
     fn disconnect_fences_late_refresh_and_does_not_recreate_credentials() {
         let fixture = Fixture::new();
         let refresh = fixture.store.begin_refresh(fixture.id, 1, 1, 100).unwrap();
-        let (_, revoked) = fixture.store.disconnect(fixture.id).unwrap();
+        let (_, revoked, rotation_possible) = fixture.store.disconnect(fixture.id).unwrap();
+        assert!(rotation_possible);
         assert!(revoked.is_some());
         assert!(matches!(
             fixture.store.finish_refresh(&refresh, tokens("late")),

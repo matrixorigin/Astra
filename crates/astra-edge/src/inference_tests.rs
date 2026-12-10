@@ -86,6 +86,41 @@ async fn forged_cancel_cannot_signal_preparing_attempt() {
     assert!(!control.cancellation.is_cancelled());
 }
 
+#[tokio::test]
+async fn inference_only_legacy_peer_without_ack_never_becomes_ready() {
+    let fixture = Fixture::new("http://127.0.0.1:1").await;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let (client, peer) = tokio::join!(
+        crate::transport::connect_edge_socket(endpoint.as_str()),
+        async {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        }
+    );
+    let mut peer = peer;
+    let task = tokio::spawn(crate::inference_connection::serve(
+        client.unwrap(),
+        fixture.host.clone(),
+        |_| panic!("legacy peer did not negotiate inference"),
+    ));
+    loop {
+        use futures_util::StreamExt;
+        let frame = peer.next().await.unwrap().unwrap();
+        if matches!(
+            serde_json::from_str::<EdgeClientMessage>(frame.to_text().unwrap()).unwrap(),
+            EdgeClientMessage::InferenceHello { .. }
+        ) {
+            break;
+        }
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    assert_eq!(task.await.unwrap(), Err("inference negotiation timed out"));
+}
+
 fn id(value: &str) -> RunnerInferenceId {
     RunnerInferenceId::new(value).unwrap()
 }

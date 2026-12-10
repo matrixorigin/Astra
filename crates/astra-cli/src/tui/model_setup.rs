@@ -7,6 +7,9 @@ use super::bottom_pane::{
 };
 use astra_services::models::UserModelCreateRequestData;
 
+pub(super) const WORKSPACE_REQUIRED: &str =
+    "Run `astra auth workspace` to select a MOI workspace, then reopen /model.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
     Sources,
@@ -121,10 +124,16 @@ pub(crate) fn finish_login(pane: &mut BottomPane, ready: bool) {
 
 pub(crate) fn show_sources(pane: &mut BottomPane, chatgpt_available: bool) {
     if crate::cli::native_auth::active().is_some() {
-        choices(pane, "MOI models · personal device source", vec![
-            ("Continue with ChatGPT · this device".into(), Some("Uses your ChatGPT plan. OpenAI credentials and traffic stay on this computer; keep Astra open.".into()), Action::Connect(None)),
-            ("Manage my device ChatGPT".into(), Some("Choose a saved account or model, reconnect, or disconnect".into()), Action::Manage),
-        ]);
+        let mut rows = Vec::new();
+        if chatgpt_available {
+            rows.push(("Continue with ChatGPT · this device".into(), Some("Uses your ChatGPT plan. OpenAI credentials and traffic stay on this computer; keep Astra open.".into()), Action::Connect(None)));
+        }
+        rows.push((
+            "Manage my device ChatGPT".into(),
+            Some("Manage saved connections and models".into()),
+            Action::Manage,
+        ));
+        choices(pane, "MOI models · personal device source", rows);
         return;
     }
 
@@ -149,6 +158,9 @@ pub(crate) fn show_sources(pane: &mut BottomPane, chatgpt_available: bool) {
 }
 
 pub(crate) fn unavailable_message(chatgpt: &serde_json::Value) -> String {
+    if chatgpt["reason"] == "workspace_required" {
+        return WORKSPACE_REQUIRED.into();
+    }
     if chatgpt["detail"].is_string() {
         crate::cli::cli_config::cli_utils::read_api_error(503, &chatgpt.to_string())
     } else {
@@ -334,6 +346,7 @@ pub(crate) enum Outcome {
         existing: Vec<(String, String)>,
     },
     DeviceConnections {
+        has_workspace: bool,
         connections: Vec<astra_credentials::chatgpt::Connection>,
         models: Vec<(String, String)>,
     },
@@ -856,6 +869,14 @@ mod tests {
         assert!(matches!(
             key(&mut pane, KeyCode::Enter),
             BottomPaneAction::ViewCompleted {
+                result: Some(ViewResult::ModelSetup(Action::Manage)),
+                ..
+            }
+        ));
+        show_sources(&mut pane, true);
+        assert!(matches!(
+            key(&mut pane, KeyCode::Enter),
+            BottomPaneAction::ViewCompleted {
                 result: Some(ViewResult::ModelSetup(Action::Connect(None))),
                 ..
             }
@@ -911,6 +932,9 @@ async fn run_native(
         result = DeviceModels::current(binding) => result?,
     };
     match action {
+        Action::Sources if !device.has_workspace() => Ok(Outcome::Sources(serde_json::json!({
+            "available": false, "reason": "workspace_required", "execution": "device"
+        }))),
         Action::Sources => Ok(Outcome::Sources(serde_json::json!({"available":true,"execution":"device"}))),
         Action::Connect(existing) => {
             let linked = device.connect(existing, None, cancel, |event| {
@@ -926,7 +950,7 @@ async fn run_native(
                 .map(|(name, _)| (name.clone(), name)).collect();
             Ok(Outcome::Models { connection_id, slugs, existing })
         },
-        Action::Manage => Ok(Outcome::DeviceConnections { connections: device.connections().await?,
+        Action::Manage => Ok(Outcome::DeviceConnections { has_workspace: device.has_workspace(), connections: device.connections().await?,
             models: device.saved().await?.into_iter().map(|(name, model)| (name, model.model)).collect() }),
         Action::DeviceCreate { connection_id, model, name, context_window, output_limit, owner: form_owner } => {
             if form_owner != owner || !owner.is_current() { return Err("MOI account changed; reopen /model".into()); }

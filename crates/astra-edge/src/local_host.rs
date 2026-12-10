@@ -278,6 +278,7 @@ impl ManagedHost {
         });
         control.report_status(HostStatus::Connecting);
         let owner = control.clone();
+        let pending = Arc::new(tokio::sync::Semaphore::new(32));
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -285,12 +286,14 @@ impl ManagedHost {
                     accepted = listener.accept() => {
                         let Ok((stream, _)) = accepted else { break };
                         let mut state = owner.lifecycle.lock().await;
-                        if state.closing || state.clients >= 32 || owner.installation.verify_peer(&stream).is_err() { continue; }
+                        if state.closing || owner.installation.verify_peer(&stream).is_err() { continue; }
+                        let Ok(permit) = pending.clone().try_acquire_owned() else { continue };
+                        let deadline = Instant::now() + LEASE_TIMEOUT;
                         state.clients += 1;
                         drop(state);
                         let owner = owner.clone();
                         tokio::spawn(async move {
-                            let _ = owner.serve(stream).await;
+                            let _ = owner.serve(stream, permit, deadline).await;
                             let mut state = owner.lifecycle.lock().await;
                             state.clients -= 1;
                             if state.clients == 0 { state.idle_since = Instant::now(); state.drain_since = None; }
@@ -342,7 +345,6 @@ impl ManagedHost {
         self.host
             .set(host)
             .map_err(|_| InferenceHostError::OwnerMismatch)?;
-        self.report_status(HostStatus::Ready);
         Ok(())
     }
 
@@ -358,64 +360,75 @@ impl ManagedHost {
         self.shutdown.cancelled().await;
     }
 
-    async fn serve(&self, mut stream: UnixStream) -> Result<(), InferenceHostError> {
-        let hello: Hello = read_frame(&mut stream).await?;
-        if hello.scope != self.installation.scope {
-            return Err(InferenceHostError::OwnerMismatch);
-        }
-        if hello.version != PROTOCOL {
-            write_frame(&mut stream, &Handshake::ProtocolMismatch).await?;
-            return Err(InferenceHostError::LocalProtocolMismatch);
-        }
-        let host = tokio::time::timeout(LEASE_TIMEOUT, async {
-            loop {
+    async fn serve(
+        &self,
+        mut stream: UnixStream,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        deadline: Instant,
+    ) -> Result<(), InferenceHostError> {
+        let (hello, host) = tokio::time::timeout_at(deadline, async {
+            let hello: Hello = read_frame(&mut stream).await?;
+            if hello.scope != self.installation.scope {
+                return Err(InferenceHostError::OwnerMismatch);
+            }
+            if hello.version != PROTOCOL {
+                write_frame(&mut stream, &Handshake::ProtocolMismatch).await?;
+                return Err(InferenceHostError::LocalProtocolMismatch);
+            }
+            let host = loop {
                 if let Some(host) = self.host.get() {
                     break host.clone();
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
-            }
+            };
+            Ok((hello, host))
         })
         .await
-        .map_err(|_| InferenceHostError::BindingUnavailable)?;
+        .map_err(|_| InferenceHostError::BindingUnavailable)??;
         let lease_id = uuid::Uuid::new_v4().to_string();
         let result = async {
-            write_frame(
-                &mut stream,
-                &Handshake::Ready {
-                    attachment: Attachment {
-                        runner_id: self.installation.runner_id.clone(),
-                        journal_id: host.journal_id().as_str().to_owned(),
-                        lease_id: lease_id.clone(),
-                        scope: self.installation.scope.clone(),
-                        version: PROTOCOL,
-                    },
-                },
-            )
-            .await?;
-            // Network policy can contain proxy credentials. Receive it only
-            // after the client verified the full owner/installation response.
-            let network: Vec<(String, String)> = read_frame(&mut stream).await?;
-            if network != network_environment() {
-                write_frame(&mut stream, &false).await?;
-                return Err(InferenceHostError::NetworkPolicyMismatch);
-            }
-            let admission = async {
-                host.attach_client(lease_id.clone()).await?;
-                if let Some(native) = hello.native {
-                    host.attach_native_client(&lease_id, native).await?;
-                }
-                Ok(())
-            }
-            .await;
-            if matches!(admission, Err(InferenceHostError::Capacity)) {
+            tokio::time::timeout_at(deadline, async {
                 write_frame(
                     &mut stream,
-                    &AttachmentAdmission::Rejected(AttachmentRejection::Capacity),
+                    &Handshake::Ready {
+                        attachment: Attachment {
+                            runner_id: self.installation.runner_id.clone(),
+                            journal_id: host.journal_id().as_str().to_owned(),
+                            lease_id: lease_id.clone(),
+                            scope: self.installation.scope.clone(),
+                            version: PROTOCOL,
+                        },
+                    },
                 )
                 .await?;
-            }
-            admission?;
-            write_frame(&mut stream, &true).await?;
+                // Network policy can contain proxy credentials. Receive it only
+                // after the client verified the full owner/installation response.
+                let network: Vec<(String, String)> = read_frame(&mut stream).await?;
+                if network != network_environment() {
+                    write_frame(&mut stream, &false).await?;
+                    return Err(InferenceHostError::NetworkPolicyMismatch);
+                }
+                let admission = async {
+                    host.attach_client(lease_id.clone()).await?;
+                    if let Some(native) = hello.native {
+                        host.attach_native_client(&lease_id, native).await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                if matches!(admission, Err(InferenceHostError::Capacity)) {
+                    write_frame(
+                        &mut stream,
+                        &AttachmentAdmission::Rejected(AttachmentRejection::Capacity),
+                    )
+                    .await?;
+                }
+                admission?;
+                write_frame(&mut stream, &true).await
+            })
+            .await
+            .map_err(|_| InferenceHostError::BindingUnavailable)??;
+            drop(permit);
             let mut pending_credentials = Vec::new();
             let mut pending_revision = None;
             loop {
@@ -650,6 +663,12 @@ impl ManagedClient {
             liveness,
             task,
         })
+    }
+
+    /// Close this attachment before rebinding the terminal to another owner.
+    pub async fn release(mut self) {
+        self.task.abort();
+        let _ = tokio::time::timeout(LEASE_TIMEOUT, &mut self.task).await;
     }
 
     pub fn is_alive(&self) -> bool {
@@ -1054,6 +1073,46 @@ mod tests {
         .unwrap();
         assert_eq!(read_frame::<u32>(&mut b).await.unwrap(), PROTOCOL);
         assert!(!control.shutdown.is_cancelled());
+        control.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn handshake_deadline_covers_waiting_for_network_policy() {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let installation = installation(directory.path());
+        let control = ManagedHost::bind(installation.clone()).unwrap();
+        control
+            .install(host(directory.path(), &installation).await)
+            .await
+            .unwrap();
+        let mut stream = UnixStream::connect(&installation.socket).await.unwrap();
+        while control.lifecycle.lock().await.clients == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::pause();
+        tokio::time::advance(LEASE_TIMEOUT / 2).await;
+        write_frame(
+            &mut stream,
+            &Hello {
+                version: PROTOCOL,
+                scope: installation.scope.clone(),
+                native: None,
+            },
+        )
+        .await
+        .unwrap();
+        let _: Handshake = read_frame(&mut stream).await.unwrap();
+        tokio::time::advance(LEASE_TIMEOUT / 2 + Duration::from_millis(1)).await;
+        tokio::time::resume();
+        let mut byte = [0];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), stream.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        let (_client, _) = attach(&installation).await;
         control.shutdown.cancel();
     }
 

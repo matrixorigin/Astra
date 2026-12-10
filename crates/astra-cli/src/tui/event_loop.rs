@@ -9875,7 +9875,7 @@ pub(crate) async fn run_tui_session(
     let (model_catalog_tx, mut model_catalog_rx) = tokio::sync::mpsc::channel(2);
     let mut model_catalog_tasks = tokio::task::JoinSet::new();
     #[cfg(unix)]
-    let mut _device_model_runner: Option<crate::cli::device_models::DeviceRunner> = None;
+    let mut device_model_runner: Option<crate::cli::device_models::DeviceRunner> = None;
     let mut model_setup_tasks = tokio::task::JoinSet::<(
         crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
         u64,
@@ -10242,7 +10242,7 @@ pub(crate) async fn run_tui_session(
                         match result {
                             #[cfg(unix)]
                             Ok(super::model_setup::Outcome::DeviceSaved { offering_id, catalog, runner }) => {
-                                _device_model_runner = Some(runner);
+                                device_model_runner = Some(runner);
                                 match catalog {
                                     Ok(catalog) => {
                                         bottom_pane.cache_model_catalog(catalog);
@@ -10252,22 +10252,26 @@ pub(crate) async fn run_tui_session(
                                     Err(error) => chat_widget.commit_system(history_cell::system::SystemCell::error(error)),
                                 }
                             }
-                            Ok(super::model_setup::Outcome::DeviceConnections { connections, models }) => {
+                            Ok(super::model_setup::Outcome::DeviceConnections { connections, models, has_workspace }) => {
                                 let mut choices = Vec::new();
                                 for connection in connections {
                                     let id = connection.connection_ref.to_string();
-                                    if connection.enabled && connection.credential_state == astra_credentials::chatgpt::CredentialState::Ready {
+                                    if has_workspace && connection.enabled && connection.credential_state == astra_credentials::chatgpt::CredentialState::Ready {
                                         choices.push((format!("Choose models · {}", connection.label), Some("No new ChatGPT sign-in needed".into()), super::model_setup::Action::Models(id.clone())));
                                     }
-                                    choices.push((format!("Reauthorize · {}", connection.label), None, super::model_setup::Action::Connect(Some(id.clone()))));
+                                    if has_workspace { choices.push((format!("Reauthorize · {}", connection.label), None, super::model_setup::Action::Connect(Some(id.clone())))); }
                                     choices.push((format!("Disconnect · {}", connection.label), Some("Clears this computer's ChatGPT credential; keeps MOI login and history".into()), super::model_setup::Action::Disconnect(id)));
                                 }
                                 for (name, model) in models {
-                                    choices.push((format!("Use {name}"), Some(format!("{model} · this device")), super::model_setup::Action::Activate(name.clone())));
+                                    if has_workspace { choices.push((format!("Use {name}"), Some(format!("{model} · this device")), super::model_setup::Action::Activate(name.clone()))); }
                                     choices.push((format!("Remove {name}"), None, super::model_setup::Action::ConfirmRemove { model_id: name.clone(), name }));
                                 }
-                                choices.push(("Connect another ChatGPT account on this device".into(), None, super::model_setup::Action::Connect(None)));
-                                super::model_setup::choices(&mut bottom_pane, "My device ChatGPT", choices);
+                                if has_workspace { choices.push(("Connect another ChatGPT account on this device".into(), None, super::model_setup::Action::Connect(None))); }
+                                if choices.is_empty() {
+                                    chat_widget.commit_system(history_cell::system::SystemCell::info(super::model_setup::WORKSPACE_REQUIRED));
+                                } else {
+                                    super::model_setup::choices(&mut bottom_pane, "My device ChatGPT", choices);
+                                }
                             }
                             Ok(super::model_setup::Outcome::Sources(chatgpt)) => {
                                 if chatgpt["available"] != true {
@@ -10529,6 +10533,8 @@ pub(crate) async fn run_tui_session(
                                 skill_registry = Arc::clone(&state.unified_skill_registry);
                                 mcp_manager = Arc::clone(&state.mcp_manager);
                                 refresh_skill_popup(&skill_registry, &mut bottom_pane);
+                                #[cfg(unix)]
+                                if prepared.owner_changed { crate::cli::device_models::DeviceRunner::release(&mut device_model_runner).await; }
                                 crate::cli::edge_lifecycle::prepare_login_rebind(&mut edge_heartbeat_task, prepared.owner_changed).await;
                                 spawn_password_registration(&mut login_tasks, api.clone(), context, prepared, profile.map(str::to_owned));
                                 chat_widget.commit_system(history_cell::system::SystemCell::info("Completing sign-in; registering local execution…"));
@@ -10580,6 +10586,8 @@ pub(crate) async fn run_tui_session(
                     }
                     Ok(LoginEffect::Completed { uc, identity }) => {
                         login_retired_memory = None;
+                        #[cfg(unix)]
+                        crate::cli::device_models::DeviceRunner::release(&mut device_model_runner).await;
                         loop_try!(apply_browser_session_identity(&identity, &mut state, &mut chat_widget));
                         if identity.owner_changed {
                             rebind_workbench_observers(None, &task_board, &server_agent_observer, &plan_task_observer, &mut board_user_pin);
@@ -10643,6 +10651,8 @@ pub(crate) async fn run_tui_session(
                         // Reattach its retired service only while the original
                         // credential binding is current, without an identity read.
                         if loop_try!(retire_obsolete_browser_attachment(&mut state, login_retired_memory.as_ref())) {
+                            #[cfg(unix)]
+                            crate::cli::device_models::DeviceRunner::release(&mut device_model_runner).await;
                             crate::cli::edge_lifecycle::stop_heartbeat(&mut edge_heartbeat_task).await;
                             authenticated_api = if crate::cli::native_auth::active().is_some() {
                                 loop_try!(crate::cli::native_auth::bind_after_login(api))

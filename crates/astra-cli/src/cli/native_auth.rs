@@ -431,7 +431,8 @@ pub(crate) async fn logout() -> Result<(), String> {
         eprintln!("Sign-out is visible, but local durability after a crash is unconfirmed.");
     }
     if let Some(session) = committed.value {
-        native::revoke(&session.environment, &session.refresh_token).await?;
+        native::revoke(&session.environment, &session.refresh_token).await
+            .map_err(|_| "Signed out of MOI on this device. Remote session revocation could not be confirmed.")?;
     }
     Ok(())
 }
