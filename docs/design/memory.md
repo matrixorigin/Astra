@@ -189,12 +189,22 @@ that attestation against its selected Astra account and requested Session, then
 validates every row against the attested Memoria owner. UC and personal Memoria
 namespaces need not equal `/auth/me.user_id`; an absent, malformed or mismatched
 attestation fails closed. Validated working entries from the owner/session list
-take precedence over same-ID semantic results before the recall bound is applied.
+refresh same-ID semantic results in place, preserving relevance order; additional
+working entries fill remaining recall slots.
 No owner or grant cache is shared between operations.
 CLI/Edge session-memory introspection reports remote snapshot availability in
 both text and JSON; JSON uses the existing `data_coverage.providers` map. A
 bounded recall that returns no snapshot is reported as `not returned`, not as
 proof that none exists.
+`memory(action=session_audit)` reports extraction-event counts and, when a
+Server is attached, the current durable lifecycle status, including pending work,
+retry timing and source-reconciliation issues. CLI/Edge identifies its event
+counts as local journal evidence; it reads lifecycle status from the authenticated
+Server and reports a failure if that status cannot be read.
+
+The extraction prompt includes bounded, credential-redacted tool results as
+evidence. Results from turns containing memory operations remain excluded so the
+extractor does not learn its own prior memory output.
 
 Fresh schema contract `2026-10-16-v104` includes `agent_session_memory_work`,
 the durable journal for extraction and governance. Ordinary turn completion

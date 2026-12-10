@@ -3502,9 +3502,46 @@ review uncommitted changes
             filtered,
             vec![
                 json!({"role": "user", "content": "我说过的所有话，还有回复"}),
+                json!({"role": "tool", "content": "<skill-loaded name=\"analyze-session\"/>"}),
                 json!({"role": "assistant", "content": "你问过我总结这段会话。"}),
             ]
         );
+    }
+
+    #[test]
+    fn durable_extraction_keeps_redacted_tool_evidence_without_memory_results() {
+        let messages = vec![
+            json!({"role":"user", "content":"Investigate the failure"}),
+            json!({"role":"assistant", "tool_calls":[{"id":"tool-1", "function":{"name":"shell", "arguments":"{}"}}]}),
+            json!({"role":"tool", "tool_call_id":"tool-1", "content":"Verified failure: cache is full. Authorization: Bearer synthetic-private-token-0123456789"}),
+            json!({"role":"user", "content":[{"type":"tool_result", "tool_use_id":"tool-2", "content":[{"type":"text", "text":"Second tool verified recovery."}]}]}),
+            json!({"role":"user", "tool_call_id":"tool-3", "content":"Third tool verified recovery."}),
+            json!({"role":"tool", "content":{"status":"verified"}}),
+            json!({"role":"assistant", "content":"The cache is full."}),
+            json!({"role":"user", "content":"What do you remember?"}),
+            json!({"role":"assistant", "tool_calls":[{"id":"memory-1", "function":{"name":"memory", "arguments":"{\"action\":\"recall\"}"}}]}),
+            json!({"role":"tool", "tool_call_id":"memory-1", "content":"old remembered secret"}),
+        ];
+        let batches = durable_extraction_batches(&messages, 0);
+        let recovered = session_memory_extraction_messages(&batches[0]);
+        let prompt =
+            astra_turn_core::cloud_session_memory_extract::build_extraction_prompt("", &recovered);
+        let text = prompt[1]["content"].as_str().unwrap();
+        assert!(
+            text.contains("[TOOL]: Verified failure: cache is full"),
+            "{text}"
+        );
+        assert!(!text.contains("synthetic-private-token"), "{text}");
+        assert!(
+            text.contains("[TOOL]: Second tool verified recovery."),
+            "{text}"
+        );
+        assert!(
+            text.contains("[TOOL]: Third tool verified recovery."),
+            "{text}"
+        );
+        assert!(text.contains("[TOOL]: {\"status\":\"verified\"}"), "{text}");
+        assert!(!text.contains("old remembered secret"), "{text}");
     }
 
     #[test]

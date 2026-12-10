@@ -4162,18 +4162,21 @@ impl ToolExecutor {
         if args.get("explain").is_some()
             || args.get("artifact").is_some()
             || request.facet != astra_core::ObservationFacet::SessionMemory
-            || !request.source_policy.allows_edge_local_artifacts()
-            || request.source_policy == astra_core::SourcePolicy::LocalOnly
+            || matches!(
+                request.source_policy,
+                astra_core::SourcePolicy::LocalOnly | astra_core::SourcePolicy::LiveOnly
+            )
         {
             return self.handle_introspect(args);
         }
 
         let session = self.active_session_id();
-        let local = if request.format.is_json() {
-            self.handle_introspect(args)
-        } else {
-            Self::render_session_memory_introspect(session.as_deref())
-        };
+        let local =
+            if request.format.is_json() || !request.source_policy.allows_edge_local_artifacts() {
+                self.handle_introspect(args)
+            } else {
+                Self::render_session_memory_introspect(session.as_deref())
+            };
         let remote = match (session, self.cloud_base.as_deref(), self.cloud_token()) {
             (Some(session), Some(base), Some(token)) if !session.is_empty() => {
                 match astra_thin_client::ThinClient::new(base, None) {
@@ -4198,6 +4201,11 @@ impl ToolExecutor {
             Ok(status) => ("available", status),
             Err(error) => ("unavailable", Self::safe_session_memory_detail(&error, 512)),
         };
+        let status = if availability == "available" {
+            detail.clone()
+        } else {
+            format!("unknown ({detail})")
+        };
         if request.format.is_json() {
             let Ok(mut report) = serde_json::from_str::<Value>(&local) else {
                 return local;
@@ -4207,14 +4215,40 @@ impl ToolExecutor {
             if availability == "available" {
                 report["data_coverage"]["overall"] = json!("partial");
             }
+            let cloud_only = request.source_policy == astra_core::SourcePolicy::CloudOnly;
+            if cloud_only {
+                if let Some(providers) = report["data_coverage"]["providers"].as_object_mut() {
+                    providers.remove("local_journal");
+                }
+                if let Some(warnings) = report["data_coverage"]["warnings"].as_array_mut() {
+                    warnings.retain(|warning| {
+                        warning
+                            .as_str()
+                            .is_none_or(|text| !text.contains("CLI/Edge-local"))
+                    });
+                }
+                if let Some(observations) = report["observations"].as_array_mut() {
+                    observations
+                        .retain(|observation| observation["kind"] != "data_surface_unavailable");
+                }
+            } else if let Some(observations) = report["observations"].as_array_mut() {
+                for observation in observations {
+                    if observation["kind"] == "data_surface_unavailable" {
+                        observation["summary"] =
+                            json!("Local session-memory extraction events are unavailable.");
+                    }
+                }
+            }
+            report["data_coverage"]["source"] = json!("remote_session_memory");
+            report["summary"] = json!(format!(
+                "Remote session-memory snapshot: {status}. Extraction-event details are unavailable."
+            ));
             report["view"]["data_coverage"] = report["data_coverage"].clone();
             return serde_json::to_string(&report).unwrap_or(local);
         }
-        let status = if availability == "available" {
-            detail
-        } else {
-            format!("unknown ({detail})")
-        };
+        if request.source_policy == astra_core::SourcePolicy::CloudOnly {
+            return format!("Remote session-memory snapshot: {status}");
+        }
         format!("Remote session-memory snapshot: {status}\n\n{local}")
     }
 
@@ -5969,7 +6003,7 @@ impl ToolExecutor {
                             return "Error: memory session_audit requires an active session_id"
                                 .to_string();
                         };
-                        let inventory = match astra_services::session_memory_inventory::load_local_session_memory_inventory(
+                        let mut inventory = match astra_services::session_memory_inventory::load_local_session_memory_inventory(
                             &session_id,
                         ) {
                             Ok(inventory) => inventory,
@@ -5979,6 +6013,46 @@ impl ToolExecutor {
                                 );
                             }
                         };
+                        if let Some(base) = self.cloud_base.as_deref() {
+                            let Some(token) = self.cloud_token() else {
+                                return "Error: session memory status requires an authenticated server connection".to_string();
+                            };
+                            let result = async {
+                                let api = astra_thin_client::ThinClient::new(base, None)
+                                    .map_err(|error| error.to_string())?;
+                                api.get_bearer_path_query_json::<Value>(
+                                    &token,
+                                    &astra_thin_client::paths::session_memory_status(&session_id),
+                                    &[],
+                                )
+                                .await
+                                .map_err(|error| error.to_string())
+                            };
+                            let status = match tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                result,
+                            )
+                            .await
+                            {
+                                Ok(Ok(status)) => status,
+                                Ok(Err(error)) => {
+                                    return format!(
+                                        "Error: session memory status unavailable: {}",
+                                        Self::safe_session_memory_detail(&error, 512)
+                                    );
+                                }
+                                Err(_) => {
+                                    return "Error: session memory status timed out".to_string();
+                                }
+                            };
+                            if status.get("session_id").and_then(Value::as_str)
+                                != Some(session_id.as_str())
+                                || !status.get("requested").is_some_and(Value::is_boolean)
+                            {
+                                return "Error: session memory status response has an invalid session or shape".to_string();
+                            }
+                            inventory.lifecycle = Some(status);
+                        }
                         return serde_json::to_string(&inventory).unwrap_or_else(|error| {
                             format!("Error: serialize session memory extraction audit: {error}")
                         });
@@ -11025,6 +11099,57 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn memory_session_audit_reports_server_lifecycle_or_an_error() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(temp.path());
+        for (status, response_session) in [(200, "session-1"), (200, "other"), (503, "session-1")] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/sessions/session-1/memory/status"))
+                .and(header("authorization", "Bearer selected-token"))
+                .respond_with(if status == 200 {
+                    ResponseTemplate::new(status).set_body_json(json!({
+                        "session_id":response_session, "requested":false, "extraction_pending":true,
+                        "extraction_issue":"uncertain_write_source_changed", "attempts":3
+                    }))
+                } else {
+                    ResponseTemplate::new(status).set_body_json(json!({
+                        "detail":"unavailable Bearer synthetic-private-token-0123456789"
+                    }))
+                })
+                .expect(1)
+                .mount(&server)
+                .await;
+            let executor = test_executor()
+                .with_cloud(server.uri(), "selected-token")
+                .with_active_session_id("session-1");
+            let result = astra_tools::ToolExecutor::execute_with_metadata(
+                &executor,
+                "memory",
+                &json!({"action":"session_audit"}),
+            )
+            .await;
+            if status == 200 && response_session == "session-1" {
+                assert!(!result.is_error, "{result:?}");
+                let audit: Value = serde_json::from_str(&result.output).unwrap();
+                assert_eq!(audit["inventory_source"], "local_journal");
+                assert_eq!(
+                    audit["lifecycle"]["extraction_issue"],
+                    "uncertain_write_source_changed"
+                );
+                assert_eq!(audit["lifecycle"]["attempts"], 3);
+            } else {
+                assert!(result.is_error, "{result:?}");
+                assert!(result.output.contains("session memory status"));
+                assert!(!result.output.contains("synthetic-private-token"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn memory_session_audit_surfaces_corrupt_journal_instead_of_reporting_zero() {
         let temp = tempfile::tempdir().unwrap();
         let _guard = astra_services::session_journal::JournalDirGuard::new(temp.path());
@@ -11768,7 +11893,7 @@ pub(crate) mod tests {
                         json!({"detail":"unavailable Bearer synthetic-private-token-0123456789"}),
                     )
                 })
-                .expect(2)
+                .expect(4)
                 .mount(&server)
                 .await;
             let executor = test_executor()
@@ -11823,6 +11948,45 @@ pub(crate) mod tests {
                 assert!(!output.contains("synthetic-private-token"), "{output}");
             }
             assert_eq!(report["data_coverage"], report["view"]["data_coverage"]);
+            assert!(
+                report["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Remote session-memory snapshot:")
+            );
+            assert!(
+                !report["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Introspect unavailable")
+            );
+            let cloud = executor
+                .execute(
+                    "introspect",
+                    &json!({"facet":"session_memory", "source_policy":"cloud_only"}),
+                )
+                .await;
+            assert!(cloud.contains("Remote session-memory snapshot:"), "{cloud}");
+            assert!(!cloud.contains("local evidence"), "{cloud}");
+            let cloud_json = executor
+                .execute("introspect", &json!({"facet":"session_memory", "source_policy":"cloud_only", "format":"json"}))
+                .await;
+            let cloud_json: Value = serde_json::from_str(&cloud_json).unwrap();
+            assert!(
+                cloud_json["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Remote session-memory snapshot:")
+            );
+            assert!(
+                cloud_json["data_coverage"]["providers"]
+                    .get("local_journal")
+                    .is_none()
+            );
+            assert_eq!(
+                cloud_json["data_coverage"],
+                cloud_json["view"]["data_coverage"]
+            );
             let local = executor
                 .execute(
                     "introspect",
@@ -11842,6 +12006,12 @@ pub(crate) mod tests {
                     .get("remote_session_memory")
                     .is_none()
             );
+            let _ = executor
+                .execute(
+                    "introspect",
+                    &json!({"facet":"session_memory", "source_policy":"live_only"}),
+                )
+                .await;
             server.verify().await;
         }
     }

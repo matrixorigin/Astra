@@ -49,14 +49,36 @@ pub fn extract_text_content(msg: &Value) -> Option<String> {
 }
 
 pub fn sanitize_prompt_facing_messages(messages: Vec<Value>) -> Vec<Value> {
-    sanitize_prompt_facing_messages_impl(messages, false, true)
+    sanitize_prompt_facing_messages_impl(messages, false, true, false)
 }
 
 /// Memory extraction applies its own evidence and size budget after sanitation.
 /// Applying the display-oriented recent-message limit here would discard user
 /// requirements before that budget can select them.
 pub fn sanitize_prompt_facing_memory_messages(messages: Vec<Value>) -> Vec<Value> {
-    sanitize_prompt_facing_messages_impl(messages, false, false)
+    let mut projected = Vec::with_capacity(messages.len());
+    for mut message in messages {
+        let tool_result_envelope = message.get("role").and_then(Value::as_str) == Some("user")
+            && message
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .is_some();
+        if !is_runtime_owned_message(&message)
+            && message.get("role").and_then(Value::as_str) == Some("user")
+            && let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut)
+            && blocks.iter().any(|block| block["type"] == "tool_result")
+        {
+            for block in blocks.iter().filter(|block| block["type"] == "tool_result") {
+                projected.push(json!({"role":"tool", "content":block["content"]}));
+            }
+            blocks.retain(|block| block["type"] != "tool_result");
+        }
+        if tool_result_envelope && !is_runtime_owned_message(&message) {
+            message["role"] = json!("tool");
+        }
+        projected.push(message);
+    }
+    sanitize_prompt_facing_messages_impl(projected, false, false, true)
 }
 
 /// Canonical continuation/resume projection that retains validated user-turn
@@ -64,7 +86,7 @@ pub fn sanitize_prompt_facing_memory_messages(messages: Vec<Value>) -> Vec<Value
 /// use [`sanitize_prompt_facing_messages`] and therefore never receive this
 /// internal metadata.
 pub fn sanitize_prompt_facing_messages_with_turn_semantics(messages: Vec<Value>) -> Vec<Value> {
-    sanitize_prompt_facing_messages_impl(messages, true, true)
+    sanitize_prompt_facing_messages_impl(messages, true, true, false)
 }
 
 /// Strict canonical continuation projection. Invalid producer-owned metadata
@@ -89,6 +111,7 @@ fn sanitize_prompt_facing_messages_impl(
     messages: Vec<Value>,
     preserve_turn_semantics: bool,
     trim_recent: bool,
+    preserve_tool_evidence: bool,
 ) -> Vec<Value> {
     let mut out = Vec::new();
     let start = latest_compaction_boundary_start(&messages).unwrap_or(0);
@@ -102,10 +125,10 @@ fn sanitize_prompt_facing_messages_impl(
             continue;
         }
         let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
-        if role == "tool" {
+        if role == "tool" && !preserve_tool_evidence {
             continue;
         }
-        if !matches!(role, "user" | "assistant" | "system") {
+        if !matches!(role, "user" | "assistant" | "system" | "tool") {
             continue;
         }
 
@@ -115,12 +138,33 @@ fn sanitize_prompt_facing_messages_impl(
             }
         }
 
-        let Some(raw_content) = extract_text_content(&msg) else {
+        let raw_content = extract_text_content(&msg).or_else(|| {
+            if role == "tool" {
+                msg.get("content")
+                    .and_then(Value::as_object)
+                    .and_then(|object| serde_json::to_string(object).ok())
+            } else {
+                None
+            }
+        });
+        let Some(raw_content) = raw_content else {
             continue;
         };
-        let Some(content) = prompt_facing_content_for_role(role, &raw_content) else {
+        let Some(mut content) = prompt_facing_content_for_role(role, &raw_content) else {
             continue;
         };
+        if role == "tool" {
+            // Extraction only needs a bounded prefix. Streaming redaction also
+            // protects credentials cut at the prefix boundary.
+            let end = content.floor_char_boundary(content.len().min(32_768));
+            content =
+                astra_text_utils::credential_redaction::redact_credentials_for_display_streaming(
+                    &content[..end],
+                    256 * 1024,
+                )
+                .map(|(redacted, _)| redacted)
+                .unwrap_or_else(|_| "[tool output omitted: safe projection failed]".into());
+        }
         if content.trim().is_empty() {
             continue;
         }

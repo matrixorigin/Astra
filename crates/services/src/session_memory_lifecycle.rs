@@ -14,6 +14,10 @@ use sqlx::{Connection, MySql, Row, Transaction, mysql::MySqlRow, types::Json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+/// The source was reset successfully; resume the new attempt without backoff.
+pub const EXTRACTION_SOURCE_RESTART: &str =
+    "session memory changed during extraction; retry from canonical context";
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionMemoryWork {
@@ -441,9 +445,7 @@ impl SessionMemoryLifecycleStore {
                 }
                 return Err("prepared memory write has an uncertain outcome and its source changed; inspect memory before retrying".into());
             }
-            return Err(
-                "session memory changed during extraction; retry from canonical context".into(),
-            );
+            return Err(EXTRACTION_SOURCE_RESTART.into());
         }
         Ok(work)
     }
@@ -503,20 +505,7 @@ impl SessionMemoryLifecycleStore {
     pub async fn status(&self, user: &str, session: &str) -> Result<Value, String> {
         let row = sqlx::query("SELECT state_json, attempts, CAST(next_attempt_at AS CHAR) AS next_attempt_at FROM agent_session_memory_work WHERE user_id = ? AND session_id = ?")
             .bind(user).bind(session).fetch_optional(self.pool.get()).await.map_err(|error| error.to_string())?;
-        let Some(row) = row else {
-            return Ok(serde_json::json!({"requested": false, "session_id":session}));
-        };
-        let work = decode_work(&row)?;
-        Ok(
-            serde_json::json!({"session_id":session, "requested":work.finalize_requested,
-            "pending":work.pending(), "extraction_pending":work.extraction_pending(),
-            "extraction_issue":work.extraction_issue,
-            "extraction_issue_detail":extraction_issue_detail(work.extraction_issue.as_deref()),
-            "completed_turn":work.completed_turn, "consolidation_complete":work.consolidation_complete,
-            "optional_complete":work.optional_complete, "last_report":work.last_report,
-            "attempts":row.try_get::<i64,_>("attempts").map_err(|error| error.to_string())?,
-            "next_attempt_at":row.try_get::<String,_>("next_attempt_at").map_err(|error| error.to_string())?}),
-        )
+        lifecycle_status_from_row(session, row.as_ref())
     }
 
     /// Return ready work and the next retry in one limited batch.
@@ -825,6 +814,30 @@ impl SessionMemoryLifecycleStore {
             .map_err(|error| error.to_string())?;
         Ok(())
     }
+}
+
+pub(crate) fn lifecycle_status_from_row(
+    session: &str,
+    row: Option<&MySqlRow>,
+) -> Result<Value, String> {
+    let work = row
+        .map(|row| row.try_get::<Option<Json<SessionMemoryWork>>, _>("state_json"))
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .flatten();
+    let (Some(row), Some(Json(work))) = (row, work) else {
+        return Ok(serde_json::json!({"requested": false, "session_id":session}));
+    };
+    Ok(
+        serde_json::json!({"session_id":session, "requested":work.finalize_requested,
+        "pending":work.pending(), "extraction_pending":work.extraction_pending(),
+        "extraction_issue":work.extraction_issue,
+        "extraction_issue_detail":extraction_issue_detail(work.extraction_issue.as_deref()),
+        "completed_turn":work.completed_turn, "consolidation_complete":work.consolidation_complete,
+        "optional_complete":work.optional_complete, "last_report":work.last_report,
+        "attempts":row.try_get::<i64,_>("attempts").map_err(|error| error.to_string())?,
+        "next_attempt_at":row.try_get::<String,_>("next_attempt_at").map_err(|error| error.to_string())?}),
+    )
 }
 
 // Decode the native JSON column. MatrixOne's unbounded CHAR cast defaults to

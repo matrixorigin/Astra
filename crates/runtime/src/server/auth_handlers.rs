@@ -418,14 +418,9 @@ async fn memory_proxy_call_for_user(
             ));
         }
 
-        // Semantic retrieval is not the authority for strict session memory:
-        // its vector/index path may lag a just-written `working` row. Reconcile
-        // every strict session recall from Memoria's owner/session/type list;
-        // this keeps read-your-write behavior correct even when an older
-        // working row is already present in the semantic result. No local
-        // overlay or cross-session recall is introduced. The list is bounded
-        // by the caller's top_k and validated against the same owner/session
-        // scope before it can reach the client.
+        // Refresh indexed working rows from the validated owner/session list
+        // and append additional working rows within the caller's result bound.
+        // A full ranked result may still omit a newly written row.
         {
             let limit = strict_recall_limit.unwrap_or(10);
             let list_request = serde_json::json!({

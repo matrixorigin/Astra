@@ -498,6 +498,11 @@ pub(crate) async fn drive_session_memory_work(
     .await;
     match result {
         Ok(Ok(())) => Ok(()),
+        Ok(Err(error))
+            if error == astra_services::session_memory_lifecycle::EXTRACTION_SOURCE_RESTART =>
+        {
+            store.release(&claim, true).await
+        }
         Ok(Err(error)) => {
             store.release(&claim, false).await?;
             Err(error)

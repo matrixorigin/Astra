@@ -362,6 +362,30 @@ async fn fixture() -> Fixture {
         server,
     }
 }
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn audit_reports_no_work_for_an_owned_session() {
+    let f = fixture().await;
+    let session = format!("{}-empty", f.session);
+    sqlx::query("INSERT INTO agent_sessions (user_id, session_id, status) VALUES (?, ?, 'active')")
+        .bind(&f.user)
+        .bind(&session)
+        .execute(f.pool.get())
+        .await
+        .unwrap();
+    let audit = astra_services::session_memory_inventory::load_database_session_memory_inventory(
+        f.pool.get(),
+        &f.user,
+        &session,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        audit.lifecycle,
+        Some(json!({"session_id":session, "requested":false}))
+    );
+}
+
 async fn retry_now(f: &Fixture) {
     sqlx::query("UPDATE agent_session_memory_work SET next_attempt_at = NOW(6) WHERE user_id = ? AND session_id = ?").bind(&f.user).bind(&f.session).execute(f.pool.get()).await.unwrap();
 }
@@ -532,6 +556,24 @@ async fn prepared_write_is_retried_only_when_its_source_is_unchanged() {
             assert!(source.unwrap_err().contains("uncertain outcome"));
             let status = f.store.status(&f.user, &f.session).await.unwrap();
             assert_eq!(status["extraction_issue"], "uncertain_write_source_changed");
+            let audit =
+                astra_services::session_memory_inventory::load_database_session_memory_inventory(
+                    f.pool.get(),
+                    &f.user,
+                    &f.session,
+                )
+                .await
+                .unwrap();
+            assert_eq!(audit.lifecycle, Some(status.clone()));
+            assert!(
+                astra_services::session_memory_inventory::load_database_session_memory_inventory(
+                    f.pool.get(),
+                    "other-owner",
+                    &f.session,
+                )
+                .await
+                .is_err()
+            );
             assert!(
                 status["extraction_issue_detail"]
                     .as_str()
@@ -640,19 +682,31 @@ async fn newer_generation_can_replace_missing_uncertain_write_after_source_chang
             store: f.store.clone(),
             claim,
         };
+        sqlx::query("UPDATE agent_session_memory_work SET attempts = 11 WHERE user_id = ? AND session_id = ?")
+            .bind(&f.user).bind(&f.session).execute(f.pool.get()).await.unwrap();
         let result = port.read_extraction_source().await;
         if !write_visible && source_change != "unchanged" {
-            assert!(result.unwrap_err().contains("session memory changed"));
+            let error = result.unwrap_err();
+            assert_eq!(
+                error,
+                astra_services::session_memory_lifecycle::EXTRACTION_SOURCE_RESTART
+            );
             let work = f.store.load_claim_work(&port.claim).await.unwrap();
             assert!(work.prepared_working.is_none());
             assert_eq!(work.active_request.unwrap()["session_facts"]["turn"], 5);
             assert_eq!(work.completed_turn, Some(3));
             assert!(f.backend.lock().unwrap().writes.is_empty());
             f.store
-                .finish_extraction(&port.claim, false, 4)
+                .release(
+                    &port.claim,
+                    error == astra_services::session_memory_lifecycle::EXTRACTION_SOURCE_RESTART,
+                )
                 .await
                 .unwrap();
-            retry_now(&f).await;
+            assert_eq!(
+                f.store.status(&f.user, &f.session).await.unwrap()["attempts"],
+                0
+            );
             let claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
             let mut port = DurableMemoriaPort {
                 inner: f.inner.clone(),
@@ -2232,16 +2286,20 @@ async fn new_session_consolidates_recent_open_session_without_closing_it() {
         .await
         .unwrap();
     assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
-    sqlx::query("UPDATE agent_session_memory_work SET next_attempt_at=NOW(6) WHERE user_id=? AND session_id=?")
+    sqlx::query("UPDATE agent_session_memory_work SET next_attempt_at=NOW(6), attempts=11 WHERE user_id=? AND session_id=?")
         .bind(&user.user_id).bind(&source).execute(f.pool.get()).await.unwrap();
-    let changed_source = crate::server::session_memory_runtime::drive_session_memory_work(
+    crate::server::session_memory_runtime::drive_session_memory_work(
         &state,
         &f.store,
         &user.user_id,
         &source,
     )
-    .await;
-    assert!(changed_source.is_err());
+    .await
+    .unwrap();
+    assert_eq!(
+        f.store.status(&user.user_id, &source).await.unwrap()["attempts"],
+        0
+    );
     let work: sqlx::types::Json<SessionMemoryWork> = sqlx::query_scalar(
         "SELECT state_json FROM agent_session_memory_work WHERE user_id=? AND session_id=?",
     )
@@ -2262,8 +2320,6 @@ async fn new_session_consolidates_recent_open_session_without_closing_it() {
             .any(|value| value["memory_type"] == "working")
     );
 
-    sqlx::query("UPDATE agent_session_memory_work SET next_attempt_at=NOW(6) WHERE user_id=? AND session_id=?")
-        .bind(&user.user_id).bind(&source).execute(f.pool.get()).await.unwrap();
     crate::server::session_memory_runtime::drive_session_memory_work(
         &state,
         &f.store,

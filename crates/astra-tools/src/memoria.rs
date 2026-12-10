@@ -1551,11 +1551,9 @@ impl MemoriaToolGateway {
             Err(e) => json!({"error": format!("build client: {e}")}).to_string(),
         };
 
-        // A strict session recall must not lose a just-written `working`
-        // memory merely because the vector/index path is temporarily behind
-        // the authoritative owner/session list.  The server proxy performs
-        // the same reconciliation for edge callers; this direct path covers
-        // server-owned execution without introducing a local memory overlay.
+        // Refresh same-ID results from the owner/session list and include
+        // additional working rows when the ranked result has room. The server
+        // proxy performs the same reconciliation for edge callers.
         if op == "recall"
             && args.get("scope").and_then(Value::as_str) == Some("session")
             && (tool_transport.is_some() || self.cloud_token.is_none())
@@ -3567,10 +3565,10 @@ mod tests {
         let merged: Value = serde_json::from_str(&merged).unwrap();
         let items = merged["items"].as_array().unwrap();
         assert_eq!(items.len(), 3);
-        assert_eq!(items[0]["memory_id"], "working-1");
-        assert_eq!(items[0]["content"], "current");
-        assert_eq!(items[1]["memory_id"], "working-2");
-        assert_eq!(items[2]["memory_id"], "working-3");
+        assert_eq!(items[0]["memory_id"], "episodic-1");
+        assert_eq!(items[1]["memory_id"], "working-1");
+        assert_eq!(items[1]["content"], "current");
+        assert_eq!(items[2]["memory_id"], "working-2");
         assert!(!items.iter().any(|item| item["memory_id"] == "episodic-2"));
     }
 
@@ -3585,7 +3583,7 @@ mod tests {
         // The helper deliberately does not decide identity. The direct
         // caller validates the fallback before invoking it; this test keeps
         // that security boundary explicit rather than hiding validation here.
-        assert_eq!(merged["memories"][0]["user_id"], "other");
+        assert_eq!(merged["memories"][1]["user_id"], "other");
     }
 
     #[test]

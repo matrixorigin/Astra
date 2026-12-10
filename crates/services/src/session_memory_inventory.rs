@@ -43,6 +43,8 @@ pub struct SessionMemoryInventory {
     /// current snapshot store authoritatively.
     pub logical_current_snapshot_count: Option<u64>,
     pub inventory_source: String,
+    /// Current durable work status, when the authoritative Server is available.
+    pub lifecycle: Option<serde_json::Value>,
     #[serde(skip)]
     successful_turn_counts: BTreeMap<u32, u64>,
 }
@@ -69,6 +71,7 @@ impl SessionMemoryInventory {
             last_source: None,
             logical_current_snapshot_count: None,
             inventory_source: source.into(),
+            lifecycle: None,
             successful_turn_counts: BTreeMap::new(),
         }
     }
@@ -184,12 +187,22 @@ pub async fn load_database_session_memory_inventory(
     user_id: &str,
     session_id: &str,
 ) -> Result<SessionMemoryInventory, String> {
-    if !crate::storage::agent_session_exists_for_user(pool, session_id, user_id)
-        .await
-        .map_err(|error| format!("session memory inventory ownership check failed: {error}"))?
-    {
-        return Err("session memory inventory session is not owned by the user".to_string());
-    }
+    // Combine ownership and current work status in the existing ownership
+    // query; audit calls do not add another round trip or background polling.
+    let session = sqlx::query(
+        "SELECT w.state_json, w.attempts, CAST(w.next_attempt_at AS CHAR) AS next_attempt_at \
+         FROM agent_sessions s LEFT JOIN agent_session_memory_work w \
+         ON w.user_id = s.user_id AND w.session_id = s.session_id \
+         WHERE s.session_id = ? AND s.user_id = ? LIMIT 1",
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| format!("session memory inventory ownership check failed: {error}"))?
+    .ok_or_else(|| "session memory inventory session is not owned by the user".to_string())?;
+    let lifecycle =
+        crate::session_memory_lifecycle::lifecycle_status_from_row(session_id, Some(&session))?;
     let rows = sqlx::query(
         "SELECT turn_seq, CAST(metadata AS CHAR) AS metadata_json \
          FROM agent_events \
@@ -203,6 +216,7 @@ pub async fn load_database_session_memory_inventory(
     .map_err(|error| format!("load session memory inventory: {error}"))?;
 
     let mut inventory = SessionMemoryInventory::empty(session_id, "cloud_events");
+    inventory.lifecycle = Some(lifecycle);
     for row in rows {
         let turn = row
             .try_get::<Option<i64>, _>("turn_seq")

@@ -174,9 +174,9 @@ pub fn validate_strict_recall_session_payload(
 
 /// Merge owner/session-validated `working` memories into a strict recall
 /// response without introducing a second memory store. Listed working entries
-/// take precedence over semantic results with the same `memory_id`; remaining
-/// semantic entries follow, within the caller's result bound. Non-working list
-/// entries are ignored.
+/// replace semantic results with the same `memory_id` without changing their
+/// relevance order. Other working entries fill remaining slots. Non-working
+/// list entries are ignored.
 ///
 /// Identity validation intentionally remains outside this projection helper:
 /// transports must validate the fallback payload against the authenticated
@@ -193,8 +193,34 @@ pub fn merge_strict_recall_working_memory(
         return false;
     };
 
+    let mut listed = HashMap::new();
+    for entry in candidates {
+        if entry.get("memory_type").and_then(Value::as_str) != Some("working") {
+            continue;
+        }
+        let Some(id) = entry.get("memory_id").and_then(Value::as_str) else {
+            continue;
+        };
+        listed.entry(id).or_insert(entry);
+    }
+    if listed.is_empty() {
+        return false;
+    }
+
     let mut ids = HashSet::new();
     let mut merged = Vec::new();
+    for entry in destination.iter() {
+        if merged.len() >= limit {
+            break;
+        }
+        match entry.get("memory_id").and_then(Value::as_str) {
+            Some(id) if ids.insert(id) => {
+                merged.push(listed.get(id).copied().unwrap_or(entry).clone());
+            }
+            None => merged.push(entry.clone()),
+            _ => {}
+        }
+    }
     for entry in candidates {
         if merged.len() >= limit {
             break;
@@ -202,24 +228,8 @@ pub fn merge_strict_recall_working_memory(
         if entry.get("memory_type").and_then(Value::as_str) != Some("working") {
             continue;
         }
-        let Some(id) = entry.get("memory_id").and_then(Value::as_str) else {
-            continue;
-        };
-        if ids.insert(id) {
-            merged.push(entry.clone());
-        }
-    }
-    if merged.is_empty() {
-        return false;
-    }
-    for entry in destination.iter() {
-        if merged.len() >= limit {
-            break;
-        }
-        if entry
-            .get("memory_id")
-            .and_then(Value::as_str)
-            .is_none_or(|id| ids.insert(id))
+        if let Some(id) = entry.get("memory_id").and_then(Value::as_str)
+            && ids.insert(id)
         {
             merged.push(entry.clone());
         }
@@ -1322,15 +1332,15 @@ mod tests {
         ));
         let items = response["items"].as_array().unwrap();
         assert_eq!(items.len(), 3);
-        assert_eq!(items[0]["memory_id"], "working-1");
-        assert_eq!(items[1]["memory_id"], "working-2");
-        assert_eq!(items[2]["memory_id"], "episodic-1");
+        assert_eq!(items[0]["memory_id"], "episodic-1");
+        assert_eq!(items[1]["memory_id"], "working-1");
+        assert_eq!(items[2]["memory_id"], "working-2");
     }
 
     #[test]
-    fn strict_recall_prefers_listed_working_rows_before_dedup_and_limit() {
+    fn strict_recall_retains_relevance_and_refreshes_listed_working_rows() {
         let mut response = json!({"items": [
-            {"memory_id": "old", "memory_type": "working", "content": "old snapshot"},
+            {"memory_id": "relevant", "memory_type": "episodic", "content": "relevant fact"},
             {"memory_id": "latest", "memory_type": "working", "content": "stale index"}
         ]});
         let working = json!({"items": [
@@ -1343,7 +1353,7 @@ mod tests {
             &working,
             2
         ));
-        assert_eq!(response["items"][0]["memory_id"], "other");
+        assert_eq!(response["items"][0]["memory_id"], "relevant");
         assert_eq!(response["items"][1]["memory_id"], "latest");
         assert_eq!(response["items"][1]["content"], "current snapshot");
         assert!(!merge_strict_recall_working_memory(
