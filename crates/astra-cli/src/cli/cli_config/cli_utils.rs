@@ -518,27 +518,48 @@ pub(crate) fn recovery_cli(
 /// either the old matching owner/token pair, the new matching pair, or no
 /// token; it can never send one owner's outbox with another owner's token.
 pub(crate) fn cli_owner_auth_snapshot() -> CliOwnerAuthSnapshot {
-    cli_owner_auth_snapshot_with(|profile, account| {
-        Ok::<_, std::convert::Infallible>(legacy_auth_binding(profile, account))
-    })
+    cli_owner_auth_snapshot_with(
+        |profile, account| Ok::<_, std::convert::Infallible>(legacy_auth_binding(profile, account)),
+        |binding| Ok(binding.account_id().ok()),
+    )
     .unwrap()
 }
 
-/// Capture the presented owner without waiting for an unrelated legacy file.
+/// Capture the presented owner without waiting for a credential file lock.
 /// Native authentication retains precedence over an environment bearer.
 pub(crate) fn try_presented_owner_auth_snapshot()
--> Result<CliOwnerAuthSnapshot, astra_credentials::CredentialError> {
-    cli_owner_auth_snapshot_with(|profile, account| {
-        if crate::cli::session::session_runtime::has_environment_access_token() {
-            Ok(None)
-        } else {
-            capture_legacy_auth_binding(profile, account, None, true)
-        }
-    })
+-> Result<CliOwnerAuthSnapshot, astra_credentials::native::AccessMiss> {
+    use astra_credentials::native::AccessMiss;
+
+    cli_owner_auth_snapshot_with(
+        |profile, account| {
+            if crate::cli::session::session_runtime::has_environment_access_token() {
+                Ok(None)
+            } else {
+                capture_legacy_auth_binding(profile, account, None, true).map_err(|error| {
+                    match error {
+                        astra_credentials::CredentialError::Io { source, .. }
+                            if source.kind() == std::io::ErrorKind::WouldBlock =>
+                        {
+                            AccessMiss::CredentialBusy
+                        }
+                        _ => AccessMiss::Unavailable,
+                    }
+                })
+            }
+        },
+        |binding| {
+            binding
+                .try_account_id()
+                .map(Some)
+                .map_err(|error| error.access_miss())
+        },
+    )
 }
 
 fn cli_owner_auth_snapshot_with<E>(
     legacy: impl FnOnce(&str, Option<&str>) -> Result<Option<std::sync::Arc<LegacyAuthBinding>>, E>,
+    native_account: impl FnOnce(&crate::cli::native_auth::Binding) -> Result<Option<String>, E>,
 ) -> Result<CliOwnerAuthSnapshot, E> {
     let Some(identity) = current_cli_profile_identity() else {
         return Ok(CliOwnerAuthSnapshot {
@@ -554,9 +575,8 @@ fn cli_owner_auth_snapshot_with<E>(
     let native_binding = crate::cli::native_auth::active();
     if let Some(binding) = &native_binding {
         let matches_owner = binding.profile_name() == identity.profile_name
-            && binding
-                .account_id()
-                .is_ok_and(|account_id| Some(account_id) == identity.account_id);
+            && native_account(binding)?
+                .is_some_and(|account_id| Some(account_id) == identity.account_id);
         return Ok(CliOwnerAuthSnapshot {
             owner_scope,
             profile_name: Some(identity.profile_name),
@@ -1572,8 +1592,7 @@ mod tests {
         assert!(
             matches!(
                 early,
-                Ok(Err(astra_credentials::CredentialError::Io { source, .. }))
-                    if source.kind() == std::io::ErrorKind::WouldBlock
+                Ok(Err(astra_credentials::native::AccessMiss::CredentialBusy))
             ),
             "nonblocking capture waited for the registry owner"
         );

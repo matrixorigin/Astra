@@ -247,7 +247,16 @@ impl NativeStore {
     }
 
     pub fn current(&self) -> Result<NativeSession, String> {
-        let state = self.read()?;
+        Self::selected_session(self.read()?)
+    }
+
+    /// Read the selected identity without waiting for a credential writer.
+    pub fn try_current(&self) -> Result<NativeSession, CredentialFailure> {
+        Self::selected_session(self.read_with_lock(true)?)
+            .map_err(CredentialFailure::from_session_read)
+    }
+
+    fn selected_session(state: State) -> Result<NativeSession, String> {
         let key = state.active.ok_or(MOI_NOT_CONFIGURED)?;
         state
             .sessions
@@ -466,10 +475,27 @@ impl NativeStore {
     }
 
     fn read(&self) -> Result<State, String> {
-        self.check_dir()?;
-        let lock = private_open(&self.root.join("auth.lock"), true)?;
-        FileExt::lock_shared(&lock).map_err(|_| "cannot lock MOI credentials")?;
-        self.read_locked()
+        self.read_with_lock(false)
+            .map_err(|error| error.to_string())
+    }
+
+    fn read_with_lock(&self, nonblocking: bool) -> Result<State, CredentialFailure> {
+        self.check_dir().map_err(CredentialFailure::Unavailable)?;
+        let lock = private_open(&self.root.join("auth.lock"), true)
+            .map_err(CredentialFailure::Unavailable)?;
+        let acquired = if nonblocking {
+            FileExt::try_lock_shared(&lock)
+        } else {
+            FileExt::lock_shared(&lock)
+        };
+        acquired.map_err(|error| {
+            if nonblocking && crate::lock_is_contended(&error) {
+                CredentialFailure::CredentialBusy
+            } else {
+                CredentialFailure::Unavailable("cannot lock MOI credentials".into())
+            }
+        })?;
+        self.read_locked().map_err(CredentialFailure::Unavailable)
     }
 
     fn read_locked(&self) -> Result<State, String> {
@@ -516,7 +542,7 @@ impl NativeStore {
                 control.check()?;
                 match FileExt::try_lock_exclusive(&lock) {
                     Ok(()) => break,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(error) if crate::lock_is_contended(&error) => {
                         std::thread::sleep(std::time::Duration::from_millis(25));
                     }
                     Err(_) => return Err("cannot lock MOI credentials".into()),
@@ -671,6 +697,9 @@ pub enum CredentialFailure {
     /// Another rotation holds the per-environment lock. The saved session is unchanged.
     #[error("MOI credential refresh is busy")]
     RefreshInProgress,
+    /// Another writer holds the selected credential file lock.
+    #[error("MOI credential file is busy")]
+    CredentialBusy,
     #[error("MOI account or environment changed; restart Astra")]
     AccountChanged,
     /// Storage or protocol failure that does not prove the session is invalid.
@@ -687,6 +716,7 @@ impl CredentialFailure {
                 AccessMiss::ReauthenticationRequired
             }
             Self::RefreshInProgress => AccessMiss::RefreshInProgress,
+            Self::CredentialBusy => AccessMiss::CredentialBusy,
             Self::AccountChanged => AccessMiss::AccountChanged,
             Self::Unavailable(_) => AccessMiss::Unavailable,
         }
@@ -833,6 +863,23 @@ impl NativeStore {
         self.blocking(|store| store.current()).await
     }
 
+    async fn credential_current(
+        &self,
+        nonblocking: bool,
+    ) -> Result<NativeSession, CredentialFailure> {
+        self.blocking(move |store| {
+            Ok(if nonblocking {
+                store.try_current()
+            } else {
+                store
+                    .current()
+                    .map_err(CredentialFailure::from_session_read)
+            })
+        })
+        .await
+        .map_err(CredentialFailure::Unavailable)?
+    }
+
     fn rotation_lock(
         &self,
         key: &str,
@@ -844,7 +891,7 @@ impl NativeStore {
         loop {
             match FileExt::try_lock_exclusive(&rotation) {
                 Ok(()) => return Ok(std::sync::Arc::new(rotation)),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(e) if crate::lock_is_contended(&e) => {
                     if std::time::Instant::now() >= deadline {
                         return Err(CredentialFailure::RefreshInProgress);
                     }
@@ -917,8 +964,8 @@ impl NativeStore {
         .await
     }
 
-    /// Do not wait for another owner's rotation lock. A rotation started by
-    /// this caller still uses the same durable settlement protocol.
+    /// Do not wait for credential reads or another owner's rotation lock. A
+    /// rotation started by this caller still uses durable settlement.
     pub async fn try_credential_with_rejected_token(
         &self,
         target: &str,
@@ -941,10 +988,8 @@ impl NativeStore {
         rejected_access_token: Option<&str>,
         lock_wait: std::time::Duration,
     ) -> Result<Credential, CredentialFailure> {
-        let frozen = self
-            .blocking(|store| store.current())
-            .await
-            .map_err(CredentialFailure::from_session_read)?;
+        let nonblocking = lock_wait.is_zero();
+        let frozen = self.credential_current(nonblocking).await?;
         frozen
             .environment
             .validate()
@@ -1001,9 +1046,7 @@ impl NativeStore {
             None
         };
         let mut current = if rotation.is_some() {
-            self.blocking(|store| store.current())
-                .await
-                .map_err(CredentialFailure::from_session_read)?
+            self.credential_current(nonblocking).await?
         } else {
             frozen.clone()
         };

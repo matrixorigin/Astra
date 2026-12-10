@@ -205,7 +205,7 @@ impl CredentialStore {
         };
         lock.map_err(|e| CredentialError::Io {
             path: lock_path.clone(),
-            source: e,
+            source: normalize_lock_error(e, nonblocking),
         })?;
         Ok(Some(lock_file))
     }
@@ -264,7 +264,7 @@ impl CredentialStore {
         };
         locked.map_err(|e| CredentialError::Io {
             path: lock_path.clone(),
-            source: e,
+            source: normalize_lock_error(e, nonblocking),
         })?;
 
         // Read current data from the actual credentials file
@@ -325,7 +325,7 @@ impl CredentialStore {
         let file = open_lock_file(&lock_path)?;
         match FileExt::try_lock_exclusive(&file) {
             Ok(()) => Ok(Some(file)),
-            Err(source) if source.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(source) if lock_is_contended(&source) => Ok(None),
             Err(source) => Err(CredentialError::Io {
                 path: lock_path,
                 source,
@@ -337,6 +337,22 @@ impl CredentialStore {
 impl Default for CredentialStore {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn lock_is_contended(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || error
+            .raw_os_error()
+            .zip(fs2::lock_contended_error().raw_os_error())
+            .is_some_and(|(actual, expected)| actual == expected)
+}
+
+fn normalize_lock_error(error: std::io::Error, nonblocking: bool) -> std::io::Error {
+    if nonblocking && lock_is_contended(&error) {
+        std::io::Error::new(std::io::ErrorKind::WouldBlock, error)
+    } else {
+        error
     }
 }
 
@@ -569,6 +585,32 @@ mod tests {
         let store = store_in(&dir);
         let creds = store.load().unwrap();
         assert!(creds.profiles.is_empty());
+    }
+
+    #[test]
+    fn nonblocking_operations_report_real_file_lock_contention() {
+        let dir = TempDir::new().unwrap();
+        let store = store_in(&dir);
+        store.mutate(|_| ()).unwrap();
+        let file = open_lock_file(&store.path().with_extension("json.lock")).unwrap();
+        FileExt::lock_exclusive(&file).unwrap();
+        for result in [
+            store.try_load().map(|_| ()),
+            store.try_mutate_durable(|_| ()).map(|_| ()),
+        ] {
+            assert!(matches!(
+                result,
+                Err(CredentialError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::WouldBlock
+            ));
+        }
+        drop(file);
+        assert!(store.try_load().is_ok());
+
+        let refresh = store.try_lock_refresh("profile").unwrap().unwrap();
+        assert!(store.try_lock_refresh("profile").unwrap().is_none());
+        drop(refresh);
+        assert!(store.try_lock_refresh("profile").unwrap().is_some());
     }
 
     #[test]

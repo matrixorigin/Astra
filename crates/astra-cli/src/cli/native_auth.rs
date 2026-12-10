@@ -88,6 +88,12 @@ impl Binding {
         Ok(self.check_identity(self.store.current()?)?.astra_user_id)
     }
 
+    pub(crate) fn try_account_id(&self) -> Result<String, native::CredentialFailure> {
+        self.check_identity(self.store.try_current()?)
+            .map(|session| session.astra_user_id)
+            .map_err(|_| native::CredentialFailure::AccountChanged)
+    }
+
     pub(crate) fn snapshot(&self) -> Result<native::NativeSession, String> {
         let current = self.check_identity(self.store.current()?)?;
         if current.refresh_pending {

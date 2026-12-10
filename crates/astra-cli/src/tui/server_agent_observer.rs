@@ -774,14 +774,7 @@ async fn fetch_snapshot(
             .await
             .map_err(|_| SnapshotFetchError::Timeout)?
             .map_err(|_| SnapshotFetchError::ObserverTaskPanicked)?
-            .map_err(|error| match error {
-                astra_credentials::CredentialError::Io { source, .. }
-                    if source.kind() == std::io::ErrorKind::WouldBlock =>
-                {
-                    SnapshotFetchError::CredentialTemporarilyUnavailable
-                }
-                _ => SnapshotFetchError::AuthenticationUnavailable,
-            })?
+            .map_err(SnapshotFetchError::from_credential_miss)?
             .ok_or(SnapshotFetchError::AuthenticationUnavailable)?;
             let token = match tokio::time::timeout_at(deadline, auth.access_token_result(api, None))
                 .await
@@ -1702,6 +1695,100 @@ mod tests {
         server.verify().await;
     }
 
+    fn native_session_for_observer(
+        issuer: &str,
+        astra_url: &str,
+    ) -> astra_credentials::native::NativeSession {
+        let mut session = crate::cli::native_auth::test_session();
+        session.environment.issuer = issuer.to_owned();
+        session.environment.astra_url = astra_url.to_owned();
+        session.environment.moi_url = astra_url.to_owned();
+        session.environment.authorization_endpoint = format!("{issuer}/authorize");
+        session.environment.token_endpoint = format!("{issuer}/protocol/openid-connect/token");
+        session.environment.revocation_endpoint =
+            format!("{issuer}/protocol/openid-connect/revoke");
+        session.environment.jwks_uri = format!("{issuer}/protocol/openid-connect/certs");
+        session
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn observer_does_not_wait_for_native_credential_file_lock() {
+        use crate::cli::cli_config::cli_utils;
+        use crate::cli::session::session_runtime::{AccessMiss, AdmittedAuth};
+        use fs2::FileExt;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _credentials = crate::tests::isolate_credentials();
+        let _env = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sessions/session-1/runs"))
+            .and(header("authorization", "Bearer test-access-a"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(snapshot("session-1", "ok")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("native");
+        let store = astra_credentials::native::NativeStore::with_directory(directory.clone());
+        let origin = server.uri();
+        let session = native_session_for_observer(&origin, &origin);
+        let (session, _) = store.publish(session).unwrap();
+        let binding = crate::cli::native_auth::binding_for_test(store.clone(), session.clone());
+        let _active = crate::cli::native_auth::install_active_for_test(binding.clone());
+        let _identity = cli_utils::install_cli_profile_identity_for_test(
+            &binding.profile_name(),
+            Some(&session.astra_user_id),
+        )
+        .unwrap();
+        let owner = cli_utils::cli_owner_auth_snapshot();
+        let auth = AdmittedAuth::Owner(owner);
+        let api = ThinClient::new(&origin, None).unwrap();
+        let capture = Arc::new(tokio::sync::Mutex::new(()));
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(directory.join("auth.lock"))
+            .unwrap();
+        FileExt::lock_exclusive(&file).unwrap();
+        let observed = tokio::time::timeout(
+            Duration::from_secs(3),
+            fetch_snapshot(&api, None, "session-1", None, &capture),
+        )
+        .await;
+        let token =
+            tokio::time::timeout(Duration::from_secs(3), auth.access_token_result(&api, None))
+                .await;
+        drop(file);
+        assert!(matches!(
+            observed,
+            Ok(Err(SnapshotFetchError::CredentialTemporarilyUnavailable))
+        ));
+        assert!(matches!(token, Ok(Err(AccessMiss::CredentialBusy))));
+        assert!(capture.try_lock().is_ok());
+        let recovered = fetch_snapshot(&api, None, "session-1", None, &capture)
+            .await
+            .expect("the original owner must recover when the credential lock is released");
+        assert_eq!(recovered.snapshot.snapshot_revision, "ok");
+
+        // A new sign-in for the same account is a different authority.
+        let previous_generation = session.generation.clone();
+        let (replacement, _) = store.publish(session).unwrap();
+        assert_ne!(replacement.generation, previous_generation);
+        assert!(matches!(
+            cli_utils::try_presented_owner_auth_snapshot(),
+            Err(AccessMiss::AccountChanged)
+        ));
+        assert!(matches!(
+            auth.access_token_result(&api, None).await,
+            Err(AccessMiss::AccountChanged)
+        ));
+        server.verify().await;
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn observer_waits_for_safe_native_rotation_but_never_replays_uncertain_refresh() {
@@ -1728,16 +1815,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store =
             astra_credentials::native::NativeStore::with_directory(root.path().join("native"));
-        let mut session = crate::cli::native_auth::test_session();
         let origin = server.uri();
-        session.environment.issuer = origin.clone();
-        session.environment.astra_url = origin.clone();
-        session.environment.moi_url = origin.clone();
-        session.environment.authorization_endpoint = format!("{origin}/authorize");
-        session.environment.token_endpoint = format!("{origin}/protocol/openid-connect/token");
-        session.environment.revocation_endpoint =
-            format!("{origin}/protocol/openid-connect/revoke");
-        session.environment.jwks_uri = format!("{origin}/protocol/openid-connect/certs");
+        let session = native_session_for_observer(&origin, &origin);
         let (session, _) = store.publish(session).unwrap();
         let binding = crate::cli::native_auth::binding_for_test(store.clone(), session.clone());
         let _active = crate::cli::native_auth::install_active_for_test(binding.clone());
@@ -1829,15 +1908,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store =
             astra_credentials::native::NativeStore::with_directory(root.path().join("native"));
-        let mut session = crate::cli::native_auth::test_session();
-        session.environment.issuer = issuer.clone();
-        session.environment.astra_url = server.uri();
-        session.environment.moi_url = server.uri();
-        session.environment.authorization_endpoint = format!("{issuer}/authorize");
-        session.environment.token_endpoint = format!("{issuer}/protocol/openid-connect/token");
-        session.environment.revocation_endpoint =
-            format!("{issuer}/protocol/openid-connect/revoke");
-        session.environment.jwks_uri = format!("{issuer}/protocol/openid-connect/certs");
+        let session = native_session_for_observer(&issuer, &server.uri());
         let (session, _) = store.publish(session).unwrap();
         let binding = crate::cli::native_auth::binding_for_test(store.clone(), session.clone());
         let _active = crate::cli::native_auth::install_active_for_test(binding.clone());
