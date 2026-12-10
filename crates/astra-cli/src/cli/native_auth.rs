@@ -70,6 +70,12 @@ impl Binding {
         session_profile_name(&self.session)
     }
 
+    /// Identity already captured when this process bound the native session.
+    /// Sending a request still validates the generation against the store.
+    pub(crate) fn bound_account_id(&self) -> &str {
+        &self.session.astra_user_id
+    }
+
     fn check_identity(
         &self,
         current: native::NativeSession,

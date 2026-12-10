@@ -792,7 +792,9 @@ impl AccessMiss {
                 "  Sign-in refresh is still running. Retry this message; do not log in again."
             }
             Self::CredentialBusy => "  Sign-in is temporarily busy. Retry this message shortly.",
-            Self::AccountChanged => "  Sign-in changed. Restart Astra.",
+            Self::AccountChanged => {
+                "  Sign-in changed. Review your unsent message and sign in again if needed."
+            }
             Self::Unavailable => {
                 "  Could not use the saved sign-in. Retry this message; do not log in again."
             }
@@ -860,24 +862,27 @@ impl NativeStore {
     }
 
     pub async fn current_off_runtime(&self) -> Result<NativeSession, String> {
-        self.blocking(|store| store.current()).await
+        self.credential_current(false).await.map_err(String::from)
     }
 
     async fn credential_current(
         &self,
         nonblocking: bool,
     ) -> Result<NativeSession, CredentialFailure> {
-        self.blocking(move |store| {
-            Ok(if nonblocking {
-                store.try_current()
-            } else {
-                store
-                    .current()
-                    .map_err(CredentialFailure::from_session_read)
-            })
-        })
-        .await
-        .map_err(CredentialFailure::Unavailable)?
+        let mut retry_delay = std::time::Duration::from_millis(250);
+        loop {
+            let result = self
+                .blocking(|store| Ok(store.try_current()))
+                .await
+                .map_err(CredentialFailure::Unavailable)?;
+            match result {
+                Err(CredentialFailure::CredentialBusy) if !nonblocking => {
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(2));
+                }
+                result => return result,
+            }
+        }
     }
 
     fn rotation_lock(
@@ -907,35 +912,34 @@ impl NativeStore {
     }
 
     pub async fn status(&self) -> Result<(NativeSession, SignInStatus), String> {
-        self.blocking(|store| {
-            let previous = store.current()?;
-            if !previous.refresh_pending {
-                return Ok((previous, SignInStatus::SignedIn));
-            }
-            // Hold the same lock used by credential() while re-reading pending.
-            // A free lock is not evidence that an old refresh token is reusable.
-            let rotation =
-                match store.rotation_lock(&previous.environment.key(), std::time::Duration::ZERO) {
-                    Ok(lock) => Some(lock),
-                    Err(CredentialFailure::RefreshInProgress) => None,
-                    Err(error) => return Err(error.into()),
-                };
-            let current = store.current()?;
-            if current.generation != previous.generation
-                || current.environment != previous.environment
-            {
-                return Err(CredentialFailure::AccountChanged.into());
-            }
-            let status = if !current.refresh_pending {
-                SignInStatus::SignedIn
-            } else if rotation.is_some() {
-                SignInStatus::ReauthenticationRequired
-            } else {
-                SignInStatus::RefreshInProgress
-            };
-            Ok((current, status))
-        })
-        .await
+        let previous = self.current_off_runtime().await?;
+        if !previous.refresh_pending {
+            return Ok((previous, SignInStatus::SignedIn));
+        }
+        // Hold the same lock used by credential() while re-reading pending.
+        // A free lock is not evidence that an old refresh token is reusable.
+        let key = previous.environment.key();
+        let rotation = match self
+            .blocking(move |store| Ok(store.rotation_lock(&key, std::time::Duration::ZERO)))
+            .await?
+        {
+            Ok(lock) => Some(lock),
+            Err(CredentialFailure::RefreshInProgress) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let current = self.current_off_runtime().await?;
+        if current.generation != previous.generation || current.environment != previous.environment
+        {
+            return Err(CredentialFailure::AccountChanged.into());
+        }
+        let status = if !current.refresh_pending {
+            SignInStatus::SignedIn
+        } else if rotation.is_some() {
+            SignInStatus::ReauthenticationRequired
+        } else {
+            SignInStatus::RefreshInProgress
+        };
+        Ok((current, status))
     }
 
     pub async fn credential(
@@ -2105,6 +2109,47 @@ mod tests {
         assert!(
             watchdog.join().unwrap(),
             "filesystem locking stalled the async runtime"
+        );
+    }
+
+    #[test]
+    fn cancelled_native_reads_do_not_keep_runtime_shutdown_waiting_for_auth_lock() {
+        let (_directory, store) = store();
+        let (published, _) = store.publish(session("A")).unwrap();
+        store
+            .update_with_control(&published, None, |session| {
+                session.refresh_pending = true;
+                Ok(())
+            })
+            .unwrap();
+        let lock = private_open(&store.root.join("auth.lock"), true).unwrap();
+        FileExt::lock_exclusive(&lock).unwrap();
+        let (finished, completion) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let read_store = store.clone();
+                let read = tokio::spawn(async move { read_store.current_off_runtime().await });
+                let status_store = store.clone();
+                let status = tokio::spawn(async move { status_store.status().await });
+                let credential = tokio::spawn(async move { store.credential("astra", None).await });
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                read.abort();
+                status.abort();
+                credential.abort();
+            });
+            drop(runtime);
+            let _ = finished.send(());
+        });
+        let stopped_while_locked = completion.recv_timeout(std::time::Duration::from_secs(3));
+        drop(lock);
+        worker.join().unwrap();
+        assert!(
+            stopped_while_locked.is_ok(),
+            "cancelled native reads left a blocking worker waiting on auth.lock"
         );
     }
 

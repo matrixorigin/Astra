@@ -50,6 +50,9 @@ pub struct Profile {
     pub access_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
+    /// Identifies one login across refreshes; a new login gets a new value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_generation: Option<String>,
     /// A refresh may have consumed the saved token but has not settled.
     #[serde(default, skip_serializing_if = "is_false")]
     pub refresh_pending: bool,
@@ -66,6 +69,10 @@ impl std::fmt::Debug for Profile {
             .field("account_id", &self.account_id)
             .field("access_token", &self.access_token.as_ref().map(|_| "***"))
             .field("refresh_token", &self.refresh_token.as_ref().map(|_| "***"))
+            .field(
+                "auth_generation",
+                &self.auth_generation.as_ref().map(|_| "***"),
+            )
             .field("refresh_pending", &self.refresh_pending)
             .field("last_session_id", &self.last_session_id)
             .field(

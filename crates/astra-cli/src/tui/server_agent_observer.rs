@@ -1762,7 +1762,18 @@ mod tests {
         let token =
             tokio::time::timeout(Duration::from_secs(3), auth.access_token_result(&api, None))
                 .await;
+        let (captured, capture_result) = std::sync::mpsc::channel();
+        let capture_thread = std::thread::spawn(move || {
+            let _ = captured.send(cli_utils::cli_owner_auth_snapshot());
+        });
+        let cached_owner = capture_result.recv_timeout(Duration::from_secs(1));
         drop(file);
+        capture_thread.join().unwrap();
+        let cached_owner = cached_owner.expect("TUI owner capture waited for native auth.lock");
+        assert!(Arc::ptr_eq(
+            cached_owner.native_binding.as_ref().unwrap(),
+            &binding
+        ));
         assert!(matches!(
             observed,
             Ok(Err(SnapshotFetchError::CredentialTemporarilyUnavailable))

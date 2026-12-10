@@ -171,6 +171,7 @@ pub(crate) fn clear_profile_auth(profile: Option<&str>) -> Result<(), String> {
                 if let Some(entry) = creds.profiles.get_mut(&name) {
                     entry.access_token = None;
                     entry.refresh_token = None;
+                    entry.auth_generation = None;
                     entry.refresh_pending = false;
                     entry.last_session_id = None;
                 }
@@ -229,6 +230,7 @@ pub(crate) fn save_profile_auth_tokens(
                     account_id: Some(tokens.user_id.clone()),
                     access_token: Some(access.clone()),
                     refresh_token: Some(refresh.clone()),
+                    auth_generation: Some(uuid::Uuid::new_v4().to_string()),
                     refresh_pending: false,
                     last_session_id: prev_session,
                     memoria_api_key: existing.memoria_api_key,
@@ -281,12 +283,15 @@ pub(crate) fn save_refreshed_profile_tokens(
             if entry.account_id != expected.account_id
                 || entry.access_token != expected.access_token
                 || entry.refresh_token != expected.refresh_token
+                || crate::cli::cli_config::cli_utils::legacy_auth_generation(entry)
+                    != crate::cli::cli_config::cli_utils::legacy_auth_generation(expected)
                 || !entry.refresh_pending
             {
                 return Err("refresh credential source was replaced".to_string());
             }
             entry.access_token = Some(access.clone());
             entry.refresh_token = Some(refresh.clone());
+            entry.auth_generation = Some(crate::cli::cli_config::cli_utils::legacy_auth_generation(expected));
             entry.refresh_pending = false;
             Ok(())
         })
@@ -3157,9 +3162,12 @@ mod tests {
         );
         save_credentials(&creds).unwrap();
 
-        let binding =
-            crate::cli::cli_config::cli_utils::legacy_auth_binding("default", Some("account-a"))
-                .unwrap();
+        let binding = crate::cli::cli_config::cli_utils::legacy_refresh_binding(
+            "default",
+            &creds.profiles["default"],
+        )
+        .unwrap()
+        .unwrap();
         let mut pair = binding.pair.try_lock().unwrap();
         let error = save_refreshed_profile_tokens(
             "default",

@@ -542,6 +542,17 @@ reattached by this mechanism. For restored Sessions, a rejected stale cursor
 uses the existing continuation refresh before retry; that cold path reads the
 canonical history from the Server.
 
+When a credential file is temporarily locked before a TUI turn starts, the
+already-bound login is retained while its credential is checked without
+blocking the terminal. The pending input remains in memory and retries after
+the lock becomes available; the user can continue typing or stop the wait. A
+stopped wait restores the unsent input. A replacement login is not adopted by
+that pending turn, even when it belongs to the same account. Before refresh
+dispatch, cancelling a credential read does not leave a worker waiting on the
+file lock. An already dispatched refresh retains its settlement owner. The
+same wait covers a sign-in connection failure that proves the refresh request
+did not reach its issuer; an unconfirmed refresh is never retried.
+
 CLI stream output, live guidance, and tool lifecycle events share their
 delivery order. If an observer remains unable to receive events, the client
 stops the physical stream with an explicit observer error; the error does not

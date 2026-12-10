@@ -1101,7 +1101,9 @@ pub(crate) async fn try_silent_auth(api: &astra_thin_client::ThinClient, profile
     {
         return;
     }
-    let creds = load_credentials();
+    let Ok(creds) = crate::cli::cli_config::cli_utils::credential_store().try_load() else {
+        return;
+    };
     let name = profile_name(profile, &creds);
     let Some(prof) = creds.profiles.get(&name) else {
         return;
@@ -1168,7 +1170,9 @@ async fn recover_credentials_after_refresh_race(
     profile: Option<&str>,
     attempted_refresh: &str,
 ) -> bool {
-    let creds = load_credentials();
+    let Ok(creds) = crate::cli::cli_config::cli_utils::credential_store().try_load() else {
+        return false;
+    };
     let name = profile_name(profile, &creds);
     let Some(prof) = creds.profiles.get(&name) else {
         return false;
@@ -1236,6 +1240,8 @@ fn set_legacy_refresh_pending(
         if saved.account_id != expected.account_id
             || saved.access_token != expected.access_token
             || saved.refresh_token != expected.refresh_token
+            || crate::cli::cli_config::cli_utils::legacy_auth_generation(saved)
+                != crate::cli::cli_config::cli_utils::legacy_auth_generation(expected)
         {
             return Err(SilentRefreshError::SaveFailed(
                 "refresh credential source changed".into(),
@@ -1278,9 +1284,12 @@ pub(crate) async fn try_refresh_token(
     let api = api.clone();
     let profile = profile.to_owned();
     let mut expected = expected.clone();
-    let binding = owner_binding
-        .or_else(|| crate::cli::cli_config::cli_utils::legacy_refresh_binding(&profile, &expected))
-        .ok_or_else(|| SilentRefreshError::SaveFailed("refresh source is unbound".into()))?;
+    let binding = match owner_binding {
+        Some(binding) => Some(binding),
+        None => crate::cli::cli_config::cli_utils::legacy_refresh_binding(&profile, &expected)
+            .map_err(legacy_refresh_storage_error)?,
+    }
+    .ok_or_else(|| SilentRefreshError::SaveFailed("refresh source is unbound".into()))?;
     if !binding.matches_profile(&profile) {
         return Err(SilentRefreshError::SaveFailed(
             "refresh login binding was replaced".into(),
@@ -1289,25 +1298,33 @@ pub(crate) async fn try_refresh_token(
     // Waiting for the owner and reading its credentials are cancellable. The
     // file worker keeps the owner lock until the read actually returns.
     let pair = binding.pair.clone().lock_owned().await;
-    let (pair, current) = credential_io(move || {
-        let current = crate::cli::cli_config::cli_utils::credential_store().load();
+    let (mut pair, current) = credential_io(move || {
+        let current = crate::cli::cli_config::cli_utils::credential_store().try_load();
         (pair, current)
     })
     .await
     .map_err(|_| SilentRefreshError::SaveFailed("credential read interrupted".into()))?;
-    let current = current.map_err(|error| SilentRefreshError::SaveFailed(error.to_string()))?;
-    let saved = current
-        .profiles
-        .get(&profile)
-        .filter(|saved| {
-            binding.matches_profile(&profile)
-                && saved.account_id == expected.account_id
-                && saved.access_token == pair.0
-                && saved.refresh_token == pair.1
-        })
-        .ok_or_else(|| {
-            SilentRefreshError::SaveFailed("refresh credential source changed or is unbound".into())
-        })?;
+    let current = current.map_err(legacy_refresh_storage_error)?;
+    let Some(saved) = current.profiles.get(&profile) else {
+        binding.retire();
+        return Err(SilentRefreshError::SaveFailed(
+            "refresh credential source changed or is unbound".into(),
+        ));
+    };
+    if !binding.matches_profile(&profile) || !binding.matches_credentials(saved) {
+        binding.retire();
+        return Err(SilentRefreshError::SaveFailed(
+            "refresh credential source changed or is unbound".into(),
+        ));
+    }
+    if saved.account_id != expected.account_id {
+        return Err(SilentRefreshError::SaveFailed(
+            "refresh credential account does not match".into(),
+        ));
+    }
+    if !saved.refresh_pending {
+        *pair = (saved.access_token.clone(), saved.refresh_token.clone());
+    }
     if !saved.refresh_pending
         && (saved.access_token != expected.access_token
             || saved.refresh_token != expected.refresh_token)
@@ -1459,7 +1476,9 @@ async fn attempt_token_refresh_result(
         // token to this server; explicit sign-in owns recovery in that case.
         return Err(AccessMiss::NotLoggedIn);
     }
-    let creds = load_credentials();
+    let creds = crate::cli::cli_config::cli_utils::credential_store()
+        .try_load()
+        .map_err(legacy_credential_error)?;
     let name = profile_name(profile, &creds);
     let Some(refresh) = creds
         .profiles
@@ -1845,7 +1864,9 @@ async fn fresh_access_token_result(
         "fresh_access_token: ASTRA_ACCESS_TOKEN env var absent/expired, falling back to profile credentials"
     );
 
-    let creds = load_credentials();
+    let creds = crate::cli::cli_config::cli_utils::credential_store()
+        .try_load()
+        .map_err(legacy_credential_error)?;
     let name = profile_name(profile, &creds);
     let profile_entry = creds.profiles.get(&name).ok_or(AccessMiss::NotLoggedIn)?;
     if profile_entry.refresh_pending {
@@ -1866,7 +1887,15 @@ async fn fresh_access_token_result(
         return Err(AccessMiss::NotLoggedIn);
     }
     attempt_token_refresh_result(api, profile).await?;
-    current_access_token(profile)
+    let creds = crate::cli::cli_config::cli_utils::credential_store()
+        .try_load()
+        .map_err(legacy_credential_error)?;
+    let name = profile_name(profile, &creds);
+    creds
+        .profiles
+        .get(&name)
+        .and_then(crate::cli::cli_config::cli_utils::bound_profile_access_token)
+        .map(str::to_owned)
         .filter(|fresh| !access_token_needs_refresh(fresh, chrono::Utc::now().timestamp()))
         .ok_or(AccessMiss::NotLoggedIn)
 }
@@ -1893,6 +1922,48 @@ fn legacy_credential_error(error: astra_credentials::CredentialError) -> AccessM
             AccessMiss::CredentialBusy
         }
         _ => AccessMiss::Unavailable,
+    }
+}
+
+async fn read_legacy_owner_credentials(
+    binding: &std::sync::Arc<crate::cli::cli_config::cli_utils::LegacyAuthBinding>,
+    wait: bool,
+) -> Result<
+    (
+        tokio::sync::OwnedMutexGuard<(Option<String>, Option<String>)>,
+        astra_credentials::CredentialsFile,
+    ),
+    AccessMiss,
+> {
+    let mut retry_delay = std::time::Duration::from_millis(250);
+    loop {
+        if !binding.is_active() {
+            return Err(AccessMiss::AccountChanged);
+        }
+        let pair = if wait {
+            binding.pair.clone().lock_owned().await
+        } else {
+            binding
+                .pair
+                .clone()
+                .try_lock_owned()
+                .map_err(|_| AccessMiss::RefreshInProgress)?
+        };
+        let (pair, credentials) = credential_io(move || {
+            let credentials = crate::cli::cli_config::cli_utils::credential_store().try_load();
+            (pair, credentials)
+        })
+        .await
+        .map_err(|_| AccessMiss::Unavailable)?;
+        match credentials.map_err(legacy_credential_error) {
+            Ok(credentials) => return Ok((pair, credentials)),
+            Err(AccessMiss::CredentialBusy) if wait => {
+                drop(pair);
+                tokio::time::sleep(retry_delay).await;
+                retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(2));
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -1972,39 +2043,28 @@ async fn owner_access_token_result(
         .as_ref()
         .ok_or(AccessMiss::NotLoggedIn)?
         .clone();
-    let pair = if wait {
-        binding.pair.clone().lock_owned().await
-    } else {
-        binding
-            .pair
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| AccessMiss::RefreshInProgress)?
+    let (mut pair, credentials) = read_legacy_owner_credentials(&binding, wait).await?;
+    let Some(expected) = credentials.profiles.get(profile) else {
+        binding.retire();
+        return Err(AccessMiss::AccountChanged);
     };
-    let (pair, credentials) = credential_io(move || {
-        let store = crate::cli::cli_config::cli_utils::credential_store();
-        let credentials = if wait { store.load() } else { store.try_load() };
-        (pair, credentials)
-    })
-    .await
-    .map_err(|_| AccessMiss::Unavailable)?;
-    let credentials = credentials.map_err(legacy_credential_error)?;
-    let expected = credentials
-        .profiles
-        .get(profile)
-        .filter(|entry| {
-            binding.matches_profile(profile)
-                && entry.account_id.as_deref() == Some(account)
-                && entry.access_token == pair.0
-                && entry.refresh_token == pair.1
-        })
-        .ok_or(AccessMiss::AccountChanged)?;
+    if !binding.matches_profile(profile) || !binding.matches_credentials(expected) {
+        binding.retire();
+        return Err(AccessMiss::AccountChanged);
+    }
+    if expected.account_id.as_deref() != Some(account) {
+        return Err(AccessMiss::AccountChanged);
+    }
     if expected.refresh_pending {
         drop(pair);
         return Err(legacy_refresh_miss(profile.to_owned())
             .await
             .unwrap_or(AccessMiss::RefreshInProgress));
     }
+    *pair = (
+        expected.access_token.clone(),
+        expected.refresh_token.clone(),
+    );
     if let Some(token) = crate::cli::cli_config::cli_utils::bound_profile_access_token(expected)
         && !access_token_needs_refresh(token, chrono::Utc::now().timestamp())
         && rejected_access_token != Some(token)
@@ -2023,23 +2083,7 @@ async fn owner_access_token_result(
     )
     .await
     .map_err(legacy_refresh_access_miss)?;
-    let pair = if wait {
-        binding.pair.clone().lock_owned().await
-    } else {
-        binding
-            .pair
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| AccessMiss::RefreshInProgress)?
-    };
-    let (pair, credentials) = credential_io(move || {
-        let store = crate::cli::cli_config::cli_utils::credential_store();
-        let credentials = if wait { store.load() } else { store.try_load() };
-        (pair, credentials)
-    })
-    .await
-    .map_err(|_| AccessMiss::Unavailable)?;
-    let credentials = credentials.map_err(legacy_credential_error)?;
+    let (pair, credentials) = read_legacy_owner_credentials(&binding, wait).await?;
     let saved = credentials
         .profiles
         .get(profile)
@@ -5313,6 +5357,29 @@ mod admitted_owner_tests {
             return;
         };
         let _credentials = astra_credentials::set_test_credentials_dir(directory.into());
+        let mode = std::env::var("ASTRA_TEST_LEGACY_REFRESH_MODE").unwrap();
+        match mode.as_str() {
+            "login_same" | "login_other" => {
+                let tokens = crate::cli::auth_flow::AuthTokenPayload {
+                    user_id: if mode == "login_same" {
+                        "owner"
+                    } else {
+                        "other"
+                    }
+                    .into(),
+                    access_token: "replacement-access".into(),
+                    refresh_token: "replacement-refresh".into(),
+                };
+                crate::cli::auth_flow::save_profile_auth_tokens(Some("default"), "user", &tokens)
+                    .unwrap();
+                return;
+            }
+            "logout" => {
+                crate::cli::auth_flow::clear_profile_auth(Some("default")).unwrap();
+                return;
+            }
+            _ => {}
+        }
         let api = astra_thin_client::ThinClient::new(
             &std::env::var("ASTRA_TEST_LEGACY_REFRESH_URL").unwrap(),
             None,
@@ -5320,16 +5387,156 @@ mod admitted_owner_tests {
         .unwrap();
         let profile = cli_utils::credential_store().load().unwrap().profiles["default"].clone();
         let outcome = super::try_refresh_token(&api, "default", &profile, None).await;
-        match std::env::var("ASTRA_TEST_LEGACY_REFRESH_MODE")
-            .unwrap()
-            .as_str()
-        {
+        match mode.as_str() {
+            "success" => assert!(outcome.is_ok(), "refresh failed"),
             "busy" => assert!(matches!(outcome, Err(super::SilentRefreshError::Busy))),
             "unconfirmed" => assert!(matches!(
                 outcome,
                 Err(super::SilentRefreshError::Unconfirmed)
             )),
             _ => panic!("the first refresh must be interrupted while in flight"),
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn owner_follows_confirmed_cross_process_rotation() {
+        use std::process::Stdio;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _credentials = crate::tests::isolate_credentials();
+        let _environment = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let mut credentials = CredentialsFile::default();
+        credentials.profiles.insert(
+            "default".into(),
+            Profile {
+                account_id: Some("owner".into()),
+                access_token: Some("old-access".into()),
+                refresh_token: Some("old-refresh".into()),
+                ..Default::default()
+            },
+        );
+        let original = credentials.profiles["default"].clone();
+        save_credentials(&credentials).unwrap();
+        let _identity =
+            cli_utils::install_cli_profile_identity_for_test("default", Some("owner")).unwrap();
+        let owner = cli_utils::cli_owner_auth_snapshot();
+        assert!(owner.legacy_binding.is_some());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/refresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "user_id": "owner",
+                "access_token": "new-access",
+                "refresh_token": "new-refresh"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let directory = cli_utils::credential_store()
+            .path()
+            .parent()
+            .unwrap()
+            .to_owned();
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("cli::session::session_runtime::admitted_owner_tests::legacy_refresh_process_fixture")
+            .arg("--nocapture")
+            .env("ASTRA_TEST_LEGACY_REFRESH_DIR", directory)
+            .env("ASTRA_TEST_LEGACY_REFRESH_URL", server.uri())
+            .env("ASTRA_TEST_LEGACY_REFRESH_MODE", "success")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(10), child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let observed = cli_utils::cli_owner_auth_snapshot();
+        assert!(std::sync::Arc::ptr_eq(
+            owner.legacy_binding.as_ref().unwrap(),
+            observed.legacy_binding.as_ref().unwrap()
+        ));
+        assert_eq!(
+            super::owner_access_token_result(&api, &owner, None, false).await,
+            Ok("new-access".into())
+        );
+        let concurrent = super::try_refresh_token(&api, "default", &original, None)
+            .await
+            .expect("a concurrent reader should use the confirmed rotation");
+        assert_eq!(concurrent.access_token, "new-access");
+        assert!(owner.is_current());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cross_process_login_or_logout_retires_the_old_owner() {
+        use std::process::Stdio;
+
+        let _credentials = crate::tests::isolate_credentials();
+        let _environment = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let _identity =
+            cli_utils::install_cli_profile_identity_for_test("default", Some("owner")).unwrap();
+        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap();
+        let directory = cli_utils::credential_store()
+            .path()
+            .parent()
+            .unwrap()
+            .to_owned();
+        for mode in ["login_same", "login_other", "logout"] {
+            let tokens = crate::cli::auth_flow::AuthTokenPayload {
+                user_id: "owner".into(),
+                access_token: "original-access".into(),
+                refresh_token: "original-refresh".into(),
+            };
+            crate::cli::auth_flow::save_profile_auth_tokens(Some("default"), "user", &tokens)
+                .unwrap();
+            let owner = cli_utils::cli_owner_auth_snapshot();
+            let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("cli::session::session_runtime::admitted_owner_tests::legacy_refresh_process_fixture")
+                .arg("--nocapture")
+                .env("ASTRA_TEST_LEGACY_REFRESH_DIR", &directory)
+                .env("ASTRA_TEST_LEGACY_REFRESH_MODE", mode)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let result =
+                tokio::time::timeout(std::time::Duration::from_secs(10), child.wait_with_output())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(
+                result.status.success(),
+                "{mode}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(
+                super::owner_access_token_result(&api, &owner, None, false).await,
+                Err(super::AccessMiss::AccountChanged),
+                "old owner inherited {mode}"
+            );
+            assert!(!owner.is_current(), "old owner survived {mode}");
+            let current = cli_utils::cli_owner_auth_snapshot();
+            if mode == "login_same" {
+                assert!(
+                    current.legacy_binding.is_some(),
+                    "new login was not captured"
+                );
+            }
         }
     }
 
@@ -5569,7 +5776,9 @@ mod admitted_owner_tests {
         let mut creds = CredentialsFile::default();
         creds.profiles.insert("default".into(), profile.clone());
         save_credentials(&creds).unwrap();
-        let binding = cli_utils::legacy_refresh_binding("default", &profile).unwrap();
+        let binding = cli_utils::legacy_refresh_binding("default", &profile)
+            .unwrap()
+            .unwrap();
         let held = binding.pair.clone().lock_owned().await;
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -5600,18 +5809,19 @@ mod admitted_owner_tests {
             )
             .unwrap();
         FileExt::lock_exclusive(&file).unwrap();
-        assert!(
+        assert!(matches!(
             tokio::time::timeout(
-                std::time::Duration::from_millis(100),
+                std::time::Duration::from_secs(3),
                 super::try_refresh_token(&api, "default", &profile, Some(binding.clone())),
             )
             .await
-            .is_err()
-        );
+            .expect("a locked credential file must not block the caller"),
+            Err(super::SilentRefreshError::Busy)
+        ));
         drop(file);
         let owner = tokio::time::timeout(std::time::Duration::from_secs(3), binding.pair.lock())
             .await
-            .expect("the cancelled credential read must release its owner");
+            .expect("the busy credential read must release its owner");
         drop(owner);
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         server.verify().await;

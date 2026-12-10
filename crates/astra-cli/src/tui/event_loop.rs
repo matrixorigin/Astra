@@ -11976,11 +11976,67 @@ pub(crate) async fn run_tui_session(
                                         // leave transcript, composer, resize, and interrupt input
                                         // responsive while the visible state remains `Sending`.
                                         let fut = async {
-                                            let access = if let Some(target) = &continuation {
-                                                crate::cli::session::session_runtime::owner_access_token(turn_api, &target.0.owner, None)
-                                                    .await.ok_or(crate::cli::session::session_runtime::AccessMiss::NotLoggedIn)
+                                            let auth = if let Some(target) = &continuation {
+                                                Some(crate::cli::session::session_runtime::AdmittedAuth::Owner(target.0.owner.clone()))
                                             } else {
-                                                crate::cli::session::session_runtime::presented_access_token(turn_api, profile).await
+                                                crate::cli::session::session_runtime::capture_presented_auth(profile, &turn_model_owner)
+                                            };
+                                            let access = if let Some(auth) = auth {
+                                                let mut announced = false;
+                                                let mut retry_delay = Duration::from_millis(250);
+                                                loop {
+                                                    let attempt = tokio::select! {
+                                                        biased;
+                                                        _ = tui_cancel_token.cancelled() => break None,
+                                                        result = auth.access_token_result(turn_api, None) => result,
+                                                    };
+                                                    match attempt {
+                                                        Err(miss) if miss.is_transient() => {
+                                                            if !announced {
+                                                                crate::cli::ui_adapter::ReplUiAdapter::show_info(
+                                                                    &mut tui_ui,
+                                                                    if miss == crate::cli::session::session_runtime::AccessMiss::NetworkUnavailable {
+                                                                        "Waiting for the sign-in service to reconnect…"
+                                                                    } else {
+                                                                        "Waiting for your sign-in to become available…"
+                                                                    },
+                                                                );
+                                                                announced = true;
+                                                            }
+                                                            if miss == crate::cli::session::session_runtime::AccessMiss::NetworkUnavailable {
+                                                                retry_delay = retry_delay.max(Duration::from_secs(1));
+                                                            }
+                                                            tokio::select! {
+                                                                biased;
+                                                                _ = tui_cancel_token.cancelled() => break None,
+                                                                _ = tokio::time::sleep(retry_delay) => {}
+                                                            }
+                                                            let cap = if miss == crate::cli::session::session_runtime::AccessMiss::NetworkUnavailable {
+                                                                Duration::from_secs(30)
+                                                            } else {
+                                                                Duration::from_secs(2)
+                                                            };
+                                                            retry_delay = (retry_delay * 2).min(cap);
+                                                        }
+                                                        result => break Some(result),
+                                                    }
+                                                }
+                                            } else {
+                                                Some(Err(crate::cli::session::session_runtime::AccessMiss::NotLoggedIn))
+                                            };
+                                            let Some(access) = access else {
+                                                if !runtime_notification_submission {
+                                                    crate::cli::ui_adapter::ReplUiAdapter::show_info(
+                                                        &mut tui_ui,
+                                                        "Stopped waiting. Your message was not sent.",
+                                                    );
+                                                    let _ = crate::cli::ui_adapter::ReplUiAdapter::restore_input(
+                                                        &mut tui_ui,
+                                                        plan_command.as_deref().unwrap_or(&submit_text),
+                                                        state.session_id.as_deref(),
+                                                    );
+                                                }
+                                                return Ok(crate::cli::turn::turn_entry::InteractiveTurnOutcome::NotStarted);
                                             };
                                             let (token, missing_access) = match access {
                                                 Ok(token) => (Some(token), crate::cli::session::session_runtime::AccessMiss::NotLoggedIn),
