@@ -10,10 +10,9 @@ use crate::cli::session::session_state::SessionState;
 
 pub(crate) const ATTACHMENT_RECOVERY_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30);
-// A Run-tree snapshot is only a hint, and some admission blockers are not
-// represented in the tree. Bound speculative admissions without polling SQL.
-const MAX_BUSY_RETRIES: u8 = 2;
-
+// A raced or incomplete tree should be repaired promptly, without turning a
+// persistent invisible blocker into accelerated status polling.
+const MAX_BUSY_REFRESH_HINTS: u8 = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurnSettlementOutcome {
     NotStarted,
@@ -33,7 +32,7 @@ pub(crate) async fn settle_turn_attempt(
     >,
 ) -> Result<TurnSettlementOutcome, String> {
     let mut attempt = attempt;
-    let mut busy_retries = 0;
+    let mut busy_rejections = 0_u8;
     let mut attachment_refreshed = false;
     let mut auth_refreshed = false;
     // Each rejection refers to the bearer actually used on that attempt,
@@ -44,10 +43,12 @@ pub(crate) async fn settle_turn_attempt(
             TurnAttempt::NotStarted(failure) => {
                 invalidate_attempt_auth(state);
                 if !dispatch.line.trim().is_empty()
-                    && busy_retries < MAX_BUSY_RETRIES
                     && can_wait_for_busy_admission(&failure)
                     && let Some((observer, owner)) = dispatch.ctx.run_observer
                 {
+                    // A definite busy response confirms authentication but
+                    // not that the tree contains every admission blocker.
+                    auth_refreshed = false;
                     let attachment_epoch = state.session_attachment_epoch;
                     if !busy_retry_scope_current(state, dispatch, owner, attachment_epoch) {
                         restore_busy_input(
@@ -58,18 +59,22 @@ pub(crate) async fn settle_turn_attempt(
                         return Ok(TurnSettlementOutcome::NotStarted);
                     }
                     let after = std::time::Instant::now();
-                    if !state
-                        .tui_cancel_token
-                        .as_ref()
-                        .is_some_and(|token| token.is_cancelled())
+                    // Promptly repair a raced or incomplete view, then wait
+                    // for existing notices or safety reads if a blocker stays.
+                    if busy_rejections < MAX_BUSY_REFRESH_HINTS
+                        && !state
+                            .tui_cancel_token
+                            .as_ref()
+                            .is_some_and(|token| token.is_cancelled())
                     {
                         observer.notify_busy(dispatch.session_id);
                     }
-                    if busy_retries == 0 {
+                    if busy_rejections == 0 {
                         dispatch.ui.show_info(
                             "The session is busy. Your message is queued; Astra will retry when the session appears available. Ctrl+C stops waiting; Ctrl+G opens tasks.",
                         );
                     }
+                    busy_rejections = busy_rejections.saturating_add(1);
                     let cancellation = state.tui_cancel_token.clone();
                     let cancelled_token = cancellation.clone();
                     let cancelled = async move {
@@ -168,7 +173,6 @@ pub(crate) async fn settle_turn_attempt(
                     let retry_api = dispatch.ctx.api.clone().without_bearer_provider();
                     let mut request = retry_request(state, dispatch, &bearer);
                     request.input.api = &retry_api;
-                    busy_retries += 1;
                     attempt = run_chat_turn(request).await;
                     attempted_token = std::borrow::Cow::Owned(bearer);
                     continue;
@@ -728,9 +732,9 @@ mod tests {
             let (outcome, ()) = tokio::join!(
                 settle_turn_attempt(&mut state, &mut dispatch, attempt, |request| {
                     assert_eq!(request.input.message, "new message");
-                    calls.fetch_add(1, Ordering::SeqCst);
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
                     Box::pin(async move {
-                        let failure = if busy_twice {
+                        let failure = if busy_twice && call == 0 {
                             busy_failure(false)
                         } else {
                             crate::TurnFailure {
@@ -882,7 +886,9 @@ mod tests {
             // this retry because the tree is partial or admission raced it.
             observer.observe_quiet();
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                while observer.busy_notifications.load(Ordering::SeqCst) < 2 {
+                while server.received_requests().len() < 3
+                    || turn_control.admitted_auth().borrow().is_some()
+                {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             })
@@ -900,6 +906,16 @@ mod tests {
                 turn_control.admitted_auth().borrow().is_none(),
                 "a rejected attempt must not bind TUI controls to a nonexistent Run"
             );
+            observer.observe_quiet();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while server.received_requests().len() < 4
+                    || turn_control.admitted_auth().borrow().is_some()
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("a further definite busy rejection keeps the message queued");
             server.finish_disconnected_run();
             observer.observe_quiet();
         };
@@ -920,11 +936,12 @@ mod tests {
             ui.errors
         );
         let requests = server.received_requests();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 5);
         assert_eq!(requests[0]["message"], "original task");
         assert_eq!(requests[1]["message"], "follow-up");
         assert_eq!(requests[2]["message"], "follow-up");
         assert_eq!(requests[3]["message"], "follow-up");
+        assert_eq!(requests[4]["message"], "follow-up");
         for request in &requests[2..] {
             assert!(
                 request.to_string().contains("background task finished"),

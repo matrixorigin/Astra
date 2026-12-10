@@ -3043,6 +3043,74 @@ async fn busy_followup_keeps_previous_run_controls_available() {
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writer_busy_followup_remains_queued_until_release() {
+    hidden_busy_followup_remains_queued_until_release(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn truncated_busy_followup_remains_queued_until_release() {
+    hidden_busy_followup_remains_queued_until_release(false).await;
+}
+
+async fn hidden_busy_followup_remains_queued_until_release(writer: bool) {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::DisconnectThenHiddenBusy { writer })
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("original task");
+    astra.wait_for(
+        "The connection to the task was interrupted",
+        UI_TRANSITION_TIMEOUT,
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("follow-up");
+    astra.wait_for("The session is busy", UI_TRANSITION_TIMEOUT);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while mock.busy_rejection_count() < 3 {
+        assert!(
+            Instant::now() < deadline,
+            "queued message stopped retrying for hidden blocker (writer={writer})"
+        );
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+    let reads = mock.run_tree_read_count();
+    let no_extra_reads_until = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < no_extra_reads_until {
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        mock.run_tree_read_count(),
+        reads,
+        "a persistent hidden blocker must not trigger accelerated polling"
+    );
+    mock.finish_disconnected_run();
+    astra.wait_for(
+        "Message received after the session became available",
+        Duration::from_secs(30),
+    );
+    let requests = mock.received_requests();
+    assert!(requests.len() >= 5);
+    assert!(
+        requests[1..]
+            .iter()
+            .all(|request| request["message"] == "follow-up")
+    );
+    assert!(mock.cancellation_requests().is_empty());
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn copy_uses_the_cleaned_ordinary_root_answer() {
     use std::ffi::OsStr;

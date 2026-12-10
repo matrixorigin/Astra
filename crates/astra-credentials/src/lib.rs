@@ -152,10 +152,20 @@ impl CredentialStore {
     /// file when the credentials file does not yet exist — pure readers must not
     /// litter the credentials directory on first run.
     pub fn load(&self) -> Result<CredentialsFile, CredentialError> {
+        self.load_with_lock(false)
+    }
+
+    /// Load credentials without waiting for another process's file lock.
+    /// Lock contention is returned as an I/O `WouldBlock` error.
+    pub fn try_load(&self) -> Result<CredentialsFile, CredentialError> {
+        self.load_with_lock(true)
+    }
+
+    fn load_with_lock(&self, nonblocking: bool) -> Result<CredentialsFile, CredentialError> {
         if !self.path.exists() {
             return Ok(CredentialsFile::default());
         }
-        let _lock_file = self.lock_for_read_if_possible()?;
+        let _lock_file = self.lock_for_read_if_possible(nonblocking)?;
         let content = fs::read_to_string(&self.path).map_err(|e| CredentialError::Io {
             path: self.path.clone(),
             source: e,
@@ -169,7 +179,10 @@ impl CredentialStore {
         })
     }
 
-    fn lock_for_read_if_possible(&self) -> Result<Option<File>, CredentialError> {
+    fn lock_for_read_if_possible(
+        &self,
+        nonblocking: bool,
+    ) -> Result<Option<File>, CredentialError> {
         if let Some(parent) = self.path.parent()
             && !parent.exists()
         {
@@ -177,7 +190,12 @@ impl CredentialStore {
         }
         let lock_path = self.path.with_extension("json.lock");
         let lock_file = open_lock_file(&lock_path)?;
-        lock_file.lock_shared().map_err(|e| CredentialError::Io {
+        let lock = if nonblocking {
+            FileExt::try_lock_shared(&lock_file)
+        } else {
+            FileExt::lock_shared(&lock_file)
+        };
+        lock.map_err(|e| CredentialError::Io {
             path: lock_path.clone(),
             source: e,
         })?;

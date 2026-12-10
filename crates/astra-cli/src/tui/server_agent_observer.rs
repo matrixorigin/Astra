@@ -5,7 +5,7 @@
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use astra_thin_client::{
@@ -22,6 +22,8 @@ const NOTICE_FRAME_TIMEOUT: Duration = Duration::from_secs(45);
 const NOTICE_CAPABILITY_RETRY_INTERVAL: Duration = Duration::from_secs(300);
 const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
 const SESSION_RUN_NODE_LIMIT: u32 = 200;
+static CREDENTIAL_CAPTURE: LazyLock<Arc<tokio::sync::Mutex<()>>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ServerAgentTruthState {
@@ -67,6 +69,9 @@ pub(crate) struct ServerAgentObserver {
 struct ObserverInner {
     api: ThinClient,
     profile: Option<String>,
+    /// A timed-out capture may still be blocked in the OS. Keep ownership of
+    /// that one operation until it returns instead of spawning another worker.
+    credential_capture: Arc<tokio::sync::Mutex<()>>,
     state: Mutex<ObserverState>,
 }
 
@@ -124,6 +129,7 @@ impl ServerAgentObserver {
             inner: Arc::new(ObserverInner {
                 api,
                 profile: profile.map(str::to_string),
+                credential_capture: Arc::clone(&CREDENTIAL_CAPTURE),
                 state: Mutex::new(ObserverState {
                     session_id,
                     binding_generation: 0,
@@ -256,6 +262,7 @@ impl ServerAgentObserver {
                 inner.profile.as_deref(),
                 &fetch_session_id,
                 access_token,
+                &inner.credential_capture,
             )
             .await
         });
@@ -578,6 +585,7 @@ fn refresh_interval(state: &ObserverState, attached_root: Option<(&str, &str)>) 
 #[derive(Debug)]
 enum SnapshotFetchError {
     AuthenticationUnavailable,
+    CredentialBusy,
     Timeout,
     ObserverRuntimeUnavailable,
     ObserverTaskPanicked,
@@ -648,37 +656,51 @@ async fn fetch_snapshot(
     profile: Option<&str>,
     session_id: &str,
     access_token: Option<ObserverCredential>,
+    credential_capture: &Arc<tokio::sync::Mutex<()>>,
 ) -> Result<SnapshotFetchSuccess, SnapshotFetchError> {
-    use crate::cli::session::session_runtime::{
-        AdmittedAuth, capture_admitted_auth_owner, capture_presented_auth, fresh_access_token,
-    };
-
     let started_at = Instant::now();
     let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
     let mut credential = match access_token {
         Some(credential) => credential,
-        None => tokio::time::timeout_at(deadline, async {
-            let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
-            let selected_profile = if owner.native_binding.is_some() {
-                None
-            } else {
-                profile
-            };
-            if let Some(auth) = capture_presented_auth(selected_profile, &owner) {
-                let token = auth.access_token(api, None).await?;
-                Some(ObserverCredential { token, auth })
-            } else {
-                let token = fresh_access_token(api, profile).await?;
-                let owner = capture_admitted_auth_owner(api, selected_profile, &token).await?;
-                Some(ObserverCredential {
-                    auth: AdmittedAuth::Owner(owner),
-                    token,
+        None => {
+            let auth = tokio::time::timeout_at(deadline, async {
+                let permit = credential_capture.clone().lock_owned().await;
+                let profile = profile.map(str::to_owned);
+                crate::cli::session::session_runtime::credential_io(move || {
+                    let _permit = permit;
+                    let owner = crate::cli::cli_config::cli_utils::try_cli_owner_auth_snapshot()?;
+                    let selected_profile = if owner.native_binding.is_some() {
+                        None
+                    } else {
+                        profile.as_deref()
+                    };
+                    Ok(
+                        crate::cli::session::session_runtime::capture_presented_auth(
+                            selected_profile,
+                            &owner,
+                        ),
+                    )
                 })
-            }
-        })
-        .await
-        .map_err(|_| SnapshotFetchError::AuthenticationUnavailable)?
-        .ok_or(SnapshotFetchError::AuthenticationUnavailable)?,
+                .await
+            })
+            .await
+            .map_err(|_| SnapshotFetchError::Timeout)?
+            .map_err(|_| SnapshotFetchError::ObserverTaskPanicked)?
+            .map_err(|error| match error {
+                astra_credentials::CredentialError::Io { source, .. }
+                    if source.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    SnapshotFetchError::CredentialBusy
+                }
+                _ => SnapshotFetchError::AuthenticationUnavailable,
+            })?
+            .ok_or(SnapshotFetchError::AuthenticationUnavailable)?;
+            let token = tokio::time::timeout_at(deadline, auth.access_token(api, None))
+                .await
+                .map_err(|_| SnapshotFetchError::AuthenticationUnavailable)?
+                .ok_or(SnapshotFetchError::AuthenticationUnavailable)?;
+            ObserverCredential { token, auth }
+        }
     };
     if !credential.is_current() {
         return Err(SnapshotFetchError::AuthenticationUnavailable);
@@ -823,6 +845,11 @@ fn log_fetch_error(session_id: &str, error: &SnapshotFetchError, consecutive_fai
             session_id,
             consecutive_failures,
             "durable agent observer has no current authentication"
+        ),
+        SnapshotFetchError::CredentialBusy => tracing::debug!(
+            session_id,
+            consecutive_failures,
+            "durable agent observer credential store is busy"
         ),
         SnapshotFetchError::Timeout => tracing::warn!(
             session_id,
@@ -1055,7 +1082,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn terminal_but_leased_run_does_not_consume_queued_retries() {
+    async fn terminal_but_leased_run_does_not_trigger_speculative_admission() {
         use crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot;
         use crate::cli::session::session_state::SessionState;
         use crate::cli::turn::turn_entry::TurnContext;
@@ -1149,8 +1176,8 @@ mod tests {
             },
         );
         let observe = async {
-            // Two fresh terminal snapshots with a still-live lease must not
-            // spend either of the bounded admission attempts.
+            // Terminal snapshots with a still-live lease must not
+            // trigger a speculative admission.
             for expected in 1..=2 {
                 observer.request_refresh();
                 loop {
@@ -1242,7 +1269,10 @@ mod tests {
             .await;
         let api = ThinClient::new(&server.uri(), None).unwrap();
 
-        let initial = fetch_snapshot(&api, None, "session-1", None).await.unwrap();
+        let capture = Arc::new(tokio::sync::Mutex::new(()));
+        let initial = fetch_snapshot(&api, None, "session-1", None, &capture)
+            .await
+            .unwrap();
         assert_eq!(initial.access_token.token, "access-a");
         // Another operation rotates the same bound owner while this observer
         // still has the previously accepted bearer in its cache.
@@ -1255,20 +1285,129 @@ mod tests {
                 .as_deref(),
             Some("access-b")
         );
-        let rotated = fetch_snapshot(&api, None, "session-1", Some(initial.access_token))
-            .await
-            .unwrap();
+        let rotated = fetch_snapshot(
+            &api,
+            None,
+            "session-1",
+            Some(initial.access_token),
+            &capture,
+        )
+        .await
+        .unwrap();
         assert_eq!(rotated.access_token.token, "access-b");
         assert_eq!(rotated.snapshot.snapshot_revision, "rotated");
 
         let _other =
             cli_utils::install_cli_profile_identity_for_test("other", Some("different-owner"))
                 .unwrap();
-        let result = fetch_snapshot(&api, None, "session-1", Some(rotated.access_token)).await;
+        let result = fetch_snapshot(
+            &api,
+            None,
+            "session-1",
+            Some(rotated.access_token),
+            &capture,
+        )
+        .await;
         assert!(matches!(
             result,
             Err(SnapshotFetchError::AuthenticationUnavailable)
         ));
+        server.verify().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn observer_file_lock_is_transient_without_blocking_credential_registry() {
+        use crate::cli::cli_config::cli_utils::{self, CredentialsFile, Profile};
+        use fs2::FileExt;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _credentials = crate::tests::isolate_credentials();
+        let _env = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let mut credentials = CredentialsFile::default();
+        credentials.profiles.insert(
+            "default".into(),
+            Profile {
+                account_id: Some("owner".into()),
+                access_token: Some("access-a".into()),
+                refresh_token: Some("refresh-a".into()),
+                ..Default::default()
+            },
+        );
+        cli_utils::save_credentials(&credentials).unwrap();
+        let _identity =
+            cli_utils::install_cli_profile_identity_for_test("default", Some("owner")).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sessions/session-1/runs"))
+            .and(header("authorization", "Bearer access-a"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(snapshot("session-1", "ok")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(
+                cli_utils::credential_store()
+                    .path()
+                    .with_extension("json.lock"),
+            )
+            .unwrap();
+        FileExt::lock_exclusive(&file).unwrap();
+        let (release, held) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _ = held.recv_timeout(Duration::from_secs(20));
+            drop(file);
+        });
+        let api = ThinClient::new(&server.uri(), None).unwrap();
+        let observer = ServerAgentObserver::new(api.clone(), None, Some("session-1"));
+        let replacement = ServerAgentObserver::new(api.clone(), None, Some("session-1"));
+        let capture = Arc::clone(&observer.inner.credential_capture);
+        assert!(Arc::ptr_eq(&capture, &replacement.inner.credential_capture));
+        // Contention is a transient observation failure, not a sign-in error.
+        // Repeated reads must finish without retaining either the operation
+        // gate or the process-wide registry while the external lock is held.
+        for _ in 0..3 {
+            let result = tokio::time::timeout(
+                Duration::from_secs(3),
+                fetch_snapshot(&api, None, "session-1", None, &capture),
+            )
+            .await
+            .expect("credential capture must not wait on the file lock");
+            assert!(matches!(result, Err(SnapshotFetchError::CredentialBusy)));
+            assert!(matches!(result, Err(ref error) if error.unavailable_message().is_none()));
+            assert!(capture.try_lock().is_ok());
+        }
+        let (done, completed) = std::sync::mpsc::channel();
+        let registry_user = std::thread::spawn(move || {
+            let result = cli_utils::replace_profile_auth(|| Ok("unrelated".into()));
+            let _ = done.send(result);
+        });
+        let registry_result = completed.recv_timeout(Duration::from_secs(3));
+        let _other =
+            cli_utils::install_cli_profile_identity_for_test("other", Some("different-owner"))
+                .unwrap();
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        registry_user.join().unwrap();
+        assert!(
+            registry_result
+                .expect("credential registry was blocked")
+                .is_ok()
+        );
+        assert!(matches!(
+            fetch_snapshot(&api, None, "session-1", None, &capture).await,
+            Err(SnapshotFetchError::AuthenticationUnavailable)
+        ));
+        drop(_other);
+        assert!(
+            fetch_snapshot(&api, None, "session-1", None, &capture)
+                .await
+                .is_ok(),
+            "a temporary file lock must not prevent a later same-owner read"
+        );
         server.verify().await;
     }
 
@@ -1317,7 +1456,15 @@ mod tests {
         .unwrap();
         let api = ThinClient::new(&origin, None).unwrap();
 
-        let result = fetch_snapshot(&api, Some("unused-legacy-profile"), "session-1", None).await;
+        let capture = Arc::new(tokio::sync::Mutex::new(()));
+        let result = fetch_snapshot(
+            &api,
+            Some("unused-legacy-profile"),
+            "session-1",
+            None,
+            &capture,
+        )
+        .await;
         assert!(matches!(
             result,
             Err(SnapshotFetchError::AuthenticationUnavailable)
@@ -1375,7 +1522,10 @@ mod tests {
             .mount(&server)
             .await;
         let api = ThinClient::new(&server.uri(), None).unwrap();
-        let success = fetch_snapshot(&api, None, "session-1", None).await.unwrap();
+        let capture = Arc::new(tokio::sync::Mutex::new(()));
+        let success = fetch_snapshot(&api, None, "session-1", None, &capture)
+            .await
+            .unwrap();
         assert_eq!(success.access_token.token, "access-b");
         assert_eq!(success.snapshot.snapshot_revision, "refreshed");
         server.verify().await;
@@ -1408,7 +1558,8 @@ mod tests {
             .pair
             .try_lock()
             .unwrap();
-        let stalled = fetch_snapshot(&stalled_api, None, "session-1", Some(credential)).await;
+        let stalled =
+            fetch_snapshot(&stalled_api, None, "session-1", Some(credential), &capture).await;
         assert!(matches!(
             stalled,
             Err(SnapshotFetchError::AuthenticationUnavailable)
@@ -1435,7 +1586,14 @@ mod tests {
             .mount(&static_server)
             .await;
         let api = ThinClient::new(&static_server.uri(), None).unwrap();
-        let Err(error) = fetch_snapshot(&api, None, "session-1", Some("static-token".into())).await
+        let Err(error) = fetch_snapshot(
+            &api,
+            None,
+            "session-1",
+            Some("static-token".into()),
+            &capture,
+        )
+        .await
         else {
             panic!("a rejected static token must not be refreshed");
         };

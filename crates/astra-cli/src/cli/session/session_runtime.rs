@@ -1182,6 +1182,23 @@ async fn recover_credentials_after_refresh_race(
     false
 }
 
+/// A credential file lock can outlive a caller's deadline. Use a detached OS
+/// thread so a stuck lock also cannot hold Tokio runtime shutdown indefinitely.
+/// Callers must retain their existing owner or operation gate inside `work`.
+pub(crate) async fn credential_io<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<T> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let _worker = std::thread::Builder::new()
+        .name("astra-credential-io".into())
+        .spawn(move || {
+            let _ = sender.send(work());
+        })?;
+    receiver
+        .await
+        .map_err(|_| std::io::Error::other("credential worker terminated"))
+}
+
 /// Try to refresh an expired access token using the stored refresh_token.
 pub(crate) async fn try_refresh_token(
     api: &astra_thin_client::ThinClient,
@@ -1203,51 +1220,60 @@ pub(crate) async fn try_refresh_token(
             "refresh login binding was replaced".into(),
         ));
     }
+    // Waiting for the owner and reading its credentials are cancellable. The
+    // file worker keeps the owner lock until the read actually returns.
+    let pair = binding.pair.clone().lock_owned().await;
+    let (pair, current) = credential_io(move || {
+        let current = crate::cli::cli_config::cli_utils::credential_store().load();
+        (pair, current)
+    })
+    .await
+    .map_err(|_| SilentRefreshError::SaveFailed("credential read interrupted".into()))?;
+    let current = current.map_err(|error| SilentRefreshError::SaveFailed(error.to_string()))?;
+    let saved = current
+        .profiles
+        .get(&profile)
+        .filter(|saved| {
+            binding.matches_profile(&profile)
+                && saved.account_id == expected.account_id
+                && saved.access_token == pair.0
+                && saved.refresh_token == pair.1
+        })
+        .ok_or_else(|| {
+            SilentRefreshError::SaveFailed("refresh credential source changed or is unbound".into())
+        })?;
+    if (saved.access_token != expected.access_token
+        || saved.refresh_token != expected.refresh_token)
+        && let Some(access) = saved.access_token.as_ref()
+        && !access_token_needs_refresh(access, chrono::Utc::now().timestamp())
+        && let (Some(account), Some(refresh)) = (&saved.account_id, &saved.refresh_token)
+    {
+        return Ok(crate::cli::auth_flow::AuthTokenPayload {
+            user_id: account.clone(),
+            access_token: access.clone(),
+            refresh_token: refresh.clone(),
+        });
+    }
+    expected = saved.clone();
+    let account = expected
+        .account_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            SilentRefreshError::SaveFailed("refresh credential source changed or is unbound".into())
+        })?
+        .to_owned();
+    let refresh_token = expected
+        .refresh_token
+        .as_deref()
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| {
+            SilentRefreshError::SaveFailed("refresh credential source changed or is unbound".into())
+        })?
+        .to_owned();
+    // From the network boundary onward, a dropped waiter must not abandon a
+    // rotated token pair before checked persistence finishes.
     tokio::spawn(async move {
-        let mut pair = binding.pair.clone().lock_owned().await;
-        let current = crate::cli::cli_config::cli_utils::credential_store()
-            .load()
-            .map_err(|error| SilentRefreshError::SaveFailed(error.to_string()))?;
-        let saved = current
-            .profiles
-            .get(&profile)
-            .filter(|saved| {
-                binding.matches_profile(&profile)
-                    && saved.account_id == expected.account_id
-                    && saved.access_token == pair.0
-                    && saved.refresh_token == pair.1
-            })
-            .ok_or_else(|| {
-                SilentRefreshError::SaveFailed(
-                    "refresh credential source changed or is unbound".into(),
-                )
-            })?;
-        if (saved.access_token != expected.access_token
-            || saved.refresh_token != expected.refresh_token)
-            && let Some(access) = saved.access_token.as_ref()
-            && !access_token_needs_refresh(access, chrono::Utc::now().timestamp())
-            && let (Some(account), Some(refresh)) = (&saved.account_id, &saved.refresh_token)
-        {
-            return Ok(crate::cli::auth_flow::AuthTokenPayload {
-                user_id: account.clone(),
-                access_token: access.clone(),
-                refresh_token: refresh.clone(),
-            });
-        }
-        expected = saved.clone();
-        let account = expected
-            .account_id
-            .as_deref()
-            .filter(|id| !id.trim().is_empty());
-        let refresh_token = expected
-            .refresh_token
-            .as_deref()
-            .filter(|token| !token.is_empty());
-        if account.is_none() || refresh_token.is_none() {
-            return Err(SilentRefreshError::SaveFailed(
-                "refresh credential source changed or is unbound".into(),
-            ));
-        }
         let body = api
             .post_auth_refresh_json(&serde_json::json!({ "refresh_token": refresh_token }))
             .await
@@ -1255,16 +1281,21 @@ pub(crate) async fn try_refresh_token(
         let tokens = parse_auth_tokens(&body).map_err(|error| {
             SilentRefreshError::BadResponse(format!("refresh response: {error}"))
         })?;
-        if Some(tokens.user_id.as_str()) != account {
+        if tokens.user_id != account {
             return Err(SilentRefreshError::BadResponse(
                 "refresh response account changed".into(),
             ));
         }
-        save_refreshed_profile_tokens(&profile, &expected, &tokens, &binding, &mut pair)
-            .map_err(SilentRefreshError::SaveFailed)?;
-        // The same settlement owns both disk persistence and binding progress.
-        // Keep the auth lock here even if its original waiter timed out.
-        Ok(tokens)
+        // The settlement retains the binding lock and the rotated pair until
+        // checked persistence finishes, even if its original waiter timed out.
+        credential_io(move || {
+            let mut pair = pair;
+            save_refreshed_profile_tokens(&profile, &expected, &tokens, &binding, &mut pair)
+                .map_err(SilentRefreshError::SaveFailed)?;
+            Ok(tokens)
+        })
+        .await
+        .map_err(|_| SilentRefreshError::SaveFailed("credential write interrupted".into()))?
     })
     .await
     .map_err(|_| SilentRefreshError::SaveFailed("refresh settlement interrupted".into()))?
@@ -1668,9 +1699,13 @@ pub(crate) async fn owner_access_token(
     }
     let binding = owner.legacy_binding.as_ref()?.clone();
     let pair = binding.pair.clone().lock_owned().await;
-    let credentials = crate::cli::cli_config::cli_utils::credential_store()
-        .load()
-        .ok()?;
+    let (pair, credentials) = credential_io(move || {
+        let credentials = crate::cli::cli_config::cli_utils::credential_store().load();
+        (pair, credentials)
+    })
+    .await
+    .ok()?;
+    let credentials = credentials.ok()?;
     let expected = credentials.profiles.get(profile).filter(|entry| {
         binding.matches_profile(profile)
             && entry.account_id.as_deref() == Some(account)
@@ -1690,14 +1725,21 @@ pub(crate) async fn owner_access_token(
     let refreshed = try_refresh_token(api, profile, &expected, Some(binding.clone()))
         .await
         .ok()?;
-    let credentials = crate::cli::cli_config::cli_utils::credential_store()
-        .load()
-        .ok()?;
+    let pair = binding.pair.clone().lock_owned().await;
+    let (pair, credentials) = credential_io(move || {
+        let credentials = crate::cli::cli_config::cli_utils::credential_store().load();
+        (pair, credentials)
+    })
+    .await
+    .ok()?;
+    let credentials = credentials.ok()?;
     let saved = credentials.profiles.get(profile)?;
     (binding.matches_profile(profile)
         && saved.account_id.as_deref() == Some(account)
         && saved.access_token.as_deref() == Some(refreshed.access_token.as_str())
         && saved.refresh_token.as_deref() == Some(refreshed.refresh_token.as_str())
+        && saved.access_token == pair.0
+        && saved.refresh_token == pair.1
         && !access_token_needs_refresh(&refreshed.access_token, chrono::Utc::now().timestamp()))
     .then_some(refreshed.access_token)
 }
@@ -4951,6 +4993,101 @@ mod tests {
 mod admitted_owner_tests {
     use super::capture_admitted_auth_owner;
     use crate::cli::cli_config::cli_utils::{self, CredentialsFile, Profile, save_credentials};
+
+    #[test]
+    fn cancelled_credential_io_does_not_hold_runtime_shutdown() {
+        let (release, held) = std::sync::mpsc::channel();
+        let (shutdown, stopped) = std::sync::mpsc::channel();
+        let runtime_thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let (started, ready) = tokio::sync::oneshot::channel();
+                let task = tokio::spawn(super::credential_io(move || {
+                    let _ = started.send(());
+                    let _ = held.recv_timeout(std::time::Duration::from_secs(10));
+                }));
+                ready.await.unwrap();
+                task.abort();
+            });
+            drop(runtime);
+            let _ = shutdown.send(());
+        });
+        let completed = stopped.recv_timeout(std::time::Duration::from_secs(3));
+        let _ = release.send(());
+        runtime_thread.join().unwrap();
+        assert!(
+            completed.is_ok(),
+            "a cancelled credential read blocked shutdown"
+        );
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn cancelled_refresh_before_request_does_not_run_later() {
+        use fs2::FileExt;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _credentials = crate::tests::isolate_credentials();
+        let profile = Profile {
+            account_id: Some("owner".into()),
+            access_token: Some("old-access".into()),
+            refresh_token: Some("old-refresh".into()),
+            ..Default::default()
+        };
+        let mut creds = CredentialsFile::default();
+        creds.profiles.insert("default".into(), profile.clone());
+        save_credentials(&creds).unwrap();
+        let binding = cli_utils::legacy_refresh_binding("default", &profile).unwrap();
+        let held = binding.pair.clone().lock_owned().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/refresh"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        for _ in 0..2 {
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    super::try_refresh_token(&api, "default", &profile, Some(binding.clone())),
+                )
+                .await
+                .is_err()
+            );
+        }
+        drop(held);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(
+                cli_utils::credential_store()
+                    .path()
+                    .with_extension("json.lock"),
+            )
+            .unwrap();
+        FileExt::lock_exclusive(&file).unwrap();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                super::try_refresh_token(&api, "default", &profile, Some(binding.clone())),
+            )
+            .await
+            .is_err()
+        );
+        drop(file);
+        let owner = tokio::time::timeout(std::time::Duration::from_secs(3), binding.pair.lock())
+            .await
+            .expect("the cancelled credential read must release its owner");
+        drop(owner);
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        server.verify().await;
+    }
 
     #[serial_test::serial]
     #[tokio::test]
