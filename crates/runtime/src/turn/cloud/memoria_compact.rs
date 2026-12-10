@@ -172,6 +172,8 @@ pub(crate) enum IdempotentStoreError {
     #[error("{0}")]
     Unsupported(String),
     #[error("{0}")]
+    NotDispatched(String),
+    #[error("{0}")]
     Unconfirmed(String),
 }
 
@@ -363,7 +365,14 @@ impl HttpMemoriaPort {
             )
             .send()
             .await
-            .map_err(|error| format!("idempotent memory store failed: {error}"))?;
+            .map_err(|error| {
+                let message = format!("idempotent memory store failed: {error}");
+                if error.is_connect() {
+                    IdempotentStoreError::NotDispatched(message)
+                } else {
+                    IdempotentStoreError::Unconfirmed(message)
+                }
+            })?;
         let status = response.status();
         if !status.is_success() {
             let error = self.status_error("idempotent store", status);

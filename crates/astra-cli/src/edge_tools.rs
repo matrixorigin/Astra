@@ -4161,7 +4161,6 @@ impl ToolExecutor {
         let request = astra_turn_core::introspect::IntrospectRequest::from_args(args);
         if args.get("explain").is_some()
             || args.get("artifact").is_some()
-            || request.format.is_json()
             || request.facet != astra_core::ObservationFacet::SessionMemory
             || !request.source_policy.allows_edge_local_artifacts()
             || request.source_policy == astra_core::SourcePolicy::LocalOnly
@@ -4170,7 +4169,11 @@ impl ToolExecutor {
         }
 
         let session = self.active_session_id();
-        let local = Self::render_session_memory_introspect(session.as_deref());
+        let local = if request.format.is_json() {
+            self.handle_introspect(args)
+        } else {
+            Self::render_session_memory_introspect(session.as_deref())
+        };
         let remote = match (session, self.cloud_base.as_deref(), self.cloud_token()) {
             (Some(session), Some(base), Some(token)) if !session.is_empty() => {
                 match astra_thin_client::ThinClient::new(base, None) {
@@ -4191,14 +4194,28 @@ impl ToolExecutor {
             }
             _ => Err("no active session or authenticated server connection".into()),
         };
-        let status = match remote {
-            Ok(status) => format!("Remote session-memory snapshot: {status}"),
-            Err(error) => format!(
-                "Remote session-memory snapshot: unknown ({})",
-                Self::safe_session_memory_detail(&error, 512)
-            ),
+        let (availability, detail) = match remote {
+            Ok(status) => ("available", status),
+            Err(error) => ("unavailable", Self::safe_session_memory_detail(&error, 512)),
         };
-        format!("{status}\n\n{local}")
+        if request.format.is_json() {
+            let Ok(mut report) = serde_json::from_str::<Value>(&local) else {
+                return local;
+            };
+            let provider = json!({"status": availability, "reason": detail});
+            report["data_coverage"]["providers"]["remote_session_memory"] = provider;
+            if availability == "available" {
+                report["data_coverage"]["overall"] = json!("partial");
+            }
+            report["view"]["data_coverage"] = report["data_coverage"].clone();
+            return serde_json::to_string(&report).unwrap_or(local);
+        }
+        let status = if availability == "available" {
+            detail
+        } else {
+            format!("unknown ({detail})")
+        };
+        format!("Remote session-memory snapshot: {status}\n\n{local}")
     }
 
     /// Local journal evidence is not an authoritative Server snapshot.
@@ -11730,13 +11747,14 @@ pub(crate) mod tests {
             .unwrap();
         std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
         std::fs::write(stale, "stale local state must not be reported").unwrap();
-        for status in [200, 503] {
+        for (status, present) in [(200, true), (200, false), (503, false)] {
             let server = MockServer::start().await;
-            let payload = json!({"memories":[{
+            let memory = json!({
                 "memory_id":"current", "memory_type":"working", "session_id":"session-1",
                 "content":astra_runtime::session_memory::runner::encode_session_memory_entry(
                     "session-1", "## Active Goals\n- Continue review\n")
-            }]});
+            });
+            let payload = json!({"memories": if present { vec![memory] } else { vec![] }});
             Mock::given(method("POST"))
                 .and(path("/memory/retrieve"))
                 .and(header("authorization", "Bearer selected-token"))
@@ -11750,7 +11768,7 @@ pub(crate) mod tests {
                         json!({"detail":"unavailable Bearer synthetic-private-token-0123456789"}),
                     )
                 })
-                .expect(1)
+                .expect(2)
                 .mount(&server)
                 .await;
             let executor = test_executor()
@@ -11762,7 +11780,11 @@ pub(crate) mod tests {
             assert!(!output.contains("stale local state"), "{output}");
             if status == 200 {
                 assert!(
-                    output.contains("Remote session-memory snapshot: present"),
+                    output.contains(if present {
+                        "Remote session-memory snapshot: present"
+                    } else {
+                        "Remote session-memory snapshot: not returned"
+                    }),
                     "{output}"
                 );
             } else {
@@ -11773,6 +11795,34 @@ pub(crate) mod tests {
                 assert!(output.contains("unavailable"), "{output}");
                 assert!(!output.contains("synthetic-private-token"), "{output}");
             }
+            let output = executor
+                .execute(
+                    "introspect",
+                    &json!({"facet":"session_memory", "format":"json"}),
+                )
+                .await;
+            let report: Value = serde_json::from_str(&output).unwrap();
+            let _: astra_turn_core::introspect::IntrospectReport =
+                serde_json::from_value(report.clone()).unwrap();
+            let remote = &report["data_coverage"]["providers"]["remote_session_memory"];
+            assert_eq!(
+                remote["status"],
+                if status == 200 {
+                    "available"
+                } else {
+                    "unavailable"
+                }
+            );
+            if status == 200 {
+                assert_eq!(
+                    remote["reason"],
+                    if present { "present" } else { "not returned" }
+                );
+                assert_eq!(report["data_coverage"]["overall"], "partial");
+            } else {
+                assert!(!output.contains("synthetic-private-token"), "{output}");
+            }
+            assert_eq!(report["data_coverage"], report["view"]["data_coverage"]);
             let local = executor
                 .execute(
                     "introspect",
@@ -11780,6 +11830,18 @@ pub(crate) mod tests {
                 )
                 .await;
             assert!(local.contains("unknown (local evidence only)"), "{local}");
+            let local_json = executor
+                .execute(
+                    "introspect",
+                    &json!({"facet":"session_memory","source_policy":"local_only","format":"json"}),
+                )
+                .await;
+            let local_json: Value = serde_json::from_str(&local_json).unwrap();
+            assert!(
+                local_json["data_coverage"]["providers"]
+                    .get("remote_session_memory")
+                    .is_none()
+            );
             server.verify().await;
         }
     }

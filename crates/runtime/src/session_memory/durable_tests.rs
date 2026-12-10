@@ -509,9 +509,13 @@ async fn prepared_write_is_retried_only_when_its_source_is_unchanged() {
             assert_eq!(f.backend.lock().unwrap().calls.get("working"), Some(&1));
         } else {
             assert!(source.unwrap_err().contains("uncertain outcome"));
-            assert_eq!(
-                f.store.status(&f.user, &f.session).await.unwrap()["extraction_issue"],
-                "uncertain_write_source_changed"
+            let status = f.store.status(&f.user, &f.session).await.unwrap();
+            assert_eq!(status["extraction_issue"], "uncertain_write_source_changed");
+            assert!(
+                status["extraction_issue_detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("may have succeeded")
             );
             assert_eq!(
                 f.backend.lock().unwrap().writes.len(),
@@ -800,6 +804,78 @@ async fn rejected_first_write_can_restart_after_source_correction() {
 
 #[tokio::test]
 #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn undispatched_write_can_restart_after_source_correction() {
+    let f = fixture().await;
+    let port = claim_extraction(&f).await;
+    port.read_extraction_source().await.unwrap();
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = socket.local_addr().unwrap();
+    let mut transport = f.inner.resolve_tool_transport(true).await.unwrap().unwrap();
+    transport.base_url = format!("http://{address}");
+    let unavailable = DurableMemoriaPort {
+        inner: Arc::new(HttpMemoriaPort::from_transport(transport)),
+        store: f.store.clone(),
+        claim: port.claim.clone(),
+    };
+    let content = snapshot_at_turn(&f.backend.lock().unwrap().owner, &f.session, 4)["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        unavailable
+            .store(&content, "working", Some(&f.session), Some("T3"))
+            .await
+            .is_err()
+    );
+    drop(socket);
+    assert!(
+        f.store
+            .load_claim_work(&port.claim)
+            .await
+            .unwrap()
+            .prepared_working
+            .is_none()
+    );
+    f.store
+        .finish_extraction(&port.claim, false, 4)
+        .await
+        .unwrap();
+    {
+        let mut backend = f.backend.lock().unwrap();
+        backend.snapshot["content"] = json!(
+            backend.snapshot["content"]
+                .as_str()
+                .unwrap()
+                .replace("Complete the final turn", "Corrected task")
+        );
+    }
+    retry_now(&f).await;
+    let claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
+    let port = DurableMemoriaPort {
+        inner: f.inner.clone(),
+        store: f.store.clone(),
+        claim,
+    };
+    assert!(port.read_extraction_source().await.is_err());
+    let (_, snapshot) = port.read_extraction_source().await.unwrap();
+    assert!(snapshot.unwrap().to_markdown().contains("Corrected task"));
+    let corrected = content.replace("Complete the final turn", "Corrected task");
+    port.store(&corrected, "working", Some(&f.session), Some("T3"))
+        .await
+        .unwrap();
+    f.store
+        .finish_extraction(&port.claim, true, 4)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.store.status(&f.user, &f.session).await.unwrap()["completed_turn"],
+        4
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
 async fn rejected_write_defers_retry_after_source_correction() {
     use crate::session_memory::runner::{ExtractionArtifacts, ExtractionTarget, run_extraction};
     let f = fixture().await;
@@ -882,6 +958,31 @@ async fn unsupported_retry_does_not_clear_an_earlier_uncertain_write() {
             .await
             .is_err()
     );
+    assert!(
+        f.store
+            .load_claim_work(&port.claim)
+            .await
+            .unwrap()
+            .prepared_working
+            .is_some()
+    );
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = socket.local_addr().unwrap();
+    let mut transport = f.inner.resolve_tool_transport(true).await.unwrap().unwrap();
+    transport.base_url = format!("http://{address}");
+    let unavailable = DurableMemoriaPort {
+        inner: Arc::new(HttpMemoriaPort::from_transport(transport)),
+        store: f.store.clone(),
+        claim: port.claim.clone(),
+    };
+    assert!(
+        unavailable
+            .store(&content, "working", Some(&f.session), Some("T3"))
+            .await
+            .is_err()
+    );
+    drop(socket);
     assert!(
         f.store
             .load_claim_work(&port.claim)

@@ -135,6 +135,21 @@ fn release_schedule(success: bool) -> (&'static str, &'static str) {
     }
 }
 
+fn extraction_issue_detail(issue: Option<&str>) -> Option<&'static str> {
+    match issue {
+        Some("source_changed") => {
+            Some("The memory source changed; extraction will retry from the current source.")
+        }
+        Some("confirmed_snapshot_changed") => Some(
+            "The previously written snapshot changed or is no longer available; a newer committed turn can restart extraction.",
+        ),
+        Some("uncertain_write_source_changed") => Some(
+            "A memory write may have succeeded, but its source changed. Inspect the current memory; the old write cannot be safely replayed.",
+        ),
+        _ => None,
+    }
+}
+
 impl SessionMemoryLifecycleStore {
     pub fn new(pool: SharedPool) -> Self {
         Self { pool }
@@ -489,6 +504,7 @@ impl SessionMemoryLifecycleStore {
             serde_json::json!({"session_id":session, "requested":work.finalize_requested,
             "pending":work.pending(), "extraction_pending":work.extraction_pending(),
             "extraction_issue":work.extraction_issue,
+            "extraction_issue_detail":extraction_issue_detail(work.extraction_issue.as_deref()),
             "completed_turn":work.completed_turn, "consolidation_complete":work.consolidation_complete,
             "optional_complete":work.optional_complete, "last_report":work.last_report,
             "attempts":row.try_get::<i64,_>("attempts").map_err(|error| error.to_string())?,

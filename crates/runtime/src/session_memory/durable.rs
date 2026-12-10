@@ -352,10 +352,13 @@ impl DurableMemoriaPort {
         .await;
         let id = match result {
             Ok(Ok(id)) => id,
-            Ok(Err(IdempotentStoreError::Unsupported(error))) if is_working && newly_prepared => {
-                // Only this first dispatch is known not to have reached the
-                // dedicated endpoint. An older uncertain attempt must remain
-                // frozen even if a later server returns 404/405.
+            Ok(Err(
+                IdempotentStoreError::Unsupported(error)
+                | IdempotentStoreError::NotDispatched(error),
+            )) if is_working && newly_prepared => {
+                // A missing endpoint or failed connection proves that this
+                // first attempt did not reach the write handler. An older
+                // uncertain attempt must remain frozen.
                 let rejected = prepared.clone();
                 self.store
                     .with_fenced_state(

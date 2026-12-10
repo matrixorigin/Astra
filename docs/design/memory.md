@@ -88,8 +88,8 @@ the stable prompt prefix. A newly created Session may start before that work is
 visible. An open Session with no later Session creation is eligible for extraction
 at its explicit handoff or close. Session-end maintenance uses the same asynchronous
 work owner. During a long-lived Session, the model can explicitly save durable
-facts before finalization. The model can use the existing memory tool to save
-durable preferences and decisions as they arise, subject to the same current
+facts before finalization. The existing memory tool describes durable preferences
+and decisions as candidates the model can save as they arise, subject to the same current
 owner and consent checks as explicit operations. Model preparation does not
 automatically recall long-term memory or load the current-session memory
 snapshot. Users can also explicitly manage memory. This avoids an implicit
@@ -191,6 +191,10 @@ namespaces need not equal `/auth/me.user_id`; an absent, malformed or mismatched
 attestation fails closed. Validated working entries from the owner/session list
 take precedence over same-ID semantic results before the recall bound is applied.
 No owner or grant cache is shared between operations.
+CLI/Edge session-memory introspection reports remote snapshot availability in
+both text and JSON; JSON uses the existing `data_coverage.providers` map. A
+bounded recall that returns no snapshot is reported as `not returned`, not as
+proof that none exists.
 
 Fresh schema contract `2026-10-16-v104` includes `agent_session_memory_work`,
 the durable journal for extraction and governance. Ordinary turn completion
@@ -215,7 +219,10 @@ otherwise it is replayed only while its source still matches. If a confirmed
 snapshot changes and a newer canonical input is available, the existing worker
 discards the old prepared write and retries from that input. Without newer input,
 or when the write outcome is uncertain, a changed source remains unresolved
-rather than replaying stale memory. Memoria does
+rather than replaying stale memory. A first write that cannot connect never
+reached the backend, so its preparation is discarded and a corrected source can
+be retried. A later connection failure cannot clear an older uncertain write.
+Memoria does
 not provide an atomic conditional write against that input, so deletion
 concurrent with the final write can still race the last check. Idempotent retry
 also depends on Memoria retaining its receipt or tombstone; physical erasure ends
@@ -303,7 +310,8 @@ When source reconciliation cannot safely proceed, `extraction_issue` reports a
 content-free reason: `source_changed` is retried from canonical context;
 `confirmed_snapshot_changed` and `uncertain_write_source_changed` retain the
 unresolved write rather than replaying content that may have been deleted or corrected.
-The field clears once the source or exact receipt is reconciled.
+`extraction_issue_detail` explains the condition without exposing memory content.
+Both fields clear once the source or exact receipt is reconciled.
 
 Durable working/episode/scene writes require Memoria's dedicated
 `POST /v1/memories/idempotent` protocol. Durable extraction and finalization

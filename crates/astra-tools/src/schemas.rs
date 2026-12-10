@@ -2525,7 +2525,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "memory",
-                "description": "Cross-session memory: recall is fallible; save durable non-secret facts. Use exact IDs for updates or deletion.",
+                "description": "Cross-session memory: remember or recall useful durable facts, including preferences and decisions. Recall is fallible; use exact IDs to update or delete; never store secrets.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
