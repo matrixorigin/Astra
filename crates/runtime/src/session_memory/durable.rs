@@ -43,6 +43,37 @@ impl DurableMemoriaPort {
         ))
     }
 
+    pub async fn read_extraction_source(
+        &self,
+    ) -> Result<
+        (
+            SessionMemoryWork,
+            Option<super::runner::SessionMemorySnapshot>,
+        ),
+        String,
+    > {
+        let client = self.transport(false).await?.0;
+        let source =
+            super::runner::load_current_session_memory_source(&client, &self.claim.session_id)
+                .await
+                .map_err(|error| error.to_string())?;
+        let fingerprint = source.as_ref().map_or_else(String::new, |(memory, _)| {
+            astra_services::session_memory_lifecycle::memory_snapshot_fingerprint(
+                &memory.memory_id,
+                &memory.content,
+            )
+        });
+        let work = self
+            .store
+            .capture_extraction_source(
+                &self.claim,
+                fingerprint,
+                source.as_ref().map(|(memory, _)| memory.memory_id.clone()),
+            )
+            .await?;
+        Ok((work, source.map(|(_, snapshot)| snapshot)))
+    }
+
     pub async fn prepare_plan(&self) -> Result<FinalizationPlan, String> {
         // The recovery owner gates writes separately. Both a new inventory and
         // a retained plan contain memory content and need fresh read authority.
@@ -366,23 +397,18 @@ impl MemoriaPort for DurableMemoriaPort {
             .retrieve_scoped_typed(query, session_id, top_k, memory_types)
             .await?;
         let snapshot = super::runner::select_latest_session_memory_snapshot(&memories, session_id)
-            .map(|(memory, _)| memory.memory_id.clone());
+            .map(|(memory, _)| memory);
+        let fingerprint = snapshot.map_or_else(String::new, |memory| {
+            astra_services::session_memory_lifecycle::memory_snapshot_fingerprint(
+                &memory.memory_id,
+                &memory.content,
+            )
+        });
         self.store
-            .with_fenced_state(
-                &self.claim.user_id,
-                &self.claim.session_id,
-                Some(&self.claim.token),
-                false,
-                move |work| {
-                    Box::pin(async move {
-                        // A prepared replacement's receipt is authoritative;
-                        // later cleanup reads must not overwrite it.
-                        if work.prepared_working.is_none() {
-                            work.working_memory_id = snapshot;
-                        }
-                        Ok(())
-                    })
-                },
+            .capture_extraction_source(
+                &self.claim,
+                fingerprint,
+                snapshot.map(|memory| memory.memory_id.clone()),
             )
             .await?;
         Ok(memories)

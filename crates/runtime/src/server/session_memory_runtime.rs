@@ -32,11 +32,24 @@ pub(crate) fn schedule_stale_session_extractions(
     }
     let state = state.clone();
     tokio::spawn(async move {
-        if let Err(error) =
-            discover_stale_session_extractions(&state, &user, &current_session, provider.as_ref())
-                .await
-        {
-            tracing::debug!(%error, "optional stale session memory discovery failed");
+        for attempt in 0..3 {
+            match discover_stale_session_extractions(
+                &state,
+                &user,
+                &current_session,
+                provider.as_ref(),
+            )
+            .await
+            {
+                Ok(()) => return,
+                Err(error) if attempt < 2 => {
+                    tracing::debug!(%error, attempt, "retrying optional session memory discovery");
+                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "session memory discovery deferred until another opportunity");
+                }
+            }
         }
     });
 }
@@ -47,7 +60,6 @@ pub(crate) async fn discover_stale_session_extractions(
     current_session: &str,
     provider: Option<&astra_services::runs::ProviderRunOwner>,
 ) -> Result<(), String> {
-    use astra_memoria::MemoriaPort;
     let pool = state
         .shared_pool
         .as_ref()
@@ -65,6 +77,7 @@ pub(crate) async fn discover_stale_session_extractions(
     }
     let mut local_authority_checked = false;
     let mut after: Option<(chrono::NaiveDateTime, String)> = None;
+    let mut deferred = false;
     loop {
         // Release the shared quota after each bounded slice so a large history
         // cannot monopolize discovery or restart from its oldest candidate.
@@ -153,8 +166,12 @@ pub(crate) async fn discover_stale_session_extractions(
                                 pool.get(), user, &session, owner, Some(&state.fernet_encryptor),
                             ).await
                         };
-                        if authorized.is_err() {
-                            return Ok(Some(false));
+                        match authorized {
+                            Ok(()) => {}
+                            Err(astra_services::session_fork_coordinator::SessionForkCoordinatorError::Database { source, .. }) => {
+                                return Err(format!("memory discovery authority unavailable: {source}"));
+                            }
+                            Err(_) => return Ok(Some(false)),
                         }
                     }
                     // Local authority is owner-scoped; provider authority may be
@@ -165,18 +182,36 @@ pub(crate) async fn discover_stale_session_extractions(
                         } else {
                             client.clone()
                         };
-                        if candidate_client.resolve_read_write_transport().await.ok().flatten().is_none() {
-                            return Ok(provider.map(|_| false));
+                        match tokio::time::timeout(
+                            Duration::from_secs(2),
+                            candidate_client.transport_for_operations(&[false, true]),
+                        ).await {
+                            Ok(Ok(_)) => local_authority_checked = true,
+                            Ok(Err(astra_memoria::MemoriaOperationError::Disabled(_))) => {
+                                return Ok(provider.map(|_| false));
+                            }
+                            Ok(Err(_)) | Err(_) => {
+                                // Provider scope was verified above. Queue through the
+                                // normal worker, which rechecks current grants before
+                                // reading Context or contacting Memoria.
+                            }
                         }
-                        local_authority_checked = true;
                     }
                     store.request_canonical_extraction(user, &session, turn).await.map(Some)
                 }).await;
                 let accepted = match accepted {
-                    Ok(result) => result?,
+                    Ok(Ok(result)) => result,
+                    Ok(Err(error)) => {
+                        tracing::debug!(session_id = %session, %error, "memory discovery candidate deferred");
+                        deferred = true;
+                        after = Some((last_active, session));
+                        continue;
+                    }
                     Err(_) => {
                         tracing::debug!(session_id = %session, "memory discovery candidate timed out");
-                        Some(false)
+                        deferred = true;
+                        after = Some((last_active, session));
+                        continue;
                     }
                 };
                 after = Some((last_active, session));
@@ -196,6 +231,9 @@ pub(crate) async fn discover_stale_session_extractions(
             state.session_memory_wakeup.notify_one();
         }
         match slice {
+            Ok(Ok(true)) if deferred => {
+                return Err("some memory discovery candidates could not be confirmed".into());
+            }
             Ok(Ok(true)) => return Ok(()),
             Ok(Ok(false)) => {}
             Ok(Err(error)) => return Err(error),
@@ -330,6 +368,7 @@ pub(crate) async fn drive_session_memory_work(
                     head: head.clone(),
                     next_batch: 0,
                     partial_snapshot: None,
+                    source_fingerprint: None,
                 },
                 session_facts: facts,
             };
@@ -344,33 +383,79 @@ pub(crate) async fn drive_session_memory_work(
                 .await?;
             current_claim.work = store.load_claim_work(&claim).await?;
         }
-        if let Some(value) = current_claim.work.active_request.as_ref() {
-            let request: crate::session_memory::ExtractionRequest =
+        if current_claim.work.active_request.is_some() {
+            let value = current_claim
+                .work
+                .active_request
+                .as_ref()
+                .ok_or("missing extraction source")?;
+            let mut request: crate::session_memory::ExtractionRequest =
                 serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
+            if request.canonical.head.key.isolation_domain != "server"
+                || request.canonical.head.key.branch_id != "main"
+                || request.canonical.head.key.owner_user_id != user
+                || request.canonical.head.key.session_id != session
+                || request.session_id() != Some(session)
+                || Some(request.canonical.head.cursor.completed_turn) != request.turn_number()
+            {
+                return Err("canonical memory input scope mismatch".into());
+            }
+            // This is the read the extractor already required; retaining its
+            // result avoids a second Memoria request before the first batch.
+            let initial_snapshot = if current_claim.work.prepared_working.is_none() {
+                let port = DurableMemoriaPort {
+                    inner: Arc::new(client.clone()),
+                    store: store.clone(),
+                    claim: current_claim.clone(),
+                };
+                let (work, snapshot) = tokio::time::timeout(
+                    crate::session_memory::service::CURRENT_SNAPSHOT_READ_TIMEOUT,
+                    port.read_extraction_source(),
+                )
+                .await
+                .map_err(|_| "memory snapshot read timed out")??;
+                request.canonical.source_fingerprint = work
+                    .active_request
+                    .as_ref()
+                    .and_then(|value| value.pointer("/canonical/source_fingerprint"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                current_claim.work = work;
+                snapshot
+            } else {
+                None
+            };
             use astra_services::session_context_coordinator::{
                 DatabaseSessionContextCoordinator, SessionContextCoordinator,
             };
             let source = &request.canonical;
-            if source.head.key.isolation_domain != "server"
-                || source.head.key.branch_id != "main"
-                || source.head.key.owner_user_id != user
-                || source.head.key.session_id != session
-                || request.session_id() != Some(session)
-                || Some(source.head.cursor.completed_turn) != request.turn_number()
-            {
-                return Err("canonical memory input scope mismatch".into());
-            }
             let coordinator = DatabaseSessionContextCoordinator::new(
                 state
                     .shared_pool
                     .clone()
                     .ok_or("missing canonical context pool")?,
             );
-            let messages = coordinator
-                .materialize(&source.head)
-                .await
-                .map_err(|error| error.to_string())?
-                .messages;
+            let base = current_claim.work.completed_source.as_ref().filter(|base| {
+                source.source_fingerprint.as_ref() == Some(&base.snapshot_fingerprint)
+                    && Some(base.head.cursor.completed_turn) == current_claim.work.completed_turn
+                    && base.head.key == source.head.key
+                    && base.head.cursor.compaction_generation
+                        == source.head.cursor.compaction_generation
+                    && base.head.cursor.conversation_seq < source.head.cursor.conversation_seq
+            });
+            let messages = if let Some(base) = base {
+                coordinator
+                    .materialize_append_after(&source.head, &base.head)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or("canonical memory baseline diverged")?
+            } else {
+                coordinator
+                    .materialize(&source.head)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .messages
+            };
             let service = state
                 .matrix_cloud_runtime
                 .as_ref()
@@ -378,7 +463,7 @@ pub(crate) async fn drive_session_memory_work(
                 .ok_or("memory extraction owner is unavailable")?;
             return service
                 .scoped_to_session(user, session)?
-                .run_durable_claim(current_claim, messages)
+                .run_durable_claim(current_claim, messages, initial_snapshot)
                 .await;
         }
         if !current_claim.work.finalize_requested {

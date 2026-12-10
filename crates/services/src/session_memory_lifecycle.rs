@@ -9,6 +9,7 @@ use astra_core::SharedPool;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sqlx::{Connection, MySql, Row, Transaction, mysql::MySqlRow, types::Json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -29,6 +30,8 @@ pub struct SessionMemoryWork {
     pub latest_fingerprint: Option<String>,
     pub completed_fingerprint: Option<String>,
     pub completed_turn: Option<u32>,
+    /// Canonical head and immutable snapshot already incorporated by extraction.
+    pub completed_source: Option<CompletedMemorySource>,
     pub active_request: Option<Value>,
     pub active_fingerprint: Option<String>,
     /// Frozen before HTTP dispatch so crash recovery never synthesizes a
@@ -48,6 +51,16 @@ pub struct SessionMemoryWork {
     pub consolidation_complete: bool,
     pub optional_complete: bool,
     pub last_report: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletedMemorySource {
+    pub head: astra_turn_types::SessionContextHeadV1,
+    pub snapshot_fingerprint: String,
+}
+
+pub fn memory_snapshot_fingerprint(id: &str, content: &str) -> String {
+    format!("{id}:{:x}", Sha256::digest(content.as_bytes()))
 }
 
 impl SessionMemoryWork {
@@ -287,6 +300,66 @@ impl SessionMemoryLifecycleStore {
             |work| Box::pin(async move { Ok(work.clone()) }),
         )
         .await
+    }
+
+    /// Capture the Memoria snapshot used by this generation under its existing
+    /// claim. A changed source invalidates an unfinished derived checkpoint.
+    pub async fn capture_extraction_source(
+        &self,
+        claim: &SessionMemoryWorkClaim,
+        fingerprint: String,
+        memory_id: Option<String>,
+    ) -> Result<SessionMemoryWork, String> {
+        let (valid, work) = self
+            .with_fenced_state(
+                &claim.user_id,
+                &claim.session_id,
+                Some(&claim.token),
+                false,
+                move |work| {
+                    Box::pin(async move {
+                        if work.prepared_working.is_none() {
+                            if let Some(source) = work
+                                .active_request
+                                .as_mut()
+                                .and_then(|request| request.get_mut("canonical"))
+                                .and_then(Value::as_object_mut)
+                            {
+                                let recorded =
+                                    source.get("source_fingerprint").and_then(Value::as_str);
+                                let next = source
+                                    .get("next_batch")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                if recorded.is_some_and(|recorded| recorded != fingerprint)
+                                    || (recorded.is_none() && next > 0)
+                                {
+                                    source.insert("next_batch".into(), Value::from(0));
+                                    source.remove("partial_snapshot");
+                                    source.remove("source_fingerprint");
+                                    work.working_memory_id = memory_id;
+                                    return Ok((false, work.clone()));
+                                }
+                                if recorded.is_none() {
+                                    source.insert(
+                                        "source_fingerprint".into(),
+                                        Value::from(fingerprint),
+                                    );
+                                }
+                            }
+                            work.working_memory_id = memory_id;
+                        }
+                        Ok((true, work.clone()))
+                    })
+                },
+            )
+            .await?;
+        if !valid {
+            return Err(
+                "session memory changed during extraction; retry from canonical context".into(),
+            );
+        }
+        Ok(work)
     }
 
     /// Advance only after the current batch is durably reflected in working
@@ -598,6 +671,42 @@ impl SessionMemoryLifecycleStore {
         self.finish_claim(claim, false, success, move |work| {
             Box::pin(async move {
                 if success {
+                    let canonical = work
+                        .active_request
+                        .as_ref()
+                        .and_then(|value| value.get("canonical"));
+                    let head = canonical
+                        .and_then(|value| value.get("head"))
+                        .map(|value| {
+                            serde_json::from_value::<astra_turn_types::SessionContextHeadV1>(
+                                value.clone(),
+                            )
+                        })
+                        .transpose()
+                        .map_err(|error| error.to_string())?;
+                    let snapshot_fingerprint = work
+                        .prepared_working
+                        .as_ref()
+                        .and_then(|prepared| prepared.get("content"))
+                        .and_then(Value::as_str)
+                        .zip(work.working_memory_id.as_deref())
+                        .map(|(content, id)| memory_snapshot_fingerprint(id, content))
+                        .or_else(|| {
+                            canonical
+                                .and_then(|value| value.get("source_fingerprint"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        });
+                    work.completed_source =
+                        head.zip(snapshot_fingerprint)
+                            .and_then(|(head, snapshot_fingerprint)| {
+                                (!snapshot_fingerprint.is_empty()).then_some(
+                                    CompletedMemorySource {
+                                        head,
+                                        snapshot_fingerprint,
+                                    },
+                                )
+                            });
                     work.completed_fingerprint = work.active_fingerprint.take();
                     work.completed_turn = Some(turn);
                     work.active_request = None;

@@ -21,6 +21,7 @@ pub const SESSION_MEMORY_PREFIX: &str = "[@session/active]";
 pub const SESSION_MEMORY_MEMORIA_TYPE: &str = "working";
 const SESSION_MEMORY_SCHEMA_VERSION: u16 = 2;
 const CURRENT_SESSION_MEMORY_RETRIEVE_TOP_K: usize = 64;
+const STALE_SNAPSHOT_CLEANUP_PAGE_SIZE: usize = 16;
 const LOCAL_SESSION_MEMORY_METADATA_FILE: &str = "session-memory.meta.json";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -598,9 +599,13 @@ fn session_memory_extraction_messages(messages: &[Value]) -> Vec<Value> {
 
 /// Read bounded batches from the canonical conversation without copying it
 /// into the durable work record.
-pub(crate) fn durable_extraction_batches(messages: &[Value]) -> Vec<Vec<Value>> {
-    astra_turn_core::cloud_session_memory_extract::extraction_batches(
+pub(crate) fn durable_extraction_batches(
+    messages: &[Value],
+    first_batch: usize,
+) -> Vec<Vec<Value>> {
+    astra_turn_core::cloud_session_memory_extract::extraction_batches_from(
         &session_memory_extraction_messages(messages),
+        first_batch,
     )
 }
 
@@ -646,6 +651,15 @@ pub(crate) async fn load_current_session_memory_snapshot(
     memoria: &dyn MemoriaPort,
     session_id: &str,
 ) -> Result<Option<SessionMemorySnapshot>, astra_memoria::MemoriaOperationError> {
+    Ok(load_current_session_memory_source(memoria, session_id)
+        .await?
+        .map(|(_, snapshot)| snapshot))
+}
+
+pub(crate) async fn load_current_session_memory_source(
+    memoria: &dyn MemoriaPort,
+    session_id: &str,
+) -> Result<Option<(MemoriaMemory, SessionMemorySnapshot)>, astra_memoria::MemoriaOperationError> {
     let session_id = session_id.trim();
     if session_id.is_empty() {
         return Ok(None);
@@ -663,7 +677,7 @@ pub(crate) async fn load_current_session_memory_snapshot(
         .await
     {
         Ok(memories) => Ok(select_latest_session_memory_snapshot(&memories, session_id)
-            .map(|(_, snapshot)| snapshot)),
+            .map(|(memory, snapshot)| (memory.clone(), snapshot))),
         Err(error @ astra_memoria::MemoriaOperationError::Disabled(_)) => Err(error),
         Err(error @ astra_memoria::MemoriaOperationError::AuthorityUnavailable(_)) => {
             tracing::warn!(session_id, error = %error, "session memory admission check unavailable");
@@ -1103,6 +1117,28 @@ async fn store_session_memory(
     content: &str,
 ) -> Result<StoredSessionMemory, StoreSessionMemoryFailure> {
     let encoded = encode_session_memory(session_id, turn_number, session_facts, content);
+    // Reuse cleanup's first scoped read to verify that the memory merged into
+    // the extraction was not removed or corrected while it was running.
+    let mut memories = tokio::time::timeout(
+        Duration::from_secs(3),
+        retrieve_prior_session_memory_page(
+            memoria,
+            session_id,
+            CURRENT_SESSION_MEMORY_RETRIEVE_TOP_K,
+        ),
+    )
+    .await
+    .map_err(|_| StoreSessionMemoryFailure {
+        reason: SessionMemoryExtractionErrorReason::SnapshotReadFailed,
+        detail: Some("Current session memory could not be confirmed".into()),
+    })?
+    .map_err(|_| StoreSessionMemoryFailure {
+        reason: SessionMemoryExtractionErrorReason::SnapshotReadFailed,
+        detail: Some("Current session memory changed or could not be confirmed".into()),
+    })?;
+    // Cleanup uses smaller pages to bound delete work per iteration.
+    memories.truncate(STALE_SNAPSHOT_CLEANUP_PAGE_SIZE);
+    let mut prior = Some(memories);
     let mut last_detail = None;
 
     for attempt in 1..=2 {
@@ -1132,7 +1168,13 @@ async fn store_session_memory(
             Ok(Ok(memory_id)) => {
                 let cleanup_error_reason = tokio::time::timeout(
                     STALE_SNAPSHOT_CLEANUP_TIMEOUT,
-                    cleanup_prior_session_memory_entries(memoria, session_id, &memory_id, &encoded),
+                    cleanup_prior_session_memory_entries(
+                        memoria,
+                        session_id,
+                        &memory_id,
+                        &encoded,
+                        prior.take(),
+                    ),
                 )
                 .await
                 .map_or(
@@ -1175,20 +1217,30 @@ async fn cleanup_prior_session_memory_entries(
     session_id: &str,
     current_memory_id: &str,
     current_encoded: &str,
+    mut prior: Option<Vec<MemoriaMemory>>,
 ) -> Result<(), SessionMemoryExtractionErrorReason> {
     // The new snapshot is already durable. Cleanup is deliberately
     // best-effort: duplicate stale snapshots are safe because readers select
     // the highest `updated_turn`; deleting the only valid snapshot is not.
     // Loop until no stale decodable entries remain, with a cap for backends
     // whose delete endpoint silently does nothing.
-    const PAGE_SIZE: usize = 16;
     const MAX_PAGES: usize = 8;
     let current_turn = decode_session_memory_snapshot(current_encoded, session_id)
         .map(|snapshot| snapshot.updated_turn)
         .ok_or(SessionMemoryExtractionErrorReason::WriteFailed)?;
     let mut seen_memory_ids = std::collections::HashSet::new();
     for _ in 0..MAX_PAGES {
-        let memories = retrieve_prior_session_memory_page(memoria, session_id, PAGE_SIZE).await?;
+        let memories = match prior.take() {
+            Some(memories) => memories,
+            None => {
+                retrieve_prior_session_memory_page(
+                    memoria,
+                    session_id,
+                    STALE_SNAPSHOT_CLEANUP_PAGE_SIZE,
+                )
+                .await?
+            }
+        };
 
         let stale_candidates: Vec<&MemoriaMemory> = memories
             .iter()
@@ -1232,7 +1284,9 @@ async fn cleanup_prior_session_memory_entries(
                 .map_err(|_| SessionMemoryExtractionErrorReason::PurgeFailed)?;
         }
     }
-    let remaining = retrieve_prior_session_memory_page(memoria, session_id, PAGE_SIZE).await?;
+    let remaining =
+        retrieve_prior_session_memory_page(memoria, session_id, STALE_SNAPSHOT_CLEANUP_PAGE_SIZE)
+            .await?;
     if !remaining
         .iter()
         .filter(|memory| {
@@ -1251,7 +1305,7 @@ async fn cleanup_prior_session_memory_entries(
     }
     tracing::warn!(
         session_id = %session_id,
-        page_size = PAGE_SIZE,
+        page_size = STALE_SNAPSHOT_CLEANUP_PAGE_SIZE,
         max_pages = MAX_PAGES,
         unique_candidates = seen_memory_ids.len(),
         "session memory purge hit page cap before exhausting prior entries"
@@ -1328,12 +1382,51 @@ mod tests {
         requested_top_k: Mutex<Vec<usize>>,
     }
 
-    struct PendingMemoria;
+    struct PendingCleanupMemoria;
+    struct PendingReadMemoria;
 
     struct PendingStoreMemoria;
 
     #[async_trait::async_trait]
-    impl MemoriaPort for PendingMemoria {
+    impl MemoriaPort for PendingCleanupMemoria {
+        async fn retrieve_ext(
+            &self,
+            _query: &str,
+            session_id: Option<&str>,
+            _top_k: usize,
+            _filter_session: bool,
+        ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
+            let session_id = session_id.unwrap();
+            Ok(vec![MemoriaMemory {
+                memory_id: "stale".into(),
+                content: encode_session_memory_entry(session_id, "old"),
+                memory_type: SESSION_MEMORY_MEMORIA_TYPE.into(),
+                session_id: Some(session_id.into()),
+                ..Default::default()
+            }])
+        }
+
+        async fn store(
+            &self,
+            _content: &str,
+            _memory_type: &str,
+            _session_id: Option<&str>,
+            _trust_tier: Option<&str>,
+        ) -> Result<String, String> {
+            Ok(String::new())
+        }
+
+        async fn purge_working(&self, _session_id: &str) -> Result<u64, String> {
+            Ok(0)
+        }
+
+        async fn delete(&self, _memory_id: &str) -> Result<(), String> {
+            std::future::pending().await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MemoriaPort for PendingReadMemoria {
         async fn retrieve_ext(
             &self,
             _query: &str,
@@ -1351,7 +1444,7 @@ mod tests {
             _session_id: Option<&str>,
             _trust_tier: Option<&str>,
         ) -> Result<String, String> {
-            Ok(String::new())
+            panic!("an unconfirmed source must not be overwritten")
         }
 
         async fn purge_working(&self, _session_id: &str) -> Result<u64, String> {
@@ -2916,7 +3009,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn durable_snapshot_success_does_not_wait_for_stale_cleanup() {
-        let memoria = Arc::new(PendingMemoria) as Arc<dyn MemoriaPort>;
+        let memoria = Arc::new(PendingCleanupMemoria) as Arc<dyn MemoriaPort>;
         let artifacts = run_extraction(
             &memoria,
             &test_scope("sess-hung-cleanup"),
@@ -2942,6 +3035,31 @@ mod tests {
             ),
             _ => panic!("expected model-backed snapshot with bounded cleanup"),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unconfirmed_source_is_not_overwritten() {
+        let memoria = Arc::new(PendingReadMemoria) as Arc<dyn MemoriaPort>;
+        let result = run_extraction(
+            &memoria,
+            &test_scope("sess-unconfirmed"),
+            &sample_messages(),
+            1,
+            "",
+            &SessionFacts::default(),
+            &successful_selector(),
+            Duration::from_secs(3),
+            512,
+            ExtractionTarget::Publish,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            ExtractionArtifacts::PersistFailed {
+                error_reason: SessionMemoryExtractionErrorReason::SnapshotReadFailed,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
@@ -3049,6 +3167,7 @@ mod tests {
             "sess-race",
             "writer-a-turn-3",
             &current,
+            None,
         )
         .await;
 
@@ -3679,7 +3798,7 @@ review uncommitted changes
             messages.push(json!({"role":"assistant", "content":"Done."}));
         }
 
-        let batches = durable_extraction_batches(&messages);
+        let batches = durable_extraction_batches(&messages, 0);
         assert_eq!(batches.len(), 1);
         let recovered = session_memory_extraction_messages(&batches[0]);
         let prompt =
@@ -3704,7 +3823,7 @@ review uncommitted changes
         }));
         messages.push(json!({"role":"user", "content":"Correction: keep the new behavior"}));
 
-        let batches = durable_extraction_batches(&messages);
+        let batches = durable_extraction_batches(&messages, 0);
         assert!(batches.len() > 1);
         let last = astra_turn_core::cloud_session_memory_extract::build_extraction_prompt(
             "",

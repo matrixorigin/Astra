@@ -83,7 +83,7 @@ pub(crate) async fn finalize_session_with_budget(
 
 /// Hand the previous session to the existing memory owner when the user
 /// switches sessions. This is not a per-turn operation or a session close.
-pub(crate) async fn handoff_memory_before_session_switch(
+pub(crate) fn handoff_memory_before_session_switch(
     state: &SessionState,
     api: &astra_thin_client::ThinClient,
     profile: Option<&str>,
@@ -96,51 +96,54 @@ pub(crate) async fn handoff_memory_before_session_switch(
     {
         return None;
     }
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
-        let port = match &state.session_memory_port {
-            Some(port) => port.clone(),
-            None => {
-                let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
-                if crate::cli::session::session_runtime::capture_presented_auth(profile, &owner)
-                    .is_none()
-                {
-                    return state
-                        .ingestion_user_id
-                        .as_ref()
-                        .map(|_| Err("the selected account could not be confirmed".into()));
+    let port = state.session_memory_port.clone();
+    let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+    let auth = port
+        .is_none()
+        .then(|| crate::cli::session::session_runtime::capture_presented_auth(profile, &owner))
+        .flatten();
+    if port.is_none() && auth.is_none() {
+        return (state.ingestion_user_id.is_some() || state.server_resume_attachment.is_some()).then(|| {
+            "Previous session memory handoff was not attempted: the selected account could not be confirmed. Resume that session to retry.".into()
+        });
+    }
+    let session_id = session_id.to_owned();
+    let user_id = state.ingestion_user_id.clone();
+    let facts = shutdown_session_facts(state);
+    let api = api.clone();
+    tokio::spawn(async move {
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let port = match port {
+                Some(port) => port,
+                None => {
+                    crate::cli::session::session_startup::session_memory_port_for_captured_auth(
+                        api,
+                        auth.ok_or("the selected account could not be confirmed")?,
+                        user_id,
+                    )
+                    .await?
                 }
-                match crate::cli::session::session_startup::build_cli_session_memory_port(
-                    api,
-                    profile,
-                    state.ingestion_user_id.as_deref(),
-                )
-                .await
-                {
-                    Some(port) => port,
-                    None => return Some(Err("the selected account could not be confirmed".into())),
-                }
-            }
-        };
-        Some(
+            };
             astra_runtime::turn::cloud::session_end_governance::run_session_end_governance(
-                &shutdown_session_facts(state),
-                session_id,
+                &facts,
+                &session_id,
                 port.as_ref(),
             )
-            .await,
-        )
-    })
-    .await;
-    match result {
-        Ok(Some(Ok(report))) if report.scheduled => {
-            Some("Previous session memory is being prepared in the background.".into())
+            .await
+            .map(|_| ())
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%session_id, %error, "session memory handoff was not confirmed")
+            }
+            Err(_) => {
+                tracing::warn!(%session_id, "session memory handoff timed out with an unknown outcome")
+            }
         }
-        Ok(Some(Ok(_))) | Ok(None) => None,
-        Ok(Some(Err(error))) => Some(format!(
-            "Previous session memory handoff was not confirmed: {error}. Resume that session to retry."
-        )),
-        Err(_) => Some("Previous session memory handoff timed out; its outcome is unknown. Resume that session to retry.".into()),
-    }
+    });
+    Some("Previous session memory handoff started in the background; its outcome is not yet confirmed.".into())
 }
 
 /// The canonical finalizer's owned input. Login can supervise this work without
@@ -526,7 +529,6 @@ mod tests {
             Some("unavailable-profile"),
             "new-session",
         )
-        .await
         .expect("a bound session must report an unconfirmed handoff");
         assert!(
             notice.contains("account could not be confirmed"),
@@ -542,7 +544,6 @@ mod tests {
                 Some("unavailable-profile"),
                 "new-session",
             )
-            .await
             .is_none(),
             "an unbound local session has no remote memory handoff"
         );

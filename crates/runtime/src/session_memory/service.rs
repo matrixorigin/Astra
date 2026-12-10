@@ -180,6 +180,7 @@ impl MemoryExtractionService {
         self: Arc<Self>,
         mut claim: astra_services::session_memory_lifecycle::SessionMemoryWorkClaim,
         canonical_messages: Vec<Value>,
+        initial_snapshot: Option<super::runner::SessionMemorySnapshot>,
     ) -> Result<(), String> {
         let store = self
             .durable_store
@@ -200,14 +201,17 @@ impl MemoryExtractionService {
         {
             return Err("memory extraction Session scope mismatch".into());
         }
-        let batches = super::runner::durable_extraction_batches(&canonical_messages);
         let start = request.canonical.next_batch as usize;
-        if start >= batches.len() {
+        let batches = super::runner::durable_extraction_batches(&canonical_messages, start);
+        if batches.is_empty() {
             return Err("canonical memory batch is outside its source".into());
         }
         let turn = request.turn_number().ok_or("missing extraction turn")?;
-        let total = batches.len();
-        for (index, messages) in batches.into_iter().enumerate().skip(start) {
+        let total = start
+            .checked_add(batches.len())
+            .ok_or("memory batch overflow")?;
+        for (offset, messages) in batches.into_iter().enumerate() {
+            let index = start + offset;
             let batch = u32::try_from(index).map_err(|_| "memory batch overflow")?;
             let final_batch = index + 1 == total;
             let partial_snapshot = claim
@@ -245,6 +249,7 @@ impl MemoryExtractionService {
                             messages,
                             request.session_facts.clone(),
                             partial_snapshot.as_deref(),
+                            partial_snapshot.is_none().then(|| initial_snapshot.clone()),
                             !final_batch,
                         )
                         .await)
@@ -322,6 +327,7 @@ impl MemoryExtractionService {
         messages: Vec<Value>,
         session_facts: astra_turn_types::session_facts::SessionFacts,
         partial_snapshot: Option<&str>,
+        initial_snapshot: Option<Option<super::runner::SessionMemorySnapshot>>,
         checkpoint_only: bool,
     ) -> BatchOutcome {
         // This lightweight admission task must not load snapshots, resolve a
@@ -382,6 +388,8 @@ impl MemoryExtractionService {
                 Ok(false) => Err("memory read authority is unavailable".into()),
                 Err(error) => Err(error),
             }
+        } else if let Some(snapshot) = initial_snapshot {
+            Ok(snapshot)
         } else {
             self.load_current_memory_with_freshness(&session_id, CURRENT_SNAPSHOT_READ_TIMEOUT)
                 .await
@@ -930,6 +938,7 @@ mod tests {
                         ],
                         Default::default(),
                         None,
+                        None,
                         false,
                     )
                     .await,
@@ -1000,6 +1009,7 @@ mod tests {
                     scope,
                     vec![serde_json::json!({"role":"user", "content":"Prefer concise responses"})],
                     Default::default(),
+                    None,
                     None,
                     false,
                 )

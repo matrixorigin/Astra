@@ -65,8 +65,10 @@ stale active Sessions, scanning in pages of at most 32 and submitting at most
 two per bounded slice to the existing work owner. Discovery continues from its
 last processed candidate, releasing its shared quota between slices. It respects
 the synchronized automatic-memory preference and a Session's explicit creation
-opt-out, and requires current read and write authority for each Session, since
-extraction merges the previous snapshot. Discovered sessions use the same
+opt-out. It verifies provider scope before queueing; if memory authority is
+temporarily unavailable, the existing worker rechecks read and write grants
+before it loads Context or calls Memoria. An explicit denial is not queued.
+Discovered sessions use the same
 consolidation path as handoff; once consolidation succeeds, its episode remains
 available independently of temporary working memory. Discovery retains the
 current snapshot of a resumable Session; an explicit close can clean it up,
@@ -74,6 +76,8 @@ even if the backend has already expired it. Write-only grants still
 allow explicit memory saves. Once submitted, work is durable and retried.
 Discovery is process-local; after a server restart a later Session creation
 can discover any still-unsubmitted work from its canonical context.
+Transient database and scope-check failures are retried within the discovery
+task; if they persist, a later creation or handoff is still needed.
 When no deployment Offering is eligible or configured, automatic extraction uses
 the owner's personal default model, revalidating that exact Offering through
 the normal model service before inference. A memory grant never authorizes deployment
@@ -94,9 +98,11 @@ extraction includes the latest bounded summary as fallible evidence; later
 user corrections take precedence. Narrative items are bounded before storage.
 CLI exit and switching to a different Session hand off through
 `POST /sessions/{session_id}/memory/finalize` using the selected profile's
-fresh access token. A queued handoff preserves the resumable Session and does
-not mean that memory has already been stored. Failure is reported and does not
-prevent the switch or trigger a client-side purge. A previously bound
+fresh access token. A switch starts the request in the background and reports
+that its outcome is not yet confirmed; it does not wait for the memory service.
+A queued handoff preserves the resumable Session and does not mean that memory
+has already been stored. Background failures are logged and do not trigger a
+client-side purge. A previously bound
 account is retained when startup identity discovery is unavailable. Explicit
 session close enqueues the same maintenance within the canonical close transaction.
 The CLI's automatic-memory preference controls CLI-initiated background
@@ -191,7 +197,14 @@ the conversation. Long user input is processed in bounded chronological batches
 with overlapping boundary context. Intermediate, sanitized narrative is kept in
 the existing work record; only a fully processed head is published to Memoria.
 The completed-turn watermark advances after all batches finish and any changed
-snapshot is published. A retry continues from the last confirmed batch. This intentionally trades
+snapshot is published. The settled Context head and the exact working-snapshot
+fingerprint form the baseline for the next extraction. When both still match,
+the coordinator validates and reads only the appended canonical Context;
+compaction or a changed snapshot requires a full read. A retry continues from
+the last confirmed batch, but discards its partial result if its input snapshot
+was deleted or corrected. Memoria does not provide an atomic conditional write
+against that input, so deletion concurrent with the final write can still race
+the last check. This intentionally trades
 per-turn long-term-memory freshness for fewer writes and model calls. Runtime-only
 per-turn facts are not checkpointed separately for memory; extraction derives
 content from the committed conversation and turn coordinate. No in-process

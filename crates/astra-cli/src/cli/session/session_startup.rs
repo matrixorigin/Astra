@@ -346,6 +346,19 @@ struct CliSessionMemoryMemoriaPort {
 }
 
 impl CliSessionMemoryMemoriaPort {
+    fn with_auth(
+        api: astra_thin_client::ThinClient,
+        auth: Option<session_runtime::AdmittedAuth>,
+        astra_user_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            api,
+            auth,
+            astra_user_id: astra_user_id.into(),
+            working_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
     async fn new(
         api: astra_thin_client::ThinClient,
         profile: Option<&str>,
@@ -370,12 +383,7 @@ impl CliSessionMemoryMemoriaPort {
         } else {
             None
         };
-        Self {
-            api,
-            auth,
-            astra_user_id: astra_user_id.into(),
-            working_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
-        }
+        Self::with_auth(api, auth, astra_user_id)
     }
 
     async fn fresh_token(&self) -> Result<String, String> {
@@ -692,6 +700,36 @@ pub(crate) async fn session_memory_port_for_authenticated_user(
     user_id: &str,
 ) -> std::sync::Arc<dyn astra_runtime::turn::cloud::memoria_compact::MemoriaPort> {
     std::sync::Arc::new(CliSessionMemoryMemoriaPort::new(api.clone(), profile, user_id).await)
+}
+
+pub(crate) async fn session_memory_port_for_captured_auth(
+    api: astra_thin_client::ThinClient,
+    auth: session_runtime::AdmittedAuth,
+    bound_user_id: Option<String>,
+) -> Result<std::sync::Arc<dyn astra_runtime::turn::cloud::memoria_compact::MemoriaPort>, String> {
+    let user_id = match bound_user_id {
+        Some(user_id) => user_id,
+        None => {
+            let token = auth
+                .access_token(&api, None)
+                .await
+                .ok_or("the selected account could not be confirmed")?;
+            let body = api
+                .get_auth_me_text(&token)
+                .await
+                .map_err(crate::cli::cli_config::cli_utils::map_thin_err)?;
+            serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|value| value.get("user_id")?.as_str().map(str::to_owned))
+                .filter(|user_id| !user_id.trim().is_empty())
+                .ok_or("the selected account could not be confirmed")?
+        }
+    };
+    Ok(std::sync::Arc::new(CliSessionMemoryMemoriaPort::with_auth(
+        api,
+        Some(auth),
+        user_id,
+    )))
 }
 
 pub(crate) async fn complete_session_startup(
@@ -1817,6 +1855,7 @@ mod tests {
         write_profile_with_token("old-session");
         for status in [200, 503] {
             let server = MockServer::start().await;
+            let received = Arc::new(tokio::sync::Notify::new());
             Mock::given(method("POST"))
                 .and(path("/sessions"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1827,14 +1866,19 @@ mod tests {
                 .await;
             Mock::given(method("POST"))
                 .and(path("/sessions/old-session/memory/finalize"))
-                .respond_with(if status == 200 {
-                    ResponseTemplate::new(status).set_body_json(serde_json::json!({
-                        "accepted":true,"session_id":"old-session"
-                    }))
-                } else {
-                    ResponseTemplate::new(status).set_body_json(serde_json::json!({
-                        "detail":"temporarily unavailable"
-                    }))
+                .respond_with({
+                    let received = Arc::clone(&received);
+                    move |_request: &wiremock::Request| {
+                        received.notify_one();
+                        let body = if status == 200 {
+                            serde_json::json!({"accepted":true,"session_id":"old-session"})
+                        } else {
+                            serde_json::json!({"detail":"temporarily unavailable"})
+                        };
+                        ResponseTemplate::new(status)
+                            .set_delay(std::time::Duration::from_millis(900))
+                            .set_body_json(body)
+                    }
                 })
                 .expect(1)
                 .mount(&server)
@@ -1856,7 +1900,6 @@ mod tests {
                     None,
                     "new-session"
                 )
-                .await
                 .is_none()
             );
             state.auto_memory_enabled = true;
@@ -1867,25 +1910,27 @@ mod tests {
                     None,
                     "old-session"
                 )
-                .await
                 .is_none()
             );
-            let (session, notice) = crate::cli::slash::slash_state::start_fresh_session(
-                &api,
-                None,
-                "test-token",
-                &mut state,
+            let (session, notice) = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                crate::cli::slash::slash_state::start_fresh_session(
+                    &api,
+                    None,
+                    "test-token",
+                    &mut state,
+                ),
             )
             .await
+            .expect("the switch must not wait for optional memory handoff")
             .unwrap();
             assert_eq!(session, "new-session");
             assert_eq!(state.session_id.as_deref(), Some("new-session"));
             let notice = notice.unwrap();
-            assert!(notice.contains(if status == 200 {
-                "being prepared"
-            } else {
-                "not confirmed"
-            }));
+            assert!(notice.contains("outcome is not yet confirmed"));
+            tokio::time::timeout(std::time::Duration::from_secs(5), received.notified())
+                .await
+                .expect("handoff request should continue in the background");
             server.verify().await;
         }
     }

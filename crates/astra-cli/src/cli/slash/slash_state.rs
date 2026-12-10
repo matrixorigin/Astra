@@ -81,8 +81,7 @@ pub(crate) async fn start_fresh_session(
         api,
         profile,
         &session_id,
-    )
-    .await;
+    );
     state.prepare_for_session_rebind().await;
     state.reset_for_new_session();
     if let Some(choice) = preferred {

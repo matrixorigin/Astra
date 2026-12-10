@@ -19,6 +19,9 @@ pub struct CanonicalExtraction {
     pub next_batch: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partial_snapshot: Option<String>,
+    /// Fingerprint of the authoritative working snapshot used by this extraction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_fingerprint: Option<String>,
 }
 
 impl ExtractionRequest {

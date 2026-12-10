@@ -328,6 +328,66 @@ async fn fixture() -> Fixture {
 async fn retry_now(f: &Fixture) {
     sqlx::query("UPDATE agent_session_memory_work SET next_attempt_at = NOW(6) WHERE user_id = ? AND session_id = ?").bind(&f.user).bind(&f.session).execute(f.pool.get()).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn extraction_revalidates_deleted_and_corrected_memory() {
+    for (delete, checkpoint) in [(true, false), (false, false), (true, true), (false, true)] {
+        let f = fixture().await;
+        f.store
+            .publish(
+                &f.user,
+                &f.session,
+                json!({"session_facts":{"turn":4},"canonical":{"next_batch":0}}),
+                "generation-4".into(),
+            )
+            .await
+            .unwrap();
+        f.store
+            .request_extraction(&f.user, &f.session)
+            .await
+            .unwrap();
+        let claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
+        let mut port = DurableMemoriaPort {
+            inner: f.inner.clone(),
+            store: f.store.clone(),
+            claim,
+        };
+        port.retrieve_scoped_typed("session memory", &f.session, 16, &["working"])
+            .await
+            .unwrap();
+        if checkpoint {
+            port.claim.work = f
+                .store
+                .advance_extraction_batch(&port.claim, 0, Some("old partial".into()))
+                .await
+                .unwrap();
+        }
+        {
+            let mut backend = f.backend.lock().unwrap();
+            if delete {
+                backend.working_active = false;
+            } else {
+                let content = backend.snapshot["content"].as_str().unwrap();
+                backend.snapshot["content"] =
+                    json!(content.replace("Complete the final turn", "Corrected task"));
+            }
+        }
+        assert!(
+            port.retrieve_scoped_typed("session memory", &f.session, 16, &["working"])
+                .await
+                .is_err(),
+            "a changed source must invalidate its partial checkpoint"
+        );
+        let work = f.store.load_claim_work(&port.claim).await.unwrap();
+        let source = &work.active_request.unwrap()["canonical"];
+        assert_eq!(source["next_batch"], 0);
+        assert!(source.get("partial_snapshot").is_none());
+        assert!(source.get("source_fingerprint").is_none());
+        assert!(f.backend.lock().unwrap().writes.is_empty());
+    }
+}
+
 async fn close_session(f: &Fixture) {
     use astra_services::auth::{DatabaseSessionService, SessionService, SessionUpdateRequestData};
     DatabaseSessionService::new(MatrixOneSettings::from_env())
@@ -1095,6 +1155,25 @@ async fn new_session_consolidates_recent_open_session_without_closing_it() {
         .execute(f.pool.get())
         .await
         .unwrap();
+    // A temporarily unreadable authority must not discard discovery. The
+    // worker must retain the work but refuse inference until authority recovers.
+    let resolver = state.auth_service.memoria_credentials().unwrap();
+    let token_id = format!(
+        "{:x}",
+        Sha256::digest(
+            format!(
+                "memoria-binding\0{}\0{}",
+                resolver.provider.provider_id, user.user_id
+            )
+            .as_bytes()
+        )
+    );
+    sqlx::query("INSERT INTO auth_tokens (token_id,type,provider,encrypted_value,scope_user_id,metadata,is_active) VALUES (?, 'memoria_connection', 'memoria', 'invalid', ?, '{}', 1)")
+        .bind(&token_id)
+        .bind(&user.user_id)
+        .execute(f.pool.get())
+        .await
+        .unwrap();
     let app = crate::build_app(state.clone());
     let response = app
         .oneshot(
@@ -1124,6 +1203,22 @@ async fn new_session_consolidates_recent_open_session_without_closing_it() {
     )
     .await
     .expect("new session should schedule the previous canonical head");
+    let denied = crate::server::session_memory_runtime::drive_session_memory_work(
+        &state,
+        &f.store,
+        &user.user_id,
+        &source,
+    )
+    .await;
+    assert!(denied.is_err());
+    assert!(f.backend.lock().unwrap().extraction_prompts.is_empty());
+    sqlx::query("DELETE FROM auth_tokens WHERE token_id = ?")
+        .bind(&token_id)
+        .execute(f.pool.get())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE agent_session_memory_work SET next_attempt_at=NOW(6) WHERE user_id=? AND session_id=?")
+        .bind(&user.user_id).bind(&source).execute(f.pool.get()).await.unwrap();
     crate::server::session_memory_runtime::drive_session_memory_work(
         &state,
         &f.store,
@@ -1199,6 +1294,50 @@ async fn new_session_consolidates_recent_open_session_without_closing_it() {
             ),
         ),
     ));
+    // A user can delete the old snapshot while a partial extraction is
+    // waiting to retry. It must not be restored from the checkpoint.
+    let deleted = reqwest::Client::new()
+        .delete(format!(
+            "{}/v1/memories/working-final",
+            state.memoria_base_url
+        ))
+        .query(&[("branch", "main")])
+        .header("authorization", "Memoria-Owner fixture-deployment-key")
+        .header("x-user-id", &user.user_id)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    sqlx::query("UPDATE agent_session_memory_work SET next_attempt_at=NOW(6) WHERE user_id=? AND session_id=?")
+        .bind(&user.user_id).bind(&source).execute(f.pool.get()).await.unwrap();
+    let changed_source = crate::server::session_memory_runtime::drive_session_memory_work(
+        &state,
+        &f.store,
+        &user.user_id,
+        &source,
+    )
+    .await;
+    assert!(changed_source.is_err());
+    let work: sqlx::types::Json<SessionMemoryWork> = sqlx::query_scalar(
+        "SELECT state_json FROM agent_session_memory_work WHERE user_id=? AND session_id=?",
+    )
+    .bind(&user.user_id)
+    .bind(&source)
+    .fetch_one(f.pool.get())
+    .await
+    .unwrap();
+    let canonical = &work.0.active_request.as_ref().unwrap()["canonical"];
+    assert_eq!(canonical["next_batch"], 0);
+    assert!(canonical.get("partial_snapshot").is_none());
+    assert!(
+        !f.backend
+            .lock()
+            .unwrap()
+            .writes
+            .values()
+            .any(|value| value["memory_type"] == "working")
+    );
+
     sqlx::query("UPDATE agent_session_memory_work SET next_attempt_at=NOW(6) WHERE user_id=? AND session_id=?")
         .bind(&user.user_id).bind(&source).execute(f.pool.get()).await.unwrap();
     crate::server::session_memory_runtime::drive_session_memory_work(
@@ -1235,6 +1374,13 @@ async fn new_session_consolidates_recent_open_session_without_closing_it() {
             .contains("concise answers")
     );
     assert!(
+        !working[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Complete the final turn"),
+        "the removed source must not be republished from an old checkpoint"
+    );
+    assert!(
         backend.extraction_prompts.len() >= 4,
         "provider requests: {}, recorded invocations: {invocations:?}",
         backend.extraction_prompts.len()
@@ -1255,7 +1401,7 @@ async fn new_session_consolidates_recent_open_session_without_closing_it() {
             .iter()
             .filter(|prompt| prompt.contains("EARLY-PREFERENCE"))
             .count(),
-        1
+        2
     );
     assert!(
         !backend
@@ -1382,6 +1528,45 @@ async fn new_session_consolidates_recent_open_session_without_closing_it() {
         .await
         .unwrap();
     coordinator.release_writer(&lease).await.unwrap();
+    let new_head = coordinator.load_head(&key).await.unwrap().unwrap();
+    let suffix = coordinator
+        .materialize_append_after(&new_head, &head)
+        .await
+        .unwrap()
+        .expect("unchanged canonical history has an append-only suffix");
+    assert_eq!(
+        suffix,
+        vec![
+            json!({"role":"user", "content":"For future reviews, use detailed answers instead of concise answers."})
+        ]
+    );
+    let mut divergent = head.clone();
+    divergent.latest_manifest_root = "a".repeat(64);
+    divergent.cursor.canonical_root_hash = divergent.latest_manifest_root.clone();
+    assert!(
+        coordinator
+            .materialize_append_after(&new_head, &divergent)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut invalid_totals = head.clone();
+    invalid_totals.total_message_count += 1;
+    assert!(
+        coordinator
+            .materialize_append_after(&new_head, &invalid_totals)
+            .await
+            .is_err()
+    );
+    let mut different_generation = head.clone();
+    different_generation.cursor.compaction_generation += 1;
+    assert!(
+        coordinator
+            .materialize_append_after(&new_head, &different_generation)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let response = crate::build_app(state.clone())
         .oneshot(
             Request::builder()
@@ -1511,6 +1696,7 @@ async fn new_session_consolidates_recent_open_session_without_closing_it() {
         .expect("new committed turn should be scheduled again");
     assert_eq!(claim.work.completed_turn, Some(1));
     f.store.release(&claim, true).await.unwrap();
+    let prompts_before = f.backend.lock().unwrap().extraction_prompts.len();
     crate::server::session_memory_runtime::drive_session_memory_work(
         &state,
         &f.store,
@@ -1519,6 +1705,17 @@ async fn new_session_consolidates_recent_open_session_without_closing_it() {
     )
     .await
     .unwrap();
+    {
+        let backend = f.backend.lock().unwrap();
+        let added = &backend.extraction_prompts[prompts_before..];
+        assert_eq!(
+            added.len(),
+            1,
+            "an unchanged baseline only needs the new turn"
+        );
+        assert!(added[0].contains("use detailed answers"));
+        assert!(!added[0].contains("EARLY-PREFERENCE"));
+    }
     // The second extraction must incorporate the correction, not merely
     // advance its turn watermark.
     assert!(f.backend.lock().unwrap().writes.values().any(|value| {

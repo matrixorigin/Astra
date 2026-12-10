@@ -83,6 +83,11 @@ const USER_PART_OVERLAP: usize = 512;
 /// split rather than silently losing its middle; the latest canonical summary
 /// remains available in each prompt as attributed historical context.
 pub fn extraction_batches(messages: &[Value]) -> Vec<Vec<Value>> {
+    extraction_batches_from(messages, 0)
+}
+
+/// Skip already-settled batches without retaining their prompts on retry.
+pub fn extraction_batches_from(messages: &[Value], first_batch: usize) -> Vec<Vec<Value>> {
     let summary = messages
         .iter()
         .rev()
@@ -99,6 +104,7 @@ pub fn extraction_batches(messages: &[Value]) -> Vec<Vec<Value>> {
             .collect::<Vec<_>>()
     };
     let mut batches = Vec::new();
+    let mut batch_index = 0;
     let mut batch = new_batch();
     let mut used = summary_chars;
     let mut last_user: Option<Value> = None;
@@ -156,7 +162,10 @@ pub fn extraction_batches(messages: &[Value]) -> Vec<Vec<Value>> {
         for part in parts {
             let chars = role.len() + part.chars().count() + 5;
             if used.saturating_add(chars) > MAX_EXTRACTION_CHARS {
-                batches.push(batch);
+                if batch_index >= first_batch {
+                    batches.push(batch);
+                }
+                batch_index += 1;
                 batch = new_batch();
                 used = summary_chars;
                 if role == "assistant"
@@ -176,7 +185,7 @@ pub fn extraction_batches(messages: &[Value]) -> Vec<Vec<Value>> {
             used += chars;
         }
     }
-    if !batch.is_empty() || batches.is_empty() {
+    if (!batch.is_empty() || batch_index == 0) && batch_index >= first_batch {
         batches.push(batch);
     }
     batches
@@ -356,6 +365,19 @@ mod tests {
         ];
         let batches = extraction_batches(&messages);
         assert!(batches.len() > 1);
+        for first in [0, 1, batches.len() - 1, batches.len(), batches.len() + 1] {
+            assert_eq!(
+                extraction_batches_from(&messages, first),
+                batches.iter().skip(first).cloned().collect::<Vec<_>>()
+            );
+        }
+        let mut summarized = messages.clone();
+        summarized.insert(
+            0,
+            crate::cloud::history_summary::history_summary_message("Earlier context".into()),
+        );
+        let all = extraction_batches(&summarized);
+        assert_eq!(extraction_batches_from(&summarized, 1), all[1..]);
         let prompts: Vec<_> = batches
             .iter()
             .map(|batch| {

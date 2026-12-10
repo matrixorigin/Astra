@@ -589,7 +589,7 @@ impl UserScopedMemoriaPort {
 
     // Compound operations check independent grants against one fresh identity
     // and workspace resolution. No grant or transport is cached between calls.
-    async fn transport_for_operations(
+    pub(crate) async fn transport_for_operations(
         &self,
         operations: &[bool],
     ) -> Result<MemoriaToolTransport, MemoriaOperationError> {
