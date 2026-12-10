@@ -1849,7 +1849,9 @@ async fn fresh_access_token_result(
     let name = profile_name(profile, &creds);
     let profile_entry = creds.profiles.get(&name).ok_or(AccessMiss::NotLoggedIn)?;
     if profile_entry.refresh_pending {
-        return Err(legacy_pending_miss(name).await);
+        return Err(legacy_refresh_miss(name)
+            .await
+            .unwrap_or(AccessMiss::RefreshInProgress));
     }
     let access = profile_entry.access_token.clone();
     let has_refresh = profile_entry.refresh_token.is_some();
@@ -1907,33 +1909,28 @@ fn legacy_refresh_access_miss(error: SilentRefreshError) -> AccessMiss {
     }
 }
 
-async fn legacy_pending_miss(profile: String) -> AccessMiss {
+/// Inspect the existing rotation owner without waiting or starting a refresh.
+pub(crate) async fn legacy_refresh_miss(profile: String) -> Option<AccessMiss> {
     match credential_io(move || {
         let store = crate::cli::cli_config::cli_utils::credential_store();
         let Some(_rotation) = store
             .try_lock_refresh(&profile)
             .map_err(legacy_credential_error)?
         else {
-            return Ok(AccessMiss::RefreshInProgress);
+            return Ok(Some(AccessMiss::RefreshInProgress));
         };
         let credentials = store.try_load().map_err(legacy_credential_error)?;
-        Ok(
-            if credentials
-                .profiles
-                .get(&profile)
-                .is_some_and(|saved| saved.refresh_pending)
-            {
-                AccessMiss::ReauthenticationRequired
-            } else {
-                // A concurrent owner settled while this read was in flight.
-                AccessMiss::RefreshInProgress
-            },
-        )
+        Ok(credentials
+            .profiles
+            .get(&profile)
+            .is_some_and(|saved| saved.refresh_pending)
+            .then_some(AccessMiss::ReauthenticationRequired))
     })
     .await
     {
-        Ok(Ok(miss)) | Ok(Err(miss)) => miss,
-        Err(_) => AccessMiss::Unavailable,
+        Ok(Ok(miss)) => miss,
+        Ok(Err(miss)) => Some(miss),
+        Err(_) => Some(AccessMiss::Unavailable),
     }
 }
 
@@ -2004,7 +2001,9 @@ async fn owner_access_token_result(
         .ok_or(AccessMiss::AccountChanged)?;
     if expected.refresh_pending {
         drop(pair);
-        return Err(legacy_pending_miss(profile.to_owned()).await);
+        return Err(legacy_refresh_miss(profile.to_owned())
+            .await
+            .unwrap_or(AccessMiss::RefreshInProgress));
     }
     if let Some(token) = crate::cli::cli_config::cli_utils::bound_profile_access_token(expected)
         && !access_token_needs_refresh(token, chrono::Utc::now().timestamp())
@@ -2047,7 +2046,9 @@ async fn owner_access_token_result(
         .ok_or(AccessMiss::AccountChanged)?;
     if saved.refresh_pending {
         drop(pair);
-        return Err(legacy_pending_miss(profile.to_owned()).await);
+        return Err(legacy_refresh_miss(profile.to_owned())
+            .await
+            .unwrap_or(AccessMiss::RefreshInProgress));
     }
     (binding.matches_profile(profile)
         && saved.account_id.as_deref() == Some(account)

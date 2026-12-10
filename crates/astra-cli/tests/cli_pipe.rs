@@ -807,6 +807,55 @@ async fn doctor_does_not_use_legacy_credentials_replaced_during_health_check() {
 
 #[tokio::test]
 #[cfg(unix)]
+async fn doctor_distinguishes_in_flight_and_unconfirmed_legacy_refresh() {
+    use astra_credentials::{CredentialStore, Profile};
+
+    let root = tempfile::tempdir().unwrap();
+    let server = wiremock::MockServer::start().await;
+    let store = CredentialStore::with_path(root.path().join(".astra/credentials.json"));
+    store
+        .mutate(|file| {
+            file.profiles.insert(
+                "qa space".into(),
+                Profile {
+                    account_id: Some("legacy-account".into()),
+                    access_token: Some("old-access".into()),
+                    refresh_token: Some("old-refresh".into()),
+                    refresh_pending: true,
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+    mock_doctor_health(&server, 2).await;
+    let url = server.uri();
+    let args = ["--api-url", url.as_str(), "--profile", "qa space"];
+
+    let rotation = store.try_lock_refresh("qa space").unwrap().unwrap();
+    let text = doctor_output(root.path(), &args, None).await;
+    assert!(text.contains("Sign-in refresh is in progress"), "{text}");
+    assert!(!text.contains("sign in again"), "{text}");
+    drop(rotation);
+
+    let text = doctor_output(root.path(), &args, None).await;
+    assert!(
+        text.contains("The last sign-in refresh could not be confirmed"),
+        "{text}"
+    );
+    assert!(text.contains("--profile='qa space' login"), "{text}");
+    assert!(!text.contains("Try `astra"), "{text}");
+    server.verify().await;
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.url.path() == "/health")
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
 async fn doctor_guidance_recovers_legacy_credentials_on_the_selected_server() {
     use astra_credentials::{CredentialStore, Profile};
     use wiremock::{
@@ -923,7 +972,7 @@ async fn doctor_guidance_recovers_legacy_credentials_on_the_selected_server() {
             .is_empty()
     );
 
-    // A rejected refresh must not leave the user in a doctor/refresh loop.
+    // A rejected refresh has an unconfirmed outcome and must not be replayed.
     server.reset().await;
     store
         .mutate(|file| {
@@ -936,7 +985,7 @@ async fn doctor_guidance_recovers_legacy_credentials_on_the_selected_server() {
     Mock::given(method("GET"))
         .and(path("/auth/me"))
         .respond_with(ResponseTemplate::new(401))
-        .expect(2)
+        .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -956,7 +1005,19 @@ async fn doctor_guidance_recovers_legacy_credentials_on_the_selected_server() {
     let refresh = run_recovery_action(root.path(), &text, "refresh", &[], &[]).await;
     assert!(!refresh.status.success());
     let text = doctor_output(root.path(), &args, None).await;
-    assert!(text.contains("If refresh is rejected"), "{text}");
+    assert!(
+        text.contains("The last sign-in refresh could not be confirmed"),
+        "{text}"
+    );
+    assert!(!text.contains("If refresh is rejected"), "{text}");
+    let retry = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        isolated_cli(root.path()).args(args).arg("refresh").output(),
+    )
+    .await
+    .expect("refresh retry timed out")
+    .unwrap();
+    assert!(!retry.status.success());
     let login = run_recovery_action(
         root.path(),
         &text,
@@ -980,8 +1041,16 @@ async fn doctor_guidance_recovers_legacy_credentials_on_the_selected_server() {
             .is_empty()
     );
 
-    // An unavailable API does not establish that credentials were rejected.
+    // A separate sign-in with an unavailable API does not establish rejection.
     server.reset().await;
+    store
+        .mutate(|file| {
+            let profile = file.profiles.get_mut("qa space").unwrap();
+            profile.access_token = Some("fresh-access".into());
+            profile.refresh_token = Some("fresh-refresh".into());
+            profile.refresh_pending = false;
+        })
+        .unwrap();
     mock_doctor_health(&server, 1).await;
     Mock::given(method("GET"))
         .and(path("/auth/me"))

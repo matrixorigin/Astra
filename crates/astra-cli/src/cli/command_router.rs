@@ -5120,39 +5120,40 @@ fn print_doctor_status(result: Result<String, String>, issues: &mut Vec<String>)
     }
 }
 
-fn doctor_native_auth_issue(
+fn doctor_auth_issue(
     api: &astra_thin_client::ThinClient,
+    profile: Option<&str>,
     issue: astra_credentials::native::AccessMiss,
 ) -> String {
     use astra_credentials::native::AccessMiss;
     match issue {
         AccessMiss::NotLoggedIn => format!(
             "No usable saved sign-in. Run {} to sign in.",
-            doctor_auth_command(api, None, "login")
+            doctor_auth_command(api, profile, "login")
         ),
         AccessMiss::NetworkUnavailable => format!(
             "Could not reach the sign-in service. Retry {} when the connection is available.",
-            doctor_auth_command(api, None, "doctor")
+            doctor_auth_command(api, profile, "doctor")
         ),
         AccessMiss::ReauthenticationRequired => format!(
             "Sign-in needs to be renewed. Run {}.",
-            doctor_auth_command(api, None, "login")
+            doctor_auth_command(api, profile, "login")
         ),
         AccessMiss::RefreshInProgress => format!(
             "Sign-in refresh is in progress. Wait a moment, then retry {}.",
-            doctor_auth_command(api, None, "doctor")
+            doctor_auth_command(api, profile, "doctor")
         ),
         AccessMiss::CredentialBusy => format!(
             "Sign-in is temporarily busy. Wait a moment, then retry {}.",
-            doctor_auth_command(api, None, "doctor")
+            doctor_auth_command(api, profile, "doctor")
         ),
         AccessMiss::AccountChanged => format!(
             "Sign-in changed. Run {} again.",
-            doctor_auth_command(api, None, "doctor")
+            doctor_auth_command(api, profile, "doctor")
         ),
         AccessMiss::Unavailable => format!(
             "Could not use the saved sign-in. Retry {}.",
-            doctor_auth_command(api, None, "doctor")
+            doctor_auth_command(api, profile, "doctor")
         ),
     }
 }
@@ -5224,26 +5225,27 @@ async fn doctor_authentication(
         let binding = owner
             .native_binding
             .as_deref()
-            .ok_or_else(|| doctor_native_auth_issue(api, AccessMiss::AccountChanged))?;
+            .ok_or_else(|| doctor_auth_issue(api, None, AccessMiss::AccountChanged))?;
         // Inspect an existing rotation without waiting for its writer. If a
         // refresh is needed, carry the credential owner's typed result.
         match binding.sign_in_status().await {
             Ok(SignInStatus::RefreshInProgress) => {
-                return Err(doctor_native_auth_issue(api, AccessMiss::RefreshInProgress));
+                return Err(doctor_auth_issue(api, None, AccessMiss::RefreshInProgress));
             }
             Ok(SignInStatus::ReauthenticationRequired) => {
-                return Err(doctor_native_auth_issue(
+                return Err(doctor_auth_issue(
                     api,
+                    None,
                     AccessMiss::ReauthenticationRequired,
                 ));
             }
             Ok(SignInStatus::SignedIn) => {}
-            Err(error) => return Err(doctor_native_auth_issue(api, error)),
+            Err(error) => return Err(doctor_auth_issue(api, None, error)),
         }
         let token = binding
             .access_token()
             .await
-            .map_err(|error| doctor_native_auth_issue(api, error.access_miss()))?;
+            .map_err(|error| doctor_auth_issue(api, None, error.access_miss()))?;
         (
             token,
             format!(
@@ -5266,6 +5268,19 @@ async fn doctor_authentication(
                 "Sign-in changed. Run {} again.",
                 doctor_auth_command(api, login_profile, "doctor")
             ));
+        }
+        if token.is_none()
+            && owner.legacy_binding.is_some()
+            && let Some(profile) = owner.profile_name.as_ref()
+            && let Some(miss) = session_runtime::legacy_refresh_miss(profile.clone()).await
+        {
+            if miss == AccessMiss::ReauthenticationRequired {
+                return Err(format!(
+                    "The last sign-in refresh could not be confirmed. Run {} to sign in again.",
+                    doctor_auth_command(api, login_profile, "login")
+                ));
+            }
+            return Err(doctor_auth_issue(api, login_profile, miss));
         }
         let token = token.ok_or_else(|| {
             format!(
