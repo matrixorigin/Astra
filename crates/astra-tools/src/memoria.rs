@@ -2999,6 +2999,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn strict_recall_surfaces_current_listed_memory_through_tool() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/memories/retrieve"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[
+                {"memory_id":"old", "memory_type":"working", "content":"old", "user_id":"u", "session_id":"s"},
+                {"memory_id":"latest", "memory_type":"working", "content":"stale", "user_id":"u", "session_id":"s"}
+            ]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/memories"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[
+                {"memory_id":"other", "memory_type":"working", "content":"other", "user_id":"u", "session_id":"s"},
+                {"memory_id":"latest", "memory_type":"working", "content":"current", "user_id":"u", "session_id":"s"}
+            ]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let port = Arc::new(ToolTransportPort {
+            transport: astra_memoria::MemoriaToolTransport {
+                base_url: server.uri(),
+                credential: "scoped-key".into(),
+                owner_user_id: "u".into(),
+                owner_scoped_master: false,
+            },
+            admission: Arc::new(std::sync::Mutex::new(Vec::new())),
+            denied: None,
+            write_owner: None,
+            after_snapshot: None,
+        });
+        let gateway = MemoriaToolGateway::new(None, None).with_memoria_port(port);
+        let output = gateway
+            .call("recall", &json!({"query":"context", "scope":"session", "session_id":"s", "user_id":"u", "top_k":2}))
+            .await;
+        let output: Value = serde_json::from_str(&output).unwrap();
+        let items = output["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1]["memory_id"], "latest");
+        assert_eq!(items[1]["content"], "current");
+        server.verify().await;
+    }
+
+    #[tokio::test]
     async fn composition_owned_master_transport_uses_owner_only_authentication() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -3508,10 +3553,10 @@ mod tests {
     fn strict_recall_working_reconciliation_is_bounded_and_deduplicated() {
         let original = r#"{"items":[
             {"memory_id":"episodic-1","memory_type":"episodic","user_id":"u","session_id":"s"},
-            {"memory_id":"working-1","memory_type":"working","user_id":"u","session_id":"s"}
+            {"memory_id":"working-1","memory_type":"working","user_id":"u","session_id":"s","content":"stale"}
         ]}"#;
         let working = r#"{"items":[
-            {"memory_id":"working-1","memory_type":"working","user_id":"u","session_id":"s"},
+            {"memory_id":"working-1","memory_type":"working","user_id":"u","session_id":"s","content":"current"},
             {"memory_id":"working-2","memory_type":"working","user_id":"u","session_id":"s"},
             {"memory_id":"episodic-2","memory_type":"episodic","user_id":"u","session_id":"s"},
             {"memory_id":"working-3","memory_type":"working","user_id":"u","session_id":"s"}
@@ -3522,9 +3567,10 @@ mod tests {
         let merged: Value = serde_json::from_str(&merged).unwrap();
         let items = merged["items"].as_array().unwrap();
         assert_eq!(items.len(), 3);
-        assert_eq!(items[0]["memory_id"], "working-2");
-        assert_eq!(items[1]["memory_id"], "working-3");
-        assert_eq!(items[2]["memory_id"], "episodic-1");
+        assert_eq!(items[0]["memory_id"], "working-1");
+        assert_eq!(items[0]["content"], "current");
+        assert_eq!(items[1]["memory_id"], "working-2");
+        assert_eq!(items[2]["memory_id"], "working-3");
         assert!(!items.iter().any(|item| item["memory_id"] == "episodic-2"));
     }
 

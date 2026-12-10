@@ -173,12 +173,10 @@ pub fn validate_strict_recall_session_payload(
 }
 
 /// Merge owner/session-validated `working` memories into a strict recall
-/// response without introducing a second memory store. Existing identities
-/// are preserved, duplicate `memory_id`s are ignored, non-working entries are
-/// ignored, and the caller-provided result bound is enforced. New working
-/// entries are placed first so a strict session recall visibly honors
-/// read-your-write semantics even when semantic retrieval returned unrelated
-/// episodic results.
+/// response without introducing a second memory store. Listed working entries
+/// take precedence over semantic results with the same `memory_id`; remaining
+/// semantic entries follow, within the caller's result bound. Non-working list
+/// entries are ignored.
 ///
 /// Identity validation intentionally remains outside this projection helper:
 /// transports must validate the fallback payload against the authenticated
@@ -196,15 +194,9 @@ pub fn merge_strict_recall_working_memory(
     };
 
     let mut ids = HashSet::new();
-    for entry in destination.iter() {
-        if let Some(id) = entry.get("memory_id").and_then(Value::as_str) {
-            ids.insert(id.to_string());
-        }
-    }
-
-    let mut additions = Vec::new();
+    let mut merged = Vec::new();
     for entry in candidates {
-        if additions.len() >= limit {
+        if merged.len() >= limit {
             break;
         }
         if entry.get("memory_type").and_then(Value::as_str) != Some("working") {
@@ -213,19 +205,29 @@ pub fn merge_strict_recall_working_memory(
         let Some(id) = entry.get("memory_id").and_then(Value::as_str) else {
             continue;
         };
-        if ids.insert(id.to_string()) {
-            additions.push(entry.clone());
+        if ids.insert(id) {
+            merged.push(entry.clone());
         }
     }
-    if additions.is_empty() {
+    if merged.is_empty() {
         return false;
     }
-
-    let keep_existing = limit.saturating_sub(additions.len());
-    destination.truncate(keep_existing);
-    for entry in additions.into_iter().rev() {
-        destination.insert(0, entry);
+    for entry in destination.iter() {
+        if merged.len() >= limit {
+            break;
+        }
+        if entry
+            .get("memory_id")
+            .and_then(Value::as_str)
+            .is_none_or(|id| ids.insert(id))
+        {
+            merged.push(entry.clone());
+        }
     }
+    if *destination == merged {
+        return false;
+    }
+    *destination = merged;
     true
 }
 
@@ -1323,6 +1325,32 @@ mod tests {
         assert_eq!(items[0]["memory_id"], "working-1");
         assert_eq!(items[1]["memory_id"], "working-2");
         assert_eq!(items[2]["memory_id"], "episodic-1");
+    }
+
+    #[test]
+    fn strict_recall_prefers_listed_working_rows_before_dedup_and_limit() {
+        let mut response = json!({"items": [
+            {"memory_id": "old", "memory_type": "working", "content": "old snapshot"},
+            {"memory_id": "latest", "memory_type": "working", "content": "stale index"}
+        ]});
+        let working = json!({"items": [
+            {"memory_id": "other", "memory_type": "working", "content": "other"},
+            {"memory_id": "latest", "memory_type": "working", "content": "current snapshot"}
+        ]});
+
+        assert!(merge_strict_recall_working_memory(
+            &mut response,
+            &working,
+            2
+        ));
+        assert_eq!(response["items"][0]["memory_id"], "other");
+        assert_eq!(response["items"][1]["memory_id"], "latest");
+        assert_eq!(response["items"][1]["content"], "current snapshot");
+        assert!(!merge_strict_recall_working_memory(
+            &mut response,
+            &working,
+            2
+        ));
     }
 
     #[test]

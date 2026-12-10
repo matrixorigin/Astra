@@ -531,72 +531,207 @@ async fn prepared_write_is_retried_only_when_its_source_is_unchanged() {
 
 #[tokio::test]
 #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
-async fn deleted_confirmed_snapshot_is_not_marked_complete() {
-    let f = fixture().await;
-    let port = claim_extraction(&f).await;
-    port.read_extraction_source().await.unwrap();
-    let content = {
-        let mut backend = f.backend.lock().unwrap();
-        backend.inventory = Some(vec![backend.snapshot.clone()]);
-        snapshot_at_turn(&backend.owner, &f.session, 4)["content"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
-    let receipt = port
-        .store(&content, "working", Some(&f.session), Some("T3"))
-        .await
-        .unwrap();
-    f.store
-        .finish_extraction(&port.claim, false, 4)
-        .await
-        .unwrap();
-    port.transport(true)
-        .await
-        .unwrap()
-        .0
-        .delete_confirmed_or_absent(&receipt)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO session_context_heads (isolation_domain, owner_user_id, session_id, branch_id, completed_turn) VALUES ('server', ?, ?, 'main', 4)")
+async fn changed_confirmed_snapshot_waits_for_fresh_input() {
+    for corrected in [false, true] {
+        let f = fixture().await;
+        let port = claim_extraction(&f).await;
+        port.read_extraction_source().await.unwrap();
+        let content = {
+            let mut backend = f.backend.lock().unwrap();
+            backend.inventory = Some(vec![backend.snapshot.clone()]);
+            snapshot_at_turn(&backend.owner, &f.session, 4)["content"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let receipt = port
+            .store(&content, "working", Some(&f.session), Some("T3"))
+            .await
+            .unwrap();
+        f.store
+            .finish_extraction(&port.claim, false, 4)
+            .await
+            .unwrap();
+        if corrected {
+            let mut backend = f.backend.lock().unwrap();
+            let entry = backend
+                .inventory
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|entry| entry["memory_id"] == receipt)
+                .unwrap();
+            entry["content"] = json!(
+                entry["content"]
+                    .as_str()
+                    .unwrap()
+                    .replace("Complete the final turn", "Corrected task")
+            );
+        } else {
+            port.transport(true)
+                .await
+                .unwrap()
+                .0
+                .delete_confirmed_or_absent(&receipt)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO session_context_heads (isolation_domain, owner_user_id, session_id, branch_id, completed_turn) VALUES ('server', ?, ?, 'main', 4)")
         .bind(&f.user)
         .bind(&f.session)
         .execute(f.pool.get())
         .await
         .unwrap();
-    // A second handoff must not discard the evidence that the now-deleted
-    // snapshot was already written.
-    f.store
-        .request_finalization(&f.user, &f.session)
-        .await
-        .unwrap();
-    let claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
-    let recovered = DurableMemoriaPort {
-        inner: f.inner.clone(),
-        store: f.store.clone(),
-        claim,
-    };
-    assert!(
-        recovered
-            .read_extraction_source()
+        // A second handoff must preserve the receipt until fresh input can replace it.
+        f.store
+            .request_finalization(&f.user, &f.session)
             .await
-            .unwrap_err()
-            .contains("confirmed memory snapshot is no longer current")
-    );
-    let status = f.store.status(&f.user, &f.session).await.unwrap();
-    assert_eq!(status["completed_turn"], 3);
-    assert_eq!(status["extraction_pending"], true);
-    assert_eq!(status["extraction_issue"], "confirmed_snapshot_changed");
-    assert!(
-        !f.backend
-            .lock()
-            .unwrap()
-            .inventory
+            .unwrap();
+        let claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
+        let recovered = DurableMemoriaPort {
+            inner: f.inner.clone(),
+            store: f.store.clone(),
+            claim,
+        };
+        assert!(
+            recovered
+                .read_extraction_source()
+                .await
+                .unwrap_err()
+                .contains("confirmed memory snapshot is no longer current")
+        );
+        let status = f.store.status(&f.user, &f.session).await.unwrap();
+        assert_eq!(status["completed_turn"], 3);
+        assert_eq!(status["extraction_pending"], true);
+        assert_eq!(status["extraction_issue"], "confirmed_snapshot_changed");
+        assert_eq!(
+            f.backend
+                .lock()
+                .unwrap()
+                .inventory
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|memory| memory["memory_id"] == receipt),
+            corrected
+        );
+
+        // A later canonical generation must not remain behind the changed write.
+        f.store
+            .finish_extraction(&recovered.claim, false, 4)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE session_context_heads SET completed_turn = 5 WHERE isolation_domain = 'server' AND owner_user_id = ? AND session_id = ? AND branch_id = 'main'")
+            .bind(&f.user)
+            .bind(&f.session)
+            .execute(f.pool.get())
+            .await
+            .unwrap();
+        retry_now(&f).await;
+        let mut claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
+        claim.work = f
+            .store
+            .publish_recovery(
+                &claim,
+                json!({"session_facts":{"turn":5},"canonical":{"next_batch":0}}),
+                "generation-5".into(),
+                5,
+            )
+            .await
+            .unwrap();
+        let port = DurableMemoriaPort {
+            inner: f.inner.clone(),
+            store: f.store.clone(),
+            claim,
+        };
+        assert!(port.read_extraction_source().await.is_err());
+        let work = f.store.load_claim_work(&port.claim).await.unwrap();
+        assert_eq!(work.active_request.unwrap()["session_facts"]["turn"], 5);
+        assert!(work.prepared_working.is_none());
+        assert!(!work.receipts.values().any(|id| id == &receipt));
+        f.store
+            .finish_extraction(&port.claim, false, 4)
+            .await
+            .unwrap();
+        retry_now(&f).await;
+        let claim = f.store.claim(&f.user, &f.session).await.unwrap().unwrap();
+        let mut port = DurableMemoriaPort {
+            inner: f.inner.clone(),
+            store: f.store.clone(),
+            claim,
+        };
+        let (work, snapshot) = port.read_extraction_source().await.unwrap();
+        assert_eq!(
+            work.active_request.as_ref().unwrap()["session_facts"]["turn"],
+            5
+        );
+        if corrected {
+            assert_eq!(
+                snapshot.as_ref().unwrap().narrative.task_spec,
+                "Corrected task"
+            );
+        }
+        port.claim.work = work;
+        let current = snapshot
             .as_ref()
+            .map(|snapshot| snapshot.to_markdown())
+            .unwrap_or_default();
+        let scope = astra_turn_types::InferenceInvocationScope::Session {
+            session_id: f.session.clone(),
+            turn: 5,
+            round: 0,
+            operation_id: "memory_extraction".into(),
+            logical_attempt: 0,
+        };
+        let facts = astra_turn_types::session_facts::SessionFacts {
+            turn: 5,
+            ..Default::default()
+        };
+        let memory = Arc::new(port.clone()) as Arc<dyn MemoriaPort>;
+        let result = crate::session_memory::runner::run_extraction(
+            &memory,
+            &scope,
+            &[json!({"role":"user", "content":"Continue the task"})],
+            5,
+            &current,
+            &facts,
+            &[TestMemoryInference],
+            Duration::from_secs(1),
+            1024,
+            crate::session_memory::runner::ExtractionTarget::Publish,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            crate::session_memory::runner::ExtractionArtifacts::Persisted { .. }
+        ));
+        let new_receipt = f
+            .store
+            .load_claim_work(&port.claim)
+            .await
             .unwrap()
-            .iter()
-            .any(|memory| memory["memory_id"] == receipt)
-    );
+            .working_memory_id
+            .unwrap();
+        assert_ne!(new_receipt, receipt);
+        if corrected {
+            let backend = f.backend.lock().unwrap();
+            assert!(backend.inventory.as_ref().unwrap().iter().any(|entry| {
+                entry["memory_id"] == new_receipt
+                    && entry["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Corrected task")
+            }));
+        }
+        f.store
+            .finish_extraction(&port.claim, true, 5)
+            .await
+            .unwrap();
+        assert_eq!(
+            f.store.status(&f.user, &f.session).await.unwrap()["completed_turn"],
+            5
+        );
+    }
 }
 
 #[tokio::test]

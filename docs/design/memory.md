@@ -77,7 +77,8 @@ allow explicit memory saves. Once submitted, work is durable and retried.
 Discovery is process-local; after a server restart a later Session creation
 can discover any still-unsubmitted work from its canonical context.
 Transient database and scope-check failures are retried within the discovery
-task; if they persist, a later creation or handoff is still needed.
+task with bounded backoff over approximately 30 seconds, plus operation time;
+if they persist, a later creation or handoff is still needed.
 When no deployment Offering is eligible or configured, automatic extraction uses
 the owner's personal default model, revalidating that exact Offering through
 the normal model service before inference. A memory grant never authorizes deployment
@@ -187,7 +188,9 @@ Memoria owner before overwriting any backend-supplied attestation. CLI validates
 that attestation against its selected Astra account and requested Session, then
 validates every row against the attested Memoria owner. UC and personal Memoria
 namespaces need not equal `/auth/me.user_id`; an absent, malformed or mismatched
-attestation fails closed. No owner or grant cache is shared between operations.
+attestation fails closed. Validated working entries from the owner/session list
+take precedence over same-ID semantic results before the recall bound is applied.
+No owner or grant cache is shared between operations.
 
 Fresh schema contract `2026-10-16-v104` includes `agent_session_memory_work`,
 the durable journal for extraction and governance. Ordinary turn completion
@@ -208,8 +211,11 @@ compaction or a changed snapshot requires a full read. A retry continues from
 the last confirmed batch, but discards its partial result if its input snapshot
 was deleted or corrected. A prepared write with a missing response is accepted
 without replay when its exact owner-bound id and content are already visible;
-otherwise it is replayed only while its source still matches. A changed source
-leaves the outcome unresolved rather than recreating stale memory. Memoria does
+otherwise it is replayed only while its source still matches. If a confirmed
+snapshot changes and a newer canonical input is available, the existing worker
+discards the old prepared write and retries from that input. Without newer input,
+or when the write outcome is uncertain, a changed source remains unresolved
+rather than replaying stale memory. Memoria does
 not provide an atomic conditional write against that input, so deletion
 concurrent with the final write can still race the last check. Idempotent retry
 also depends on Memoria retaining its receipt or tombstone; physical erasure ends
@@ -249,7 +255,8 @@ writes must return exact, nonempty, protocol-compatible receipts. Once a working
 write is prepared, subsequent reads cannot replace its receipt identity; stale
 snapshot cleanup remains best effort even if a deletion succeeds but its response
 is lost. Plan resets preserve the prepared working receipt until extraction
-settles. Cleanup uses the already-read complete inventory and attempts at most
+settles or a newer canonical input replaces a confirmed changed snapshot.
+Cleanup uses the already-read complete inventory and attempts at most
 128 older snapshot deletions within its existing time budget; remaining entries
 are reported as incomplete cleanup. Reads before a new write may still record a
 reused existing snapshot.

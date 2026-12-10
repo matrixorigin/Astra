@@ -1630,9 +1630,10 @@ mod tests {
         ));
         let items = response["items"].as_array().unwrap();
         assert_eq!(items.len(), 3);
-        assert_eq!(items[0]["memory_id"], "working-1");
-        assert_eq!(items[1]["memory_id"], "working-2");
-        assert_eq!(items[2]["memory_id"], "existing");
+        assert_eq!(items[0]["memory_id"], "existing");
+        assert_eq!(items[0]["memory_type"], "working");
+        assert_eq!(items[1]["memory_id"], "working-1");
+        assert_eq!(items[2]["memory_id"], "working-2");
         assert!(!items.iter().any(|item| item["memory_id"] == "not-working"));
     }
 

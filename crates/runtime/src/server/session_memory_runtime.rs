@@ -9,6 +9,7 @@ const ACTIVE_RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
 const IDLE_RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 const DISCOVERY_CANDIDATE_LIMIT: i64 = 32;
 const EXTRACTIONS_PER_DISCOVERY_SLICE: usize = 2;
+const DISCOVERY_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(30)];
 static DISCOVERY_LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// A new root conversation is a low-frequency opportunity to refresh stale
@@ -32,26 +33,31 @@ pub(crate) fn schedule_stale_session_extractions(
     }
     let state = state.clone();
     tokio::spawn(async move {
-        for attempt in 0..3 {
-            match discover_stale_session_extractions(
-                &state,
-                &user,
-                &current_session,
-                provider.as_ref(),
-            )
-            .await
-            {
-                Ok(()) => return,
-                Err(error) if attempt < 2 => {
-                    tracing::debug!(%error, attempt, "retrying optional session memory discovery");
-                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "session memory discovery deferred until another opportunity");
-                }
-            }
+        let result = retry_discovery(|| {
+            discover_stale_session_extractions(&state, &user, &current_session, provider.as_ref())
+        })
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, "session memory discovery deferred until another opportunity");
         }
     });
+}
+
+async fn retry_discovery<F, Fut>(mut discover: F) -> Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    for delay in DISCOVERY_RETRY_DELAYS {
+        match discover().await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                tracing::debug!(%error, ?delay, "retrying optional session memory discovery");
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+    discover().await
 }
 
 pub(crate) async fn discover_stale_session_extractions(
@@ -506,6 +512,46 @@ pub(crate) async fn drive_session_memory_work(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_retries_temporary_failures_without_repeating_success() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = AtomicUsize::new(0);
+        retry_discovery(|| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        let attempts = AtomicUsize::new(0);
+        let started = tokio::time::Instant::now();
+        retry_discovery(|| {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt < 2 {
+                    Err("temporarily unavailable".into())
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(started.elapsed(), Duration::from_secs(31));
+
+        let attempts = AtomicUsize::new(0);
+        let result = retry_discovery(|| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async { Err("unavailable".into()) }
+        })
+        .await;
+        assert_eq!(result.unwrap_err(), "unavailable");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn memory_recovery_bounds_local_hints_and_keeps_retry_deadlines() {

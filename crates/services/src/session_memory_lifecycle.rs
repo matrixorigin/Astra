@@ -338,7 +338,27 @@ impl SessionMemoryLifecycleStore {
                         if work.prepared_working.is_some() {
                             if work.prepared_working_confirmed() {
                                 // A receipt proves a past write, not that its
-                                // snapshot is still the current source.
+                                // snapshot is still the current source. A newer
+                                // canonical input can replace this attempt without
+                                // replaying the changed or deleted snapshot.
+                                if work.pending_request.is_some()
+                                    && work.latest_fingerprint != work.active_fingerprint
+                                {
+                                    if let Some(key) = work
+                                        .prepared_working
+                                        .as_ref()
+                                        .and_then(|prepared| prepared.get("key"))
+                                        .and_then(Value::as_str)
+                                    {
+                                        work.receipts.remove(key);
+                                    }
+                                    work.prepared_working = None;
+                                    work.active_request = work.pending_request.take();
+                                    work.active_fingerprint = work.latest_fingerprint.clone();
+                                    work.working_memory_id = memory_id;
+                                    work.extraction_issue = Some("source_changed".into());
+                                    return Ok((false, work.clone()));
+                                }
                                 work.extraction_issue = Some("confirmed_snapshot_changed".into());
                                 return Ok((false, work.clone()));
                             }
