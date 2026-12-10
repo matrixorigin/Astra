@@ -1,5 +1,5 @@
 use crate::server::run::lifecycle::run_state::{
-    RunControlAction, RunStatus, durable_run_owner_lease_is_live,
+    RunControlAction, RunStatus, durable_run_occupies_session, durable_run_owner_lease_is_live,
 };
 use crate::server::*;
 use astra_server_types::{
@@ -65,6 +65,13 @@ fn build_session_run_tree_snapshot(
         .iter()
         .map(|run| (run.run_id.as_str(), run))
         .collect::<HashMap<_, _>>();
+    let run_execution_active = if durable_runs.iter().any(durable_run_occupies_session) {
+        Some(true)
+    } else if page.truncated {
+        None
+    } else {
+        Some(false)
+    };
     let mut effective_statuses = HashMap::new();
     let mut runs = Vec::with_capacity(durable_runs.len());
     for run in &durable_runs {
@@ -82,6 +89,7 @@ fn build_session_run_tree_snapshot(
         "session_id": &session_id,
         "node_limit": page.limit,
         "truncated": page.truncated,
+        "run_execution_active": run_execution_active,
         "runs": &runs,
     });
     let canonical = astra_core::canonical_json_string(&revision_payload);
@@ -94,6 +102,7 @@ fn build_session_run_tree_snapshot(
         observed_at: chrono::Utc::now().to_rfc3339(),
         node_limit: page.limit,
         truncated: page.truncated,
+        run_execution_active,
         runs,
     })
 }
@@ -409,6 +418,49 @@ mod tests {
             }))
             .with_run_lifecycle_service(Arc::new(lifecycle));
         crate::server::build_test_router(state)
+    }
+
+    #[test]
+    fn run_occupancy_follows_durable_execution_not_display_status() {
+        let mut root = run("root", STATUS_COMPLETED, 0);
+        root.owner_pod_id = Some("pod".into());
+        root.owner_lease_expires_at =
+            Some((chrono::Utc::now() + chrono::Duration::minutes(1)).to_rfc3339());
+        let mut page = astra_services::runs::DurableSessionRunPage {
+            runs: vec![root],
+            limit: 200,
+            truncated: false,
+            cancellation_requested_run_ids: Vec::new(),
+            recovery_cancellation_run_ids: Vec::new(),
+            recovery_next_cursor: None,
+        };
+        let leased = build_session_run_tree_snapshot("session-1".into(), page.clone()).unwrap();
+        assert_eq!(leased.runs[0].status, SessionRunLifecycleStatus::Completed);
+        assert_eq!(leased.run_execution_active, Some(true));
+
+        // Lease release does not necessarily update the Run timestamp. The
+        // observation revision must still change so the client can continue.
+        page.runs[0].owner_pod_id = None;
+        let released = build_session_run_tree_snapshot("session-1".into(), page.clone()).unwrap();
+        assert_eq!(released.run_execution_active, Some(false));
+        assert_ne!(leased.snapshot_revision, released.snapshot_revision);
+
+        // A truncated page cannot prove that no unseen Run occupies the slot.
+        page.truncated = true;
+        let partial = build_session_run_tree_snapshot("session-1".into(), page.clone()).unwrap();
+        assert_eq!(partial.run_execution_active, None);
+
+        // An ancestor's cancellation changes the visible child status but
+        // cannot make its still-running executor disappear from the fence.
+        page.truncated = false;
+        page.cancellation_requested_run_ids.push("root".into());
+        page.runs.push(run("child", astra_core::STATUS_RUNNING, 1));
+        let cancelled = build_session_run_tree_snapshot("session-1".into(), page).unwrap();
+        assert_eq!(
+            cancelled.runs[1].status,
+            SessionRunLifecycleStatus::Cancelled
+        );
+        assert_eq!(cancelled.run_execution_active, Some(true));
     }
 
     #[test]

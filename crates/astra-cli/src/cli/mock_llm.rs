@@ -1365,6 +1365,7 @@ fn orchestration_snapshot(
             observed_at: "2026-10-04T00:00:01Z".into(),
             node_limit: 200,
             truncated: false,
+            run_execution_active: Some(!finished),
             runs: vec![SessionRunNode {
                 run_id: "mock-run-1".into(),
                 parent_run_id: None,
@@ -1395,6 +1396,7 @@ fn orchestration_snapshot(
         if omit {
             snapshot.snapshot_revision = "disconnected:partial".into();
             snapshot.truncated = true;
+            snapshot.run_execution_active = None;
             snapshot.runs.clear();
         }
         return Ok(snapshot);
@@ -1472,6 +1474,7 @@ fn orchestration_snapshot(
         observed_at: "2026-10-04T00:00:01Z".into(),
         node_limit: 200,
         truncated: false,
+        run_execution_active: Some(runs.iter().any(|run| !run.status.is_terminal())),
         runs,
     })
 }

@@ -506,12 +506,22 @@ When the Server definitively rejects a new TUI message because a Run or a
 transient writer still owns the Session, the TUI holds that unadmitted message in
 memory and signals its existing Session observer to refresh. This coalesced wake
 uses the observer's normal rate limit and backoff; it may trigger an additional
-read but adds no separate polling path. A subsequent read with no visible
-blocking Run can trigger a retry; the Server still decides admission. A second
-confirmed busy rejection remains queued for a
-fresh observation, with at most two retries in total. Persistent or
+read but adds no separate polling path. The Run tree includes a derived
+`run_execution_active` hint from the same rows: a live executor lease and a
+durable active child still count even when the displayed status is terminal.
+While a message is waiting, a visible active Run triggers a coalesced refresh
+at the normal active-Run interval; without a queued message the existing
+observation cadence is unchanged. An incomplete tree cannot prove the absence
+of an unseen Run. The hint does
+not cover writers or reservations, and the Server still decides admission. A
+second confirmed busy rejection remains queued for a fresh observation, with
+at most two retries in total. Persistent or
 intervention-requiring blockers return the input for review. Stopping the wait
-returns it to the composer. This path neither cancels the earlier Run nor
+returns it to the composer. An observer 401 refreshes only the account bound to
+the rejected token; if authentication or the Session observation cannot be
+confirmed because of a non-retryable response, the input returns to the
+composer. A temporary Run-tree transport failure stays in the observer's
+normal backoff. This path neither cancels the earlier Run nor
 replays its message or tools. The snapshot is a retry hint, not proof that
 execution or external effects have settled. A lost executor stream is not
 reattached by this mechanism. For restored Sessions, a rejected stale cursor

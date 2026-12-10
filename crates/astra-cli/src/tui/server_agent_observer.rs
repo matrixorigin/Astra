@@ -79,6 +79,7 @@ struct ObserverState {
     last_fetch: Instant,
     last_successful_fetch_started_at: Option<Instant>,
     consecutive_failures: u32,
+    unavailable_message: Option<&'static str>,
     access_token: Option<String>,
     notice_stream_ready: bool,
     missing_admission_reads: u8,
@@ -111,6 +112,7 @@ impl ServerAgentObserver {
                         .unwrap_or_else(Instant::now),
                     last_successful_fetch_started_at: None,
                     consecutive_failures: 0,
+                    unavailable_message: None,
                     access_token: None,
                     notice_stream_ready: false,
                     missing_admission_reads: 0,
@@ -137,6 +139,7 @@ impl ServerAgentObserver {
             state.request_in_flight = false;
             state.refresh_pending = false;
             state.consecutive_failures = 0;
+            state.unavailable_message = None;
             state.last_fetch = Instant::now()
                 .checked_sub(QUIET_POLL_INTERVAL)
                 .unwrap_or_else(Instant::now);
@@ -306,24 +309,58 @@ impl crate::cli::turn::turn_entry::SessionRunObserver for ServerAgentObserver {
         self.schedule_refresh(false, Some(session_id));
     }
 
-    fn retry_hint_after(&self, session_id: &str, after: Instant) -> bool {
-        let state = lock_state(&self.inner, "busy_retry_hint");
+    fn retry_hint_after(
+        &self,
+        session_id: &str,
+        after: Instant,
+    ) -> crate::cli::turn::turn_entry::SessionRunRetryHint {
+        use crate::cli::turn::turn_entry::SessionRunRetryHint;
+
+        let mut state = lock_state(&self.inner, "busy_retry_hint");
+        if state.session_id != session_id {
+            return SessionRunRetryHint::Wait;
+        }
+        if let Some(message) = state.unavailable_message
+            && state.last_fetch >= after
+        {
+            return SessionRunRetryHint::Unavailable(message);
+        }
+        if !state.request_in_flight
+            && !state.refresh_pending
+            && state.last_fetch.elapsed() >= ROOT_ACTIVE_POLL_INTERVAL
+            && state
+                .projection
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.run_execution_active == Some(true))
+        {
+            // The executor may release its lease after publishing a terminal
+            // status. Refresh only while a queued turn is actually waiting,
+            // using the observer's existing coalescing and failure backoff.
+            invalidate_observed_tree(&mut state);
+        }
         let projection = &state.projection;
         // Only a read started after the rejection can provide a fresh hint.
         // A truncated tree can omit runs, so the Server still decides
-        // admission; no extra observation request is scheduled here.
-        projection.truth_state == ServerAgentTruthState::Confirmed
+        // admission.
+        if projection.truth_state == ServerAgentTruthState::Confirmed
             && state
                 .last_successful_fetch_started_at
                 .is_some_and(|started| started >= after)
             && projection.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot.session_id == session_id
+                    && snapshot.run_execution_active != Some(true)
                     && snapshot.runs.iter().all(|run| {
                         run.status.is_terminal()
                             || (run.status == astra_thin_client::SessionRunLifecycleStatus::Paused
                                 && run.waiting_for.is_none())
                     })
             })
+        {
+            SessionRunRetryHint::Ready
+        } else {
+            SessionRunRetryHint::Wait
+        }
     }
 }
 
@@ -516,12 +553,52 @@ enum SnapshotFetchError {
 
 impl SnapshotFetchError {
     fn invalidates_access_token(&self) -> bool {
-        matches!(
-            self,
-            Self::Transport(ThinClientError::Api { status, .. })
-                if *status == reqwest::StatusCode::UNAUTHORIZED
+        match self {
+            Self::AuthenticationUnavailable => true,
+            Self::Transport(ThinClientError::Api { status, .. }) => {
+                *status == reqwest::StatusCode::UNAUTHORIZED
                     || *status == reqwest::StatusCode::FORBIDDEN
-        )
+            }
+            _ => false,
+        }
+    }
+
+    fn unavailable_message(&self) -> Option<&'static str> {
+        const AUTHENTICATION_FAILED: &str = "Could not verify your account while waiting. Your message was not sent; reconnect or sign in and try again.";
+        const OBSERVATION_FAILED: &str = "Could not check this session while waiting. Your message was not sent; check the session or connection and try again.";
+        match self {
+            Self::AuthenticationUnavailable => Some(AUTHENTICATION_FAILED),
+            Self::SchemaVersion { .. } => Some(
+                "The session status format is incompatible. Your message was not sent; check the Astra and Server versions.",
+            ),
+            Self::SessionMismatch { .. } => Some(
+                "The Server returned a different session. Your message was not sent; restore the intended session and try again.",
+            ),
+            Self::Transport(ThinClientError::Api { status, .. }) => match status.as_u16() {
+                401 => Some(AUTHENTICATION_FAILED),
+                403 => Some(
+                    "The Server denied access to this session. Your message was not sent; check the signed-in account and session.",
+                ),
+                405 => Some(
+                    "The Server rejected the session check (HTTP 405). Your message was not sent; check the Server URL or proxy and try again.",
+                ),
+                404 | 410 => Some(
+                    "The Server could not find the session or its status endpoint. Your message was not sent; check the session and Server URL.",
+                ),
+                code if status.is_client_error()
+                    && !matches!(code, 408 | 409 | 423 | 425 | 429) =>
+                {
+                    Some(OBSERVATION_FAILED)
+                }
+                _ => None,
+            },
+            Self::ObserverRuntimeUnavailable
+            | Self::ObserverTaskPanicked
+            | Self::Transport(ThinClientError::Json(_) | ThinClientError::InvalidAuthHeader) => {
+                Some(OBSERVATION_FAILED)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -537,20 +614,55 @@ async fn fetch_snapshot(
     session_id: &str,
     access_token: Option<String>,
 ) -> Result<SnapshotFetchSuccess, SnapshotFetchError> {
+    use crate::cli::session::session_runtime::{
+        AdmittedAuth, capture_admitted_auth_owner, fresh_access_token,
+    };
+
     let started_at = Instant::now();
-    let token = match access_token {
+    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+    let mut token = match access_token {
         Some(token) => token,
-        None => crate::cli::session::session_runtime::fresh_access_token(api, profile)
+        None => tokio::time::timeout_at(deadline, fresh_access_token(api, profile))
             .await
+            .map_err(|_| SnapshotFetchError::AuthenticationUnavailable)?
             .ok_or(SnapshotFetchError::AuthenticationUnavailable)?,
     };
-    let snapshot = tokio::time::timeout(
-        REQUEST_TIMEOUT,
-        api.get_session_run_tree(Some(&token), session_id, SESSION_RUN_NODE_LIMIT),
-    )
-    .await
-    .map_err(|_| SnapshotFetchError::Timeout)?
-    .map_err(SnapshotFetchError::Transport)?;
+    let api = api.clone().without_bearer_provider();
+    let read = async |token: &str| {
+        tokio::time::timeout_at(
+            deadline,
+            api.get_session_run_tree(Some(token), session_id, SESSION_RUN_NODE_LIMIT),
+        )
+        .await
+        .map_err(|_| SnapshotFetchError::Timeout)?
+        .map_err(SnapshotFetchError::Transport)
+    };
+    let snapshot = match read(&token).await {
+        Err(SnapshotFetchError::Transport(ThinClientError::Api { status, .. }))
+            if status == reqwest::StatusCode::UNAUTHORIZED =>
+        {
+            // Refresh only the owner proven to have supplied this bearer.
+            // A static environment token cannot acquire profile authority.
+            token = tokio::time::timeout_at(deadline, async {
+                // Native authentication selects its bound identity ahead of a
+                // legacy profile, as in fresh_access_token.
+                let selected_profile = if crate::cli::native_auth::active().is_some() {
+                    None
+                } else {
+                    profile
+                };
+                let owner = capture_admitted_auth_owner(&api, selected_profile, &token).await?;
+                AdmittedAuth::Owner(owner)
+                    .access_token(&api, Some(&token))
+                    .await
+            })
+            .await
+            .map_err(|_| SnapshotFetchError::AuthenticationUnavailable)?
+            .ok_or(SnapshotFetchError::AuthenticationUnavailable)?;
+            read(&token).await?
+        }
+        result => result?,
+    };
     Ok(SnapshotFetchSuccess {
         snapshot: validate_snapshot(snapshot, session_id)?,
         access_token: token,
@@ -626,6 +738,7 @@ fn apply_fetch_result(
                     .map(|current| current.snapshot_revision.as_str())
                     != Some(snapshot.snapshot_revision.as_str());
             state.consecutive_failures = 0;
+            state.unavailable_message = None;
             state.access_token = Some(success.access_token);
             state.projection.truth_state = next_truth;
             state.projection.snapshot = Some(snapshot);
@@ -635,6 +748,7 @@ fn apply_fetch_result(
             }
         }
         Err(error) => {
+            state.unavailable_message = error.unavailable_message();
             if error.invalidates_access_token() {
                 state.access_token = None;
             }
@@ -713,6 +827,7 @@ fn lock_state<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::turn::turn_entry::SessionRunRetryHint;
     use astra_thin_client::SessionRunLifecycleStatus;
     use axum::response::{IntoResponse, Response, Sse, sse::Event};
     use std::collections::VecDeque;
@@ -727,6 +842,7 @@ mod tests {
             observed_at: "2026-07-11T00:00:00Z".into(),
             node_limit: 200,
             truncated: false,
+            run_execution_active: Some(true),
             runs: vec![astra_thin_client::SessionRunNode {
                 run_id: "child-1".into(),
                 parent_run_id: Some("root-1".into()),
@@ -761,6 +877,450 @@ mod tests {
     }
 
     #[test]
+    fn terminal_label_does_not_wake_retry_until_the_executor_releases() {
+        use crate::cli::turn::turn_entry::SessionRunObserver;
+
+        let observer = observer("session-1");
+        let after = Instant::now();
+        let mut tree = snapshot("session-1", "leased");
+        tree.runs[0].status = SessionRunLifecycleStatus::Completed;
+        {
+            let mut state = lock_state(&observer.inner, "test");
+            state.notice_stream_ready = true;
+            state.projection.truth_state = ServerAgentTruthState::Confirmed;
+            state.projection.snapshot = Some(tree);
+            state.last_successful_fetch_started_at = Some(after);
+            state.last_fetch = Instant::now();
+            assert_eq!(refresh_interval(&state, None), COVERED_QUIET_POLL_INTERVAL);
+        }
+        assert_eq!(
+            observer.retry_hint_after("session-1", after),
+            SessionRunRetryHint::Wait
+        );
+        {
+            let mut state = lock_state(&observer.inner, "test");
+            state.last_fetch = Instant::now() - ROOT_ACTIVE_POLL_INTERVAL;
+            state.request_in_flight = true;
+        }
+        assert_eq!(
+            observer.retry_hint_after("session-1", after),
+            SessionRunRetryHint::Wait
+        );
+        {
+            let mut state = lock_state(&observer.inner, "test");
+            assert!(!state.refresh_pending);
+            state.request_in_flight = false;
+        }
+        assert_eq!(
+            observer.retry_hint_after("session-1", after),
+            SessionRunRetryHint::Wait
+        );
+        let mut released = snapshot("session-1", "released");
+        released.runs[0].status = SessionRunLifecycleStatus::Completed;
+        released.run_execution_active = Some(false);
+        {
+            let mut state = lock_state(&observer.inner, "test");
+            assert!(state.refresh_pending);
+            assert_eq!(refresh_interval(&state, None), ACTIVE_POLL_INTERVAL);
+            state.refresh_pending = false;
+        }
+        apply_fetch_result(
+            &observer.inner,
+            0,
+            "session-1",
+            Ok(SnapshotFetchSuccess {
+                snapshot: released,
+                access_token: "token".into(),
+                started_at: Instant::now(),
+            }),
+        );
+        assert_eq!(
+            observer.retry_hint_after("session-1", after),
+            SessionRunRetryHint::Ready
+        );
+    }
+
+    #[test]
+    fn queued_message_distinguishes_permanent_observation_failure_from_network_retry() {
+        use crate::cli::turn::turn_entry::SessionRunObserver;
+
+        for (error, unavailable) in [
+            (SnapshotFetchError::SchemaVersion { received: 0 }, true),
+            (
+                SnapshotFetchError::SessionMismatch {
+                    received: "other".into(),
+                },
+                true,
+            ),
+            (SnapshotFetchError::ObserverRuntimeUnavailable, true),
+            (
+                SnapshotFetchError::Transport(ThinClientError::Api {
+                    status: reqwest::StatusCode::NOT_FOUND,
+                    body: String::new(),
+                }),
+                true,
+            ),
+            (
+                SnapshotFetchError::Transport(ThinClientError::Api {
+                    status: reqwest::StatusCode::METHOD_NOT_ALLOWED,
+                    body: String::new(),
+                }),
+                true,
+            ),
+            (
+                SnapshotFetchError::Transport(ThinClientError::Api {
+                    status: reqwest::StatusCode::UPGRADE_REQUIRED,
+                    body: String::new(),
+                }),
+                true,
+            ),
+            (
+                SnapshotFetchError::Transport(ThinClientError::Api {
+                    status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                    body: String::new(),
+                }),
+                false,
+            ),
+            (
+                SnapshotFetchError::Transport(ThinClientError::Api {
+                    status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                    body: String::new(),
+                }),
+                false,
+            ),
+            (SnapshotFetchError::Timeout, false),
+        ] {
+            let observer = observer("session-1");
+            let after = Instant::now();
+            apply_fetch_result(&observer.inner, 0, "session-1", Err(error));
+            assert_eq!(
+                matches!(
+                    observer.retry_hint_after("session-1", after),
+                    SessionRunRetryHint::Unavailable(_)
+                ),
+                unavailable,
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_but_leased_run_does_not_consume_queued_retries() {
+        use crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot;
+        use crate::cli::session::session_state::SessionState;
+        use crate::cli::turn::turn_entry::TurnContext;
+        use crate::cli::turn::turn_retry::{TurnSettlementOutcome, settle_turn_attempt};
+        use crate::cli::turn::turn_settlement::TurnDispatch;
+        use crate::cli::turn::turn_stream_runner::TurnAttempt;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _credentials = crate::tests::isolate_credentials();
+        let _env = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        unsafe {
+            std::env::set_var("ASTRA_ACCESS_TOKEN", "test-token");
+        }
+        let server = MockServer::start().await;
+        let released = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let response_released = Arc::clone(&released);
+        let response_reads = Arc::clone(&reads);
+        Mock::given(method("GET"))
+            .and(path("/sessions/session-1/runs"))
+            .respond_with(move |_: &wiremock::Request| {
+                let released = response_released.load(Ordering::SeqCst);
+                response_reads.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "schema_version": astra_thin_client::SESSION_RUN_TREE_SCHEMA_VERSION,
+                    "session_id":"session-1", "snapshot_revision": if released {"released"} else {"leased"},
+                    "observed_at":"2026-07-11T00:00:01Z", "node_limit":200,
+                    "truncated":false, "run_execution_active":!released,
+                    "runs":[{"run_id":"root", "depth":0, "status":"completed",
+                        "run_event_high_watermark":1, "total_tool_calls":0, "available_actions":[],
+                        "created_at":"2026-07-11T00:00:00Z", "updated_at":"2026-07-11T00:00:01Z"}]
+                }))
+            })
+            .mount(&server).await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let observer = ServerAgentObserver::new(api.clone(), None, Some("session-1"));
+        let owner = cli_owner_auth_snapshot();
+        let ctx = TurnContext {
+            api: &api,
+            profile: None,
+            admission: None,
+            post_commit_tx: None,
+            run_observer: Some((&observer, &owner)),
+            explain_analyze_terminal_degraded: None,
+        };
+        let mut state = SessionState {
+            session_id: Some("session-1".into()),
+            ..Default::default()
+        };
+        let mut ui = crate::tests::TestUi::default();
+        let mut dispatch = TurnDispatch {
+            ctx: &ctx,
+            line: "follow-up",
+            restore_line: None,
+            effective_line: "follow-up",
+            user_intent: "follow-up",
+            input_runtime_required_texts: &[],
+            input_runtime_volatile_texts: &[],
+            token: "test-token",
+            session_id: "session-1",
+            admitted_server_turn: None,
+            semantic_query_override: None,
+            turn_start: Instant::now(),
+            ui: &mut ui,
+            turn_usage_sink: None,
+            auth_owner: None,
+        };
+        let attempts = AtomicUsize::new(0);
+        let settle = settle_turn_attempt(
+            &mut state,
+            &mut dispatch,
+            TurnAttempt::NotStarted(Box::new(crate::TurnFailure {
+                error: "session already has an active run".into(),
+                partial: crate::PartialTurnData {
+                    error_code: Some("session_execution_slot_occupied".into()),
+                    admission_rejected: true,
+                    ..Default::default()
+                },
+            })),
+            |_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    TurnAttempt::NotStarted(Box::new(crate::TurnFailure {
+                        error: "stop after observing the retry".into(),
+                        partial: Default::default(),
+                    }))
+                })
+            },
+        );
+        let observe = async {
+            // Two fresh terminal snapshots with a still-live lease must not
+            // spend either of the bounded admission attempts.
+            for expected in 1..=2 {
+                observer.request_refresh();
+                loop {
+                    observer.maybe_refresh(None);
+                    let confirmed = observer
+                        .projection_after(None)
+                        .is_some_and(|p| p.truth_state == ServerAgentTruthState::Confirmed);
+                    if reads.load(Ordering::SeqCst) >= expected && confirmed {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                assert_eq!(attempts.load(Ordering::SeqCst), 0);
+            }
+            released.store(true, Ordering::SeqCst);
+            while attempts.load(Ordering::SeqCst) == 0 {
+                observer.maybe_refresh(None);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(settle, observe)
+        })
+        .await
+        .expect("the queued message should continue after release");
+        assert_eq!(outcome.unwrap(), TurnSettlementOutcome::NotStarted);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(ui.restored_inputs, ["follow-up"]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn observer_refresh_uses_native_identity_even_with_legacy_profile_argument() {
+        use crate::cli::cli_config::cli_utils;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _credentials = crate::tests::isolate_credentials();
+        let _env = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sessions/session-1/runs"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/protocol/openid-connect/token"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let root = tempfile::tempdir().unwrap();
+        let store =
+            astra_credentials::native::NativeStore::with_directory(root.path().join("native"));
+        let mut session = crate::cli::native_auth::test_session();
+        let origin = server.uri();
+        session.environment.issuer = origin.clone();
+        session.environment.astra_url = origin.clone();
+        session.environment.moi_url = origin.clone();
+        session.environment.authorization_endpoint = format!("{origin}/authorize");
+        session.environment.token_endpoint = format!("{origin}/protocol/openid-connect/token");
+        session.environment.revocation_endpoint =
+            format!("{origin}/protocol/openid-connect/revoke");
+        session.environment.jwks_uri = format!("{origin}/protocol/openid-connect/certs");
+        let (session, _) = store.publish(session).unwrap();
+        let binding = crate::cli::native_auth::binding_for_test(store, session.clone());
+        let _active = crate::cli::native_auth::install_active_for_test(binding.clone());
+        let _identity = cli_utils::install_cli_profile_identity_for_test(
+            &binding.profile_name(),
+            Some(&session.astra_user_id),
+        )
+        .unwrap();
+        let api = ThinClient::new(&origin, None).unwrap();
+
+        let result = fetch_snapshot(
+            &api,
+            Some("unused-legacy-profile"),
+            "session-1",
+            Some(session.access_token),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(SnapshotFetchError::AuthenticationUnavailable)
+        ));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn observer_refreshes_a_rejected_owner_token_and_reports_unrefreshable_auth() {
+        use crate::cli::cli_config::cli_utils::{self, CredentialsFile, Profile};
+        use crate::cli::turn::turn_entry::SessionRunObserver;
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _credentials = crate::tests::isolate_credentials();
+        let _env = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let mut credentials = CredentialsFile::default();
+        credentials.profiles.insert(
+            "default".into(),
+            Profile {
+                account_id: Some("owner".into()),
+                access_token: Some("access-a".into()),
+                refresh_token: Some("refresh-a".into()),
+                ..Default::default()
+            },
+        );
+        cli_utils::save_credentials(&credentials).unwrap();
+        let _identity =
+            cli_utils::install_cli_profile_identity_for_test("default", Some("owner")).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sessions/session-1/runs"))
+            .and(header("authorization", "Bearer access-a"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/auth/refresh"))
+            .and(body_json(serde_json::json!({"refresh_token":"refresh-a"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "user_id":"owner", "access_token":"access-b", "refresh_token":"refresh-b"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/sessions/session-1/runs"))
+            .and(header("authorization", "Bearer access-b"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(snapshot("session-1", "refreshed")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = ThinClient::new(&server.uri(), None).unwrap();
+        let success = fetch_snapshot(&api, None, "session-1", Some("access-a".into()))
+            .await
+            .unwrap();
+        assert_eq!(success.access_token, "access-b");
+        assert_eq!(success.snapshot.snapshot_revision, "refreshed");
+        server.verify().await;
+
+        // The deadline covers credential acquisition too. A locked refresh
+        // owner must not leave the observer permanently in flight.
+        let stalled_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sessions/session-1/runs"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&stalled_server)
+            .await;
+        let stalled_api = ThinClient::new(&stalled_server.uri(), None).unwrap();
+        let owner = crate::cli::session::session_runtime::capture_admitted_auth_owner(
+            &stalled_api,
+            None,
+            "access-b",
+        )
+        .await
+        .unwrap();
+        let lock = owner
+            .legacy_binding
+            .as_ref()
+            .unwrap()
+            .pair
+            .try_lock()
+            .unwrap();
+        let stalled =
+            fetch_snapshot(&stalled_api, None, "session-1", Some("access-b".into())).await;
+        assert!(matches!(
+            stalled,
+            Err(SnapshotFetchError::AuthenticationUnavailable)
+        ));
+        drop(lock);
+        stalled_server.verify().await;
+
+        // Environment credentials cannot acquire a saved profile's refresh
+        // authority. A waiting message must get an actionable outcome.
+        unsafe {
+            std::env::set_var("ASTRA_ACCESS_TOKEN", "static-token");
+        }
+        let static_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sessions/session-1/runs"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&static_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/auth/refresh"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&static_server)
+            .await;
+        let api = ThinClient::new(&static_server.uri(), None).unwrap();
+        let Err(error) = fetch_snapshot(&api, None, "session-1", Some("static-token".into())).await
+        else {
+            panic!("a rejected static token must not be refreshed");
+        };
+        assert!(matches!(
+            error,
+            SnapshotFetchError::AuthenticationUnavailable
+        ));
+        let observer = ServerAgentObserver::new(api, None, Some("session-1"));
+        let after = Instant::now();
+        apply_fetch_result(&observer.inner, 0, "session-1", Err(error));
+        assert_eq!(
+            observer.retry_hint_after("session-1", after),
+            SessionRunRetryHint::Unavailable(
+                "Could not verify your account while waiting. Your message was not sent; reconnect or sign in and try again."
+            )
+        );
+        static_server.verify().await;
+    }
+
+    #[test]
     fn recovery_uses_a_subsequent_session_read_as_a_retry_hint() {
         use crate::cli::turn::turn_entry::SessionRunObserver;
 
@@ -770,54 +1330,81 @@ mod tests {
         tree.runs[0].run_id = "root-1".into();
         tree.runs[0].parent_run_id = None;
         tree.runs[0].status = SessionRunLifecycleStatus::Completed;
+        tree.run_execution_active = Some(false);
         {
             let mut state = lock_state(&observer.inner, "test");
             state.projection.truth_state = ServerAgentTruthState::Confirmed;
             state.projection.snapshot = Some(tree);
             state.last_successful_fetch_started_at = Some(after - Duration::from_secs(1));
+            state.last_fetch = Instant::now();
         }
-        assert!(!observer.retry_hint_after("session-1", after));
+        assert_eq!(
+            observer.retry_hint_after("session-1", after),
+            SessionRunRetryHint::Wait
+        );
         {
             let mut state = lock_state(&observer.inner, "test");
             state.last_successful_fetch_started_at = Some(after);
         }
-        assert!(!observer.retry_hint_after("other-session", after));
-        assert!(observer.retry_hint_after("session-1", after));
+        assert_eq!(
+            observer.retry_hint_after("other-session", after),
+            SessionRunRetryHint::Wait
+        );
+        assert_eq!(
+            observer.retry_hint_after("session-1", after),
+            SessionRunRetryHint::Ready
+        );
         {
             let mut state = lock_state(&observer.inner, "test");
             let tree = state.projection.snapshot.as_mut().unwrap();
             tree.truncated = true;
+            tree.run_execution_active = None;
         }
-        assert!(observer.retry_hint_after("session-1", after));
+        assert_eq!(
+            observer.retry_hint_after("session-1", after),
+            SessionRunRetryHint::Ready
+        );
         {
             let mut state = lock_state(&observer.inner, "test");
             let tree = state.projection.snapshot.as_mut().unwrap();
             tree.truncated = false;
+            tree.run_execution_active = Some(true);
             tree.runs[0].status = SessionRunLifecycleStatus::Running;
         }
-        assert!(!observer.retry_hint_after("session-1", after));
+        assert_eq!(
+            observer.retry_hint_after("session-1", after),
+            SessionRunRetryHint::Wait
+        );
         {
             let mut state = lock_state(&observer.inner, "test");
             let run = &mut state.projection.snapshot.as_mut().unwrap().runs[0];
             run.status = SessionRunLifecycleStatus::Paused;
             run.waiting_for = Some("user_resume".into());
         }
-        assert!(!observer.retry_hint_after("session-1", after));
-        lock_state(&observer.inner, "test")
-            .projection
-            .snapshot
-            .as_mut()
-            .unwrap()
-            .runs[0]
-            .waiting_for = None;
-        assert!(observer.retry_hint_after("session-1", after));
+        assert_eq!(
+            observer.retry_hint_after("session-1", after),
+            SessionRunRetryHint::Wait
+        );
+        {
+            let mut state = lock_state(&observer.inner, "test");
+            let tree = state.projection.snapshot.as_mut().unwrap();
+            tree.runs[0].waiting_for = None;
+            tree.run_execution_active = Some(false);
+        }
+        assert_eq!(
+            observer.retry_hint_after("session-1", after),
+            SessionRunRetryHint::Ready
+        );
         {
             let mut state = lock_state(&observer.inner, "test");
             state.projection.snapshot.as_mut().unwrap().runs[0].status =
                 SessionRunLifecycleStatus::Completed;
             state.projection.truth_state = ServerAgentTruthState::Stale;
         }
-        assert!(!observer.retry_hint_after("session-1", after));
+        assert_eq!(
+            observer.retry_hint_after("session-1", after),
+            SessionRunRetryHint::Wait
+        );
     }
 
     #[test]
@@ -827,6 +1414,7 @@ mod tests {
         let observer = observer("session-1");
         let mut tree = snapshot("session-1", "quiet");
         tree.runs[0].status = SessionRunLifecycleStatus::Completed;
+        tree.run_execution_active = Some(false);
         {
             let mut state = lock_state(&observer.inner, "test");
             state.notice_stream_ready = true;
@@ -855,6 +1443,7 @@ mod tests {
         let after = Instant::now();
         let mut tree = snapshot("session-1", "same-revision");
         tree.runs[0].status = SessionRunLifecycleStatus::Completed;
+        tree.run_execution_active = Some(false);
         let success = |started_at| SnapshotFetchSuccess {
             snapshot: tree.clone(),
             access_token: "token".into(),
@@ -871,14 +1460,20 @@ mod tests {
             "session-1",
             Ok(success(after - Duration::from_secs(1))),
         );
-        assert!(!observer.retry_hint_after("session-1", after));
+        assert_eq!(
+            observer.retry_hint_after("session-1", after),
+            SessionRunRetryHint::Wait
+        );
         assert!(lock_state(&observer.inner, "test").refresh_pending);
 
         // Starting the coalesced refresh clears the pending flag. An
         // unchanged revision still records that a fresh read occurred.
         lock_state(&observer.inner, "test").refresh_pending = false;
         apply_fetch_result(&observer.inner, 0, "session-1", Ok(success(after)));
-        assert!(observer.retry_hint_after("session-1", after));
+        assert_eq!(
+            observer.retry_hint_after("session-1", after),
+            SessionRunRetryHint::Ready
+        );
     }
 
     async fn notice_observer(responses: Vec<Response>) -> (ServerAgentObserver, Arc<AtomicUsize>) {
@@ -965,6 +1560,7 @@ mod tests {
 
         let settle = |ids: &[&str], raced: bool| {
             let mut tree = snapshot("session-1", "terminal");
+            tree.run_execution_active = Some(false);
             let mut run = tree.runs.pop().unwrap();
             run.status = SessionRunLifecycleStatus::Completed;
             tree.runs.extend(ids.iter().map(|id| {
@@ -1039,6 +1635,7 @@ mod tests {
 
         let mut empty = snapshot("session-1", "older");
         empty.runs.clear();
+        empty.run_execution_active = Some(false);
         let current = snapshot("session-1", "current");
         let reads = Arc::new(AtomicUsize::new(0));
         let route_reads = Arc::clone(&reads);

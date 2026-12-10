@@ -19041,6 +19041,7 @@ mod tests {
                 observed_at: "2026-10-07T00:00:00Z".into(),
                 node_limit: 2,
                 truncated: false,
+                run_execution_active: Some(true),
                 runs: vec![root, child],
             }),
         }

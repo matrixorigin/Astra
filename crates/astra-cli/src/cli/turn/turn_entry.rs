@@ -163,9 +163,16 @@ pub(crate) struct TurnContext<'a> {
 }
 
 /// Wake and observe the existing session projection; the Server owns admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionRunRetryHint {
+    Wait,
+    Ready,
+    Unavailable(&'static str),
+}
+
 pub(crate) trait SessionRunObserver: Send + Sync {
     fn notify_busy(&self, session_id: &str);
-    fn retry_hint_after(&self, session_id: &str, after: Instant) -> bool;
+    fn retry_hint_after(&self, session_id: &str, after: Instant) -> SessionRunRetryHint;
 }
 
 /// A queued input's immutable attachment, checked again at admission/retry.

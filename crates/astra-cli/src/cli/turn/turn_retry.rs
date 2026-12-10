@@ -36,6 +36,9 @@ pub(crate) async fn settle_turn_attempt(
     let mut busy_retries = 0;
     let mut attachment_refreshed = false;
     let mut auth_refreshed = false;
+    // Each rejection refers to the bearer actually used on that attempt,
+    // which may already have rotated during a busy or continuation wait.
+    let mut attempted_token = std::borrow::Cow::Borrowed(dispatch.token);
     loop {
         match attempt {
             TurnAttempt::NotStarted(failure) => {
@@ -96,8 +99,13 @@ pub(crate) async fn settle_turn_attempt(
                             );
                             return Ok(TurnSettlementOutcome::NotStarted);
                         }
-                        if observer.retry_hint_after(dispatch.session_id, after) {
-                            break;
+                        match observer.retry_hint_after(dispatch.session_id, after) {
+                            super::turn_entry::SessionRunRetryHint::Ready => break,
+                            super::turn_entry::SessionRunRetryHint::Unavailable(message) => {
+                                restore_busy_input(state, dispatch, message);
+                                return Ok(TurnSettlementOutcome::NotStarted);
+                            }
+                            super::turn_entry::SessionRunRetryHint::Wait => {}
                         }
                         tokio::select! {
                             biased;
@@ -116,7 +124,7 @@ pub(crate) async fn settle_turn_attempt(
                                 .and_then(|turn| turn.auth_owner.clone())
                         }),
                     );
-                    let bearer = match wait_for_attachment_recovery(
+                    let bearer = match wait_for_pre_admission_recovery(
                         state.tui_cancel_token.as_deref(),
                         auth.access_token(dispatch.ctx.api, None),
                     )
@@ -162,6 +170,7 @@ pub(crate) async fn settle_turn_attempt(
                     request.input.api = &retry_api;
                     busy_retries += 1;
                     attempt = run_chat_turn(request).await;
+                    attempted_token = std::borrow::Cow::Owned(bearer);
                     continue;
                 }
                 if !attachment_refreshed
@@ -173,13 +182,16 @@ pub(crate) async fn settle_turn_attempt(
                     attempt = match refresh_stale_continuation(
                         state,
                         dispatch.session_id,
-                        dispatch.token,
+                        &attempted_token,
                         admitted,
                     )
                     .await
                     {
                         Ok(bearer) if dispatch.ctx.permits_admission(state) => {
-                            run_chat_turn(retry_request(state, dispatch, &bearer)).await
+                            let attempt =
+                                run_chat_turn(retry_request(state, dispatch, &bearer)).await;
+                            attempted_token = std::borrow::Cow::Owned(bearer);
+                            attempt
                         }
                         Ok(_) => {
                             settle_not_started_turn(state, dispatch, &failure);
@@ -196,12 +208,18 @@ pub(crate) async fn settle_turn_attempt(
                     continue;
                 }
                 if !auth_refreshed
-                    && let Some(retry) =
-                        try_retry_after_auth_refresh(state, dispatch, &failure, &run_chat_turn)
-                            .await
+                    && let Some((retry, token)) = try_retry_after_auth_refresh(
+                        state,
+                        dispatch,
+                        &attempted_token,
+                        &failure,
+                        &run_chat_turn,
+                    )
+                    .await
                 {
                     auth_refreshed = true;
                     attempt = retry;
+                    attempted_token = std::borrow::Cow::Owned(token);
                     continue;
                 }
                 settle_not_started_turn(state, dispatch, &failure);
@@ -314,7 +332,7 @@ pub(super) async fn refresh_stale_continuation(
     if !attachment_current(state) {
         return Err("Server attachment changed before recovery; restore the session again".into());
     }
-    let (bundle, bearer) = wait_for_attachment_recovery(
+    let (bundle, bearer) = wait_for_pre_admission_recovery(
         state.tui_cancel_token.as_deref(),
         crate::cli::session::session_restore_client::fetch_cloud_continuation_with_bearer(
             &admitted.api,
@@ -350,7 +368,7 @@ pub(super) async fn refresh_stale_continuation(
     Ok(bearer)
 }
 
-async fn wait_for_attachment_recovery<T>(
+async fn wait_for_pre_admission_recovery<T>(
     cancellation: Option<&tokio_util::sync::CancellationToken>,
     recovery: impl std::future::Future<Output = T>,
 ) -> Result<T, &'static str> {
@@ -362,9 +380,9 @@ async fn wait_for_attachment_recovery<T>(
     };
     tokio::select! {
         biased;
-        _ = cancelled => Err("Server attachment recovery cancelled before execution"),
+        _ = cancelled => Err("Recovery was stopped before the message was sent"),
         result = tokio::time::timeout(ATTACHMENT_RECOVERY_TIMEOUT, recovery) =>
-            result.map_err(|_| "Server attachment recovery timed out before execution"),
+            result.map_err(|_| "Recovery timed out before the message was sent"),
     }
 }
 
@@ -379,66 +397,72 @@ fn invalidate_attempt_auth(state: &SessionState) {
 async fn try_retry_after_auth_refresh(
     state: &mut SessionState,
     dispatch: &mut TurnDispatch<'_, '_>,
+    attempted_token: &str,
     failure: &crate::TurnFailure,
     run_chat_turn: &impl for<'a> Fn(
         TurnExecutionRequest<'a>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = TurnAttempt> + 'a>,
     >,
-) -> Option<TurnAttempt> {
+) -> Option<(TurnAttempt, String)> {
     if !dispatch.ctx.permits_admission(state) {
         return None;
     }
-    let new_token = if let Some(server_turn) = dispatch.admitted_server_turn {
-        if !(super::turn_auth_retry::should_retry_after_auth_refresh(failure)
-            || can_refresh_rejected_server_auth(failure))
-            || !server_turn.attachment_owner.is_current()
-        {
-            return None;
+    let retry_preflight = super::turn_auth_retry::should_retry_after_auth_refresh(failure);
+    if !(retry_preflight
+        || dispatch.admitted_server_turn.is_some() && can_refresh_rejected_server_auth(failure))
+    {
+        return None;
+    }
+    let recovery = async {
+        if let Some(server_turn) = dispatch.admitted_server_turn {
+            if !server_turn.attachment_owner.is_current() {
+                return None;
+            }
+            // An explicit environment bearer has no profile refresh authority.
+            let owner = server_turn.auth_owner.as_ref()?;
+            crate::cli::session::session_runtime::AdmittedAuth::Owner(owner.clone())
+                .access_token(&server_turn.api, Some(attempted_token))
+                .await
+        } else if let Some(admission) = &dispatch.ctx.admission {
+            // A bound submission cannot borrow the ambient profile.
+            if !retry_preflight {
+                return None;
+            }
+            let owner = dispatch
+                .auth_owner
+                .filter(|owner| *owner == admission.owner)?;
+            crate::cli::session::session_runtime::AdmittedAuth::Owner(owner.clone())
+                .access_token(dispatch.ctx.api, Some(attempted_token))
+                .await
+        } else {
+            prepare_auth_refresh_retry(
+                dispatch.ctx.api,
+                dispatch.auth_owner,
+                attempted_token,
+                failure,
+                dispatch.ui,
+            )
+            .await
         }
-        // An explicit environment bearer has no profile refresh authority.
-        // A Server admission can only refresh the owner verified at admission.
-        let owner = server_turn.auth_owner.as_ref()?;
-        let auth = crate::cli::session::session_runtime::AdmittedAuth::Owner(owner.clone());
-        match wait_for_attachment_recovery(
-            state.tui_cancel_token.as_deref(),
-            auth.access_token(&server_turn.api, Some(dispatch.token)),
-        )
-        .await
-        {
+    };
+    let new_token =
+        match wait_for_pre_admission_recovery(state.tui_cancel_token.as_deref(), recovery).await {
             Ok(token) => token?,
             Err(error) => {
                 dispatch.ui.show_warning(error);
                 return None;
             }
-        }
-    } else if let Some(admission) = &dispatch.ctx.admission {
-        // A bound submission cannot borrow the ambient profile or infer
-        // refresh authority from a rendered error sentence.
-        if !super::turn_auth_retry::should_retry_after_auth_refresh(failure) {
-            return None;
-        }
-        let owner = dispatch
-            .auth_owner
-            .filter(|owner| *owner == admission.owner)?;
-        crate::cli::session::session_runtime::AdmittedAuth::Owner(owner.clone())
-            .access_token(dispatch.ctx.api, Some(dispatch.token))
-            .await?
-    } else {
-        prepare_auth_refresh_retry(
-            dispatch.ctx.api,
-            dispatch.auth_owner,
-            dispatch.token,
-            failure,
-            dispatch.ui,
-        )
-        .await?
-    };
+        };
     if !dispatch.ctx.permits_admission(state) {
         return None;
     }
 
-    Some(run_chat_turn(retry_request(state, dispatch, &new_token)).await)
+    let retry_api = dispatch.ctx.api.clone().without_bearer_provider();
+    let mut request = retry_request(state, dispatch, &new_token);
+    request.input.api = &retry_api;
+    let attempt = run_chat_turn(request).await;
+    Some((attempt, new_token))
 }
 
 fn retry_request<'a>(
@@ -547,6 +571,7 @@ mod tests {
         session_id: String,
         last_quiet_read: std::sync::Mutex<Option<Instant>>,
         busy_notifications: AtomicUsize,
+        authentication_unavailable: std::sync::atomic::AtomicBool,
     }
 
     impl Default for TestRunObserver {
@@ -555,6 +580,7 @@ mod tests {
                 session_id: "session-1".into(),
                 last_quiet_read: std::sync::Mutex::new(None),
                 busy_notifications: AtomicUsize::new(0),
+                authentication_unavailable: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -572,13 +598,29 @@ mod tests {
             }
         }
 
-        fn retry_hint_after(&self, session_id: &str, after: Instant) -> bool {
-            session_id == self.session_id.as_str()
+        fn retry_hint_after(
+            &self,
+            session_id: &str,
+            after: Instant,
+        ) -> super::super::turn_entry::SessionRunRetryHint {
+            if session_id == self.session_id
+                && self.authentication_unavailable.load(Ordering::SeqCst)
+            {
+                return super::super::turn_entry::SessionRunRetryHint::Unavailable(
+                    "Could not verify your account while waiting. Your message was not sent; reconnect or sign in and try again.",
+                );
+            }
+            if session_id == self.session_id.as_str()
                 && self
                     .last_quiet_read
                     .lock()
                     .unwrap()
                     .is_some_and(|read| read >= after)
+            {
+                super::super::turn_entry::SessionRunRetryHint::Ready
+            } else {
+                super::super::turn_entry::SessionRunRetryHint::Wait
+            }
         }
     }
 
@@ -604,13 +646,14 @@ mod tests {
         let ambiguous = busy_failure(true);
         assert!(!super::is_rejected_busy_server_admission(&ambiguous));
         assert!(!super::super::turn_stream_runner::failure_before_turn_start(&ambiguous, None));
-        for (cancel, session_changed, has_observer, busy_twice, background) in [
-            (false, false, true, false, false),
-            (true, false, true, false, false),
-            (false, true, true, false, false),
-            (false, false, false, false, false),
-            (false, false, true, true, false),
-            (false, false, true, false, true),
+        for (cancel, session_changed, has_observer, busy_twice, background, auth_failure) in [
+            (false, false, true, false, false, false),
+            (true, false, true, false, false, false),
+            (false, true, true, false, false, false),
+            (false, false, false, false, false, false),
+            (false, false, true, true, false, false),
+            (false, false, true, false, true, false),
+            (false, false, true, false, false, true),
         ] {
             let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
             let observer = TestRunObserver::default();
@@ -662,6 +705,10 @@ mod tests {
                 assert_eq!(calls.load(Ordering::SeqCst), 0);
                 if cancel {
                     token.cancel();
+                } else if auth_failure {
+                    observer
+                        .authentication_unavailable
+                        .store(true, Ordering::SeqCst);
                 } else {
                     observer.observe_quiet();
                     if busy_twice {
@@ -699,8 +746,9 @@ mod tests {
             assert_eq!(outcome.unwrap(), super::TurnSettlementOutcome::NotStarted);
             assert_eq!(
                 calls.load(Ordering::SeqCst),
-                usize::from(!cancel && !session_changed && has_observer && !background)
-                    * (1 + usize::from(busy_twice))
+                usize::from(
+                    !cancel && !session_changed && has_observer && !background && !auth_failure
+                ) * (1 + usize::from(busy_twice))
             );
             if background {
                 assert!(ui.restored_inputs.is_empty());
@@ -711,6 +759,13 @@ mod tests {
                 );
             } else {
                 assert_eq!(ui.restored_inputs, vec!["new message"]);
+                if auth_failure {
+                    assert!(
+                        ui.warnings
+                            .iter()
+                            .any(|warning| warning.contains("Could not verify your account"))
+                    );
+                }
             }
         }
     }
@@ -1033,6 +1088,146 @@ mod tests {
             assert_eq!(state.turn, 0);
             server.verify().await;
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn busy_retry_refreshes_the_bearer_rejected_on_the_retry() {
+        use crate::cli::cli_config::cli_utils::{self, CredentialsFile, Profile};
+        use crate::cli::session::session_runtime::{AdmittedAuth, capture_admitted_auth_owner};
+        use crate::cli::turn::turn_entry::acquire_interactive_turn_admission;
+        use astra_turn_core::active_conversation::ActiveConversation;
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let (_sessions, _sessions_guard) = crate::tests::isolated_sessions_dir();
+        let _credentials = crate::tests::isolate_credentials();
+        let _env = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let mut credentials = CredentialsFile::default();
+        credentials.profiles.insert(
+            "default".into(),
+            Profile {
+                account_id: Some("owner".into()),
+                access_token: Some("access-a".into()),
+                refresh_token: Some("refresh-a".into()),
+                ..Default::default()
+            },
+        );
+        cli_utils::save_credentials(&credentials).unwrap();
+        let _identity =
+            cli_utils::install_cli_profile_identity_for_test("default", Some("owner")).unwrap();
+        let server = MockServer::start().await;
+        for (refresh, next_access, next_refresh) in [
+            ("refresh-a", "access-b", "refresh-b"),
+            ("refresh-b", "access-c", "refresh-c"),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/auth/refresh"))
+                .and(body_json(serde_json::json!({"refresh_token":refresh})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "user_id":"owner", "access_token":next_access, "refresh_token":next_refresh,
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let owner = capture_admitted_auth_owner(&api, None, "access-a")
+            .await
+            .unwrap();
+        let sid = "busy-auth-rotation";
+        let cursor = ActiveConversation::empty("owner", sid)
+            .unwrap()
+            .cursor()
+            .clone();
+        let mut state = SessionState::default();
+        state.set_session_id(sid);
+        state.server_resume_attachment = Some((cursor, state.session_attachment_epoch));
+        let admission = acquire_interactive_turn_admission(&mut state, &api, Some(&owner))
+            .unwrap()
+            .unwrap();
+        let admitted = admission.server_turn.as_ref().unwrap();
+        // The queued turn captured A, but another authorized operation rotated
+        // it to B before the busy slot became available.
+        assert_eq!(
+            AdmittedAuth::Owner(owner.clone())
+                .access_token(&api, Some("access-a"))
+                .await
+                .as_deref(),
+            Some("access-b")
+        );
+        let observer = TestRunObserver {
+            session_id: sid.into(),
+            ..Default::default()
+        };
+        let ctx = TurnContext {
+            api: &api,
+            profile: None,
+            admission: None,
+            post_commit_tx: None,
+            run_observer: Some((&observer, &owner)),
+            explain_analyze_terminal_degraded: None,
+        };
+        let mut ui = crate::tests::TestUi::default();
+        let mut dispatch = TurnDispatch {
+            ctx: &ctx,
+            line: "follow-up",
+            restore_line: None,
+            effective_line: "follow-up",
+            user_intent: "follow-up",
+            input_runtime_required_texts: &[],
+            input_runtime_volatile_texts: &[],
+            token: "access-a",
+            session_id: sid,
+            admitted_server_turn: Some(admitted),
+            semantic_query_override: None,
+            turn_start: Instant::now(),
+            ui: &mut ui,
+            turn_usage_sink: None,
+            auth_owner: Some(&owner),
+        };
+        let attempted = std::sync::Mutex::new(Vec::new());
+        let settle = settle_turn_attempt(
+            &mut state,
+            &mut dispatch,
+            TurnAttempt::NotStarted(Box::new(busy_failure(false))),
+            |request| {
+                let mut attempts = attempted.lock().unwrap();
+                attempts.push(request.input.token.to_owned());
+                let first = attempts.len() == 1;
+                drop(attempts);
+                Box::pin(async move {
+                    let failure = if first {
+                        crate::TurnFailure {
+                            error: "retry bearer rejected".into(),
+                            partial: crate::PartialTurnData {
+                                failure_kind: Some(astra_core::ErrorKind::Auth),
+                                admission_rejected: true,
+                                error_metadata: Some(serde_json::json!({"http_status":401})),
+                                ..Default::default()
+                            },
+                        }
+                    } else {
+                        crate::TurnFailure {
+                            error: "stop after retry".into(),
+                            partial: Default::default(),
+                        }
+                    };
+                    TurnAttempt::NotStarted(Box::new(failure))
+                })
+            },
+        );
+        let wake = async {
+            while observer.busy_notifications.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            observer.observe_quiet();
+        };
+        let (outcome, ()) = tokio::join!(settle, wake);
+        assert_eq!(outcome.unwrap(), super::TurnSettlementOutcome::NotStarted);
+        assert_eq!(*attempted.lock().unwrap(), ["access-b", "access-c"]);
+        assert_eq!(ui.restored_inputs, ["follow-up"]);
+        server.verify().await;
     }
 
     #[tokio::test]

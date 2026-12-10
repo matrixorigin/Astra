@@ -5613,6 +5613,7 @@ mod tests {
                 observed_at: "2026-07-11T00:00:02Z".into(),
                 node_limit: 200,
                 truncated,
+                run_execution_active: None,
                 runs,
             }),
         }
@@ -10432,6 +10433,7 @@ mod tests {
                 observed_at: "2026-07-11T00:00:02Z".into(),
                 node_limit: 200,
                 truncated: false,
+                run_execution_active: Some(true),
                 runs: vec![child, root],
             }),
         };
