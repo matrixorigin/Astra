@@ -2969,6 +2969,59 @@ async fn disconnected_session_sends_a_busy_followup_after_the_run_finishes() {
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_followup_keeps_previous_run_controls_available() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::DisconnectThenBusyThenComplete)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    seed_account(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("original task");
+    astra.wait_for(
+        "The connection to the task was interrupted",
+        UI_TRANSITION_TIMEOUT,
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("follow-up");
+    astra.wait_for("The session is busy", UI_TRANSITION_TIMEOUT);
+
+    astra.write(&[0x07]); // Ctrl+G opens the existing Run's workbench.
+    astra.wait_for("Agent runs", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("X stop", UI_TRANSITION_TIMEOUT);
+    astra.write(b"x");
+    let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+    while mock.cancellation_requests().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "cancel not received: {}",
+            astra.screen_diagnostic()
+        );
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(mock.cancellation_requests(), ["mock-run-1"]);
+    mock.finish_disconnected_run();
+    astra.write(b"\x1b");
+    astra.wait_for(
+        "Message received after the session became available",
+        Duration::from_secs(25),
+    );
+    let requests = mock.received_requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1]["message"], "follow-up");
+    assert_eq!(requests[2]["message"], "follow-up");
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn copy_uses_the_cleaned_ordinary_root_answer() {
     use std::ffi::OsStr;

@@ -502,15 +502,19 @@ remote run remains protected by Server session-slot admission. An unconfirmed
 local execution or failed owner cleanup is not treated as a clean stream
 failure and retains its local exclusion until its own authority settles.
 
-When the Server definitively rejects a new TUI message because the Session is
-busy, the TUI holds that unadmitted message in memory while its existing Session
-observer refreshes on its existing schedule. A subsequent read with no visible
-running or waiting Runs triggers one retry; the Server still decides admission,
-and a further rejection returns the input for review. Stopping the wait returns
-it to the composer. This path neither cancels the earlier Run nor replays its
-message or tools. The snapshot is a retry hint,
-not proof that execution or external effects have settled. A lost executor
-stream is not reattached by this mechanism.
+When the Server definitively rejects a new TUI message because a Run or a
+transient writer still owns the Session, the TUI holds that unadmitted message in
+memory while its existing Session observer refreshes on its existing schedule.
+A subsequent read with no visible blocking Run can trigger a retry; the Server
+still decides admission. A second confirmed busy rejection remains queued for a
+fresh observation, with at most two retries in total. Persistent or
+intervention-requiring blockers return the input for review. Stopping the wait
+returns it to the composer. This path neither cancels the earlier Run nor
+replays its message or tools. The snapshot is a retry hint, not proof that
+execution or external effects have settled. A lost executor stream is not
+reattached by this mechanism. For restored Sessions, a rejected stale cursor
+uses the existing continuation refresh before retry; that cold path reads the
+canonical history from the Server.
 
 CLI stream output, live guidance, and tool lifecycle events share their
 delivery order. If an observer remains unable to receive events, the client

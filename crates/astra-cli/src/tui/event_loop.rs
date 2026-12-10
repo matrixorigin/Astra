@@ -5779,15 +5779,19 @@ impl AgentActionAuth {
         owner: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
         turn_auth: Option<ActiveTurnAuth>,
     ) -> Self {
-        match turn_auth {
-            Some(auth) => Self::Active(auth),
-            None => Self::Presented(
-                crate::cli::session::session_runtime::capture_presented_auth(
-                    owner.profile_name.as_deref(),
-                    owner,
-                ),
-            ),
+        if let Some((run, auth)) = turn_auth
+            && (run.borrow().is_some() || auth.borrow().is_some())
+        {
+            return Self::Active((run, auth));
         }
+        // An unbound attempt without credentials cannot own a selected
+        // durable Run. Use the same owner-bound action as the idle workbench.
+        Self::Presented(
+            crate::cli::session::session_runtime::capture_presented_auth(
+                owner.profile_name.as_deref(),
+                owner,
+            ),
+        )
     }
 
     async fn resolve(
@@ -34196,7 +34200,7 @@ mod tests {
             .and(path("/chat/runs/child"))
             .and(header("authorization", "Bearer gateway-token"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(2)
+            .expect(3)
             .mount(&server)
             .await;
         #[derive(Debug)]
@@ -34245,6 +34249,18 @@ mod tests {
             None,
         );
         let idle_control_auth = AgentActionAuth::capture(&owner, None);
+        let (_unbound_run_tx, unbound_run_rx) = tokio::sync::watch::channel(None);
+        let (_unbound_auth_tx, unbound_auth_rx) = tokio::sync::watch::channel(None);
+        let unbound_control_auth =
+            AgentActionAuth::capture(&owner, Some((unbound_run_rx, unbound_auth_rx)));
+        let (_preparing_run_tx, preparing_run_rx) = tokio::sync::watch::channel(None);
+        let (_preparing_auth_tx, preparing_auth_rx) = tokio::sync::watch::channel(Some(
+            crate::cli::session::session_runtime::AdmittedAuth::new("gateway-token", None),
+        ));
+        assert!(matches!(
+            AgentActionAuth::capture(&owner, Some((preparing_run_rx, preparing_auth_rx))),
+            AgentActionAuth::Active(_)
+        ));
         // The user opened the composer during the turn, but submitted only
         // after it finished and ambient selection had changed to the profile.
         drop(run_tx);
@@ -34291,6 +34307,20 @@ mod tests {
                 &api,
                 &owner,
                 target.0.auth.clone()
+            )
+            .await,
+            Ok(AgentControlExecution::Applied(_))
+        ));
+        assert!(matches!(
+            execute_agent_control(
+                crate::tui::agent_run_projection::AgentControlTarget::DurableRun {
+                    run_id: "child".into()
+                },
+                astra_thin_client::SessionRunAction::Cancel,
+                None,
+                &api,
+                &owner,
+                unbound_control_auth,
             )
             .await,
             Ok(AgentControlExecution::Applied(_))

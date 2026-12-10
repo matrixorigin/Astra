@@ -316,7 +316,8 @@ impl crate::cli::turn::turn_entry::SessionRunObserver for ServerAgentObserver {
                 snapshot.session_id == session_id
                     && snapshot.runs.iter().all(|run| {
                         run.status.is_terminal()
-                            || run.status == astra_thin_client::SessionRunLifecycleStatus::Paused
+                            || (run.status == astra_thin_client::SessionRunLifecycleStatus::Paused
+                                && run.waiting_for.is_none())
                     })
             })
     }
@@ -793,9 +794,18 @@ mod tests {
         assert!(!observer.retry_hint_after("session-1", after));
         {
             let mut state = lock_state(&observer.inner, "test");
-            state.projection.snapshot.as_mut().unwrap().runs[0].status =
-                SessionRunLifecycleStatus::Paused;
+            let run = &mut state.projection.snapshot.as_mut().unwrap().runs[0];
+            run.status = SessionRunLifecycleStatus::Paused;
+            run.waiting_for = Some("user_resume".into());
         }
+        assert!(!observer.retry_hint_after("session-1", after));
+        lock_state(&observer.inner, "test")
+            .projection
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .runs[0]
+            .waiting_for = None;
         assert!(observer.retry_hint_after("session-1", after));
         {
             let mut state = lock_state(&observer.inner, "test");
