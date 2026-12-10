@@ -579,6 +579,18 @@ Unknown or ambiguous single-slash actions still report a command error.
 Older clients that always send a completion temperature must be upgraded before
 using an API-key Responses Offering.
 
+## Recovering an interrupted terminal connection
+
+If the interactive terminal loses its network connection after the Server has
+accepted a turn, keep the terminal open. Astra reconnects to the same run and
+checks its recorded result. Tool calls already dispatched are not resubmitted.
+Ctrl+C during reconnection requests a stop for that run.
+
+If the run was paused or requires an executor that disconnected, use
+`/session status` to inspect it. If the Server confirms completion but cannot
+supply the matching conversation revision, use `/resume` to inspect the saved
+history before continuing.
+
 ## Workspace recovery
 
 If a previous command could not be stopped reliably, check that it has stopped.

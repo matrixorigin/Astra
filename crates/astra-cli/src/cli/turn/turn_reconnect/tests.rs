@@ -1,0 +1,245 @@
+use super::*;
+use crate::cli::turn::turn_entry::TurnContext;
+use serde_json::json;
+use std::time::Instant;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{method, path},
+};
+
+#[tokio::test]
+async fn rejects_observation_bound_to_a_different_session() {
+    let server = MockServer::start().await;
+    let unrelated = json!({"type":"session_info","session_id":"other","run_id":"one"});
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/one/stream"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(format!("data: {unrelated}\n\n"), "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let api = ThinClient::new(&server.uri(), None).unwrap();
+    let result = observe(&api, "original", "one", &AdmittedAuth::new("test", None)).await;
+    assert!(matches!(result, Err(reason) if reason.contains("different task")));
+}
+
+#[tokio::test]
+async fn authorization_rejection_stops_observation_without_resubmission() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/one/stream"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let api = ThinClient::new(&server.uri(), None).unwrap();
+    let result = observe(&api, "original", "one", &AdmittedAuth::new("test", None)).await;
+    assert!(matches!(result, Err(reason) if reason.contains("403")));
+}
+
+#[tokio::test]
+async fn explicit_stop_during_reconnect_targets_only_the_original_run() {
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .and(path("/chat/runs/original"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "run_id":"original", "execution_settled":true,"context_not_saved":false
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let api = ThinClient::new(&server.uri(), None).unwrap();
+    let mut state = SessionState::default();
+    state.set_session_id("session");
+    state.reset_tui_turn_cancel_token().cancel();
+    let ctx = TurnContext {
+        api: &api,
+        profile: None,
+        admission: None,
+        post_commit_tx: None,
+        explain_analyze_terminal_degraded: None,
+    };
+    let mut ui = crate::tests::TestUi::default();
+    let mut dispatch = TurnDispatch {
+        ctx: &ctx,
+        line: "task",
+        effective_line: "task",
+        restore_line: None,
+        user_intent: "task",
+        input_runtime_required_texts: &[],
+        input_runtime_volatile_texts: &[],
+        token: "test",
+        session_id: "session",
+        admitted_server_turn: None,
+        semantic_query_override: None,
+        turn_start: std::time::Instant::now(),
+        ui: &mut ui,
+        turn_usage_sink: None,
+        auth_owner: None,
+    };
+    let attempt = TurnAttempt::Completed(Box::new(Err(crate::TurnFailure {
+        error: "lost stream".into(),
+        partial: crate::PartialTurnData {
+            session_id: Some("session".into()),
+            run_id: Some("original".into()),
+            remote_cancel_required: true,
+            failure_kind: Some(astra_core::ErrorKind::StreamTransport),
+            interruption: Some(json!({"kind":"stream_transport"})),
+            ..Default::default()
+        },
+    })));
+    let TurnAttempt::Interrupted(result) =
+        recover_interactive_attempt(&mut state, &mut dispatch, attempt).await
+    else {
+        panic!("stop did not settle")
+    };
+    let failure = result.unwrap_err();
+    assert!(failure.is_clean_local_cancel());
+    assert_eq!(failure.partial.cancel_context_not_saved, Some(Some(false)));
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn interactive_detach_recovers_same_run_and_commits_the_reply_once() {
+    use astra_turn_core::active_conversation::ActiveConversation;
+    use serde_json::json;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path, query_param},
+    };
+
+    let (_dir, _sessions) = crate::tests::isolated_sessions_dir();
+    let owner = crate::cli::cli_config::cli_utils::cli_user_id();
+    let session_id = "sleep-reconnect";
+    let run_id = "admitted-run";
+    let conversation = ActiveConversation::empty(&owner, session_id)
+        .unwrap()
+        .prepare_commit(
+            1,
+            None,
+            vec![
+                json!({"role":"user","content":"check status"}),
+                json!({"role":"assistant","content":"Checks finished"}),
+            ],
+        )
+        .unwrap()
+        .next;
+    let server = MockServer::start().await;
+    let binding = json!({"type":"session_info","session_id":session_id,"run_id":run_id});
+    let first = [
+        binding.clone(),
+        json!({"type":"tool_call_start","run_id":run_id,"index":0,"tool":"bash"}),
+        json!({"type":"text_done","run_id":run_id,"index":1,"full_text":"Checks finished"}),
+    ];
+    let rest = [
+        binding,
+        json!({"type":"run_finished","index":20,"run_id":"child","status":"failed","owner_generation":1}),
+        json!({"type":"run_finished","index":3,"run_id":run_id,"status":"completed","owner_generation":1,
+                "canonical_context_cursor":conversation.cursor()}),
+    ];
+    for (cursor, events) in [("0", &first[..]), ("2", &rest[..])] {
+        let body: String = events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path(format!("/chat/runs/{run_id}/stream")))
+            .and(query_param("last_index", cursor))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST")).and(path(format!("/sessions/{session_id}/resume")))
+            .and(query_param("continuation_only","true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "session_id":session_id, "resume_bundle":astra_turn_types::ResumeBundleV1 {
+                    schema_version: astra_turn_types::RESUME_BUNDLE_SCHEMA_VERSION,
+                    source: astra_turn_types::ResumeSourceV1::CanonicalJournal,
+                    cursor:conversation.cursor().clone(), conversation_messages:conversation.materialize(),
+                    materialized_conversation_root_hash:None, degraded_reasons:Vec::new(), repair_actions:Vec::new(), projections:Default::default(),
+                }
+            }))).expect(1).mount(&server).await;
+    let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+    let mut state = SessionState::default();
+    state.set_session_id(session_id);
+    state.journal = Some(astra_services::session_journal::JournalWriter::new(session_id).unwrap());
+    state.reset_tui_turn_cancel_token();
+    let ctx = TurnContext {
+        api: &api,
+        profile: None,
+        admission: None,
+        post_commit_tx: None,
+        explain_analyze_terminal_degraded: None,
+    };
+    let mut ui = crate::tests::TestUi::default();
+    let mut dispatch = TurnDispatch {
+        ctx: &ctx,
+        line: "check status",
+        effective_line: "check status",
+        restore_line: None,
+        user_intent: "check status",
+        input_runtime_required_texts: &[],
+        input_runtime_volatile_texts: &[],
+        token: "test-token",
+        session_id,
+        admitted_server_turn: None,
+        semantic_query_override: None,
+        turn_start: Instant::now(),
+        ui: &mut ui,
+        turn_usage_sink: None,
+        auth_owner: None,
+    };
+    let detached = TurnAttempt::Completed(Box::new(Err(crate::TurnFailure {
+        error: "stream observation interrupted".into(),
+        partial: crate::PartialTurnData {
+            session_id: Some(session_id.into()),
+            run_id: Some(run_id.into()),
+            remote_cancel_required: true,
+            failure_kind: Some(astra_core::ErrorKind::StreamTransport),
+            interruption: Some(json!({"kind":"stream_transport"})),
+            ..Default::default()
+        },
+    })));
+    let outcome = crate::cli::turn::turn_retry::settle_turn_attempt(
+        &mut state,
+        &mut dispatch,
+        detached,
+        |_| panic!("must not submit another turn"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        crate::cli::turn::turn_retry::TurnSettlementOutcome::Succeeded,
+        "{:?}",
+        ui.errors
+    );
+    assert_eq!(
+        state.history,
+        [("check status".into(), "Checks finished".into())]
+    );
+    assert_eq!(
+        state.active_conversation.unwrap().messages(),
+        conversation.messages()
+    );
+    let journal =
+        astra_services::session_journal::read_complete_journal_append_order(session_id).unwrap();
+    assert!(
+        journal
+            .iter()
+            .filter_map(|event| event.transcript_item.as_ref())
+            .any(|item| item.run_id == run_id && item.message["content"] == "Checks finished")
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.url.path() == "/chat/runs/admitted-run/stream"
+                || r.url.path() == "/sessions/sleep-reconnect/resume")
+    );
+}

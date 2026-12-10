@@ -2438,8 +2438,28 @@ impl ThinClient {
         next_index: u32,
         token: &str,
     ) -> impl Stream<Item = Result<RunStreamFrame, ThinClientError>> + Send + '_ {
+        self.observe_run_frames(id, Some(action_session_id), next_index, token)
+    }
+
+    /// Read durable events for one admitted Run without submitting input or claiming its executor.
+    pub fn observe_run(
+        &self,
+        run_id: &str,
+        next_index: u32,
+        token: &str,
+    ) -> impl Stream<Item = Result<RunStreamFrame, ThinClientError>> + Send + '_ {
+        self.observe_run_frames(run_id, None, next_index, token)
+    }
+
+    fn observe_run_frames(
+        &self,
+        id: &str,
+        action_session_id: Option<&str>,
+        next_index: u32,
+        token: &str,
+    ) -> impl Stream<Item = Result<RunStreamFrame, ThinClientError>> + Send + '_ {
         let id = id.to_owned();
-        let action_session_id = action_session_id.to_owned();
+        let action_session_id = action_session_id.map(str::to_owned);
         let token = token.to_owned();
         stream! {
             let request = async {
@@ -2447,9 +2467,12 @@ impl ThinClient {
                     return Err(ThinClientError::InvalidInput("invalid Run observation identifier".into()));
                 }
                 let url = self.url(&paths::chat_run_stream(&id))?;
-                let response = self.http_stream.get(url)
-                    .query(&[("last_index", next_index)])
-                    .query(&[("action_session_id", &action_session_id)])
+                let request = self.http_stream.get(url).query(&[("last_index", next_index)]);
+                let request = match &action_session_id {
+                    Some(session) => request.query(&[("action_session_id", session)]),
+                    None => request,
+                };
+                let response = request
                     .headers(self.auth_headers_for(Some(&token)).await?)
                     .send().await?;
                 if !response.status().is_success() {
@@ -2461,7 +2484,7 @@ impl ThinClient {
                 Ok(response) => response,
                 Err(error) => { yield Err(error); return; }
             };
-            let bound = response.headers().get(astra_server_types::CHAT_ACTION_HEADER)
+            let bound = action_session_id.is_none() || response.headers().get(astra_server_types::CHAT_ACTION_HEADER)
                     .and_then(|value| value.to_str().ok()) == Some(id.as_str());
             // A canonical answer can be larger than a progress frame. Use
             // the existing Context batch limit plus the SSE envelope.

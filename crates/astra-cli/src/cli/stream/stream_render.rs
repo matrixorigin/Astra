@@ -9470,7 +9470,7 @@ fn sanitize_final_stream_text(result: &mut TurnResult, chat_action_admitted: boo
     sanitize_observed_stream_text(&mut result.full_text, has_tool_work);
 }
 
-fn sanitize_observed_stream_text(text: &mut String, has_tool_work: bool) {
+pub(crate) fn sanitize_observed_stream_text(text: &mut String, has_tool_work: bool) {
     if !text.contains('<') {
         return;
     }

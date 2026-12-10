@@ -9,6 +9,7 @@ pub mod turn_entry;
 pub mod turn_facade;
 pub mod turn_failure_reporting;
 pub mod turn_post_commit;
+mod turn_reconnect;
 pub mod turn_reporting;
 pub mod turn_retry;
 pub mod turn_runtime_state;
